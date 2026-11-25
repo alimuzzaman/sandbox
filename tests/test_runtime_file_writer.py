@@ -11,9 +11,9 @@ from tests.subprocess_support import run_test_process
 
 
 class RuntimeFileWriterTest(unittest.TestCase):
-    def invoke(self, path, payload=b"public fixture\n"):
+    def invoke(self, path, payload=b"public fixture\n", *, program=PROGRAM):
         frame = len(payload).to_bytes(8, "big") + payload
-        return run_test_process([sys.executable, "-c", PROGRAM, str(path), "0600"],
+        return run_test_process([sys.executable, "-c", program, str(path), "0600"],
             input=frame, capture_output=True, timeout=10,
             env={"HOME": str(path.parent), "SANDBOX_AUTO_UPDATE": "0"})
 
@@ -68,6 +68,28 @@ class RuntimeFileWriterTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(json.loads(result.stdout), {"ok": False, "status": "not_published"})
             self.assertFalse((parent / "sample").exists())
+
+    def test_failed_sync_reports_publication_boundary_without_partial_bytes(self):
+        for fail_directory_sync in (False, True):
+            with self.subTest(fail_directory_sync=fail_directory_sync), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary).resolve() / "sample"
+                path.write_bytes(b"before\n")
+                path.chmod(0o600)
+                inject = f"""
+import os, stat
+real_fsync = os.fsync
+def interrupted_fsync(fd):
+    if stat.S_ISDIR(os.fstat(fd).st_mode) == {fail_directory_sync!r}:
+        raise InterruptedError("synthetic sync interruption")
+    return real_fsync(fd)
+os.fsync = interrupted_fsync
+"""
+                result = self.invoke(path, b"after\n", program=inject + PROGRAM)
+                expected = "publication_unknown" if fail_directory_sync else "not_published"
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stdout), {"ok": False, "status": expected})
+                self.assertEqual(path.read_bytes(), b"after\n" if fail_directory_sync else b"before\n")
+                self.assertEqual(list(path.parent.glob(".sample.sandbox-stage-*")), [])
 
 
 if __name__ == "__main__":

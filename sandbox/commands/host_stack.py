@@ -237,6 +237,10 @@ def probe_tailnet_ports(entry: dict) -> frozenset[int]:
         result = remote_program.call(entry, "loopback-ports", {}, timeout=20)
     except (TailnetNameError, RuntimeError, OSError, subprocess.SubprocessError):
         raise StackCommandError(PROBE_UNAVAILABLE, "could not read managed Tailnet upstreams") from None
+    if result.get("ok") is False and result.get("code") == "unload_unproven":
+        detail = result.get("detail")
+        raise StackCommandError(PROBE_UNAVAILABLE, detail if isinstance(detail, str) and detail
+                                else "settle the interrupted Tailnet route before allocating new ports")
     ports = result.get("ports")
     if result.get("ok") is not True or not isinstance(ports, list) or len(ports) > 1000 or any(
             type(port) is not int or not 1 <= port <= 65535 for port in ports):

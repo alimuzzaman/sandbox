@@ -939,7 +939,7 @@ def inspect(payload, paths, runner, lock_wait):
 
 
 def loopback_ports(payload, paths, runner, lock_wait):
-    """Reserve ports still referenced by managed nginx routes on disk."""
+    """Reserve ports referenced by managed routes or an unproven unload."""
     # Avoid reading a temporarily removed block before nginx has reloaded.
     lock = None
     try:
@@ -979,20 +979,83 @@ def _managed_loopback_ports(paths):
                     continue
                 fqdn = _fqdn(entry.name[len(FILE_PREFIX):-len(".conf")])
                 block, managed = _block(conf, fqdn, paths)
-                header = _header(block) if managed else None
-                if not header or header.get("version") != 1:
-                    raise Refusal("unmanaged_block", "managed route inventory cannot be verified")
-                upstream = header.get("upstream")
-                if not isinstance(upstream, str):
-                    raise Refusal("unmanaged_block", "managed route has no upstream")
-                address, separator, raw_port = upstream.rpartition(":")
-                if not separator or not re.fullmatch(r"[0-9]{1,5}", raw_port) or not 1 <= int(raw_port) <= 65535:
-                    raise Refusal("unmanaged_block", "managed route has an invalid upstream")
-                if address == "localhost" or ipaddress.IPv4Address(address).is_loopback:
-                    ports.add(int(raw_port))
+                port = _block_loopback_port(block if managed else None, fqdn)
+                if port is not None:
+                    ports.add(port)
     finally:
         os.close(conf)
+    ports.update(_unsettled_loopback_ports(paths, deadline))
     return sorted(ports)
+
+
+def _block_loopback_port(block, fqdn):
+    header = _header(block)
+    if not header or header.get("version") != 1 or header.get("fqdn") != fqdn:
+        raise Refusal("unmanaged_block", "managed route inventory cannot be verified")
+    upstream = header.get("upstream")
+    if not isinstance(upstream, str):
+        raise Refusal("unmanaged_block", "managed route has no upstream")
+    address, separator, raw_port = upstream.rpartition(":")
+    if not separator or not re.fullmatch(r"[0-9]{1,5}", raw_port) or not 1 <= int(raw_port) <= 65535:
+        raise Refusal("unmanaged_block", "managed route has an invalid upstream")
+    try:
+        loopback = address == "localhost" or ipaddress.IPv4Address(address).is_loopback
+    except ValueError:
+        raise Refusal("unmanaged_block", "managed route has an invalid upstream") from None
+    return int(raw_port) if loopback else None
+
+
+def _journal_loopback_ports(journal):
+    ports = journal.get("loopback_ports")
+    if not isinstance(ports, list) or len(ports) > 1000 or any(
+            type(port) is not int or not 1 <= port <= 65535 for port in ports):
+        return None
+    return set(ports)
+
+
+def _loopback_ports_for_blocks(fqdn, *blocks):
+    return {port for block in blocks if block is not None
+            if (port := _block_loopback_port(block, fqdn)) is not None}
+
+
+def _unsettled_loopback_ports(paths, deadline):
+    try:
+        root = _open_dir(paths["cert_root"], paths)
+    except Refusal as exc:
+        if exc.code == "missing":
+            return set()
+        raise
+    ports = set()
+    try:
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 1000 or time.monotonic() > deadline:
+                    raise Refusal("observation_timeout", "incomplete nginx removal inventory")
+                try:
+                    fqdn = _fqdn(entry.name)
+                except Refusal:
+                    continue
+                if fqdn != entry.name or not entry.is_dir(follow_symlinks=False):
+                    continue
+                name_fd = _child_dir(root, fqdn, paths)
+                if name_fd is None:
+                    continue
+                try:
+                    if not _marker_ok(name_fd, fqdn, paths):
+                        continue
+                    journal = _journal(name_fd, paths)
+                    if not journal or journal.get("state") == "loaded":
+                        continue
+                    unsettled = _journal_loopback_ports(journal)
+                    if unsettled is None:
+                        raise Refusal("unload_unproven",
+                                      f"settle the Tailnet route for {fqdn} before allocating new ports")
+                    ports.update(unsettled)
+                finally:
+                    os.close(name_fd)
+    finally:
+        os.close(root)
+    return ports
 
 
 def mail_access(payload, paths, runner, lock_wait):
@@ -1264,6 +1327,8 @@ def commit(payload, paths, runner, lock_wait):
             if current_chain is not None:
                 _write(name_fd, "fullchain.prev.pem", current_chain, 0o644)
             record = {"state": "written", "generation": generation,
+                      "loopback_ports": sorted(_loopback_ports_for_blocks(
+                          fqdn, current_block, desired_block)),
                       "had_block": current_block is not None,
                       "had_chain": current_chain is not None,
                       "chain_changed": desired_chain != current_chain}
@@ -1418,9 +1483,14 @@ def remove(payload, paths, runner, lock_wait):
                 # disk is not proof that nginx unloaded it, so anything short
                 # of a proven loaded state is tested and reloaded first.
                 if content is not None or not proven:
+                    removing = {"state": "removing"}
+                    ports = set() if proven else _journal_loopback_ports(journal)
+                    if ports is not None:
+                        removing["loopback_ports"] = sorted(
+                            ports | _loopback_ports_for_blocks(fqdn, content))
                     if content is not None:
                         _write(name_fd, "block.prev", content, 0o600)
-                    _set_journal(name_fd, {"state": "removing"})
+                    _set_journal(name_fd, removing)
                     _unlink_durably(conf_fd, FILE_PREFIX + fqdn + ".conf")
                     failure = None
                     try:
@@ -1439,7 +1509,7 @@ def remove(payload, paths, runner, lock_wait):
                                 back = False
                             _set_journal(name_fd, {"state": "loaded",
                                                    "generation": _generation(content, chain)}
-                                         if back else {"state": "restored"})
+                                         if back else dict(removing, state="restored"))
                         # Without the block on disk the journal stays
                         # "removing": the unload is still unproven.
                         raise failure

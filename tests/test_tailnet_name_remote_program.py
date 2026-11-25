@@ -739,6 +739,35 @@ class RoundThreeTests(Base):
     def remove(self, **extra):
         return self.call("remove", fqdn=FQDN, token=TOKEN, **extra)
 
+    def test_interrupted_removal_reserves_port_until_unload_is_verified(self):
+        self.publish()
+        previous = self.name_dir / "block.prev"
+        with mock.patch.object(rp, "_apply", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.remove(keep_directory=True)
+        self.assertFalse(self.conf.exists())
+        self.assertEqual(self.call("loopback-ports"), {"ok": True, "ports": [8025]})
+        self.assertTrue(self.remove(keep_directory=True)["reloaded"])
+        self.assertTrue(previous.exists())
+        self.assertEqual(self.call("loopback-ports"), {"ok": True, "ports": []})
+
+    def test_legacy_removal_does_not_trust_an_old_block_backup(self):
+        self.publish()
+        previous = self.name_dir / "block.prev"
+        previous.write_text(block(port=9100))
+        previous.chmod(0o600)
+        self.crash_after_unlink()
+        result = self.call("loopback-ports")
+        self.assertEqual((result["ok"], result["code"]), (False, "unload_unproven"))
+
+    def test_failed_commit_and_removal_keep_both_possibly_loaded_ports(self):
+        chain = self.publish()
+        self.host.reload_ok = False
+        self.assertEqual(self.commit(block=block(port=9100), chain=chain)["code"], "reload_failed")
+        self.assertEqual(self.call("loopback-ports"), {"ok": True, "ports": [8025, 9100]})
+        self.assertEqual(self.remove(keep_directory=True)["code"], "reload_failed")
+        self.assertEqual(self.call("loopback-ports"), {"ok": True, "ports": [8025, 9100]})
+
     def test_a_block_gone_from_disk_is_not_proof_of_unload(self):
         self.publish()
         self.crash_after_unlink()

@@ -579,6 +579,17 @@ path, bytes, mtime, class, tier, and reason — plus everything it skipped and
 why. `cleanup` without `--plan-id` creates and executes a plan in one call (the
 one-click path) and still stores the plan id.
 
+In the web panel, **Clean up storage** requires a reviewed plan with complete
+deployment and engine inventories before it can apply. A size from the
+directory index is marked `cached` in the inventory. Workspace materialization
+locks stay outside every cleanup tier because an interrupted operation can
+retain its lock for recovery.
+
+**Rebuild attribution** can spend up to 180 seconds on its storage scan.
+A second request to the same server process reports that a scan is pending.
+Use the installed runtime revision that includes this change for remote refreshes.
+
+
 The CLI treats a plan budget as an end-to-end deadline, including startup and
 the remote control transport grace window. A remote plan therefore receives a
 slightly smaller provider budget so the caller gets either the complete plan or

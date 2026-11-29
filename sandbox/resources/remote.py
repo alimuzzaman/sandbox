@@ -44,7 +44,8 @@ RUNTIME = HOME / "runtime"
 DEPLOY = HOME / "deploy-src"
 SB = HOME / "sb-src" / "sb"
 BUDGET_SECONDS = max(float(REQUEST.get("budget_seconds", 15)), 0.5)
-DEADLINE = time.monotonic() + max(BUDGET_SECONDS - 2, 0.25)
+START = time.monotonic()
+DEADLINE = START + max(BUDGET_SECONDS - 2, 0.25)
 PHASE = "startup"
 ENVELOPE = None
 # (resources, outcomes) measured so far, so a crash later in the scan still
@@ -2277,10 +2278,11 @@ def entry_mtime(path):
 
 def bounded_entry_size(path):
     indexed = indexed_size(path)
-    if indexed is None:
-        indexed = cached_directory_size(path)
     if indexed is not None:
         return "measured", indexed
+    cached = cached_directory_size(path)
+    if cached is not None:
+        return "cached", cached
     if str(path) in UNREACHED_PATHS:
         # The shared walk ran out of time inside this subtree; a second du
         # would spend the rest of the budget on it again.
@@ -2356,27 +2358,13 @@ def reclaim_inventory(inventory, protected_paths, terminal_bindings, projection,
         block["reason"] = "deployment_root_unreadable"
         block["deployment_inventory_complete"] = False
         return block
-    lock_pattern = re.compile(r"^\.sandbox-materialize-[0-9a-f]+\.lock$")
-    stale_locks = []
-    deploy_children = []
-    now_ts = time.time()
-    for child in children:
-        if lock_pattern.fullmatch(child.name):
-            try:
-                st = child.lstat()
-                if not stat.S_ISLNK(st.st_mode) and (now_ts - st.st_mtime) >= 86400:
-                    stale_locks.append((child, st))
-            except OSError:
-                pass
-            continue
-        deploy_children.append(child)
     if not FAST:
         # One streamed du for every unindexed entry instead of one du per
         # entry with a 5 s cap: a ~1 GB workspace (node_modules) cannot finish
         # in 5 s on a busy host, so it stayed unmeasured, and so outside every
         # plan, on every run.
         pending = []
-        for child in deploy_children:
+        for child in children:
             try:
                 if (child.is_dir() and not child.is_symlink()
                         and indexed_size(child) is None
@@ -2390,8 +2378,8 @@ def reclaim_inventory(inventory, protected_paths, terminal_bindings, projection,
             # A speed-up only: entries it could not index are measured one
             # by one below, never left to fail the whole inventory.
             pass
-    deadline = max(DEADLINE, time.monotonic() + (min(3.0, BUDGET_SECONDS * 0.3) if FAST else 5.0))
-    for child in deploy_children:
+    deadline = min(max(DEADLINE, time.monotonic() + 5), START + BUDGET_SECONDS - 0.5)
+    for child in children:
         if time.monotonic() >= deadline:
             block["truncated"] = True
             block["deployment_inventory_complete"] = False
@@ -2426,7 +2414,7 @@ def reclaim_inventory(inventory, protected_paths, terminal_bindings, projection,
             canonical = path
         references = protected_paths.get(canonical, ())
         state, measured = bounded_entry_size(child)
-        if state != "measured":
+        if state not in {"measured", "cached"}:
             block["unmeasured_count"] += 1
             if block["status"] == "complete":
                 block["status"] = "partial"
@@ -2493,13 +2481,6 @@ def reclaim_inventory(inventory, protected_paths, terminal_bindings, projection,
             "size_bytes": indexed_size(Path(mountpoint)) if mountpoint else None,
             "mounted_running": name in running_volumes,
         })
-    for lock_path, lock_stat in stale_locks:
-        block["scratch"].append({
-            "name": lock_path.name,
-            "path": str(lock_path),
-            "size_bytes": int(lock_stat.st_size) if stat.S_ISREG(lock_stat.st_mode) else 0,
-            "mtime": lock_stat.st_mtime,
-        })
     try:
         for child in sorted(RUNTIME.iterdir(), key=lambda item: item.name):
             if not child.name.startswith(".drive-volume-fallbacks-"):
@@ -2559,6 +2540,9 @@ def refuse_target(kind, locator):
         return "managed_root"
     if not (inside(resolved, RUNTIME) or inside(resolved, DEPLOY)):
         return "path_escape"
+    if any(re.fullmatch(r"\.sandbox-materialize-[0-9a-f]+\.lock", part)
+           for part in (*path.parts, *resolved.parts)):
+        return "workspace_materialization_lock"
     hosts_root = (DEPLOY / "hosts").resolve(strict=False)
     if resolved == hosts_root or inside(resolved, hosts_root):
         return "hosted_site"
@@ -3493,7 +3477,7 @@ def scan():
     for root, category in ((DEPLOY, "deploy_worktrees"), (RUNTIME, "sandbox_runtime")):
         if skip_worktrees_for_cache and root == DEPLOY:
             outcomes.append({
-                "category": category, "status": "complete",
+                "category": category, "status": "skipped",
                 "reason": "cache_focus_skipped",
             })
             continue

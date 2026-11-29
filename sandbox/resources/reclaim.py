@@ -37,7 +37,6 @@ WORKSPACE_VOLUME_PATTERN = re.compile(
 )
 SCRATCH_PATTERNS = (
     re.compile(r"^\.drive-volume-fallbacks-"),
-    re.compile(r"^\.sandbox-materialize-[0-9a-f]+\.lock$"),
 )
 
 DEFAULT_WORKSPACE_TTL_SECONDS = 7 * 86400
@@ -289,7 +288,7 @@ def classify_entry(
     running = tuple(item for item in containers if item.get("running") is True)
     size_state = str(entry.get("size_state") or "not_measured")
     size_bytes = entry.get("size_bytes")
-    if size_state != "measured":
+    if size_state not in {"measured", "cached"}:
         size_bytes = None
     age = None if mtime is None else max(0, int(now - mtime))
 
@@ -321,6 +320,8 @@ def classify_entry(
     else:
         lifecycle, reason = "ORPHAN", "orphan_workspace"
         evidence.extend(("no_container", "no_registry", "no_index_record"))
+    if size_state == "cached":
+        evidence.append("cached_size")
     if lease.state == "released":
         evidence.append("lease_released")
     elif lease.state == "expired":
@@ -704,7 +705,7 @@ def tier_candidates(
                 "reason": f"requires_tier_{entry_tier}", "bytes": entry.size_bytes,
             })
             continue
-        if entry.size_state != "measured" or entry.size_bytes is None:
+        if entry.size_bytes is None:
             skipped.append({
                 "kind": "worktree", "locator": entry.path,
                 "display_name": entry.name, "class": entry.lifecycle_class,
@@ -1004,7 +1005,7 @@ def summarize_classes(entries: Sequence[ClassifiedEntry]) -> list[dict]:
             "measured": 0, "unmeasured": 0,
         })
         bucket["count"] += 1
-        if entry.size_state == "measured" and entry.size_bytes is not None:
+        if entry.size_bytes is not None:
             bucket["bytes"] += int(entry.size_bytes)
             bucket["measured"] += 1
         else:

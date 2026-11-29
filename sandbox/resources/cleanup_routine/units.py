@@ -265,7 +265,9 @@ def service_health() -> dict[str, Any]:
                 props[key.strip()] = value.strip()
     active_state = props.get("ActiveState") or None
     result = props.get("Result") or None
-    healthy = bool(exec_exists is not False and active_state != "failed")
+    healthy = None if exec_exists is None or active_state is None else (
+        exec_exists and active_state != "failed"
+    )
     return {
         "installed": True,
         "exec_path": exec_path,
@@ -276,21 +278,9 @@ def service_health() -> dict[str, Any]:
     }
 
 
-def refresh(config: Mapping[str, Any], *, sb_path: str, sandbox_home: str) -> bool:
-    """Re-render the installed unit when its ExecStart differs (e.g. pruned release)."""
-    paths = unit_paths()
-    if not all(path.is_file() for path in paths.values()):
-        return False
-    rendered = render(config, sb_path=sb_path, sandbox_home=sandbox_home)
-    current = {name: path.read_text(encoding="utf-8", errors="replace") for name, path in paths.items()}
-    if current == rendered:
-        return False
-    install(config, sb_path=sb_path, sandbox_home=sandbox_home, preflight=False)
-    return True
-
 
 __all__ = [
-    "SERVICE", "TIMER", "UNIT", "check_host", "install", "next_run", "refresh",
+    "SERVICE", "TIMER", "UNIT", "check_host", "install", "next_run",
     "remove", "render", "service_health", "stable_sb_path", "unit_dir",
     "unit_paths", "validate_cadence",
 ]

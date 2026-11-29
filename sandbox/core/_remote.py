@@ -3561,7 +3561,7 @@ def remote_inventory(remote: dict, *, timeout: int = 15,
         raise ValueError("remote inventory mode must be fast or deep")
     path = "/inventory?deep=1" if mode == "deep" else "/inventory"
     result = _remote_control_request(remote, path,
-                                     timeout=max(timeout, 45) if mode == "deep" else timeout)
+                                     timeout=max(timeout, 210) if mode == "deep" else timeout)
     if result.get("inventory_schema") != 1 or result.get("transport") != "control":
         raise RuntimeError("remote service does not support inventory schema 1")
     sanitized = redact_structure(result)

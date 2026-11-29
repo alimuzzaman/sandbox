@@ -5215,11 +5215,15 @@ class TestHostingSecrets(unittest.TestCase):
 
     @patch("sandbox.commands.hosting._remote_checked")
     def test_host_source_uses_manifest_project_not_wordpress_slug(self, mocked):
-        target = hosting_cmd._ensure_host_source({"ssh": "ubuntu@example.test"}, "/srv/sandbox", "alimuzzaman-me")
+        target = hosting_cmd._ensure_host_source(
+            {"ssh": "ubuntu@example.test"}, "/srv/sandbox", "alimuzzaman-me",
+        )
         self.assertEqual(target, "/srv/sandbox/deploy-src/hosts/alimuzzaman-me")
         self.assertIn("deploy-src/hosts/alimuzzaman-me", mocked.call_args.args[1])
         # The owner publication guard refuses a group-writable destination.
-        self.assertTrue(mocked.call_args.args[1].startswith("umask 022; mkdir -p "))
+        command = mocked.call_args.args[1]
+        self.assertTrue(command.startswith("set -e; umask 022;"))
+        self.assertLess(command.index("flock -x"), command.index("/deploy-src/hosts/"))
 
 
 class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
@@ -5385,7 +5389,7 @@ class TestLocalImageApplyLease(unittest.TestCase):
                     {"project": "app", "environment": "development"},
                     "remote", digest) as acquired:
                 self.assertIs(acquired, lease)
-        factory.assert_called_once_with("remote", "app", "development", digest)
+        factory.assert_called_once_with("remote", "app", "development", digest, entry=None)
         lease.__exit__.assert_called_once()
 
     def test_receipt_free_apply_does_not_open_remote_image_coordination(self):

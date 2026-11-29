@@ -118,6 +118,7 @@ _SLOW_PROBE_TTL_SECONDS = 30
 _SLOW_PROBE_MAX_AGE_SECONDS = 3 * _SLOW_PROBE_TTL_SECONDS
 _SLOW_PROBE_FIRST_WAIT_SECONDS = 1.0
 _slow_probe_lock = threading.Lock()
+_deep_storage_lock = threading.Lock()
 _slow_probes: dict = {}
 
 
@@ -327,10 +328,15 @@ def _hosted_inventory_snapshot(*, deep: bool = False) -> dict:
 
     try:
         if deep:
-            storage_probe = LocalProbeAdapter().observe_reclaim(
-                budget_seconds=180, directory_cache="refresh", deep=True)
-            _record_slow_probe(LocalProbeAdapter, storage_probe)
-            storage_state, storage_age = "ok", 0
+            storage_state, storage_probe, storage_age = "pending", None, None
+            if _deep_storage_lock.acquire(blocking=False):
+                try:
+                    storage_probe = LocalProbeAdapter().observe_reclaim(
+                        budget_seconds=180, directory_cache="refresh", deep=True)
+                    _record_slow_probe(LocalProbeAdapter, storage_probe)
+                    storage_state, storage_age = "ok", 0
+                finally:
+                    _deep_storage_lock.release()
         else:
             storage_state, storage_probe, storage_age = _cached_slow_probe(
                 LocalProbeAdapter, lambda: LocalProbeAdapter().observe_reclaim(

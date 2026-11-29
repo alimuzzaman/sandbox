@@ -547,6 +547,10 @@ class ReclaimService:
                 exclude_names=exclude_names,
             )
             target = self.target()
+            evidence = {
+                "deployment_inventory_complete": policy._deployment_inventory_complete(block),
+                "engine_complete": policy._engine_complete(block),
+            }
             stored = CleanupPlan.create(
                 target, tier,
                 tuple(_to_cleanup_candidate(item) for item in selection.candidates),
@@ -557,6 +561,7 @@ class ReclaimService:
                     "candidates": [item.to_dict() for item in selection.candidates],
                     "workspace_ids": dict(block.get("workspace_ids") or {}),
                     "tier": tier,
+                    **evidence,
                 },
             )
             self.plan_store.save(stored)
@@ -581,8 +586,7 @@ class ReclaimService:
                 # What the scheduled routine needs to decide whether a partial
                 # inventory is still safe to act on: every entry listed and the
                 # container evidence whole. Unmeasured sizes only skip entries.
-                "deployment_inventory_complete": policy._deployment_inventory_complete(block),
-                "engine_complete": policy._engine_complete(block),
+                **evidence,
                 "requires_confirmation": True,
             },
         )
@@ -647,14 +651,20 @@ class ReclaimService:
                 if not planned.get("ok"):
                     return {**planned, "action": "cleanup", "status": "refused"}
                 plan_id = planned["data"]["plan_id"]
-            elif tier is not None:
-                # Spec 080: ``--tier safe`` must never run a plan reviewed
-                # for another tier; refuse before the plan is begun.
+            if tier is not None or trigger == "web_panel":
                 existing = self.plan_store.load(plan_id)
-                if existing.scope != tier:
+                if tier is not None and existing.scope != tier:
                     raise ResourcePlanError(
                         f"plan {plan_id} was made for tier {existing.scope!r}, not {tier!r}",
                         "plan_kind_mismatch",
+                    )
+                if trigger == "web_panel" and not all(
+                    existing.metadata.get(key) is True
+                    for key in ("deployment_inventory_complete", "engine_complete")
+                ):
+                    raise ResourcePlanError(
+                        "Run a cleanup plan with complete inventory before applying it.",
+                        "cleanup_inventory_incomplete",
                     )
             target = self.target()
             stored, resumed = self._load_for_execution(plan_id, target)

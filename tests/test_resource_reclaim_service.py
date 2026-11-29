@@ -218,6 +218,16 @@ class TestPlanning(ServiceCase):
 
 
 class TestExecution(ServiceCase):
+    def test_web_cleanup_refuses_partial_inventory_before_beginning_plan(self):
+        provider = FakeProvider()
+        provider.block["deployment_inventory_complete"] = False
+        service = self.service(provider)
+        plan_id = service.plan("safe")["data"]["plan_id"]
+        result = service.cleanup(tier="safe", plan_id=plan_id, confirm=True, trigger="web_panel")
+        self.assertEqual(result["error"]["code"], "cleanup_inventory_incomplete")
+        self.assertEqual(self.store.load(plan_id).state, "planned")
+        self.assertFalse(any(call[0] == "reclaim" for call in provider.calls))
+
     def test_cleanup_refuses_without_confirmation(self):
         payload = self.service(FakeProvider()).cleanup(tier="safe")
         self.assertFalse(payload["ok"])

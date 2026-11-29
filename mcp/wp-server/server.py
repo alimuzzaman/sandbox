@@ -67,10 +67,10 @@ def _resource_contract(payload: dict) -> dict:
     if not math.isfinite(budget) or budget <= 0:
         raise ValueError("resource budget_seconds must be finite and positive")
     adapter = LocalProbeAdapter()
-    # Finish slightly ahead of the remote HTTP client timeout (budget + 5s) so
-    # a timed-out observe probe still delivers its salvaged capacity envelope
-    # instead of dropping the connection.
-    response = adapter._run(payload, min(max(budget + 2, 1), 905))
+    # Leave time to return the envelope before the client times out.
+    # Mutation probes get a longer grace period to finish an active operation.
+    grace = 2 if action == "observe" else 8
+    response = adapter._run(payload, min(max(budget + grace, 1), 900 + grace))
     result = _salvage_payload(response.stdout) if action == "observe" else None
     if result is None:
         for line in reversed((response.stdout or "").splitlines()):

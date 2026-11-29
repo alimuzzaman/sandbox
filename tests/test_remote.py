@@ -699,6 +699,7 @@ class TestRemoteDiagnostics(unittest.TestCase):
         sr.remote_inventory(remote, mode="deep")
         self.assertEqual(urlopen.call_args_list[2].args[0].full_url,
                          "https://control.example.test/inventory?deep=1")
+        self.assertEqual(urlopen.call_args_list[2].args[1], 210)
 
     @patch("sandbox.core._remote._control_primary_open")
     def test_diagnostics_use_authenticated_https_without_ssh(self, urlopen):

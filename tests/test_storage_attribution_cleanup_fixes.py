@@ -68,6 +68,13 @@ class OwnershipProjectionIndexingTests(unittest.TestCase):
             self.assertEqual(by_id[ws2.workspace_id]["active_references"]["leases"], 0)
 
 
+def _probe_definitions(request):
+    definitions, entry_point, _ = _program(request).partition("\ntry:\n    handler = ACTIONS.get(")
+    if not entry_point:
+        raise AssertionError("probe entry point changed")
+    return definitions
+
+
 class ProbeResilienceFixesTests(unittest.TestCase):
     def test_local_probe_timeout_decodes_bytes_stdout_envelope(self):
         envelope = '{"ok": true, "capacity": {"used_bytes": 42}}\n'
@@ -84,16 +91,13 @@ class ProbeResilienceFixesTests(unittest.TestCase):
         self.assertIn("slow scan", result.stderr)
 
     def test_walk_rows_caps_managed_keep_depth_to_two_levels(self):
-        source = _program({
+        source = _probe_definitions({
             "action": "observe",
             "thorough": False,
             "budget_seconds": 5,
             "managed_host": True,
             "remote_name": "local",
         })
-        namespace = {"__name__": "__probe_test__"}
-        exec(compile(source, "<probe-test>", "exec"), namespace)
-        namespace["DIRECTORY_MIN_BYTES"] = 1024 * 1024
         sample = (
             "1\t/home/u/sandbox\n"
             "1\t/home/u/sandbox/deploy-src\n"
@@ -102,9 +106,14 @@ class ProbeResilienceFixesTests(unittest.TestCase):
             "1\t/home/u/sandbox/deploy-src/ws-a/node_modules/pkg\n"
             "2048\t/home/u/sandbox/deploy-src/ws-a/big-dir\n"
         )
-        rows, complete = namespace["walk_rows"](
-            ["printf", sample], 5, 1024, ("/home/u/sandbox",),
+        child = run_test_process(
+            [sys.executable, "-", sample],
+            input="__name__ = '__probe_test__'\n" + source + """
+DIRECTORY_MIN_BYTES = 1024 * 1024
+print(json.dumps(walk_rows(["printf", sys.argv[1]], 5, 1024, ("/home/u/sandbox",))))
+""", capture_output=True, text=True, check=True,
         )
+        rows, complete = json.loads(child.stdout)
         paths = {path for _size, path in rows}
         self.assertTrue(complete)
         self.assertIn("/home/u/sandbox", paths)
@@ -114,13 +123,20 @@ class ProbeResilienceFixesTests(unittest.TestCase):
         self.assertNotIn("/home/u/sandbox/deploy-src/ws-a/node_modules", paths)
         self.assertNotIn("/home/u/sandbox/deploy-src/ws-a/node_modules/pkg", paths)
 
-    def test_materialize_lock_matches_scratch_pattern(self):
-        self.assertTrue(
-            any(
-                pattern.match(".sandbox-materialize-0123456789abcdef.lock")
-                for pattern in reclaim.SCRATCH_PATTERNS
+    def test_materialization_lock_is_never_disposable_even_with_a_saved_plan(self):
+        namespace = {"__name__": "__probe_test__"}
+        exec(compile(_probe_definitions({"action": "observe"}), "<probe-test>", "exec"), namespace)
+        path = namespace["DEPLOY"] / ".sandbox-materialize-0123456789abcdef.lock"
+        self.assertFalse(any(pattern.fullmatch(path.name) for pattern in reclaim.SCRATCH_PATTERNS))
+        with mock.patch.dict(namespace, {"hosted_site_names": lambda: set()}):
+            self.assertEqual(
+                namespace["refuse_target"]("runtime", str(path)),
+                "workspace_materialization_lock",
             )
-        )
+            self.assertEqual(
+                namespace["refuse_target"]("runtime", str(path / "control")),
+                "workspace_materialization_lock",
+            )
 
 
 class RoutineUnitStabilityAndHealingTests(unittest.TestCase):
@@ -144,7 +160,7 @@ class RoutineUnitStabilityAndHealingTests(unittest.TestCase):
             (unit_dir / routine_units.SERVICE).write_text(
                 "[Service]\nExecStart=/nonexistent/releases/dead/sb resources routine --routine-run --json\n"
             )
-            with mock.patch.dict(os.environ, {"HOME": tmp}), \
+            with mock.patch.object(routine_units, "unit_dir", return_value=unit_dir), \
                     mock.patch.object(routine_units.shutil, "which", return_value="/usr/bin/systemctl"), \
                     mock.patch.object(routine_units, "_run", return_value=(0, "ActiveState=failed\nResult=exit-code\n")):
                 health = routine_units.service_health()
@@ -186,16 +202,12 @@ class RoutineUnitStabilityAndHealingTests(unittest.TestCase):
             systemctl.write_text(f"#!/bin/sh\necho \"$@\" >> {log_file}\nexit 0\n")
             systemctl.chmod(0o755)
 
-            env = {
-                **os.environ,
-                "HOME": tmp,
-                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-            }
-            proc = subprocess.run(
+            proc = run_test_process(
                 [sys.executable, "-c", releases.PROGRAM, str(home), "activate", rev,
                  str(unit_dir / "sandbox-mcp-remote.service"),
                  str(home / "runtime" / "owner-origin.json")],
-                env=env, capture_output=True, text=True, check=False,
+                env={"HOME": tmp, "PATH": f"{fake_bin}:/usr/bin:/bin"},
+                capture_output=True, text=True, check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             updated = service_path.read_text()
@@ -311,8 +323,26 @@ class WebCleanupEndpointAndInventoryTests(unittest.TestCase):
 
 
 class HostingDestroySourceCleanupTests(unittest.TestCase):
+    def test_source_lock_opens_with_a_symlinked_home(self):
+        from sandbox.hosting.target_lease import open_source_lock, source_lock_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            alias = root / "home-link"
+            alias.symlink_to(home)
+            initial = source_lock_path(str(home), "site")
+            linked = source_lock_path(str(alias), "site")
+            result = run_test_process(
+                ["sh", "-c", open_source_lock(linked) + " && flock -x -w 1 8"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(Path(initial).samefile(linked))
+
     def _run_teardown(self, *, remove_source: bool, sibling_env: bool = False,
-                      working_dir_label: str = ""):
+                      working_dir_label: str = "", sibling_apply: bool = False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake = root / "bin" / "docker"
@@ -334,6 +364,10 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
             Path(paths["runtime"]).mkdir(parents=True)
             if sibling_env:
                 (Path(paths["project_runtime"]) / "production").mkdir(parents=True)
+            if sibling_apply:
+                fence = root / ".sandbox" / "host-apply-site-production.lease"
+                fence.parent.mkdir()
+                fence.touch()
             Path(paths["source"]).mkdir(parents=True)
             (Path(paths["source"]) / "index.php").write_text("<?php\n")
 
@@ -355,7 +389,7 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
     def test_removes_deploy_src_when_last_environment_and_no_container_uses_it(self):
         result, runtime_exists, source_exists, _ = self._run_teardown(remove_source=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("removed", result.stdout)
+        self.assertIn("source=removed", result.stdout)
         self.assertFalse(runtime_exists)
         self.assertFalse(source_exists)
 
@@ -364,6 +398,15 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
             remove_source=True, sibling_env=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(runtime_exists)
+        self.assertTrue(source_exists)
+
+    def test_preserves_deploy_src_during_a_siblings_first_apply(self):
+        result, runtime_exists, source_exists, _ = self._run_teardown(
+            remove_source=True, sibling_apply=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("source=kept:active_apply", result.stdout)
         self.assertFalse(runtime_exists)
         self.assertTrue(source_exists)
 

@@ -287,6 +287,14 @@ orig_load_host_state = hosting.load_host_state
 
 @mock.patch.object(destroy.remote, "resolve_sandbox_home", lambda entry: "/home/u/sandbox")
 class Execution(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch(
+            "sandbox.hosting.lifetime.client.StoreClient.list",
+            return_value={"records": [], "invalid": []},
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def _run(self, record, ssh_outputs, client, extra_hosts=None,
              project="site", environment="sandbox", record_ssh=False, strict_dispatch=None, **kwargs):
         from sandbox.hosting.recovery.repository import RecoveryRepository
@@ -354,11 +362,12 @@ class Execution(unittest.TestCase):
     def test_removes_remote_then_cloudflare_then_state(self):
         client = FakeClient()
         result, commands, state = self._run(
-            _record(), [self.PROBE, "", "removed\n"], client)
+            _record(), [self.PROBE, "", "source=removed\nremoved\n"], client)
         self.assertEqual(result["state"], "destroyed")
+        self.assertEqual(result["deploy_source_cleanup"], "removed")
         self.assertNotIn("docker compose", commands[2])
         self.assertIn("/home/u/sandbox/runtime/hosts/site/sandbox", commands[2])
-        self.assertIn("[ ! -e /home/u/sandbox/runtime/hosts/site ]", commands[2])
+        self.assertIn("[ -e /home/u/sandbox/runtime/hosts/site ]", commands[2])
         self.assertIn("/home/u/sandbox/deploy-src/hosts/site", commands[2])
         self.assertEqual(client.calls, [("dns", "z1", "rec1"), ("cert", "cert1")])
         self.assertNotIn(KEY, state["hosts"])

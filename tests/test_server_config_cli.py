@@ -92,6 +92,20 @@ class TestServerConfigCLI(unittest.TestCase):
         args = self.parser.parse_args(["herd"])
         self.assertEqual(args.server_type, "herd")
 
+    @patch("sandbox.commands.server.sys.stdout")
+    @patch("sandbox.application.context.get_server_config_service")
+    def test_malformed_machine_policy_refuses_before_service(self, service, stdout):
+        config = {"server_config": {"cache_status_header": "Set-Cookie"}}
+        args = self.parser.parse_args(["config", "apply", "--name", "site-cache", "--stdin", "--json"])
+        with self.assertRaises(SystemExit) as raised:
+            execute_server_config(args, config)
+        self.assertEqual(raised.exception.code, 1)
+        result = json.loads(stdout.write.call_args[0][0])
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["mutated"])
+        self.assertEqual(result["error_code"], "server_config_policy_invalid")
+        service.assert_not_called()
+
     @patch('sandbox.commands.server.sys.stdout')
     def test_json_schema_apply(self, mock_stdout):
         """Test that successful apply returns JSON with ok, mutated, operation, outcome, instance, fragment, fragment_set, phases, transaction_id."""

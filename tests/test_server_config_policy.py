@@ -157,6 +157,7 @@ class ServerConfigPolicyTests(unittest.TestCase):
             "  access_log wp-content/uploads/xspeed-cache.log;\n"
             "}\n",
             server_type="nginx",
+            cache_status_header="X-XSpeed-Cache",
         )
         self.assertEqual(accepted["authority"], "wordpress-cache-v1")
         self.assertTrue(accepted["checks_digest"].startswith("sha256:"))
@@ -191,7 +192,9 @@ class ServerConfigPolicyTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 with self.assertRaises(ValueError):
-                    validate_common_authority(text, server_type="nginx")
+                    validate_common_authority(
+                        text, server_type="nginx", cache_status_header="X-XSpeed-Cache",
+                    )
 
         ols = validate_common_authority(
             "rewrite {\n enable 1\n RewriteCond %{REQUEST_METHOD} ^GET$\n"
@@ -209,6 +212,58 @@ class ServerConfigPolicyTests(unittest.TestCase):
                         "rewrite {\n RewriteRule ^ " + target + " [L]\n}\n",
                         server_type="litespeed",
                     )
+
+    def test_machine_header_policy_defaults_to_refusal_and_normalizes_the_opt_in(self):
+        from sandbox.config.manifest import apply_machine_config
+        from sandbox.config.server_config import ServerConfigPolicyError, machine_cache_status_header
+
+        self.assertIsNone(machine_cache_status_header({}))
+        self.assertNotIn("server_config", apply_machine_config({}))
+        config = {"server_config": {"cache_status_header": "X-Example-Cache"}}
+        self.assertEqual(machine_cache_status_header(config), "x-example-cache")
+        self.assertEqual(
+            apply_machine_config(config)["server_config"]["cache_status_header"],
+            "x-example-cache",
+        )
+        for header in (123, "Set-Cookie", "X-Not-Cache Bypass", "X-" + "a" * 55 + "-Cache"):
+            with self.subTest(header=header):
+                bad = {"server_config": {"cache_status_header": header}}
+                with self.assertRaises(ServerConfigPolicyError):
+                    machine_cache_status_header(bad)
+                self.assertEqual(apply_machine_config(bad)["server_config"], bad["server_config"])
+
+    def test_machine_opt_in_reaches_both_instance_adapters(self):
+        from unittest.mock import patch
+        from sandbox.application.context import get_server_config_service
+        from sandbox.server_config.models import ServerType
+        from tests.server_config_fixtures import FIXED_INCARNATION, fragment
+
+        fragments = {
+            ServerType.NGINX: b"location ^~ /wp-content/cache/ { add_header X-Example-Cache HIT always; }",
+            ServerType.LITESPEED: b"context /wp-content/cache/ { header set X-Example-Cache HIT }",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for server, content in fragments.items():
+                with self.subTest(server=server):
+                    candidate = fragment(server_type=server, content=content)
+                    record = {"instance": "example", "server": server.value,
+                              "instance_incarnation_id": FIXED_INCARNATION}
+                    with patch("sandbox_core.registry_find_instance", return_value=record):
+                        for config in ({}, {"server_config": {"cache_status_header": "X-Other-Cache"}}):
+                            service = get_server_config_service(
+                                config, "example", server_config_root=directory,
+                            )
+                            with self.assertRaisesRegex(ValueError, "authority_header_forbidden"):
+                                service.adapter.policy(candidate, service.instance_authority)
+                        configured = get_server_config_service(
+                            {"server_config": {"cache_status_header": "X-Example-Cache"}},
+                            "example", server_config_root=directory,
+                        )
+                    result = configured.adapter.policy(candidate, configured.instance_authority)
+                    self.assertEqual(result.code, "authority_accepted")
+                    unsafe_value = fragment(server_type=server, content=content.replace(b"HIT", b"$variable"))
+                    with self.assertRaisesRegex(ValueError, "authority_header_forbidden"):
+                        configured.adapter.policy(unsafe_value, configured.instance_authority)
 
     def test_complete_set_conflicts_require_names_and_are_order_canonical(self):
         from sandbox.server_config.policy import validate_set_conflicts

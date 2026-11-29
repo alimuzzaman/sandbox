@@ -1656,12 +1656,10 @@ def cmd_install(cfg, args) -> None:
              f"in sandbox.local.yml under instances.{inst}.app_password)")
 
     # The OpenLiteSpeed image pre-installs the LiteSpeed Cache plugin (LSCWP)
-    # + server-level lscache. That competes with xSpeed, so leaving it active
-    # would pollute any xSpeed cache/benchmark test on a litespeed instance.
-    # Deactivate it (idempotent — no-op if not present).
+    # and enables server-level caching. Disable the plugin so another cache
+    # plugin can be tested in isolation.
     if server == "litespeed":
-        info("litespeed: deactivating LiteSpeed Cache (LSCWP) so it doesn't "
-             "shadow xSpeed's page cache…")
+        info("litespeed: deactivating the bundled LiteSpeed Cache plugin")
         wpcli(["plugin", "deactivate", "litespeed-cache"],
               instance=inst, check=False, capture=True)
 
@@ -2126,7 +2124,7 @@ def cmd_doctor(cfg, args) -> None:
     # GitHub org
     gh_org = (local.get("defaults", {}) or {}).get("github_org", "").strip()
     check("github_org set", bool(gh_org),
-          hint="run `./sb connect gh` to pick your org (WPDevelopers for team members)")
+          hint="run `./sb connect gh` to pick your GitHub organization")
 
     # .env.local exists and is chmod 600
     if SECRETS_ENV.exists():

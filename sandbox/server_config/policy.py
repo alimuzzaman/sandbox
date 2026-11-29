@@ -7,13 +7,14 @@ import hashlib
 import json
 import re
 
+from sandbox.config.server_config import normalize_cache_status_header
 from sandbox.services.redaction import REDACTION_FAILED, redact_text
 
 from .input import MAX_FRAGMENT_BYTES
 
 
 AUTHORITY = "wordpress-cache-v1"
-COMMON_POLICY_REVISION = "wordpress-cache-v1/common/1"
+COMMON_POLICY_REVISION = "wordpress-cache-v1/common/2"
 _NAME = re.compile(r"[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}\Z")
 _SENSITIVE_NAME = re.compile(
     r"(?:authorization|cookie|credential|password|passphrase|secret|token|"
@@ -307,11 +308,14 @@ def _validate_statement_scope(item: _NativeStatement, *, server_type: str) -> No
             raise ValueError("authority_path_forbidden")
 
 
-def validate_common_authority(text: str, *, server_type: str) -> dict[str, str]:
+def validate_common_authority(
+    text: str, *, server_type: str, cache_status_header: str | None = None,
+) -> dict[str, str]:
     if server_type not in {"nginx", "litespeed"}:
         raise ValueError("server_unsupported")
     if not isinstance(text, str):
         raise ValueError("authority_input_invalid")
+    cache_status_header = normalize_cache_status_header(cache_status_header)
     if any(rule.search(text) for rule in _FORBIDDEN_TEXT):
         raise ValueError("authority_forbidden")
     for item in _native_statements(text):
@@ -326,7 +330,7 @@ def validate_common_authority(text: str, *, server_type: str) -> dict[str, str]:
         _validate_statement_scope(item, server_type=server_type)
         if directive == "add_header" and (
             len(statement) not in {3, 4}
-            or statement[1].lower() != "x-xspeed-cache"
+            or statement[1].lower() != cache_status_header
             or re.fullmatch(r"[A-Za-z0-9._-]{1,64}", statement[2]) is None
             or (len(statement) == 4 and statement[3].lower() != "always")
         ):
@@ -335,7 +339,7 @@ def validate_common_authority(text: str, *, server_type: str) -> dict[str, str]:
             if (
                 len(statement) != 4
                 or statement[1].lower() != "set"
-                or statement[2].lower() != "x-xspeed-cache"
+                or statement[2].lower() != cache_status_header
                 or re.fullmatch(r"[A-Za-z0-9._-]{1,64}", statement[3]) is None
             ):
                 raise ValueError("authority_header_forbidden")
@@ -367,7 +371,13 @@ def validate_common_authority(text: str, *, server_type: str) -> dict[str, str]:
         "authority": AUTHORITY,
         "common_policy_revision": COMMON_POLICY_REVISION,
         "checks_digest": _digest(
-            {"schema": 1, "authority": AUTHORITY, "server_type": server_type, "text": text}
+            {
+                "schema": 2,
+                "authority": AUTHORITY,
+                "server_type": server_type,
+                "cache_status_header": cache_status_header,
+                "text": text,
+            }
         ),
     }
 

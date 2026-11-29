@@ -593,8 +593,8 @@ lock; give one of them `"deploySlug"` in its `sandbox.config.json`
 (docs/sandbox-config-reference.md) to publish it to its own tree. To do the same by hand:
 
 ```sh
-./sb remote materialization inspect   xspeed-dev --project-dir . [--operation-id OP]
-./sb remote materialization reconcile xspeed-dev --project-dir . [--operation-id OP]
+./sb remote materialization inspect   team-dev --project-dir . [--operation-id OP]
+./sb remote materialization reconcile team-dev --project-dir . [--operation-id OP]
 ```
 
 `--operation-id` defaults to the one this controller recorded for the project's own

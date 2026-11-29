@@ -45,11 +45,17 @@ class TestNginxAdapter(unittest.TestCase):
             "set $var value;",
             "if (-f wp-content/cache/page) { set $var value; }",
             "rewrite ^/path /wp-content/cache/new last;",
-            "location ^~ wp-content/cache/ { add_header x-xspeed-cache HIT; access_log wp-content/uploads/log; }",
+            "location ^~ wp-content/cache/ { access_log wp-content/uploads/log; }",
         ]
         for config in accepted_configs:
             with self.subTest(config=config):
                 self.assertTrue(self.adapter.validate(config))
+
+    def test_cache_header_requires_machine_opt_in(self):
+        config = "location ^~ wp-content/cache/ { add_header x-xspeed-cache HIT; }"
+        with self.assertRaisesRegex(Exception, "authority_header_forbidden"):
+            self.adapter.validate(config)
+        self.assertTrue(NginxAdapter(cache_status_header="X-XSpeed-Cache").validate(config))
 
     def test_complete_candidate_renderer(self):
         """4. Complete-candidate renderer: Test deterministic ordering and provenance markers."""

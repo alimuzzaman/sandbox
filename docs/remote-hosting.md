@@ -1511,7 +1511,7 @@ For a stack or recorded target, select it by name instead of a project directory
 
 ```bash
 ./sb host login-url --remote myvps --name cfe-expiry-1111 --confirm
-./sb host login-url --remote myvps --target xspeed-hub-cfe-expiry-1111/sandbox --confirm
+./sb host login-url --remote myvps --target demo-hub/sandbox --confirm
 ```
 
 On a joined Tailnet remote the server ran `host stack up` and `host apply`, so the
@@ -1694,7 +1694,7 @@ own project, hostnames, secret names and named loopback ports.
 
 ```yaml
 version: 1
-project: xspeed-hub-{slug}
+project: demo-hub-{slug}
 stack:
   slug: '^[a-z0-9][a-z0-9-]{1,30}$'   # the stack name must fully match
   ports: [mailpit]                     # named ports, allocated per stack
@@ -1711,7 +1711,7 @@ environments:
       require_clean: true
     secrets:
       values: {BRANCH_SLUG: '{slug}', MAILPIT_PORT: '{port:mailpit}'}
-      generated: {PG_PASSWORD: 'XSPEED_HUB_SBX_{SLUG}_PG_PASSWORD'}
+      generated: {PG_PASSWORD: 'DEMO_HUB_SBX_{SLUG}_PG_PASSWORD'}
 ```
 
 A WordPress-only template can declare direct shared stacks on the same remote:
@@ -2140,13 +2140,13 @@ branches. It runs on the remote: a `systemd --user` timer polls every 5 minutes,
 controller has to be online, and GitHub needs no webhook.
 
 ```sh
-sb host follow add --remote xspeed-dev --name dev \
-  --repo setup=OWNER/xspeed-dev-setup@main \
-  --repo hub=WPDevelopers/xspeed-hub@dev \
-  --repo free=WPDevelopers/xspeed@dev --repo pro=WPDevelopers/xspeed-pro@dev \
+sb host follow add --remote team-dev --name dev \
+  --repo setup=OWNER/dev-setup@main \
+  --repo hub=OWNER/demo-hub@dev \
+  --repo free=OWNER/demo-plugin@dev --repo pro=OWNER/demo-plugin-pro@dev \
   --prepare '{repo:setup}/stacks/follow-prepare.sh dev {repo:hub} {repo:free} {repo:pro}' \
   --stack-template '{dir}/worktrees/hub-dev/sandbox.full.hosting.yml' \
-  --ref sandbox-env/dev --owner xspeed-dev --generate
+  --ref sandbox-env/dev --owner team-dev --generate
 sb host follow status  --remote R [--name NAME] [--json]
 sb host follow pause   --remote R --name NAME
 sb host follow resume  --remote R --name NAME
@@ -2228,7 +2228,7 @@ carried. An unknown acceptance is replayed with the identical argv and request i
 **The attempt job** holds the follow's apply lock, checks that it is the recorded
 attempt and the clones are still at its heads, runs the prepare step, then runs `host
 stack up` in its own job context, the same code a dispatched `host stack up` runs:
-`--plan` first (an apex hostname, meaning a registrable domain such as `xspeedcdn.com`
+`--plan` first (an apex hostname, meaning a registrable domain such as `example.com`
 or `example.co.uk`, refuses the attempt with `follow_apex_hostname_refused`), then
 `--confirm`, whose apply is the nested job a person's would be. Before the prepare step,
 after it and again right before `--confirm`, the attempt re-reads its target. If the

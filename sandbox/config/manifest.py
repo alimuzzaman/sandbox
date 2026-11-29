@@ -17,6 +17,7 @@ from .hosting_images import (
 from .php_extensions import normalize_php_extensions
 from .runtime import normalize_runtime_policy
 from .secrets import normalize_secret_config
+from .server_config import ServerConfigPolicyError, machine_cache_status_header
 from .storage_monitor import StorageMonitorConfigError, normalize_storage_monitor
 from .wordpress_runtime import normalize_wordpress_runtime
 
@@ -72,6 +73,8 @@ MACHINE_CONFIG_PROVIDERS = (
      "sandbox.config.job_scheduler", 30),
     ("controller.local_runtime", machine_local_runtime,
      "sandbox.config.local_runtime", 40),
+    ("server_config.cache_status_header", machine_cache_status_header,
+     "sandbox.config.server_config", 50),
 )
 
 
@@ -165,6 +168,15 @@ def apply_machine_config(result: dict) -> dict:
             controller = dict(resolved["controller"] or {})
             controller["local_runtime"] = mode
             resolved["controller"] = controller
+        elif key == "server_config.cache_status_header":
+            if "server_config" not in resolved:
+                continue
+            try:
+                header = provider(resolved)
+            except ServerConfigPolicyError:
+                # Server config commands report this without blocking other consumers.
+                continue
+            resolved["server_config"] = {**resolved["server_config"], "cache_status_header": header}
         else:
             resolved[key] = provider(resolved)
     return resolved

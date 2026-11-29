@@ -13,7 +13,7 @@ The token is a secret held by the Sandbox secrets broker:
 
 - It is stored as one key in a broker source, by default the `personal` source
   (`~/.zshrc.secrets`, or `$SANDBOX_SECRETS_FILE`), under
-  `SANDBOX_NOTES_TOKEN_<REMOTE>` (for `xspeed-dev`: `SANDBOX_NOTES_TOKEN_XSPEED_DEV`).
+  `SANDBOX_NOTES_TOKEN_<REMOTE>`.
 - Every command runs the HTTP calls in a broker child process
   (`sandbox/notes/child.py`, the `sandbox-notes-mcp` use profile). The token
   is in that child's environment only. The broker redacts it from the child's
@@ -26,14 +26,14 @@ The token is a secret held by the Sandbox secrets broker:
 ## First-time setup (the owner runs this once per machine)
 
 ```sh
-./sb notes login --remote xspeed-dev --url https://notes.xspeedcdn.online
+./sb notes login --remote team-dev --url https://notes.example.com
 ```
 
 `login` works only from a machine on the tailnet, because it relies on the
 service's tailnet trust: opening the dashboard there signs you in with no
 password. It then:
 
-1. records `xspeed-dev -> https://notes.xspeedcdn.online` in
+1. records `team-dev -> https://notes.example.com` in
    `$SANDBOX_HOME/sandbox.local.yml` (and makes it the default remote if none is set);
 2. reads the dashboard's CSRF field, revokes every live token named
    `sb-notes-<host>` (`--name` picks another name), and creates a new one
@@ -58,32 +58,32 @@ need not be a registered `sb remote`.
 ```yaml
 # $SANDBOX_HOME/sandbox.local.yml (no secrets here)
 notes:
-  default_remote: xspeed-dev
+  default_remote: team-dev
   services:
-    xspeed-dev:
-      url: https://notes.xspeedcdn.online
-      # token: {source: personal, key: SANDBOX_NOTES_TOKEN_XSPEED_DEV}   # the default
+    team-dev:
+      url: https://notes.example.com
+      # token: {source: personal, key: SANDBOX_NOTES_TOKEN_TEAM_DEV}   # the default
 ```
 
 `sb notes config` shows the resolved service and token location.
 `sb notes config --remote R --url U [--default]` records a service without minting
 a token.
 
-### On xspeed-dev itself (jobs and remote shells)
+### On the server (jobs and remote shells)
 
 Commands that run on the server (a durable job, `sb host exec`, an SSH shell)
 use the server's own broker and config. Give the server its own token once,
 in either of two ways:
 
 - If the server can reach the service over the tailnet listener, run
-  `./sb notes login --remote xspeed-dev --url https://notes.xspeedcdn.online`
+  `./sb notes login --remote team-dev --url https://notes.example.com`
   on the server. That mints a separate token named `sb-notes-<server host>`.
 - Otherwise copy the controller's token over SSH stdin and record the service:
 
   ```sh
-  ./sb secrets copy --source personal --key SANDBOX_NOTES_TOKEN_XSPEED_DEV --remote xspeed-dev
+  ./sb secrets copy --source personal --key SANDBOX_NOTES_TOKEN_TEAM_DEV --remote team-dev
   # then, on the server:
-  ./sb notes config --remote xspeed-dev --url https://notes.xspeedcdn.online --default
+  ./sb notes config --remote team-dev --url https://notes.example.com --default
   ```
 
 ## `sb notes`

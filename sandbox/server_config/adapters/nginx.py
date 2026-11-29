@@ -58,8 +58,11 @@ class NginxAdapter:
     Runtime methods delegate to an injected gateway for container operations.
     """
 
-    def __init__(self, gateway: Any = None) -> None:
+    def __init__(
+        self, gateway: Any = None, *, cache_status_header: str | None = None,
+    ) -> None:
         self.gateway = gateway
+        self.cache_status_header = cache_status_header
 
     @property
     def descriptor(self) -> AdapterDescriptor:
@@ -189,7 +192,9 @@ class NginxAdapter:
         if isinstance(config, (str, bytes)):
             config_text = config.decode("utf-8") if isinstance(config, bytes) else config
             try:
-                validate_common_authority(config_text, server_type="nginx")
+                validate_common_authority(
+                    config_text, server_type="nginx", cache_status_header=self.cache_status_header,
+                )
                 statements = self.tokenize(config_text)
                 locations: set[str] = set()
                 for stmt in statements:
@@ -220,7 +225,9 @@ class NginxAdapter:
         except UnicodeDecodeError:
             raise ValueError("policy_rejected")
         # Authority refusals carry a closed code the service passes through.
-        validate_common_authority(text, server_type="nginx")
+        validate_common_authority(
+            text, server_type="nginx", cache_status_header=self.cache_status_header,
+        )
         try:
             self.validate(text)
         except Exception:

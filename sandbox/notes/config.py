@@ -1,11 +1,11 @@
 """The ``notes`` block of the machine config: which Agent Notes service a remote name means.
 
     notes:
-      default_remote: xspeed-dev
+      default_remote: team-dev
       services:
-        xspeed-dev:
-          url: https://notes.xspeedcdn.online
-          token: {source: personal, key: SANDBOX_NOTES_TOKEN_XSPEED_DEV}   # optional
+        team-dev:
+          url: https://notes.example.com
+          token: {source: personal, key: SANDBOX_NOTES_TOKEN_TEAM_DEV}   # optional
 
 The block holds no secret. ``token`` names where the secrets broker keeps the
 bearer token; it defaults to the ``personal`` source and a key derived from

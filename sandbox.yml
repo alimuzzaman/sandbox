@@ -42,7 +42,7 @@ runtime:
   #   nginx     (default) — wordpress:*-fpm + nginx sidecar
   #   apache    — wordpress:latest, Apache + mod_php, .htaccess
   #   litespeed — OpenLiteSpeed (lsphp); pre-installed LiteSpeed Cache is
-  #               auto-deactivated on install so it can't shadow xSpeed
+  #               auto-deactivated on install to keep cache tests isolated
   server: nginx
 
   admin:

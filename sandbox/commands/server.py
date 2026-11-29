@@ -214,6 +214,22 @@ def _handle_config(cfg: Any, args: argparse.Namespace) -> None:
             })
         return
 
+    from sandbox.config.server_config import ServerConfigPolicyError, machine_cache_status_header
+
+    try:
+        machine_cache_status_header(cfg)
+    except ServerConfigPolicyError as exc:
+        if use_json:
+            _render_json({
+                "ok": False,
+                "mutated": False,
+                "error_code": "server_config_policy_invalid",
+                "hint": str(exc),
+            })
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+
     if action == "apply":
         _config_apply(cfg, args, use_json)
     elif action == "list":

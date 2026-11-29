@@ -1787,6 +1787,25 @@ mounts, or shared host infrastructure.
 - `sb server config revert <NAME> [--json]`
   Reverts and removes the named fragment, validates the remaining configuration, and reloads the server.
 
+### Cache status header
+
+Sandbox refuses response-header directives by default. To allow a cache status
+header, set one name in the operator's `$SANDBOX_HOME/sandbox.local.yml` on the
+machine that runs the instance:
+
+```yaml
+server_config:
+  cache_status_header: X-Example-Cache
+```
+
+The name must be an ASCII `X-<name>-Cache` header, up to 62 characters.
+Sandbox matches it without regard to case. The existing context, directive
+and value checks still apply to nginx `add_header` and OpenLiteSpeed
+`header set`. Project configuration cannot grant this permission. Until the
+header is set, new or changed fragments that use it are refused. Existing
+active fragments keep working. A malformed machine setting refuses server
+config commands with `server_config_policy_invalid`.
+
 ### Bounds and input validation
 
 - **Size bounds**: 1 to 262,144 bytes (256 KB). Empty input and oversized files are refused.

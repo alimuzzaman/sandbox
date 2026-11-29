@@ -70,8 +70,11 @@ class OpenLiteSpeedAdapter:
     Runtime methods delegate to an injected gateway for container operations.
     """
 
-    def __init__(self, gateway: Any = None) -> None:
+    def __init__(
+        self, gateway: Any = None, *, cache_status_header: str | None = None,
+    ) -> None:
         self.gateway = gateway
+        self.cache_status_header = cache_status_header
 
     @property
     def descriptor(self) -> AdapterDescriptor:
@@ -215,7 +218,9 @@ class OpenLiteSpeedAdapter:
                 text = config.decode("utf-8")
             else:
                 text = config
-            validate_common_authority(text, server_type="litespeed")
+            validate_common_authority(
+                text, server_type="litespeed", cache_status_header=self.cache_status_header,
+            )
             return True
         return self.validate_generation(config, *args, **kwargs)
 
@@ -237,7 +242,9 @@ class OpenLiteSpeedAdapter:
         except UnicodeDecodeError:
             raise ValueError("policy_rejected")
         # Authority refusals carry a closed code the service passes through.
-        validate_common_authority(text, server_type="litespeed")
+        validate_common_authority(
+            text, server_type="litespeed", cache_status_header=self.cache_status_header,
+        )
         try:
             self.validate(content_bytes)
         except Exception:

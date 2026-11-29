@@ -211,17 +211,8 @@ def _connect_github(cfg, non_interactive: bool = False) -> None:
     if gh_user:
         ok(f"`gh` CLI authenticated as: {gh_user}")
 
-    # Build a numbered menu when we have anything to suggest. Otherwise
-    # fall back to a free-form prompt. The current value (if any) is
-    # always offered as one of the choices, never silently re-confirmed —
-    # so a wrong saved value (a common state for new WPDev hires whose
-    # gh login is their personal handle) can't shadow the right answer.
-    choices: list[str] = []
-    if "WPDevelopers" in orgs:
-        choices.append("WPDevelopers")
-    for o in orgs:
-        if o not in choices:
-            choices.append(o)
+    # Offer the saved value alongside the authenticated account's orgs.
+    choices = list(dict.fromkeys(orgs))
     if gh_user and gh_user not in choices:
         choices.append(gh_user)
     if cur and cur not in choices:
@@ -232,8 +223,7 @@ def _connect_github(cfg, non_interactive: bool = False) -> None:
         print()
         print("  Pick a GitHub org/user (default repo resolution falls back here):")
         for i, c in enumerate(choices, 1):
-            marker = "  (current)" if c == cur else ("  (recommended for WPDev team)"
-                                                    if c == "WPDevelopers" else "")
+            marker = "  (current)" if c == cur else ""
             print(f"    {i})  {c}{marker}")
         print(f"    {len(choices)+1})  other (type a value)")
         try:

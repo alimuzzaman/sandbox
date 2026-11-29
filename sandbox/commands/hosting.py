@@ -5658,12 +5658,15 @@ def _cmd_host_login_link(validated: dict, entry: dict, args) -> None:
 
 
 def _ensure_host_source(entry: dict, home: str, project: str) -> str:
-    """Create a remote Git worktree for a hosted Compose project, not a WP plugin."""
+    """Prepare the deployment checkout while holding its source lock."""
+    from sandbox.hosting.target_lease import open_source_lock, source_lock_path
+
     target = f"{home}/deploy-src/hosts/{project}"
-    # Login shells may use umask 002; the owner publication guard
-    # (server_cli_target.push_commits) refuses a group-writable destination.
+    # The deployment destination must satisfy the owner publication permissions.
     command = (
-        f"umask 022; mkdir -p {shlex.quote(target)}; cd {shlex.quote(target)}; "
+        f"set -e; umask 022; {open_source_lock(source_lock_path(home, project))} || exit 1; "
+        f"flock -x -w 30 8; mkdir -p -- {shlex.quote(target)}; "
+        f"cd {shlex.quote(target)}; "
         "if [ ! -d .git ]; then git init -q; git config receive.denyCurrentBranch updateInstead; fi"
     )
     _remote_checked(entry, command, timeout=60)
@@ -6598,6 +6601,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     attempt.checkpoint('source', 'source_publish')
     reservation = _prepare_host_apply(entry, home, validated)
     try:
+        # Publish only after the rollback reservation is visible to guarded source cleanup.
         target = _ensure_host_source(entry, home, validated["project"])
     except Exception:
         try:

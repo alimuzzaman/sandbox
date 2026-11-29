@@ -75,6 +75,19 @@ def lease_path(home: str, project: str, environment: str) -> str:
     return f"{home}/.sandbox/host-apply-{project}-{environment}.lease"
 
 
+def source_lock_path(home: str, project: str) -> str:
+    return f"{home}/.sandbox/host-source-{project}.lock"
+
+
+def open_source_lock(path: str) -> str:
+    """Open the same persistent flock anchor for source preparation and removal."""
+    parent = shlex.quote(str(Path(path).parent))
+    lock = shlex.quote(path)
+    return (f"mkdir -p -- {parent} && "
+            f"[ -d {parent} ] && [ ! -L {parent} ] && "
+            f"[ ! -L {lock} ] && exec 8>>{lock}")
+
+
 def command(path: str, token: str, owner: str, action: str) -> str:
     return (f"sh -c {shlex.quote(SCRIPT)} sandbox-lease {shlex.quote(path)} "
             f"{token} {owner} {action}")

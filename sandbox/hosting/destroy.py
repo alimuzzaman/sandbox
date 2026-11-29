@@ -54,9 +54,12 @@ def compose_name(project: str, environment: str) -> str:
 
 
 def _paths(home: str, project: str, environment: str) -> dict:
+    from sandbox.hosting.target_lease import source_lock_path
+
     return {"runtime": f"{home}/runtime/hosts/{project}/{environment}",
             "project_runtime": f"{home}/runtime/hosts/{project}",
-            "source": f"{home}/deploy-src/hosts/{project}"}
+            "source": f"{home}/deploy-src/hosts/{project}",
+            "source_lock": source_lock_path(home, project)}
 
 
 def _cert_dirs(name: str, front_door: str) -> list[str]:
@@ -317,7 +320,7 @@ def plan(state: dict, entry: dict, remote_name: str, project: str, environment: 
     return res
 
 
-def _remote_teardown_command(name: str, paths: dict) -> str:
+def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = False) -> str:
     """Remove the stack and directories; exit non-zero unless all of it is gone.
 
     Images are removed by this project's own tags (``<project>-<service>``) and
@@ -326,6 +329,11 @@ def _remote_teardown_command(name: str, paths: dict) -> str:
     selected by the project label, never through ``docker compose down``, which
     would read whatever Compose file sits in the login directory and could
     remove an explicitly named volume belonging to something else.
+
+    When ``remove_source`` is true (no other environment of the project is
+    recorded), ``deploy-src/hosts/<project>`` is also removed only after
+    verifying on the remote host that ``runtime/hosts/<project>`` is empty/gone
+    and no remaining container has a Compose working dir inside that source dir.
     """
     label = shlex.quote(f"label=com.docker.compose.project={name}")
     tags, own = _image_tag_filter(name)
@@ -336,6 +344,46 @@ def _remote_teardown_command(name: str, paths: dict) -> str:
     side = shlex.quote("label=com.docker.compose.project=sandbox-hostside-"
                        + name.removeprefix("sandbox-host-"))
     side_net = shlex.quote(f"label=sandbox.hostside={name}")
+    source_cleanup = "echo source=kept:shared_or_unverified; "
+    if remove_source and paths.get("source_lock"):
+        from sandbox.hosting.target_lease import open_source_lock
+
+        source = paths["source"]
+        src = shlex.quote(source)
+        proj_rt = shlex.quote(paths["project_runtime"])
+        guard_root = paths["source_lock"].rsplit("/", 1)[0]
+        project = source.rsplit("/", 1)[1]
+        environment = paths["runtime"].rsplit("/", 1)[1]
+        lease_prefix = shlex.quote(f"{guard_root}/host-apply-{project}-")
+        own_lease = shlex.quote(f"{guard_root}/host-apply-{project}-{environment}.lease")
+        mount_template = shlex.quote('{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}')
+        source_cleanup = (
+            f"( if ! {{ {open_source_lock(paths['source_lock'])}; }} || ! flock -x -w 5 8; then "
+            "echo source=kept:lock_unavailable; exit 0; fi; "
+            f"if [ -e {proj_rt} ] || [ -L {proj_rt} ]; then echo source=kept:other_runtime; exit 0; fi; "
+            f"if [ ! -e {src} ] && [ ! -L {src} ]; then echo source=absent; exit 0; fi; "
+            f'if [ ! -d {src} ] || [ -L {src} ] || [ "$(readlink -f -- {src})" != {src} ]; then '
+            "echo source=kept:unsafe_path; exit 0; fi; "
+            "mounted=$(findmnt -rn --raw -o TARGET) || exit 3; "
+            f"nested=$(printf '%s\\n' \"$mounted\" | awk -v s={src} "
+            "'$0 == s || index($0, s \"/\") == 1') || exit 3; "
+            'if [ -n "$nested" ]; then echo source=kept:mount; exit 0; fi; '
+            f"for claim in {lease_prefix}*.lease {lease_prefix}*.rollback.reserve; do "
+            f'if [ "$claim" != {own_lease} ] && {{ [ -e "$claim" ] || [ -L "$claim" ]; }}; then '
+            "echo source=kept:active_apply; exit 0; fi; done; "
+            "w=$(docker ps -a --format '{{.Label \"com.docker.compose.project.working_dir\"}}') || exit 3; "
+            "ids=$(docker ps -aq) || exit 3; mounts=''; "
+            f'if [ -n "$ids" ]; then mounts=$(docker inspect --type container --format {mount_template} $ids) || exit 3; fi; '
+            f"in_use=$(printf '%s\\n' \"$w\" | awk -v s={src} "
+            "'$0 == s || index($0, s \"/\") == 1') || exit 3; "
+            f"bound=$(printf '%s\\n' \"$mounts\" | awk -v s={src} "
+            "'$0 != \"\" && ($0 == s || $0 == \"/\" || index($0, s \"/\") == 1 "
+            "|| index(s, $0 \"/\") == 1)') || exit 3; "
+            'if [ -n "$in_use$bound" ]; then echo source=kept:container; exit 0; fi; '
+            f"(rm -rf --one-file-system -- {src} 2>/dev/null || "
+            f"sudo -n rm -rf --one-file-system -- {src}) || exit 6; "
+            f"[ ! -e {src} ] && [ ! -L {src} ] || exit 6; echo source=removed ) || exit $?; "
+        )
     return (
         "set -u; docker info >/dev/null 2>&1 || exit 3; "
         f"docker ps -aq --filter {side} | xargs -r docker rm -f -v >/dev/null || exit 4; "
@@ -348,12 +396,36 @@ def _remote_teardown_command(name: str, paths: dict) -> str:
         f"rm -rf {quoted} || exit 6; "
         f"rmdir {shlex.quote(paths['project_runtime'])} 2>/dev/null || true; "
         f"for path in {quoted}; do [ ! -e \"$path\" ] || exit 6; done; "
+        f"{source_cleanup}"
         f"c=$(docker ps -aq --filter {label}; docker ps -aq --filter {side}) || exit 3; "
         f"v=$(docker volume ls -q --filter {label}) || exit 3; "
         f"n=$(docker network ls -q --filter {label}) || exit 3; "
         f"t=$({tags}) || exit 3; "
         f"i=$(printf '%s\\n' \"$t\" | grep -E {own} || true); "
         "[ -z \"$c$v$n$i\" ] || exit 7; echo removed"
+    )
+
+
+def _other_lifetime_source_owner(entry, project: str, name: str) -> bool:
+    from sandbox.hosting.lifetime.client import LifetimeRefusal, StoreClient, ssh_runner
+
+    try:
+        listing = StoreClient(ssh_runner(entry), None).list()
+    except LifetimeRefusal:
+        return True
+    records = listing.get("records")
+    invalid = listing.get("invalid")
+    if not isinstance(records, list) or not isinstance(invalid, list):
+        return True
+    prefix = f"sandbox-host-{project}-"
+    return any(
+        not isinstance(row, dict)
+        or (row.get("project") == project and row.get("compose_project") != name
+            and row.get("state") != "reaped")
+        for row in records
+    ) or any(
+        not isinstance(row, dict) or str(row.get("compose_project") or "").startswith(prefix)
+        for row in invalid
     )
 
 
@@ -605,10 +677,24 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
             repository._write(state)
         paths = _paths(remote.resolve_sandbox_home(entry), project, environment)
         _remove_edge(entry, name, found["front_door"], bool(found["remote"]["route"]))
-        result = remote.ssh_run(entry, _remote_teardown_command(name, paths), timeout=600)
-        if result.returncode != 0 or "removed" not in result.stdout.split():
+        remove_source = not found["other_environments"] and not _other_lifetime_source_owner(
+            entry, project, name,
+        )
+        result = remote.ssh_run(
+            entry, _remote_teardown_command(name, paths, remove_source=remove_source), timeout=600,
+        )
+        output = (result.stdout or "").split()
+        if result.returncode != 0 or "removed" not in output:
             raise DestroyError(f"remote teardown incomplete (exit {result.returncode}); state kept",
                                "remote_teardown_incomplete")
+        found["deploy_source_cleanup"] = next(
+            (line.removeprefix("source=") for line in output if line in {
+                "source=removed", "source=absent", "source=kept:shared_or_unverified",
+                "source=kept:lock_unavailable", "source=kept:other_runtime", "source=kept:unsafe_path",
+                "source=kept:active_apply", "source=kept:container", "source=kept:mount",
+            }),
+            "unknown",
+        )
         client = None
         if found["_records"] or found["origin_certificate"]:
             client = (client_factory or cloudflare.Client)()
@@ -701,8 +787,11 @@ def render(result: dict, *, confirmed: bool) -> str:
                  f"certificates {'present' if r['certs'] else 'absent'}")
     lines.append(f"  runtime dir {r['runtime_kb']} KB (generated secrets live here)")
     if r.get("source_kb"):
-        lines.append(f"  deploy source {r['source_kb']} KB kept (shared by the project's "
-                     "environments; remove it by hand once none is left)")
+        if result["other_environments"]:
+            lines.append(f"  deploy source {r['source_kb']} KB kept (shared with "
+                         + ", ".join(result["other_environments"]) + ")")
+        else:
+            lines.append(f"  deploy source {r['source_kb']} KB (removed if no other stack uses it)")
     retained_rows = result.get("shared_coverage_retained")
     if not isinstance(retained_rows, list):
         retained_rows = result.get("shared_coverage_rows") or []

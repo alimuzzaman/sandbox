@@ -46,7 +46,7 @@ def guarded_destroy_case(method):
     return wrapped
 
 
-def destroy_dispatch(project, environment, probe, store=None, events=None, *, fail_teardown=False, on_edge=None):
+def destroy_dispatch(project, environment, probe, store=None, events=None, *, fail_teardown=False, on_edge=None, remove_source=True):
     """Match commands generated for exactly one fixture target; never execute them."""
     name = destroy.compose_name(project, environment)
     # Execution class patches resolve_sandbox_home to this fixed synthetic path.
@@ -55,7 +55,7 @@ def destroy_dispatch(project, environment, probe, store=None, events=None, *, fa
     route = destroy._route_file(name, "nginx")
     certs = destroy._cert_dirs(name, "nginx")
     expected_probe = destroy._probe_command(name, paths, route, certs)
-    expected_teardown = destroy._remote_teardown_command(name, paths)
+    expected_teardown = destroy._remote_teardown_command(name, paths, remove_source=remove_source)
     capture = []
     def capture_command(entry, command, timeout=30):
         capture.append(command)
@@ -287,6 +287,14 @@ orig_load_host_state = hosting.load_host_state
 
 @mock.patch.object(destroy.remote, "resolve_sandbox_home", lambda entry: "/home/u/sandbox")
 class Execution(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch(
+            "sandbox.hosting.lifetime.client.StoreClient.list",
+            return_value={"records": [], "invalid": []},
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def _run(self, record, ssh_outputs, client, extra_hosts=None,
              project="site", environment="sandbox", record_ssh=False, strict_dispatch=None, **kwargs):
         from sandbox.hosting.recovery.repository import RecoveryRepository
@@ -354,11 +362,13 @@ class Execution(unittest.TestCase):
     def test_removes_remote_then_cloudflare_then_state(self):
         client = FakeClient()
         result, commands, state = self._run(
-            _record(), [self.PROBE, "", "removed\n"], client)
+            _record(), [self.PROBE, "", "source=removed\nremoved\n"], client)
         self.assertEqual(result["state"], "destroyed")
+        self.assertEqual(result["deploy_source_cleanup"], "removed")
         self.assertNotIn("docker compose", commands[2])
-        self.assertNotIn("deploy-src", commands[2])
         self.assertIn("/home/u/sandbox/runtime/hosts/site/sandbox", commands[2])
+        self.assertIn("[ -e /home/u/sandbox/runtime/hosts/site ]", commands[2])
+        self.assertIn("/home/u/sandbox/deploy-src/hosts/site", commands[2])
         self.assertEqual(client.calls, [("dns", "z1", "rec1"), ("cert", "cert1")])
         self.assertNotIn(KEY, state["hosts"])
         self.assertIn("r1/keep/sandbox", state["hosts"])

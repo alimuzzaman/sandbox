@@ -1610,6 +1610,13 @@ project checkout needed:
 ./sb host destroy --remote myvps --target my-site/sandbox --confirm
 ```
 
+After the last environment is removed, destroy checks the remote lifetime records,
+the project runtime path, and running and stopped containers before deleting
+`deploy-src/hosts/<project>`. Apply reserves rollback space before preparing the
+source under the same project lock. A sibling apply lease, rollback reservation,
+bind mount, or mount inside the source tree also keeps the source. JSON output reports the
+outcome in `deploy_source_cleanup`.
+
 It supports targets on the nginx front door; a Caddy target refuses with
 `front_door_capability_unavailable`. It removes the Compose stack's containers,
 volumes and networks, the images built for it (by its own `<project>-<service>`
@@ -1617,11 +1624,8 @@ tags, never forced, so a shared image survives), the edge route and its
 certificates (including a Certbot lineage), the remote runtime
 directory (where generated passwords live), the Cloudflare DNS records Sandbox
 created (a record that existed before is restored to its captured value instead),
-the Origin CA certificate, and finally the local state entry. The project's deploy
-source is shared by its environments and a first apply of another environment
-could be writing it, so destroy never removes it; delete
-`<home>/deploy-src/hosts/<project>` by hand once no environment of the project is
-left. A server CLI owner apply publishes source only into a deploy-source
+the Origin CA certificate, and finally the local state entry. A server CLI owner
+apply publishes source only into a deploy-source
 directory owned by the owner with no group or other write; anything else refuses
 with `server_cli_owner_target_unavailable: owner source destination is unsafe`.
 Sandbox creates it under `umask 022`; a directory made earlier by an SSH login with

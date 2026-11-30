@@ -856,7 +856,8 @@ def _require_local_docker_runtime() -> None:
 
 def compose(*args: str, instance: str,
             check: bool = True, capture: bool = False,
-            timeout: float | None = None, stdin=None, stdout=None, runner=None):
+            timeout: float | None = None, stdin=None, stdout=None, runner=None,
+            files: tuple = ()):
     """Run `docker compose` against one instance's stack.
 
     Uses the per-instance project name (-p sandbox-<instance>) and
@@ -866,6 +867,7 @@ def compose(*args: str, instance: str,
     ``runner`` (a ``BoundedProcessRunner.run``) replaces the buffered run for
     callers that need bounded streams and a timeout result with partial
     output; it is called as ``runner(argv, cwd=ROOT, timeout=timeout)``.
+    ``files`` are extra Compose files after the instance's own.
     """
     _require_local_docker_runtime()
     if shutil.which("docker") is None:
@@ -902,8 +904,9 @@ def compose(*args: str, instance: str,
     ranges = range_runtime.default_runtime(compose_config=_compose_config,
                                            workspace_of=_range_workspace)
     if ranges is None:
-        return invoke([*_compose_base(instance), "--project-directory", str(ROOT), *args],
-                      **run_kwargs)
+        return invoke([*_compose_base(instance),
+                       *[item for path in files for item in ("-f", str(path))],
+                       "--project-directory", str(ROOT), *args], **run_kwargs)
     removes = args[:1] == ("down",) and ("-v" in args or "--volumes" in args)
     creates = args[:1] in _RANGE_CREATES
     # Only creators and a volume-removing down take the lock, so a long
@@ -919,7 +922,8 @@ def compose(*args: str, instance: str,
                     die(refusal)
                 return subprocess.CompletedProcess(list(args), 1, stdout="", stderr=refusal)
         result = invoke(
-            [*_compose_base(instance), *ranges.compose_args(instance),
+            [*_compose_base(instance), *[item for path in files for item in ("-f", str(path))],
+             *ranges.compose_args(instance),
              # Resolve the compose file's relative paths (./config, ./runtime)
              # against the sandbox ROOT, not the compose file's own dir
              # (runtime/compose/). Without this, `./config/x` would resolve to
@@ -941,30 +945,69 @@ def compose(*args: str, instance: str,
 EXEC_LABEL_JOB = "sandbox.job"
 EXEC_LABEL_BINDING = "sandbox.job.binding"
 _EXEC_BINDING = re.compile(r"[0-9a-f]{32}")
+_EXEC_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+# Docker keeps at most this much of a one-off container's log on disk.
+EXEC_LOG_OPTIONS = {"max-size": "1m", "max-file": "1"}
 
 
-def exec_docker(endpoint: str | None, *args: str, timeout: float = 15.0,
+class ExecDaemonUnsupported(ValueError):
+    """The Docker engine is not a local unix socket (wordpress_exec_daemon_unsupported)."""
+
+
+def _exec_selector_environment(binding: dict) -> dict | None:
+    """The process environment that selects exactly the recorded engine, or None."""
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in {"DOCKER_HOST", "DOCKER_CONTEXT"}}
+    if binding.get("docker_host"):
+        environment["DOCKER_HOST"] = binding["docker_host"]
+    elif binding.get("docker_context"):
+        environment["DOCKER_CONTEXT"] = binding["docker_context"]
+    else:
+        return None
+    return environment
+
+
+def _socket_identity(path: str) -> str | None:
+    """The socket file's device, inode and change time.
+
+    Linux reuses a freed inode number at once, so a socket recreated at the
+    same path can keep it; its change time still differs.
+    """
+    import stat as stat_module
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}"
+            if stat_module.S_ISSOCK(info.st_mode) else None)
+
+
+def exec_docker(binding: dict, *args: str, timeout: float = 15.0,
                 cancellation=None, max_output: int = 65_536):
-    """One bounded docker CLI call against an explicit daemon endpoint.
+    """One bounded docker CLI call against the engine a job recorded.
 
-    The endpoint replaces any ambient DOCKER_HOST or DOCKER_CONTEXT, so every
-    exec cleanup or proof acts on the daemon its job recorded; None keeps the
-    ambient selection (to resolve it in the first place). Returns None
-    when the Docker CLI is missing; refuses on a remote-only controller like
-    every other local engine call.
+    The recorded ``DOCKER_HOST`` or context is passed through unchanged, and
+    the unix socket it names must still be the recorded inode, else the call
+    is not made. Returns None when the Docker CLI is missing or the socket
+    changed; refuses on a remote-only controller like every other local
+    engine call.
     """
     _require_local_docker_runtime()
-    if shutil.which("docker") is None:
+    environment = _exec_selector_environment(binding)
+    if (shutil.which("docker") is None or environment is None
+            or _socket_identity(str(binding.get("socket"))) != binding.get("socket_id")):
         return None
     from sandbox.services import BoundedProcessRunner
-    environment = None
-    if endpoint:
-        environment = {key: value for key, value in os.environ.items()
-                       if key not in {"DOCKER_HOST", "DOCKER_CONTEXT"}}
-        environment["DOCKER_HOST"] = endpoint
     return BoundedProcessRunner(max_output=max_output).run(
         ["docker", *args], cwd=str(ROOT), env=environment, timeout=timeout,
         cancellation=cancellation, start_new_session=False)
+
+
+def exec_environment(binding: dict) -> dict | None:
+    """The environment for Compose calls on the recorded engine; None if its socket changed."""
+    if _socket_identity(str(binding.get("socket"))) != binding.get("socket_id"):
+        return None
+    return _exec_selector_environment(binding)
 
 
 def _exec_ok(result) -> bool:
@@ -972,71 +1015,181 @@ def _exec_ok(result) -> bool:
             and result.termination_reason is None)
 
 
+def _ambient_run(*args: str, timeout: float = 15.0):
+    from sandbox.services import BoundedProcessRunner
+    return BoundedProcessRunner(max_output=65_536).run(
+        ["docker", *args], cwd=str(ROOT), timeout=timeout, start_new_session=False)
+
+
 def exec_daemon_identity() -> dict | None:
-    """``{"endpoint", "daemon_id"}`` of the daemon this process's docker uses."""
-    endpoint = os.environ.get("DOCKER_HOST")
-    if not endpoint:
-        context = exec_docker(None, "context", "inspect", "--format",
-                              "{{.Endpoints.docker.Host}}")
-        endpoint = context.stdout.strip() if _exec_ok(context) else None
-    if not endpoint or len(endpoint) > 1024:
+    """The engine this process's docker selects, pinned for a WordPress exec job.
+
+    Only a local unix socket is supported: ``DOCKER_HOST=unix://...`` or a
+    context whose endpoint is ``unix://`` and that carries no TLS material.
+    Anything else raises ``ExecDaemonUnsupported``. Returns None when the
+    engine cannot be identified.
+    """
+    _require_local_docker_runtime()
+    if shutil.which("docker") is None:
         return None
-    info = exec_docker(endpoint, "info", "--format", "{{.ID}}")
+    host = os.environ.get("DOCKER_HOST")
+    if host:
+        selector = {"docker_host": host, "docker_context": None}
+        endpoint, tls = host, bool(os.environ.get("DOCKER_TLS_VERIFY") or os.environ.get("DOCKER_CERT_PATH"))
+    else:
+        name = os.environ.get("DOCKER_CONTEXT")
+        if not name:
+            shown = _ambient_run("context", "show")
+            name = shown.stdout.strip() if _exec_ok(shown) else ""
+        if not name or len(name) > 256 or "\n" in name:
+            return None
+        inspected = _ambient_run("context", "inspect", name)
+        try:
+            context = json.loads(inspected.stdout)[0] if _exec_ok(inspected) else None
+            docker = context["Endpoints"]["docker"]
+            endpoint = docker.get("Host") or ""
+            tls = bool(context.get("TLSMaterial") or docker.get("SkipTLSVerify"))
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return None
+        selector = {"docker_host": None, "docker_context": name}
+    if not endpoint.startswith("unix://") or tls:
+        raise ExecDaemonUnsupported(
+            "WordPress exec supports only a local Docker engine on a unix socket "
+            f"(DOCKER_HOST or context endpoint unix://...); this engine is {endpoint.split('://')[0] or 'unknown'}"
+            + (" with TLS" if tls else ""))
+    socket = endpoint[len("unix://"):]
+    socket_id = _socket_identity(socket)
+    if not socket or socket_id is None:
+        return None
+    binding = {**selector, "socket": socket, "socket_id": socket_id}
+    info = exec_docker(binding, "info", "--format", "{{.ID}}")
     daemon = info.stdout.strip() if _exec_ok(info) else ""
     if not daemon or len(daemon) > 256 or "\n" in daemon:
         return None
-    return {"endpoint": endpoint, "daemon_id": daemon}
+    return {**binding, "daemon_id": daemon}
+
+
+def _exec_engine_matches(binding: dict) -> bool:
+    """The recorded socket and daemon ID answer, and a context still names that socket."""
+    if binding.get("docker_context"):
+        inspected = exec_docker(binding, "context", "inspect", binding["docker_context"])
+        try:
+            host = json.loads(inspected.stdout)[0]["Endpoints"]["docker"]["Host"]
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return False
+        if not _exec_ok(inspected) or host != "unix://" + str(binding.get("socket")):
+            return False
+    info = exec_docker(binding, "info", "--format", "{{.ID}}")
+    return _exec_ok(info) and info.stdout.strip() == binding.get("daemon_id")
 
 
 def exec_owned_containers(binding: dict) -> list[str] | None:
-    """IDs of the containers carrying this binding's label on its own daemon.
+    """IDs of the containers carrying this binding's label on its own engine.
 
-    None when the recorded daemon cannot be reached or now has a different
-    identity: an empty listing from another daemon proves nothing.
+    None when the recorded engine cannot be reached or is not the same one:
+    an empty listing from another engine proves nothing.
     """
     nonce = binding.get("binding")
-    if (not isinstance(nonce, str) or not _EXEC_BINDING.fullmatch(nonce)
-            or not binding.get("endpoint") or not binding.get("daemon_id")):
+    if not isinstance(nonce, str) or not _EXEC_BINDING.fullmatch(nonce):
         return None
-    endpoint = binding.get("endpoint")
-    info = exec_docker(endpoint, "info", "--format", "{{.ID}}")
-    if not _exec_ok(info) or info.stdout.strip() != binding.get("daemon_id"):
+    if not _exec_engine_matches(binding):
         return None
-    listed = exec_docker(endpoint, "ps", "-aq", "--no-trunc", "--filter",
+    listed = exec_docker(binding, "ps", "-aq", "--no-trunc", "--filter",
                          f"label={EXEC_LABEL_BINDING}={nonce}")
     if not _exec_ok(listed):
         return None
     return listed.stdout.split()
 
 
-def exec_remove_owned(binding: dict) -> dict:
-    """Remove, by ID, every container this binding labelled; prove none is left.
+def _exec_label_of(binding: dict, container: str) -> str | None:
+    """The container's binding label, "" when it has none, None when it is gone.
 
-    Each ID is inspected first: only a container whose binding label still
-    matches is removed. A container that merely shares the name is never
-    touched. ``removed_verified`` is true only when a follow-up listing on
-    the recorded daemon is empty.
+    Raises RuntimeError when Docker cannot answer.
     """
-    if not binding.get("endpoint"):
-        return {"removed_verified": False, "removed": [], "detail": "no daemon was recorded"}
+    result = exec_docker(binding, "inspect", "--type", "container", "--format",
+                         "{{index .Config.Labels \"%s\"}}" % EXEC_LABEL_BINDING, container)
+    if _exec_ok(result):
+        return result.stdout.strip()
+    if result is not None and result.termination_reason is None and "no such" in (
+            result.stderr or "").lower():
+        return None
+    raise RuntimeError("docker inspect did not answer")
+
+
+def exec_remove_owned(binding: dict, container_id: str | None = None) -> dict:
+    """Remove, by ID, the recorded container and every container with this binding's label.
+
+    Only a container whose binding label matches is removed; one that merely
+    shares a name is never touched. ``removed_verified`` is true only when
+    the recorded ID no longer exists and a follow-up listing on the recorded
+    engine is empty.
+    """
+    unavailable = {"removed_verified": False, "removed": [],
+                   "detail": "the recorded Docker engine is unavailable or changed"}
+    if container_id is not None and not _EXEC_CONTAINER_ID.fullmatch(str(container_id)):
+        return {**unavailable, "detail": "the recorded container ID is invalid"}
     owned = exec_owned_containers(binding)
     if owned is None:
-        return {"removed_verified": False, "removed": [],
-                "detail": "the recorded Docker daemon is unavailable or changed"}
+        return unavailable
     removed = []
-    for container in owned:
-        label = exec_docker(binding["endpoint"], "inspect", "--format",
-                            "{{index .Config.Labels \"%s\"}}" % EXEC_LABEL_BINDING, container)
-        if not _exec_ok(label) or label.stdout.strip() != binding["binding"]:
-            continue
-        exec_docker(binding["endpoint"], "rm", "-f", container, timeout=30)
-        removed.append(container)
+    try:
+        for container in dict.fromkeys([*([container_id] if container_id else []), *owned]):
+            label = _exec_label_of(binding, container)
+            if label is None:
+                continue
+            if label != binding["binding"]:
+                return {**unavailable, "removed": removed,
+                        "detail": f"container {container[:12]} does not carry this job's label"}
+            exec_docker(binding, "rm", "-f", container, timeout=30)
+            removed.append(container)
+        gone = container_id is None or _exec_label_of(binding, container_id) is None
+    except RuntimeError:
+        return {**unavailable, "removed": removed, "detail": "docker inspect did not answer"}
     after = exec_owned_containers(binding)
-    verified = after == []
+    verified = gone and after == []
     return {"removed_verified": verified, "removed": removed,
             "detail": None if verified else (
-                "the recorded Docker daemon is unavailable or changed" if after is None
+                "the recorded container still exists" if not gone
+                else "the recorded Docker engine is unavailable or changed" if after is None
                 else f"{len(after)} owned container(s) still listed")}
+
+
+def exec_service_definition(instance: str, service: str, *, job_id: str, binding: str,
+                            argv) -> dict:
+    """A one-off copy of the instance's ``wp`` service for ``compose up --no-start``.
+
+    Taken from the resolved Compose config, so image, volumes, networks, user
+    and environment match the service. Ports, static addresses, aliases,
+    dependencies, health checks, restarts and the container name are dropped,
+    as ``compose run`` does; the log is capped (EXEC_LOG_OPTIONS). Every
+    string is escaped for Compose interpolation. Raises ValueError when the
+    service cannot be copied.
+    """
+    config = _compose_config(instance)
+    wp = dict((config.get("services") or {}).get("wp") or {})
+    if not wp.get("image"):
+        raise ValueError("the wp service names no image")
+    for key in ("ports", "depends_on", "healthcheck", "container_name", "restart", "build",
+                "links", "expose", "profiles", "deploy", "develop", "scale", "labels",
+                "label_file", "logging", "tty", "stdin_open", "pull_policy", "extends"):
+        wp.pop(key, None)
+    networks = wp.get("networks")
+    if isinstance(networks, dict):
+        wp["networks"] = {name: {} for name in networks}
+    wp.update({"entrypoint": [argv[0]], "command": list(argv[1:]),
+               "labels": {EXEC_LABEL_JOB: job_id, EXEC_LABEL_BINDING: binding},
+               "logging": {"driver": "json-file", "options": dict(EXEC_LOG_OPTIONS)},
+               "restart": "no", "pull_policy": "never", "tty": False, "stdin_open": False})
+
+    def escape(value):
+        if isinstance(value, str):
+            return value.replace("$", "$$")
+        if isinstance(value, list):
+            return [escape(item) for item in value]
+        if isinstance(value, dict):
+            return {key: escape(item) for key, item in value.items()}
+        return value
+    return {"services": {service: escape(wp)}}
 
 
 def _typed_collision(result):

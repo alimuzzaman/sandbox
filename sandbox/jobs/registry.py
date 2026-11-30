@@ -16,7 +16,7 @@ from typing import Any, Iterator
 from sandbox.services.redaction import require_safe_argv
 
 from ._trace_snapshot import SnapshotBudget, SnapshotMissing, read_connection
-from .exec_cessation import authority_refusal, release_instance
+from .exec_cessation import RESERVED_EVENTS, authority_refusal, release_instance
 from .models import Health, JobSubmission, Lifecycle, new_job_id, validate_job_id, validate_transition
 
 
@@ -1283,6 +1283,10 @@ class JobRepository:
         )
 
     def append_event(self, job_id: str, kind: str, payload: dict) -> int:
+        if kind in RESERVED_EVENTS:
+            # WordPress exec authority events are written only by
+            # exec_cessation, which checks them against the job's binding.
+            raise ValueError(f"event kind {kind!r} is reserved")
         with self.transaction(immediate=True) as connection:
             row = connection.execute(
                 "SELECT COALESCE(MAX(sequence), -1) + 1 FROM job_events WHERE job_id=?", (job_id,)

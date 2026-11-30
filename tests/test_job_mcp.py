@@ -397,8 +397,8 @@ class JobMcpTests(unittest.TestCase):
                                                                    "released_leases": []})
         with patch.object(jobs, "_job_service", service), \
                 patch.object(exec_cessation, "reconcile_active", return_value=["b" * 32]) as cleanup:
-            result = jobs.job_reconcile()
-        cleanup.assert_called_once_with(service.repository, scheduler=None)
+            result = jobs.job_reconcile(limit=7)
+        cleanup.assert_called_once_with(service.repository, scheduler=None, limit=7)
         self.assertEqual(result["interrupted"], ["a" * 32, "b" * 32])
 
     def _wordpress_instance_exec(self, target, **kwargs):

@@ -253,6 +253,9 @@ def _validate_remote_exec_output(page: object, job_id: str) -> dict:
     return page
 
 
+_EXEC_CLEANUP_UNVERIFIED = "exec_container_cleanup_unverified"
+
+
 def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str,
                         policy, output_profile: str, *, as_json: bool) -> None:
     """Wait for one remote exec within its resolved deadline and read bounded output pages."""
@@ -289,7 +292,10 @@ def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str
         except ValueError as exc:
             _remote_exec_failure(remote_name, str(exc), job_id=job_id,
                                  accepted=True, as_json=as_json)
-        if lifecycle in _REMOTE_EXEC_TERMINAL_STATES:
+        if lifecycle in _REMOTE_EXEC_TERMINAL_STATES or (
+                state.get("termination_reason") == _EXEC_CLEANUP_UNVERIFIED):
+            # A job that could not prove its container removed stays
+            # cancelling with its lease; waiting longer changes nothing.
             terminal_state = state
             break
 
@@ -348,6 +354,13 @@ def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str
             file=sys.stderr,
         )
 
+    if terminal_state.get("termination_reason") == _EXEC_CLEANUP_UNVERIFIED:
+        command = shlex.join(["./sb", "job-reconcile", "--remote", remote_name,
+                              "--job-id", job_id])
+        print(f"remote exec job {job_id} could not prove its exec container was removed, so "
+              f"it stays cancelling and keeps the workspace lease; run `{command}` to prove "
+              "it gone and release the lease.", file=sys.stderr)
+        raise SystemExit(1)
     if terminal_state["lifecycle"] != "succeeded":
         code = _job_exit_code(terminal_state)
         if not as_json:
@@ -968,7 +981,7 @@ def cmd_exec(cfg, args) -> None:
         service = durable_job_dependencies()["job_service"]
         while True:
             state = service.get(accepted["job_id"])
-            unverified = state.get("termination_reason") == "exec_container_cleanup_unverified"
+            unverified = state.get("termination_reason") == _EXEC_CLEANUP_UNVERIFIED
             if unverified or state["lifecycle"] in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}:
                 # Read each retained stream on its own so the caller gets
                 # stdout and stderr where the child wrote them, and the

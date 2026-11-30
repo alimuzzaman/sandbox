@@ -1032,7 +1032,7 @@ def cmd_job_reconcile(_cfg, args) -> None:
         # The bounded background step that proves WordPress exec containers
         # gone; status reads and service startup never call Docker.
         from sandbox.jobs import exec_cessation
-        exec_cessation.reconcile_into(result, service)
+        exec_cessation.reconcile_into(result, service, limit=args.limit)
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:

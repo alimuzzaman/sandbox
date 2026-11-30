@@ -1060,6 +1060,10 @@ def runtime_service(cfg):
             return refused("wordpress_exec_stack_not_up",
                            f"{missing}; bring the stack up with `sb up` and run exec again")
         override = Path(receipt).parent / exec_cessation.OVERRIDE_NAME
+        # Created by Compose's launcher once it reads "go", before Compose runs.
+        marker = Path(receipt).parent / exec_cessation.GATE_MARKER_NAME
+        with contextlib.suppress(OSError):
+            marker.unlink()
 
         class Cancellation:
             state = None
@@ -1106,22 +1110,26 @@ def runtime_service(cfg):
             problem = core.exec_definition_round_trips(binding, instance, override, definition,
                                                        deadline=end)
             if problem is None and time.monotonic() < end:
-                # Create only, in the job's own Compose project. Under the
-                # range lock the daemon is asked again, then one write
-                # transaction records the launcher's PID and writes "go"
-                # while the job is still running; a create sent but never
-                # spawned is known never to have reached Docker.
+                # Create only, in the job's own Compose project, in two
+                # phases: the launch intent is committed; then, outside any
+                # transaction, the daemon, cancellation, the job's lifecycle
+                # and the deadline are checked; then "go" is written, or the
+                # gate is recorded closed and nothing is written.
                 try:
                     created = core.exec_compose(
                         binding, instance, project, override, "up", "--no-start", "--no-deps",
                         core.EXEC_SERVICE, timeout=120.0, deadline=end, cancellation=cancellation,
-                        on_spawn=lambda pid, go: exec_cessation.record_spawned(
-                            registry, job_id, nonce, pid, go=go))
+                        on_spawn=lambda pid: exec_cessation.record_spawned(
+                            registry, job_id, nonce, pid, gate_marker=marker),
+                        gate_marker=marker,
+                        may_go=lambda: exec_cessation.lifecycle(registry, job_id) == "running",
+                        on_gate_closed=lambda: exec_cessation.record_gate_closed(
+                            registry, job_id, nonce))
                 except core.ExecLaunchRefused as exc:
                     prelaunch = str(exc)
                 if prelaunch is None and exec_cessation.create_state(
-                        registry, job_id, nonce) == "unspawned":
-                    # The record never released Compose: nothing reached Docker.
+                        registry, job_id, nonce) in {"unspawned", "gate_closed"}:
+                    # "go" was never written: nothing reached Docker.
                     created = None
                     if cancelled_durably():
                         reason = "cancelled"
@@ -1155,11 +1163,17 @@ def runtime_service(cfg):
                         reason = "cancelled"
                     else:
                         problem = "the job no longer authorizes the start"
+                elif time.monotonic() >= end:
+                    # The budget ran out while the start was being decided.
+                    reason = "timeout"
                 else:
                     started = core.exec_docker(binding, "start", "-a", container, socket=socket,
                                                timeout=end - time.monotonic(),
                                                cancellation=cancellation, max_output=1_048_576)
                     reason = getattr(started, "termination_reason", None)
+                    if started is None and reason is None and time.monotonic() >= end:
+                        # No start result because the budget was spent.
+                        reason = "timeout"
                 if started is not None and reason is None:
                     # The attached client returns when the container exits or
                     # when the attachment breaks. Docker must show the

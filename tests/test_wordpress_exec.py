@@ -103,17 +103,20 @@ def _exec_job(directory, job=JOB, kind="wordpress-exec", refusal=None, begin=Tru
                 (None, refusal) if refusal else (binding, None))), \
             mock.patch.object(exec_cessation, "begin_create", return_value=begin) as began, \
             mock.patch.object(exec_cessation, "record_spawned",
-                              # Like the real record, it releases Compose through go().
+                              # ff037b3's record released Compose through go().
                               side_effect=lambda *_a, go=None, **_k: True if go is None else go()
                               ) as spawned, \
+            mock.patch.object(exec_cessation, "record_gate_closed", return_value=True,
+                              create=True) as closed, \
             mock.patch.object(exec_cessation, "record_created", return_value=True) as recorded, \
-            mock.patch.object(exec_cessation, "may_start", return_value=may_start,
-                              create=True) as starts, \
+            mock.patch.object(exec_cessation, "may_start", create=True,
+                              **({"side_effect": may_start} if callable(may_start)
+                                 else {"return_value": may_start})) as starts, \
             mock.patch.object(exec_cessation, "lifecycle", return_value=lifecycle, create=True), \
             mock.patch.object(exec_cessation, "create_state", return_value=create_state,
                               create=True):
         yield SimpleNamespace(receipt=receipt, binding=binding, began=began, spawned=spawned,
-                              recorded=recorded, starts=starts)
+                              recorded=recorded, starts=starts, closed=closed)
 
 
 def _docker_calls(code=0, attached=None, running="false", stdout="child stdout\n",
@@ -146,9 +149,9 @@ class WordPressExecTests(unittest.TestCase):
                 raise created
             if kwargs.get("on_spawn") is not None:
                 try:
-                    written["spawn"] = kwargs["on_spawn"](4321, lambda: True)
-                except TypeError:  # the one-argument hook before 15ae7f0's successor
                     written["spawn"] = kwargs["on_spawn"](4321)
+                except TypeError:  # ff037b3's hook took the "go" callback too
+                    written["spawn"] = kwargs["on_spawn"](4321, lambda: True)
             return created or SimpleNamespace(returncode=0, stdout="", stderr="",
                                               termination_reason=None)
 
@@ -374,6 +377,26 @@ class WordPressExecTests(unittest.TestCase):
                         calls)
         self.assertEqual((run.result.data["reason"]["code"], run.result.data["exit_code"]),
                          ("exec_timed_out", 124))
+        run.remove.assert_called_once_with(run.context.binding, CID)
+
+    def test_a_budget_spent_while_the_start_is_decided_is_a_timeout(self):
+        # may_start waits on SQLite past the 1 s budget: no start is sent, the
+        # result is a timeout, and the recorded container is removed.
+        def slow(*_args):
+            time.sleep(1.1)
+            return True
+        normal = _docker_calls()
+
+        def docker(binding, *args, **kwargs):
+            if kwargs.get("timeout") is not None and kwargs["timeout"] <= 0:
+                return None  # exec_docker gives no answer once its budget is spent
+            return normal(binding, *args, **kwargs)
+        with tempfile.TemporaryDirectory() as directory:
+            run = self._invoke(directory, timeout=1, may_start=slow, docker_calls=docker)
+        self.assertEqual(run.docker.call_args_list, [])
+        self.assertEqual((run.result.data["reason"]["code"], run.result.data["exit_code"]),
+                         ("exec_timed_out", 124))
+        self.assertEqual(run.receipt["outcome"], "deadline_exceeded")
         run.remove.assert_called_once_with(run.context.binding, CID)
 
     def test_a_range_refusal_is_a_prelaunch_refusal_not_an_unconfirmed_create(self):
@@ -949,7 +972,7 @@ class ExecGateTests(unittest.TestCase):
     """Compose runs only after "go", written after the spawn record and a fresh check."""
 
     def _gate(self, on_spawn, *, timeout=30, cancellation=None, deadline=None, probe=None,
-              session_error=None):
+              session_error=None, may_go=None, closed=None):
         import sandbox.core as core
         import sandbox.core._docker as docker
         writes = []
@@ -983,54 +1006,61 @@ class ExecGateTests(unittest.TestCase):
                     result = core.exec_compose(
                         binding, "wp-unit", "sandbox-exec-" + JOB, path, "config",
                         timeout=timeout, cancellation=cancellation, on_spawn=on_spawn,
-                        **({} if deadline is None else {"deadline": deadline}))
+                        **({} if deadline is None else {"deadline": deadline}),
+                        **({} if may_go is None else {"may_go": may_go}),
+                        **({} if closed is None else {"on_gate_closed": lambda: closed.append(1)}))
                 except getattr(core, "ExecLaunchRefused", ()) as exc:
                     result = exc
         return result, writes
 
     def test_go_follows_the_record(self):
-        result, writes = self._gate(lambda _pid, go: go())
-        self.assertEqual(writes, [b"go\n"])
+        closed = []
+        result, writes = self._gate(lambda _pid: True, closed=closed)
+        self.assertEqual((writes, closed), ([b"go\n"], []))
         self.assertEqual(result.returncode, 0)
 
     def test_a_record_that_finishes_after_the_deadline_starts_nothing(self):
-        def slow(_pid, go):
+        def slow(_pid):
             time.sleep(1.5)
-            return go()
-        result, writes = self._gate(slow, timeout=1)
-        self.assertEqual(writes, [])
+            return True
+        closed = []
+        result, writes = self._gate(slow, timeout=1, closed=closed)
+        self.assertEqual((writes, closed), ([], [1]))
         self.assertNotEqual(getattr(result, "returncode", 1), 0)
 
     def test_a_cancel_during_the_record_starts_nothing(self):
         cancellation = SimpleNamespace(state=None)
         cancellation.terminal_status = lambda: cancellation.state
 
-        def cancelled(_pid, go):
+        def cancelled(_pid):
             cancellation.state = "cancelled"
-            return go()
-        _result, writes = self._gate(cancelled, cancellation=cancellation)
-        self.assertEqual(writes, [])
+            return True
+        closed = []
+        _result, writes = self._gate(cancelled, cancellation=cancellation, closed=closed)
+        self.assertEqual((writes, closed), ([], [1]))
 
     def test_a_failed_record_starts_nothing(self):
-        _result, writes = self._gate(lambda _pid, _go: False)
-        self.assertEqual(writes, [])
+        # No intent was recorded, so there is no gate to record closed.
+        closed = []
+        _result, writes = self._gate(lambda _pid: False, closed=closed)
+        self.assertEqual((writes, closed), ([], []))
 
-    def test_go_is_written_only_by_the_record_itself(self):
-        # A record that never calls go() (it refused inside its transaction)
-        # leaves Compose waiting, even when every other check passes.
-        released = []
-        _result, writes = self._gate(lambda _pid, go: released.append(go) or True)
-        self.assertEqual((writes, len(released)), ([], 1))
+    def test_a_recorded_cancel_after_the_intent_closes_the_gate(self):
+        # The job's lifecycle is read outside any transaction, after phase 1.
+        closed = []
+        _result, writes = self._gate(lambda _pid: True, may_go=lambda: False, closed=closed)
+        self.assertEqual((writes, closed), ([], [1]))
 
     def test_another_daemon_behind_the_same_socket_gets_no_go(self):
         # The socket file stays the same; the daemon answering on it changes
         # while the record is written.
-        def switched(_pid, go):
+        def switched(_pid):
             os.environ["FAKE_DOCKER_DAEMON"] = "OTHER"
-            return go()
+            return True
+        closed = []
         with mock.patch.dict(os.environ):
-            _result, writes = self._gate(switched)
-        self.assertEqual(writes, [])
+            _result, writes = self._gate(switched, closed=closed)
+        self.assertEqual((writes, closed), ([], [1]))
 
     def test_a_cancel_that_arrives_during_the_second_daemon_probe_gets_no_go(self):
         cancellation = SimpleNamespace(state=None)
@@ -1043,7 +1073,7 @@ class ExecGateTests(unittest.TestCase):
                 # The post-record docker info is running when the cancel lands.
                 cancellation.state = "cancelled"
         recorded = []
-        _result, writes = self._gate(lambda pid, go: recorded.append(pid) or go(),
+        _result, writes = self._gate(lambda pid: recorded.append(pid) or True,
                                      cancellation=cancellation, probe=probe)
         self.assertEqual(len(recorded), 1)
         self.assertEqual(len(probes), 2)
@@ -1095,16 +1125,98 @@ class ExecGateTests(unittest.TestCase):
 
     def test_a_spent_absolute_deadline_starts_nothing(self):
         recorded = []
-        result, writes = self._gate(lambda pid, go: recorded.append(pid) or go(),
+        result, writes = self._gate(lambda pid: recorded.append(pid) or True,
                                     deadline=time.monotonic() - 1)
         import sandbox.core as core
         self.assertIsInstance(result, core.ExecLaunchRefused)
         self.assertEqual((writes, recorded), ([], []))
 
+    def test_a_slow_probe_between_the_phases_holds_no_lock(self):
+        # Three launches sit in their post-intent daemon probe at once; a
+        # cancel of an unrelated job still commits within its own timeout.
+        import sandbox.core as core
+        import sandbox.core._docker as docker
+        from sandbox.jobs import exec_cessation
+        from sandbox.jobs.models import JobSubmission, Lifecycle, SourceIdentity
+        from sandbox.jobs.registry import JobRepository
+        temp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp, True)
+        repository, service, first = _accepted_job(temp, label="l0")
+        self.addCleanup(repository.close)
+        jobs = [first]
+        for index in range(1, 4):
+            job_id = service.submit(JobSubmission(
+                "wordpress-exec", f"{temp}/p{index}", f"p{index}", "local", f"l{index}", ("true",),
+                60, SourceIdentity("s")))["job_id"]
+            repository.transition(job_id, Lifecycle.RUNNING)
+            jobs.append(job_id)
+        launches, unrelated = jobs[:3], jobs[3]
+        nonces = {}
+        for job_id in jobs:
+            binding, _ = exec_cessation.bind(repository, job_id, _daemon(temp))
+            nonces[job_id] = binding["binding"]
+        for job_id in launches:
+            exec_cessation.begin_create(repository.path, job_id, nonces[job_id])
+        canceller = JobRepository(repository.path, busy_timeout_ms=1000)
+        self.addCleanup(canceller.close)
+        probing = threading.Semaphore(0)
+        done = threading.Event()
+        local = threading.local()
+        results, errors = {}, []
+
+        def probe(binding, *_args, **_kwargs):
+            local.calls = getattr(local, "calls", 0) + 1
+            if local.calls == 2:  # the probe after the intent
+                probing.release()
+                done.wait(15)
+            return binding.get("socket_id")
+        with tempfile.TemporaryDirectory() as directory:
+            _fake, on_path = _fake_docker(directory)
+            path = Path(directory) / "exec-service.json"
+            path.write_text(json.dumps({"name": "p", "services": {"exec": {"image": "x"}}}))
+            engine = {**_engine(directory), "binding": NONCE}
+
+            def launch(job_id):
+                def on_spawn(pid, go=None):
+                    return exec_cessation.record_spawned(
+                        repository.path, job_id, nonces[job_id], pid,
+                        **({} if go is None else {"go": go}))
+                try:
+                    results[job_id] = core.exec_compose(
+                        engine, "wp-unit", "sandbox-exec-" + job_id, path, "config", timeout=30,
+                        on_spawn=on_spawn)
+                except Exception as exc:  # noqa: BLE001 - reported below
+                    errors.append(exc)
+            with on_path, mock.patch.object(docker, "exec_socket", side_effect=probe), \
+                    mock.patch.object(docker, "_require_local_docker_runtime"), \
+                    mock.patch("sandbox.remote_network.runtime.default_runtime", return_value=None):
+                threads = [threading.Thread(target=launch, args=(job_id,)) for job_id in launches]
+                for thread in threads:
+                    thread.start()
+                try:
+                    self.assertTrue(probing.acquire(timeout=15), "no launch reached its probe")
+                    started = time.monotonic()
+                    try:
+                        canceller.transition(unrelated, Lifecycle.CANCELLING)
+                        cancel = "committed"
+                    except Exception as exc:  # noqa: BLE001
+                        cancel = str(exc)
+                    took = time.monotonic() - started
+                    concurrent = 1 + sum(probing.acquire(timeout=5) for _ in range(2))
+                finally:
+                    done.set()
+                    for thread in threads:
+                        thread.join(60)
+        self.assertEqual(cancel, "committed")
+        self.assertLess(took, 1.5)
+        self.assertEqual(concurrent, 3)
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(result.returncode for result in results.values()), [0, 0, 0])
+
     def test_a_range_prepare_refusal_raises_with_its_reason(self):
         import sandbox.core as core
         recorded = []
-        result, writes = self._gate(lambda pid, go: recorded.append(pid) or go(),
+        result, writes = self._gate(lambda pid: recorded.append(pid) or True,
                                     session_error=RuntimeError("range store unavailable"))
         self.assertIsInstance(result, getattr(core, "ExecLaunchRefused", type(None)))
         self.assertIn("range store unavailable", str(result))
@@ -1694,7 +1806,9 @@ def _container_receipt(record, exit_code):
 
 # A child that records its create the way the adapter does, then exits:
 # `unspawned` records only that the create was sent, `spawned` also that
-# Compose was started, `created` also an acknowledged ID.
+# Compose was started, `created` also an acknowledged ID; `forged` is
+# `created` with a receipt that claims the container was removed; `unopened`
+# records its intent with a marker path it never creates.
 _CREATING_CHILD = r"""
 import json, os, sys
 sys.path.insert(0, REPO)
@@ -1705,13 +1819,18 @@ repository = JobRepository.open_existing(registry, read_only=True)
 nonce = exec_cessation.binding(repository, job)["binding"]
 repository.close()
 assert exec_cessation.begin_create(registry, job, nonce)
-if sys.argv[1] in ("spawned", "created"):
+if sys.argv[1] in ("spawned", "created", "forged"):
     assert exec_cessation.record_spawned(registry, job, nonce, os.getpid())
-if sys.argv[1] == "created":
+if sys.argv[1] == "unopened":
+    marker = os.path.join(os.path.dirname(os.environ["SANDBOX_DURABLE_EXEC_RECEIPT"]),
+                          exec_cessation.GATE_MARKER_NAME)
+    assert exec_cessation.record_spawned(registry, job, nonce, os.getpid(), gate_marker=marker)
+if sys.argv[1] in ("created", "forged"):
     assert exec_cessation.record_created(registry, job, nonce, "f" * 64)
+forged = {"state": "removed", "removed_verified": True} if sys.argv[1] == "forged" else {}
 exec_cessation.write_receipt(os.environ["SANDBOX_DURABLE_EXEC_RECEIPT"],
                              {"state": "finished", "outcome": "completed", "exit_code": 0,
-                              "output_complete": sys.argv[1] != "unspawned"})
+                              "output_complete": sys.argv[1] != "unspawned", **forged})
 """
 
 
@@ -1812,11 +1931,24 @@ class ExecHandoffSupervisorTests(unittest.TestCase):
         self.assertEqual(state["output_completeness"], "complete", state)
 
     def test_a_create_whose_outcome_is_unknown_keeps_the_fence(self):
+        # Its intent recorded no marker, so Compose may have run: Docker
+        # listing nothing proves nothing.
         repository, job_id, state = self._creating_job("spawned")
         self.assertEqual((state["lifecycle"], state["termination_reason"]),
                          ("cancelling", "exec_container_cleanup_unverified"), state)
         self.assertIn("outcome is unknown", json.loads(state["result_json"])["reason"])
         self.assertEqual((_fences(repository, job_id), _leases(repository, job_id)), (1, 1))
+
+    def test_an_unopened_gate_releases_once_its_launcher_is_gone(self):
+        # The child, its launcher and their group are gone (the supervisor
+        # stopped them) and the launcher never created its marker.
+        repository, job_id, state = self._creating_job("unopened")
+        self.assertEqual(state["lifecycle"], "succeeded", state)
+        (proof,) = _events(repository, job_id, "exec_container_removed")
+        self.assertEqual(proof["source"], "gate_unopened")
+        self.assertEqual(proof["evidence"], {"child_gone": True, "launcher_gone": True,
+                                             "launcher_group_gone": True, "gate_opened": False})
+        self.assertEqual(_leases(repository, job_id), 0)
 
     def test_a_deadline_stop_is_timed_out_but_an_argv_exit_124_is_failed(self):
         _, _, stopped = self._receipt_job({"outcome": "deadline_exceeded", "exit_code": 124}, 124)
@@ -1826,10 +1958,9 @@ class ExecHandoffSupervisorTests(unittest.TestCase):
         self.assertEqual(_leases(repository, job_id), 0)
 
     def test_a_forged_receipt_is_not_a_proof(self):
-        # The child claims the container is gone; Docker still lists one.
-        repository, job_id, state = self._receipt_job(
-            {"container": "CONTAINER", "state": "removed", "removed_verified": True,
-             "outcome": "completed", "exit_code": 0}, 0, docker="present")
+        # The child recorded a container and claims it is gone; Docker shows
+        # that ID with a label that is not the job's, so nothing is proven.
+        repository, job_id, state = self._creating_job("forged", docker="present")
         self.assertEqual(state["lifecycle"], "cancelling", state)
         self.assertEqual(state["termination_reason"], "exec_container_cleanup_unverified")
         self.assertEqual((_fences(repository, job_id), _leases(repository, job_id)), (1, 1))
@@ -1990,8 +2121,8 @@ class ExecCessationGuardTests(unittest.TestCase):
             repository.release_leases(job_id)
         outcome, removal = self._resolve(repository, job_id)
         self.assertEqual((outcome["status"], outcome["proof"]["source"]), ("proven", "create_never_sent"))
-        # Never sent still asks Docker that nothing carries the label.
-        removal.assert_called_once_with(binding, None)
+        # Never sent reached no Docker, so Docker is not asked.
+        removal.assert_not_called()
         repository.transition(job_id, Lifecycle.INTERRUPTED, termination_reason="supervisor_lost")
         repository.release_leases(job_id)
         self.assertEqual(_leases(repository, job_id), 0)
@@ -2176,16 +2307,24 @@ class ExecCessationGuardTests(unittest.TestCase):
         self.assertTrue(exec_cessation._process_gone(exited.pid))
         self.assertFalse(exec_cessation._process_gone(live.pid))
 
-    def test_recovery_keeps_a_fence_whose_create_outcome_is_unknown(self):
-        # The supervisor and child are gone, the create was sent and no ID
-        # was recorded: Docker listing nothing proves nothing.
+    def test_recovery_holds_an_unknown_launch_until_its_processes_are_gone(self):
+        # The supervisor and child are gone, the launch intent was recorded
+        # and no ID. While the launcher's group lives, or once it read "go",
+        # Docker listing nothing proves nothing; a launcher gone without its
+        # marker never ran Compose.
         from sandbox.jobs import exec_cessation
         repository, service, job_id, binding, _ = self._bound()
         exec_cessation.authorize(repository, job_id, binding)
         _dead_process_identity(repository, job_id, child=True)
+        group = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(group.wait)
+        self.addCleanup(group.kill)
+        marker = Path(self.temp) / job_id / exec_cessation.GATE_MARKER_NAME
+        marker.parent.mkdir()
         _raw_event(repository, job_id, "exec_create_sent", {"binding": binding["binding"]})
         _raw_event(repository, job_id, "exec_create_spawned",
-                   {"binding": binding["binding"], "pid": _exited_pid()})
+                   {"binding": binding["binding"], "pid": _exited_pid(), "pgid": group.pid,
+                    "gate_marker": str(marker)})
         with _removal(_gone), \
                 mock.patch("sandbox.core.exec_owned_containers", return_value=[], create=True):
             plan = exec_cessation.recovery(repository, job_id)
@@ -2194,6 +2333,26 @@ class ExecCessationGuardTests(unittest.TestCase):
         self.assertNotEqual(done.get("status"), "released", (plan, done))
         self.assertEqual(_leases(repository, job_id), 1)
         self.assertIn(repository.get(job_id)["lifecycle"], {"running", "cancelling"})
+        group.kill()
+        group.wait()
+
+        def settle():
+            with _removal(_gone), \
+                    mock.patch("sandbox.core.exec_owned_containers", return_value=[], create=True):
+                plan = exec_cessation.recovery(repository, job_id)
+                return plan, exec_cessation.recovery(repository, job_id, confirm=True,
+                                                     expected_plan=plan.get("plan_digest"))
+        # The launcher read "go" (its marker exists): an empty listing holds.
+        marker.touch()
+        plan, done = settle()
+        self.assertNotEqual(done.get("status"), "released", (plan, done))
+        self.assertEqual(_leases(repository, job_id), 1)
+        # It never did: Compose never ran, and the job releases.
+        marker.unlink()
+        plan, done = settle()
+        self.assertEqual((done.get("status"), done.get("proof")), ("released", "gate_unopened"),
+                         (plan, done))
+        self.assertEqual(_leases(repository, job_id), 0)
 
     def test_recovery_seals_a_launch_that_never_sent_its_create(self):
         from sandbox.jobs import exec_cessation
@@ -2233,13 +2392,17 @@ class ExecCessationGuardTests(unittest.TestCase):
         outcome, removal = self._resolve(repository, job_id)
         self.assertEqual((outcome["status"], outcome["proof"]["source"]),
                          ("proven", "create_never_issued"))
-        removal.assert_called_once_with(binding, None)
+        removal.assert_not_called()
         self.assertFalse(exec_cessation.record_spawned(repository.path, job_id, binding["binding"], 1))
         repository.release_leases(job_id)
 
-    def test_the_retry_attempt_is_recorded_before_the_never_sent_docker_check(self):
+    def test_the_retry_attempt_is_recorded_before_the_docker_check(self):
         from sandbox.jobs import exec_cessation
-        repository, _service, job_id, _binding, _ = self._bound()
+        repository, _service, job_id, binding, _ = self._bound()
+        nonce = binding["binding"]
+        exec_cessation.begin_create(repository.path, job_id, nonce)
+        _spawned_then_gone(repository, job_id, nonce)
+        exec_cessation.record_created(repository.path, job_id, nonce, CID)
         _dead_process_identity(repository, job_id, child=True)
         with _removal(_still_there) as removal:
             for _ in range(2):
@@ -2467,22 +2630,18 @@ class ExecCessationGuardTests(unittest.TestCase):
         from sandbox.jobs import exec_cessation
         from sandbox.jobs.models import Lifecycle
         launcher = self._launcher()
-        released = []
-        # The spawn record and its "go".
+        # The launch intent.
         repository, _service, job_id, binding, _ = self._bound(fresh=True)
         nonce = binding["binding"]
         self.assertTrue(exec_cessation.begin_create(repository.path, job_id, nonce))
         repository.transition(job_id, Lifecycle.CANCELLING)
-        self.assertFalse(exec_cessation.record_spawned(
-            repository.path, job_id, nonce, launcher, go=lambda: released.append(1) or True))
-        self.assertEqual(released, [])
+        self.assertFalse(exec_cessation.record_spawned(repository.path, job_id, nonce, launcher))
         self.assertEqual(self._state(repository, job_id), ("unspawned", None))
         # Accepting the ID.
         repository, _service, job_id, binding, _ = self._bound(fresh=True)
         nonce = binding["binding"]
         exec_cessation.begin_create(repository.path, job_id, nonce)
-        self.assertTrue(exec_cessation.record_spawned(repository.path, job_id, nonce, launcher,
-                                                      go=lambda: True))
+        self.assertTrue(exec_cessation.record_spawned(repository.path, job_id, nonce, launcher))
         repository.transition(job_id, Lifecycle.CANCELLING)
         self.assertFalse(exec_cessation.record_created(repository.path, job_id, nonce, CID))
         self.assertEqual(self._state(repository, job_id), ("unknown", None))
@@ -2490,48 +2649,257 @@ class ExecCessationGuardTests(unittest.TestCase):
         repository, _service, job_id, binding, _ = self._bound(fresh=True)
         nonce = binding["binding"]
         exec_cessation.begin_create(repository.path, job_id, nonce)
-        exec_cessation.record_spawned(repository.path, job_id, nonce, launcher, go=lambda: True)
+        exec_cessation.record_spawned(repository.path, job_id, nonce, launcher)
         self.assertTrue(exec_cessation.record_created(repository.path, job_id, nonce, CID))
         self.assertTrue(exec_cessation.may_start(repository.path, job_id, nonce, CID))
         self.assertFalse(exec_cessation.may_start(repository.path, job_id, nonce, "f" * 64))
         repository.transition(job_id, Lifecycle.CANCELLING)
         self.assertFalse(exec_cessation.may_start(repository.path, job_id, nonce, CID))
-        # A "go" that refuses rolls the spawn record back.
-        repository, _service, job_id, binding, _ = self._bound(fresh=True)
-        nonce = binding["binding"]
-        exec_cessation.begin_create(repository.path, job_id, nonce)
-        self.assertFalse(exec_cessation.record_spawned(repository.path, job_id, nonce, launcher,
-                                                       go=lambda: False))
-        self.assertEqual(_events(repository, job_id, "exec_create_spawned"), [])
-        self.assertEqual(self._state(repository, job_id), ("unspawned", None))
 
-    def test_go_runs_inside_the_spawn_transaction_so_a_cancel_cannot_commit_between(self):
-        # Barrier: while "go" is written, job-cancel's own write transaction
-        # cannot begin. It commits after the spawn, and the next step refuses.
+    def test_go_is_written_after_the_intent_commits_outside_any_transaction(self):
+        # Barrier at the moment "go" is written: another writer (job-cancel)
+        # can begin its own write transaction, so no transaction is open and
+        # the intent is already durable.
         import sqlite3
+        import sandbox.core as core
+        import sandbox.core._docker as docker
         from sandbox.jobs import exec_cessation
-        from sandbox.jobs.models import Lifecycle
         repository, _service, job_id, binding, _ = self._bound(fresh=True)
         nonce = binding["binding"]
         exec_cessation.begin_create(repository.path, job_id, nonce)
         seen = {}
 
-        def go():
-            other = sqlite3.connect(str(repository.path), timeout=0)
-            try:
-                other.execute("BEGIN IMMEDIATE")
-                other.rollback()
-                seen["cancel"] = "could commit"
-            except sqlite3.OperationalError as exc:
-                seen["cancel"] = str(exc)
-            finally:
-                other.close()
-            return True
-        self.assertTrue(exec_cessation.record_spawned(repository.path, job_id, nonce,
-                                                      self._launcher(), go=go))
-        self.assertIn("locked", seen["cancel"])
-        repository.transition(job_id, Lifecycle.CANCELLING)
+        class Spy:
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+            @staticmethod
+            def write(descriptor, data):
+                other = sqlite3.connect(str(repository.path), timeout=0)
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                    other.rollback()
+                    seen["writer"] = "free"
+                except sqlite3.OperationalError as exc:
+                    seen["writer"] = str(exc)
+                finally:
+                    other.close()
+                seen["state"] = self._state(repository, job_id)[0]
+                return os.write(descriptor, data)
+        with tempfile.TemporaryDirectory() as directory:
+            _fake, on_path = _fake_docker(directory)
+            path = Path(directory) / "exec-service.json"
+            path.write_text(json.dumps({"name": "p", "services": {"exec": {"image": "x"}}}))
+            engine = {**_engine(directory), "binding": NONCE}
+            with on_path, mock.patch.object(docker, "os", Spy()), \
+                    mock.patch.object(docker, "_require_local_docker_runtime"), \
+                    mock.patch("sandbox.remote_network.runtime.default_runtime", return_value=None):
+                result = core.exec_compose(
+                    engine, "wp-unit", "sandbox-exec-" + JOB, path, "config", timeout=30,
+                    on_spawn=lambda pid: exec_cessation.record_spawned(
+                        repository.path, job_id, nonce, pid))
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(seen, {"writer": "free", "state": "unknown"})
+
+    def test_a_closed_gate_is_proven_even_with_the_engine_gone(self):
+        # Phase 2 refused: the child records that "go" was never written. The
+        # create is settled from that record, even with the engine gone; a
+        # container Docker does list with the label holds the job.
+        from sandbox.jobs import exec_cessation
+        repository, _service, job_id, binding, _ = self._bound(fresh=True)
+        nonce = binding["binding"]
+        exec_cessation.begin_create(repository.path, job_id, nonce)
+        self.assertTrue(_spawned_then_gone(repository, job_id, nonce))
+        self.assertTrue(exec_cessation.record_gate_closed(repository.path, job_id, nonce))
         self.assertFalse(exec_cessation.record_created(repository.path, job_id, nonce, CID))
+        with mock.patch("sandbox.core.exec_owned_containers", return_value=[CID], create=True):
+            outcome, removal = self._resolve(repository, job_id, _still_there)
+        self.assertEqual((outcome["status"], outcome["containers"]), ("unverified", [CID]))
+        removal.assert_not_called()
+        with mock.patch("sandbox.core.exec_owned_containers", return_value=None, create=True):
+            outcome, removal = self._resolve(repository, job_id, _still_there)
+        removal.assert_not_called()
+        self.assertEqual((outcome["status"], outcome["proof"]["source"]), ("proven", "gate_closed"))
+        self.assertEqual(_events(repository, job_id, "exec_cleanup_attempt"), [])
+        repository.release_leases(job_id)
+
+    def test_a_prelaunch_refusal_releases_with_the_engine_gone(self):
+        # Sent but never released to Compose (a range refusal, say), and the
+        # child gone: no Docker answer is needed to release.
+        from sandbox.jobs import exec_cessation
+        repository, _service, job_id, binding, _ = self._bound(fresh=True)
+        exec_cessation.begin_create(repository.path, job_id, binding["binding"])
+        _dead_process_identity(repository, job_id, child=True)
+        engine_gone = {"removed_verified": False, "removed": [],
+                       "detail": "the recorded Docker engine is unavailable or changed"}
+        with mock.patch("sandbox.core.exec_owned_containers", return_value=None):
+            outcome, removal = self._resolve(repository, job_id, lambda *_a: engine_gone)
+        self.assertEqual((outcome["status"], outcome["proof"]["source"]),
+                         ("proven", "create_never_issued"), outcome)
+        removal.assert_not_called()
+        self.assertEqual(_fences(repository, job_id), 0)
+        repository.release_leases(job_id)
+
+    _WORKER = r"""
+import os, signal, subprocess, sys
+from sandbox.core._docker import _EXEC_GATE
+from sandbox.jobs import exec_cessation
+registry, job_id, nonce, mode, folder = sys.argv[1:6]
+sys.stdin.readline()  # recorded as the job's child first
+read, write = os.pipe()
+marker = os.path.join(folder, job_id, exec_cessation.GATE_MARKER_NAME)
+creates = 'while [ ! -e "$1/release" ]; do sleep 0.05; done; touch "$1/container"'
+launcher = subprocess.Popen(["/bin/sh", "-c", _EXEC_GATE, "sh", marker, "/bin/sh", "-c", creates,
+                             "sh", folder], stdin=read)
+os.close(read)
+if not exec_cessation.record_spawned(registry, job_id, nonce, launcher.pid, gate_marker=marker):
+    sys.exit(3)
+if mode == "go":
+    os.write(write, b"go\n")
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+    def _worker_dies(self, mode):
+        """A child that records its launch intent (and, with ``go``, releases Compose), then is killed."""
+        from sandbox.jobs import exec_cessation
+        from sandbox.jobs.process import capture_process_identity
+        repository, _service, job_id, binding, _ = self._bound(fresh=True)
+        nonce = binding["binding"]
+        exec_cessation.authorize(repository, job_id, binding)
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        (folder / job_id).mkdir()
+        exec_cessation.begin_create(repository.path, job_id, nonce)
+        gone = subprocess.Popen(["sleep", "0.3"], start_new_session=True)
+        dead = capture_process_identity(gone.pid)
+        gone.wait()
+        worker = subprocess.Popen(
+            [sys.executable, "-c", self._WORKER, str(repository.path), job_id, nonce, mode,
+             str(folder)], stdin=subprocess.PIPE, start_new_session=True,
+            cwd=str(Path(__file__).resolve().parents[1]))
+        self.addCleanup(_kill_group, worker.pid)
+        alive = capture_process_identity(worker.pid)
+        repository.put_process_identity(job_id, host_boot_id=dead.host_boot_id,
+            supervisor_pid=dead.pid, supervisor_start_identity=dead.start_identity,
+            supervisor_nonce_hash="0" * 64, child_pid=alive.pid, child_pgid=worker.pid,
+            child_start_identity=alive.start_identity)
+        worker.stdin.write(b"go\n")
+        worker.stdin.close()
+        self.assertEqual(worker.wait(30), -signal.SIGKILL)
+        return repository, job_id, folder, worker.pid
+
+    def _docker_of(self, folder):
+        container = folder / "container"
+
+        def remove(_binding, container_id=None):
+            if container_id is not None:
+                container.unlink(missing_ok=True)
+            gone = not container.exists()
+            return {"removed_verified": gone, "removed": [],
+                    "detail": None if gone else "the recorded container still exists"}
+        listing = mock.patch("sandbox.core.exec_owned_containers", create=True,
+                             side_effect=lambda *_a, **_k: [CID] if container.exists() else [])
+        return listing, remove
+
+    def _until_group_gone(self, pgid):
+        from sandbox.jobs import exec_cessation
+        deadline = time.monotonic() + 15
+        while not exec_cessation._group_gone(pgid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(exec_cessation._group_gone(pgid), _group_listing(pgid))
+
+    def test_a_worker_killed_right_after_the_intent_releases_once_its_launcher_is_gone(self):
+        # Phase 1 committed, then the child died: "go" was never written, but
+        # nothing records that. The launcher reads EOF and exits without
+        # creating its marker; with the child and the launcher's group gone,
+        # Compose provably never ran.
+        from sandbox.jobs import exec_cessation
+        repository, job_id, folder, group = self._worker_dies("intent")
+        self.assertEqual(self._state(repository, job_id), ("unknown", None))
+        self._until_group_gone(group)
+        self.assertFalse((folder / job_id / exec_cessation.GATE_MARKER_NAME).exists())
+        listing, remove = self._docker_of(folder)
+        with listing, _removal(remove):
+            outcome = exec_cessation.settle(repository, job_id)
+        self.assertEqual((outcome["status"], outcome.get("proof")), ("released", "gate_unopened"),
+                         outcome)
+        self.assertFalse((folder / "container").exists())
+        self.assertEqual(_leases(repository, job_id), 0)
+
+    def test_a_worker_killed_right_after_go_is_held_then_adopted_and_removed(self):
+        # "go" written, then the child died: Compose runs on. While its group
+        # lives the job is held; once the create lands and the group is gone,
+        # the labelled container is adopted and removed. Never leaked.
+        from sandbox.jobs import exec_cessation
+        repository, job_id, folder, group = self._worker_dies("go")
+        listing, remove = self._docker_of(folder)
+        with listing, _removal(remove) as removal:
+            held = exec_cessation.settle(repository, job_id)
+        self.assertEqual(held["status"], "unverified", held)
+        removal.assert_not_called()
+        self.assertEqual(_leases(repository, job_id), 1)
+        self.assertTrue((folder / job_id / exec_cessation.GATE_MARKER_NAME).exists())
+        (folder / "release").touch()
+        self._until_group_gone(group)
+        self.assertTrue((folder / "container").exists())
+        with listing, _removal(remove):
+            done = exec_cessation.settle(repository, job_id)
+        self.assertEqual((done["status"], done.get("proof"), done.get("container")),
+                         ("released", "docker", CID), done)
+        self.assertFalse((folder / "container").exists())
+        self.assertEqual(_leases(repository, job_id), 0)
+
+    def test_the_first_state_the_plan_did_not_see_stops_resolve(self):
+        # The plan saw the create never sent; the child sends it while the
+        # seal is tried, and dies right after the first liveness check.
+        # resolve stops at that first observation, never acting under the
+        # old plan.
+        from sandbox.jobs import exec_cessation
+        repository, _service, job_id, binding, _ = self._bound(fresh=True)
+        nonce = binding["binding"]
+        real = exec_cessation._revoke
+
+        def racing(repo, jid, current, **options):
+            if not options:
+                exec_cessation.begin_create(repository.path, job_id, nonce)
+            return real(repo, jid, current, **options)
+        with mock.patch.object(exec_cessation, "_revoke", side_effect=racing), \
+                mock.patch.object(exec_cessation, "_child_gone",
+                                  side_effect=[False] + [True] * 5), \
+                _removal(_gone) as removal:
+            with exec_cessation.settling(repository, job_id):
+                outcome = exec_cessation.resolve(repository, job_id, expected=("never_sent", None))
+        self.assertEqual((outcome["status"], outcome.get("create")), ("waiting", "unspawned"),
+                         outcome)
+        removal.assert_not_called()
+        self.assertEqual(_events(repository, job_id, "exec_container_removed"), [])
+        self.assertEqual(_events(repository, job_id, "exec_cleanup_attempt"), [])
+        self.assertEqual(len(_events(repository, job_id, "exec_launch_revoked")), 0)
+
+    def test_a_reused_child_pid_counts_as_gone(self):
+        # The recorded child PID now names another live process (a different
+        # start time): the job is not waiting on it.
+        from sandbox.jobs import exec_cessation
+        from sandbox.jobs.process import capture_process_identity
+        repository, _service, job_id, binding, _ = self._bound(fresh=True)
+        exec_cessation.begin_create(repository.path, job_id, binding["binding"])
+        other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        observed = capture_process_identity(other.pid)
+
+        def record(start_identity):
+            repository.put_process_identity(job_id, host_boot_id=observed.host_boot_id,
+                supervisor_pid=_exited_pid(), supervisor_start_identity="0",
+                supervisor_nonce_hash="0" * 64, child_pid=other.pid, child_pgid=other.pid,
+                child_start_identity=start_identity)
+        record(observed.start_identity)
+        self.assertTrue(exec_cessation.waiting_on_child(repository, job_id))
+        record("not-" + observed.start_identity)
+        self.assertFalse(exec_cessation.waiting_on_child(repository, job_id))
+        outcome, removal = self._resolve(repository, job_id)
+        self.assertEqual((outcome["status"], outcome["proof"]["source"]),
+                         ("proven", "create_never_issued"), outcome)
 
     def test_the_lost_supervisor_fence_and_the_childs_create_cannot_interleave(self):
         # The fence reads the create as never sent; the live child tries to
@@ -2613,7 +2981,8 @@ class ExecCessationGuardTests(unittest.TestCase):
                                            expected_plan=plan["plan_digest"])
         self.assertEqual(len(calls), 2)
         removal.assert_not_called()
-        self.assertEqual(done["status"], "changed", done)
+        # The child that moved it on still runs, so the job waits for it.
+        self.assertEqual(done["status"], "waiting", done)
         self.assertEqual(self._state(repository, job_id), ("created", CID))
         self.assertEqual(_fences(repository, job_id), fences)
         self.assertEqual(_events(repository, job_id, "exec_container_removed"), [])
@@ -2832,13 +3201,13 @@ class SupervisorErrorPathTests(unittest.TestCase):
     def test_a_create_sent_but_never_spawned_fails_the_job(self):
         repository, job_id, released, removal = self._fail(_gone, state="unspawned")
         self.assertTrue(released)
-        self.assertIsNone(removal.call_args.args[1])
+        removal.assert_not_called()
         self.assertEqual(repository.get(job_id)["lifecycle"], "failed")
 
     def test_a_create_never_sent_is_sealed_and_fails_the_job(self):
         repository, job_id, released, removal = self._fail(_gone, state="never_sent")
         self.assertTrue(released)
-        self.assertIsNone(removal.call_args.args[1])
+        removal.assert_not_called()
         self.assertEqual(repository.get(job_id)["lifecycle"], "failed")
 
 

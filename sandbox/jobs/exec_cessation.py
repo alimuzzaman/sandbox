@@ -16,29 +16,48 @@ Recorded state, checked against Docker, decides; process scans do not:
   reaches the child through a pipe only after the child's identity is
   persisted (``exec_launch_authorized``).
 * The child records ``exec_create_sent`` before its one create, in a
-  transaction that fails once the launch was revoked; ``exec_create_spawned``
-  with the Compose launcher's PID before Compose may run (it waits on a
-  pipe for that, and "go" is written inside the same transaction); and
-  Docker's acknowledged container ID (``exec_container_created``) before
-  starting it. Each of these steps, and the start itself (``may_start``),
-  is one write transaction that reads the job's lifecycle and refuses once
-  it is not ``running``: ``sb job-cancel`` commits ``cancelling`` before it
-  signals, so a recorded cancel stops the next step even before the signal
-  lands. The lost-supervisor fence checks the create in the same kind of
-  transaction, and settlement acts only on the create state it planned from.
+  transaction that fails once the launch was revoked. The handoff to
+  Compose then has two phases, and no Docker call or pipe write ever runs
+  inside a transaction: phase 1 records the launch intent
+  (``exec_create_spawned``, the Compose launcher's PID and group) in one
+  short write transaction and commits; outside any transaction the daemon
+  ID, cancellation, the job's lifecycle and the deadline are checked; phase
+  2 then either writes "go" to the launcher's pipe or records
+  ``exec_gate_closed`` (proof that "go" was never written) and writes
+  nothing. Docker's acknowledged container ID (``exec_container_created``)
+  is recorded before the start. The intent, the ID and the start
+  (``may_start``) each read the job's lifecycle in their own write
+  transaction and refuse once it is not ``running``: ``sb job-cancel``
+  commits ``cancelling`` before it signals, so a recorded cancel stops the
+  next step even before the signal lands. The lost-supervisor fence checks
+  the create in the same kind of transaction, and settlement acts only on
+  the create state it planned from.
 * A proof (``exec_container_removed``) is recorded only by the supervisor or a
-  reconciler, on the recorded daemon (its ID answering at the recorded
-  endpoint, a restarted engine's new socket included):
+  reconciler. These states never reached Docker and are proven without it,
+  so a refusal before launch releases even when the engine is gone (Docker
+  is listed once, best effort: a container that carries the label anyway
+  holds the job; an engine that does not answer does not):
   - never sent: the launch is now revoked (``exec_launch_revoked``, written
     in the same kind of transaction, so no create can follow);
-  - sent but never spawned, and the child is gone: Compose never ran;
-  - created: the recorded container ID no longer exists;
-  and in each case no container carries the label. A spawned create with no
-  recorded ID is unknown: it is resolved when the labelled container is
-  found, whose ID is then recorded before anything is removed, or by an
-  operator's plan-bound release (``sb job-reconcile --job-id ID
-  --release-unknown-create --reason ...``). A proof must name the current
-  binding and the fence generation it was planned under.
+  - sent with no launch intent, and the child gone (its recorded identity,
+    so a reused PID counts as gone): revoked the same way, so "go" can no
+    longer be written;
+  - intent followed by ``exec_gate_closed``: "go" was never written.
+  The rest are checked on the recorded daemon (its ID answering at the
+  recorded endpoint, a restarted engine's new socket included):
+  - created: the recorded container ID no longer exists and no container
+    carries the label;
+  - an intent with no gate record (unknown: "go" may have been written):
+    the launcher creates a marker file after it reads "go" and before
+    Compose runs. With the child, the launcher and its whole process group
+    gone and no marker, Compose never ran, and it is proven like the states
+    above (``gate_unopened``). Otherwise one labelled container is adopted
+    (its ID recorded first) and then removed; an empty listing proves
+    nothing (a create can land after it) and holds the fence, for a later
+    pass or an operator's plan-bound release (``sb job-reconcile --job-id ID
+    --release-unknown-create --reason ...``).
+  A proof must name the current binding and the fence generation it was
+  planned under.
 * These events are written only here; the registry's generic event writer
   refuses them (RESERVED_EVENTS). The child's receipt reports the command
   outcome only.
@@ -70,15 +89,17 @@ CREATE_SENT = "exec_create_sent"
 CREATE_SPAWNED = "exec_create_spawned"
 CREATED = "exec_container_created"
 REVOKED = "exec_launch_revoked"
+GATE_CLOSED = "exec_gate_closed"
 REMOVED = "exec_container_removed"
 ATTEMPT = "exec_cleanup_attempt"
 RESERVED_EVENTS = frozenset({BOUND, AUTHORIZED, CREATE_SENT, CREATE_SPAWNED, CREATED, REVOKED,
-                             REMOVED, ATTEMPT})
+                             GATE_CLOSED, REMOVED, ATTEMPT})
 FENCE = "supervisor_stop_uncertain"
 CLEANUP_REASON = "exec_container_cleanup_unverified"
 RECONCILED_REASON = "exec_container_reconciled"
 RECEIPT_NAME = "exec-container.json"
 OVERRIDE_NAME = "exec-service.json"
+GATE_MARKER_NAME = "exec-gate-opened"
 RECEIPT_MAX_BYTES = 4096
 REFUSAL = "owned work cessation is uncertain; retain job authority"
 RETRY_SECONDS = 60.0
@@ -178,8 +199,13 @@ def _for_binding(connection, job_id: str, kind: str, current: dict | None) -> li
 
 
 def creation(connection, job_id: str, current: dict | None) -> tuple[str, str | None]:
-    """The job's one create: ``never_sent``, ``unspawned`` (sent, Compose not
-    started), ``unknown`` (started, no ID) or ``created``, with its container ID."""
+    """The job's one create, with its container ID.
+
+    ``never_sent``; ``unspawned`` (sent, no launch intent: "go" was never
+    written); ``gate_closed`` (launch intent, then the child recorded that it
+    never wrote "go"); ``unknown`` (launch intent and nothing after it: "go"
+    may have been written); ``created``.
+    """
     if not _for_binding(connection, job_id, CREATE_SENT, current):
         return "never_sent", None
     created = _for_binding(connection, job_id, CREATED, current)
@@ -187,6 +213,8 @@ def creation(connection, job_id: str, current: dict | None) -> tuple[str, str | 
         return "created", created[-1][1].get("container_id")
     if not _for_binding(connection, job_id, CREATE_SPAWNED, current):
         return "unspawned", None
+    if _for_binding(connection, job_id, GATE_CLOSED, current):
+        return "gate_closed", None
     return "unknown", None
 
 
@@ -201,6 +229,13 @@ def _valid_proof(connection, job_id: str, payload: dict, current: dict | None) -
         return state == "never_sent" and bool(_for_binding(connection, job_id, REVOKED, current))
     if source == "create_never_issued":
         return state == "unspawned" and bool(_for_binding(connection, job_id, REVOKED, current))
+    if source == "gate_closed":
+        return state == "gate_closed"
+    if source == "gate_unopened":
+        evidence = payload.get("evidence")
+        return (state == "unknown" and isinstance(evidence, dict)
+                and all(evidence.get(name) is True for name in _LAUNCH_EVIDENCE)
+                and evidence.get("gate_opened") is False)
     if source == "operator_release":
         return (state == "unknown" and bool(payload.get("actor"))
                 and bool(payload.get("reason")) and isinstance(payload.get("evidence"), dict))
@@ -399,18 +434,19 @@ def create_state(registry_path, job_id: str, nonce: str) -> str | None:
         repository.close()
 
 
-def record_spawned(registry_path, job_id: str, nonce: str, pid: int, *, go=None) -> bool:
-    """Record the Compose launcher's PID and process group, then release it; False refuses.
+def record_spawned(registry_path, job_id: str, nonce: str, pid: int, *, gate_marker=None) -> bool:
+    """Phase 1 of the launch: record the intent (the Compose launcher's PID and group); False refuses.
 
-    One write transaction decides: the job must still be running (a
-    cancel commits ``cancelling`` before it signals, so a recorded cancel
-    refuses here), its create sent and not yet spawned, the launch not
-    revoked. ``go()`` (which lets Compose run) is called inside the
-    transaction, after the record and before the commit; when it returns
-    False or raises, the record rolls back and the create stays unspawned. The launcher stays in
-    the job's process group, so the Compose plugin it starts does too; the
-    group being empty is what an operator's release of an unknown create
-    needs.
+    One short write transaction, with no Docker call and no pipe write in
+    it: the job must still be running (a cancel commits ``cancelling``
+    before it signals, so a recorded cancel refuses here), its create sent
+    and not yet spawned, the launch not revoked. Only after this commits may
+    the caller check the daemon, cancellation and the deadline and then
+    either write "go" or record the gate closed (``record_gate_closed``).
+    The launcher stays in the job's process group, so the Compose plugin it
+    starts does too; that group being empty is what settling an uncertain
+    launch needs. ``gate_marker`` is the file the launcher creates once it
+    has read "go", before Compose runs; it is recorded with the intent.
     """
     try:
         group = os.getpgid(pid)
@@ -425,19 +461,38 @@ def record_spawned(registry_path, job_id: str, nonce: str, pid: int, *, go=None)
                     or creation(connection, job_id, current)[0] != "unspawned"
                     or _for_binding(connection, job_id, REVOKED, current)):
                 return False
-            _insert_event(connection, job_id, CREATE_SPAWNED, {"binding": nonce, "pid": int(pid),
-                                                                "pgid": int(group)})
-            if go is not None and not go():
-                raise _GoRefused
+            _insert_event(connection, job_id, CREATE_SPAWNED, {
+                "binding": nonce, "pid": int(pid), "pgid": int(group),
+                **({} if gate_marker is None else {"gate_marker": str(gate_marker)})})
         return True
-    except _GoRefused:
-        return False
     finally:
         repository.close()
 
 
-class _GoRefused(Exception):
-    """``go`` refused: Compose must not run, so the spawn record rolls back."""
+def record_gate_closed(registry_path, job_id: str, nonce: str) -> bool:
+    """Phase 2, refused: record that "go" was never written for the launch intent.
+
+    The caller writes nothing to the gate after calling this, whatever it
+    returns. With the record, settlement accepts the create without Docker:
+    Compose never got "go". Without it (the write failed), the launch stays
+    uncertain and is settled by listing.
+    """
+    try:
+        repository = _open(registry_path, read_only=False)
+    except Exception:  # noqa: BLE001 - unrecorded: the launch stays uncertain
+        return False
+    try:
+        with repository.transaction(immediate=True) as connection:
+            current = _binding(connection, job_id)
+            if (current is None or current.get("binding") != nonce
+                    or creation(connection, job_id, current)[0] != "unknown"):
+                return False
+            _insert_event(connection, job_id, GATE_CLOSED, {"binding": nonce})
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        repository.close()
 
 
 def record_created(registry_path, job_id: str, nonce: str, container_id: str) -> bool:
@@ -612,10 +667,69 @@ def _owned(current: dict) -> list[str] | None:
         return None
 
 
+def _identity_gone(pid, start_identity, boot_id) -> bool:
+    """The recorded process no longer runs.
+
+    Gone: its PID is absent or an unreaped zombie, or the PID now names
+    another process (a different start time) or the host booted since (a
+    reused PID counts as dead). With no recorded start time only the PID is
+    checked; an identity that cannot be read is not proof either way, so the
+    process counts as running.
+    """
+    if _process_gone(pid):
+        return True
+    if not start_identity:
+        return False
+    from .process import capture_process_identity, is_boot_session_identity
+    observed = capture_process_identity(pid)
+    if observed is None:
+        return _process_gone(pid)
+    if is_boot_session_identity(boot_id) and observed.host_boot_id != boot_id:
+        return True
+    return observed.start_identity != start_identity
+
+
+def _child_gone_of(process: dict) -> bool:
+    return _identity_gone(process.get("child_pid"), process.get("child_start_identity"),
+                          process.get("host_boot_id"))
+
+
+def _supervisor_gone_of(process: dict) -> bool:
+    return _identity_gone(process.get("supervisor_pid"), process.get("supervisor_start_identity"),
+                          process.get("host_boot_id"))
+
+
 def _child_gone(repository, job_id: str) -> bool:
-    """The job's child exited: it can no longer start Compose."""
+    """The job's child exited (its recorded identity, not just its PID): it can no longer start Compose."""
+    return _child_gone_of(repository.snapshot(job_id).get("process") or {})
+
+
+_LAUNCH_EVIDENCE = ("child_gone", "launcher_gone", "launcher_group_gone")
+
+
+def _gate_marker(job_id: str, payload: dict) -> Path | None:
+    path = Path(str(payload.get("gate_marker") or ""))
+    return path if path.name == GATE_MARKER_NAME and path.parent.name == job_id else None
+
+
+def _launch_evidence(repository, job_id: str, current: dict) -> dict:
+    """Whether an uncertain launch is over and whether Compose ever got "go".
+
+    The child (the only writer of "go"), the Compose launcher and its whole
+    process group must be gone, read first. ``gate_opened``: whether the
+    launcher's marker exists (it is created after "go" is read and before
+    Compose runs), or None when the intent recorded no marker.
+    """
     process = repository.snapshot(job_id).get("process") or {}
-    return _process_gone(process.get("child_pid"))
+    with repository.transaction() as connection:
+        launcher, group = _launcher(connection, job_id, current,
+                                    child_pgid=process.get("child_pgid"))
+        spawned = _for_binding(connection, job_id, CREATE_SPAWNED, current)
+    evidence = {"child_gone": _child_gone_of(process), "launcher_gone": _process_gone(launcher),
+                "launcher_group_gone": _group_gone(group)}
+    marker = _gate_marker(job_id, spawned[-1][1]) if spawned else None
+    evidence["gate_opened"] = None if marker is None else marker.exists()
+    return evidence
 
 
 def _launcher(connection, job_id: str, current: dict | None, child_pgid=None) -> tuple:
@@ -661,23 +775,39 @@ def resolve(repository, job_id: str, *, retry_seconds: float | None = None,
             expected: tuple | None = None) -> dict:
     """Account for the job's one create and record its proof; hold ``settling`` first.
 
-    Returns ``{"status": "proven" | "unverified" | "skipped" | "waiting", ...}``.
-    ``waiting``: the create was sent and the child that may still start
-    Compose runs, so nothing is probed and no attempt is recorded. Otherwise
-    the Docker attempt is recorded before any probe, and ``retry_seconds``
-    skips a job whose last attempt is more recent than that. Never sent: the
-    launch is revoked, so none can follow. Sent but never spawned: the child
-    must be gone. Created: the recorded ID is removed and must no longer
-    exist. Unknown: resolved only when Docker lists exactly one labelled
-    container, whose ID is recorded before it is removed. In every case
-    Docker must list no labelled container on the recorded daemon.
+    Returns ``{"status": "proven" | "unverified" | "skipped" | "waiting" | "changed", ...}``.
+
+    These never reached Docker and are proven from the registry and the
+    processes: never sent (the launch is revoked, so none can follow); sent
+    but no launch intent, with the child gone (revoked, so "go" can no longer
+    be written); the gate recorded closed after the intent; an intent with
+    no gate record whose launcher and its group are gone without having
+    created its marker (it never read "go"). Docker is listed once, best
+    effort: a labelled container it lists holds the job (it is not the
+    job's to remove), an engine that does not answer does not.
+    ``waiting``: the create was sent and the child that may still record
+    its intent runs.
+
+    Otherwise the Docker attempt is recorded before any probe, and
+    ``retry_seconds`` skips a job whose last attempt is more recent. Created:
+    the recorded ID is removed and must no longer exist. Unknown (Compose
+    may have run): one labelled container is adopted (its ID recorded) and
+    then removed; anything else, an empty listing included, stays
+    unverified, since a create can land after the listing.
 
     ``expected`` is the ``(create, container)`` a plan was made from (its
-    digest confirmed): when the create moved on from it, ``changed`` is
-    returned before any ID is adopted or removed, checked inside the write
-    transaction that would act on it, and nothing is recorded.
+    digest confirmed). The first observation of any other state returns
+    ``changed`` (``waiting`` while the child runs), with nothing adopted,
+    removed or recorded.
     """
     changed = {"status": "changed", "reason": "the job's create moved on since the plan; plan again"}
+
+    def diverged(state):
+        if not _child_gone(repository, job_id):
+            return {"status": "waiting", "create": state, "reason": (
+                "the job's create moved on since the plan and its child still runs")}
+        return {**changed, "create": state}
+
     with repository.transaction() as connection:
         current = _binding(connection, job_id)
         generation = fence_generation(connection, job_id)
@@ -685,38 +815,58 @@ def resolve(repository, job_id: str, *, retry_seconds: float | None = None,
     if current is None:
         return {"status": "unverified", "reason": "the job recorded no binding"}
     if expected is not None and (state, container_id) != tuple(expected):
-        return {**changed, "create": state}
+        return diverged(state)
     if state == "never_sent" and not _revoke(repository, job_id, current):
-        # The child sent its create first; account for that instead.
+        # The child sent its create first.
         with repository.transaction() as connection:
             state, container_id = creation(connection, job_id, current)
-        if expected is not None and not (state == "unspawned"
-                                         and not _child_gone(repository, job_id)):
-            # Not what the plan was made from (a live child's unspawned
-            # create waits below instead).
-            return {**changed, "create": state}
-    # Checked on the state as it stands now, after any refresh above.
-    if state == "unspawned" and not _child_gone(repository, job_id):
-        return {"status": "waiting", "create": state, "reason": (
-            "the create was sent and the job's child, which may still start Compose, runs")}
-    # Recorded only once the job goes on to Docker.
-    if not _attempt(repository, job_id, current, retry_seconds):
-        return {"status": "skipped", "reason": "a Docker check ran recently"}
-    if state == "never_sent":
-        source = "create_never_sent"
-    elif state == "unspawned":
+        if expected is not None:
+            return diverged(state)
+    if state == "unspawned":
+        # One liveness check, then the seal decides: a child that records its
+        # intent meanwhile makes the seal fail.
+        if not _child_gone(repository, job_id):
+            return {"status": "waiting", "create": state, "reason": (
+                "the create was sent and the job's child, which may still start Compose, runs")}
         if not _revoke(repository, job_id, current, allow="unspawned"):
             return changed if expected is not None else {
                 "status": "unverified", "reason": "the job's create moved on; plan again"}
-        source = "create_never_issued"
-    else:
-        source = "docker"
+    sources = {"never_sent": "create_never_sent", "unspawned": "create_never_issued",
+               "gate_closed": "gate_closed"}
+    evidence = None
     if state == "unknown":
+        evidence = _launch_evidence(repository, job_id, current)
+        if all(evidence[name] for name in _LAUNCH_EVIDENCE) and evidence["gate_opened"] is False:
+            # The launcher is gone and never created its marker: it never
+            # read "go", so Compose never ran.
+            sources["unknown"] = "gate_unopened"
+    if state in sources:
+        # Never reached Docker: proven from the registry and the processes.
+        # Docker is asked once, best effort, only to catch a container that
+        # carries the label anyway (not the job's to remove); an engine that
+        # does not answer does not hold the job.
+        listed = _owned(current)
+        if listed:
+            return {"status": "unverified", "create": state, "containers": listed, "reason": (
+                f"{len(listed)} container(s) carry the job's label though its create never "
+                "reached Docker; they are not the job's to remove")}
+        proof = {"binding": current["binding"], "removed_verified": True, "source": sources[state],
+                 **({"evidence": evidence} if state == "unknown" else {})}
+        if not record_proof(repository, job_id, proof, generation=generation):
+            return {"status": "unverified", "reason": "the job's create or fence changed; plan again"}
+        return {"status": "proven", "proof": proof}
+    # Recorded only once the job goes on to Docker.
+    if not _attempt(repository, job_id, current, retry_seconds):
+        return {"status": "skipped", "reason": "a Docker check ran recently"}
+    if state == "unknown":
+        # Compose may have run: only a container Docker lists settles it. An
+        # empty listing proves nothing, since a create can land after it.
         owned = _owned(current)
         if owned is None or len(owned) != 1:
-            return {"status": "unverified", "create": "unknown", "reason": (
-                "the container create's outcome is unknown (Compose was started, no container ID "
-                "recorded)" + ("" if owned is None else f"; {len(owned)} labelled container(s) listed"))}
+            return {"status": "unverified", "create": "unknown", "evidence": evidence, "reason": (
+                "the container create's outcome is unknown (Compose may have been released, no "
+                "container ID recorded)" + ("" if owned is None else
+                                            f"; {len(owned)} labelled container(s) listed"))}
         # Record the ID before anything is removed: it is the only evidence.
         # The adoption is refused when the create moved on meanwhile.
         with repository.transaction(immediate=True) as connection:
@@ -728,8 +878,8 @@ def resolve(repository, job_id: str, *, retry_seconds: float | None = None,
     if check.get("removed_verified") is not True:
         return {"status": "unverified", "reason": check.get("detail"), "check": check,
                 "create": state, "container_id": container_id}
-    proof = {"binding": current["binding"], "removed_verified": True, "source": source,
-             **({"container_id": container_id} if source == "docker" else {})}
+    proof = {"binding": current["binding"], "removed_verified": True, "source": "docker",
+             "container_id": container_id}
     if not record_proof(repository, job_id, proof, generation=generation):
         return {"status": "unverified", "reason": "the job's fence changed; plan again"}
     return {"status": "proven", "proof": proof}
@@ -809,12 +959,10 @@ def _fence(connection, job_id: str, detail: dict, *, exit_code=None) -> bool:
     return True
 
 
-def _waiting(connection, job_id: str, current: dict | None) -> bool:
-    if current is None or creation(connection, job_id, current)[0] != "unspawned":
-        return False
-    row = connection.execute("SELECT child_pid FROM process_identities WHERE job_id=?",
-                             (job_id,)).fetchone()
-    return not _process_gone(row[0] if row is not None else None)
+def _waiting(connection, job_id: str, current: dict | None, child_alive: bool) -> bool:
+    """Database only: the create is sent and unspawned, and the caller saw the child alive."""
+    return (child_alive and current is not None
+            and creation(connection, job_id, current)[0] == "unspawned")
 
 
 def waiting_on_child(repository, job_id: str) -> bool:
@@ -824,8 +972,9 @@ def waiting_on_child(repository, job_id: str) -> bool:
     nothing fences it until the child is gone.
     """
     with contextlib.suppress(Exception):
+        alive = not _child_gone(repository, job_id)
         with repository.transaction() as connection:
-            return _waiting(connection, job_id, _binding(connection, job_id))
+            return _waiting(connection, job_id, _binding(connection, job_id), alive)
     return False
 
 
@@ -833,15 +982,18 @@ def hold_unresolved(repository, job_id: str) -> None:
     """A bound job whose supervisor is lost: report it cancelling, keep its lease.
 
     Database only, so status reads stay fast; ``sb job-reconcile`` proves
-    the container gone later. The check and the fence are one write
+    the container gone later. The create check and the fence are one write
     transaction, so the child cannot record its create between them: a job
     waiting on its live child is left alone, and once fenced (cancelling) the
-    child's next step refuses.
+    child's next step refuses. The child's liveness is read before that
+    transaction (no process probe runs inside it); a child that dies in
+    between only leaves the job for the next pass.
     """
     with contextlib.suppress(Exception):
+        alive = not _child_gone(repository, job_id)
         with repository.transaction(immediate=True) as connection:
             current = _binding(connection, job_id)
-            if current is not None and not _waiting(connection, job_id, current):
+            if current is not None and not _waiting(connection, job_id, current, alive):
                 _fence(connection, job_id, {"reason": "supervisor_lost"})
 
 
@@ -859,8 +1011,7 @@ def hold_if_lost(repository, job_id: str) -> None:
         if (row is None or row[0] not in BOUND_KINDS or row[1] not in _ACTIVE
                 or (row[1] == "cancelling" and row[2] == CLEANUP_REASON)):
             return
-        pid = (repository.snapshot(job_id).get("process") or {}).get("supervisor_pid")
-        if _process_gone(pid):
+        if _supervisor_gone_of(repository.snapshot(job_id).get("process") or {}):
             hold_unresolved(repository, job_id)
 
 
@@ -873,8 +1024,9 @@ def _release_evidence(repository, job_id: str, plan: dict) -> dict:
     land after the listing. A request the daemon already accepted can still
     be in flight; that part is the operator's judgement.
     """
-    evidence = {"supervisor_gone": _process_gone(plan["supervisor_pid"]),
-                "child_gone": _process_gone(plan["child_pid"]),
+    process = repository.snapshot(job_id).get("process") or {}
+    evidence = {"supervisor_gone": _supervisor_gone_of(process),
+                "child_gone": _child_gone_of(process),
                 "launcher_gone": _process_gone(plan["launcher_pid"]),
                 "launcher_group_gone": _group_gone(plan["launcher_pgid"]),
                 "daemon_answers": None, "socket_replaced": None, "labelled_containers": None}
@@ -928,7 +1080,7 @@ def _plan(repository, job_id: str, *, release_reason: str | None = None
             "launcher_pgid": launcher_group}
     if snapshot["lifecycle"] not in _ACTIVE:
         return plan, None if refusal is None else "the job is terminal but still fenced"
-    if not _process_gone(process.get("supervisor_pid")):
+    if not _supervisor_gone_of(process):
         return plan, "the job's supervisor is still running; wait for it or cancel the job"
     if release_reason is not None:
         if state != "unknown":

@@ -792,58 +792,73 @@ Docker is the source of truth for whether the job's container is gone:
   lock, and that the recorded daemon answers at the recorded socket
   (`wordpress_exec_launch_refused` otherwise).
 - The job has one create. The child records `exec_create_sent` before sending
-  it, in a transaction that fails once the launch is revoked;
-  `exec_create_spawned` with the Compose launcher's PID and process group
-  before Compose may run (Compose waits on a pipe for that record, and the
-  Compose plugin it starts stays in that group); and the acknowledged container
-  ID (`exec_container_created`) before starting it. Under the range lock the
-  deadline, cancellation and the recorded daemon ID (`docker info` on the
-  socket) are checked; then one write transaction records the spawn and
-  writes "go" only while the job is still `running`, the deadline and
-  cancellation allow it and the socket file is unchanged. Otherwise the record
-  rolls back and the create stays unspawned. The daemon ID is asked again
-  before Docker's container ID is accepted and before the start.
-- Each of the child's steps is decided in one write transaction against the
-  job's recorded lifecycle: the create record, the spawn record with its "go",
-  accepting the container ID, and the start. `sb job-cancel` commits
-  `cancelling` before it signals, so a cancel recorded first refuses the next
-  step even before the signal lands; a step decided first runs and the signal
-  stops it. A create already sent is then settled like any other. The fence for
-  a lost supervisor (`hold_unresolved`) checks the create and fences in one such
-  transaction too, so the child cannot record its create between the check and
-  the fence.
-- A launch refused before Compose ran (no engine, the range lock or range
-  preparation refused or out of budget, the socket changed, or the spawn record
-  refused) is a pre-launch refusal: exit 126 with
+  it, in a transaction that fails once the launch is revoked. The handoff to
+  Compose has two phases, and no Docker call or pipe write runs inside a
+  database transaction. Compose's launcher starts and waits on a pipe for "go"
+  (the Compose plugin it starts stays in its process group). Phase 1 records
+  the launch intent, `exec_create_spawned` with the launcher's PID and process
+  group, in one short write transaction, and commits. Then, outside any
+  transaction, the recorded daemon ID (`docker info` on the socket),
+  cancellation, the job's recorded lifecycle and the deadline are checked.
+  Phase 2 writes "go" only if all of them allow it; otherwise it records
+  `exec_gate_closed`, proof that "go" was never written, and writes nothing.
+  The launcher creates a marker file (`exec-gate-opened`, recorded with the
+  intent) once it has read "go" and before Compose runs, and runs nothing if it
+  cannot.
+  The acknowledged container ID (`exec_container_created`) is recorded before
+  the start; the daemon ID is asked again before it is accepted and before the
+  start.
+- The launch intent, accepting the container ID and the start are each decided
+  in one write transaction against the job's recorded lifecycle. `sb
+  job-cancel` commits `cancelling` before it signals, so a cancel recorded first
+  refuses the next step even before the signal lands; a step decided first runs
+  and the signal stops it. A create already released is then settled like any
+  other. The fence for a lost supervisor (`hold_unresolved`) checks the create
+  and fences in one such transaction too, so the child cannot record its create
+  between the check and the fence; the child's liveness is read just before
+  that transaction.
+- A launch refused before Compose got "go" (no engine, the range lock or range
+  preparation refused or out of budget, the socket changed, the intent
+  refused, or the gate recorded closed) is a pre-launch refusal: exit 126 with
   `wordpress_exec_launch_refused` (exit 124 with `exec_timed_out` once the
-  budget is spent), no fence, and the job releases through the never-issued
-  proof once its child is gone.
+  budget is spent). The job then releases with no fence, even when the engine
+  is gone.
 - A proof is recorded only by the supervisor or a reconciler, from the
-  registry and Docker, never from the child's receipt. A check runs on the
-  recorded daemon: its ID must answer at the recorded endpoint, on the
-  recorded socket or, after an engine restart, on the new one.
+  registry (and, where a create may have reached Docker, Docker), never from
+  the child's receipt. A process counts as gone by its recorded identity (boot
+  ID and start time), so a PID reused by another process counts as gone.
+  These never reached Docker, and are proven without it. Docker is listed
+  once, best effort: a container that carries the binding label anyway is not
+  the job's to remove and holds the job; an engine that does not answer does
+  not hold it.
   - create never sent: the launch is revoked, so the create can no longer be
-    sent, and the binding label lists nothing;
-  - create sent but Compose never spawned, and the child gone: it never
-    reached Docker, and the binding label lists nothing;
+    sent;
+  - create sent with no launch intent, and the child gone: the launch is
+    revoked, so "go" can no longer be written;
+  - launch intent followed by `exec_gate_closed`: "go" was never written;
+  - launch intent with no gate record, the child, the Compose launcher and
+    every process in the launcher's group gone, and no marker file: the
+    launcher never read "go", so Compose never ran (`gate_unopened`).
+
+  The rest are checked on the recorded daemon: its ID must answer at the
+  recorded endpoint, on the recorded socket or, after an engine restart, on the
+  new one.
   - create recorded: that container ID no longer exists and the binding label
     lists nothing;
-  - create spawned with no ID recorded (the call was killed, timed out or
-    listed nothing): the outcome is unknown and the job stays fenced. The
-    adapter removes nothing then. Settlement resolves it when Docker lists
-    exactly one container with the binding label: that ID is recorded first,
-    then removed. An unknown create whose container never appears is released
-    only by an operator: `sb job-reconcile --job-id <id>
-    --release-unknown-create --reason "..."` plans the release with its
-    evidence, in this order: the supervisor, the child, the Compose launcher
-    and every process in the launcher's group are gone (a spawn recorded by
-    69700529 carries no group; its launcher ran in the child's group, which
-    is used instead); only then a fresh
-    Docker listing on the recorded daemon shows no container with the label.
+  - launch intent with no gate record and no ID, where the marker exists or
+    the launcher may still run (a spawn recorded by 69700529 carries no group,
+    and its launcher ran in the child's group, which is used instead; a spawn
+    recorded before the marker existed counts as opened): Compose may have
+    run, the outcome is unknown, and the adapter removes nothing. Exactly one
+    container with the binding label is adopted (its ID recorded first) and
+    then removed. An empty listing proves nothing, since a create can land
+    after it (a Compose plugin that left the launcher's group, or an engine
+    that registers the container late), so the job stays fenced for a later
+    pass. An operator can release such a create: `sb
+    job-reconcile --job-id <id> --release-unknown-create --reason "..."` plans
+    the release with its evidence (the supervisor too must be gone), and
     `--confirm --expected-plan <digest>` checks again in the same order and
-    records the release with the actor and reason. A create request the daemon
-    had already accepted can still be in flight after its client is gone, so
-    the release is the operator's judgement, not a proof.
+    records the release with the actor and reason.
 - Cleanup acts on the recorded daemon only, and removes only the recorded or
   adopted container ID, after its binding label matches. With no ID recorded
   nothing is removed. A container that merely has the job's name is never
@@ -867,9 +882,10 @@ job is retried at most once a minute (checked under the job's lock). A job
 whose child is still alive with a create sent but not spawned is reported as
 `waiting`: it runs no probe, records no attempt, adds no fence, keeps its
 Compose file and does not count. Settlement acts only on the create state it
-planned from (with `--confirm`, the state whose digest matched): if the child
-moved its create on in between, the job is reported `changed`, nothing is
-adopted, removed or fenced, and the next plan accounts for the new state. This holds when the child sends its create
+planned from (with `--confirm`, the state whose digest matched): the first time
+it sees any other state it stops and reports `changed` (`waiting` while the
+child runs); nothing is adopted, removed or fenced, and the next plan accounts
+for the new state. This holds when the child sends its create
 while the reconciler is sealing the launch, too, and for service startup's
 reconciliation, which leaves such a job running instead of marking it lost. `sb
 job-reconcile --job-id <id>` plans the recovery of one job; `--confirm
@@ -893,6 +909,12 @@ Known limits of WordPress exec:
 - The attach client's exit status is the only attach-completion signal the
   Docker CLI gives. An attach error whose status happens to equal the
   command's own exit code cannot be told apart from a clean exit.
+- The operator release of an unknown create rests on every client process
+  being gone and an empty listing. A create request the daemon had already
+  accepted could still land after the listing; the label then names a
+  container no job holds.
+- The marker file proves Compose never ran only if nothing else deletes it
+  while the job is unsettled; it lives in the job's own private directory.
 - The operator release records an actor taken from the environment (user and
   host). On a shared account it cannot tell which person ran it; the reason
   text is the only record of that.

@@ -951,12 +951,13 @@ _EXEC_CLEARED_ENVIRONMENT = frozenset({
     "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
     "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_REMOVE_ORPHANS",
     "COMPOSE_ENV_FILES", "COMPOSE_PATH_SEPARATOR"})
-# The daemon probe inside the spawn record's write transaction: short, so
-# other writers of the job database (busy timeout 5 s) are not starved.
-EXEC_GO_PROBE_SECONDS = 2.0
 # Compose starts only after the job records the launcher's PID: the wrapper
 # waits for "go" on stdin and exits without running Compose on anything else.
-_EXEC_GATE = 'IFS= read -r go || exit 125; [ "$go" = go ] || exit 125; exec "$@" </dev/null'
+# Having read "go", it creates its marker file (the first argument) before it
+# runs Compose, and runs nothing if it cannot: a marker that does not exist
+# once the wrapper's group is gone proves Compose never ran.
+_EXEC_GATE = ('m=$1; shift; IFS= read -r go || exit 125; [ "$go" = go ] || exit 125; '
+              ': > "$m" || exit 125; exec "$@" </dev/null')
 # Keys of the wp service a one-off copy drops, as `compose run` does.
 _EXEC_DROPPED_KEYS = (
     "ports", "depends_on", "healthcheck", "container_name", "restart", "build", "links",
@@ -1185,7 +1186,8 @@ def exec_label_clear(binding: dict) -> dict:
 
 def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
                  timeout: float, cancellation=None, on_spawn=None, private: bool = False,
-                 deadline: float | None = None):
+                 deadline: float | None = None, may_go=None, on_gate_closed=None,
+                 gate_marker=None):
     """``docker compose`` on a job's own exec project and generated file.
 
     The project (``sandbox-exec-<job>``) is not the stack's, so the stack's
@@ -1199,13 +1201,14 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
     external, so it takes no range override. One budget, the earlier of
     ``timeout`` and the absolute monotonic ``deadline``, covers the range
     lock wait, range preparation, every probe and the command. With
-    ``on_spawn``, Compose starts only on "go", under the range lock: the
-    deadline, cancellation and the recorded daemon ID (asked on the socket)
-    must allow it, then ``on_spawn(pid, go)`` records the launcher and calls
-    ``go()`` inside that record's write transaction, which asks the daemon ID
-    again (capped at ``EXEC_GO_PROBE_SECONDS``) and writes "go" only while
-    cancellation and the deadline still allow it; ``go()`` returns False
-    otherwise, and the record rolls back. A launch
+    ``on_spawn``, Compose starts only on "go", under the range lock, in two
+    phases: the deadline, cancellation and the recorded daemon ID (asked on
+    the socket) must allow it; ``on_spawn(pid)`` records the launch intent
+    and returns True once committed; then, outside any transaction, the
+    deadline, cancellation, the daemon ID and ``may_go()`` are checked again,
+    and "go" is written only if all allow it. Otherwise nothing is written
+    and ``on_gate_closed()`` records that. The wrapper creates
+    ``gate_marker`` once it has read "go", before Compose runs. A launch
     refused before anything was spawned (no engine, the range lock or
     preparation refused or out of budget, the socket changed) raises
     ``ExecLaunchRefused``. ``private`` output is parsed in memory only, so
@@ -1264,40 +1267,32 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
             read, write = os.pipe()
             open_ends = {read, write}
 
-            def go() -> bool:
-                # Called inside the spawn record's write transaction, after
-                # the record: the daemon is asked once more, with a short cap
-                # so the job database is not held long (a slow answer refuses
-                # and the record rolls back), then cancellation and the
-                # deadline right before "go".
-                if cancelled() or time.monotonic() >= deadline:
-                    return False
-                if exec_socket(binding, strict=True,
-                               deadline=min(deadline, time.monotonic() + EXEC_GO_PROBE_SECONDS)
-                               ) != binding.get("socket_id"):
-                    return False
-                if cancelled() or time.monotonic() >= deadline:
-                    return False
-                try:
-                    os.write(write, b"go\n")
-                except OSError:
-                    # The wrapper is gone: nothing reads "go", so nothing ran.
-                    return False
-                return True
-
             def spawned(pid):
                 os.close(read)
                 open_ends.discard(read)
                 try:
-                    # Compose connects only after "go": the daemon is asked
-                    # before the record, and the record releases it.
-                    if allowed():
-                        on_spawn(pid, go)
+                    # Phase 1: the launch intent, committed. A refusal writes
+                    # nothing and records nothing more: "go" was never sent.
+                    if not (allowed() and on_spawn(pid)):
+                        return
+                    # Between the phases, outside any transaction: the daemon
+                    # is asked again, then cancellation, the deadline and the
+                    # caller's own check (the job's recorded lifecycle).
+                    if allowed() and (may_go is None or may_go()):
+                        try:
+                            os.write(write, b"go\n")
+                            return
+                        except OSError:
+                            pass  # the wrapper is gone: it read nothing
+                    # Phase 2, refused: "go" is never written from here on.
+                    if on_gate_closed is not None:
+                        on_gate_closed()
                 finally:
                     os.close(write)
                     open_ends.discard(write)
             try:
-                result = runner.run(["/bin/sh", "-c", _EXEC_GATE, "sh", *argv], cwd=str(ROOT),
+                result = runner.run(["/bin/sh", "-c", _EXEC_GATE, "sh",
+                                     str(gate_marker or os.devnull), *argv], cwd=str(ROOT),
                                     env=environment, timeout=remaining, cancellation=cancellation,
                                     start_new_session=False, stdin=read, on_spawn=spawned)
             finally:

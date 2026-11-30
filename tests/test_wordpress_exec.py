@@ -125,17 +125,14 @@ def _docker_calls(code=0, attached=None, running="false", stdout="child stdout\n
 
 class WordPressExecTests(unittest.TestCase):
     def _invoke(self, directory, code=0, attached=None, running="false", socket="S", problem=None,
-                missing=None, changed=(None,), truncated=(), started_at="2026-11-30T00:00:00Z",
-                sockets=None, slow_read_back=0.0, timeout=45, **job):
+                missing=None, truncated=(), started_at="2026-11-30T00:00:00Z",
+                sockets=None, slow_read_back=0.0, timeout=45, stdout="child stdout\n",
+                config=WP_CONFIG, **job):
         written = {}
 
         def compose(_binding, _instance, project, path, *args, **kwargs):
             written.update(project=project, args=args, path=path, kwargs=kwargs,
                            definition=json.loads(Path(path).read_text()))
-            ready = kwargs.get("ready")
-            if ready is not None and not ready():
-                # The gate refused before the record: Compose never ran.
-                return SimpleNamespace(returncode=125, stdout="", stderr="", termination_reason=None)
             if kwargs.get("on_spawn") is not None:
                 written["spawn"] = kwargs["on_spawn"](4321)
             return SimpleNamespace(returncode=0, stdout="", stderr="", termination_reason=None)
@@ -143,21 +140,19 @@ class WordPressExecTests(unittest.TestCase):
         def round_trip(*_args, **_kwargs):
             time.sleep(slow_read_back)
             return problem
-        with _wordpress_instance(directory), _exec_job(directory, **job) as context, \
+        with _wordpress_instance(directory, config=config), _exec_job(directory, **job) as context, \
                 mock.patch("sandbox.core.exec_socket",
                            **({"side_effect": list(sockets)} if sockets is not None
                               else {"return_value": socket})) as sockets_checked, \
                 mock.patch("sandbox.core.exec_definition_round_trips", side_effect=round_trip), \
                 mock.patch("sandbox.core.exec_prerequisites", return_value=missing,
                            create=True), \
-                mock.patch("sandbox.core.exec_references_unchanged",
-                           side_effect=list(changed) * 2, create=True) as references, \
                 mock.patch("sandbox.core.exec_remove_owned", side_effect=_removed) as remove, \
                 mock.patch("sandbox.core.exec_owned_containers",
                            side_effect=lambda *_a, **_k: [CID] if "spawn" in written else []), \
                 mock.patch("sandbox.core.exec_docker",
                            side_effect=_docker_calls(code, attached, running, truncated=truncated,
-                                                     started_at=started_at)) as docker, \
+                                                     started_at=started_at, stdout=stdout)) as docker, \
                 mock.patch("sandbox.core.exec_compose", side_effect=compose) as create:
             service = runtime_service({})
             self.assertIsNone(service.check("/project", "compose.exec"))
@@ -167,7 +162,7 @@ class WordPressExecTests(unittest.TestCase):
             left = (Path(directory) / "exec-service.json").exists()
         return SimpleNamespace(result=result, remove=remove, docker=docker, create=create,
                                written=written, context=context, receipt=receipt, left=left,
-                               references=references, sockets=sockets_checked)
+                               sockets=sockets_checked)
 
     def test_exec_creates_records_then_starts_the_jobs_labelled_container(self):
         for code in (0, 23):
@@ -284,13 +279,40 @@ class WordPressExecTests(unittest.TestCase):
         self.assertEqual(run.result.data["exit_code"], 124)
         self.assertEqual(run.receipt["outcome"], "deadline_exceeded")
 
-    def test_the_create_gets_the_absolute_deadline_and_a_reference_check(self):
+    def test_the_create_gets_the_absolute_deadline(self):
         with tempfile.TemporaryDirectory() as directory:
             run = self._invoke(directory)
         kwargs = run.written["kwargs"]
         self.assertIsInstance(kwargs["deadline"], float)
         self.assertLessEqual(kwargs["deadline"] - time.monotonic(), 45)
-        self.assertTrue(callable(kwargs["ready"]))
+        self.assertNotIn("ready", kwargs)
+
+    def test_output_over_the_results_own_bound_is_reported_capped(self):
+        # The runner reported no truncation, but the result's 1 MiB bound
+        # clips what is shown: that pass counts too.
+        with tempfile.TemporaryDirectory() as directory:
+            run = self._invoke(directory, code=0, stdout="x" * (1_048_576 + 100))
+        self.assertTrue(run.result.data["stdout_truncated"])
+        self.assertEqual((run.receipt["output_capped"], run.receipt["output_complete"]),
+                         (True, False))
+
+    def test_a_service_that_names_other_containers_is_refused_by_shape(self):
+        shapes = {"volumes_from": {"volumes_from": ["db:ro"]},
+                  "network_mode (service:)": {"network_mode": "service:db"},
+                  "network_mode (container:)": {"network_mode": "container:db"}}
+        for field, extra in shapes.items():
+            config = {**WP_CONFIG, "services": {"wp": {**WP_CONFIG["services"]["wp"], **extra}}}
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                run = self._invoke(directory, config=config)
+            self.assertFalse(run.result.ok)
+            self.assertEqual(run.result.data["reason"]["code"],
+                             "wordpress_exec_unsupported_service_shape")
+            self.assertIn(field, run.result.data["reason"]["detail"])
+            self.assertIn("run the command through `sb` on a supported service",
+                          run.result.data["reason"]["detail"])
+            self.assertEqual(run.receipt["outcome"], "refused")
+            run.context.began.assert_not_called()
+            run.create.assert_not_called()
 
     def test_capped_output_is_never_complete(self):
         for stream in ("stdout", "stderr"):
@@ -313,27 +335,6 @@ class WordPressExecTests(unittest.TestCase):
         run.context.began.assert_not_called()
         run.create.assert_not_called()
         run.remove.assert_not_called()
-
-    def test_a_referenced_container_that_changes_stops_the_create_or_the_start(self):
-        changed = "the container behind volumes_from 'db' changed"
-        with tempfile.TemporaryDirectory() as directory:
-            before_create = self._invoke(directory, changed=(changed,))
-        # Checked at the gate, under the lock: refused before the record,
-        # so the create stays unspawned and nothing was created.
-        before_create.context.spawned.assert_not_called()
-        before_create.context.recorded.assert_not_called()
-        self.assertEqual(before_create.result.data["reason"]["code"],
-                         "wordpress_exec_service_unavailable")
-        self.assertIn(changed, before_create.result.data["stderr"])
-        with tempfile.TemporaryDirectory() as directory:
-            before_start = self._invoke(directory, changed=(None, changed))
-        before_start.create.assert_called_once()
-        self.assertEqual(before_start.references.call_count, 2)
-        # Created and recorded, never started, removed by its ID.
-        self.assertEqual(before_start.docker.call_args_list, [])
-        before_start.remove.assert_called_once_with(before_start.context.binding, CID)
-        self.assertFalse(before_start.result.ok)
-        self.assertIn(changed, before_start.result.data["stderr"])
 
     def test_an_attach_error_is_not_an_argv_that_exits_1(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -422,96 +423,44 @@ class WordPressExecTests(unittest.TestCase):
 
 
 class ExecServiceDefinitionTests(unittest.TestCase):
-    """The one-off copy: wp named explicitly, and stack containers it references by ID."""
+    """The one-off copy: wp named explicitly; fields naming other containers refused."""
 
-    MOUNTS = [{"Type": "volume", "Name": "sandbox-wp-unit_dbdata", "Destination": "/var/lib/mysql",
-               "RW": True},
-              {"Type": "bind", "Source": "/srv/co$t", "Destination": "/etc/db", "RW": False}]
-
-    def _definition(self, config, listed, mounts=None, ids=None):
+    def _definition(self, config):
         import sandbox.core as core
         import sandbox.core._docker as docker
-        calls = []
-
-        def answer(_binding, *args, **_kwargs):
-            calls.append(args)
-            if args[0] == "ps":
-                out = "".join(f"{item}\n" for item in listed)
-            elif args[0] == "inspect" and args[-2] == "{{.Id}}":
-                out = (ids or {}).get(args[-1], "f" * 64) + "\n"
-            elif args[0] == "inspect" and args[-2] == "{{json .Mounts}}":
-                out = json.dumps(self.MOUNTS if mounts is None else mounts) + "\n"
-            else:
-                raise AssertionError(args)
-            return SimpleNamespace(returncode=0, stdout=out, stderr="", termination_reason=None)
         with mock.patch.object(docker, "_stack_config", return_value=config), \
-                mock.patch.object(docker, "exec_socket", return_value="S"), \
-                mock.patch.object(docker, "exec_docker", side_effect=answer):
-            definition, references = core.exec_service_definition(
+                mock.patch.object(docker, "exec_docker", side_effect=AssertionError("no probe")):
+            return core.exec_service_definition(
                 "wp-unit", {"binding": NONCE}, job_id=JOB, project="sandbox-exec-" + JOB, argv=["true"])
-        return definition, references, calls
 
     def _config(self, **service):
         return {**WP_CONFIG, "services": {"wp": {**WP_CONFIG["services"]["wp"], **service}}}
 
-    def test_volumes_from_becomes_explicit_mounts_with_their_access_mode(self):
-        definition, references, calls = self._definition(
-            self._config(volumes_from=["db:ro", "container:keep"]), ["e" * 64],
-            ids={"keep": "a" * 64})
-        service = definition["services"]["exec"]
-        self.assertNotIn("volumes_from", service)
-        self.assertIn("label=com.docker.compose.project=sandbox-wp-unit", calls[0])
-        self.assertIn("label=com.docker.compose.service=db", calls[0])
-        added = service["volumes"][2:]
-        # db:ro makes every mount read-only; the bind was read-only already.
-        self.assertEqual(added, [
-            {"type": "volume", "source": "sandbox-wp-unit_dbdata", "target": "/var/lib/mysql",
-             "read_only": True, "volume": {"nocopy": True}},
-            {"type": "bind", "source": "/srv/co$$t", "target": "/etc/db", "read_only": True}])
-        self.assertEqual(definition["volumes"]["sandbox-wp-unit_dbdata"],
-                         {"external": True, "name": "sandbox-wp-unit_dbdata"})
-        self.assertEqual(references["items"], [
-            {"kind": "volumes_from", "service": "db", "container": "e" * 64},
-            {"kind": "container", "name": "keep", "container": "a" * 64}])
-
-    def test_a_writable_volumes_from_keeps_each_mounts_own_mode(self):
-        definition, _, _ = self._definition(self._config(volumes_from=["db"]), ["e" * 64])
-        self.assertEqual([item["read_only"] for item in definition["services"]["exec"]["volumes"][2:]],
-                         [False, True])
-
-    def test_a_service_without_a_container_means_the_stack_is_not_up(self):
+    def test_fields_that_name_other_containers_are_refused_by_name(self):
         import sandbox.core as core
-        for config in (self._config(volumes_from=["db"]), self._config(network_mode="service:db")):
-            with self.subTest(config=config["services"]["wp"].get("network_mode", "volumes_from")):
-                with self.assertRaises(core.ExecStackNotUp):
-                    self._definition(config, [])
+        shapes = {"volumes_from": {"volumes_from": ["db", "data:ro"]},
+                  "network_mode (service:)": {"network_mode": "service:db"},
+                  "network_mode (container:)": {"network_mode": "container:wp-old"}}
+        for field, extra in shapes.items():
+            with self.subTest(field=field), self.assertRaises(core.ExecUnsupportedServiceShape) as raised:
+                self._definition(self._config(**extra))
+            self.assertIn(field, str(raised.exception))
+            self.assertIn("run the command through `sb` on a supported service", str(raised.exception))
 
-    def test_network_mode_of_a_stack_service_uses_its_container(self):
-        definition, references, _ = self._definition(self._config(network_mode="service:db"),
-                                                     ["e" * 64])
-        service = definition["services"]["exec"]
-        self.assertEqual(service["network_mode"], "container:" + "e" * 64)
-        self.assertNotIn("networks", service)
+    def test_other_network_modes_and_plain_services_are_copied_without_docker(self):
+        definition = self._definition(self._config(network_mode="none"))
+        self.assertEqual(definition["services"]["exec"]["network_mode"], "none")
         self.assertNotIn("networks", definition)
-        self.assertEqual(references["items"],
-                         [{"kind": "network_mode", "service": "db", "container": "e" * 64}])
+        definition = self._definition(WP_CONFIG)
+        self.assertEqual(definition["networks"],
+                         {"default": {"external": True, "name": "sandbox-wp-unit_default"}})
+        self.assertNotIn("volumes_from", definition["services"]["exec"])
 
-    def test_a_reference_is_checked_again_against_docker(self):
-        import sandbox.core as core
+    def test_the_conversion_helpers_are_gone(self):
         import sandbox.core._docker as docker
-        references = {"stack": "sandbox-wp-unit", "items": [
-            {"kind": "volumes_from", "service": "db", "container": "e" * 64}]}
-        for listed, expected in ((["e" * 64], None), (["9" * 64], "changed"), ([], "no container")):
-            with self.subTest(listed=listed), \
-                    mock.patch.object(docker, "exec_socket", return_value="S"), \
-                    mock.patch.object(docker, "exec_docker", return_value=SimpleNamespace(
-                        returncode=0, stdout="".join(f"{item}\n" for item in listed), stderr="",
-                        termination_reason=None)):
-                problem = core.exec_references_unchanged({"binding": NONCE}, references)
-            if expected is None:
-                self.assertIsNone(problem)
-            else:
-                self.assertIn(expected, problem)
+        for name in ("_volumes_from_mounts", "_stack_container", "_container_inspect",
+                     "exec_references_unchanged", "ExecStackNotUp"):
+            self.assertFalse(hasattr(docker, name), name)
 
     def test_the_stack_config_is_read_on_the_recorded_endpoint_unredacted(self):
         import sandbox.core._docker as docker
@@ -579,29 +528,6 @@ class ExecServiceDefinitionTests(unittest.TestCase):
                     self.assertRaises(core.ExecEngineUnavailable):
                 core.exec_prerequisites({"binding": NONCE}, definition)
 
-    def test_a_missing_volumes_from_container_means_the_stack_is_not_up(self):
-        import sandbox.core as core
-        import sandbox.core._docker as docker
-
-        def inspect(_binding, *args, **_kwargs):
-            return SimpleNamespace(returncode=1, stdout="", termination_reason=None,
-                                   stderr=f"Error: No such container: {args[-1]}")
-        with mock.patch.object(docker, "_stack_config",
-                               return_value=self._config(volumes_from=["container:gone"])), \
-                mock.patch.object(docker, "exec_socket", return_value="S"), \
-                mock.patch.object(docker, "exec_docker", side_effect=inspect), \
-                self.assertRaises(core.ExecStackNotUp):
-            core.exec_service_definition("wp-unit", {"binding": NONCE}, job_id=JOB,
-                                         project="sandbox-exec-" + JOB, argv=["true"])
-
-    def test_nocopy_is_part_of_the_read_back_comparison(self):
-        import sandbox.core._docker as docker
-        written = {"volumes": [{"type": "volume", "source": "v", "target": "/t", "read_only": True,
-                                "volume": {"nocopy": True}}]}
-        dropped = {"volumes": [{"type": "volume", "source": "v", "target": "/t", "read_only": True}]}
-        self.assertNotEqual(docker._exec_volume_keys(written), docker._exec_volume_keys(dropped))
-
-
 # Stands in for the docker CLI and engine, keeping containers as folders:
 # `compose ... -f exec-service.json config` prints the file back;
 # `compose ... -f exec-service.json up --no-start ... exec` creates one from the
@@ -645,6 +571,7 @@ elif argv[0] == "context":
         print(json.dumps([{"Endpoints": {"docker": {"Host": "unix://" + os.environ["FAKE_DOCKER_SOCKET"],
                                                      "SkipTLSVerify": False}}, "TLSMaterial": {}}]))
 elif argv[0] == "info":
+    time.sleep(float(os.environ.get("FAKE_DOCKER_INFO_DELAY", "0")))
     print(os.environ.get("FAKE_DOCKER_DAEMON", "FAKE-DAEMON"))
 elif argv[0] in ("network", "volume") and argv[1] == "inspect":
     if argv[-1] in os.environ.get("FAKE_DOCKER_MISSING", "").split(","):
@@ -915,7 +842,7 @@ class WordPressExecContainerTests(unittest.TestCase):
 class ExecGateTests(unittest.TestCase):
     """Compose runs only after "go", written after the spawn record and a fresh check."""
 
-    def _gate(self, on_spawn, *, timeout=30, cancellation=None, deadline=None, ready=None):
+    def _gate(self, on_spawn, *, timeout=30, cancellation=None, deadline=None, probe=None):
         import sandbox.core as core
         import sandbox.core._docker as docker
         writes = []
@@ -933,14 +860,20 @@ class ExecGateTests(unittest.TestCase):
             path = Path(directory) / "exec-service.json"
             path.write_text(json.dumps({"name": "p", "services": {"exec": {"image": "x"}}}))
             binding = {**_engine(directory), "binding": NONCE}
+            real_socket = docker.exec_socket
+
+            def socket_probe(*args, **kwargs):
+                if probe is not None:
+                    probe()
+                return real_socket(*args, **kwargs)
             with on_path, mock.patch.object(docker, "os", Spy()), \
+                    mock.patch.object(docker, "exec_socket", side_effect=socket_probe), \
                     mock.patch.object(docker, "_require_local_docker_runtime"), \
                     mock.patch("sandbox.remote_network.runtime.default_runtime", return_value=None):
                 result = core.exec_compose(binding, "wp-unit", "sandbox-exec-" + JOB, path, "config",
                                            timeout=timeout, cancellation=cancellation,
                                            on_spawn=on_spawn,
-                                           **({} if deadline is None else {"deadline": deadline}),
-                                           **({} if ready is None else {"ready": ready}))
+                                           **({} if deadline is None else {"deadline": deadline}))
         return result, writes
 
     def test_go_follows_the_record(self):
@@ -980,10 +913,66 @@ class ExecGateTests(unittest.TestCase):
             _result, writes = self._gate(switched)
         self.assertEqual(writes, [])
 
-    def test_a_reference_that_changed_under_the_lock_gets_no_record_and_no_go(self):
+    def test_a_cancel_that_arrives_during_the_second_daemon_probe_gets_no_go(self):
+        cancellation = SimpleNamespace(state=None)
+        cancellation.terminal_status = lambda: cancellation.state
+        probes = []
+
+        def probe():
+            probes.append(1)
+            if len(probes) == 2:
+                # The post-record docker info is running when the cancel lands.
+                cancellation.state = "cancelled"
         recorded = []
-        _result, writes = self._gate(lambda pid: recorded.append(pid) or True, ready=lambda: False)
-        self.assertEqual((writes, recorded), ([], []))
+        _result, writes = self._gate(lambda pid: recorded.append(pid) or True,
+                                     cancellation=cancellation, probe=probe)
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(writes, [])
+
+    def test_a_slow_daemon_probe_cannot_outlast_a_short_budget(self):
+        import sandbox.core as core
+        import sandbox.core._docker as docker
+        with tempfile.TemporaryDirectory() as directory:
+            _state, on_path = _fake_docker(directory, FAKE_DOCKER_INFO_DELAY="10")
+            binding = {**_engine(directory), "binding": NONCE}
+            with on_path, mock.patch.object(docker, "_require_local_docker_runtime"):
+                started = time.monotonic()
+                answered = core.exec_socket(binding, strict=True, deadline=time.monotonic() + 1)
+                took = time.monotonic() - started
+                spent = core.exec_socket(binding, strict=True, deadline=time.monotonic() - 1)
+        self.assertIsNone(answered)
+        self.assertLess(took, 5)
+        self.assertIsNone(spent)
+
+    def test_the_range_lock_and_allocation_give_up_at_the_deadline(self):
+        import fcntl
+        from sandbox.remote_network import runtime as range_runtime
+        with tempfile.TemporaryDirectory() as home:
+            ranges = range_runtime.RangeRuntime(
+                Path(home), store=mock.Mock(), overrides=Path(home) / "overrides",
+                compose_config=lambda _name: {})
+            lock = ranges.override_path("wp-unit").with_suffix(".lock")
+            ranges.overrides.mkdir(parents=True)
+            holder = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            try:
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    with ranges.lifecycle("wp-unit", deadline=time.monotonic() + 0.5):
+                        pass
+                self.assertLess(time.monotonic() - started, 3)
+            finally:
+                os.close(holder)
+            # A spent budget refuses before the store is asked.
+            with mock.patch.object(ranges, "active", return_value=True), \
+                    mock.patch.object(range_runtime.override, "compose_networks",
+                                      return_value=(["default"], [])), \
+                    mock.patch.object(range_runtime.override, "docker_names",
+                                      return_value={"default": "wp-unit_default"}), \
+                    self.assertRaises(range_runtime.RangeError):
+                ranges.prepare("wp-unit", deadline=time.monotonic() - 1)
+            ranges.store.allocate.assert_not_called()
 
     def test_a_spent_absolute_deadline_starts_nothing(self):
         recorded = []
@@ -991,6 +980,28 @@ class ExecGateTests(unittest.TestCase):
                                     deadline=time.monotonic() - 1)
         self.assertIsNone(result)
         self.assertEqual((writes, recorded), ([], []))
+
+    def test_every_bounding_pass_reports_truncation(self):
+        from sandbox.services import BoundedProcessRunner
+        cases = {
+            # 40 raw bytes fit the 64-byte bound; decoded, each becomes a
+            # 3-byte replacement character and the text is clipped.
+            "utf-8 replacement": (BoundedProcessRunner(max_output=64),
+                                  [sys.executable, "-c",
+                                   "import sys; sys.stdout.buffer.write(bytes([255]) * 40)"]),
+            # 30 bytes fit; each secret becomes the redaction marker and the
+            # redacted text is clipped.
+            "redaction": (BoundedProcessRunner(max_output=64, secret_values=("q",)),
+                          ["printf", "%s", "q" * 30]),
+        }
+        for case, (runner, argv) in cases.items():
+            with self.subTest(case=case):
+                result = runner.run(argv, start_new_session=False)
+                self.assertLessEqual(len(result.stdout.encode()), 64)
+                self.assertTrue(result.stdout_truncated, result)
+        untouched = BoundedProcessRunner(max_output=64).run(["printf", "%s", "fits"],
+                                                           start_new_session=False)
+        self.assertFalse(untouched.stdout_truncated)
 
     def test_private_output_is_parsed_unredacted_and_shown_output_is_redacted(self):
         from sandbox.services import BoundedProcessRunner
@@ -1445,8 +1456,7 @@ def _docker_on_path(directory, mode):
     recording its PID in ``slow-create.pid``, while the CLI it replaces never
     returns; ``start-fails`` fails ``docker start`` as an attach error before
     the start does, passing the rest to the real CLI; ``late-group`` does the same without leaving the job's process
-    group, as a Compose plugin that outlives the docker CLI does; ``hook``
-    runs ``$BEFORE_CREATE`` before the exec create and then the real CLI;
+    group, as a Compose plugin that outlives the docker CLI does;
     ``delayed`` acknowledges the
     create and makes its container appear 8 s later from a process that
     carries none of the job's environment, as a slow engine would."""
@@ -1474,8 +1484,6 @@ def _docker_on_path(directory, mode):
             'case " $* " in *" compose "*" run "*|*" compose "*" up "*)\n'
             f'  exec {sys.executable} {folder}/delayed.py "$@";;\nesac\n'
             f'exec {real} "$@"\n'),
-        "hook": ('case " $* " in *" compose "*" up "*) sh -c "$BEFORE_CREATE" >/dev/null 2>&1;; esac\n'
-                 f'exec {real} "$@"\n'),
         "start-fails": ('if [ "$1" = start ]; then echo "Error: attach failed" >&2; exit 1; fi\n'
                         f'exec {real} "$@"\n'),
     }
@@ -1491,7 +1499,7 @@ def _docker_on_path(directory, mode):
     script.write_text("#!/bin/sh\n" + bodies[mode])
     script.chmod(0o755)
     return _on_path(folder, fake=mode not in {"rm-fails", "slow-create", "late-group", "delayed",
-                                             "hook", "start-fails"})
+                                             "start-fails"})
 
 
 @contextlib.contextmanager
@@ -2260,6 +2268,40 @@ class ExecCessationGuardTests(unittest.TestCase):
         self.assertEqual(_events(repository, job_id, "exec_cleanup_attempt"), [])
         self.assertEqual(_fences(repository, job_id), fences)
         self.assertEqual(_events(repository, job_id, "exec_container_removed"), [])
+        self.assertEqual(_leases(repository, job_id), 1)
+
+    def test_startup_reconcile_leaves_a_job_waiting_on_its_live_child(self):
+        # Global entry point: the supervisor is gone, the child lives and its
+        # create was sent but not spawned. Startup must not fence it as lost.
+        from sandbox.jobs import exec_cessation
+        from sandbox.jobs.process import capture_process_identity
+        repository, service, job_id, binding, _ = self._bound(fresh=True)
+        exec_cessation.authorize(repository, job_id, binding)
+        exec_cessation.begin_create(repository.path, job_id, binding["binding"])
+        gone = subprocess.Popen(["sleep", "0.3"], start_new_session=True)
+        dead = capture_process_identity(gone.pid)
+        gone.wait()
+        child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        alive = capture_process_identity(child.pid)
+        repository.put_process_identity(job_id, host_boot_id=dead.host_boot_id,
+            supervisor_pid=dead.pid, supervisor_start_identity=dead.start_identity,
+            supervisor_nonce_hash="0" * 64, child_pid=alive.pid, child_pgid=alive.pid,
+            child_start_identity=alive.start_identity)
+        fences = _fences(repository, job_id)
+        result = service.reconcile_startup()
+        self.assertNotIn(job_id, result["interrupted"])
+        state = repository.get(job_id)
+        self.assertEqual(state["lifecycle"], "running", state)
+        self.assertNotEqual(state.get("termination_reason"), exec_cessation.CLEANUP_REASON)
+        self.assertEqual(_fences(repository, job_id), fences)
+        self.assertEqual(_leases(repository, job_id), 1)
+        # Once the child is gone the job is lost, and startup holds it.
+        child.kill()
+        child.wait()
+        service.reconcile_startup()
+        self.assertEqual(repository.get(job_id)["lifecycle"], "cancelling")
         self.assertEqual(_leases(repository, job_id), 1)
 
     def test_a_legacy_spawn_without_its_group_uses_the_childs_group(self):
@@ -3098,52 +3140,21 @@ class RealDockerDurableExecTests(unittest.TestCase):
         self.assertTrue(receipt["output_complete"])
         self.assertEqual(self._owned(job_id), "")
 
-    def test_volumes_from_stays_read_only_and_a_replaced_source_stops_the_start(self):
+    def test_a_service_that_names_other_containers_is_refused_and_releases(self):
         self.compose_file.write_text(
             "services:\n  wp:\n"
             f"    image: {self.image}\n    command: [\"true\"]\n"
             "    volumes_from: [\"db:ro\"]\n"
             "  db:\n"
-            f"    image: {self.image}\n    command: [\"sleep\", \"600\"]\n"
-            "    volumes: [\"dbdata:/srv/data\"]\n"
-            "volumes:\n  dbdata: {}\n")
+            f"    image: {self.image}\n    command: [\"sleep\", \"600\"]\n")
         self._stack("up", "--no-start")
-        self.addCleanup(self._stack, "down", "-v", check=False)
-        _repository, service, job_id, state, _receipt = self._run("ro", (
-            "sh", "-c", "if touch /srv/data/x 2>/dev/null; then echo writable; else echo readonly; fi; "
-                        "grep ' /srv/data ' /proc/mounts"), deadline=60)
-        self.assertEqual(state["lifecycle"], "succeeded", (state, self._result(service, job_id)))
-        stdout = self._result(service, job_id)["stdout"]
-        self.assertTrue(stdout.startswith("readonly\n"), stdout)
-        self.assertRegex(stdout, r" /srv/data \S+ ro[, ]")
-        # The db container is replaced after the definition was read and
-        # before the exec create: the created container is never started.
-        real = shutil.which("docker")
-        recreate = (f"{real} compose -p {self.project} -f {self.compose_file} "
-                    "up --no-start --force-recreate db")
-        with mock.patch.dict(os.environ, {"BEFORE_CREATE": recreate}):
-            repository, service, job_id, state, receipt = self._run(
-                "replaced", ("sh", "-c", "echo started"), deadline=60, docker="hook")
+        repository, service, job_id, _state, receipt = self._run("shape", ("true",), deadline=60)
         result = self._result(service, job_id)
-        self.assertEqual(result["reason"]["code"], "wordpress_exec_service_unavailable", result)
-        self.assertIn("changed", result["stderr"])
-        self.assertNotIn("started", result["stdout"])
-        self.assertIsNone(receipt["attach_exit"])
-        self.assertEqual(len(_events(repository, job_id, "exec_container_created")), 1)
-        self.assertEqual(self._owned(job_id), "")
-        self.assertEqual((_fences(repository, job_id), _leases(repository, job_id)), (0, 0))
-
-    def test_a_missing_volumes_from_container_means_the_stack_is_not_up(self):
-        self.compose_file.write_text(
-            "services:\n  wp:\n"
-            f"    image: {self.image}\n    command: [\"true\"]\n"
-            f"    volumes_from: [\"container:sandbox-exec-test-absent-{self.tag}\"]\n")
-        repository, service, job_id, _state, receipt = self._run("absent-source", ("true",),
-                                                                 deadline=60)
-        result = self._result(service, job_id)
-        self.assertEqual(result["reason"]["code"], "wordpress_exec_stack_not_up", result)
+        self.assertEqual(result["reason"]["code"], "wordpress_exec_unsupported_service_shape", result)
+        self.assertIn("volumes_from", result["reason"]["detail"])
         self.assertEqual(receipt["outcome"], "refused")
         self.assertEqual(_events(repository, job_id, "exec_create_sent"), [])
+        self.assertEqual(self._owned(job_id), "")
         self.assertEqual((_fences(repository, job_id), _leases(repository, job_id)), (0, 0))
 
     def test_a_container_that_never_started_is_not_a_success(self):
@@ -3158,31 +3169,6 @@ class RealDockerDurableExecTests(unittest.TestCase):
         self.assertEqual(state["output_completeness"], "partial", state)
         self.assertEqual(self._owned(job_id), "")
         self.assertEqual((_fences(repository, job_id), _leases(repository, job_id)), (0, 0))
-
-    def test_volumes_from_never_copies_image_content_into_the_volume(self):
-        wordpress = _docker_image("wordpress:")
-        if wordpress is None:
-            self.skipTest("needs a wordpress:*-apache image")
-        # The volume is empty at create (the db image has nothing at that
-        # path); the exec image has files there. Native volumes_from never
-        # copies them in, so the converted mount must not either.
-        self.compose_file.write_text(
-            "services:\n  wp:\n"
-            f"    image: {wordpress}\n    command: [\"true\"]\n"
-            "    volumes_from: [\"db:ro\"]\n"
-            "  db:\n"
-            f"    image: {self.image}\n    command: [\"sleep\", \"600\"]\n"
-            "    volumes: [\"dbdata:/usr/src/wordpress\"]\n"
-            "volumes:\n  dbdata: {}\n")
-        self._stack("up", "--no-start")
-        self.addCleanup(self._stack, "down", "-v", check=False)
-        _repository, service, job_id, state, _receipt = self._run("nocopy", ("true",), deadline=60)
-        self.assertEqual(state["lifecycle"], "succeeded", (state, self._result(service, job_id)))
-        listed = subprocess.run(["docker", "run", "--rm", "-v", f"{self.project}_dbdata:/v:ro",
-                                 "--entrypoint", "ls", self.image, "-A", "/v"],
-                                capture_output=True, text=True, timeout=120)
-        self.assertEqual((listed.returncode, listed.stdout), (0, ""), listed.stderr)
-        self.assertEqual(self._owned(job_id), "")
 
     def test_an_operator_release_waits_for_the_compose_group_and_sees_a_late_create(self):
         # The Compose plugin outlives the docker CLI in the job's process

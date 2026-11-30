@@ -17,13 +17,14 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
 from sandbox.remote_network import override
 from sandbox.remote_network.ranges import RangeError
-from sandbox.remote_network.store import TIMEOUT_SECONDS, RangeStore
+from sandbox.remote_network.store import STORE_UNAVAILABLE, TIMEOUT_SECONDS, RangeStore
 
 EXHAUSTED = "docker_network_subnet_exhausted"
 _INSTANCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,118}")
@@ -70,7 +71,7 @@ class RangeRuntime:
         return self.overrides / f"{instance}.yml"
 
     @contextmanager
-    def lifecycle(self, instance: str, *, exclusive: bool = False):
+    def lifecycle(self, instance: str, *, exclusive: bool = False, deadline: float | None = None):
         """Serialize one instance's prepare -> Compose -> release.
 
         Commands that create networks hold the lock shared for their whole run,
@@ -78,13 +79,25 @@ class RangeRuntime:
         ``down`` holds it exclusively across Docker teardown and the release,
         so no ``up`` can reuse a grant that is about to be freed. Yields the
         lock's descriptor; a child that inherits it holds the lock until it
-        exits, even after this context closes.
+        exits, even after this context closes. With ``deadline`` (absolute,
+        monotonic) the wait gives up when it passes, raising ``TimeoutError``.
         """
         path = self.override_path(instance).with_suffix(".lock")
         self.overrides.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            if deadline is None:
+                fcntl.flock(descriptor, mode)
+            else:
+                while True:
+                    try:
+                        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("the range lifecycle lock was not free in time") from None
+                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             yield descriptor
         finally:
             os.close(descriptor)
@@ -93,12 +106,14 @@ class RangeRuntime:
         path = self.override_path(instance)
         return ["-f", str(path)] if path.is_file() else []
 
-    def prepare(self, instance: str) -> dict | None:
+    def prepare(self, instance: str, *, deadline: float | None = None) -> dict | None:
         """Allocate the stack's created networks and write its override.
 
         Returns secret-free evidence (allocation ids, covered and outside-range
         network keys), or ``None`` when this host has no ranges. Exhaustion
         refuses before any override is written, so no network is created.
+        With ``deadline`` (absolute, monotonic) the store call gets only what
+        is left of it, and a spent budget refuses before the call.
         """
         if not self.active():
             return None
@@ -113,8 +128,14 @@ class RangeRuntime:
         workspace = self.workspace_of(instance)
         if not isinstance(workspace, str) or not _WORKSPACE.fullmatch(workspace):
             workspace = owner
+        timeout = {}
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RangeError(STORE_UNAVAILABLE, "no time was left to allocate the stack's networks")
+            timeout = {"timeout": min(TIMEOUT_SECONDS, remaining)}
         result = self.store.allocate(owner_kind="instance", owner_id=owner, workspace_id=workspace,
-                                     networks=[names[key] for key in created])
+                                     networks=[names[key] for key in created], **timeout)
         if result["no_range"]:
             path.unlink(missing_ok=True)
             return None

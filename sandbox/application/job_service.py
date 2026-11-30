@@ -1245,6 +1245,12 @@ class JobService:
                 except ValueError:
                     pass
                 continue
+            from sandbox.jobs import exec_cessation
+            if exec_cessation.waiting_on_child(self.repository, row["job_id"]):
+                # A WordPress exec job whose create was sent and whose live
+                # child may still start Compose waits for the child; it is
+                # not lost yet. Jobs without an exec binding never wait here.
+                continue
             try:
                 self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
                     termination_reason="supervisor_lost", output_completeness="partial",

@@ -704,18 +704,14 @@ copies the `wp` service from the stack's resolved Compose config (`wp` named
 explicitly, so a profiled service counts) into a generated file: no ports,
 container name, dependencies, health check or restart policy; argv[0] as
 entrypoint; labels `sandbox.job=<job id>` and `sandbox.job.binding=<nonce>`.
-The stack's networks and named volumes are attached as `external`. A
-`service:` or `container:` entry in `volumes_from` becomes that container's
-mounts, listed one by one with their access mode (`:ro`, or a read-only source
-mount, stays read-only); named volumes get `volume.nocopy`, as native
-`volumes_from` does, so the create never copies image content into them. A
-`service:` `network_mode` becomes that container's ID. Each referenced
-container is looked up again under the range lock right before "go", and again
-right before the start; if it changed, nothing more is started
-(`wordpress_exec_service_unavailable`). The stack must be up: before any create
-is recorded, Docker must list every external network and volume and every
-referenced container, or the job ends refused with `wordpress_exec_stack_not_up`
-and the `sb up` remedy, holding no lease. Only Docker's own "no such"/"not
+The stack's networks and named volumes are attached as `external`. A `wp`
+service that uses `volumes_from` or a `service:`/`container:` network mode is
+refused with `wordpress_exec_unsupported_service_shape`, naming the field:
+Docker resolves those against other containers, which a one-off copy cannot
+reproduce, and no stack Sandbox generates uses them. The stack must be up:
+before any create is recorded, Docker must list every external network and
+volume, or the job ends refused with `wordpress_exec_stack_not_up` and the
+`sb up` remedy, holding no lease. Only Docker's own "no such"/"not
 found" answer, from the recorded daemon, counts as absent; any other probe
 failure is an engine failure (`wordpress_exec_launch_refused`). Because the project is separate, the
 stack's `up --remove-orphans` never removes an exec container, and an exec
@@ -727,10 +723,11 @@ already escapes `$`; only argv is escaped, and the file is read back through
 `compose config` before anything is created. The read-back is private: it is
 parsed and compared in memory without the redaction used for shown output, and
 a difference names only the field (entrypoint, command, environment, working
-directory, user, network mode, mounts with their access mode and `nocopy`),
-never its value. The command's timeout is one budget that starts before this
-preflight: each step gets what is left, with no minimum, and a step that runs
-out ends the job `timed_out` before anything is created. A value Compose would interpolate
+directory, user, network mode, mounts with their access mode), never its
+value. The command's timeout is one budget that starts before this preflight:
+every Docker probe (`docker info`, inspects, listings), the range lock wait,
+the range allocation and the Compose calls get what is left, with no minimum,
+and a step that runs out ends the job `timed_out` before anything is created. A value Compose would interpolate
 differently is refused (`wordpress_exec_service_unavailable`). The file holds resolved environment,
 so it is deleted once the create call returns, and settlement deletes any left
 over.
@@ -751,7 +748,9 @@ started and exited, `docker wait` returns its code, and the attach client
 itself exited with that same code; a client that exited with its own status is
 reported `output_incomplete` (reason `exec_output_incomplete`) with the
 container's code. A stream that hit its 1 MiB cap is never complete either:
-the result carries `stdout_truncated` or `stderr_truncated`. In each of these
+the result carries `stdout_truncated` or `stderr_truncated`. That counts every
+pass that bounds the text: the raw capture, UTF-8 decoding, redaction and the
+result's own 1 MiB bound. In each of these
 cases the job's output is recorded as `partial`, never as complete. The
 container logs with `json-file`, `max-size=1m`, `max-file=1`, so Docker keeps
 at most about 1 MiB of it on disk. On a timeout, SIGTERM or SIGINT, Sandbox
@@ -798,10 +797,10 @@ Docker is the source of truth for whether the job's container is gone:
   before Compose may run (Compose waits on a pipe for that record, and the
   Compose plugin it starts stays in that group); and the acknowledged container
   ID (`exec_container_created`) before starting it. "go" is written under the
-  range lock only after the deadline, cancellation, the socket, the recorded
-  daemon ID (`docker info`) and the referenced containers are checked, the
-  record is written, and the deadline, cancellation, socket and daemon ID are
-  checked again; a check that fails before the record leaves the create
+  range lock only after the deadline, cancellation and the recorded daemon ID
+  (`docker info` on the socket) are checked, the record is written, the
+  deadline and daemon ID are checked again, and cancellation once more right
+  before "go"; a check that fails before the record leaves the create
   unspawned. The daemon ID is asked again before Docker's container ID is
   accepted and before the start.
 - A proof is recorded only by the supervisor or a reconciler, from the
@@ -853,7 +852,8 @@ job is retried at most once a minute (checked under the job's lock). A job
 whose child is still alive with a create sent but not spawned is reported as
 `waiting`: it runs no probe, records no attempt, adds no fence, keeps its
 Compose file and does not count. This holds when the child sends its create
-while the reconciler is sealing the launch, too. `sb
+while the reconciler is sealing the launch, too, and for service startup's
+reconciliation, which leaves such a job running instead of marking it lost. `sb
 job-reconcile --job-id <id>` plans the recovery of one job; `--confirm
 --expected-plan <digest>` removes the container, proves it gone, ends the job
 `interrupted` (`exec_container_reconciled`) and frees the lease. If the proof

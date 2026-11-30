@@ -1003,7 +1003,8 @@ def exec_docker(binding: dict, *args: str, socket: str, timeout: float = 15.0,
     _require_local_docker_runtime()
     environment = _exec_environment(binding)
     path = str(binding.get("socket"))
-    if shutil.which("docker") is None or environment is None or _socket_identity(path) != socket:
+    if (timeout <= 0 or shutil.which("docker") is None or environment is None
+            or _socket_identity(path) != socket):
         return None
     from sandbox.services import BoundedProcessRunner
     result = BoundedProcessRunner(max_output=max_output).run(
@@ -1017,18 +1018,20 @@ def _exec_ok(result) -> bool:
             and result.termination_reason is None)
 
 
-def exec_socket(binding: dict, *, strict: bool) -> str | None:
+def exec_socket(binding: dict, *, strict: bool, deadline: float | None = None) -> str | None:
     """The socket identity for one check, once ``docker info`` on it names the recorded daemon.
 
     ``strict`` (a launch): the socket must be the recorded one. Otherwise a
     socket replaced at the recorded path counts when the same daemon answers
     on it, as after an engine restart. Calls made with the returned identity
-    are refused if the socket changes again. None when neither holds.
+    are refused if the socket changes again. None when neither holds, or
+    when ``deadline`` (absolute, monotonic) leaves no time to ask.
     """
     socket = _socket_identity(str(binding.get("socket")))
     if socket is None or (strict and socket != binding.get("socket_id")):
         return None
-    info = exec_docker(binding, "info", "--format", "{{.ID}}", socket=socket)
+    info = exec_docker(binding, "info", "--format", "{{.ID}}", socket=socket,
+                       timeout=_probe_timeout(deadline))
     if not _exec_ok(info) or info.stdout.strip() != binding.get("daemon_id"):
         return None
     return socket
@@ -1090,7 +1093,8 @@ def exec_daemon_identity() -> dict | None:
     return {**binding, "daemon_id": daemon}
 
 
-def exec_owned_containers(binding: dict, *, socket: str | None = None) -> list[str] | None:
+def exec_owned_containers(binding: dict, *, socket: str | None = None,
+                          deadline: float | None = None) -> list[str] | None:
     """Full IDs of the containers carrying this binding's label on the recorded daemon.
 
     None when that daemon cannot be reached at the recorded endpoint: an
@@ -1100,11 +1104,12 @@ def exec_owned_containers(binding: dict, *, socket: str | None = None) -> list[s
     nonce = binding.get("binding")
     if not isinstance(nonce, str) or not _EXEC_BINDING.fullmatch(nonce):
         return None
-    socket = socket or exec_socket(binding, strict=False)
+    socket = socket or exec_socket(binding, strict=False, deadline=deadline)
     if socket is None:
         return None
     listed = exec_docker(binding, "ps", "-aq", "--no-trunc", "--filter",
-                         f"label={EXEC_LABEL_BINDING}={nonce}", socket=socket)
+                         f"label={EXEC_LABEL_BINDING}={nonce}", socket=socket,
+                         timeout=_probe_timeout(deadline))
     if not _exec_ok(listed):
         return None
     return listed.stdout.split()
@@ -1177,7 +1182,7 @@ def exec_label_clear(binding: dict) -> dict:
 
 def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
                  timeout: float, cancellation=None, on_spawn=None, private: bool = False,
-                 deadline: float | None = None, ready=None):
+                 deadline: float | None = None):
     """``docker compose`` on a job's own exec project and generated file.
 
     The project (``sandbox-exec-<job>``) is not the stack's, so the stack's
@@ -1188,14 +1193,16 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
     (``--env-file /dev/null``), so no ``COMPOSE_*`` setting comes back through
     it. A creating command holds the stack's range lifecycle lock like any
     other creator; the generated file attaches the stack's networks as
-    external, so it takes no range override. With ``on_spawn``, Compose starts
-    only on "go", written under the range lock once the deadline (the earlier
-    of ``timeout`` and the absolute monotonic ``deadline``), cancellation,
-    the socket, the recorded daemon ID and ``ready()`` (when given) allow it,
-    then ``on_spawn(pid)`` of its launcher returns True, and the deadline,
-    cancellation, socket and daemon ID allow it again. A check that fails
-    before the record leaves the create unspawned. ``private`` output is
-    parsed in memory only, so it is not redacted.
+    external, so it takes no range override. One budget, the earlier of
+    ``timeout`` and the absolute monotonic ``deadline``, covers the range
+    lock wait, range preparation, every probe and the command. With
+    ``on_spawn``, Compose starts only on "go", written under the range lock
+    once the deadline, cancellation and the recorded daemon ID (asked on the
+    socket) allow it, then ``on_spawn(pid)`` of its launcher returns True,
+    the deadline and daemon ID allow it again, and cancellation is checked
+    once more right before "go". A check that fails before the record leaves
+    the create unspawned. ``private`` output is parsed in memory only, so it
+    is not redacted.
     """
     _require_local_docker_runtime()
     environment = _exec_environment(binding)
@@ -1209,26 +1216,32 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
             "--project-directory", str(ROOT), *args]
     deadline = min(time.monotonic() + timeout, deadline if deadline is not None else float("inf"))
 
-    def allowed(*, before_record: bool) -> bool:
+    def cancelled() -> bool:
         try:
-            state = None if cancellation is None else cancellation.terminal_status()
+            return cancellation is not None and cancellation.terminal_status() is not None
         except Exception:  # noqa: BLE001 - an unanswerable probe stops the launch
-            return False
-        if state is not None or time.monotonic() >= deadline:
+            return True
+
+    def allowed() -> bool:
+        if cancelled() or time.monotonic() >= deadline:
             return False
         # The daemon behind a stable socket path can change (a forwarder
         # switching upstreams keeps the inode): ask it, not only the file.
-        if exec_socket(binding, strict=True) != binding.get("socket_id"):
+        if exec_socket(binding, strict=True, deadline=deadline) != binding.get("socket_id"):
             return False
-        if before_record and ready is not None:
-            try:
-                if not ready():
-                    return False
-            except Exception:  # noqa: BLE001 - an unanswerable check stops the launch
-                return False
-        return time.monotonic() < deadline
-    with range_compose_session(instance, args,
-                               compose_config=lambda name: _stack_config(name, binding)):
+        # The probe takes time: a cancel or the deadline may have come during it.
+        return not cancelled() and time.monotonic() < deadline
+    session = contextlib.ExitStack()
+    try:
+        session.enter_context(range_compose_session(
+            instance, args, deadline=deadline,
+            compose_config=lambda name: _stack_config(
+                name, binding, timeout=_probe_timeout(deadline, 60.0) or 0.001)))
+    except (RuntimeError, TimeoutError):
+        # The range lock or preparation did not finish within the budget
+        # or refused: nothing was launched.
+        return None
+    with session:
         if _socket_identity(socket_path) != binding.get("socket_id"):
             return None
         # One budget: the range-lock wait counts against it, with no floor.
@@ -1248,8 +1261,7 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
                 try:
                     # Compose connects only after "go", checked before the
                     # record (a refusal leaves the create unspawned) and after it.
-                    if (allowed(before_record=True) and on_spawn(pid)
-                            and allowed(before_record=False)):
+                    if allowed() and on_spawn(pid) and allowed():
                         os.write(write, b"go\n")
                 finally:
                     os.close(write)
@@ -1284,18 +1296,23 @@ def _stack_config(instance: str, binding: dict, *services: str, timeout: float =
     return json.loads(result.stdout)
 
 
-class ExecStackNotUp(ValueError):
-    """Docker answered that something the wp service needs does not exist: the stack is not up."""
-
-
 class ExecEngineUnavailable(RuntimeError):
     """The recorded engine did not answer a probe, so nothing about the stack is known."""
+
+
+class ExecUnsupportedServiceShape(ValueError):
+    """The wp service uses a field exec does not copy (wordpress_exec_unsupported_service_shape)."""
 
 
 _ABSENT = ("no such", "not found")
 
 
-def _probe(binding: dict, socket: str | None, *args: str):
+def _probe_timeout(deadline: float | None, cap: float = 15.0) -> float:
+    """What is left of ``deadline`` for one Docker call, at most ``cap``; 0 when spent."""
+    return cap if deadline is None else max(0.0, min(cap, deadline - time.monotonic()))
+
+
+def _probe(binding: dict, socket: str | None, *args: str, deadline: float | None = None):
     """One preflight probe: the result when it succeeded, None when Docker confirmed absence.
 
     Absence counts only when the recorded daemon still answers and its error
@@ -1303,126 +1320,68 @@ def _probe(binding: dict, socket: str | None, *args: str):
     """
     if socket is None:
         raise ExecEngineUnavailable("the recorded Docker engine no longer answers at its recorded socket")
-    result = exec_docker(binding, *args, socket=socket)
+    result = exec_docker(binding, *args, socket=socket, timeout=_probe_timeout(deadline))
     if _exec_ok(result):
         return result
     if (result is not None and result.termination_reason is None
             and any(word in (result.stderr or "").lower() for word in _ABSENT)
-            and exec_socket(binding, strict=True) == socket):
+            and exec_socket(binding, strict=True, deadline=deadline) == socket):
         return None
     raise ExecEngineUnavailable(f"the recorded Docker engine did not answer docker {args[0]}")
-
-
-def _stack_container(binding: dict, stack: str, service: str) -> str:
-    """The ID of the stack service's one container, for volumes_from and network_mode."""
-    listed = _probe(
-        binding, exec_socket(binding, strict=True),
-        "ps", "-aq", "--no-trunc", "--filter", f"label=com.docker.compose.project={stack}",
-        "--filter", f"label=com.docker.compose.service={service}",
-        "--filter", "label=com.docker.compose.oneoff=False")
-    if listed is None:
-        raise ExecEngineUnavailable("the recorded Docker engine did not list the stack's containers")
-    found = listed.stdout.split()
-    if not found:
-        raise ExecStackNotUp(f"the wp service uses service {service!r}, which has no container")
-    if len(found) != 1:
-        raise ValueError(f"the wp service uses service {service!r}, which has "
-                         f"{'no container' if not found else 'several containers'}; run sb up first")
-    return found[0]
-
-
-def _container_inspect(binding: dict, container: str, form: str) -> str:
-    result = _probe(binding, exec_socket(binding, strict=True),
-                    "inspect", "--type", "container", "--format", form, container)
-    if result is None:
-        raise ExecStackNotUp(f"container {container!r} used by the wp service does not exist")
-    return result.stdout.strip()
-
-
-def _exec_reference(binding: dict, stack: str, reference: dict) -> str:
-    """The container a reference names now."""
-    if reference["kind"] == "container":
-        return _container_inspect(binding, reference["name"], "{{.Id}}")
-    return _stack_container(binding, stack, reference["service"])
-
-
-def exec_references_unchanged(binding: dict, references: dict) -> str | None:
-    """None, or which container a ``service:``/``container:`` reference names now instead."""
-    for reference in references.get("items", ()):
-        try:
-            current = _exec_reference(binding, references["stack"], reference)
-        except (ValueError, ExecEngineUnavailable) as exc:
-            return str(exc)
-        if current != reference["container"]:
-            return (f"the container behind {reference['kind']} "
-                    f"{reference.get('service') or reference.get('name')!r} changed")
-    return None
-
-
-def _volumes_from_mounts(binding: dict, container: str, mode: str) -> list[dict]:
-    """volumes_from as explicit mounts, so each mount's access mode is ours to state and check."""
-    mounts = json.loads(_container_inspect(binding, container, "{{json .Mounts}}") or "[]")
-    converted = []
-    for mount in mounts or []:
-        read_only = mode == "ro" or not mount.get("RW", True)
-        target = _escape_compose(str(mount.get("Destination") or ""))
-        if mount.get("Type") == "volume" and mount.get("Name"):
-            # nocopy: native volumes_from never copies image content into the
-            # volume; a converted mount would, at create, even when read-only.
-            converted.append({"type": "volume", "source": mount["Name"], "target": target,
-                              "read_only": read_only, "volume": {"nocopy": True}})
-        elif mount.get("Type") == "bind" and mount.get("Source"):
-            converted.append({"type": "bind", "source": _escape_compose(mount["Source"]),
-                              "target": target, "read_only": read_only})
-        else:
-            raise ValueError(f"volumes_from mount type {mount.get('Type')!r} is not supported")
-    return converted
 
 
 def _escape_compose(value: str) -> str:
     return value.replace("$", "$$")
 
 
+def _unsupported_shape(wp: dict) -> str | None:
+    """The field of the wp service that names another container, or None.
+
+    ``volumes_from`` and a ``service:``/``container:`` network mode are
+    resolved by Docker against other containers; a one-off copy cannot keep
+    their meaning, so exec refuses them. No stack Sandbox generates uses them.
+    """
+    if wp.get("volumes_from"):
+        return "volumes_from"
+    mode = wp.get("network_mode")
+    if isinstance(mode, str) and mode.split(":", 1)[0] in ("service", "container"):
+        return f"network_mode ({mode.split(':', 1)[0]}:)"
+    return None
+
+
 def exec_service_definition(instance: str, binding: dict, *, job_id: str, project: str,
-                            argv, deadline: float | None = None) -> tuple[dict, dict]:
+                            argv, deadline: float | None = None) -> dict:
     """A one-off copy of the instance's ``wp`` service as its own Compose project.
 
-    Returns ``(definition, references)``. Taken from the resolved Compose
-    config of ``wp`` (named explicitly, so a profiled service is included),
-    read on the recorded endpoint: image, volumes, networks, user and
-    environment match the service. The stack's networks and named volumes are
-    attached as ``external``; ``volumes_from`` becomes the source container's
-    mounts, listed explicitly with their access mode; a ``service:``
-    network_mode becomes that container's ID. ``references`` records each
-    container so ``exec_references_unchanged`` can check it again. Ports,
-    dependencies, health checks, restarts and the container name are
-    dropped. The config output already escapes ``$``; only values added here
-    are escaped. The log is capped (EXEC_LOG_OPTIONS). The stack's config is
-    read within ``deadline`` (absolute, monotonic). Raises ``ExecStackNotUp``
-    when Docker says a referenced container does not exist,
-    ``ExecEngineUnavailable`` when the engine does not answer, and
-    ValueError when the service cannot be copied.
+    Taken from the resolved Compose config of ``wp`` (named explicitly, so a
+    profiled service is included), read on the recorded endpoint: image,
+    volumes, networks, user and environment match the service. The stack's
+    networks and named volumes are attached as ``external``. A service that
+    uses ``volumes_from`` or a ``service:``/``container:`` network mode is
+    refused (``ExecUnsupportedServiceShape``). Ports, dependencies, health
+    checks, restarts and the container name are dropped. The config output
+    already escapes ``$``; only values added here are escaped. The log is
+    capped (EXEC_LOG_OPTIONS). The stack's config is read within ``deadline``
+    (absolute, monotonic). Raises ValueError when the service cannot be
+    copied.
     """
-    budget = 60.0 if deadline is None else min(60.0, deadline - time.monotonic())
+    budget = _probe_timeout(deadline, 60.0)
     if budget <= 0:
         raise ValueError("the command's time ran out before its service was read")
     config = _stack_config(instance, binding, "wp", timeout=budget)
     wp = dict((config.get("services") or {}).get("wp") or {})
     if not wp.get("image"):
         raise ValueError("the wp service names no image")
+    field = _unsupported_shape(wp)
+    if field is not None:
+        raise ExecUnsupportedServiceShape(
+            f"the wp service sets {field}, which exec does not support; run the command "
+            "through `sb` on a supported service")
     stack = config.get("name") or project_name(instance)
-    references = {"stack": stack, "items": []}
     for key in _EXEC_DROPPED_KEYS:
         wp.pop(key, None)
     definition = {"name": project, "services": {}}
-    mode = wp.get("network_mode")
-    if isinstance(mode, str) and mode.startswith("service:"):
-        service = mode[len("service:"):]
-        container = _stack_container(binding, stack, service)
-        references["items"].append({"kind": "network_mode", "service": service, "container": container})
-        wp["network_mode"] = "container:" + container
-        wp.pop("networks", None)
-    elif mode is None:
+    if wp.get("network_mode") is None:
         declared = config.get("networks") or {}
         networks = wp.get("networks") or {"default": None}
         external = {}
@@ -1442,28 +1401,6 @@ def exec_service_definition(instance: str, binding: dict, *, job_id: str, projec
                 raise ValueError(f"the wp service's volume {item['source']!r} is not declared")
             volumes[item["source"]] = {"external": True,
                                        "name": top.get("name") or f"{stack}_{item['source']}"}
-    mounts = list(wp.get("volumes") or [])
-    targets = {item.get("target") for item in mounts if isinstance(item, dict)}
-    for entry in wp.pop("volumes_from", None) or []:
-        kind, _, rest = str(entry).partition(":")
-        if kind == "container":
-            name, _, access = rest.partition(":")
-            container = _container_inspect(binding, name, "{{.Id}}")
-            references["items"].append({"kind": "container", "name": name, "container": container})
-        else:
-            service, access = rest.partition(":")[::2] if kind == "service" else (kind, rest)
-            container = _stack_container(binding, stack, service)
-            references["items"].append({"kind": "volumes_from", "service": service,
-                                        "container": container})
-        for mount in _volumes_from_mounts(binding, container, access):
-            if mount["target"] in targets:
-                continue
-            targets.add(mount["target"])
-            mounts.append(mount)
-            if mount["type"] == "volume":
-                volumes.setdefault(mount["source"], {"external": True, "name": mount["source"]})
-    if mounts:
-        wp["volumes"] = mounts
     if volumes:
         definition["volumes"] = volumes
     for section in ("secrets", "configs"):
@@ -1478,28 +1415,29 @@ def exec_service_definition(instance: str, binding: dict, *, job_id: str, projec
                "logging": {"driver": "json-file", "options": dict(EXEC_LOG_OPTIONS)},
                "restart": "no", "pull_policy": "never", "tty": False, "stdin_open": False})
     definition["services"][EXEC_SERVICE] = wp
-    return definition, references
+    return definition
 
 
-def exec_prerequisites(binding: dict, definition: dict) -> str | None:
+def exec_prerequisites(binding: dict, definition: dict, *, deadline: float | None = None) -> str | None:
     """None, or which of the stack's external networks and volumes Docker says does not exist.
 
     Raises ``ExecEngineUnavailable`` when the recorded engine does not
-    answer, which is not a stack that is down.
+    answer, which is not a stack that is down. Each probe gets what is left
+    of ``deadline``.
     """
-    socket = exec_socket(binding, strict=True)
+    socket = exec_socket(binding, strict=True, deadline=deadline)
     for section, noun in (("networks", "network"), ("volumes", "volume")):
         for item in (definition.get(section) or {}).values():
             if not item.get("external"):
                 continue
-            if _probe(binding, socket, noun, "inspect", "--format", "{{.Name}}", item["name"]) is None:
+            if _probe(binding, socket, noun, "inspect", "--format", "{{.Name}}", item["name"],
+                      deadline=deadline) is None:
                 return f"the stack's {noun} {item['name']!r} does not exist"
     return None
 
 
 def _exec_volume_keys(service: dict) -> list:
-    return [(item.get("type"), item.get("source"), item.get("target"), bool(item.get("read_only")),
-             bool((item.get("volume") or {}).get("nocopy")))
+    return [(item.get("type"), item.get("source"), item.get("target"), bool(item.get("read_only")))
             for item in service.get("volumes") or [] if isinstance(item, dict)]
 
 
@@ -1544,11 +1482,11 @@ def _typed_collision(result):
 _RANGE_CREATES = (("up",), ("create",), ("run",))
 
 
-def _prepare_ranges(ranges, instance: str) -> str | None:
+def _prepare_ranges(ranges, instance: str, *, deadline: float | None = None) -> str | None:
     """Allocate before a network-creating command; a refusal line or None."""
     from sandbox.remote_network import runtime as range_runtime
     try:
-        ranges.prepare(instance)
+        ranges.prepare(instance, **({} if deadline is None else {"deadline": deadline}))
     except range_runtime.RangeError as exc:
         return range_runtime.describe(exc)
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
@@ -1557,7 +1495,8 @@ def _prepare_ranges(ranges, instance: str) -> str | None:
 
 
 @contextlib.contextmanager
-def range_compose_session(instance: str, args, *, compose_config=None):
+def range_compose_session(instance: str, args, *, compose_config=None,
+                          deadline: float | None = None):
     """Range override arguments for a Compose call run outside ``compose()``.
 
     Detached job launches, piped ``wp eval-file`` and the MCP server build
@@ -1570,7 +1509,9 @@ def range_compose_session(instance: str, args, *, compose_config=None):
     lock lasts as long as that process. Raises ``RuntimeError`` with the
     refusal line; yields ``([], ())`` on a host without ranges.
     ``compose_config`` reads the stack's config instead of ``_compose_config``
-    (WordPress exec reads it on its recorded engine).
+    (WordPress exec reads it on its recorded engine). With ``deadline``
+    (absolute, monotonic) the lock wait and the allocation give up when it
+    passes (``TimeoutError`` for the lock, a refusal for the allocation).
     """
     from sandbox.remote_network import runtime as range_runtime
     ranges = range_runtime.default_runtime(compose_config=compose_config or _compose_config,
@@ -1581,8 +1522,8 @@ def range_compose_session(instance: str, args, *, compose_config=None):
     if tuple(args)[:1] not in _RANGE_CREATES:
         yield ranges.compose_args(instance), ()
         return
-    with ranges.lifecycle(instance) as descriptor:
-        refusal = _prepare_ranges(ranges, instance)
+    with ranges.lifecycle(instance, **({} if deadline is None else {"deadline": deadline})) as descriptor:
+        refusal = _prepare_ranges(ranges, instance, deadline=deadline)
         if refusal is not None:
             raise RuntimeError(refusal)
         yield ranges.compose_args(instance), (() if descriptor is None else (descriptor,))

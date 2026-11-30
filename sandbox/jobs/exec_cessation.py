@@ -703,14 +703,28 @@ def mark_unverified(repository, job_id: str, detail: dict, *, exit_code=None) ->
     return True
 
 
+def waiting_on_child(repository, job_id: str) -> bool:
+    """The create was sent but not spawned and the job's child, which may still start Compose, runs.
+
+    Database and one process check only. Such a job is waiting, not lost:
+    nothing fences it until the child is gone.
+    """
+    with contextlib.suppress(Exception):
+        with repository.transaction() as connection:
+            current = _binding(connection, job_id)
+            state = creation(connection, job_id, current)[0] if current is not None else None
+        return state == "unspawned" and not _child_gone(repository, job_id)
+    return False
+
+
 def hold_unresolved(repository, job_id: str) -> None:
     """A bound job whose supervisor is lost: report it cancelling, keep its lease.
 
     Database only, so status reads stay fast; ``sb job-reconcile`` proves
-    the container gone later.
+    the container gone later. A job waiting on its live child is left alone.
     """
     with contextlib.suppress(Exception):
-        if binding(repository, job_id) is not None:
+        if binding(repository, job_id) is not None and not waiting_on_child(repository, job_id):
             mark_unverified(repository, job_id, {"reason": "supervisor_lost"})
 
 

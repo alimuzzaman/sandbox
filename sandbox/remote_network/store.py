@@ -76,10 +76,9 @@ class RangeStore:
         self._ssh_run = ssh_run
         self.installed_protocol = installed_protocol
 
-    def _call(self, request: dict) -> dict:
+    def _call(self, request: dict, *, timeout: float = TIMEOUT_SECONDS) -> dict:
         try:
-            result = self._ssh_run(self.entry, program.remote_command(request),
-                                   timeout=TIMEOUT_SECONDS)
+            result = self._ssh_run(self.entry, program.remote_command(request), timeout=timeout)
         except Exception as exc:  # noqa: BLE001 - transport detail is never forwarded
             raise RangeError(STORE_UNAVAILABLE, "remote range store is unreachable") from exc
         stdout = getattr(result, "stdout", "")
@@ -163,11 +162,12 @@ class RangeStore:
                 "range_id": dev_range.range_id, "capacity": dev_range.capacity}
 
     def allocate(self, *, owner_kind: str, owner_id: str, workspace_id: str,
-                 networks: list[str], pool_capacity: int | None = None) -> dict:
+                 networks: list[str], pool_capacity: int | None = None,
+                 timeout: float = TIMEOUT_SECONDS) -> dict:
         self._require_runtime()
         value = self._call({"op": "allocate", "owner_kind": owner_kind, "owner_id": owner_id,
                             "workspace_id": workspace_id, "networks": list(networks),
-                            "pool_capacity": pool_capacity})
+                            "pool_capacity": pool_capacity}, timeout=timeout)
         granted = value.get("granted")
         if not isinstance(granted, list) or not all(
                 isinstance(g, dict) and _ALLOCATION_ID.fullmatch(str(g.get("allocation_id")))

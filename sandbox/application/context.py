@@ -1037,18 +1037,15 @@ def runtime_service(cfg):
             return refused("wordpress_exec_launch_refused", problem)
         # Every call uses the endpoint the supervisor recorded, at the socket
         # it recorded, and the daemon ID must answer there.
-        socket = core.exec_socket(binding, strict=True)
+        socket = core.exec_socket(binding, strict=True, deadline=end)
         if socket is None:
             return refused("wordpress_exec_launch_refused",
                            "the recorded Docker engine no longer answers at its recorded socket")
         try:
-            definition, references = core.exec_service_definition(
+            definition = core.exec_service_definition(
                 instance, binding, job_id=job_id, project=project, argv=list(command), deadline=end)
-        except core.ExecStackNotUp as exc:
-            return refused("wordpress_exec_stack_not_up",
-                           f"{exc}; bring the stack up with `sb up` and run exec again")
-        except core.ExecEngineUnavailable as exc:
-            return refused("wordpress_exec_launch_refused", str(exc))
+        except core.ExecUnsupportedServiceShape as exc:
+            return refused("wordpress_exec_unsupported_service_shape", str(exc))
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return refused("wordpress_exec_service_unavailable",
                            f"the wp service cannot be copied for a one-off container: {exc}")
@@ -1056,7 +1053,7 @@ def runtime_service(cfg):
         # cleanly and the job releases, instead of a create that may have
         # failed anywhere.
         try:
-            missing = core.exec_prerequisites(binding, definition)
+            missing = core.exec_prerequisites(binding, definition, deadline=end)
         except core.ExecEngineUnavailable as exc:
             return refused("wordpress_exec_launch_refused", str(exc))
         if missing is not None:
@@ -1102,40 +1099,28 @@ def runtime_service(cfg):
                 json.dump(definition, handle)
             problem = core.exec_definition_round_trips(binding, instance, override, definition,
                                                        deadline=end)
-            gate = {}
-
-            def references_ready():
-                gate["problem"] = core.exec_references_unchanged(binding, references)
-                return gate["problem"] is None
             if problem is None and time.monotonic() < end:
                 # Create only, in the job's own Compose project. Under the
-                # range lock, the daemon and the referenced containers are
-                # checked again, then the launcher's PID is recorded, and only
-                # then may Compose run; a create sent but never spawned is
-                # known never to have reached Docker.
+                # range lock the daemon is asked again, then the launcher's
+                # PID is recorded, and only then may Compose run; a create
+                # sent but never spawned is known never to have reached Docker.
                 created = core.exec_compose(
                     binding, instance, project, override, "up", "--no-start", "--no-deps",
                     core.EXEC_SERVICE, timeout=120.0, deadline=end, cancellation=cancellation,
-                    on_spawn=lambda pid: exec_cessation.record_spawned(registry, job_id, nonce, pid),
-                    ready=references_ready)
+                    on_spawn=lambda pid: exec_cessation.record_spawned(registry, job_id, nonce, pid))
                 reason = getattr(created, "termination_reason", None)
-                owned = (core.exec_owned_containers(binding, socket=socket)
+                owned = (core.exec_owned_containers(binding, socket=socket, deadline=end)
                          if created is not None and reason is None else None)
                 # Docker's acknowledged ID is recorded before the start, and
                 # only while the recorded daemon still answers on this socket;
                 # anything less leaves the create unknown for settlement.
                 if (owned and len(owned) == 1
-                        and core.exec_socket(binding, strict=True) == socket
+                        and core.exec_socket(binding, strict=True, deadline=end) == socket
                         and exec_cessation.record_created(registry, job_id, nonce, owned[0])):
                     container = owned[0]
-                    # The daemon and the stack containers the copy references
-                    # must still be the ones it was created against.
-                    problem = (None if core.exec_socket(binding, strict=True) == socket else
-                               "the recorded Docker daemon no longer answers at its socket")
-                    problem = problem or core.exec_references_unchanged(binding, references)
-            if container is None and problem is None:
-                # The gate refused before the record: say why.
-                problem = gate.get("problem")
+                    # The daemon must still be the one it was created on.
+                    if core.exec_socket(binding, strict=True, deadline=end) != socket:
+                        problem = "the recorded Docker daemon no longer answers at its socket"
             if container is None and reason is None and time.monotonic() >= end:
                 reason = "timeout"
             if container is not None and problem is None and reason is None:
@@ -1181,9 +1166,13 @@ def runtime_service(cfg):
             reason = reason or ("cancelled" if cancellation.state else None)
             outcome = ("deadline_exceeded" if reason == "timeout" else
                        "cancelled" if reason is not None else "completed")
-            # Capped streams are never the command's whole output.
-            capped = bool(getattr(started, "stdout_truncated", False)
-                          or getattr(started, "stderr_truncated", False))
+            # Capped streams are never the command's whole output: the
+            # runner's flags cover its capture, decoding and redaction passes,
+            # and the result's own bound is checked here too.
+            capped = any(getattr(started, f"{stream}_truncated", False)
+                         or _bounded_exec_output(getattr(started, stream, "") or "")
+                         != (getattr(started, stream, "") or "")
+                         for stream in ("stdout", "stderr"))
             exec_cessation.write_receipt(receipt, {
                 "state": "finished", "outcome": outcome, "exit_code": exit_code, "started": ran,
                 "attach_exit": getattr(started, "returncode", None), "attach_ok": attach_ok,
@@ -1233,7 +1222,8 @@ def runtime_service(cfg):
             data["stderr"] += (f"\nsandbox: could not prove the job's container was removed; "
                                f"run `sb job-reconcile --job-id {job_id}`\n")
         for stream in ("stdout", "stderr"):
-            if getattr(started, f"{stream}_truncated", False):
+            raw = getattr(started, stream, "") or ""
+            if getattr(started, f"{stream}_truncated", False) or _bounded_exec_output(raw) != raw:
                 data[f"{stream}_truncated"] = True
         return data
 

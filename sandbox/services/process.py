@@ -79,16 +79,21 @@ class _BoundedEdgeCapture:
 
 def _decode_bounded_output(raw: bytes, limit: int) -> str:
     """Decode captured bytes without expanding a split UTF-8 edge past bound."""
+    return _decode_bounded(raw, limit)[0]
+
+
+def _decode_bounded(raw: bytes, limit: int) -> tuple[str, bool]:
+    """``_decode_bounded_output`` and whether that pass had to clip."""
     text = raw.decode(errors="replace")
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= limit:
-        return text
+        return text, False
     # A raw edge cut can split a multibyte code point; ``replace`` expands
     # that fragment. Re-bound the expanded representation and ignore only an
     # incomplete endpoint so the returned string's encoded size stays exact.
     bounded = _BoundedEdgeCapture(limit)
     bounded.append(encoded)
-    return bounded.render().decode(errors="ignore")
+    return bounded.render().decode(errors="ignore"), True
 
 
 @dataclass(frozen=True)
@@ -152,6 +157,9 @@ class BoundedProcessRunner:
         return value
 
     def _redact_json(self, value: str) -> str:
+        return self._redact_json_bounded(value)[0]
+
+    def _redact_json_bounded(self, value: str) -> tuple[str, bool]:
         """Redact a JSON stream structurally so redaction cannot break it.
 
         Without redaction the stream is only re-bounded.
@@ -164,7 +172,7 @@ class BoundedProcessRunner:
         never widens what a caller can see.
         """
         if not self._redact_output:
-            return self._redact(value)
+            return self._redact_bounded(value)
         try:
             parsed = json.loads(value)
             # Keep the serialized form within the caller's byte budget when
@@ -176,20 +184,35 @@ class BoundedProcessRunner:
                 ensure_ascii=False, separators=(",", ":"),
             )
         except (ValueError, TypeError, RecursionError):
-            return self._redact(value)
+            return self._redact_bounded(value)
         if len(rendered.encode("utf-8", errors="replace")) > self.max_output:
-            return self._redact(value)
-        return rendered
+            return self._redact_bounded(value)
+        return rendered, False
 
     def _redact(self, value: str) -> str:
         """Redact and re-bound one stream without losing its retained tail."""
+        return self._redact_bounded(value)[0]
+
+    def _redact_bounded(self, value: str) -> tuple[str, bool]:
+        """``_redact`` and whether re-bounding the redacted text had to clip it."""
         redacted = redact_text(value, exact_values=self._secrets) if self._redact_output else value
         encoded = redacted.encode("utf-8", errors="replace")
         if len(encoded) <= self.max_output:
-            return redacted
+            return redacted, False
         bounded = _BoundedEdgeCapture(self.max_output)
         bounded.append(encoded)
-        return _decode_bounded_output(bounded.render(), self.max_output)
+        return _decode_bounded_output(bounded.render(), self.max_output), True
+
+    def _stream(self, capture, *, json_output: bool = False, suffix: str = "") -> tuple[str, bool]:
+        """One captured stream as returned, and whether any bounding pass cut it.
+
+        The raw capture, the UTF-8 decode and the redaction each re-bound the
+        text; a stream any of them clipped is reported truncated.
+        """
+        decoded, decode_clipped = _decode_bounded(capture.render(), self.max_output)
+        redact = self._redact_json_bounded if json_output else self._redact_bounded
+        text, redact_clipped = redact(decoded + suffix)
+        return text, bool(capture.truncated or decode_clipped or redact_clipped)
 
     @staticmethod
     def _remaining(deadline: float | None) -> float | None:
@@ -434,35 +457,27 @@ class BoundedProcessRunner:
             else:
                 process.stdout.close()
                 process.stderr.close()
+            stdout, stdout_cut = self._stream(output["stdout"])
+            stderr, stderr_cut = self._stream(output["stderr"], suffix=(
+                "\ncancellation probe failed"
+                if cancellation_probe_failed else
+                "\nprocess cancelled" if cancelled else
+                "\nprocess output limit exceeded; completion is unknown"
+                if output_overflow else
+                "\nprocess timed out"
+            ))
             return ProcessResult(
                 command,
                 130 if cancelled else 125 if output_overflow else 124,
-                self._redact(_decode_bounded_output(output["stdout"].render(), self.max_output)),
-                self._redact(
-                    _decode_bounded_output(output["stderr"].render(), self.max_output)
-                    + (
-                        "\ncancellation probe failed"
-                        if cancellation_probe_failed else
-                        "\nprocess cancelled" if cancelled else
-                        "\nprocess output limit exceeded; completion is unknown"
-                        if output_overflow else
-                        "\nprocess timed out"
-                    )
-                ),
-                output["stdout"].truncated,
-                output["stderr"].truncated,
+                stdout,
+                stderr,
+                stdout_cut,
+                stderr_cut,
                 ("cancelled" if cancelled else
                  "output_overflow" if output_overflow else "timeout"),
             )
         process.stdout.close()
         process.stderr.close()
-        redact_stdout = self._redact_json if json_output else self._redact
-        return ProcessResult(
-            command, process.returncode,
-            redact_stdout(
-                _decode_bounded_output(output["stdout"].render(), self.max_output),
-            ),
-            self._redact(_decode_bounded_output(output["stderr"].render(), self.max_output)),
-            output["stdout"].truncated,
-            output["stderr"].truncated,
-        )
+        stdout, stdout_cut = self._stream(output["stdout"], json_output=json_output)
+        stderr, stderr_cut = self._stream(output["stderr"])
+        return ProcessResult(command, process.returncode, stdout, stderr, stdout_cut, stderr_cut)

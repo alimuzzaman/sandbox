@@ -962,6 +962,12 @@ def runtime_service(cfg):
             "observation": {"source": "registry", "freshness": "snapshot"},
         }
 
+    def _stream_truncated(result, stream: str) -> bool:
+        """A stream cut by any bounding pass: the runner's own, or the exec result's 1 MiB."""
+        from sandbox.runtimes.compose import _bounded_exec_output
+        raw = getattr(result, stream, "") or ""
+        return bool(getattr(result, f"{stream}_truncated", False)) or _bounded_exec_output(raw) != raw
+
     def wordpress_exec(request: OperationRequest):
         import contextlib
         import json
@@ -1124,7 +1130,12 @@ def runtime_service(cfg):
                         gate_marker=marker,
                         may_go=lambda: exec_cessation.lifecycle(registry, job_id) == "running",
                         on_gate_closed=lambda: exec_cessation.record_gate_closed(
-                            registry, job_id, nonce))
+                            registry, job_id, nonce),
+                        # The job's gate lock, from its binding (job-cancel and
+                        # the fence commit under it too).
+                        gate_lock=(None if exec_cessation.gate_lock_path(job_id, binding) is None
+                                   else lambda: exec_cessation.gate_lock(
+                                       exec_cessation.gate_lock_path(job_id, binding))))
                 except core.ExecLaunchRefused as exc:
                     prelaunch = str(exc)
                 if prelaunch is None and exec_cessation.create_state(
@@ -1216,14 +1227,15 @@ def runtime_service(cfg):
                        "cancelled" if reason is not None else "completed")
             # Capped streams are never the command's whole output: the
             # runner's flags cover its capture, decoding and redaction passes,
-            # and the result's own bound is checked here too.
-            capped = any(getattr(started, f"{stream}_truncated", False)
-                         or _bounded_exec_output(getattr(started, stream, "") or "")
-                         != (getattr(started, stream, "") or "")
-                         for stream in ("stdout", "stderr"))
+            # and the result's own bound is checked here too. Each stream is
+            # recorded on its own, from the result its text comes from.
+            truncated = {stream: _stream_truncated(origin, stream) for stream, origin in (
+                ("stdout", started), ("stderr", started if started is not None else created))}
+            capped = any(truncated.values())
             exec_cessation.write_receipt(receipt, {
                 "state": "finished", "outcome": outcome, "exit_code": exit_code, "started": ran,
                 "attach_exit": getattr(started, "returncode", None), "attach_ok": attach_ok,
+                "stdout_truncated": truncated["stdout"], "stderr_truncated": truncated["stderr"],
                 "output_capped": capped, "output_complete": bool(attach_ok) and not capped})
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
@@ -1276,8 +1288,7 @@ def runtime_service(cfg):
         # Each flag comes from the result its text came from: stdout from the
         # start, stderr from the start or, when nothing started, the create.
         for stream, origin in (("stdout", started), ("stderr", source)):
-            raw = getattr(origin, stream, "") or ""
-            if getattr(origin, f"{stream}_truncated", False) or _bounded_exec_output(raw) != raw:
+            if _stream_truncated(origin, stream):
                 data[f"{stream}_truncated"] = True
         return data
 

@@ -271,7 +271,9 @@ def run_descriptor(path: str | Path) -> int:
             exec_receipt = storage.job_dir(job_id) / exec_cessation.RECEIPT_NAME
             # Bind first: from here the job ends only on a removal proof,
             # whatever happens to this supervisor (exec_cessation).
-            exec_binding, exec_token = exec_cessation.bind(repository, job_id, daemon)
+            exec_binding, exec_token = exec_cessation.bind(
+                repository, job_id, daemon,
+                gate_lock=storage.job_dir(job_id) / exec_cessation.GATE_LOCK_NAME)
             exec_cessation.write_receipt(exec_receipt, {"state": "reserved"})
             gate_read, gate_write = os.pipe()
             child_context["deadline_at"] = f"{time.time() + int(descriptor['deadline_seconds']):.3f}"
@@ -468,6 +470,12 @@ def run_descriptor(path: str | Path) -> int:
                 # The container's streams were cut short or never attached:
                 # the retained output is not the command's whole output.
                 output_completeness = "partial"
+            if receipt is not None:
+                # Which of the command's streams was cut at its bound, each on
+                # its own, in the job's durable result.
+                cessation = json.dumps({**json.loads(cessation), **{
+                    f"{stream}_truncated": receipt.get(f"{stream}_truncated") is True
+                    for stream in ("stdout", "stderr")}})
             if receipt is not None and receipt.get("outcome") == "deadline_exceeded":
                 # The child reserved cleanup time and stopped the command at
                 # the job's own deadline: that is a deadline expiry, unlike an

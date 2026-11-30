@@ -993,7 +993,11 @@ def cmd_exec(cfg, args) -> None:
                     # Keep the combined page (data, cursor, has_more) and add
                     # each stream beside it.
                     output = {**service.read_output(accepted["job_id"]), **streams}
-                    print(json.dumps({**accepted, "result": state, "output": output}))
+                    # Like the remote follower: success is the job's final
+                    # state and exit code, not the acceptance.
+                    ok = (not unverified and state["lifecycle"] == "succeeded"
+                          and state.get("exit_code") in (0, None))
+                    print(json.dumps({**accepted, "ok": ok, "result": state, "output": output}))
                 else:
                     print(streams["stdout"], end="")
                     print(streams["stderr"], end="", file=sys.stderr)

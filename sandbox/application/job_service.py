@@ -1467,8 +1467,15 @@ class JobService:
         if not verify_owned_process_identity(identity):
             raise RuntimeError("process_identity_mismatch")
         if snapshot["lifecycle"] != Lifecycle.CANCELLING.value:
+            from sandbox.jobs import exec_cessation
             try:
-                self.repository.transition(job_id, Lifecycle.CANCELLING)
+                # A WordPress exec child writes "go" under its gate lock; the
+                # cancel commits under it too, so it lands either before "go"
+                # (which it then refuses) or after it. Other jobs hold none.
+                with exec_cessation.gate_locked(self.repository, job_id):
+                    self.repository.transition(job_id, Lifecycle.CANCELLING)
+            except TimeoutError:
+                raise RuntimeError("exec_gate_busy") from None
             except ValueError:
                 # A second canceller or the supervisor can win this transition.
                 current = self.repository.snapshot(job_id)

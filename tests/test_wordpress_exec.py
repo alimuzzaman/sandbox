@@ -425,6 +425,12 @@ class WordPressExecTests(unittest.TestCase):
         self.assertTrue(run.result.data.get("stderr_truncated"))
         self.assertNotIn("stdout_truncated", run.result.data)
 
+    def test_each_streams_truncation_is_kept_in_the_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = self._invoke(directory, code=0, stdout="x" * (1_048_576 + 100))
+        self.assertEqual((run.receipt["stdout_truncated"], run.receipt["stderr_truncated"]),
+                         (True, False))
+
     def test_a_service_that_names_other_containers_is_refused_by_shape(self):
         shapes = {"volumes_from": {"volumes_from": ["db:ro"]},
                   "network_mode (service:)": {"network_mode": "service:db"},
@@ -851,7 +857,8 @@ class WordPressExecContainerTests(unittest.TestCase):
         self.assertEqual(record, {"schema": 1, "state": "finished", "outcome": "completed",
                                   "exit_code": 23, "started": True, "attach_exit": 23,
                                   "attach_ok": True, "output_capped": False,
-                                  "output_complete": True})
+                                  "output_complete": True, "stdout_truncated": False,
+                                  "stderr_truncated": False})
         self.assertEqual(left, [])
 
     def test_every_docker_call_uses_the_recorded_endpoint_and_nothing_ambient(self):
@@ -972,7 +979,7 @@ class ExecGateTests(unittest.TestCase):
     """Compose runs only after "go", written after the spawn record and a fresh check."""
 
     def _gate(self, on_spawn, *, timeout=30, cancellation=None, deadline=None, probe=None,
-              session_error=None, may_go=None, closed=None):
+              session_error=None, may_go=None, closed=None, gate_lock=None):
         import sandbox.core as core
         import sandbox.core._docker as docker
         writes = []
@@ -1008,7 +1015,8 @@ class ExecGateTests(unittest.TestCase):
                         timeout=timeout, cancellation=cancellation, on_spawn=on_spawn,
                         **({} if deadline is None else {"deadline": deadline}),
                         **({} if may_go is None else {"may_go": may_go}),
-                        **({} if closed is None else {"on_gate_closed": lambda: closed.append(1)}))
+                        **({} if closed is None else {"on_gate_closed": lambda: closed.append(1)}),
+                        **({} if gate_lock is None else {"gate_lock": gate_lock}))
                 except getattr(core, "ExecLaunchRefused", ()) as exc:
                     result = exc
         return result, writes
@@ -1130,6 +1138,106 @@ class ExecGateTests(unittest.TestCase):
         import sandbox.core as core
         self.assertIsInstance(result, core.ExecLaunchRefused)
         self.assertEqual((writes, recorded), ([], []))
+
+    def test_the_gate_syncs_its_marker_and_directory_before_compose_runs(self):
+        # The launcher makes "go" durable before it runs anything: the marker
+        # file is synced, then its directory, then argv is executed. A failed
+        # sync runs nothing; anything but "go" creates nothing.
+        from sandbox.jobs import exec_gate
+        with tempfile.TemporaryDirectory() as directory:
+            marker = os.path.join(directory, "exec-gate-opened")
+            calls = []
+            real_fsync = os.fsync
+
+            def fsync(descriptor):
+                calls.append(("fsync", os.path.basename(os.readlink(f"/proc/self/fd/{descriptor}"))
+                              if os.path.exists(f"/proc/self/fd/{descriptor}") else descriptor))
+                return real_fsync(descriptor)
+
+            def execvp(path, argv):
+                calls.append(("exec", os.path.exists(marker)))
+                raise OSError("stop here")
+
+            def feed(data):
+                read, write = os.pipe()
+                os.write(write, data)
+                os.close(write)
+                return read
+            with mock.patch.object(exec_gate.os, "fsync", side_effect=fsync), \
+                    mock.patch.object(exec_gate.os, "execvp", side_effect=execvp), \
+                    mock.patch.object(exec_gate.os, "dup2"):
+                self.assertEqual(exec_gate.run(marker, ["true"], feed(b"go\n")), exec_gate.REFUSED)
+            self.assertEqual([kind for kind, _ in calls], ["fsync", "fsync", "exec"])
+            self.assertEqual(calls[-1], ("exec", True))
+            if sys.platform.startswith("linux"):
+                self.assertEqual([name for _kind, name in calls[:2]],
+                                 ["exec-gate-opened", os.path.basename(directory)])
+            os.unlink(marker)
+            with mock.patch.object(exec_gate.os, "execvp") as executed:
+                self.assertEqual(exec_gate.run(marker, ["true"], feed(b"no\n")), exec_gate.REFUSED)
+                self.assertEqual(exec_gate.run(marker, ["true"], feed(b"")), exec_gate.REFUSED)
+            executed.assert_not_called()
+            self.assertFalse(os.path.exists(marker))
+            with mock.patch.object(exec_gate.os, "fsync", side_effect=OSError("disk")), \
+                    mock.patch.object(exec_gate.os, "execvp") as executed:
+                self.assertEqual(exec_gate.run(marker, ["true"], feed(b"go\n")), exec_gate.REFUSED)
+            executed.assert_not_called()
+
+    def test_the_real_launcher_runs_argv_only_after_its_marker_exists(self):
+        import sandbox.core._docker as docker
+        with tempfile.TemporaryDirectory() as directory:
+            marker = os.path.join(directory, "exec-gate-opened")
+            seen = os.path.join(directory, "seen")
+            argv = docker._exec_gate_argv(marker, ["/bin/sh", "-c",
+                                                   f'test -e "{marker}" && touch "{seen}"'])
+            refused = subprocess.run(argv, input=b"stop\n", timeout=30)
+            self.assertEqual(refused.returncode, 125)
+            self.assertFalse(os.path.exists(marker))
+            ran = subprocess.run(argv, input=b"go\n", timeout=30)
+            self.assertEqual(ran.returncode, 0)
+            self.assertTrue(os.path.exists(seen))
+
+    def test_go_is_decided_under_the_gate_lock_and_the_probe_outside_it(self):
+        # The daemon probe runs with the lock free; the last checks and the
+        # write run with it held, so job-cancel cannot commit between them.
+        import fcntl
+        from sandbox.jobs import exec_cessation
+        with tempfile.TemporaryDirectory() as directory:
+            lock = Path(directory) / exec_cessation.GATE_LOCK_NAME
+            held = []
+
+            def lock_is_held():
+                descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return False
+                except BlockingIOError:
+                    return True
+                finally:
+                    os.close(descriptor)
+
+            def may_go():
+                held.append(("may_go", lock_is_held()))
+                return True
+            probes = []
+            _result, writes = self._gate(
+                lambda _pid: True, may_go=may_go, probe=lambda: probes.append(lock_is_held()),
+                gate_lock=lambda: exec_cessation.gate_lock(lock))
+        self.assertEqual(writes, [b"go\n"])
+        self.assertEqual(held, [("may_go", True)])
+        self.assertEqual(probes, [False, False])
+
+    def test_a_held_gate_lock_closes_the_gate(self):
+        # Job-cancel is committing (it holds the lock) past the wait: no "go".
+        from sandbox.jobs import exec_cessation
+        with tempfile.TemporaryDirectory() as directory:
+            lock = Path(directory) / exec_cessation.GATE_LOCK_NAME
+            closed = []
+            with exec_cessation.gate_lock(lock):
+                _result, writes = self._gate(
+                    lambda _pid: True, closed=closed,
+                    gate_lock=lambda: exec_cessation.gate_lock(lock, timeout=0))
+        self.assertEqual((writes, closed), ([], [1]))
 
     def test_a_slow_probe_between_the_phases_holds_no_lock(self):
         # Three launches sit in their post-intent daemon probe at once; a
@@ -1841,6 +1949,13 @@ def _events(repository, job_id, kind):
             (job_id, kind)).fetchall()]
 
 
+def _event_trail(repository, job_id):
+    """Every event of one job, in order, for assertion messages."""
+    with repository.transaction() as connection:
+        return "\n".join(f"{kind} {payload}" for kind, payload in connection.execute(
+            "SELECT kind, payload_json FROM job_events WHERE job_id=? ORDER BY sequence", (job_id,)))
+
+
 def _raw_event(repository, job_id, kind, payload):
     """Insert an event past every writer's checks, as a corrupt or forged record would."""
     with repository.transaction(immediate=True) as connection:
@@ -1923,6 +2038,15 @@ class ExecHandoffSupervisorTests(unittest.TestCase):
         (proof,) = _events(repository, job_id, "exec_container_removed")
         self.assertEqual(proof["source"], "create_never_issued")
         self.assertEqual(_leases(repository, job_id), 0)
+
+    def test_each_streams_truncation_reaches_the_durable_result(self):
+        _repository, _job_id, state = self._receipt_job(
+            {"state": "finished", "outcome": "completed", "exit_code": 0, "output_complete": False,
+             "stdout_truncated": True, "stderr_truncated": False}, 0)
+        result = json.loads(state["result_json"])
+        self.assertEqual((result.get("stdout_truncated"), result.get("stderr_truncated")),
+                         (True, False), state)
+        self.assertEqual(state["output_completeness"], "partial")
 
     def test_the_receipt_carries_incomplete_output_into_the_job_status(self):
         _repository, _job_id, state = self._creating_job("unspawned")
@@ -2446,12 +2570,13 @@ class ExecCessationGuardTests(unittest.TestCase):
                 mock.patch("sandbox.core.exec_owned_containers",
                            **({"side_effect": listings} if listings is not None
                               else {"return_value": list(listed)})) as self.listing:
+            release = {"reason": "the daemon dropped the create", "accept_live_client_risk": True,
+                       **options}
             plan = exec_cessation.recovery(repository, job_id, release_unknown_create=True,
-                                           **{"reason": "the daemon dropped the create", **options})
+                                           **release)
             done = exec_cessation.recovery(repository, job_id, confirm=True,
                                            expected_plan=plan.get("plan_digest"),
-                                           release_unknown_create=True,
-                                           **{"reason": "the daemon dropped the create", **options})
+                                           release_unknown_create=True, **release)
         return plan, done
 
     def test_an_operator_releases_an_unknown_create_on_recorded_evidence(self):
@@ -2473,7 +2598,11 @@ class ExecCessationGuardTests(unittest.TestCase):
     def test_an_operator_release_is_refused_without_its_evidence(self):
         cases = {"a labelled container is listed": ({"listed": [CID]}, "no_labelled_container"),
                  "the daemon does not answer": ({"socket": None}, "daemon_answers"),
-                 "no reason": ({"reason": " "}, "--reason")}
+                 "no reason": ({"reason": " "}, "--reason"),
+                 # The evidence cannot rule out a Compose client outside the
+                 # launcher's group: the operator must accept that risk.
+                 "the live-client risk is not accepted": ({"accept_live_client_risk": False},
+                                                          "--accept-live-client-risk")}
         for case, (options, expected) in cases.items():
             with self.subTest(case=case):
                 repository, job_id = self._unknown()
@@ -2742,15 +2871,15 @@ class ExecCessationGuardTests(unittest.TestCase):
 
     _WORKER = r"""
 import os, signal, subprocess, sys
-from sandbox.core._docker import _EXEC_GATE
+from sandbox.core._docker import _exec_gate_argv
 from sandbox.jobs import exec_cessation
 registry, job_id, nonce, mode, folder = sys.argv[1:6]
 sys.stdin.readline()  # recorded as the job's child first
 read, write = os.pipe()
 marker = os.path.join(folder, job_id, exec_cessation.GATE_MARKER_NAME)
 creates = 'while [ ! -e "$1/release" ]; do sleep 0.05; done; touch "$1/container"'
-launcher = subprocess.Popen(["/bin/sh", "-c", _EXEC_GATE, "sh", marker, "/bin/sh", "-c", creates,
-                             "sh", folder], stdin=read)
+launcher = subprocess.Popen(_exec_gate_argv(marker, ["/bin/sh", "-c", creates, "sh", folder]),
+                            stdin=read)
 os.close(read)
 if not exec_cessation.record_spawned(registry, job_id, nonce, launcher.pid, gate_marker=marker):
     sys.exit(3)
@@ -2875,6 +3004,143 @@ os.kill(os.getpid(), signal.SIGKILL)
         self.assertEqual(_events(repository, job_id, "exec_container_removed"), [])
         self.assertEqual(_events(repository, job_id, "exec_cleanup_attempt"), [])
         self.assertEqual(len(_events(repository, job_id, "exec_launch_revoked")), 0)
+
+    def _intent(self, repository, job_id, nonce, *, pid=None, pgid=None, marker=None, **extra):
+        from sandbox.jobs import exec_cessation
+        exec_cessation.begin_create(repository.path, job_id, nonce)
+        _raw_event(repository, job_id, "exec_create_spawned", {
+            "binding": nonce, "pid": pid or _exited_pid(), "pgid": pgid or _exited_pid(),
+            **({} if marker is None else {"gate_marker": str(marker)}), **extra})
+
+    def test_a_marker_read_that_is_not_a_clear_answer_is_unknown_not_absent(self):
+        # The launcher, its group and the child are gone. Only a readable
+        # directory without the file proves the launcher never read "go".
+        from sandbox.jobs import exec_cessation
+        cases = ("directory missing", "unreadable", "absent")
+        for case in cases:
+            with self.subTest(case=case):
+                repository, _service, job_id, binding, _ = self._bound(fresh=True)
+                _dead_process_identity(repository, job_id, child=True)
+                root = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, root, True)
+                marker = root / job_id / exec_cessation.GATE_MARKER_NAME
+                if case != "directory missing":
+                    marker.parent.mkdir()
+                self._intent(repository, job_id, binding["binding"], marker=marker)
+                real_stat = os.stat
+
+                def stat(path, *args, **kwargs):
+                    if case == "unreadable" and str(path) == str(marker):
+                        raise PermissionError(13, "denied")
+                    return real_stat(path, *args, **kwargs)
+                with mock.patch.object(exec_cessation.os, "stat", side_effect=stat), \
+                        mock.patch("sandbox.core.exec_owned_containers", return_value=[],
+                                   create=True):
+                    outcome, _removal_ = self._resolve(repository, job_id)
+                if case == "absent":
+                    self.assertEqual((outcome["status"], outcome["proof"]["source"]),
+                                     ("proven", "gate_unopened"), outcome)
+                else:
+                    self.assertEqual(outcome["status"], "unverified", outcome)
+                    self.assertIsNone(outcome["evidence"]["gate_opened"])
+
+    def test_job_cancel_and_the_fence_commit_under_the_gate_lock(self):
+        # While the child holds the gate lock (writing "go"), job-cancel and
+        # the lost-supervisor fence wait for it; past their wait they commit
+        # nothing. Once it is free, both go through.
+        from sandbox.jobs import exec_cessation
+        from sandbox.jobs.process import capture_process_identity
+        temp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp, True)
+        repository, service, job_id = _accepted_job(temp)
+        self.addCleanup(repository.close)
+        lock = Path(temp) / job_id / exec_cessation.GATE_LOCK_NAME
+        lock.parent.mkdir(exist_ok=True)
+        exec_cessation.bind(repository, job_id, _daemon(temp), gate_lock=lock)
+        child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        alive = capture_process_identity(child.pid)
+        repository.put_process_identity(job_id, host_boot_id=alive.host_boot_id,
+            supervisor_pid=alive.pid, supervisor_start_identity=alive.start_identity,
+            supervisor_nonce_hash="0" * 64, child_pid=alive.pid, child_pgid=alive.pid,
+            child_start_identity=alive.start_identity)
+        with mock.patch.object(exec_cessation, "GATE_LOCK_SECONDS", 0):
+            with exec_cessation.gate_lock(lock):
+                with self.assertRaises(RuntimeError) as busy:
+                    service.cancel(job_id)
+                self.assertEqual(str(busy.exception), "exec_gate_busy")
+                self.assertEqual(repository.get(job_id)["lifecycle"], "running")
+            service.cancel(job_id)
+        self.assertEqual(repository.get(job_id)["lifecycle"], "cancelling")
+        # The fence, for a job whose supervisor and child are gone.
+        temp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, temp, True)
+        repository, _service, job_id = _accepted_job(temp)
+        self.addCleanup(repository.close)
+        lock = Path(temp) / job_id / exec_cessation.GATE_LOCK_NAME
+        lock.parent.mkdir(exist_ok=True)
+        exec_cessation.bind(repository, job_id, _daemon(temp), gate_lock=lock)
+        _dead_process_identity(repository, job_id, child=True)
+        with mock.patch.object(exec_cessation, "GATE_LOCK_SECONDS", 0):
+            with exec_cessation.gate_lock(lock):
+                exec_cessation.hold_unresolved(repository, job_id)
+                self.assertEqual(repository.get(job_id)["lifecycle"], "running")
+            exec_cessation.hold_unresolved(repository, job_id)
+        self.assertEqual(repository.get(job_id)["lifecycle"], "cancelling")
+
+    def test_the_launcher_is_judged_by_its_recorded_identity_and_boot(self):
+        from sandbox.jobs import exec_cessation
+        from sandbox.jobs.process import capture_process_identity
+        repository, _service, job_id, binding, _ = self._bound(fresh=True)
+        nonce = binding["binding"]
+        _dead_process_identity(repository, job_id, child=True)
+        launcher = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(launcher.wait)
+        self.addCleanup(launcher.kill)
+        exec_cessation.begin_create(repository.path, job_id, nonce)
+        self.assertTrue(exec_cessation.record_spawned(repository.path, job_id, nonce, launcher.pid))
+        (spawned,) = _events(repository, job_id, "exec_create_spawned")
+        observed = capture_process_identity(launcher.pid)
+        self.assertEqual((spawned["start_identity"], spawned["boot_id"]),
+                         (observed.start_identity, observed.host_boot_id))
+        evidence = exec_cessation._launch_evidence(repository, job_id, binding)
+        self.assertEqual((evidence["launcher_gone"], evidence["launcher_group_gone"]),
+                         (False, False))
+        # The PID now names another process (a different start time): gone.
+        repository2, _service2, job2, binding2, _ = self._bound(fresh=True)
+        _dead_process_identity(repository2, job2, child=True)
+        self._intent(repository2, job2, binding2["binding"], pid=launcher.pid, pgid=launcher.pid,
+                     start_identity="not-" + observed.start_identity, boot_id=observed.host_boot_id)
+        evidence = exec_cessation._launch_evidence(repository2, job2, binding2)
+        self.assertEqual(evidence["launcher_gone"], True)
+        # A boot since the record ends the launcher and its group, whatever PID
+        # and group are visible now.
+        other_boot = "00000000-0000-4000-8000-000000000000"
+        with mock.patch("sandbox.jobs.process._boot_id", return_value=other_boot):
+            evidence = exec_cessation._launch_evidence(repository, job_id, binding)
+        self.assertEqual((evidence["launcher_gone"], evidence["launcher_group_gone"]), (True, True))
+
+    def test_a_lost_adoption_reports_the_state_the_child_moved_to(self):
+        # Settlement lists one labelled container; before it can adopt it, the
+        # live child records its own ID. The result is the child's state, and
+        # waiting while the child runs.
+        from sandbox.jobs import exec_cessation
+        repository, _service, job_id, binding, _ = self._bound(fresh=True)
+        nonce = binding["binding"]
+        _live_process_identity(repository, job_id)
+        exec_cessation.begin_create(repository.path, job_id, nonce)
+        self.assertTrue(exec_cessation.record_spawned(repository.path, job_id, nonce,
+                                                      self._launcher()))
+
+        def listing(*_args, **_kwargs):
+            exec_cessation.record_created(repository.path, job_id, nonce, "e" * 64)
+            return [CID]
+        with mock.patch("sandbox.core.exec_owned_containers", side_effect=listing, create=True):
+            outcome, removal = self._resolve(repository, job_id)
+        self.assertEqual((outcome["status"], outcome.get("create")), ("waiting", "created"), outcome)
+        removal.assert_not_called()
+        self.assertEqual(self._state(repository, job_id), ("created", "e" * 64))
 
     def test_a_reused_child_pid_counts_as_gone(self):
         # The recorded child PID now names another live process (a different
@@ -3077,12 +3343,18 @@ os.kill(os.getpid(), signal.SIGKILL)
             def control(self, remote, argv):
                 sent.append((remote, argv))
                 return {"ok": True}
+        with self.assertRaises(ValueError):
+            jobs_runtime.cmd_job_reconcile({}, Namespace(job_id="a" * 32, remote=None,
+                release_unknown_create=False, reason=None, accept_live_client_risk=True,
+                **options))
         with mock.patch("sandbox.transports.remote_jobs.RemoteJobTransport", Transport), \
                 contextlib.redirect_stdout(io.StringIO()):
             jobs_runtime.cmd_job_reconcile({}, Namespace(job_id="a" * 32, remote="box",
-                release_unknown_create=True, reason="dropped", **options))
+                release_unknown_create=True, reason="dropped", accept_live_client_risk=True,
+                **options))
         self.assertEqual(sent, [("box", ["job-reconcile", "--job-id", "a" * 32,
-                                         "--release-unknown-create", "--reason", "dropped"])])
+                                         "--release-unknown-create", "--reason", "dropped",
+                                         "--accept-live-client-risk"])])
 
     def test_global_reconcile_honours_its_limit_in_the_docker_pass(self):
         from types import SimpleNamespace as Namespace
@@ -3435,7 +3707,7 @@ class RealDockerDurableExecTests(unittest.TestCase):
         repository, _service, job_id, state, _receipt = self._run("fail-rm", docker="rm-fails")
         self.assertEqual(state["lifecycle"], "cancelling", state)
         self.assertEqual(state["termination_reason"], "exec_container_cleanup_unverified")
-        self.assertTrue(self._owned(job_id))
+        self.assertTrue(self._owned(job_id), _event_trail(repository, job_id))
         self.assertEqual((_fences(repository, job_id), _leases(repository, job_id)), (1, 1))
         with self.assertRaises(ValueError):
             repository.release_leases(job_id)
@@ -3891,7 +4163,8 @@ class RealDockerDurableExecTests(unittest.TestCase):
         self.assertEqual(self._owned(job_id), "", "the late create ran early")
         reason = "the daemon dropped the create"
         # The plugin's group is alive: no Docker listing is taken or trusted.
-        plan = exec_cessation.recovery(repository, job_id, release_unknown_create=True, reason=reason)
+        plan = exec_cessation.recovery(repository, job_id, release_unknown_create=True, reason=reason,
+                                       accept_live_client_risk=True)
         self.assertEqual(plan["status"], "refused", (plan, before_kill, _group_listing(spawned["pgid"])))
         self.assertIn("launcher_group_gone", plan["reason"])
         evidence = plan["release"]["evidence"]
@@ -3904,7 +4177,8 @@ class RealDockerDurableExecTests(unittest.TestCase):
             time.sleep(.2)
         self.assertTrue(self._owned(job_id), "the late create never happened")
         self.assertTrue(exec_cessation._group_gone(spawned["pgid"]))
-        plan = exec_cessation.recovery(repository, job_id, release_unknown_create=True, reason=reason)
+        plan = exec_cessation.recovery(repository, job_id, release_unknown_create=True, reason=reason,
+                                       accept_live_client_risk=True)
         self.assertEqual(plan["status"], "refused", plan)
         self.assertEqual(plan["release"]["evidence"]["labelled_containers"], 1)
         self.assertEqual(_leases(repository, job_id), 1)
@@ -4338,10 +4612,13 @@ class AttachedLocalExecTests(unittest.TestCase):
                 mock.patch("sandbox.config.descriptors.discover_project_kind", return_value="wordpress"), \
                 mock.patch.object(runtime, "_local_exec_owner", create=True, return_value={
                     "instance": "a-qa", "root": "/projects/a", "label": "qa"}), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                self.assertRaises(SystemExit) as raised:
-            runtime.cmd_exec({}, _args(local=True, json=as_json))
-        return raised.exception.code, out.getvalue(), err.getvalue()
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                runtime.cmd_exec({}, _args(local=True, json=as_json))
+                code = None
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, out.getvalue(), err.getvalue()
 
     def test_child_streams_and_exit_status_survive(self):
         code, out, err = self._run(as_json=False)
@@ -4355,6 +4632,15 @@ class AttachedLocalExecTests(unittest.TestCase):
         self.assertEqual(json.loads(out)["output"], {
             "data": "out\nerr\n", "cursor": "c", "has_more": False,
             "stdout": "out\n", "stderr": "err\n"})
+
+    def test_json_ok_follows_the_final_state_and_exit_code(self):
+        # The acceptance said ok; a command that exits 23 did not succeed.
+        code, out, _err = self._run(as_json=True)
+        self.assertEqual(code, 23)
+        self.assertIs(json.loads(out)["ok"], False)
+        code, out, _err = self._run(as_json=True, state={"lifecycle": "succeeded", "exit_code": 0})
+        self.assertIsNone(code)
+        self.assertIs(json.loads(out)["ok"], True)
 
     def test_attached_reads_are_bounded_and_say_how_to_resume(self):
         page = "x" * 600_000

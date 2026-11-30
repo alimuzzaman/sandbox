@@ -951,13 +951,17 @@ _EXEC_CLEARED_ENVIRONMENT = frozenset({
     "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
     "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_REMOVE_ORPHANS",
     "COMPOSE_ENV_FILES", "COMPOSE_PATH_SEPARATOR"})
-# Compose starts only after the job records the launcher's PID: the wrapper
-# waits for "go" on stdin and exits without running Compose on anything else.
-# Having read "go", it creates its marker file (the first argument) before it
-# runs Compose, and runs nothing if it cannot: a marker that does not exist
-# once the wrapper's group is gone proves Compose never ran.
-_EXEC_GATE = ('m=$1; shift; IFS= read -r go || exit 125; [ "$go" = go ] || exit 125; '
-              ': > "$m" || exit 125; exec "$@" </dev/null')
+def _exec_gate_argv(marker, argv) -> list:
+    """The launcher in front of an exec create (``sandbox/jobs/exec_gate.py``).
+
+    It waits for "go" on stdin and runs nothing on anything else. Having read
+    "go", it creates ``marker`` and syncs it and its directory before it runs
+    ``argv``, and runs nothing if it cannot: a marker that does not exist once
+    the launcher's group is gone proves ``argv`` never ran, across a crash too.
+    """
+    from sandbox.jobs import exec_gate
+    return [sys.executable, "-I", str(Path(exec_gate.__file__).resolve()),
+            "" if marker is None else str(marker), *argv]
 # Keys of the wp service a one-off copy drops, as `compose run` does.
 _EXEC_DROPPED_KEYS = (
     "ports", "depends_on", "healthcheck", "container_name", "restart", "build", "links",
@@ -1187,7 +1191,7 @@ def exec_label_clear(binding: dict) -> dict:
 def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
                  timeout: float, cancellation=None, on_spawn=None, private: bool = False,
                  deadline: float | None = None, may_go=None, on_gate_closed=None,
-                 gate_marker=None):
+                 gate_marker=None, gate_lock=None):
     """``docker compose`` on a job's own exec project and generated file.
 
     The project (``sandbox-exec-<job>``) is not the stack's, so the stack's
@@ -1206,9 +1210,12 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
     the socket) must allow it; ``on_spawn(pid)`` records the launch intent
     and returns True once committed; then, outside any transaction, the
     deadline, cancellation, the daemon ID and ``may_go()`` are checked again,
-    and "go" is written only if all allow it. Otherwise nothing is written
-    and ``on_gate_closed()`` records that. The wrapper creates
-    ``gate_marker`` once it has read "go", before Compose runs. A launch
+    and "go" is written only if all allow it: the daemon is asked first, then
+    ``gate_lock()`` (the job's gate lock, which job-cancel and the fence take
+    too) is held around the last cancellation, deadline and ``may_go()``
+    checks and the write. Otherwise nothing is written and
+    ``on_gate_closed()`` records that. The launcher makes ``gate_marker``
+    durable once it has read "go", before Compose runs. A launch
     refused before anything was spawned (no engine, the range lock or
     preparation refused or out of budget, the socket changed) raises
     ``ExecLaunchRefused``. ``private`` output is parsed in memory only, so
@@ -1275,15 +1282,21 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
                     # nothing and records nothing more: "go" was never sent.
                     if not (allowed() and on_spawn(pid)):
                         return
-                    # Between the phases, outside any transaction: the daemon
-                    # is asked again, then cancellation, the deadline and the
-                    # caller's own check (the job's recorded lifecycle).
-                    if allowed() and (may_go is None or may_go()):
+                    # Between the phases, outside any transaction and lock: the
+                    # daemon is asked again. Then, under the job's gate lock
+                    # (job-cancel and the fence commit under it too), the last
+                    # checks and the write: a cancel is committed either before
+                    # them, and refuses "go", or after "go" was written.
+                    if allowed():
                         try:
-                            os.write(write, b"go\n")
-                            return
-                        except OSError:
-                            pass  # the wrapper is gone: it read nothing
+                            with (gate_lock() if gate_lock is not None
+                                  else contextlib.nullcontext()):
+                                if (not cancelled() and time.monotonic() < deadline
+                                        and (may_go is None or may_go())):
+                                    os.write(write, b"go\n")
+                                    return
+                        except (OSError, TimeoutError):
+                            pass  # no lock, or the launcher is gone: it read nothing
                     # Phase 2, refused: "go" is never written from here on.
                     if on_gate_closed is not None:
                         on_gate_closed()
@@ -1291,8 +1304,7 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
                     os.close(write)
                     open_ends.discard(write)
             try:
-                result = runner.run(["/bin/sh", "-c", _EXEC_GATE, "sh",
-                                     str(gate_marker or os.devnull), *argv], cwd=str(ROOT),
+                result = runner.run(_exec_gate_argv(gate_marker, argv), cwd=str(ROOT),
                                     env=environment, timeout=remaining, cancellation=cancellation,
                                     start_new_session=False, stdin=read, on_spawn=spawned)
             finally:

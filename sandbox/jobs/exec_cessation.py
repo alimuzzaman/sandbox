@@ -21,11 +21,14 @@ Recorded state, checked against Docker, decides; process scans do not:
   inside a transaction: phase 1 records the launch intent
   (``exec_create_spawned``, the Compose launcher's PID and group) in one
   short write transaction and commits; outside any transaction the daemon
-  ID, cancellation, the job's lifecycle and the deadline are checked; phase
-  2 then either writes "go" to the launcher's pipe or records
-  ``exec_gate_closed`` (proof that "go" was never written) and writes
-  nothing. Docker's acknowledged container ID (``exec_container_created``)
-  is recorded before the start. The intent, the ID and the start
+  ID is checked; phase 2, under the job's gate lock (``gate_locked``,
+  which job-cancel and the fence also commit under), checks cancellation,
+  the job's lifecycle and the deadline and either writes "go" to the
+  launcher's pipe or records ``exec_gate_closed`` (proof that "go" was
+  never written) and writes nothing. The launcher (``exec_gate.py``) makes
+  its marker durable after reading "go" and before Compose runs. Docker's
+  acknowledged container ID (``exec_container_created``) is recorded before
+  the start. The intent, the ID and the start
   (``may_start``) each read the job's lifecycle in their own write
   transaction and refuse once it is not ``running``: ``sb job-cancel``
   commits ``cancelling`` before it signals, so a recorded cancel stops the
@@ -100,6 +103,8 @@ RECONCILED_REASON = "exec_container_reconciled"
 RECEIPT_NAME = "exec-container.json"
 OVERRIDE_NAME = "exec-service.json"
 GATE_MARKER_NAME = "exec-gate-opened"
+GATE_LOCK_NAME = "exec-gate.lock"
+GATE_LOCK_SECONDS = 10.0
 RECEIPT_MAX_BYTES = 4096
 REFUSAL = "owned work cessation is uncertain; retain job authority"
 RETRY_SECONDS = 60.0
@@ -283,12 +288,18 @@ def daemon_identity():
         return None
 
 
-def bind(repository, job_id: str, daemon: dict) -> tuple[dict, str]:
-    """Record the binding before the child starts; returns ``(binding, token)``."""
+def bind(repository, job_id: str, daemon: dict, *, gate_lock=None) -> tuple[dict, str]:
+    """Record the binding before the child starts; returns ``(binding, token)``.
+
+    ``gate_lock`` is the job's gate lock file in its private directory: the
+    child holds it while it writes "go", job-cancel and the fence while they
+    commit (``gate_locked``).
+    """
     token = secrets.token_hex(_TOKEN_BYTES // 2)
     value = {"binding": secrets.token_hex(16), "token_sha256": _digest(token),
              **{key: daemon.get(key) for key in (
-                 "endpoint", "docker_context", "socket", "socket_id", "daemon_id")}}
+                 "endpoint", "docker_context", "socket", "socket_id", "daemon_id")},
+             **({} if gate_lock is None else {"gate_lock": str(gate_lock)})}
     with repository.transaction(immediate=True) as connection:
         _insert_event(connection, job_id, BOUND, value)
     return value, token
@@ -298,6 +309,56 @@ def authorize(repository, job_id: str, value: dict) -> None:
     """Allow the child's launch; call only after its identity is persisted."""
     with repository.transaction(immediate=True) as connection:
         _insert_event(connection, job_id, AUTHORIZED, {"binding": value["binding"]})
+
+
+@contextlib.contextmanager
+def gate_lock(path, *, timeout: float | None = None):
+    """Hold the job's gate lock (an exclusive flock); TimeoutError after ``timeout`` seconds.
+
+    The child holds it from its last checks to its "go"; job-cancel and the
+    fence hold it while they commit, so a cancel lands either before "go"
+    (which it refuses) or after "go" was written. Held for a database read
+    and a pipe write at most, never across a Docker call.
+    """
+    timeout = GATE_LOCK_SECONDS if timeout is None else timeout
+    descriptor = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise TimeoutError("the job's exec gate lock is held") from None
+                time.sleep(0.01)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def gate_lock_path(job_id: str, current: dict | None) -> Path | None:
+    path = Path(str((current or {}).get("gate_lock") or ""))
+    return path if path.name == GATE_LOCK_NAME and path.parent.name == job_id else None
+
+
+@contextlib.contextmanager
+def gate_locked(repository, job_id: str, *, timeout: float | None = None):
+    """Hold the job's gate lock when its binding names one; otherwise nothing to hold.
+
+    A job with no binding has no child that can write "go". Read the binding
+    before taking the lock and never hold a database transaction while
+    waiting for it.
+    """
+    try:
+        path = gate_lock_path(job_id, binding(repository, job_id))
+    except Exception:  # noqa: BLE001 - no readable binding: no gate to hold
+        path = None
+    if path is None or not path.parent.is_dir():
+        yield
+        return
+    with gate_lock(path, timeout=timeout):
+        yield
 
 
 def _authorized(connection, job_id: str, current: dict | None) -> bool:
@@ -448,10 +509,14 @@ def record_spawned(registry_path, job_id: str, nonce: str, pid: int, *, gate_mar
     launch needs. ``gate_marker`` is the file the launcher creates once it
     has read "go", before Compose runs; it is recorded with the intent.
     """
+    from .process import capture_process_identity
     try:
         group = os.getpgid(pid)
     except OSError:
         return False
+    # The launcher's identity (start time and boot), read before the
+    # transaction: a reused PID or a reboot then counts as gone.
+    identity = capture_process_identity(pid)
     repository = _open(registry_path, read_only=False)
     try:
         with repository.transaction(immediate=True) as connection:
@@ -463,6 +528,8 @@ def record_spawned(registry_path, job_id: str, nonce: str, pid: int, *, gate_mar
                 return False
             _insert_event(connection, job_id, CREATE_SPAWNED, {
                 "binding": nonce, "pid": int(pid), "pgid": int(group),
+                **({} if identity is None else {"start_identity": identity.start_identity,
+                                                "boot_id": identity.host_boot_id}),
                 **({} if gate_marker is None else {"gate_marker": str(gate_marker)})})
         return True
     finally:
@@ -676,17 +743,28 @@ def _identity_gone(pid, start_identity, boot_id) -> bool:
     checked; an identity that cannot be read is not proof either way, so the
     process counts as running.
     """
-    if _process_gone(pid):
+    if _booted_since(boot_id) or _process_gone(pid):
         return True
     if not start_identity:
         return False
-    from .process import capture_process_identity, is_boot_session_identity
+    from .process import capture_process_identity
     observed = capture_process_identity(pid)
     if observed is None:
         return _process_gone(pid)
-    if is_boot_session_identity(boot_id) and observed.host_boot_id != boot_id:
-        return True
     return observed.start_identity != start_identity
+
+
+def _booted_since(boot_id) -> bool:
+    """The host booted since ``boot_id`` was recorded, whatever PIDs are visible now.
+
+    Only a boot-session ID (not a legacy host name) can prove that, and an
+    unreadable current boot proves nothing.
+    """
+    from .process import _boot_id, is_boot_session_identity
+    if not is_boot_session_identity(boot_id):
+        return False
+    current = _boot_id(Path("/proc"))
+    return is_boot_session_identity(current) and current != boot_id
 
 
 def _child_gone_of(process: dict) -> bool:
@@ -712,24 +790,64 @@ def _gate_marker(job_id: str, payload: dict) -> Path | None:
     return path if path.name == GATE_MARKER_NAME and path.parent.name == job_id else None
 
 
+def _marker_state(marker: Path | None) -> bool | None:
+    """True: the launcher read "go". False: provably not (its directory is there, the file is not).
+
+    None for no recorded marker, or any read that is not a clear answer (an
+    unreadable or missing directory, a permission error): unknown, never
+    absent.
+    """
+    if marker is None:
+        return None
+    try:
+        os.stat(marker.parent)
+    except OSError:
+        return None
+    try:
+        os.stat(marker)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return True
+
+
+def _launcher_info(connection, job_id: str, current: dict | None, process: dict) -> dict:
+    """The recorded launcher: PID, group, start identity, boot, and gate marker."""
+    spawned = _for_binding(connection, job_id, CREATE_SPAWNED, current)
+    payload = spawned[-1][1] if spawned else {}
+    pid, group = _launcher(connection, job_id, current, child_pgid=process.get("child_pgid"))
+    return {"pid": pid, "pgid": group, "start_identity": payload.get("start_identity"),
+            # A spawn recorded before the launcher's own boot was falls back to
+            # the boot recorded with the job's processes.
+            "boot_id": payload.get("boot_id") or process.get("host_boot_id"),
+            "marker": _gate_marker(job_id, payload)}
+
+
+def _launcher_gone_of(info: dict) -> bool:
+    return _identity_gone(info["pid"], info["start_identity"], info["boot_id"])
+
+
+def _launcher_group_gone_of(info: dict) -> bool:
+    """A reboot ends the group; within one boot only an empty group counts (any member keeps it)."""
+    return _booted_since(info["boot_id"]) or _group_gone(info["pgid"])
+
+
 def _launch_evidence(repository, job_id: str, current: dict) -> dict:
     """Whether an uncertain launch is over and whether Compose ever got "go".
 
-    The child (the only writer of "go"), the Compose launcher and its whole
-    process group must be gone, read first. ``gate_opened``: whether the
-    launcher's marker exists (it is created after "go" is read and before
-    Compose runs), or None when the intent recorded no marker.
+    The child (the only writer of "go"), the Compose launcher (by its
+    recorded identity) and its whole process group must be gone, read
+    first. ``gate_opened``: whether the launcher's durable marker exists (it
+    is created and synced after "go" is read and before Compose runs); None
+    when no marker was recorded or the read was not a clear answer.
     """
     process = repository.snapshot(job_id).get("process") or {}
     with repository.transaction() as connection:
-        launcher, group = _launcher(connection, job_id, current,
-                                    child_pgid=process.get("child_pgid"))
-        spawned = _for_binding(connection, job_id, CREATE_SPAWNED, current)
-    evidence = {"child_gone": _child_gone_of(process), "launcher_gone": _process_gone(launcher),
-                "launcher_group_gone": _group_gone(group)}
-    marker = _gate_marker(job_id, spawned[-1][1]) if spawned else None
-    evidence["gate_opened"] = None if marker is None else marker.exists()
-    return evidence
+        info = _launcher_info(connection, job_id, current, process)
+    return {"child_gone": _child_gone_of(process), "launcher_gone": _launcher_gone_of(info),
+            "launcher_group_gone": _launcher_group_gone_of(info),
+            "gate_opened": _marker_state(info["marker"])}
 
 
 def _launcher(connection, job_id: str, current: dict | None, child_pgid=None) -> tuple:
@@ -871,8 +989,11 @@ def resolve(repository, job_id: str, *, retry_seconds: float | None = None,
         # The adoption is refused when the create moved on meanwhile.
         with repository.transaction(immediate=True) as connection:
             adopted = _record_created(connection, job_id, current["binding"], owned[0], "adopted")
+            if not adopted:
+                state = creation(connection, job_id, current)[0]
         if not adopted:
-            return changed
+            # The child recorded the ID first: report what it moved to.
+            return diverged(state)
         container_id = owned[0]
     check = _remove(current, container_id)
     if check.get("removed_verified") is not True:
@@ -935,8 +1056,13 @@ def mark_unverified(repository, job_id: str, detail: dict, *, exit_code=None) ->
     The registry refuses a terminal state behind the fence and the lease
     reaper skips fenced jobs, so the lease stays held.
     """
-    with repository.transaction(immediate=True) as connection:
-        return _fence(connection, job_id, detail, exit_code=exit_code)
+    # Under the job's gate lock (no "go" can be written mid-fence); a lock
+    # that cannot be had in time does not stop the fence, which only holds.
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(TimeoutError):
+            stack.enter_context(gate_locked(repository, job_id))
+        with repository.transaction(immediate=True) as connection:
+            return _fence(connection, job_id, detail, exit_code=exit_code)
 
 
 def _fence(connection, job_id: str, detail: dict, *, exit_code=None) -> bool:
@@ -991,7 +1117,8 @@ def hold_unresolved(repository, job_id: str) -> None:
     """
     with contextlib.suppress(Exception):
         alive = not _child_gone(repository, job_id)
-        with repository.transaction(immediate=True) as connection:
+        with gate_locked(repository, job_id), \
+                repository.transaction(immediate=True) as connection:
             current = _binding(connection, job_id)
             if current is not None and not _waiting(connection, job_id, current, alive):
                 _fence(connection, job_id, {"reason": "supervisor_lost"})
@@ -1019,16 +1146,18 @@ def _release_evidence(repository, job_id: str, plan: dict) -> dict:
     """What an operator's release of an unknown create rests on, read now.
 
     The processes come first: the supervisor, the child, the Compose launcher
-    and its whole process group (where the Compose plugin runs) must be gone
-    before Docker is asked anything, so a create still in progress cannot
-    land after the listing. A request the daemon already accepted can still
-    be in flight; that part is the operator's judgement.
+    (by its recorded identity) and its whole process group must be gone
+    before Docker is asked anything. That cannot prove a Compose client that
+    left the launcher's group (``setsid``) is gone, nor a request the daemon
+    already accepted; see ``LIVE_CLIENT_RISK``.
     """
     process = repository.snapshot(job_id).get("process") or {}
+    with repository.transaction() as connection:
+        info = _launcher_info(connection, job_id, _binding(connection, job_id), process)
     evidence = {"supervisor_gone": _supervisor_gone_of(process),
                 "child_gone": _child_gone_of(process),
-                "launcher_gone": _process_gone(plan["launcher_pid"]),
-                "launcher_group_gone": _group_gone(plan["launcher_pgid"]),
+                "launcher_gone": _launcher_gone_of(info),
+                "launcher_group_gone": _launcher_group_gone_of(info),
                 "daemon_answers": None, "socket_replaced": None, "labelled_containers": None}
     if not all(evidence[name] for name in ("supervisor_gone", "child_gone", "launcher_gone",
                                            "launcher_group_gone")):
@@ -1216,19 +1345,31 @@ def reconcile_into(result: dict, service, *, limit: int = 200) -> dict:
     return result
 
 
+LIVE_CLIENT_RISK = (
+    "the release cannot prove that every Compose client of this create is gone: one that "
+    "left the launcher's process group (for example with setsid), or a request the daemon "
+    "already accepted, can still create the container after the listing, and nothing would "
+    "then hold it; pass --accept-live-client-risk to release anyway")
+
+
 def recovery(repository, job_id: str, *, confirm: bool = False,
              expected_plan: str | None = None, release_unknown_create: bool = False,
-             reason: str | None = None) -> dict:
+             reason: str | None = None, accept_live_client_risk: bool = False) -> dict:
     """``sb job-reconcile --job-id`` for a WordPress exec job: plan, then confirm.
 
     With ``release_unknown_create`` and a ``reason``, the plan also gathers
     the evidence an operator's release of an unknown create needs, and the
-    confirm records it with the actor.
+    confirm records it with the actor. That evidence cannot rule out a live
+    Compose client outside the launcher's group, so the release also needs
+    ``accept_live_client_risk`` (``LIVE_CLIENT_RISK``).
     """
     if release_unknown_create and (not isinstance(reason, str) or not reason.strip()
                                    or len(reason) > 500):
         return {"ok": False, "job_id": job_id, "status": "refused",
                 "reason": "--release-unknown-create needs --reason (1-500 characters)"}
+    if release_unknown_create and accept_live_client_risk is not True:
+        return {"ok": False, "job_id": job_id, "status": "refused", "reason": LIVE_CLIENT_RISK,
+                "code": "live_client_risk_not_accepted"}
     release_reason = reason.strip() if release_unknown_create else None
     plan, problem = _plan(repository, job_id, release_reason=release_reason)
     if plan is None:

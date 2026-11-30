@@ -750,7 +750,8 @@ reported `output_incomplete` (reason `exec_output_incomplete`) with the
 container's code. A stream that hit its 1 MiB cap is never complete either:
 the result carries `stdout_truncated` or `stderr_truncated`. That counts every
 pass that bounds the text: the raw capture, UTF-8 decoding, redaction and the
-result's own 1 MiB bound. In each of these
+result's own 1 MiB bound. Both flags are kept, one per stream, in the job's
+receipt and in its durable result (`result_json`). In each of these
 cases the job's output is recorded as `partial`, never as complete. The
 container logs with `json-file`, `max-size=1m`, `max-file=1`, so Docker keeps
 at most about 1 MiB of it on disk. On a timeout, SIGTERM or SIGINT, Sandbox
@@ -759,7 +760,9 @@ timeout returns exit 124 with reason `exec_timed_out`. Herd instances have no
 container and are refused. Compose projects use their declared public service.
 
 WordPress exec always runs as a durable job of its own kind,
-`wordpress-exec`: bare `sb exec` waits on one attached, and MCP
+`wordpress-exec`: bare `sb exec` waits on one attached (with `--json`, its
+top-level `ok` is true only when the job succeeded with exit 0, as for a remote
+job), and MCP
 `instance_exec` submits one and returns its `job_id` (read it with
 `job_status` and `job_output`). The adapter refuses to start a container
 anywhere else (`wordpress_exec_requires_job`), including a `runtime-exec` job
@@ -800,11 +803,18 @@ Docker is the source of truth for whether the job's container is gone:
   group, in one short write transaction, and commits. Then, outside any
   transaction, the recorded daemon ID (`docker info` on the socket),
   cancellation, the job's recorded lifecycle and the deadline are checked.
-  Phase 2 writes "go" only if all of them allow it; otherwise it records
-  `exec_gate_closed`, proof that "go" was never written, and writes nothing.
-  The launcher creates a marker file (`exec-gate-opened`, recorded with the
-  intent) once it has read "go" and before Compose runs, and runs nothing if it
-  cannot.
+  Phase 2 takes the job's gate lock (`exec-gate.lock` in its private
+  directory, named in the binding), checks cancellation, the deadline and the
+  job's recorded lifecycle once more, writes "go" only if all allow it, and
+  releases the lock; otherwise it records `exec_gate_closed`, proof that "go"
+  was never written, and writes nothing. `sb job-cancel` and the fence commit
+  under the same lock, so a cancel lands either before "go" (which it then
+  refuses) or after "go" was written. The lock is never held across a Docker
+  call. The launcher is `sandbox/jobs/exec_gate.py` (run with `python -I`):
+  once it has read "go" it creates a marker file (`exec-gate-opened`, recorded
+  with the intent), syncs the file and its directory, and only then runs
+  Compose; it runs nothing if it cannot, so after a crash a missing marker still
+  means Compose never ran.
   The acknowledged container ID (`exec_container_created`) is recorded before
   the start; the daemon ID is asked again before it is accepted and before the
   start.
@@ -826,7 +836,10 @@ Docker is the source of truth for whether the job's container is gone:
 - A proof is recorded only by the supervisor or a reconciler, from the
   registry (and, where a create may have reached Docker, Docker), never from
   the child's receipt. A process counts as gone by its recorded identity (boot
-  ID and start time), so a PID reused by another process counts as gone.
+  ID and start time), so a PID reused by another process counts as gone; the
+  launch intent records the launcher's identity too. A boot since the record
+  counts as gone whatever PIDs are visible; within one boot a process group
+  counts as gone only when it is empty.
   These never reached Docker, and are proven without it. Docker is listed
   once, best effort: a container that carries the binding label anyway is not
   the job's to remove and holds the job; an engine that does not answer does
@@ -838,7 +851,9 @@ Docker is the source of truth for whether the job's container is gone:
   - launch intent followed by `exec_gate_closed`: "go" was never written;
   - launch intent with no gate record, the child, the Compose launcher and
     every process in the launcher's group gone, and no marker file: the
-    launcher never read "go", so Compose never ran (`gate_unopened`).
+    launcher never read "go", so Compose never ran (`gate_unopened`). The
+    marker must be clearly absent: its directory must be readable and the file
+    missing; any other answer counts as unknown, never as absent.
 
   The rest are checked on the recorded daemon: its ID must answer at the
   recorded endpoint, on the recorded socket or, after an engine restart, on the
@@ -854,11 +869,17 @@ Docker is the source of truth for whether the job's container is gone:
     then removed. An empty listing proves nothing, since a create can land
     after it (a Compose plugin that left the launcher's group, or an engine
     that registers the container late), so the job stays fenced for a later
-    pass. An operator can release such a create: `sb
-    job-reconcile --job-id <id> --release-unknown-create --reason "..."` plans
-    the release with its evidence (the supervisor too must be gone), and
-    `--confirm --expected-plan <digest>` checks again in the same order and
-    records the release with the actor and reason.
+    pass. An operator can release such a create, accepting a risk the
+    evidence cannot rule out: `sb job-reconcile --job-id <id>
+    --release-unknown-create --reason "..." --accept-live-client-risk` plans the
+    release with its evidence (the supervisor too must be gone), and `--confirm
+    --expected-plan <digest>` checks again in the same order and records the
+    release with the actor and reason. Without `--accept-live-client-risk` the
+    release is refused (`live_client_risk_not_accepted`) with the reason: the
+    evidence covers the launcher's process group, not a Compose client that
+    left it (for example with `setsid`) or a request the daemon already
+    accepted, either of which can still create the container after the
+    listing, leaving it held by no job.
 - Cleanup acts on the recorded daemon only, and removes only the recorded or
   adopted container ID, after its binding label matches. With no ID recorded
   nothing is removed. A container that merely has the job's name is never
@@ -886,7 +907,8 @@ planned from (with `--confirm`, the state whose digest matched): the first time
 it sees any other state it stops and reports `changed` (`waiting` while the
 child runs); nothing is adopted, removed or fenced, and the next plan accounts
 for the new state. This holds when the child sends its create
-while the reconciler is sealing the launch, too, and for service startup's
+while the reconciler is sealing the launch, or records its container ID before
+the reconciler can adopt the one it listed, too, and for service startup's
 reconciliation, which leaves such a job running instead of marking it lost. `sb
 job-reconcile --job-id <id>` plans the recovery of one job; `--confirm
 --expected-plan <digest>` removes the container, proves it gone, ends the job
@@ -909,10 +931,12 @@ Known limits of WordPress exec:
 - The attach client's exit status is the only attach-completion signal the
   Docker CLI gives. An attach error whose status happens to equal the
   command's own exit code cannot be told apart from a clean exit.
-- The operator release of an unknown create rests on every client process
-  being gone and an empty listing. A create request the daemon had already
-  accepted could still land after the listing; the label then names a
-  container no job holds.
+- The operator release of an unknown create rests on the recorded processes
+  and the launcher's process group being gone and an empty listing. Sandbox
+  does not track a Compose client that leaves that group (no subreaper or
+  cgroup scope follows it), nor a request the daemon already accepted; either
+  could still create the container after the listing, which then belongs to no
+  job. That is why the release needs `--accept-live-client-risk`.
 - The marker file proves Compose never ran only if nothing else deletes it
   while the job is unsettled; it lives in the job's own private directory.
 - The operator release records an actor taken from the environment (user and

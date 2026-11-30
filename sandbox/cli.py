@@ -889,6 +889,15 @@ Per-project (each plugin carries its own sandbox.config.json):
         metavar="CHARS",
         help="keep the last CHARS characters of each cell's act output in the result; "
              "0 keeps all of it (default: 6000). Forwarded to --async and remote children")
+    ci_p.add_argument("--isolated", action="store_true",
+        help="run act with an environment of its own: an allow-listed environment, "
+             "empty HOME, XDG config and Docker config, no gh or Git credentials, and "
+             "GITHUB_TOKEN empty unless given; the JSON result then says "
+             "\"isolation\": \"v1\". Local runs only")
+    ci_p.add_argument("--act-arg", dest="act_args", action="append", default=None,
+        metavar="--OPTION[=VALUE]",
+        help="pass one option to act (repeatable; write it as --act-arg=--network=NAME). "
+             "An --isolated act reads no act config file, so its options come this way")
     ci_p.add_argument("--runtime", choices=("sandbox", "none"), default="sandbox",
         help="CI runtime mode: sandbox provisions a per-cell runtime (default); "
              "none runs act without a WordPress/runtime instance")

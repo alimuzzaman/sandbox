@@ -986,6 +986,9 @@ def runtime_service(cfg):
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
             raise ValueError("exec timeout must be a positive integer")
         instance = entry["instance"]
+        # One budget for preflight and launch alike: every step gets what is
+        # left of it, never a fresh floor.
+        end = time.monotonic() + timeout
         if core._is_herd_instance(instance):
             return {"ok": False, "mutated": False, "exit_code": 126, "instance": instance,
                     "stderr": "exec runs argv in a one-off container of the wp service; this "
@@ -1014,6 +1017,14 @@ def runtime_service(cfg):
                               "submits runtime-exec, so update it and run exec again"}
 
         def refused(code, problem):
+            if time.monotonic() >= end:
+                # A step that failed because the budget ran out timed out.
+                exec_cessation.write_receipt(receipt, {
+                    "state": "finished", "outcome": "deadline_exceeded", "exit_code": None,
+                    "attach_ok": None, "output_complete": False})
+                return {"ok": False, "mutated": False, "exit_code": 124, "instance": instance,
+                        "reason": {"code": "exec_timed_out", "timeout_seconds": timeout},
+                        "stderr": "sandbox: the command's time ran out before it was started\n"}
             exec_cessation.write_receipt(receipt, {"state": "refused", "outcome": "refused"})
             return {"ok": False, "mutated": False, "exit_code": 126, "instance": instance,
                     "reason": {"code": code, "detail": problem},
@@ -1032,10 +1043,12 @@ def runtime_service(cfg):
                            "the recorded Docker engine no longer answers at its recorded socket")
         try:
             definition, references = core.exec_service_definition(
-                instance, binding, job_id=job_id, project=project, argv=list(command))
+                instance, binding, job_id=job_id, project=project, argv=list(command), deadline=end)
         except core.ExecStackNotUp as exc:
             return refused("wordpress_exec_stack_not_up",
                            f"{exc}; bring the stack up with `sb up` and run exec again")
+        except core.ExecEngineUnavailable as exc:
+            return refused("wordpress_exec_launch_refused", str(exc))
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return refused("wordpress_exec_service_unavailable",
                            f"the wp service cannot be copied for a one-off container: {exc}")
@@ -1044,7 +1057,7 @@ def runtime_service(cfg):
         # failed anywhere.
         try:
             missing = core.exec_prerequisites(binding, definition)
-        except RuntimeError as exc:
+        except core.ExecEngineUnavailable as exc:
             return refused("wordpress_exec_launch_refused", str(exc))
         if missing is not None:
             return refused("wordpress_exec_stack_not_up",
@@ -1064,13 +1077,17 @@ def runtime_service(cfg):
                 cancellation.state = "cancelled"
             for signum in (signal.SIGTERM, signal.SIGINT):
                 previous[signum] = signal.signal(signum, cancel)
-        end = time.monotonic() + timeout
+        if time.monotonic() >= end:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+            return refused("exec_timed_out", "the command's time ran out")
         exec_cessation.write_receipt(receipt, {"state": "starting"})
         nonce = binding["binding"]
         container = created = started = None
         reason = None
         exit_code = None
         attach_ok = None
+        ran = None
         problem = None
         cleanup = None
         # The one create, recorded before it is sent; a revoked launch (a
@@ -1083,50 +1100,77 @@ def runtime_service(cfg):
             descriptor = os.open(override, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(descriptor, "w") as handle:
                 json.dump(definition, handle)
-            problem = (core.exec_definition_round_trips(binding, instance, override, definition)
-                       or core.exec_references_unchanged(binding, references))
-            if problem is None:
-                # Create only, in the job's own Compose project. Compose starts
-                # after its launcher's PID is recorded, so a create that was
-                # sent but never spawned is known never to have reached Docker.
+            problem = core.exec_definition_round_trips(binding, instance, override, definition,
+                                                       deadline=end)
+            gate = {}
+
+            def references_ready():
+                gate["problem"] = core.exec_references_unchanged(binding, references)
+                return gate["problem"] is None
+            if problem is None and time.monotonic() < end:
+                # Create only, in the job's own Compose project. Under the
+                # range lock, the daemon and the referenced containers are
+                # checked again, then the launcher's PID is recorded, and only
+                # then may Compose run; a create sent but never spawned is
+                # known never to have reached Docker.
                 created = core.exec_compose(
                     binding, instance, project, override, "up", "--no-start", "--no-deps",
-                    core.EXEC_SERVICE, timeout=max(1.0, min(120.0, end - time.monotonic())),
-                    cancellation=cancellation,
-                    on_spawn=lambda pid: exec_cessation.record_spawned(registry, job_id, nonce, pid))
+                    core.EXEC_SERVICE, timeout=120.0, deadline=end, cancellation=cancellation,
+                    on_spawn=lambda pid: exec_cessation.record_spawned(registry, job_id, nonce, pid),
+                    ready=references_ready)
                 reason = getattr(created, "termination_reason", None)
                 owned = (core.exec_owned_containers(binding, socket=socket)
                          if created is not None and reason is None else None)
-                # Docker's acknowledged ID is recorded before the start; anything
-                # less leaves the create unknown for settlement to account for.
-                if owned and len(owned) == 1 and exec_cessation.record_created(
-                        registry, job_id, nonce, owned[0]):
+                # Docker's acknowledged ID is recorded before the start, and
+                # only while the recorded daemon still answers on this socket;
+                # anything less leaves the create unknown for settlement.
+                if (owned and len(owned) == 1
+                        and core.exec_socket(binding, strict=True) == socket
+                        and exec_cessation.record_created(registry, job_id, nonce, owned[0])):
                     container = owned[0]
-                    # The stack containers the copy references must still be
-                    # the ones it was created against.
-                    problem = core.exec_references_unchanged(binding, references)
-                if container is not None and problem is None:
+                    # The daemon and the stack containers the copy references
+                    # must still be the ones it was created against.
+                    problem = (None if core.exec_socket(binding, strict=True) == socket else
+                               "the recorded Docker daemon no longer answers at its socket")
+                    problem = problem or core.exec_references_unchanged(binding, references)
+            if container is None and problem is None:
+                # The gate refused before the record: say why.
+                problem = gate.get("problem")
+            if container is None and reason is None and time.monotonic() >= end:
+                reason = "timeout"
+            if container is not None and problem is None and reason is None:
+                if end - time.monotonic() <= 0:
+                    reason = "timeout"
+                else:
                     started = core.exec_docker(binding, "start", "-a", container, socket=socket,
-                                               timeout=max(1.0, end - time.monotonic()),
+                                               timeout=end - time.monotonic(),
                                                cancellation=cancellation, max_output=1_048_576)
                     reason = getattr(started, "termination_reason", None)
-                    if started is not None and reason is None:
-                        # The attached client returns when the container exits
-                        # or when the attachment breaks: both streams reached
-                        # EOF (no termination reason), and Docker must report
-                        # the container exited. The exit codes decide nothing.
-                        running = core.exec_docker(binding, "inspect", "--format",
-                                                   "{{.State.Running}}", container, socket=socket)
-                        attach_ok = (running is not None and running.returncode == 0
-                                     and running.stdout.strip() == "false")
-                        if attach_ok:
-                            waited = core.exec_docker(binding, "wait", container, socket=socket,
-                                                      timeout=30)
-                            if (waited is not None and waited.returncode == 0
-                                    and waited.termination_reason is None
-                                    and waited.stdout.strip().isdigit()):
-                                exit_code = int(waited.stdout.strip())
-                            attach_ok = exit_code is not None
+                if started is not None and reason is None:
+                    # The attached client returns when the container exits or
+                    # when the attachment breaks. Docker must show the
+                    # container started (a non-zero StartedAt: an attach that
+                    # failed first never starts it, and wait would report a
+                    # created container's 0) and no longer running.
+                    state = core.exec_docker(binding, "inspect", "--format",
+                                             "{{.State.Running}} {{.State.StartedAt}}", container,
+                                             socket=socket)
+                    fields = state.stdout.split() if core._exec_ok(state) else []
+                    running, started_at = fields if len(fields) == 2 else (None, None)
+                    # None: Docker did not say, which is not "never started".
+                    ran = None if started_at is None else not started_at.startswith("0001-01-01")
+                    if ran and running == "false":
+                        waited = core.exec_docker(binding, "wait", container, socket=socket,
+                                                  timeout=30)
+                        if (waited is not None and waited.returncode == 0
+                                and waited.termination_reason is None
+                                and waited.stdout.strip().isdigit()):
+                            exit_code = int(waited.stdout.strip())
+                    # Whole output: both streams at EOF (no termination
+                    # reason), the container started and exited, and the
+                    # attach process itself exited with the container's code;
+                    # an attach error exits with its own status.
+                    attach_ok = exit_code is not None and started.returncode == exit_code
         finally:
             with contextlib.suppress(OSError):
                 override.unlink()
@@ -1141,7 +1185,7 @@ def runtime_service(cfg):
             capped = bool(getattr(started, "stdout_truncated", False)
                           or getattr(started, "stderr_truncated", False))
             exec_cessation.write_receipt(receipt, {
-                "state": "finished", "outcome": outcome, "exit_code": exit_code,
+                "state": "finished", "outcome": outcome, "exit_code": exit_code, "started": ran,
                 "attach_exit": getattr(started, "returncode", None), "attach_ok": attach_ok,
                 "output_capped": capped, "output_complete": bool(attach_ok) and not capped})
             for signum, handler in previous.items():
@@ -1166,12 +1210,23 @@ def runtime_service(cfg):
                               "detail": "the container create did not return one recorded ID"}
             data["stderr"] += ("\nsandbox: the container create was not confirmed; the job keeps "
                                "its lease until settlement finds the container or proves none\n")
+        elif started is not None and ran is False:
+            data["output_incomplete"] = True
+            data["reason"] = {"code": "exec_not_started",
+                              "detail": "Docker never started the container; the command did not run"}
+            data["stderr"] += "\nsandbox: the container was never started; the command did not run\n"
         elif exit_code is None:
             data["output_incomplete"] = True
             data["reason"] = {"code": "exec_attach_failed",
                               "detail": "the attachment ended and Docker did not report the "
                                         "container's exit status"}
             data["stderr"] += "\nsandbox: lost the container's output; it was stopped and removed\n"
+        elif not attach_ok:
+            data["output_incomplete"] = True
+            data["reason"] = {"code": "exec_output_incomplete",
+                              "detail": "the attach client exited with its own status, not the "
+                                        "container's; its output may be incomplete"}
+            data["stderr"] += "\nsandbox: the command's output may be incomplete\n"
         if container is not None and not removed:
             data["reason"] = {"code": "exec_container_unverified", "container": container,
                               "detail": (cleanup or {}).get("detail")}

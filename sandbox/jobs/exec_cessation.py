@@ -534,11 +534,19 @@ def _child_gone(repository, job_id: str) -> bool:
     return _process_gone(process.get("child_pid"))
 
 
-def _launcher(connection, job_id: str, current: dict | None) -> tuple:
-    """The recorded Compose launcher's ``(pid, pgid)``."""
+def _launcher(connection, job_id: str, current: dict | None, child_pgid=None) -> tuple:
+    """The recorded Compose launcher's ``(pid, pgid)``.
+
+    A spawn recorded before the group was (69700529) carries only the PID;
+    that launcher ran in the child's process group (the gate never starts a
+    new session), so the child's recorded group stands in for it.
+    """
     spawned = _for_binding(connection, job_id, CREATE_SPAWNED, current)
     payload = spawned[-1][1] if spawned else {}
-    return payload.get("pid"), payload.get("pgid")
+    group = payload.get("pgid")
+    if group is None and payload.get("pid") is not None:
+        group = child_pgid
+    return payload.get("pid"), group
 
 
 def _group_gone(pgid) -> bool:
@@ -585,15 +593,17 @@ def resolve(repository, job_id: str, *, retry_seconds: float | None = None) -> d
         state, container_id = creation(connection, job_id, current)
     if current is None:
         return {"status": "unverified", "reason": "the job recorded no binding"}
-    if state == "unspawned" and not _child_gone(repository, job_id):
-        return {"status": "waiting", "create": state, "reason": (
-            "the create was sent and the job's child, which may still start Compose, runs")}
-    if not _attempt(repository, job_id, current, retry_seconds):
-        return {"status": "skipped", "reason": "a Docker check ran recently"}
     if state == "never_sent" and not _revoke(repository, job_id, current):
         # The child sent its create first; account for that instead.
         with repository.transaction() as connection:
             state, container_id = creation(connection, job_id, current)
+    # Checked on the state as it stands now, after any refresh above.
+    if state == "unspawned" and not _child_gone(repository, job_id):
+        return {"status": "waiting", "create": state, "reason": (
+            "the create was sent and the job's child, which may still start Compose, runs")}
+    # Recorded only once the job goes on to Docker.
+    if not _attempt(repository, job_id, current, retry_seconds):
+        return {"status": "skipped", "reason": "a Docker check ran recently"}
     if state == "never_sent":
         source = "create_never_sent"
     elif state == "unspawned":
@@ -766,16 +776,17 @@ def _plan(repository, job_id: str, *, release_reason: str | None = None
     snapshot = repository.snapshot(job_id)
     if snapshot.get("kind") not in BOUND_KINDS:
         return None, "the job is not a WordPress exec job"
+    process = snapshot.get("process") or {}
     with repository.transaction() as connection:
         current = _binding(connection, job_id)
         authorized = _authorized(connection, job_id, current)
         generation = fence_generation(connection, job_id)
         refusal = authority_refusal(connection, job_id)
         state, container_id = creation(connection, job_id, current)
-        launcher, launcher_group = _launcher(connection, job_id, current)
+        launcher, launcher_group = _launcher(connection, job_id, current,
+                                             child_pgid=process.get("child_pgid"))
     if current is None:
         return None, "the job recorded no container binding"
-    process = snapshot.get("process") or {}
     plan = {"job_id": job_id, "kind": snapshot["kind"], "lifecycle": snapshot["lifecycle"],
             "binding": current["binding"], "container": container_id, "create": state,
             "daemon_id": current.get("daemon_id"), "socket": current.get("socket"),
@@ -847,6 +858,10 @@ def settle(repository, job_id: str, *, scheduler=None, expected_plan: str | None
                     "reason": "the job changed since the plan; plan again"}
         outcome = (resolve(repository, job_id, retry_seconds=retry_seconds) if release_reason is None
                    else _operator_release(repository, job_id, plan))
+        if outcome["status"] == "waiting":
+            # The live child may still read its Compose file; leave it, and
+            # record nothing against the job.
+            return {"ok": False, "job_id": job_id, **outcome}
         discard_override(repository, job_id)
         if outcome["status"] == "skipped":
             return {"ok": False, "job_id": job_id, **outcome}

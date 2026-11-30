@@ -707,13 +707,17 @@ entrypoint; labels `sandbox.job=<job id>` and `sandbox.job.binding=<nonce>`.
 The stack's networks and named volumes are attached as `external`. A
 `service:` or `container:` entry in `volumes_from` becomes that container's
 mounts, listed one by one with their access mode (`:ro`, or a read-only source
-mount, stays read-only), and a `service:` `network_mode` becomes that
-container's ID. Each referenced container is looked up again right before the
-create and right before the start; if it changed, nothing more is started
+mount, stays read-only); named volumes get `volume.nocopy`, as native
+`volumes_from` does, so the create never copies image content into them. A
+`service:` `network_mode` becomes that container's ID. Each referenced
+container is looked up again under the range lock right before "go", and again
+right before the start; if it changed, nothing more is started
 (`wordpress_exec_service_unavailable`). The stack must be up: before any create
 is recorded, Docker must list every external network and volume and every
 referenced container, or the job ends refused with `wordpress_exec_stack_not_up`
-and the `sb up` remedy, holding no lease. Because the project is separate, the
+and the `sb up` remedy, holding no lease. Only Docker's own "no such"/"not
+found" answer, from the recorded daemon, counts as absent; any other probe
+failure is an engine failure (`wordpress_exec_launch_refused`). Because the project is separate, the
 stack's `up --remove-orphans` never removes an exec container, and an exec
 create never removes the stack's orphans: `COMPOSE_REMOVE_ORPHANS` and other
 `COMPOSE_*` selectors are cleared for exec calls, and they run with
@@ -723,7 +727,10 @@ already escapes `$`; only argv is escaped, and the file is read back through
 `compose config` before anything is created. The read-back is private: it is
 parsed and compared in memory without the redaction used for shown output, and
 a difference names only the field (entrypoint, command, environment, working
-directory, user, network mode, mounts with their access mode), never its value. A value Compose would interpolate
+directory, user, network mode, mounts with their access mode and `nocopy`),
+never its value. The command's timeout is one budget that starts before this
+preflight: each step gets what is left, with no minimum, and a step that runs
+out ends the job `timed_out` before anything is created. A value Compose would interpolate
 differently is refused (`wordpress_exec_service_unavailable`). The file holds resolved environment,
 so it is deleted once the create call returns, and settlement deletes any left
 over.
@@ -735,12 +742,17 @@ streams: each is capped at 1 MiB and stdout and stderr stay apart. When the
 attached client returns while Docker still reports the container running, the
 attachment broke: the container is removed and the result is exit 125 with
 reason `exec_attach_failed` and `output_incomplete`; the same happens when
-`docker wait` returns no exit status. Output is complete only when both
-attached streams reached their end, Docker reports the container exited and
-`docker wait` returns its code; the exit codes of the attached client and
-`wait` are not compared. A stream that hit its 1 MiB cap is never complete
-either: the result carries `stdout_truncated` or `stderr_truncated`. In each of
-these cases the job's output is recorded as `partial`, never as complete. The
+`docker wait` returns no exit status. A container Docker never started (its
+`State.StartedAt` is still zero, as when the attach fails before the start)
+did not run the command: the result is exit 125 with reason
+`exec_not_started`, never the created container's 0. Output is complete only
+when both attached streams reached their end, Docker shows the container
+started and exited, `docker wait` returns its code, and the attach client
+itself exited with that same code; a client that exited with its own status is
+reported `output_incomplete` (reason `exec_output_incomplete`) with the
+container's code. A stream that hit its 1 MiB cap is never complete either:
+the result carries `stdout_truncated` or `stderr_truncated`. In each of these
+cases the job's output is recorded as `partial`, never as complete. The
 container logs with `json-file`, `max-size=1m`, `max-file=1`, so Docker keeps
 at most about 1 MiB of it on disk. On a timeout, SIGTERM or SIGINT, Sandbox
 stops waiting, keeps the output written so far and removes the container. A
@@ -785,9 +797,13 @@ Docker is the source of truth for whether the job's container is gone:
   `exec_create_spawned` with the Compose launcher's PID and process group
   before Compose may run (Compose waits on a pipe for that record, and the
   Compose plugin it starts stays in that group); and the acknowledged container
-  ID (`exec_container_created`) before starting it. The pipe is opened only
-  after the record is written and the deadline and cancellation are checked
-  again, so a slow registry write cannot start a create late.
+  ID (`exec_container_created`) before starting it. "go" is written under the
+  range lock only after the deadline, cancellation, the socket, the recorded
+  daemon ID (`docker info`) and the referenced containers are checked, the
+  record is written, and the deadline, cancellation, socket and daemon ID are
+  checked again; a check that fails before the record leaves the create
+  unspawned. The daemon ID is asked again before Docker's container ID is
+  accepted and before the start.
 - A proof is recorded only by the supervisor or a reconciler, from the
   registry and Docker, never from the child's receipt. A check runs on the
   recorded daemon: its ID must answer at the recorded endpoint, on the
@@ -806,7 +822,9 @@ Docker is the source of truth for whether the job's container is gone:
     only by an operator: `sb job-reconcile --job-id <id>
     --release-unknown-create --reason "..."` plans the release with its
     evidence, in this order: the supervisor, the child, the Compose launcher
-    and every process in the launcher's group are gone; only then a fresh
+    and every process in the launcher's group are gone (a spawn recorded by
+    69700529 carries no group; its launcher ran in the child's group, which
+    is used instead); only then a fresh
     Docker listing on the recorded daemon shows no container with the label.
     `--confirm --expected-plan <digest>` checks again in the same order and
     records the release with the actor and reason. A create request the daemon
@@ -833,7 +851,9 @@ the global `sb job-reconcile` (and MCP `job_reconcile`) settles up to
 limit, and each records its Docker attempt right before the first probe, so a
 job is retried at most once a minute (checked under the job's lock). A job
 whose child is still alive with a create sent but not spawned is reported as
-`waiting`: it runs no probe, records no attempt and does not count. `sb
+`waiting`: it runs no probe, records no attempt, adds no fence, keeps its
+Compose file and does not count. This holds when the child sends its create
+while the reconciler is sealing the launch, too. `sb
 job-reconcile --job-id <id>` plans the recovery of one job; `--confirm
 --expected-plan <digest>` removes the container, proves it gone, ends the job
 `interrupted` (`exec_container_reconciled`) and frees the lease. If the proof
@@ -843,10 +863,15 @@ exit 124.
 
 Known limits of WordPress exec:
 
-- The socket is checked by device, inode and change time and by `docker
-  info` right before each call, but a socket replaced between that check and
-  the call's own connect is not detected. The check after the call narrows
-  this window; it cannot close it.
+- The socket file is checked by device, inode and change time around every
+  call, and the daemon ID (`docker info`) is asked under the range lock right
+  before "go", before the container ID is accepted and before the start. A
+  daemon switched between one of those checks and the next call's own
+  connect, behind the same socket file, is not detected; the checks narrow
+  that window but cannot close it.
+- The attach client's exit status is the only attach-completion signal the
+  Docker CLI gives. An attach error whose status happens to equal the
+  command's own exit code cannot be told apart from a clean exit.
 - The operator release records an actor taken from the environment (user and
   host). On a shared account it cannot tell which person ran it; the reason
   text is the only record of that.

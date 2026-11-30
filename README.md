@@ -796,13 +796,28 @@ Docker is the source of truth for whether the job's container is gone:
   `exec_create_spawned` with the Compose launcher's PID and process group
   before Compose may run (Compose waits on a pipe for that record, and the
   Compose plugin it starts stays in that group); and the acknowledged container
-  ID (`exec_container_created`) before starting it. "go" is written under the
-  range lock only after the deadline, cancellation and the recorded daemon ID
-  (`docker info` on the socket) are checked, the record is written, the
-  deadline and daemon ID are checked again, and cancellation once more right
-  before "go"; a check that fails before the record leaves the create
-  unspawned. The daemon ID is asked again before Docker's container ID is
-  accepted and before the start.
+  ID (`exec_container_created`) before starting it. Under the range lock the
+  deadline, cancellation and the recorded daemon ID (`docker info` on the
+  socket) are checked; then one write transaction records the spawn and
+  writes "go" only while the job is still `running`, the deadline and
+  cancellation allow it and the socket file is unchanged. Otherwise the record
+  rolls back and the create stays unspawned. The daemon ID is asked again
+  before Docker's container ID is accepted and before the start.
+- Each of the child's steps is decided in one write transaction against the
+  job's recorded lifecycle: the create record, the spawn record with its "go",
+  accepting the container ID, and the start. `sb job-cancel` commits
+  `cancelling` before it signals, so a cancel recorded first refuses the next
+  step even before the signal lands; a step decided first runs and the signal
+  stops it. A create already sent is then settled like any other. The fence for
+  a lost supervisor (`hold_unresolved`) checks the create and fences in one such
+  transaction too, so the child cannot record its create between the check and
+  the fence.
+- A launch refused before Compose ran (no engine, the range lock or range
+  preparation refused or out of budget, the socket changed, or the spawn record
+  refused) is a pre-launch refusal: exit 126 with
+  `wordpress_exec_launch_refused` (exit 124 with `exec_timed_out` once the
+  budget is spent), no fence, and the job releases through the never-issued
+  proof once its child is gone.
 - A proof is recorded only by the supervisor or a reconciler, from the
   registry and Docker, never from the child's receipt. A check runs on the
   recorded daemon: its ID must answer at the recorded endpoint, on the
@@ -851,7 +866,10 @@ limit, and each records its Docker attempt right before the first probe, so a
 job is retried at most once a minute (checked under the job's lock). A job
 whose child is still alive with a create sent but not spawned is reported as
 `waiting`: it runs no probe, records no attempt, adds no fence, keeps its
-Compose file and does not count. This holds when the child sends its create
+Compose file and does not count. Settlement acts only on the create state it
+planned from (with `--confirm`, the state whose digest matched): if the child
+moved its create on in between, the job is reported `changed`, nothing is
+adopted, removed or fenced, and the next plan accounts for the new state. This holds when the child sends its create
 while the reconciler is sealing the launch, too, and for service startup's
 reconciliation, which leaves such a job running instead of marking it lost. `sb
 job-reconcile --job-id <id>` plans the recovery of one job; `--confirm
@@ -859,7 +877,10 @@ job-reconcile --job-id <id>` plans the recovery of one job; `--confirm
 `interrupted` (`exec_container_reconciled`) and frees the lease. If the proof
 still fails, the fence stays. A command stopped at the deadline ends
 `timed_out` (CLI exit 124); an argv that itself exits 124 ends `failed` with
-exit 124.
+exit 124. Every launch and outcome probe (`docker info`, inspect, wait) shares
+the command's budget; a budget spent before the start, after the container ID
+was recorded included, is a timeout, and that container is removed. Removal
+has its own fixed budget apart from the command's.
 
 Known limits of WordPress exec:
 

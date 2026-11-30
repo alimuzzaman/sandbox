@@ -951,6 +951,9 @@ _EXEC_CLEARED_ENVIRONMENT = frozenset({
     "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
     "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_REMOVE_ORPHANS",
     "COMPOSE_ENV_FILES", "COMPOSE_PATH_SEPARATOR"})
+# The daemon probe inside the spawn record's write transaction: short, so
+# other writers of the job database (busy timeout 5 s) are not starved.
+EXEC_GO_PROBE_SECONDS = 2.0
 # Compose starts only after the job records the launcher's PID: the wrapper
 # waits for "go" on stdin and exits without running Compose on anything else.
 _EXEC_GATE = 'IFS= read -r go || exit 125; [ "$go" = go ] || exit 125; exec "$@" </dev/null'
@@ -1196,19 +1199,23 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
     external, so it takes no range override. One budget, the earlier of
     ``timeout`` and the absolute monotonic ``deadline``, covers the range
     lock wait, range preparation, every probe and the command. With
-    ``on_spawn``, Compose starts only on "go", written under the range lock
-    once the deadline, cancellation and the recorded daemon ID (asked on the
-    socket) allow it, then ``on_spawn(pid)`` of its launcher returns True,
-    the deadline and daemon ID allow it again, and cancellation is checked
-    once more right before "go". A check that fails before the record leaves
-    the create unspawned. ``private`` output is parsed in memory only, so it
-    is not redacted.
+    ``on_spawn``, Compose starts only on "go", under the range lock: the
+    deadline, cancellation and the recorded daemon ID (asked on the socket)
+    must allow it, then ``on_spawn(pid, go)`` records the launcher and calls
+    ``go()`` inside that record's write transaction, which asks the daemon ID
+    again (capped at ``EXEC_GO_PROBE_SECONDS``) and writes "go" only while
+    cancellation and the deadline still allow it; ``go()`` returns False
+    otherwise, and the record rolls back. A launch
+    refused before anything was spawned (no engine, the range lock or
+    preparation refused or out of budget, the socket changed) raises
+    ``ExecLaunchRefused``. ``private`` output is parsed in memory only, so
+    it is not redacted.
     """
     _require_local_docker_runtime()
     environment = _exec_environment(binding)
     socket_path = str(binding.get("socket"))
     if shutil.which("docker") is None or environment is None:
-        return None
+        raise ExecLaunchRefused("no docker client or valid recorded endpoint")
     from sandbox.services import BoundedProcessRunner
     runner = (BoundedProcessRunner(max_output=4 * 1_048_576, redact=False) if private
               else BoundedProcessRunner(max_output=65_536))
@@ -1237,17 +1244,19 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
             instance, args, deadline=deadline,
             compose_config=lambda name: _stack_config(
                 name, binding, timeout=_probe_timeout(deadline, 60.0) or 0.001)))
-    except (RuntimeError, TimeoutError):
+    except (RuntimeError, TimeoutError) as exc:
         # The range lock or preparation did not finish within the budget
-        # or refused: nothing was launched.
-        return None
+        # or refused: nothing was launched, and the caller is told why.
+        raise ExecLaunchRefused(
+            f"the stack's network range was not prepared: {str(exc)[:200] or type(exc).__name__}"
+        ) from exc
     with session:
         if _socket_identity(socket_path) != binding.get("socket_id"):
-            return None
+            raise ExecLaunchRefused("the recorded Docker socket changed before the launch")
         # One budget: the range-lock wait counts against it, with no floor.
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None
+            raise ExecLaunchRefused("the command's time ran out before Compose was launched")
         if on_spawn is None:
             result = runner.run(argv, cwd=str(ROOT), env=environment, timeout=remaining,
                                 cancellation=cancellation, start_new_session=False)
@@ -1255,14 +1264,35 @@ def exec_compose(binding: dict, instance: str, project: str, path, *args: str,
             read, write = os.pipe()
             open_ends = {read, write}
 
+            def go() -> bool:
+                # Called inside the spawn record's write transaction, after
+                # the record: the daemon is asked once more, with a short cap
+                # so the job database is not held long (a slow answer refuses
+                # and the record rolls back), then cancellation and the
+                # deadline right before "go".
+                if cancelled() or time.monotonic() >= deadline:
+                    return False
+                if exec_socket(binding, strict=True,
+                               deadline=min(deadline, time.monotonic() + EXEC_GO_PROBE_SECONDS)
+                               ) != binding.get("socket_id"):
+                    return False
+                if cancelled() or time.monotonic() >= deadline:
+                    return False
+                try:
+                    os.write(write, b"go\n")
+                except OSError:
+                    # The wrapper is gone: nothing reads "go", so nothing ran.
+                    return False
+                return True
+
             def spawned(pid):
                 os.close(read)
                 open_ends.discard(read)
                 try:
-                    # Compose connects only after "go", checked before the
-                    # record (a refusal leaves the create unspawned) and after it.
-                    if allowed() and on_spawn(pid) and allowed():
-                        os.write(write, b"go\n")
+                    # Compose connects only after "go": the daemon is asked
+                    # before the record, and the record releases it.
+                    if allowed():
+                        on_spawn(pid, go)
                 finally:
                     os.close(write)
                     open_ends.discard(write)
@@ -1294,6 +1324,10 @@ def _stack_config(instance: str, binding: dict, *services: str, timeout: float =
     if result.returncode != 0 or result.termination_reason is not None or result.stdout_truncated:
         raise ValueError("docker compose config of the stack failed")
     return json.loads(result.stdout)
+
+
+class ExecLaunchRefused(RuntimeError):
+    """Nothing was spawned: the launch was refused before Compose could run."""
 
 
 class ExecEngineUnavailable(RuntimeError):
@@ -1450,8 +1484,11 @@ def exec_definition_round_trips(binding: dict, instance: str, path, definition: 
     output is compared in memory only, unredacted, and only a field name is
     reported.
     """
-    result = exec_compose(binding, instance, definition["name"], path, "config", "--format",
-                          "json", timeout=60, private=True, deadline=deadline)
+    try:
+        result = exec_compose(binding, instance, definition["name"], path, "config", "--format",
+                              "json", timeout=60, private=True, deadline=deadline)
+    except ExecLaunchRefused as exc:
+        return f"Compose could not read the generated exec service: {exc}"
     if not _exec_ok(result):
         return "Compose could not read the generated exec service"
     try:

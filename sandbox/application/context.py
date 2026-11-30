@@ -1086,7 +1086,13 @@ def runtime_service(cfg):
         attach_ok = None
         ran = None
         problem = None
+        prelaunch = None
         cleanup = None
+
+        def cancelled_durably():
+            # job-cancel commits cancelling before it signals: a step the
+            # record refused for that reason is a cancel, whatever the flag.
+            return exec_cessation.lifecycle(registry, job_id) == "cancelling"
         # The one create, recorded before it is sent; a revoked launch (a
         # reconciler sealed it) sends nothing.
         if not exec_cessation.begin_create(registry, job_id, nonce, override=override):
@@ -1101,31 +1107,54 @@ def runtime_service(cfg):
                                                        deadline=end)
             if problem is None and time.monotonic() < end:
                 # Create only, in the job's own Compose project. Under the
-                # range lock the daemon is asked again, then the launcher's
-                # PID is recorded, and only then may Compose run; a create
-                # sent but never spawned is known never to have reached Docker.
-                created = core.exec_compose(
-                    binding, instance, project, override, "up", "--no-start", "--no-deps",
-                    core.EXEC_SERVICE, timeout=120.0, deadline=end, cancellation=cancellation,
-                    on_spawn=lambda pid: exec_cessation.record_spawned(registry, job_id, nonce, pid))
-                reason = getattr(created, "termination_reason", None)
+                # range lock the daemon is asked again, then one write
+                # transaction records the launcher's PID and writes "go"
+                # while the job is still running; a create sent but never
+                # spawned is known never to have reached Docker.
+                try:
+                    created = core.exec_compose(
+                        binding, instance, project, override, "up", "--no-start", "--no-deps",
+                        core.EXEC_SERVICE, timeout=120.0, deadline=end, cancellation=cancellation,
+                        on_spawn=lambda pid, go: exec_cessation.record_spawned(
+                            registry, job_id, nonce, pid, go=go))
+                except core.ExecLaunchRefused as exc:
+                    prelaunch = str(exc)
+                if prelaunch is None and exec_cessation.create_state(
+                        registry, job_id, nonce) == "unspawned":
+                    # The record never released Compose: nothing reached Docker.
+                    created = None
+                    if cancelled_durably():
+                        reason = "cancelled"
+                    else:
+                        prelaunch = "Compose was not released to run the create"
+                reason = reason or getattr(created, "termination_reason", None)
                 owned = (core.exec_owned_containers(binding, socket=socket, deadline=end)
                          if created is not None and reason is None else None)
-                # Docker's acknowledged ID is recorded before the start, and
-                # only while the recorded daemon still answers on this socket;
-                # anything less leaves the create unknown for settlement.
+                # Docker's acknowledged ID is accepted before the start, only
+                # while the recorded daemon still answers on this socket and
+                # the job is still running; anything less leaves the create
+                # for settlement, which adopts the labelled container.
                 if (owned and len(owned) == 1
-                        and core.exec_socket(binding, strict=True, deadline=end) == socket
-                        and exec_cessation.record_created(registry, job_id, nonce, owned[0])):
-                    container = owned[0]
-                    # The daemon must still be the one it was created on.
-                    if core.exec_socket(binding, strict=True, deadline=end) != socket:
-                        problem = "the recorded Docker daemon no longer answers at its socket"
-            if container is None and reason is None and time.monotonic() >= end:
+                        and core.exec_socket(binding, strict=True, deadline=end) == socket):
+                    if exec_cessation.record_created(registry, job_id, nonce, owned[0]):
+                        container = owned[0]
+                        # The daemon must still be the one it was created on.
+                        if core.exec_socket(binding, strict=True, deadline=end) != socket:
+                            problem = "the recorded Docker daemon no longer answers at its socket"
+                    elif cancelled_durably():
+                        reason = "cancelled"
+            if reason is None and time.monotonic() >= end:
+                # The budget ran out before the start, a recorded container
+                # included; it is removed below like any other.
                 reason = "timeout"
             if container is not None and problem is None and reason is None:
-                if end - time.monotonic() <= 0:
-                    reason = "timeout"
+                if not exec_cessation.may_start(registry, job_id, nonce, container):
+                    # The start is decided in one write transaction against
+                    # the job's lifecycle: a recorded cancel refuses it.
+                    if cancelled_durably():
+                        reason = "cancelled"
+                    else:
+                        problem = "the job no longer authorizes the start"
                 else:
                     started = core.exec_docker(binding, "start", "-a", container, socket=socket,
                                                timeout=end - time.monotonic(),
@@ -1137,16 +1166,17 @@ def runtime_service(cfg):
                     # container started (a non-zero StartedAt: an attach that
                     # failed first never starts it, and wait would report a
                     # created container's 0) and no longer running.
+                    # Outcome probes share the command's budget.
                     state = core.exec_docker(binding, "inspect", "--format",
                                              "{{.State.Running}} {{.State.StartedAt}}", container,
-                                             socket=socket)
+                                             socket=socket, timeout=min(15.0, end - time.monotonic()))
                     fields = state.stdout.split() if core._exec_ok(state) else []
                     running, started_at = fields if len(fields) == 2 else (None, None)
                     # None: Docker did not say, which is not "never started".
                     ran = None if started_at is None else not started_at.startswith("0001-01-01")
                     if ran and running == "false":
                         waited = core.exec_docker(binding, "wait", container, socket=socket,
-                                                  timeout=30)
+                                                  timeout=min(30.0, end - time.monotonic()))
                         if (waited is not None and waited.returncode == 0
                                 and waited.termination_reason is None
                                 and waited.stdout.strip().isdigit()):
@@ -1156,11 +1186,15 @@ def runtime_service(cfg):
                     # attach process itself exited with the container's code;
                     # an attach error exits with its own status.
                     attach_ok = exit_code is not None and started.returncode == exit_code
+                    if exit_code is None and time.monotonic() >= end:
+                        # The outcome probes ran out of budget: a timeout.
+                        reason = "timeout"
         finally:
             with contextlib.suppress(OSError):
                 override.unlink()
             # Remove only a container whose ID is recorded. An unknown create
             # is left as it is: settlement records its ID before removing it.
+            # Removal has its own fixed budget, apart from the command's.
             if container is not None:
                 cleanup = core.exec_remove_owned(binding, container)
             reason = reason or ("cancelled" if cancellation.state else None)
@@ -1179,6 +1213,10 @@ def runtime_service(cfg):
                 "output_capped": capped, "output_complete": bool(attach_ok) and not capped})
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
+        if prelaunch is not None and reason is None and not cancellation.state:
+            # Compose never ran: a pre-launch refusal, so the job releases
+            # through the never-issued proof, with no fence.
+            return refused("wordpress_exec_launch_refused", prelaunch)
         source = started if started is not None else created
         removed = bool(cleanup and cleanup["removed_verified"])
         data = {"ok": exit_code == 0 and reason is None and removed and bool(attach_ok),
@@ -1221,9 +1259,11 @@ def runtime_service(cfg):
                               "detail": (cleanup or {}).get("detail")}
             data["stderr"] += (f"\nsandbox: could not prove the job's container was removed; "
                                f"run `sb job-reconcile --job-id {job_id}`\n")
-        for stream in ("stdout", "stderr"):
-            raw = getattr(started, stream, "") or ""
-            if getattr(started, f"{stream}_truncated", False) or _bounded_exec_output(raw) != raw:
+        # Each flag comes from the result its text came from: stdout from the
+        # start, stderr from the start or, when nothing started, the create.
+        for stream, origin in (("stdout", started), ("stderr", source)):
+            raw = getattr(origin, stream, "") or ""
+            if getattr(origin, f"{stream}_truncated", False) or _bounded_exec_output(raw) != raw:
                 data[f"{stream}_truncated"] = True
         return data
 

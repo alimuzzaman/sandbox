@@ -148,6 +148,12 @@ def reconcile_exec_lease(job_id, *, confirm=False, expected_plan=None):
     repository = JobRepository.open_existing(RUNTIME_DIR / "jobs" / "registry.sqlite3",
         read_only=not confirm)
     try:
+        from sandbox.jobs import exec_cessation
+        if repository.snapshot(job_id).get("kind") in exec_cessation.BOUND_KINDS:
+            # A WordPress exec job's lease is retired by proving its one
+            # container gone, not by the server host-exec lease file.
+            return exec_cessation.recovery(repository, job_id, confirm=confirm,
+                                           expected_plan=expected_plan)
         return _reconcile_exec_lease(repository, job_id,
             confirm=confirm, expected_plan=expected_plan)
     finally:

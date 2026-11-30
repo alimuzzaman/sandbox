@@ -1217,6 +1217,28 @@ class RemoteJobTransport:
             raise error
         return payload
 
+    def probe_contract(self, remote_name: str, argv: list[str], contract: str, *,
+                       timeout: int = 30) -> bool:
+        """True when the remote's installed sb prints ``contract`` for ``argv``.
+
+        False only when that sb predates the probe: argparse rejects the flag
+        (exit 2, ``unrecognized arguments``). An SSH failure, a timeout or any
+        other answer raises the transport error, so a caller never mistakes an
+        unreachable remote for an outdated one.
+        """
+        remote = self.remote_lookup(remote_name)
+        if not isinstance(remote, dict):
+            raise RemoteJobTransportError("unknown remote")
+        result = self._run(remote, self._remote_command(remote, argv), timeout=timeout)
+        code = getattr(result, "returncode", 1)
+        if code == 0 and (getattr(result, "stdout", "") or "").strip() == contract:
+            return True
+        if code == 2 and "unrecognized arguments" in (getattr(result, "stderr", "") or ""):
+            return False
+        if code == 255:
+            raise RemoteJobTransportError("ssh to the remote failed (exit 255)")
+        raise RemoteJobTransportError(f"remote contract probe failed (exit {code})")
+
     def status(self, remote_name: str, job_id: str, *, timeout: int = 25) -> dict:
         try:
             result = self.control(remote_name, ["job-status", job_id], timeout=timeout)

@@ -894,27 +894,6 @@ def managed_native_dependencies(cfg, *, registry, allowed_roots,
     )
 
 
-def _write_exec_receipt(path, record: dict) -> None:
-    """Atomically record one exec container's state for its durable supervisor.
-
-    The supervisor keeps the job's workspace lease until this receipt says the
-    named container was removed and its absence verified (``SANDBOX_DURABLE_
-    EXEC_RECEIPT``, set only for WordPress exec jobs).
-    """
-    if not path:
-        return
-    import json
-    import os
-    target = str(path)
-    temporary = f"{target}.{os.getpid()}.tmp"
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w") as handle:
-        json.dump({"schema": 1, **record}, handle, sort_keys=True)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, target)
-
-
 def runtime_service(cfg):
     """Compose WordPress compatibility and the framework-neutral Compose adapter."""
     import sandbox.core as core
@@ -984,11 +963,11 @@ def runtime_service(cfg):
         }
 
     def wordpress_exec(request: OperationRequest):
-        import re
-        import secrets
+        import os
         import shlex
         import signal
         import threading
+        from sandbox.jobs import exec_cessation
         from sandbox.runtimes.compose import _bounded_exec_output
         from sandbox.services import BoundedProcessRunner
 
@@ -1008,13 +987,23 @@ def runtime_service(cfg):
             return {"ok": False, "mutated": False, "exit_code": 126, "instance": instance,
                     "stderr": "exec runs argv in a one-off container of the wp service; this "
                               "instance is served by Herd and has none, so use sb wp or a host shell"}
-        receipt = request.arguments.get("receipt")
-        job = request.arguments.get("job_id")
-        # The container name is the owned handle for this one command: a
-        # timeout or a signal removes exactly this container, never anything
-        # found by searching processes.
-        name = "sandbox-exec-" + (f"{job[:16]}-" if isinstance(job, str) and
-                                  re.fullmatch(r"[0-9a-f]{32}", job) else "") + secrets.token_hex(6)
+        # The launch boundary: a container starts only inside a wordpress-exec
+        # job, whose supervisor bound this exact name, exported the deadline
+        # and the receipt, and ends the job only on a removal proof. Any other
+        # entry point (an older controller's runtime-exec job, a direct call)
+        # is refused before Docker runs.
+        receipt = os.environ.get("SANDBOX_DURABLE_EXEC_RECEIPT")
+        try:
+            name = exec_cessation.container_name(os.environ.get("SANDBOX_DURABLE_JOB_ID"))
+        except ValueError:
+            name = None
+        if (name is None or not receipt or os.environ.get("SANDBOX_DURABLE_EXECUTION_KIND")
+                not in exec_cessation.BOUND_KINDS or not os.environ.get("SANDBOX_DURABLE_DEADLINE_AT")):
+            return {"ok": False, "mutated": False, "exit_code": 126, "instance": instance,
+                    "reason": {"code": "wordpress_exec_requires_job"},
+                    "stderr": "WordPress exec runs only inside a wordpress-exec durable job "
+                              "(sb exec or MCP instance_exec submit one); an older controller "
+                              "submits runtime-exec, so update it and run exec again"}
 
         class Cancellation:
             state = None
@@ -1029,7 +1018,8 @@ def runtime_service(cfg):
                 cancellation.state = "cancelled"
             for signum in (signal.SIGTERM, signal.SIGINT):
                 previous[signum] = signal.signal(signum, cancel)
-        _write_exec_receipt(receipt, {"container": name, "state": "starting"})
+        exec_cessation.write_receipt(receipt, {"container": name, "state": "starting",
+                                               "compose_project": core.project_name(instance)})
         result = None
         try:
             # A one-off container of the wp service: same image, volumes,
@@ -1052,7 +1042,7 @@ def runtime_service(cfg):
                 or ("cancelled" if cancellation.state else None)
             outcome = ("deadline_exceeded" if reason == "timeout" else
                        "cancelled" if reason is not None else "completed")
-            _write_exec_receipt(receipt, {
+            exec_cessation.write_receipt(receipt, {
                 "container": name, "state": "removed" if cleanup["removed_verified"] else "unverified",
                 "removed_verified": cleanup["removed_verified"], "outcome": outcome,
                 "exit_code": getattr(result, "returncode", None)})

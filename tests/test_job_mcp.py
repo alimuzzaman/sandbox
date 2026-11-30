@@ -384,6 +384,53 @@ class JobMcpTests(unittest.TestCase):
         self.assertEqual(submit.call_args.kwargs["remote"], "vps")
         self.assertEqual(submit.call_args.kwargs["timeout_seconds"], 120)
 
+    def _wordpress_instance_exec(self, target, **kwargs):
+        import sandbox.commands.runtime as exec_runtime
+        from sandbox.jobs.models import SourceIdentity
+        from tools import jobs, runtime
+
+        submitted = []
+        with patch.object(jobs, "_target_service", SimpleNamespace(resolve=lambda _request: target)), \
+                patch.object(jobs, "_job_service", SimpleNamespace(
+                    submit=lambda submission: submitted.append(submission) or {
+                        "ok": True, "job_id": "e" * 32})), \
+                patch.object(jobs, "_resolved_project_identity", return_value="project-identity"), \
+                patch.object(jobs, "_source_identity", return_value=SourceIdentity("caller")), \
+                patch.object(exec_runtime, "_wordpress_exec_selected", return_value=True), \
+                patch.object(exec_runtime, "_resolve_local_exec_owner", return_value={
+                    "instance": "wp-a", "root": "/project", "label": "default"}), \
+                patch("sandbox.application.context.durable_job_dependencies", return_value={
+                    "target_service": SimpleNamespace(resolve=lambda _request: target)}):
+            result = runtime.instance_exec(["wp", "option", "get", "home"], "/project", **kwargs)
+        return result, submitted
+
+    def test_local_wordpress_instance_exec_submits_a_wordpress_exec_job(self):
+        import sandbox.commands.runtime as exec_runtime
+
+        target = SimpleNamespace(kind="local", project_root="/project", remote_name=None,
+                                 workspace_label="node", runtime_policy={},
+                                 sources={"identity": "project:/project"})
+        result, submitted = self._wordpress_instance_exec(target)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(submitted[0].kind, "wordpress-exec")
+        self.assertIn("--in-instance", submitted[0].argv)
+        self.assertEqual(submitted[0].argv[-4:], ("wp", "option", "get", "home"))
+        self.assertEqual(submitted[0].workspace_label, exec_runtime._wordpress_exec_workspace(
+            {"instance": "wp-a", "root": "/project", "label": "default"}))
+
+    def test_remote_wordpress_instance_exec_probes_the_remote_before_submitting(self):
+        import sandbox.commands.runtime as exec_runtime
+
+        target = SimpleNamespace(kind="remote", project_root="/project", remote_name="vps",
+                                 workspace_label="node", runtime_policy={},
+                                 sources={"identity": "project:/project"})
+        with patch.object(exec_runtime, "_remote_wordpress_exec_refusal",
+                          return_value="migrate the remote (sb remote service migrate vps --confirm)"):
+            result, submitted = self._wordpress_instance_exec(target, remote="vps")
+        self.assertEqual(result["code"], "remote_wordpress_exec_unavailable")
+        self.assertIn("sb remote service migrate vps", result["error"])
+        self.assertEqual(submitted, [])
+
     def test_instance_exec_propagates_tri_state_policy_without_defaulting_zero(self):
         from tools import jobs, runtime
 

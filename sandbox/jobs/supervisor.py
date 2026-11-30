@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager, suppress
+from functools import partial
 from pathlib import Path
 
 from .models import Health, Lifecycle
@@ -21,6 +22,7 @@ from .storage import JobStorage
 from .artifacts import collect as collect_artifacts
 from .metrics import append as append_metric, sample as sample_metric
 from sandbox.services.redaction import redact_structure, redact_text
+from . import exec_cessation
 
 # Waits out the install gate's hold of job admission (pins.INSTALL_GATE),
 # which the unit's TimeoutStopSec=30 bounds, and other short writers.
@@ -75,32 +77,59 @@ _CHILD_CONTEXT_KEYS = {
 }
 
 # Job kinds whose child runs argv in a named one-off container (``sb exec`` for
-# a WordPress project). Their child gets the deadline and a receipt path, and
-# the job keeps its workspace lease until the receipt proves the container gone.
-_EXEC_HANDOFF_KINDS = frozenset({"wordpress-exec"})
-_EXEC_RECEIPT_NAME = "exec-container.json"
-_EXEC_RECEIPT_MAX_BYTES = 4096
+# a WordPress project). The supervisor binds the container name before the
+# child starts, gives the child the deadline and a receipt path, and lets the
+# job end or free its lease only on a removal proof (exec_cessation).
+_EXEC_HANDOFF_KINDS = exec_cessation.BOUND_KINDS
 
 
-def _exec_receipt(path):
-    """Read the child's container receipt: None if absent, else a dict.
+def _exec_container_ceased(repository, job_id, receipt, *, launcher_stopped: bool) -> bool:
+    """Record a removal proof for the job's bound container; False keeps the fence."""
+    name = exec_cessation.bound_container(repository, job_id)
+    if name is None:
+        return False
+    proof = exec_cessation.receipt_proof(receipt, name)
+    if proof is None and launcher_stopped:
+        # The child could not prove it (killed, crashed, rm failed): ask
+        # Docker now that nothing of the job can create the container.
+        proof = exec_cessation.prove_absent(name)
+    if proof is None or proof.get("removed_verified") is not True:
+        return False
+    exec_cessation.record_proof(repository, job_id, proof)
+    return True
 
-    Anything unreadable or malformed reads as an unverified container, so it
-    can only keep authority, never release it.
-    """
-    try:
-        raw = Path(path).read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return {"state": "unreadable"}
-    try:
-        record = json.loads(raw[:_EXEC_RECEIPT_MAX_BYTES + 1]) if len(raw) <= _EXEC_RECEIPT_MAX_BYTES else None
-    except ValueError:
-        record = None
-    if not isinstance(record, dict) or record.get("schema") != 1:
-        return {"state": "malformed"}
-    return record
+
+def _fence_exec(repository, job_id, receipt, observed_descendants, *, exit_code=None) -> None:
+    detail = {"container": exec_cessation.bound_container(repository, job_id),
+              "state": (receipt or {}).get("state"),
+              "owned_descendants": sorted(observed_descendants)}
+    repository.put_heartbeat(job_id, supervisor_at=_iso(), health_evidence=detail)
+    exec_cessation.mark_unverified(repository, job_id, detail, exit_code=exit_code)
+
+
+def _finalize_exec_failure(command, descriptor, repository, receipt_path, *, reason,
+                           completeness, detail, observed_descendants) -> bool:
+    """The supervisor-error path for a WordPress exec job: prove, then fail."""
+    stopped = command is None
+    if command is not None:
+        try:
+            stopped = _stop_failed_child(command, int(descriptor.get("cancel_grace_seconds", 20)))
+        except BaseException:
+            stopped = False
+    job_id = descriptor["job_id"]
+    name = exec_cessation.bound_container(repository, job_id)
+    if name is not None and command is None:
+        # Bound, but the child never started: nothing could create it.
+        exec_cessation.record_proof(repository, job_id, {
+            "container": name, "removed_verified": True, "source": "not_launched"})
+    elif name is not None and not _exec_container_ceased(
+            repository, job_id, exec_cessation.read_receipt(receipt_path), launcher_stopped=stopped):
+        _fence_exec(repository, job_id, exec_cessation.read_receipt(receipt_path),
+                    observed_descendants or set())
+        return False
+    return _finalize_failure(None, descriptor, repository, reason=reason,
+                             completeness=completeness, detail=detail,
+                             observed_descendants=observed_descendants)
 
 
 @contextmanager
@@ -199,6 +228,7 @@ def run_descriptor(path: str | Path) -> int:
     selector = None
     release_authority = True
     observed_descendants: set[int] = set()
+    exec_receipt = None
     try:
         current = repository.get(job_id)
         if current["lifecycle"] in {
@@ -228,12 +258,13 @@ def run_descriptor(path: str | Path) -> int:
         stdin = _inherited_server_cli_stdin(descriptor, current)
         original_remaining = _server_cli_deadline_remaining(descriptor, current)
         child_context = dict(descriptor.get("authoritative_context") or {})
-        exec_receipt = None
         if (child_context.get("execution_kind") in _EXEC_HANDOFF_KINDS
                 and descriptor.get('environment') is None):
-            exec_receipt = storage.job_dir(job_id) / _EXEC_RECEIPT_NAME
-            with suppress(FileNotFoundError):
-                exec_receipt.unlink()
+            exec_receipt = storage.job_dir(job_id) / exec_cessation.RECEIPT_NAME
+            # Bind first: from here the job ends only on a removal proof,
+            # whatever happens to this supervisor (exec_cessation).
+            container = exec_cessation.bind(repository, job_id)
+            exec_cessation.write_receipt(exec_receipt, {"container": container, "state": "reserved"})
             child_context["deadline_at"] = f"{time.time() + int(descriptor['deadline_seconds']):.3f}"
             child_context["exec_receipt"] = str(exec_receipt)
         else:
@@ -399,27 +430,17 @@ def run_descriptor(path: str | Path) -> int:
                 "owned_descendants": sorted(observed_descendants), "unproven": unproven})
 
         if exec_receipt is not None:
-            receipt = _exec_receipt(exec_receipt)
-            if receipt is not None and receipt.get("removed_verified") is not True:
+            receipt = exec_cessation.read_receipt(exec_receipt)
+            if not _exec_container_ceased(repository, job_id, receipt,
+                                          launcher_stopped=unproven is None):
                 # The one-off container may still run: keep the workspace
-                # lease and fence every later release until someone proves it
-                # gone. The receipt, not the child's exit, decides this. Like
-                # any unproven stop (_finalize_failure), the job stays
-                # non-terminal: the registry refuses a terminal state behind
-                # this fence, and the lease reaper frees every terminal job.
+                # lease and fence every later release until a proof. Like any
+                # unproven stop (_finalize_failure), the job stays non-terminal:
+                # the registry refuses a terminal state behind this fence, and
+                # the lease reaper frees every terminal job.
                 release_authority = False
-                detail = {"owned_work_stopped": False, "stop_error": None,
-                          "termination_reason": "exec_container_cleanup_unverified",
-                          "container": receipt.get("container"), "state": receipt.get("state"),
-                          "owned_descendants": sorted(observed_descendants)}
-                repository.append_event(job_id, "supervisor_stop_uncertain", detail)
-                repository.put_heartbeat(job_id, supervisor_at=_iso(), health_evidence=detail)
-                repository.set_health(job_id, Health.ORPHANED, detail)
-                if repository.get(job_id)["lifecycle"] == Lifecycle.RUNNING.value:
-                    repository.transition(job_id, Lifecycle.CANCELLING, exit_code=return_code,
-                        termination_reason="exec_container_cleanup_unverified",
-                        output_completeness=output_completeness, integrity_sha256=integrity,
-                        result_json=json.dumps(detail))
+                _fence_exec(repository, job_id, receipt, observed_descendants,
+                            exit_code=return_code)
                 return 1
             if receipt is not None and receipt.get("outcome") == "deadline_exceeded":
                 # The child reserved cleanup time and stopped the command at
@@ -464,7 +485,8 @@ def run_descriptor(path: str | Path) -> int:
         output_error = isinstance(exc, OutputError)
         pressure = output_error and "pressure" in str(exc)
         try:
-            release_authority = _finalize_failure(
+            release_authority = (_finalize_failure if exec_receipt is None else partial(
+                _finalize_exec_failure, receipt_path=exec_receipt))(
                 command, descriptor, repository,
                 reason=("storage_pressure" if pressure else "output_storage_failed")
                     if output_error else "supervisor_error",

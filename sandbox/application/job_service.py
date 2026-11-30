@@ -1248,6 +1248,10 @@ class JobService:
                 interrupted.append(row["job_id"])
             except ValueError:
                 pass
+        # A WordPress exec job may end only once its container is proven gone;
+        # settle those whose supervisor and command are gone (exec_cessation).
+        from sandbox.jobs import exec_cessation
+        interrupted.extend(exec_cessation.reconcile_active(self.repository, scheduler=self.scheduler))
         stale = self.scheduler.reconcile_stale() if self.scheduler is not None else []
         for job_id in interrupted:
             self._finalize_terminal_workspace(job_id)

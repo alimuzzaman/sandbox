@@ -2790,12 +2790,12 @@ DEPLOY_SNAPSHOT_MAX_BYTES = 512 * 1024 * 1024
 def dirty_overlay_entries(project_root, diff_text: str, untracked: list[str],
                           include_paths: list[str] | None = None, *,
                           max_files: int = DEPLOY_SNAPSHOT_MAX_FILES) -> tuple[set[str], set[str]]:
-    """Name and validate what a dirty overlay carries: ``(files, deleted)``.
+    """Name what a dirty overlay carries: ``(files, deleted)``.
 
-    The deployer's own rule, shared with admission checks that must agree
-    with it (``sb exec --remote``): only safe relative paths, regular files,
-    no symbolic links, within the file limit. A listed file that no longer
-    exists is carried as nothing.
+    The deployer's own collection and file limit, shared with admission
+    checks that must agree with it (``sb exec --remote``). Each file is then
+    checked by :func:`overlay_member`, in sorted order with the byte limit,
+    exactly as the archive is built.
     """
     root = Path(project_root).resolve()
     names = set(untracked)
@@ -2834,16 +2834,25 @@ def dirty_overlay_entries(project_root, diff_text: str, untracked: list[str],
         path = Path(relative)
         if path.is_absolute() or ".." in path.parts or "\x00" in relative:
             raise ValueError("dirty deployment identity contains an unsafe path")
-    for relative in names:
-        path = Path(relative)
-        if path.is_absolute() or ".." in path.parts or "\x00" in relative:
-            raise ValueError("dirty deployment identity contains an unsafe path")
-        local = root / path
-        if local.is_symlink():
-            raise ValueError("dirty deployment identity does not accept symbolic links")
-        if local.exists() and not local.is_file():
-            raise ValueError("dirty deployment identity accepts regular files only")
     return names, deleted
+
+
+def overlay_member(root, relative: str):
+    """The local file one overlay entry carries, None if it no longer exists.
+
+    Only safe relative paths and regular files; a symbolic link is refused.
+    """
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts or "\x00" in relative:
+        raise ValueError("dirty deployment identity contains an unsafe path")
+    local = Path(root) / path
+    if local.is_symlink():
+        raise ValueError("dirty deployment identity does not accept symbolic links")
+    if not local.exists():
+        return None
+    if not local.is_file():
+        raise ValueError("dirty deployment identity accepts regular files only")
+    return local
 
 
 def snapshot_dirty_overlay(project_root, diff_text: str, untracked: list[str],
@@ -2859,16 +2868,9 @@ def snapshot_dirty_overlay(project_root, diff_text: str, untracked: list[str],
     files = 0
     with tarfile.open(fileobj=archive_buffer, mode="w") as archive:
         for relative in sorted(names):
-            path = Path(relative)
-            if path.is_absolute() or ".." in path.parts or "\x00" in relative:
-                raise ValueError("dirty deployment identity contains an unsafe path")
-            local = root / path
-            if local.is_symlink():
-                raise ValueError("dirty deployment identity does not accept symbolic links")
-            if not local.exists():
+            local = overlay_member(root, relative)
+            if local is None:
                 continue
-            if not local.is_file():
-                raise ValueError("dirty deployment identity accepts regular files only")
             content = bytearray()
             with local.open("rb") as stream:
                 while True:

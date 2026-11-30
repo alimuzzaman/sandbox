@@ -16,6 +16,7 @@ from typing import Any, Iterator
 from sandbox.services.redaction import require_safe_argv
 
 from ._trace_snapshot import SnapshotBudget, SnapshotMissing, read_connection
+from .exec_cessation import authority_refusal
 from .models import Health, JobSubmission, Lifecycle, new_job_id, validate_job_id, validate_transition
 
 
@@ -1203,10 +1204,12 @@ class JobRepository:
             raise ValueError("unsupported job transition fields")
         with self.transaction(immediate=True) as connection:
             if target in {Lifecycle.SUCCEEDED, Lifecycle.FAILED, Lifecycle.TIMED_OUT,
-                          Lifecycle.CANCELLED, Lifecycle.INTERRUPTED} and connection.execute(
-                    "SELECT 1 FROM job_events WHERE job_id=? AND kind='supervisor_stop_uncertain' LIMIT 1",
-                    (job_id,)).fetchone():
-                raise ValueError("owned work cessation is uncertain; retain job authority")
+                          Lifecycle.CANCELLED, Lifecycle.INTERRUPTED}:
+                # An unproven stop, or a bound exec container without a
+                # removal proof, keeps the job's authority (exec_cessation).
+                refusal = authority_refusal(connection, job_id)
+                if refusal is not None:
+                    raise ValueError(refusal)
             current = connection.execute("SELECT lifecycle, queue_reason FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if current is None:
                 raise JobNotFound(f"job {job_id!r} was not found")
@@ -1387,10 +1390,9 @@ class JobRepository:
 
     def release_leases(self, job_id: str) -> None:
         with self.transaction(immediate=True) as connection:
-            if connection.execute(
-                    "SELECT 1 FROM job_events WHERE job_id=? AND kind='supervisor_stop_uncertain' LIMIT 1",
-                    (job_id,)).fetchone():
-                raise ValueError("owned work cessation is uncertain; retain job authority")
+            refusal = authority_refusal(connection, job_id)
+            if refusal is not None:
+                raise ValueError(refusal)
             from .slot_handover import release_slot
             release_slot(connection, job_id)
             connection.execute("DELETE FROM workspace_leases WHERE job_id=?", (job_id,))

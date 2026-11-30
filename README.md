@@ -709,20 +709,37 @@ On a timeout, SIGTERM or SIGINT, Sandbox stops the docker client, runs
 `exec_timed_out` and the output written before it. Herd instances have no
 container and are refused. Compose projects use their declared public service.
 
-A durable WordPress exec is its own job kind (`wordpress-exec`). Only its
-supervisor exports `SANDBOX_DURABLE_DEADLINE_AT` and
-`SANDBOX_DURABLE_EXEC_RECEIPT`; ordinary jobs and Compose exec do not see them.
-The command gets the job deadline minus a 20 s cleanup reserve. The child
-records the container's state in the receipt, and the supervisor releases the
-workspace lease only when the receipt says the container was removed and
-verified. Otherwise the job keeps the lease and stays `cancelling` with health
-`orphaned` and reason `exec_container_cleanup_unverified`, like any stop the
-supervisor cannot prove: a terminal state would free the lease, so later
-releases stay fenced and attached `sb exec` exits 1 naming the job. A command stopped at the deadline ends `timed_out` (CLI exit 124); an
-argv that itself exits 124 ends `failed` with exit 124. Before staging a remote
-WordPress exec, the controller asks the remote's installed `sb` for
-`job.wordpress-exec.v1` and refuses with a `sb remote service migrate` remedy
-when it does not answer.
+WordPress exec always runs as a durable job of its own kind,
+`wordpress-exec`: bare `sb exec` waits on one attached, and MCP
+`instance_exec` submits one. The adapter refuses to start a container
+anywhere else (`wordpress_exec_requires_job`), including a `runtime-exec` job
+from a controller older than this. Only the `wordpress-exec` supervisor
+exports `SANDBOX_DURABLE_DEADLINE_AT` and `SANDBOX_DURABLE_EXEC_RECEIPT`. The
+command gets the job deadline minus a 20 s cleanup reserve. Locally, the lease
+key is the resolved instance (registry name, root and label), so two
+submissions that differ only in `--workspace` share one lease.
+
+Before the child starts, the supervisor records the container binding
+(`sandbox-exec-<job id>`) in the job's events. From then on the registry
+refuses to end the job or free its lease without a removal proof. The proof is
+either the child's receipt of a verified removal, or a Docker check that finds
+the name absent twice, a settle interval apart, after the job's supervisor,
+command and process group are proven gone. The supervisor's normal and error
+paths, startup reconciliation and attached `sb exec` all use that one check.
+Without a proof the job keeps the lease and stays `cancelling` with health
+`orphaned` and reason `exec_container_cleanup_unverified`; attached `sb exec`
+exits 1 naming the job. `sb job-reconcile --job-id <id>` plans the recovery of
+such a job; `--confirm --expected-plan <digest>` removes the container, proves
+it gone, ends the job `interrupted` (`exec_container_reconciled`) and frees the
+lease. If the proof still fails, the fence stays. A command stopped at the
+deadline ends `timed_out` (CLI exit 124); an argv that itself exits 124 ends
+`failed` with exit 124.
+
+Before staging a remote WordPress exec, the controller asks the remote's
+installed `sb` for `job.wordpress-exec.v1` through the job transport. It gives
+the `sb remote service migrate` remedy only when the remote answers without
+the contract; SSH failures and timeouts are reported as transport errors.
+Descriptor symlinks may not contain `..`.
 
 Local durable jobs decide host or managed-native once: the job service checks
 that decision again when it writes the descriptor and refuses a change

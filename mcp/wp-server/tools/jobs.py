@@ -76,13 +76,15 @@ def _submit_explicit_job(command: list[str], project_dir: str, *, local: bool = 
                          cancel_grace_seconds: int | None = None,
                          cancel_on_stall: bool | None = None,
                          cleanup_policy: str | None = None, request_id: str | None = None,
-                         kind: str = "exec") -> dict:
+                         kind: str = "exec", prepare=None) -> dict:
     """Shared implementation for MCP tools that submit an explicit argv job.
 
     ``job_start`` is a general host-job primitive. Runtime-neutral
     ``instance_exec`` passes ``runtime-exec`` so the remote transport installs
     the co-located instance controller before executing the argv. This helper
-    is intentionally not registered as an MCP tool.
+    is intentionally not registered as an MCP tool. ``prepare(target, argv,
+    deadline_seconds)`` may replace ``(kind, argv, workspace label)`` once the
+    target is known, or return a refusal payload (WordPress exec admission).
     """
     if not command or any(not isinstance(item, str) or not item or "\x00" in item for item in command):
         return {"ok": False, "code": "invalid_argv", "error": "command must be a non-empty argv list"}
@@ -102,9 +104,15 @@ def _submit_explicit_job(command: list[str], project_dir: str, *, local: bool = 
             cancel_grace_seconds=cancel_grace_seconds, cancel_on_stall=cancel_on_stall,
             cleanup_policy=cleanup_policy)
         resolved_output = default_output
+        argv, workspace_label = tuple(command), target.workspace_label
+        if prepare is not None:
+            prepared = prepare(target, argv, policy.deadline_seconds)
+            if isinstance(prepared, dict):
+                return prepared
+            kind, argv, workspace_label = prepared
         submission = JobSubmission(kind, target.project_root,
-            _resolved_project_identity(target), target.kind, target.workspace_label,
-            tuple(command), policy.deadline_seconds, _source_identity(target.project_root),
+            _resolved_project_identity(target), target.kind, workspace_label,
+            argv, policy.deadline_seconds, _source_identity(target.project_root),
             remote_name=target.remote_name, request_id=request_id, execution_profile=policy.execution_profile,
             output_profile=resolved_output,
             output_profile_definition=(getattr(target, "runtime_policy", {}).get("outputProfiles", {})

@@ -25,6 +25,8 @@ class RemoteFirstCliTests(unittest.TestCase):
         for fixture in (
             patch("sandbox.commands.runtime._remote_descriptor_refusal", return_value=None, create=True),
             patch("sandbox.application.context.managed_native_project_selected", return_value=False),
+            patch("sandbox.commands.runtime._wordpress_exec_selected", return_value=False, create=True),
+            patch("sandbox.config.descriptors.discover_project_kind", return_value="compose"),
             patch("sandbox.commands.runtime._local_exec_owner", create=True,
                   side_effect=lambda args, root: {
                       "instance": getattr(args, "instance", None) or "wp-default", "root": root,

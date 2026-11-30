@@ -2787,11 +2787,16 @@ DEPLOY_SNAPSHOT_MAX_FILES = 10_000
 DEPLOY_SNAPSHOT_MAX_BYTES = 512 * 1024 * 1024
 
 
-def snapshot_dirty_overlay(project_root, diff_text: str, untracked: list[str],
-                           include_paths: list[str] | None = None, *,
-                           max_files: int = DEPLOY_SNAPSHOT_MAX_FILES,
-                           max_bytes: int = DEPLOY_SNAPSHOT_MAX_BYTES) -> dict:
-    """Build one immutable bounded artifact and identity for an overlay."""
+def dirty_overlay_entries(project_root, diff_text: str, untracked: list[str],
+                          include_paths: list[str] | None = None, *,
+                          max_files: int = DEPLOY_SNAPSHOT_MAX_FILES) -> tuple[set[str], set[str]]:
+    """Name and validate what a dirty overlay carries: ``(files, deleted)``.
+
+    The deployer's own rule, shared with admission checks that must agree
+    with it (``sb exec --remote``): only safe relative paths, regular files,
+    no symbolic links, within the file limit. A listed file that no longer
+    exists is carried as nothing.
+    """
     root = Path(project_root).resolve()
     names = set(untracked)
     deleted: set[str] = set()
@@ -2829,6 +2834,26 @@ def snapshot_dirty_overlay(project_root, diff_text: str, untracked: list[str],
         path = Path(relative)
         if path.is_absolute() or ".." in path.parts or "\x00" in relative:
             raise ValueError("dirty deployment identity contains an unsafe path")
+    for relative in names:
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts or "\x00" in relative:
+            raise ValueError("dirty deployment identity contains an unsafe path")
+        local = root / path
+        if local.is_symlink():
+            raise ValueError("dirty deployment identity does not accept symbolic links")
+        if local.exists() and not local.is_file():
+            raise ValueError("dirty deployment identity accepts regular files only")
+    return names, deleted
+
+
+def snapshot_dirty_overlay(project_root, diff_text: str, untracked: list[str],
+                           include_paths: list[str] | None = None, *,
+                           max_files: int = DEPLOY_SNAPSHOT_MAX_FILES,
+                           max_bytes: int = DEPLOY_SNAPSHOT_MAX_BYTES) -> dict:
+    """Build one immutable bounded artifact and identity for an overlay."""
+    root = Path(project_root).resolve()
+    names, deleted = dirty_overlay_entries(root, diff_text, untracked, include_paths,
+                                           max_files=max_files)
     total = 0
     archive_buffer = io.BytesIO()
     files = 0

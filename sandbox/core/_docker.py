@@ -14,6 +14,7 @@ import types as _types
 from contextlib import contextmanager
 import io
 import threading
+import time
 from contextlib import redirect_stdout, redirect_stderr
 
 
@@ -933,6 +934,40 @@ def compose(*args: str, instance: str,
         elif creates and getattr(result, "returncode", 0) not in (0, None):
             result = _typed_collision(result)
     return result
+
+
+EXEC_CONTAINER_NAME = re.compile(r"sandbox-exec-[0-9a-f]{6,48}(?:-[0-9a-f]{6,16})?")
+
+
+def remove_exec_container(name: str, *, timeout: float = 15) -> dict:
+    """Force-remove one named one-off exec container and prove it is gone.
+
+    ``sb exec`` runs WordPress argv in a container it names itself; that name
+    is the only handle it signals. ``removed_verified`` is true only when a
+    follow-up ``docker ps -a`` for the exact name lists nothing. Refuses on a
+    remote-only controller like every other local engine call.
+    """
+    if not isinstance(name, str) or not EXEC_CONTAINER_NAME.fullmatch(name):
+        raise ValueError("exec container name is invalid")
+    _require_local_docker_runtime()
+    if shutil.which("docker") is None:
+        return {"container": name, "removed_verified": False,
+                "detail": "Docker CLI is not on PATH"}
+    from sandbox.services import BoundedProcessRunner
+    runner = BoundedProcessRunner(max_output=16_384)
+    deadline = time.monotonic() + timeout
+    removed = runner.run(["docker", "rm", "-f", name], cwd=str(ROOT),
+                         timeout=max(1.0, deadline - time.monotonic() - 3))
+    probe = runner.run(["docker", "ps", "-a", "--filter", f"name=^/?{name}$",
+                        "--format", "{{.Names}}"], cwd=str(ROOT),
+                       timeout=max(1.0, deadline - time.monotonic()))
+    verified = (probe.returncode == 0 and probe.termination_reason is None
+                and not probe.stdout.strip())
+    detail = None if verified else (
+        (probe.stderr or probe.stdout or removed.stderr or "").strip()[-500:]
+        or "the container is still listed")
+    return {"container": name, "removed_verified": verified,
+            "rm_exit": removed.returncode, "detail": detail}
 
 
 def _typed_collision(result):

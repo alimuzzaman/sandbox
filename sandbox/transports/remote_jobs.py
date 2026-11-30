@@ -1085,7 +1085,7 @@ class RemoteJobTransport:
                      '--server-cli-marker', provenance['server_cli.ownership_marker'],
                      '--server-cli-origin', provenance['server_cli.remote_name'],
                      '--server-cli-target-metadata', provenance['server_cli.target_metadata']]
-        elif submission.kind == "runtime-exec":
+        elif submission.kind in ("runtime-exec", "wordpress-exec"):
             # Generic Compose commands belong in the selected remote project
             # instance, not in the VPS host environment.  The outer durable
             # job owns all output and deadline handling while this controller

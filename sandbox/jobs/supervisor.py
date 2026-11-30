@@ -68,11 +68,39 @@ _CHILD_CONTEXT_KEYS = {
     "source_identity": "SANDBOX_DURABLE_SOURCE_IDENTITY",
     "source_commit": "SANDBOX_DURABLE_SOURCE_COMMIT",
     "source_dirty_digest": "SANDBOX_DURABLE_SOURCE_DIRTY_DIGEST",
-    # The child's own deadline (epoch seconds), so a nested bounded runner can
-    # time out first and stop its work while this supervisor still retains
-    # output (``sb exec --in-instance``).
+    # WordPress exec jobs only (see _EXEC_HANDOFF_KINDS): the job's deadline
+    # in epoch seconds, and the receipt its one-off container is reported in.
     "deadline_at": "SANDBOX_DURABLE_DEADLINE_AT",
+    "exec_receipt": "SANDBOX_DURABLE_EXEC_RECEIPT",
 }
+
+# Job kinds whose child runs argv in a named one-off container (``sb exec`` for
+# a WordPress project). Their child gets the deadline and a receipt path, and
+# the job keeps its workspace lease until the receipt proves the container gone.
+_EXEC_HANDOFF_KINDS = frozenset({"wordpress-exec"})
+_EXEC_RECEIPT_NAME = "exec-container.json"
+_EXEC_RECEIPT_MAX_BYTES = 4096
+
+
+def _exec_receipt(path):
+    """Read the child's container receipt: None if absent, else a dict.
+
+    Anything unreadable or malformed reads as an unverified container, so it
+    can only keep authority, never release it.
+    """
+    try:
+        raw = Path(path).read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"state": "unreadable"}
+    try:
+        record = json.loads(raw[:_EXEC_RECEIPT_MAX_BYTES + 1]) if len(raw) <= _EXEC_RECEIPT_MAX_BYTES else None
+    except ValueError:
+        record = None
+    if not isinstance(record, dict) or record.get("schema") != 1:
+        return {"state": "malformed"}
+    return record
 
 
 @contextmanager
@@ -200,9 +228,17 @@ def run_descriptor(path: str | Path) -> int:
         stdin = _inherited_server_cli_stdin(descriptor, current)
         original_remaining = _server_cli_deadline_remaining(descriptor, current)
         child_context = dict(descriptor.get("authoritative_context") or {})
-        if descriptor.get('environment') is None:
-            # Adapter-built environments (the server CLI) stay exactly as built.
+        exec_receipt = None
+        if (child_context.get("execution_kind") in _EXEC_HANDOFF_KINDS
+                and descriptor.get('environment') is None):
+            exec_receipt = storage.job_dir(job_id) / _EXEC_RECEIPT_NAME
+            with suppress(FileNotFoundError):
+                exec_receipt.unlink()
             child_context["deadline_at"] = f"{time.time() + int(descriptor['deadline_seconds']):.3f}"
+            child_context["exec_receipt"] = str(exec_receipt)
+        else:
+            child_context.pop("deadline_at", None)
+            child_context.pop("exec_receipt", None)
         with _child_identity_context(child_context, descriptor.get('environment')) as environment:
             command = subprocess.Popen(
                 descriptor["argv"], cwd=descriptor["cwd"],
@@ -362,6 +398,35 @@ def run_descriptor(path: str | Path) -> int:
             cessation = json.dumps({"owned_work_stopped": False, "stop_error": None,
                 "owned_descendants": sorted(observed_descendants), "unproven": unproven})
 
+        if exec_receipt is not None:
+            receipt = _exec_receipt(exec_receipt)
+            if receipt is not None and receipt.get("removed_verified") is not True:
+                # The one-off container may still run: keep the workspace
+                # lease and fence every later release until someone proves it
+                # gone. The receipt, not the child's exit, decides this. Like
+                # any unproven stop (_finalize_failure), the job stays
+                # non-terminal: the registry refuses a terminal state behind
+                # this fence, and the lease reaper frees every terminal job.
+                release_authority = False
+                detail = {"owned_work_stopped": False, "stop_error": None,
+                          "termination_reason": "exec_container_cleanup_unverified",
+                          "container": receipt.get("container"), "state": receipt.get("state"),
+                          "owned_descendants": sorted(observed_descendants)}
+                repository.append_event(job_id, "supervisor_stop_uncertain", detail)
+                repository.put_heartbeat(job_id, supervisor_at=_iso(), health_evidence=detail)
+                repository.set_health(job_id, Health.ORPHANED, detail)
+                if repository.get(job_id)["lifecycle"] == Lifecycle.RUNNING.value:
+                    repository.transition(job_id, Lifecycle.CANCELLING, exit_code=return_code,
+                        termination_reason="exec_container_cleanup_unverified",
+                        output_completeness=output_completeness, integrity_sha256=integrity,
+                        result_json=json.dumps(detail))
+                return 1
+            if receipt is not None and receipt.get("outcome") == "deadline_exceeded":
+                # The child reserved cleanup time and stopped the command at
+                # the job's own deadline: that is a deadline expiry, unlike an
+                # argv that itself exits 124.
+                timed_out = True
+                return_code = 124
         if timed_out:
             terminal_exit_code = 124 if (return_code is None or return_code == 0) else return_code
             repository.transition(job_id, Lifecycle.TIMED_OUT, exit_code=terminal_exit_code,

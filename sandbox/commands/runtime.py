@@ -134,6 +134,9 @@ def configure_exec_parser(parser) -> None:
     # workspace bind mount back to the Sandbox user. Fail-soft by contract.
     parser.add_argument("--repair-workspace-ownership", action="store_true",
                         help=argparse.SUPPRESS)
+    # Contract probe a controller runs over SSH before staging a WordPress
+    # exec job: prints the contract and exits 0 before any instance routing.
+    parser.add_argument("--wordpress-exec-contract", action="store_true", help=argparse.SUPPRESS)
 
 
 def _status_exit_code(value, *, timed_out: bool = False) -> int:
@@ -366,11 +369,6 @@ def _emit_exec_result(data: dict, *, as_json: bool) -> None:
     """
     if as_json:
         print(json.dumps(data))
-    elif data.get("streamed"):
-        # Already forwarded as it arrived; print only what Sandbox added.
-        if data.get("in_container_stopped") is False:
-            print("sandbox: could not prove the command stopped inside the container",
-                  file=sys.stderr)
     else:
         stdout = data.get("stdout", data.get("output", ""))
         stderr = data.get("stderr", "")
@@ -487,89 +485,102 @@ def _local_exec_owner(args, project_root: str) -> dict:
 def _remote_descriptor_refusal(project_root: str) -> str | None:
     """Explain why the staged remote workspace would lack this descriptor.
 
-    Remote jobs push the whole Git checkout (HEAD plus unignored untracked
-    files) and run ``sb ensure`` at its root. The descriptor therefore has to
-    be at the checkout's own config home and be carried by that push: tracked,
-    or untracked and not ignored, and not inside a submodule. Its own path is
-    checked, never a symlink's target alone. Anything Git cannot answer is a
-    refusal, because the deploy depends on the same answers.
+    Remote jobs push the checkout's HEAD plus the dirty overlay the deployer
+    builds, and run ``sb ensure`` at the checkout root. So the descriptor must
+    be carried by exactly that: it is in the overlay (the deployer's own
+    validation, which accepts regular files only), or HEAD's tree has it as a
+    file, or as a committed relative symlink whose target the same rule
+    carries. Anything Git cannot answer is a refusal.
     """
     import os
     import subprocess
     from sandbox.config.descriptors import primary_config
-    from sandbox.core._remote import git_environment
+    from sandbox.core._remote import capture_uncommitted, dirty_overlay_entries, git_environment
 
     root = Path(project_root).expanduser().resolve()
     descriptor = primary_config(root)
     if descriptor is None:
         return None
-    descriptor = Path(os.path.abspath(descriptor))
-    remedy = ("keep a tracked sandbox.config.json in the checkout root (or its "
+    remedy = ("keep a committed sandbox.config.json in the checkout root (or its "
               ".config/sandbox), or use sb job-start for a host command")
 
     def git(*argv):
         return subprocess.run(["git", *argv], cwd=str(root), env=git_environment(),
-                              capture_output=True, text=True, check=False, timeout=30)
+                              capture_output=True, check=False, timeout=30)
 
     toplevel = git("rev-parse", "--show-toplevel")
     if toplevel.returncode != 0 or git("rev-parse", "--verify", "-q", "HEAD^{commit}").returncode != 0:
         return f"{root} is not a Git checkout with a commit, so remote exec cannot stage it; {remedy}"
-    checkout = Path(toplevel.stdout.strip()).resolve()
+    checkout = Path(os.fsdecode(toplevel.stdout).strip()).resolve()
     if checkout != root:
         return (f"the project root {root} is inside the Git checkout {checkout}; remote exec "
                 f"stages the whole checkout and runs at its root, where this descriptor is absent; {remedy}")
+    try:
+        overlay, deleted = dirty_overlay_entries(root, *capture_uncommitted(root))
+    except (OSError, RuntimeError, ValueError) as exc:
+        return f"the deployer would refuse this working tree ({exc}); {remedy}"
 
-    def staged(path: Path) -> str | None:
-        try:
-            relative = path.relative_to(root).as_posix()
-        except ValueError:
-            return f"{path} is outside the checkout (shared config home)"
-        if git("ls-files", "--error-unmatch", "--", relative).returncode == 0:
+    def carried(relative: str, depth: int = 0) -> str | None:
+        if relative in overlay:
             return None
-        ignored = git("check-ignore", "-q", "--no-index", "--", relative)
-        if ignored.returncode == 0:
-            return f"{relative} is ignored by Git"
-        if ignored.returncode != 1:
-            detail = (ignored.stderr or "").strip().splitlines()
-            return f"Git cannot place {relative} in the staged tree ({detail[-1] if detail else 'unknown'})"
-        # Untracked and not ignored: carried by the push unless a submodule
-        # (whose contents the superproject push never includes) owns it.
-        status = git("status", "--porcelain", "--untracked-files=all", "--", relative)
-        if status.returncode != 0 or not any(line[3:] == relative and line[:2] == "??"
-                                             for line in status.stdout.splitlines()):
-            return f"{relative} is not part of the checkout Git would push"
-        return None
+        if relative in deleted:
+            return f"{relative} is deleted in the working tree"
+        listed = git("ls-tree", "-z", "HEAD", "--", relative)
+        entry = listed.stdout.split(b"\0", 1)[0]
+        meta, _, path = entry.partition(b"\t")
+        fields = meta.split()
+        if listed.returncode != 0 or len(fields) != 3 or os.fsdecode(path) != relative:
+            return f"{relative} is not committed or in the deployable working-tree changes"
+        mode, kind, blob = (os.fsdecode(value) for value in fields)
+        if kind == "blob" and mode in {"100644", "100755"}:
+            return None
+        if kind == "blob" and mode == "120000":
+            target = os.fsdecode(git("cat-file", "blob", blob).stdout)
+            resolved = os.path.normpath(os.path.join(os.path.dirname(relative), target))
+            if (os.path.isabs(target) or resolved == ".." or resolved.startswith("../")
+                    or depth >= 8):
+                return f"the committed symlink {relative} does not resolve inside the checkout"
+            problem = carried(resolved, depth + 1)
+            return None if problem is None else f"the committed symlink {relative} -> {target}: {problem}"
+        return f"{relative} is a {'submodule' if kind == 'commit' else kind}, not a committed file"
 
-    problem = staged(descriptor)
-    if problem is None and descriptor.is_symlink():
-        problem = staged(descriptor.resolve())
-        if problem is not None:
-            problem = f"the descriptor symlink target: {problem}"
+    try:
+        relative = Path(os.path.abspath(descriptor)).relative_to(root).as_posix()
+    except ValueError:
+        problem = f"{descriptor} is outside the checkout (shared config home)"
+    else:
+        problem = carried(relative)
     if problem is None:
         return None
     return f"the project descriptor is not carried to the remote: {problem}; {remedy}"
 
 
 _EXEC_DEADLINE_ENV = "SANDBOX_DURABLE_DEADLINE_AT"
+_EXEC_RECEIPT_ENV = "SANDBOX_DURABLE_EXEC_RECEIPT"
+# Taken from the job's deadline before the command gets any of it: removing
+# the one-off container and proving it gone must fit after the command stops.
+_EXEC_CLEANUP_RESERVE_SECONDS = 20
+WORDPRESS_EXEC_CONTRACT = "job.wordpress-exec.v1"
 
 
-def _durable_exec_budget(requested: int | None) -> int | None:
-    """Fit the instance exec inside the durable job's own deadline.
+def _durable_exec_budget(requested: int | None) -> tuple[int | None, bool]:
+    """Fit the instance exec inside its durable job's deadline.
 
-    The supervisor exports its deadline (epoch seconds). The command gets that
-    deadline minus a grace period, so the instance path times out first, stops
-    the command inside the container and leaves its output retained before the
-    supervisor stops this process. Without the variable (an older supervisor)
-    the requested timeout stands.
+    Returns ``(timeout, exhausted)``. The supervisor exports the deadline only
+    for WordPress exec jobs; the command then gets what is left after the
+    cleanup reserve, so it is stopped and its container removed before the
+    supervisor's own deadline. Without the variable the requested timeout
+    stands.
     """
     import os
     try:
         remaining = float(os.environ[_EXEC_DEADLINE_ENV]) - time.time()
     except (KeyError, ValueError):
-        return requested
-    grace = min(20.0, max(3.0, remaining / 10))
-    budget = max(1, int(remaining - grace))
-    return budget if requested is None else min(requested, budget)
+        return requested, False
+    budget = int(remaining - _EXEC_CLEANUP_RESERVE_SECONDS)
+    if budget < 1:
+        return requested, True
+    return (budget if requested is None else min(requested, budget)), False
 
 
 def _runtime_bound_job_service(service, project_root: str):
@@ -598,18 +609,63 @@ def _runtime_bound_job_service(service, project_root: str):
 
 _RUNTIME_CHANGED = ("execution_runtime_changed: the project's runtime changed between exec "
                     "admission and launch; nothing was started, submit again")
+_LOCAL_STREAM_LIMIT = 1_048_576
 
 
-def _read_local_stream(service, job_id: str, stream: str) -> str:
-    """Read one retained local job stream to its end."""
+def _read_local_stream(service, job_id: str, stream: str) -> tuple[str, str | None]:
+    """Read one retained local job stream, at most 1 MiB.
+
+    Returns ``(text, cursor)``; ``cursor`` is where to resume when more is
+    retained than this attached read shows.
+    """
     from sandbox.jobs.models import OutputQuery
-    chunks, cursor = [], None
+    chunks, cursor, size = [], None, 0
     while True:
         page = service.read_output(job_id, OutputQuery(stream=stream, cursor=cursor))
-        chunks.append(page.get("data") or "")
+        data = page.get("data") or ""
+        chunks.append(data)
+        size += len(data.encode("utf-8", errors="replace"))
         if not page.get("has_more") or not page.get("cursor") or page.get("cursor") == cursor:
-            return "".join(chunks)
+            return "".join(chunks), None
         cursor = page["cursor"]
+        if size >= _LOCAL_STREAM_LIMIT:
+            return "".join(chunks), cursor
+
+
+def _wordpress_exec_selected(project_root: str) -> bool:
+    """True when exec runs argv in a one-off container of the wp service."""
+    from sandbox.config.descriptors import discover_project_kind
+    from sandbox.application.context import managed_native_project_selected
+    return (discover_project_kind(project_root) == "wordpress"
+            and not managed_native_project_selected(project_root))
+
+
+def _remote_wordpress_exec_refusal(remote_name: str) -> str | None:
+    """Refuse before staging when the remote's installed sb lacks WordPress exec.
+
+    The remote supervisor must scope the deadline and container receipt to
+    the job, which only a runtime that answers this probe does.
+    """
+    import shlex
+    from sandbox.core import _remote
+    remote = _remote.get_remote(remote_name)
+    if not isinstance(remote, dict):
+        return f"remote {remote_name} is not registered"
+    probe = _remote.ssh_run(remote, shlex.join([_remote.remote_sb_path(remote), "exec",
+                                                "--wordpress-exec-contract"]), timeout=30)
+    if probe.returncode == 0 and (probe.stdout or "").strip() == WORDPRESS_EXEC_CONTRACT:
+        return None
+    return (f"remote {remote_name} runs an installed sb without WordPress exec "
+            f"({WORDPRESS_EXEC_CONTRACT}); migrate the remote (sb remote service migrate "
+            f"{remote_name} --confirm), then run exec again")
+
+
+def _exec_preconfiguration(args) -> bool:
+    """Answer the WordPress exec contract probe before any instance routing."""
+    if not getattr(args, "wordpress_exec_contract", False):
+        return False
+    print(WORDPRESS_EXEC_CONTRACT)
+    return True
 
 
 def _repair_workspace_ownership(cfg, args, project_dir: str) -> None:
@@ -736,9 +792,17 @@ def cmd_exec(cfg, args) -> None:
         source = _source_identity(target.project_root)
         payload = tuple(command)
         local_service = None
-        if target.kind == "local":
+        if target.kind == "remote":
+            wordpress = _wordpress_exec_selected(target.project_root)
+            if wordpress:
+                refusal = _remote_wordpress_exec_refusal(target.remote_name)
+                if refusal is not None:
+                    die(f"remote_wordpress_exec_unavailable: {refusal}")
+        else:
             local_service, managed = _runtime_bound_job_service(
                 durable_job_dependencies()["job_service"], target.project_root)
+            from sandbox.config.descriptors import discover_project_kind
+            wordpress = not managed and discover_project_kind(target.project_root) == "wordpress"
             if managed:
                 # The managed supervisor hands argv to the isolated guest as
                 # is; a host `sb` path does not exist there. It always runs
@@ -757,7 +821,11 @@ def cmd_exec(cfg, args) -> None:
                            "--local", "--in-instance", "--project-dir", str(owner["root"]),
                            "--instance", owner["instance"], "--label", owner["label"],
                            "--timeout", str(policy.deadline_seconds), "--", *command)
-        submission = JobSubmission("runtime-exec" if target.kind == "remote" else "exec", target.project_root,
+        # A WordPress exec job is its own kind: only its supervisor exports the
+        # deadline and container receipt, and keeps the lease on that receipt.
+        kind = ("wordpress-exec" if wordpress else
+                "runtime-exec" if target.kind == "remote" else "exec")
+        submission = JobSubmission(kind, target.project_root,
             _resolved_project_identity(target), target.kind,
             target.workspace_label, payload, policy.deadline_seconds, source,
             remote_name=target.remote_name, output_profile=output_profile,
@@ -815,12 +883,14 @@ def cmd_exec(cfg, args) -> None:
         service = durable_job_dependencies()["job_service"]
         while True:
             state = service.get(accepted["job_id"])
-            if state["lifecycle"] in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}:
+            unverified = state.get("termination_reason") == "exec_container_cleanup_unverified"
+            if unverified or state["lifecycle"] in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}:
                 # Read each retained stream on its own so the caller gets
                 # stdout and stderr where the child wrote them, and the
                 # child's own exit status rather than a generic failure.
-                streams = {name: _read_local_stream(service, accepted["job_id"], name)
-                           for name in ("stdout", "stderr")}
+                read = {name: _read_local_stream(service, accepted["job_id"], name)
+                        for name in ("stdout", "stderr")}
+                streams = {name: text for name, (text, _cursor) in read.items()}
                 if args.json:
                     # Keep the combined page (data, cursor, has_more) and add
                     # each stream beside it.
@@ -829,6 +899,19 @@ def cmd_exec(cfg, args) -> None:
                 else:
                     print(streams["stdout"], end="")
                     print(streams["stderr"], end="", file=sys.stderr)
+                    for name, (_text, cursor) in read.items():
+                        if cursor:
+                            print(f"{name} continues; resume with `sb job-output "
+                                  f"{accepted['job_id']} --stream {name} --cursor {cursor}`",
+                                  file=sys.stderr)
+                if unverified:
+                    # The supervisor kept the workspace lease: the one-off
+                    # container could not be proven gone.
+                    if not args.json:
+                        print(f"job {accepted['job_id']} could not prove its exec container "
+                              "was removed; the workspace lease is kept. See "
+                              f"`sb job-status {accepted['job_id']}`.", file=sys.stderr)
+                    raise SystemExit(1)
                 if state["lifecycle"] != "succeeded":
                     if not args.json:
                         print(f"job {accepted['job_id']} {state['lifecycle']} "
@@ -856,10 +939,12 @@ def cmd_exec(cfg, args) -> None:
     # label. A durable parent names all three; a mismatch means the selectors
     # point at two records.
     if owner:
+        # One rule on every path: the project is --project-dir or the cwd's
+        # project, and the instance and label (CLI first, then SANDBOX_*) must
+        # both name a record of that project.
         _require_selected_owner(
             owner, args.resolved_instance, _exec_selectors(args)[1],
-            project_root or (target.project_root if target is not None and
-                             getattr(args, "project_dir", None) else None))
+            project_root or (target.project_root if target is not None else None))
     core = _core()
     load_project_config = getattr(core, "load_project_config", None)
     descriptor = load_project_config(owner["root"], label=owner.get("label", "default")) \
@@ -889,17 +974,27 @@ def cmd_exec(cfg, args) -> None:
                 "managed isolated execution failed")
         return
     timeout = getattr(args, "timeout", None)
+    arguments = {"argv": command}
     if args.in_instance:
-        timeout = _durable_exec_budget(timeout)
+        import os
+        from sandbox.application.context import _write_exec_receipt
+        timeout, exhausted = _durable_exec_budget(timeout)
+        receipt = os.environ.get(_EXEC_RECEIPT_ENV)
+        if exhausted:
+            _write_exec_receipt(receipt, {"state": "not_started", "removed_verified": True,
+                                          "outcome": "deadline_exceeded", "exit_code": 124})
+            print("sandbox: the job deadline leaves no time to run the command and remove its "
+                  "container; nothing was started", file=sys.stderr)
+            raise SystemExit(124)
+        if receipt:
+            arguments["receipt"] = receipt
+        if os.environ.get("SANDBOX_DURABLE_JOB_ID"):
+            arguments["job_id"] = os.environ["SANDBOX_DURABLE_JOB_ID"]
+    if timeout is not None:
+        arguments["timeout"] = timeout
     result = runtime_service(cfg).invoke(OperationRequest(
         project_root=owner.get("root") or project_root, operation="exec",
-        label=owner.get("label", "default"), arguments={
-            "argv": command,
-            **({"timeout": timeout} if timeout is not None else {}),
-            # A durable parent retains output as it arrives; forward it live
-            # so a stop at its deadline cannot lose what was buffered here.
-            **({"stream": True} if args.in_instance and not getattr(args, "json", False) else {}),
-        },
+        label=owner.get("label", "default"), arguments=arguments,
     ))
     if isinstance(result, OperationError):
         die(result.message)
@@ -964,7 +1059,8 @@ def cmd_guide(_cfg, args) -> None:
 
 register_specs((
     CommandSpec(name="exec", handler=cmd_exec, configure=configure_exec_parser,
-                owner=__name__, scope="instance", required_capability="compose.exec"),
+                owner=__name__, scope="instance", required_capability="compose.exec",
+                preconfiguration_dispatch=_exec_preconfiguration),
     CommandSpec(name="guide", handler=cmd_guide, configure=configure_guide_parser,
                 owner=__name__, scope="global"),
 ))

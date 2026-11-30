@@ -894,87 +894,25 @@ def managed_native_dependencies(cfg, *, registry, allowed_roots,
     )
 
 
-# `sb exec` in a WordPress container runs argv under this POSIX shell. It
-# records its own PID so a timeout or cancellation can stop the command tree
-# inside the container, then runs argv unchanged and returns its status.
-# Called as: sh -c _EXEC_WRAPPER sandbox-exec <pidfile> <argv...>
-_EXEC_WRAPPER = r'''pidfile=$1
-shift
-echo "$$" > "$pidfile" 2>/dev/null
-"$@"
-status=$?
-rm -f "$pidfile"
-exit "$status"
-'''
+def _write_exec_receipt(path, record: dict) -> None:
+    """Atomically record one exec container's state for its durable supervisor.
 
-# Stops the tree recorded by _EXEC_WRAPPER and proves it is gone. It reads
-# /proc only (no ps/pkill in many images): it freezes every descendant with
-# SIGSTOP until a pass finds nothing new, so nothing forks past it, adds the
-# process group when the recorded PID leads one, kills them all, and exits 0
-# only when none is left (a zombie counts as gone). Exit 3 means no PID was
-# recorded; 1 means something survived. A process that left the tree by
-# re-parenting itself (a double-forked daemon) cannot be found this way.
-# Called as: sh -c _EXEC_STOP sandbox-exec-stop <pidfile>
-_EXEC_STOP = r'''pidfile=$1
-root=
-read -r root < "$pidfile" 2>/dev/null
-case $root in ''|*[!0-9]*) exit 3;; esac
-stat_of() {
-  line=
-  read -r line < "/proc/$1/stat" 2>/dev/null || return 1
-  rest=${line##*) }
-  set -- $rest
-  st=$1; pp=$2; pg=$3
-}
-alive() {
-  stat_of "$1" || return 1
-  case $st in Z|X) return 1;; esac
-  return 0
-}
-collect() {
-  stat_of "$root" || return 0
-  leader=; [ "$pg" = "$root" ] && leader=$root
-  found=$root; todo=$root
-  while [ -n "$todo" ]; do
-    next=
-    for d in /proc/[0-9]*; do
-      c=${d#/proc/}
-      stat_of "$c" || continue
-      case " $found " in *" $c "*) continue;; esac
-      hit=
-      case " $todo " in *" $pp "*) hit=1;; esac
-      [ -n "$leader" ] && [ "$pg" = "$leader" ] && hit=1
-      [ -n "$hit" ] && { found="$found $c"; next="$next $c"; }
-    done
-    todo=$next
-  done
-  echo $found
-}
-all=
-pass=0
-while [ $pass -lt 10 ]; do
-  pass=$((pass + 1))
-  new=0
-  for p in $(collect); do
-    case " $all " in *" $p "*) continue;; esac
-    kill -STOP "$p" 2>/dev/null
-    all="$all $p"
-    new=1
-  done
-  [ $new -eq 0 ] && break
-done
-for p in $all; do kill -KILL "$p" 2>/dev/null; done
-tries=0
-while [ $tries -lt 50 ]; do
-  left=
-  for p in $all; do alive "$p" && left="$left $p"; done
-  [ -z "$left" ] && { rm -f "$pidfile"; exit 0; }
-  tries=$((tries + 1))
-  sleep 0.1 2>/dev/null || sleep 1
-done
-echo "still running:$left" >&2
-exit 1
-'''
+    The supervisor keeps the job's workspace lease until this receipt says the
+    named container was removed and its absence verified (``SANDBOX_DURABLE_
+    EXEC_RECEIPT``, set only for WordPress exec jobs).
+    """
+    if not path:
+        return
+    import json
+    import os
+    target = str(path)
+    temporary = f"{target}.{os.getpid()}.tmp"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump({"schema": 1, **record}, handle, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, target)
 
 
 def runtime_service(cfg):
@@ -1046,10 +984,10 @@ def runtime_service(cfg):
         }
 
     def wordpress_exec(request: OperationRequest):
-        import functools
+        import re
         import secrets
+        import shlex
         import signal
-        import sys
         import threading
         from sandbox.runtimes.compose import _bounded_exec_output
         from sandbox.services import BoundedProcessRunner
@@ -1065,16 +1003,18 @@ def runtime_service(cfg):
         timeout = request.arguments.get("timeout", 900)
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
             raise ValueError("exec timeout must be a positive integer")
-        if core._is_herd_instance(entry["instance"]):
-            return {"ok": False, "mutated": False, "exit_code": 126,
-                    "instance": entry["instance"],
-                    "stderr": "exec runs in the Docker wp service; this instance is served by "
-                              "Herd, so use sb wp or a host shell"}
         instance = entry["instance"]
-        # The argv runs under a shell that records its PID in the container,
-        # so a timeout or cancellation can stop the work inside the container;
-        # stopping the docker client alone leaves it running there.
-        pidfile = f"/tmp/sandbox-exec-{secrets.token_hex(12)}.pid"
+        if core._is_herd_instance(instance):
+            return {"ok": False, "mutated": False, "exit_code": 126, "instance": instance,
+                    "stderr": "exec runs argv in a one-off container of the wp service; this "
+                              "instance is served by Herd and has none, so use sb wp or a host shell"}
+        receipt = request.arguments.get("receipt")
+        job = request.arguments.get("job_id")
+        # The container name is the owned handle for this one command: a
+        # timeout or a signal removes exactly this container, never anything
+        # found by searching processes.
+        name = "sandbox-exec-" + (f"{job[:16]}-" if isinstance(job, str) and
+                                  re.fullmatch(r"[0-9a-f]{32}", job) else "") + secrets.token_hex(6)
 
         class Cancellation:
             state = None
@@ -1083,54 +1023,56 @@ def runtime_service(cfg):
                 return self.state
 
         cancellation = Cancellation()
-        previous = None
+        previous = {}
         if threading.current_thread() is threading.main_thread():
             def cancel(_signum, _frame):
                 cancellation.state = "cancelled"
-            previous = signal.signal(signal.SIGTERM, cancel)
-
-        def forward(name, chunk):
-            stream = sys.stdout if name == "stdout" else sys.stderr
-            stream.buffer.write(chunk)
-            stream.buffer.flush()
-
-        # compose() keeps its runtime checks (remote-only controller, Docker
-        # on PATH, development ranges). The bounded runner caps each stream
-        # while it is read, keeps the docker client in this process group so
-        # a durable supervisor's stop reaches it, and returns a timeout as a
-        # result with the output written so far. ``stream`` forwards output
-        # as it arrives, for a durable parent that retains it.
-        runner = functools.partial(
-            BoundedProcessRunner().run, start_new_session=False, cancellation=cancellation,
-            on_output=forward if request.arguments.get("stream") else None)
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                previous[signum] = signal.signal(signum, cancel)
+        _write_exec_receipt(receipt, {"container": name, "state": "starting"})
+        result = None
         try:
-            result = core.compose("exec", "-T", "wp", "sh", "-c", _EXEC_WRAPPER, "sandbox-exec",
-                                  pidfile, *command, instance=instance, check=False,
-                                  timeout=timeout, runner=runner)
-            reason = getattr(result, "termination_reason", None) or (
-                "cancelled" if cancellation.state else None)
-            stopped = None
-            if reason is not None:
-                stop = core.compose("exec", "-T", "wp", "sh", "-c", _EXEC_STOP, "sandbox-exec-stop",
-                                    pidfile, instance=instance, check=False, timeout=20,
-                                    runner=BoundedProcessRunner(max_output=4096).run)
-                stopped = getattr(stop, "returncode", 1) == 0
+            # A one-off container of the wp service: same image, volumes,
+            # network, user and environment. argv[0] is the entrypoint, so no
+            # image entrypoint script or shell sits in front of the command.
+            # compose() keeps its checks (remote-only controller, Docker on
+            # PATH, development ranges); the bounded runner caps each stream
+            # and returns a timeout as a result with the output written so far.
+            result = core.compose(
+                "run", "--rm", "--no-deps", "-T", "--name", name,
+                "--entrypoint", shlex.quote(command[0]), "wp", *command[1:],
+                instance=instance, check=False, timeout=timeout,
+                runner=lambda argv, **kwargs: BoundedProcessRunner().run(
+                    argv, start_new_session=False, cancellation=cancellation, **kwargs))
         finally:
-            if previous is not None:
-                signal.signal(signal.SIGTERM, previous)
-        data = {"ok": result.returncode == 0 and reason is None, "mutated": False,
-                "instance": instance, "service": "wp",
+            # Every path ends with the named container removed and its absence
+            # proven; only then may the durable supervisor release the job.
+            cleanup = core.remove_exec_container(name)
+            reason = (getattr(result, "termination_reason", None) if result is not None else None) \
+                or ("cancelled" if cancellation.state else None)
+            outcome = ("deadline_exceeded" if reason == "timeout" else
+                       "cancelled" if reason is not None else "completed")
+            _write_exec_receipt(receipt, {
+                "container": name, "state": "removed" if cleanup["removed_verified"] else "unverified",
+                "removed_verified": cleanup["removed_verified"], "outcome": outcome,
+                "exit_code": getattr(result, "returncode", None)})
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+        data = {"ok": result.returncode == 0 and reason is None and cleanup["removed_verified"],
+                "mutated": False, "instance": instance, "service": "wp", "container": name,
+                "container_removed": cleanup["removed_verified"],
                 "stdout": _bounded_exec_output(result.stdout),
                 "stderr": _bounded_exec_output(result.stderr),
-                "exit_code": 124 if reason == "timeout" else result.returncode,
-                "streamed": bool(request.arguments.get("stream"))}
+                "exit_code": (124 if reason == "timeout" else 130 if reason is not None
+                              else result.returncode)}
         if reason is not None:
             data["reason"] = {"code": "exec_timed_out" if reason == "timeout" else f"exec_{reason}",
                               **({"timeout_seconds": timeout} if reason == "timeout" else {})}
-            data["in_container_stopped"] = stopped
-            if not stopped:
-                data["stderr"] += ("\nsandbox: could not prove the command stopped inside the "
-                                   f"wp container of {instance}; inspect it before running again\n")
+        if not cleanup["removed_verified"]:
+            data["reason"] = {"code": "exec_container_unverified", "container": name,
+                              "detail": cleanup.get("detail")}
+            data["stderr"] += (f"\nsandbox: could not prove container {name} was removed; "
+                               f"remove it with `docker rm -f {name}`\n")
         for stream in ("stdout", "stderr"):
             if getattr(result, f"{stream}_truncated", False):
                 data[f"{stream}_truncated"] = True

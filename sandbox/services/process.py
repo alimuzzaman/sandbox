@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import contextlib
 import math
 import signal
 import threading
@@ -248,7 +249,14 @@ class BoundedProcessRunner:
     def run(self, argv: Sequence[str], *, cwd: str | None = None,
             env: Mapping[str, str] | None = None,
             timeout: float | None = None, cancellation=None,
-            json_output: bool = False, stdin: int | None = None, start_new_session: bool = True) -> ProcessResult:
+            json_output: bool = False, stdin: int | None = None, start_new_session: bool = True,
+            on_spawn=None) -> ProcessResult:
+        """Run argv with bounded output, a deadline and cancellation.
+
+        ``on_spawn(pid)`` runs right after the process starts, before any
+        output is read; if it raises, the process is killed and reaped and
+        the exception propagates.
+        """
         if type(start_new_session) is not bool:
             raise ValueError('process session selection must be boolean')
         if isinstance(argv, (str, bytes)) or not argv:
@@ -298,6 +306,16 @@ class BoundedProcessRunner:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
             start_new_session=os.name == "posix" and start_new_session, bufsize=0,
         )
+        if on_spawn is not None:
+            try:
+                on_spawn(process.pid)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    process.kill()
+                process.wait()
+                process.stdout.close()
+                process.stderr.close()
+                raise
         output = {name: _BoundedEdgeCapture(self.max_output)
                   for name in ("stdout", "stderr")}
         output_limit_reached = threading.Event()

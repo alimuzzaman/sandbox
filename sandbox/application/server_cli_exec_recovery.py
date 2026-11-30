@@ -140,7 +140,8 @@ def _lease(path, job_id, row):
         os.close(descriptor)
 
 
-def reconcile_exec_lease(job_id, *, confirm=False, expected_plan=None):
+def reconcile_exec_lease(job_id, *, confirm=False, expected_plan=None,
+                         release_unknown_create=False, reason=None):
     """Compose only this existing repository, never durable startup services."""
     from sandbox.core._paths import RUNTIME_DIR
     from sandbox.jobs.registry import JobRepository
@@ -153,7 +154,11 @@ def reconcile_exec_lease(job_id, *, confirm=False, expected_plan=None):
             # A WordPress exec job's lease is retired by proving its one
             # container gone, not by the server host-exec lease file.
             return exec_cessation.recovery(repository, job_id, confirm=confirm,
-                                           expected_plan=expected_plan)
+                                           expected_plan=expected_plan,
+                                           release_unknown_create=release_unknown_create,
+                                           reason=reason)
+        if release_unknown_create:
+            raise ValueError("--release-unknown-create applies only to WordPress exec jobs")
         return _reconcile_exec_lease(repository, job_id,
             confirm=confirm, expected_plan=expected_plan)
     finally:

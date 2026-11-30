@@ -10,21 +10,28 @@ release and reaper guards all call it.
 Recorded state, checked against Docker, decides; process scans do not:
 
 * Before the child starts, the supervisor records the binding
-  (``exec_container_bound``): the engine (a local unix socket, its inode, the
-  ``DOCKER_HOST`` or context that selects it, and ``docker info`` ID), a
-  random label nonce and the hash of a one-time launch token. The token
+  (``exec_container_bound``): the engine (a local unix socket as a literal
+  ``unix://`` endpoint, the socket's identity, and the ``docker info`` ID),
+  a random label nonce and the hash of a one-time launch token. The token
   reaches the child through a pipe only after the child's identity is
   persisted (``exec_launch_authorized``).
 * The child records ``exec_create_sent`` before its one create, in a
-  transaction that fails once the launch was revoked, and records Docker's
-  acknowledged container ID (``exec_container_created``) before starting it.
+  transaction that fails once the launch was revoked; ``exec_create_spawned``
+  with the Compose launcher's PID before Compose may run (it waits on a
+  pipe for that); and Docker's acknowledged container ID
+  (``exec_container_created``) before starting it.
 * A proof (``exec_container_removed``) is recorded only by the supervisor or a
-  reconciler: either no create was ever sent and the launch is now revoked
-  (``exec_launch_revoked``, written in the same kind of transaction, so no
-  create can follow), or the recorded container ID no longer exists and no
-  container carries the label on the recorded engine. A create whose outcome
-  is unknown (sent, no ID) is resolved only when the labelled container is
-  found; until then the job keeps its fence. A proof must name the current
+  reconciler, on the recorded daemon (its ID answering at the recorded
+  endpoint, a restarted engine's new socket included):
+  - never sent: the launch is now revoked (``exec_launch_revoked``, written
+    in the same kind of transaction, so no create can follow);
+  - sent but never spawned, and the child is gone: Compose never ran;
+  - created: the recorded container ID no longer exists;
+  and in each case no container carries the label. A spawned create with no
+  recorded ID is unknown: it is resolved when the labelled container is
+  found, whose ID is then recorded before anything is removed, or by an
+  operator's plan-bound release (``sb job-reconcile --job-id ID
+  --release-unknown-create --reason ...``). A proof must name the current
   binding and the fence generation it was planned under.
 * These events are written only here; the registry's generic event writer
   refuses them (RESERVED_EVENTS). The child's receipt reports the command
@@ -54,15 +61,18 @@ BOUND_KINDS = frozenset({"wordpress-exec"})
 BOUND = "exec_container_bound"
 AUTHORIZED = "exec_launch_authorized"
 CREATE_SENT = "exec_create_sent"
+CREATE_SPAWNED = "exec_create_spawned"
 CREATED = "exec_container_created"
 REVOKED = "exec_launch_revoked"
 REMOVED = "exec_container_removed"
 ATTEMPT = "exec_cleanup_attempt"
-RESERVED_EVENTS = frozenset({BOUND, AUTHORIZED, CREATE_SENT, CREATED, REVOKED, REMOVED, ATTEMPT})
+RESERVED_EVENTS = frozenset({BOUND, AUTHORIZED, CREATE_SENT, CREATE_SPAWNED, CREATED, REVOKED,
+                             REMOVED, ATTEMPT})
 FENCE = "supervisor_stop_uncertain"
 CLEANUP_REASON = "exec_container_cleanup_unverified"
 RECONCILED_REASON = "exec_container_reconciled"
 RECEIPT_NAME = "exec-container.json"
+OVERRIDE_NAME = "exec-service.json"
 RECEIPT_MAX_BYTES = 4096
 REFUSAL = "owned work cessation is uncertain; retain job authority"
 RETRY_SECONDS = 60.0
@@ -71,8 +81,8 @@ _ACTIVE = ("running", "cancelling")
 _TOKEN_BYTES = 32
 
 
-def service_name(job_id: str) -> str:
-    """The Compose service the job's one-off container is created from."""
+def project_name(job_id: str) -> str:
+    """The job's own Compose project, apart from the stack's."""
     from .models import validate_job_id
     return "sandbox-exec-" + validate_job_id(job_id)
 
@@ -162,12 +172,15 @@ def _for_binding(connection, job_id: str, kind: str, current: dict | None) -> li
 
 
 def creation(connection, job_id: str, current: dict | None) -> tuple[str, str | None]:
-    """``("never_sent" | "created" | "unknown", container id)`` of the job's one create."""
+    """The job's one create: ``never_sent``, ``unspawned`` (sent, Compose not
+    started), ``unknown`` (started, no ID) or ``created``, with its container ID."""
     if not _for_binding(connection, job_id, CREATE_SENT, current):
         return "never_sent", None
     created = _for_binding(connection, job_id, CREATED, current)
     if created:
         return "created", created[-1][1].get("container_id")
+    if not _for_binding(connection, job_id, CREATE_SPAWNED, current):
+        return "unspawned", None
     return "unknown", None
 
 
@@ -177,10 +190,15 @@ def _valid_proof(connection, job_id: str, payload: dict, current: dict | None) -
             or payload.get("removed_verified") is not True:
         return False
     state, container_id = creation(connection, job_id, current)
-    if payload.get("source") == "create_never_sent":
+    source = payload.get("source")
+    if source == "create_never_sent":
         return state == "never_sent" and bool(_for_binding(connection, job_id, REVOKED, current))
-    return (payload.get("source") == "docker" and state == "created"
-            and payload.get("container_id") == container_id)
+    if source == "create_never_issued":
+        return state == "unspawned" and bool(_for_binding(connection, job_id, REVOKED, current))
+    if source == "operator_release":
+        return (state == "unknown" and bool(payload.get("actor"))
+                and bool(payload.get("reason")) and isinstance(payload.get("evidence"), dict))
+    return source == "docker" and state == "created" and payload.get("container_id") == container_id
 
 
 def _proofs(connection, job_id: str, current: dict | None) -> list[int]:
@@ -229,7 +247,7 @@ def bind(repository, job_id: str, daemon: dict) -> tuple[dict, str]:
     token = secrets.token_hex(_TOKEN_BYTES // 2)
     value = {"binding": secrets.token_hex(16), "token_sha256": _digest(token),
              **{key: daemon.get(key) for key in (
-                 "docker_host", "docker_context", "socket", "socket_id", "daemon_id")}}
+                 "endpoint", "docker_context", "socket", "socket_id", "daemon_id")}}
     with repository.transaction(immediate=True) as connection:
         _insert_event(connection, job_id, BOUND, value)
     return value, token
@@ -314,8 +332,12 @@ def verify_launch(registry_path, job_id: str, token: str | None, lock_key: str):
     return current, None
 
 
-def begin_create(registry_path, job_id: str, nonce: str) -> bool:
-    """Record that the one create is about to be sent; False once the launch is revoked."""
+def begin_create(registry_path, job_id: str, nonce: str, *, override=None) -> bool:
+    """Record that the one create is about to be sent; False once the launch is revoked.
+
+    ``override`` is the generated Compose file the create uses; settlement
+    deletes it.
+    """
     repository = _open(registry_path, read_only=False)
     try:
         with repository.transaction(immediate=True) as connection:
@@ -327,7 +349,24 @@ def begin_create(registry_path, job_id: str, nonce: str) -> bool:
                     or _for_binding(connection, job_id, REVOKED, current)
                     or _for_binding(connection, job_id, CREATE_SENT, current)):
                 return False
-            _insert_event(connection, job_id, CREATE_SENT, {"binding": nonce})
+            _insert_event(connection, job_id, CREATE_SENT, {
+                "binding": nonce, "override": None if override is None else str(override)})
+        return True
+    finally:
+        repository.close()
+
+
+def record_spawned(registry_path, job_id: str, nonce: str, pid: int) -> bool:
+    """Record the Compose launcher's PID; Compose may run only once this returns True."""
+    repository = _open(registry_path, read_only=False)
+    try:
+        with repository.transaction(immediate=True) as connection:
+            current = _binding(connection, job_id)
+            if (current is None or current.get("binding") != nonce
+                    or creation(connection, job_id, current)[0] != "unspawned"
+                    or _for_binding(connection, job_id, REVOKED, current)):
+                return False
+            _insert_event(connection, job_id, CREATE_SPAWNED, {"binding": nonce, "pid": int(pid)})
         return True
     finally:
         repository.close()
@@ -353,10 +392,14 @@ def _record_created(connection, job_id, nonce, container_id, source) -> bool:
     return True
 
 
-def _revoke(repository, job_id: str, current: dict) -> bool:
-    """Seal a launch that never sent its create; False when a create was sent."""
+def _revoke(repository, job_id: str, current: dict, *, allow: str = "never_sent") -> bool:
+    """Seal the launch while its create is still in state ``allow``; False once it moved on.
+
+    ``never_sent``: no create can be sent. ``unspawned``: Compose can no
+    longer be started for the create that was sent.
+    """
     with repository.transaction(immediate=True) as connection:
-        if _for_binding(connection, job_id, CREATE_SENT, current):
+        if creation(connection, job_id, current)[0] != allow:
             return False
         if not _for_binding(connection, job_id, REVOKED, current):
             _insert_event(connection, job_id, REVOKED, {"binding": current["binding"]})
@@ -465,64 +508,101 @@ def _remove(current: dict, container_id: str | None) -> dict:
         return {"removed_verified": False, "detail": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
 
+def _owned(current: dict) -> list[str] | None:
+    try:
+        from sandbox.core import exec_owned_containers
+        return exec_owned_containers(current)
+    except (Exception, SystemExit):  # noqa: BLE001 - unverifiable, keep the fence
+        return None
+
+
+def _child_gone(repository, job_id: str) -> bool:
+    """The job's child exited: it can no longer start Compose."""
+    process = repository.snapshot(job_id).get("process") or {}
+    return _process_gone(process.get("child_pid"))
+
+
+def _launcher(connection, job_id: str, current: dict | None):
+    spawned = _for_binding(connection, job_id, CREATE_SPAWNED, current)
+    return spawned[-1][1].get("pid") if spawned else None
+
+
+def _attempt(repository, job_id: str, current: dict, retry_seconds: float | None) -> bool:
+    """Record a Docker attempt before any probe; False when one ran within ``retry_seconds``."""
+    with repository.transaction(immediate=True) as connection:
+        attempt = _last(connection, job_id, ATTEMPT)
+        if (retry_seconds is not None and attempt is not None
+                and time.time() - float(attempt[1].get("at") or 0) < retry_seconds):
+            return False
+        _insert_event(connection, job_id, ATTEMPT, {"binding": current["binding"], "at": time.time()})
+    return True
+
+
 def resolve(repository, job_id: str, *, retry_seconds: float | None = None) -> dict:
     """Account for the job's one create and record its proof; hold ``settling`` first.
 
-    Returns ``{"status": "proven" | "unverified" | "skipped", ...}``. Never
-    sent: the launch is revoked, so none can follow, and Docker must list no
-    labelled container. Created: the recorded ID
-    is removed and must no longer exist, with no labelled container left.
-    Unknown: resolved only when Docker lists the labelled container, whose ID
-    is then recorded. ``retry_seconds`` skips a job whose last Docker attempt
-    is more recent than that.
+    Returns ``{"status": "proven" | "unverified" | "skipped", ...}``. The
+    Docker attempt is recorded before any probe, and ``retry_seconds`` skips
+    a job whose last attempt is more recent than that. Never sent: the
+    launch is revoked, so none can follow. Sent but never spawned: the child
+    must be gone. Created: the recorded ID is removed and must no longer
+    exist. Unknown: resolved only when Docker lists exactly one labelled
+    container, whose ID is recorded before it is removed. In every case
+    Docker must list no labelled container on the recorded daemon.
     """
     with repository.transaction() as connection:
         current = _binding(connection, job_id)
         generation = fence_generation(connection, job_id)
         state, container_id = creation(connection, job_id, current)
-        attempt = _last(connection, job_id, ATTEMPT)
     if current is None:
         return {"status": "unverified", "reason": "the job recorded no binding"}
-    if state == "never_sent":
-        if _revoke(repository, job_id, current):
-            # No create can follow now; Docker must also list nothing labelled.
-            check = _remove(current, None)
-            if check.get("removed_verified") is not True:
-                return {"status": "unverified", "reason": check.get("detail"), "check": check}
-            proof = {"binding": current["binding"], "removed_verified": True,
-                     "source": "create_never_sent"}
-            if record_proof(repository, job_id, proof, generation=generation):
-                return {"status": "proven", "proof": proof}
-            return {"status": "unverified", "reason": "the job's fence changed; plan again"}
-        return resolve(repository, job_id, retry_seconds=retry_seconds)
-    if (retry_seconds is not None and attempt is not None
-            and time.time() - float(attempt[1].get("at") or 0) < retry_seconds):
+    if not _attempt(repository, job_id, current, retry_seconds):
         return {"status": "skipped", "reason": "a Docker check ran recently"}
-    with repository.transaction(immediate=True) as connection:
-        _insert_event(connection, job_id, ATTEMPT, {"binding": current["binding"], "at": time.time()})
+    if state == "never_sent" and not _revoke(repository, job_id, current):
+        # The child sent its create first; account for that instead.
+        with repository.transaction() as connection:
+            state, container_id = creation(connection, job_id, current)
+    if state == "never_sent":
+        source = "create_never_sent"
+    elif state == "unspawned":
+        if not _child_gone(repository, job_id):
+            return {"status": "unverified", "create": state, "reason": (
+                "the create was sent and the job's child, which may still start Compose, runs")}
+        if not _revoke(repository, job_id, current, allow="unspawned"):
+            return {"status": "unverified", "reason": "the job's create moved on; plan again"}
+        source = "create_never_issued"
+    else:
+        source = "docker"
     if state == "unknown":
-        try:
-            from sandbox.core import exec_owned_containers
-            owned = exec_owned_containers(current)
-        except (Exception, SystemExit):  # noqa: BLE001 - unverifiable, keep the fence
-            owned = None
+        owned = _owned(current)
         if owned is None or len(owned) != 1:
-            return {"status": "unverified", "reason": (
-                "the container create's outcome is unknown (create sent, no container ID "
-                "recorded)" + ("" if owned is None else f"; {len(owned)} labelled container(s) listed")),
-                "create": "unknown"}
+            return {"status": "unverified", "create": "unknown", "reason": (
+                "the container create's outcome is unknown (Compose was started, no container ID "
+                "recorded)" + ("" if owned is None else f"; {len(owned)} labelled container(s) listed"))}
+        # Record the ID before anything is removed: it is the only evidence.
         with repository.transaction(immediate=True) as connection:
             _record_created(connection, job_id, current["binding"], owned[0], "adopted")
         container_id = owned[0]
     check = _remove(current, container_id)
     if check.get("removed_verified") is not True:
         return {"status": "unverified", "reason": check.get("detail"), "check": check,
-                "container_id": container_id}
-    proof = {"binding": current["binding"], "container_id": container_id,
-             "removed_verified": True, "source": "docker"}
+                "create": state, "container_id": container_id}
+    proof = {"binding": current["binding"], "removed_verified": True, "source": source,
+             **({"container_id": container_id} if source == "docker" else {})}
     if not record_proof(repository, job_id, proof, generation=generation):
         return {"status": "unverified", "reason": "the job's fence changed; plan again"}
     return {"status": "proven", "proof": proof}
+
+
+def discard_override(repository, job_id: str) -> None:
+    """Delete the generated Compose file the job's create used; it holds resolved environment."""
+    with contextlib.suppress(Exception):
+        with repository.transaction() as connection:
+            sent = _events(connection, job_id, CREATE_SENT)
+        for _sequence, payload in sent:
+            path = Path(str(payload.get("override") or ""))
+            if path.name == OVERRIDE_NAME and path.parent.name == job_id:
+                path.unlink(missing_ok=True)
 
 
 def _process_gone(pid) -> bool:
@@ -614,7 +694,32 @@ def hold_if_lost(repository, job_id: str) -> None:
             hold_unresolved(repository, job_id)
 
 
-def _plan(repository, job_id: str) -> tuple[dict | None, str | None]:
+def _release_evidence(repository, job_id: str, plan: dict) -> dict:
+    """What an operator's release of an unknown create rests on, read now."""
+    current = binding(repository, job_id)
+    socket = owned = None
+    with contextlib.suppress(Exception, SystemExit):
+        from sandbox.core import exec_owned_containers, exec_socket
+        socket = exec_socket(current, strict=False)
+        owned = None if socket is None else exec_owned_containers(current, socket=socket)
+    return {"supervisor_gone": _process_gone(plan["supervisor_pid"]),
+            "child_gone": _process_gone(plan["child_pid"]),
+            "launcher_gone": _process_gone(plan["launcher_pid"]),
+            "daemon_answers": socket is not None,
+            "socket_replaced": None if socket is None else socket != current.get("socket_id"),
+            "labelled_containers": None if owned is None else len(owned)}
+
+
+def _release_problem(evidence: dict) -> str | None:
+    missing = [name for name in ("supervisor_gone", "child_gone", "launcher_gone", "daemon_answers")
+               if evidence.get(name) is not True]
+    if evidence.get("labelled_containers") != 0:
+        missing.append("no_labelled_container")
+    return None if not missing else "release evidence does not hold: " + ", ".join(missing)
+
+
+def _plan(repository, job_id: str, *, release_reason: str | None = None
+          ) -> tuple[dict | None, str | None]:
     snapshot = repository.snapshot(job_id)
     if snapshot.get("kind") not in BOUND_KINDS:
         return None, "the job is not a WordPress exec job"
@@ -624,6 +729,7 @@ def _plan(repository, job_id: str) -> tuple[dict | None, str | None]:
         generation = fence_generation(connection, job_id)
         refusal = authority_refusal(connection, job_id)
         state, container_id = creation(connection, job_id, current)
+        launcher = _launcher(connection, job_id, current)
     if current is None:
         return None, "the job recorded no container binding"
     process = snapshot.get("process") or {}
@@ -632,11 +738,21 @@ def _plan(repository, job_id: str) -> tuple[dict | None, str | None]:
             "daemon_id": current.get("daemon_id"), "socket": current.get("socket"),
             "authorized": authorized, "generation": generation, "fenced": refusal is not None,
             "supervisor_pid": process.get("supervisor_pid"),
-            "supervisor_start_identity": process.get("supervisor_start_identity")}
+            "supervisor_start_identity": process.get("supervisor_start_identity"),
+            "child_pid": process.get("child_pid"), "launcher_pid": launcher}
     if snapshot["lifecycle"] not in _ACTIVE:
         return plan, None if refusal is None else "the job is terminal but still fenced"
     if not _process_gone(process.get("supervisor_pid")):
         return plan, "the job's supervisor is still running; wait for it or cancel the job"
+    if release_reason is not None:
+        if state != "unknown":
+            return plan, ("--release-unknown-create applies only to a create whose outcome is "
+                          f"unknown; this job's create is {state}")
+        evidence = _release_evidence(repository, job_id, plan)
+        plan["release"] = {"reason": release_reason, "evidence": evidence}
+        problem = _release_problem(evidence)
+        if problem is not None:
+            return plan, problem
     return plan, None
 
 
@@ -645,16 +761,39 @@ def digest(plan: dict) -> str:
         plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _actor() -> str:
+    import getpass
+    try:
+        user = getpass.getuser()
+    except Exception:  # noqa: BLE001 - no login name; the UID still identifies the actor
+        user = f"uid:{os.getuid()}"
+    sudo = os.environ.get("SUDO_USER")
+    return f"{sudo} (as {user})" if sudo and sudo != user else user
+
+
+def _operator_release(repository, job_id: str, plan: dict) -> dict:
+    """Record an operator's release of an unknown create, on the evidence in ``plan``."""
+    import socket as socket_module
+    release = plan["release"]
+    proof = {"binding": plan["binding"], "removed_verified": True, "source": "operator_release",
+             "actor": _actor(), "host": socket_module.gethostname(), "reason": release["reason"],
+             "evidence": release["evidence"]}
+    if not record_proof(repository, job_id, proof, generation=plan["generation"]):
+        return {"status": "unverified", "reason": "the job's fence changed; plan again"}
+    return {"status": "proven", "proof": proof}
+
+
 def settle(repository, job_id: str, *, scheduler=None, expected_plan: str | None = None,
-           retry_seconds: float | None = None) -> dict:
+           retry_seconds: float | None = None, release_reason: str | None = None) -> dict:
     """Account for a supervisor-less job's container, then end it and free its lease.
 
     Serialized per job. Unproven: the job is fenced with the reason recorded
-    and keeps its lease.
+    and keeps its lease. ``release_reason``: an operator releases an unknown
+    create on the plan's evidence instead.
     """
     from .models import Lifecycle
     with settling(repository, job_id):
-        plan, problem = _plan(repository, job_id)
+        plan, problem = _plan(repository, job_id, release_reason=release_reason)
         if plan is None or problem is not None:
             return {"ok": False, "job_id": job_id, "status": "refused", "reason": problem}
         if plan["lifecycle"] not in _ACTIVE:
@@ -662,7 +801,9 @@ def settle(repository, job_id: str, *, scheduler=None, expected_plan: str | None
         if expected_plan is not None and digest(plan) != expected_plan:
             return {"ok": False, "job_id": job_id, "status": "refused",
                     "reason": "the job changed since the plan; plan again"}
-        outcome = resolve(repository, job_id, retry_seconds=retry_seconds)
+        outcome = (resolve(repository, job_id, retry_seconds=retry_seconds) if release_reason is None
+                   else _operator_release(repository, job_id, plan))
+        discard_override(repository, job_id)
         if outcome["status"] == "skipped":
             return {"ok": False, "job_id": job_id, **outcome}
         if outcome["status"] != "proven":
@@ -686,21 +827,28 @@ def reconcile_active(repository, *, scheduler=None, retry_seconds: float | None 
     """Settle up to ``limit`` active WordPress exec jobs whose supervisor is gone.
 
     A bounded background step run by ``sb job-reconcile``, never by status
-    reads or service startup. A job whose last Docker attempt is more recent
-    than ``retry_seconds`` is skipped; that check runs under the job's lock.
+    reads or service startup. Only jobs that reach Docker count toward
+    ``limit``: one whose supervisor still runs, or whose last Docker attempt
+    is more recent than ``retry_seconds`` (checked under the job's lock), is
+    passed over.
     """
     retry_seconds = RETRY_SECONDS if retry_seconds is None else retry_seconds
     with repository.transaction() as connection:
         rows = connection.execute(
             "SELECT job_id FROM jobs WHERE kind IN ({}) AND lifecycle IN (?,?) "
-            "ORDER BY updated_at, job_id LIMIT ?".format(",".join("?" * len(BOUND_KINDS))),
-            (*sorted(BOUND_KINDS), *_ACTIVE, max(0, int(limit)))).fetchall()
-    released = []
+            "ORDER BY updated_at, job_id".format(",".join("?" * len(BOUND_KINDS))),
+            (*sorted(BOUND_KINDS), *_ACTIVE)).fetchall()
+    released, attempted = [], 0
     for (job_id,) in rows:
+        if attempted >= max(0, int(limit)):
+            break
         try:
             result = settle(repository, job_id, scheduler=scheduler, retry_seconds=retry_seconds)
         except ValueError:
             continue
+        if result.get("status") in {"refused", "skipped", "already_settled"}:
+            continue
+        attempted += 1
         if result.get("status") == "released":
             released.append(job_id)
             from sandbox.application.workspace_service import finalize_terminal_workspace
@@ -723,16 +871,28 @@ def reconcile_into(result: dict, service, *, limit: int = 200) -> dict:
 
 
 def recovery(repository, job_id: str, *, confirm: bool = False,
-             expected_plan: str | None = None) -> dict:
-    """``sb job-reconcile --job-id`` for a WordPress exec job: plan, then confirm."""
-    plan, problem = _plan(repository, job_id)
+             expected_plan: str | None = None, release_unknown_create: bool = False,
+             reason: str | None = None) -> dict:
+    """``sb job-reconcile --job-id`` for a WordPress exec job: plan, then confirm.
+
+    With ``release_unknown_create`` and a ``reason``, the plan also gathers
+    the evidence an operator's release of an unknown create needs, and the
+    confirm records it with the actor.
+    """
+    if release_unknown_create and (not isinstance(reason, str) or not reason.strip()
+                                   or len(reason) > 500):
+        return {"ok": False, "job_id": job_id, "status": "refused",
+                "reason": "--release-unknown-create needs --reason (1-500 characters)"}
+    release_reason = reason.strip() if release_unknown_create else None
+    plan, problem = _plan(repository, job_id, release_reason=release_reason)
     if plan is None:
         return {"ok": False, "job_id": job_id, "status": "refused", "reason": problem}
     plan_digest = digest(plan)
     result = {"ok": problem is None, "job_id": job_id, "container": plan["container"],
               "create": plan["create"], "plan_digest": plan_digest, "lifecycle": plan["lifecycle"],
               "fenced": plan["fenced"], "authorized": plan["authorized"],
-              "status": "refused" if problem else "planned", "requires_confirm": problem is None}
+              "status": "refused" if problem else "planned", "requires_confirm": problem is None,
+              **({"release": plan["release"]} if "release" in plan else {})}
     if problem is not None:
         result["reason"] = problem
         return result
@@ -743,7 +903,7 @@ def recovery(repository, job_id: str, *, confirm: bool = False,
     if expected_plan != plan_digest:
         return {**result, "ok": False, "status": "refused",
                 "reason": "the job changed since the plan; plan again"}
-    outcome = settle(repository, job_id, expected_plan=plan_digest)
+    outcome = settle(repository, job_id, expected_plan=plan_digest, release_reason=release_reason)
     if outcome.get("status") == "released":
         from sandbox.application.workspace_service import finalize_terminal_workspace
         with contextlib.suppress(Exception):

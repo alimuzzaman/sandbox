@@ -91,15 +91,17 @@ _EXEC_HANDOFF_KINDS = exec_cessation.BOUND_KINDS
 def _exec_settle(repository, job_id, *, stopped: bool, detail, exit_code=None) -> bool:
     """Record the job's removal proof, or fence it; True when proven.
 
-    The job's one create decides (exec_cessation.resolve): never sent, or the
-    recorded container ID gone from Docker. A group that could not be
-    stopped keeps the fence. The child's receipt is not a proof.
+    The job's one create decides (exec_cessation.resolve): never sent, sent
+    but never spawned, or the recorded (or adopted) container ID gone from
+    Docker. A group that could not be stopped keeps the fence. The child's
+    receipt is not a proof. The generated Compose file is deleted either way.
     """
     with exec_cessation.settling(repository, job_id):
         if exec_cessation.binding(repository, job_id) is None:
             return True
         outcome = (exec_cessation.resolve(repository, job_id) if stopped
                    else {"status": "unverified", "reason": "the job's process group did not stop"})
+        exec_cessation.discard_override(repository, job_id)
         if outcome["status"] == "proven":
             return True
         detail = {**detail, "reason": outcome.get("reason"), "create": outcome.get("create")}
@@ -462,6 +464,10 @@ def run_descriptor(path: str | Path) -> int:
                 return 1
             # The receipt reports the command's outcome, never cessation.
             receipt = exec_cessation.read_receipt(exec_receipt)
+            if receipt is not None and receipt.get("output_complete") is False:
+                # The container's streams were cut short or never attached:
+                # the retained output is not the command's whole output.
+                output_completeness = "partial"
             if receipt is not None and receipt.get("outcome") == "deadline_exceeded":
                 # The child reserved cleanup time and stopped the command at
                 # the job's own deadline: that is a deadline expiry, unlike an

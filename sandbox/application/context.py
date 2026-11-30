@@ -976,14 +976,33 @@ def runtime_service(cfg):
         timeout = request.arguments.get("timeout", 900)
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
             raise ValueError("exec timeout must be a positive integer")
+        if core._is_herd_instance(entry["instance"]):
+            return {"ok": False, "mutated": False, "exit_code": 126,
+                    "instance": entry["instance"],
+                    "stderr": "exec runs in the Docker wp service; this instance is served by "
+                              "Herd, so use sb wp or a host shell"}
+        from sandbox.services import BoundedProcessRunner
+        # compose() keeps its runtime checks (remote-only controller, Docker
+        # on PATH, development ranges); the bounded runner caps each stream
+        # while it is read and turns a timeout into a result with the output
+        # the child wrote before it was stopped.
         result = core.compose("exec", "-T", "wp", *command,
-                              instance=entry["instance"], check=False, capture=True,
-                              timeout=timeout)
-        return {"ok": result.returncode == 0, "mutated": False,
+                              instance=entry["instance"], check=False, timeout=timeout,
+                              runner=BoundedProcessRunner().run)
+        data = {"ok": result.returncode == 0, "mutated": False,
                 "instance": entry["instance"], "service": "wp",
                 "stdout": _bounded_exec_output(result.stdout),
                 "stderr": _bounded_exec_output(result.stderr),
                 "exit_code": result.returncode}
+        reason = getattr(result, "termination_reason", None)
+        if reason is not None:
+            data["ok"] = False
+            data["reason"] = {"code": "exec_timed_out" if reason == "timeout" else f"exec_{reason}",
+                              **({"timeout_seconds": timeout} if reason == "timeout" else {})}
+        for stream in ("stdout", "stderr"):
+            if getattr(result, f"{stream}_truncated", False):
+                data[f"{stream}_truncated"] = True
+        return data
 
     def _wordpress_power(request: OperationRequest, operation: str):
         """Start/stop an existing Docker WordPress stack without reconciling it.

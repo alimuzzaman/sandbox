@@ -686,13 +686,22 @@ capability and producer wiring passed isolated supported CLI/MCP exercises.
 Installed-controller and production verification remain separate gates.
 
 `sb exec` requires a project descriptor (`sandbox.config.json`, `.yml`, or
-`.yaml`, including supported nested/shared config homes). A plain directory is
-refused before source transfer or instance creation; use `sb job-start` for host
-commands. WordPress projects using Docker run argv in the `wp` service (including
-PHP-FPM behind nginx). Compose projects use their declared public service.
-Local durable jobs re-enter the instance path; remote jobs ensure the declared
-instance before execution. `--detach` changes how results are collected.
-Managed-native projects retain their isolated execution path.
+`.yaml`). A plain directory is refused before source transfer or instance
+creation; use `sb job-start` for host commands. Remote exec also refuses a
+descriptor the exact-tree deploy would not carry: one in the shared config home
+under `$SANDBOX_HOME/projects`, or one Git ignores. Commit it in the project root
+or `.config/sandbox` instead.
+
+WordPress projects using Docker run argv in the `wp` service (including PHP-FPM
+behind nginx). Compose projects use their declared public service. Each stream
+is capped at 1 MiB while it is read; a timeout returns exit 124 with reason
+`exec_timed_out` and the output written before it. Local durable jobs resolve
+one instance before submission and pass its root, name and label to the
+instance path; `--project-dir`, `--instance` and `--label` that name different
+records are refused (`exec_selector_conflict`). Attached local exec prints the
+retained stdout and stderr on their own streams and exits with the child's
+status; `--json` returns them as `output.stdout` and `output.stderr`. Remote jobs ensure the declared instance before execution. Managed-native
+projects keep their isolated path and receive the original argv.
 
 Generic Compose `exec` success returns stdout bounded to 1 MiB; overflow keeps
 both edges around an explicit truncation marker. Failures retain stdout and

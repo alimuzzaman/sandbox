@@ -404,6 +404,95 @@ def _require_matching_remote_instance(args, target) -> None:
     die(f"remote_instance_mismatch: {message}", 2)
 
 
+def _same_root(left, right) -> bool:
+    return Path(str(left)).expanduser().resolve() == Path(str(right)).expanduser().resolve()
+
+
+def _local_exec_owner(args, project_root: str) -> dict:
+    """Return the one registry record a local exec runs in.
+
+    The project root, ``--instance`` and ``--label`` must name the same
+    record. A selector for another project is refused rather than mixed with
+    this project's root, because the instance path looks the record up again
+    by root and label and could land in a different instance.
+    """
+    import os
+    sc = _core()
+    requested = getattr(args, "instance", None) or os.environ.get("SANDBOX_INSTANCE")
+    label = getattr(args, "label", None) or os.environ.get("SANDBOX_LABEL")
+    if requested:
+        owner = sc.registry_find_instance(requested)
+        if not owner or not owner.get("root"):
+            die(f"unknown instance '{requested}'", 2)
+    else:
+        try:
+            owner = sc.resolve_registered_instance(project_root, label=label)
+        except Exception as exc:
+            die(str(exc), 2)
+        if not owner or not owner.get("instance"):
+            die(f"no sandbox instance for project directory {project_root}"
+                + (f" with label '{label}'" if label else "")
+                + "; run `sb ensure --project-dir DIR` to create one; to run a host "
+                "command without an instance, use `sb job-start --local --project-dir DIR -- <argv>`.", 2)
+        requested = owner["instance"]
+    if not _same_root(owner["root"], project_root):
+        die(f"exec_selector_conflict: instance '{requested}' belongs to project "
+            f"{owner['root']}, not {project_root}; pass --project-dir {owner['root']} "
+            "or omit --instance.", 2)
+    owner_label = owner.get("label", "default")
+    if label and label != owner_label:
+        die(f"exec_selector_conflict: instance '{requested}' has label '{owner_label}', "
+            f"not '{label}'; omit --label or select the matching instance.", 2)
+    return {**owner, "instance": requested, "label": owner_label}
+
+
+def _remote_descriptor_refusal(project_root: str) -> str | None:
+    """Explain why the remote workspace would lack this project's descriptor.
+
+    Exact-tree deploy transfers Git content plus unignored untracked files
+    from the project root. A descriptor in the shared config home under
+    $SANDBOX_HOME/projects, or one Git ignores, stays on this machine; the
+    remote `ensure` would then infer a WordPress project from nothing.
+    """
+    import subprocess
+    from sandbox.config.descriptors import primary_config
+    root = Path(project_root).expanduser().resolve()
+    descriptor = primary_config(root)
+    if descriptor is None:
+        return None
+    descriptor = Path(descriptor).resolve()
+    try:
+        relative = descriptor.relative_to(root)
+    except ValueError:
+        return (f"the project descriptor {descriptor} is outside {root} (shared config home), "
+                "and remote exec transfers only the project tree; commit the descriptor in the "
+                "project (root or .config/sandbox), or use sb job-start for a host command")
+
+    def git(*argv):
+        return subprocess.run(["git", *argv, "--", str(relative)], cwd=str(root),
+                              capture_output=True, text=True, check=False, timeout=30)
+
+    if git("ls-files", "--error-unmatch").returncode == 0:
+        return None
+    if git("check-ignore", "-q").returncode == 0:
+        return (f"the project descriptor {relative} is ignored by Git, so remote exec does not "
+                "transfer it; track it (git add -f) or remove the ignore rule, or use "
+                "sb job-start for a host command")
+    return None
+
+
+def _read_local_stream(service, job_id: str, stream: str) -> str:
+    """Read one retained local job stream to its end."""
+    from sandbox.jobs.models import OutputQuery
+    chunks, cursor = [], None
+    while True:
+        page = service.read_output(job_id, OutputQuery(stream=stream, cursor=cursor))
+        chunks.append(page.get("data") or "")
+        if not page.get("has_more") or not page.get("cursor") or page.get("cursor") == cursor:
+            return "".join(chunks)
+        cursor = page["cursor"]
+
+
 def _repair_workspace_ownership(cfg, args, project_dir: str) -> None:
     """Run the bounded, fail-soft ownership repair for one Compose workspace.
 
@@ -512,24 +601,41 @@ def cmd_exec(cfg, args) -> None:
         if target.kind == "remote":
             _require_matching_remote_instance(args, target)
         from sandbox.config.descriptors import primary_config
-        if primary_config(target.project_root) is None:
+        try:
+            declared = primary_config(target.project_root) is not None
+            refusal = (_remote_descriptor_refusal(target.project_root)
+                       if declared and target.kind == "remote" else None)
+        except (OSError, ValueError, __import__("subprocess").SubprocessError) as exc:
+            die(f"exec could not read the project descriptor: {exc}")
+        if not declared:
             die("exec requires a declared Sandbox project (sandbox.config.json/yml/yaml); "
                 "use sb job-start --project-dir DIR -- <argv> for a host command")
+        if refusal is not None:
+            die(f"exec_descriptor_not_transferred: {refusal}")
         policy = _resolved_execution_policy(target, args)
         output_profile = _resolved_output_profile(target, args.output_profile)
         source = _source_identity(target.project_root)
         payload = tuple(command)
         if target.kind == "local":
-            # The durable supervisor runs on the host. Re-enter the instance
-            # path so user argv runs in the selected container.
-            payload = (str(Path(__file__).resolve().parents[2] / "sb"), "exec",
-                       "--local", "--in-instance", "--project-dir", target.project_root,
-                       "--timeout", str(policy.deadline_seconds))
-            if getattr(args, "instance", None):
-                payload += ("--instance", args.instance)
-            if getattr(args, "label", None):
-                payload += ("--label", args.label)
-            payload += ("--", *command)
+            from sandbox.application.context import managed_native_project_selected
+            if managed_native_project_selected(target.project_root):
+                # The managed supervisor hands argv to the isolated guest as
+                # is; a host `sb` path does not exist there. It always runs
+                # the project's default instance.
+                if getattr(args, "instance", None) or getattr(args, "label", None):
+                    owner = _local_exec_owner(args, target.project_root)
+                    if owner["label"] != "default":
+                        die("exec_selector_conflict: managed-native durable exec runs the "
+                            "project's default instance; omit --instance/--label", 2)
+            else:
+                # The durable supervisor runs on the host. Re-enter the
+                # instance path so user argv runs in the selected container,
+                # naming the one record resolved here.
+                owner = _local_exec_owner(args, target.project_root)
+                payload = (str(Path(__file__).resolve().parents[2] / "sb"), "exec",
+                           "--local", "--in-instance", "--project-dir", str(owner["root"]),
+                           "--instance", owner["instance"], "--label", owner["label"],
+                           "--timeout", str(policy.deadline_seconds), "--", *command)
         submission = JobSubmission("runtime-exec" if target.kind == "remote" else "exec", target.project_root,
             _resolved_project_identity(target), target.kind,
             target.workspace_label, payload, policy.deadline_seconds, source,
@@ -585,10 +691,24 @@ def cmd_exec(cfg, args) -> None:
         while True:
             state = service.get(accepted["job_id"])
             if state["lifecycle"] in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}:
-                output = service.read_output(accepted["job_id"])
-                print(json.dumps({**accepted, "result": state, "output": output}) if args.json else output["data"], end="" if not args.json else "\n")
+                # Read each retained stream on its own so the caller gets
+                # stdout and stderr where the child wrote them, and the
+                # child's own exit status rather than a generic failure.
+                streams = {name: _read_local_stream(service, accepted["job_id"], name)
+                           for name in ("stdout", "stderr")}
+                if args.json:
+                    print(json.dumps({**accepted, "ok": state["lifecycle"] == "succeeded",
+                                      "result": state, "output": streams}))
+                else:
+                    print(streams["stdout"], end="")
+                    print(streams["stderr"], end="", file=sys.stderr)
                 if state["lifecycle"] != "succeeded":
-                    die(f"job {accepted['job_id']} {state['lifecycle']}")
+                    if not args.json:
+                        print(f"job {accepted['job_id']} {state['lifecycle']} "
+                              f"(exit={state.get('exit_code')})", file=sys.stderr)
+                    code = state.get("exit_code")
+                    raise SystemExit(code if isinstance(code, int) and not isinstance(code, bool)
+                                     and 1 <= code <= 255 else 1)
                 return
             time.sleep(.1)
 
@@ -606,6 +726,19 @@ def cmd_exec(cfg, args) -> None:
         project_root = target.project_root
 
     owner = _core().registry_find_instance(args.resolved_instance) or {}
+    # The instance path invokes exec by root and label, so the selected
+    # record must belong to the project it was given. A durable parent names
+    # both; a mismatch means the selectors point at two projects.
+    selected_root = project_root or (target.project_root if target is not None and
+                                     getattr(args, "project_dir", None) else None)
+    if owner.get("root") and selected_root and not _same_root(owner["root"], selected_root):
+        die(f"exec_selector_conflict: instance '{args.resolved_instance}' belongs to project "
+            f"{owner['root']}, not {selected_root}; pass --project-dir {owner['root']} "
+            "or omit --instance.", 2)
+    if (args.in_instance and owner and getattr(args, "label", None)
+            and args.label != owner.get("label", "default")):
+        die(f"exec_selector_conflict: instance '{args.resolved_instance}' has label "
+            f"'{owner.get('label', 'default')}', not '{args.label}'.", 2)
     core = _core()
     load_project_config = getattr(core, "load_project_config", None)
     descriptor = load_project_config(owner["root"], label=owner.get("label", "default")) \
@@ -635,7 +768,7 @@ def cmd_exec(cfg, args) -> None:
                 "managed isolated execution failed")
         return
     result = runtime_service(cfg).invoke(OperationRequest(
-        project_root=project_root or owner["root"], operation="exec",
+        project_root=owner.get("root") or project_root, operation="exec",
         label=owner.get("label", "default"), arguments={
             "argv": command,
             **({"timeout": args.timeout} if getattr(args, "timeout", None) is not None else {}),

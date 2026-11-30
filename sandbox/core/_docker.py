@@ -855,13 +855,16 @@ def _require_local_docker_runtime() -> None:
 
 def compose(*args: str, instance: str,
             check: bool = True, capture: bool = False,
-            timeout: float | None = None, stdin=None, stdout=None):
+            timeout: float | None = None, stdin=None, stdout=None, runner=None):
     """Run `docker compose` against one instance's stack.
 
     Uses the per-instance project name (-p sandbox-<instance>) and
     generated compose file. Caller must have run write_compose_files()
     at least once (the CLI entrypoint does this on every invocation).
     Refuses on a remote-only controller (spec 082) before running Docker.
+    ``runner`` (a ``BoundedProcessRunner.run``) replaces the buffered run for
+    callers that need bounded streams and a timeout result with partial
+    output; it is called as ``runner(argv, cwd=ROOT, timeout=timeout)``.
     """
     _require_local_docker_runtime()
     if shutil.which("docker") is None:
@@ -883,6 +886,13 @@ def compose(*args: str, instance: str,
         run_kwargs["stdin"] = stdin
     if stdout is not None:
         run_kwargs["stdout"] = stdout
+    invoke = run
+    if runner is not None:
+        if check or capture or stdin is not None or stdout is not None:
+            raise ValueError("compose runner owns capture; pass check=False only")
+
+        def invoke(argv, **_kwargs):
+            return runner(argv, cwd=str(ROOT), timeout=timeout)
     # Spec 063: on a host with development ranges, allocate the stack's
     # networks before any subcommand that can create them (`up`, `create`,
     # and the `run --rm wpcli` fallback) and pass the subnet override last; a
@@ -891,8 +901,8 @@ def compose(*args: str, instance: str,
     ranges = range_runtime.default_runtime(compose_config=_compose_config,
                                            workspace_of=_range_workspace)
     if ranges is None:
-        return run([*_compose_base(instance), "--project-directory", str(ROOT), *args],
-                   **run_kwargs)
+        return invoke([*_compose_base(instance), "--project-directory", str(ROOT), *args],
+                      **run_kwargs)
     removes = args[:1] == ("down",) and ("-v" in args or "--volumes" in args)
     creates = args[:1] in _RANGE_CREATES
     # Only creators and a volume-removing down take the lock, so a long
@@ -907,7 +917,7 @@ def compose(*args: str, instance: str,
                 if check:
                     die(refusal)
                 return subprocess.CompletedProcess(list(args), 1, stdout="", stderr=refusal)
-        result = run(
+        result = invoke(
             [*_compose_base(instance), *ranges.compose_args(instance),
              # Resolve the compose file's relative paths (./config, ./runtime)
              # against the sandbox ROOT, not the compose file's own dir

@@ -20,6 +20,18 @@ class RemoteFirstCliTests(unittest.TestCase):
         declared = patch("sandbox.config.descriptors.primary_config", return_value=Path("sandbox.config.json"))
         declared.start()
         self.addCleanup(declared.stop)
+        # Descriptor staging and instance ownership have their own tests in
+        # tests/test_wordpress_exec.py; these fixtures have no real project.
+        for fixture in (
+            patch("sandbox.commands.runtime._remote_descriptor_refusal", return_value=None, create=True),
+            patch("sandbox.application.context.managed_native_project_selected", return_value=False),
+            patch("sandbox.commands.runtime._local_exec_owner", create=True,
+                  side_effect=lambda args, root: {
+                      "instance": getattr(args, "instance", None) or "wp-default", "root": root,
+                      "label": getattr(args, "label", None) or "default"}),
+        ):
+            fixture.start()
+            self.addCleanup(fixture.stop)
 
     def test_undeclared_directory_refuses_before_remote_submission(self):
         target = SimpleNamespace(kind="remote", project_root="/plain", remote_name="vps",

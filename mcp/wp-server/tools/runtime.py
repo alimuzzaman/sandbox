@@ -366,6 +366,12 @@ def instance_exec(command: list[str], project_dir: str,
     Shell text is intentionally not accepted; callers that need a shell must
     explicitly pass ``["sh", "-lc", ...]`` and therefore make that boundary
     visible to policy and audit logs.
+
+    A WordPress project (and any remote target) runs the argv as a durable
+    job and returns its ``job_id`` at once, without the command's output:
+    read progress and the result with ``job_status`` and the streams with
+    ``job_output``. A job that could not prove its container removed stays
+    ``cancelling``; ``job_reconcile`` proves it gone and frees the lease.
     """
     if not command or any(not isinstance(item, str) or not item for item in command):
         return {"ok": False, "code": "invalid_command",

@@ -524,6 +524,11 @@ class JobService:
             self.repository.children(snapshot["job_id"]))
 
     def get(self, job_id: str, *, reconcile: bool = True):
+        if reconcile:
+            # A WordPress exec job whose supervisor is gone reports cancelling
+            # with its lease kept, even before its child was published.
+            from sandbox.jobs import exec_cessation
+            exec_cessation.hold_if_lost(self.repository, job_id)
         snapshot = self.repository.snapshot(job_id)
         # A CI matrix's children are themselves kind="ci".  Treat only an
         # actual aggregate (or a dedicated matrix/plan record) as a parent;
@@ -715,7 +720,10 @@ class JobService:
                             result_json=json.dumps({"reconciled": True,
                                 "evidence": evidence.get("reasons", [])}, sort_keys=True))
                     except ValueError:
-                        pass
+                        # Owned work is unproven stopped (a WordPress exec
+                        # container): report it cancelling, keep the lease.
+                        from sandbox.jobs import exec_cessation
+                        exec_cessation.hold_unresolved(self.repository, job_id)
                 snapshot = self.repository.snapshot(job_id)
             snapshot["health"] = health.value
             snapshot["health_evidence"] = evidence
@@ -1247,11 +1255,10 @@ class JobService:
                     self.scheduler.release(row["job_id"])
                 interrupted.append(row["job_id"])
             except ValueError:
-                pass
-        # A WordPress exec job may end only once its container is proven gone;
-        # settle those whose supervisor and command are gone (exec_cessation).
-        from sandbox.jobs import exec_cessation
-        interrupted.extend(exec_cessation.reconcile_active(self.repository, scheduler=self.scheduler))
+                # Database only: proving a WordPress exec container gone is
+                # the bounded `sb job-reconcile` step, never startup's.
+                from sandbox.jobs import exec_cessation
+                exec_cessation.hold_unresolved(self.repository, row["job_id"])
         stale = self.scheduler.reconcile_stale() if self.scheduler is not None else []
         for job_id in interrupted:
             self._finalize_terminal_workspace(job_id)

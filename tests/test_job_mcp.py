@@ -384,6 +384,23 @@ class JobMcpTests(unittest.TestCase):
         self.assertEqual(submit.call_args.kwargs["remote"], "vps")
         self.assertEqual(submit.call_args.kwargs["timeout_seconds"], 120)
 
+    def test_instance_exec_tells_wordpress_callers_to_follow_the_job(self):
+        from tools import runtime
+        for phrase in ("job_id", "job_status", "job_output", "job_reconcile"):
+            self.assertIn(phrase, runtime.instance_exec.__doc__)
+
+    def test_job_reconcile_runs_the_bounded_wordpress_exec_cleanup(self):
+        from tools import jobs
+        from sandbox.jobs import exec_cessation
+        service = SimpleNamespace(repository=object(), scheduler=None,
+                                  reconcile_startup=lambda limit: {"ok": True, "interrupted": ["a" * 32],
+                                                                   "released_leases": []})
+        with patch.object(jobs, "_job_service", service), \
+                patch.object(exec_cessation, "reconcile_active", return_value=["b" * 32]) as cleanup:
+            result = jobs.job_reconcile()
+        cleanup.assert_called_once_with(service.repository, scheduler=None)
+        self.assertEqual(result["interrupted"], ["a" * 32, "b" * 32])
+
     def _wordpress_instance_exec(self, target, **kwargs):
         import sandbox.commands.runtime as exec_runtime
         from sandbox.jobs.models import SourceIdentity
@@ -415,8 +432,9 @@ class JobMcpTests(unittest.TestCase):
         self.assertEqual(submitted[0].kind, "wordpress-exec")
         self.assertIn("--in-instance", submitted[0].argv)
         self.assertEqual(submitted[0].argv[-4:], ("wp", "option", "get", "home"))
-        self.assertEqual(submitted[0].workspace_label, exec_runtime._wordpress_exec_workspace(
-            {"instance": "wp-a", "root": "/project", "label": "default"}))
+        # The workspace label stays the lease key; admission adds the
+        # instance lock from the argv (exec_cessation.row_lock_key).
+        self.assertEqual(submitted[0].workspace_label, "node")
 
     def test_remote_wordpress_instance_exec_probes_the_remote_before_submitting(self):
         import sandbox.commands.runtime as exec_runtime

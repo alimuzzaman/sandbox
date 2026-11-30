@@ -514,24 +514,14 @@ def _in_instance_payload(owner: dict, command, deadline_seconds: int) -> tuple:
             "--timeout", str(deadline_seconds), "--", *command)
 
 
-def _wordpress_exec_workspace(owner: dict) -> str:
-    """The lease key of local WordPress exec: the resolved instance, not --workspace.
-
-    A local workspace label names no separate checkout or instance, so two
-    submissions that differ only in --workspace must still share one lease.
-    """
-    import hashlib
-    key = "\0".join((owner["instance"], str(owner["root"]), owner["label"]))
-    return "wp-exec-" + hashlib.sha256(key.encode()).hexdigest()[:16]
-
-
 def wordpress_exec_job(target, command, deadline_seconds: int, *,
                        instance: str | None = None, label: str | None = None):
     """``(kind, argv, workspace label)`` for MCP ``instance_exec``, or a refusal payload.
 
     The same admission as ``sb exec``: a WordPress project gets a
     ``wordpress-exec`` job (capability probe first on a remote, the resolved
-    instance and its lease key locally); anything else keeps ``runtime-exec``.
+    instance locally; admission then takes that instance's lock on the
+    execution host); anything else keeps ``runtime-exec``.
     """
     from types import SimpleNamespace
     if not _wordpress_exec_selected(target.project_root):
@@ -551,7 +541,7 @@ def wordpress_exec_job(target, command, deadline_seconds: int, *,
     except ExecRefused as exc:
         return {"ok": False, "code": "exec_selector_conflict", "error": str(exc)}
     return ("wordpress-exec", _in_instance_payload(owner, command, deadline_seconds),
-            _wordpress_exec_workspace(owner))
+            target.workspace_label)
 
 
 def _remote_descriptor_refusal(project_root: str) -> str | None:
@@ -916,8 +906,6 @@ def cmd_exec(cfg, args) -> None:
                 # naming the one record resolved here.
                 owner = _local_exec_owner(args, target.project_root)
                 payload = _in_instance_payload(owner, command, policy.deadline_seconds)
-                if wordpress:
-                    workspace_label = _wordpress_exec_workspace(owner)
         # A WordPress exec job is its own kind: only its supervisor exports the
         # deadline and container receipt, and keeps the lease on that receipt.
         kind = ("wordpress-exec" if wordpress else
@@ -978,20 +966,8 @@ def cmd_exec(cfg, args) -> None:
                       f"source={deadline.get('source', submission.deadline_source)}")
             return
         service = durable_job_dependencies()["job_service"]
-        next_settle = 0.0
         while True:
             state = service.get(accepted["job_id"])
-            if (kind == "wordpress-exec" and state["lifecycle"] in {"running", "cancelling"}
-                    and state.get("health") in {"orphaned", "process_missing"}
-                    and getattr(service, "repository", None) is not None
-                    and time.monotonic() >= next_settle):
-                # The supervisor is gone: once its command is gone too, prove
-                # the container gone and end the job, or fence it.
-                from sandbox.jobs import exec_cessation
-                next_settle = time.monotonic() + 5
-                exec_cessation.settle(service.repository, accepted["job_id"],
-                                      scheduler=getattr(service, "scheduler", None))
-                state = service.get(accepted["job_id"])
             unverified = state.get("termination_reason") == "exec_container_cleanup_unverified"
             if unverified or state["lifecycle"] in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}:
                 # Read each retained stream on its own so the caller gets
@@ -1018,8 +994,9 @@ def cmd_exec(cfg, args) -> None:
                     # container could not be proven gone.
                     if not args.json:
                         print(f"job {accepted['job_id']} could not prove its exec container "
-                              "was removed; the workspace lease is kept. See "
-                              f"`sb job-status {accepted['job_id']}`.", file=sys.stderr)
+                              "was removed, so it stays cancelling and keeps the workspace "
+                              f"lease; run `sb job-reconcile --job-id {accepted['job_id']}` "
+                              "to prove it gone and release the lease.", file=sys.stderr)
                     raise SystemExit(1)
                 if state["lifecycle"] != "succeeded":
                     if not args.json:
@@ -1089,13 +1066,8 @@ def cmd_exec(cfg, args) -> None:
         from sandbox.jobs import exec_cessation
         timeout, exhausted = _durable_exec_budget(timeout)
         if exhausted:
-            try:
-                container = exec_cessation.container_name(os.environ.get("SANDBOX_DURABLE_JOB_ID"))
-            except ValueError:
-                container = None
             exec_cessation.write_receipt(os.environ.get(_EXEC_RECEIPT_ENV), {
-                "container": container, "state": "not_started", "removed_verified": True,
-                "outcome": "deadline_exceeded", "exit_code": 124})
+                "state": "not_started", "outcome": "deadline_exceeded", "exit_code": 124})
             print("sandbox: the job deadline leaves no time to run the command and remove its "
                   "container; nothing was started", file=sys.stderr)
             raise SystemExit(124)

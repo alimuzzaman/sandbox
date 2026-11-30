@@ -71,61 +71,68 @@ _CHILD_CONTEXT_KEYS = {
     "source_commit": "SANDBOX_DURABLE_SOURCE_COMMIT",
     "source_dirty_digest": "SANDBOX_DURABLE_SOURCE_DIRTY_DIGEST",
     # WordPress exec jobs only (see _EXEC_HANDOFF_KINDS): the job's deadline
-    # in epoch seconds, and the receipt its one-off container is reported in.
+    # in epoch seconds, the receipt the command's outcome is reported in, the
+    # launch gate's read end and the registry the launch is checked against.
     "deadline_at": "SANDBOX_DURABLE_DEADLINE_AT",
     "exec_receipt": "SANDBOX_DURABLE_EXEC_RECEIPT",
+    "exec_gate": "SANDBOX_DURABLE_EXEC_GATE_FD",
+    "exec_registry": "SANDBOX_DURABLE_EXEC_REGISTRY",
 }
+_EXEC_CONTEXT = ("deadline_at", "exec_receipt", "exec_gate", "exec_registry")
 
-# Job kinds whose child runs argv in a named one-off container (``sb exec`` for
-# a WordPress project). The supervisor binds the container name before the
-# child starts, gives the child the deadline and a receipt path, and lets the
-# job end or free its lease only on a removal proof (exec_cessation).
+# Job kinds whose child runs argv in a one-off container (``sb exec`` for a
+# WordPress project). Before the child starts, the supervisor binds the job
+# to its Docker daemon and a label nonce; it opens the child's launch gate
+# only after the child's identity is persisted; and it lets the job end or
+# free its lease only once its launcher is proven stopped and Docker lists
+# no container with the job's label (exec_cessation).
 _EXEC_HANDOFF_KINDS = exec_cessation.BOUND_KINDS
 
 
-def _exec_container_ceased(repository, job_id, receipt, *, launcher_stopped: bool) -> bool:
-    """Record a removal proof for the job's bound container; False keeps the fence."""
-    name = exec_cessation.bound_container(repository, job_id)
-    if name is None:
+def _exec_settle(repository, job_id, *, launcher_unproven, detail, exit_code=None) -> bool:
+    """Record the job's removal proof, or fence it; True when proven.
+
+    Never authorized: the child could not create a container. Authorized:
+    only Docker can prove it, and only after the launcher is stopped, since
+    a live client can still create one. The child's receipt is not a proof.
+    """
+    with exec_cessation.settling(repository, job_id):
+        with repository.transaction() as connection:
+            value = exec_cessation._binding(connection, job_id)
+            authorized = exec_cessation._authorized(connection, job_id, value)
+            generation = exec_cessation.fence_generation(connection, job_id)
+        if value is None:
+            return True
+        proof = None
+        if not authorized:
+            proof = exec_cessation.never_launched_proof(value)
+        elif launcher_unproven is None:
+            proof = exec_cessation.prove_absent(value)
+        if proof is not None and proof["removed_verified"] is True and exec_cessation.record_proof(
+                repository, job_id, proof, generation=generation):
+            return True
+        detail = {**detail, "binding": value["binding"], "launcher_unproven": launcher_unproven,
+                  "checks": (proof or {}).get("checks")}
+        repository.put_heartbeat(job_id, supervisor_at=_iso(), health_evidence=detail)
+        exec_cessation.mark_unverified(repository, job_id, detail, exit_code=exit_code)
         return False
-    proof = exec_cessation.receipt_proof(receipt, name)
-    if proof is None and launcher_stopped:
-        # The child could not prove it (killed, crashed, rm failed): ask
-        # Docker now that nothing of the job can create the container.
-        proof = exec_cessation.prove_absent(name)
-    if proof is None or proof.get("removed_verified") is not True:
-        return False
-    exec_cessation.record_proof(repository, job_id, proof)
-    return True
 
 
-def _fence_exec(repository, job_id, receipt, observed_descendants, *, exit_code=None) -> None:
-    detail = {"container": exec_cessation.bound_container(repository, job_id),
-              "state": (receipt or {}).get("state"),
-              "owned_descendants": sorted(observed_descendants)}
-    repository.put_heartbeat(job_id, supervisor_at=_iso(), health_evidence=detail)
-    exec_cessation.mark_unverified(repository, job_id, detail, exit_code=exit_code)
-
-
-def _finalize_exec_failure(command, descriptor, repository, receipt_path, *, reason,
-                           completeness, detail, observed_descendants) -> bool:
-    """The supervisor-error path for a WordPress exec job: prove, then fail."""
+def _finalize_exec_failure(command, descriptor, repository, *, reason, completeness, detail,
+                           observed_descendants, streams_eof=False) -> bool:
+    """The supervisor-error path for a WordPress exec job: stop, prove, then fail."""
     stopped = command is None
     if command is not None:
         try:
             stopped = _stop_failed_child(command, int(descriptor.get("cancel_grace_seconds", 20)))
         except BaseException:
             stopped = False
-    job_id = descriptor["job_id"]
-    name = exec_cessation.bound_container(repository, job_id)
-    if name is not None and command is None:
-        # Bound, but the child never started: nothing could create it.
-        exec_cessation.record_proof(repository, job_id, {
-            "container": name, "removed_verified": True, "source": "not_launched"})
-    elif name is not None and not _exec_container_ceased(
-            repository, job_id, exec_cessation.read_receipt(receipt_path), launcher_stopped=stopped):
-        _fence_exec(repository, job_id, exec_cessation.read_receipt(receipt_path),
-                    observed_descendants or set())
+    observed = observed_descendants or set()
+    unproven = None if command is None else (
+        "launcher_running" if not stopped
+        else _normal_exit_unproven(command, descriptor["job_id"], observed, streams_eof))
+    if not _exec_settle(repository, descriptor["job_id"], launcher_unproven=unproven,
+                        detail={"error": detail, "owned_descendants": sorted(observed)}):
         return False
     return _finalize_failure(None, descriptor, repository, reason=reason,
                              completeness=completeness, detail=detail,
@@ -229,6 +236,8 @@ def run_descriptor(path: str | Path) -> int:
     release_authority = True
     observed_descendants: set[int] = set()
     exec_receipt = None
+    gate_read = gate_write = None
+    streams_eof = False
     try:
         current = repository.get(job_id)
         if current["lifecycle"] in {
@@ -258,25 +267,36 @@ def run_descriptor(path: str | Path) -> int:
         stdin = _inherited_server_cli_stdin(descriptor, current)
         original_remaining = _server_cli_deadline_remaining(descriptor, current)
         child_context = dict(descriptor.get("authoritative_context") or {})
+        for field in _EXEC_CONTEXT:
+            child_context.pop(field, None)
         if (child_context.get("execution_kind") in _EXEC_HANDOFF_KINDS
                 and descriptor.get('environment') is None):
+            daemon = exec_cessation.daemon_identity()
+            if daemon is None:
+                repository.transition(job_id, Lifecycle.FAILED, exit_code=126,
+                    termination_reason="exec_daemon_unavailable", output_completeness="complete")
+                return 1
             exec_receipt = storage.job_dir(job_id) / exec_cessation.RECEIPT_NAME
             # Bind first: from here the job ends only on a removal proof,
             # whatever happens to this supervisor (exec_cessation).
-            container = exec_cessation.bind(repository, job_id)
-            exec_cessation.write_receipt(exec_receipt, {"container": container, "state": "reserved"})
+            exec_binding, exec_token = exec_cessation.bind(repository, job_id, daemon)
+            exec_cessation.write_receipt(exec_receipt, {"state": "reserved"})
+            gate_read, gate_write = os.pipe()
             child_context["deadline_at"] = f"{time.time() + int(descriptor['deadline_seconds']):.3f}"
             child_context["exec_receipt"] = str(exec_receipt)
-        else:
-            child_context.pop("deadline_at", None)
-            child_context.pop("exec_receipt", None)
+            child_context["exec_gate"] = str(gate_read)
+            child_context["exec_registry"] = str(Path(descriptor["registry_path"]).resolve())
         with _child_identity_context(child_context, descriptor.get('environment')) as environment:
             command = subprocess.Popen(
                 descriptor["argv"], cwd=descriptor["cwd"],
                 env=environment, stdin=stdin,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                start_new_session=True, close_fds=True)
+                start_new_session=True, close_fds=True,
+                pass_fds=() if gate_read is None else (gate_read,))
         release_authority = False
+        if gate_read is not None:
+            os.close(gate_read)
+            gate_read = None
         child = capture_process_identity(command.pid)
         if child is None:
             raise RuntimeError("could not capture child process identity")
@@ -292,6 +312,16 @@ def run_descriptor(path: str | Path) -> int:
                 child_cgroup if (child_cgroup := _linux_cgroup_path(command.pid))
                 not in {None, "/", _linux_cgroup_path(os.getpid())} else None),
             child_start_identity=child.start_identity)
+        if gate_write is not None:
+            # The child's identity is persisted: a recovery that finds this
+            # event knows which launcher to prove gone (exec_cessation).
+            exec_cessation.authorize(repository, job_id, exec_binding)
+            try:
+                os.write(gate_write, exec_token.encode("ascii"))
+            except BrokenPipeError:
+                pass  # the child already exited: it can no longer launch
+            os.close(gate_write)
+            gate_write = None
         observed_at = _iso()
         repository.put_heartbeat(job_id, supervisor_at=observed_at, health_evidence={
             "process_alive": True, "child_observed": True, "owned_descendants": [],
@@ -411,6 +441,15 @@ def run_descriptor(path: str | Path) -> int:
         # session IDs against reuse.
         unproven = (_normal_exit_unproven(command, job_id, observed_descendants, streams_eof)
                     if group_exited else None)
+        for _ in range(4 if exec_receipt is not None else 0):
+            # Here the scan decides whether Docker may prove the container
+            # gone, so retry a scan that could not finish (a process briefly
+            # unreadable) rather than fence a cleanly exited job; anything
+            # that persists still fences it.
+            if unproven not in _TRANSIENT_SCAN_REASONS:
+                break
+            time.sleep(0.5)
+            unproven = _normal_exit_unproven(command, job_id, observed_descendants, streams_eof)
         return_code = command.wait(timeout=1)
 
         release_authority = stopped
@@ -430,18 +469,21 @@ def run_descriptor(path: str | Path) -> int:
                 "owned_descendants": sorted(observed_descendants), "unproven": unproven})
 
         if exec_receipt is not None:
-            receipt = exec_cessation.read_receipt(exec_receipt)
-            if not _exec_container_ceased(repository, job_id, receipt,
-                                          launcher_stopped=unproven is None):
-                # The one-off container may still run: keep the workspace
-                # lease and fence every later release until a proof. Like any
-                # unproven stop (_finalize_failure), the job stays non-terminal:
-                # the registry refuses a terminal state behind this fence, and
-                # the lease reaper frees every terminal job.
+            # Stopped or exited by itself, the launcher must be proven gone
+            # before Docker's listing means anything (a compose plugin can
+            # outlive the docker CLI that started it).
+            launcher = unproven if group_exited else _normal_exit_unproven(
+                command, job_id, observed_descendants, streams_eof)
+            if not _exec_settle(repository, job_id, launcher_unproven=launcher, exit_code=return_code,
+                                detail={"owned_descendants": sorted(observed_descendants)}):
+                # A container may still run: keep the lease. Like any unproven
+                # stop (_finalize_failure), the job stays non-terminal: the
+                # registry refuses a terminal state behind this fence, and the
+                # lease reaper skips fenced jobs.
                 release_authority = False
-                _fence_exec(repository, job_id, receipt, observed_descendants,
-                            exit_code=return_code)
                 return 1
+            # The receipt reports the command's outcome, never cessation.
+            receipt = exec_cessation.read_receipt(exec_receipt)
             if receipt is not None and receipt.get("outcome") == "deadline_exceeded":
                 # The child reserved cleanup time and stopped the command at
                 # the job's own deadline: that is a deadline expiry, unlike an
@@ -485,8 +527,13 @@ def run_descriptor(path: str | Path) -> int:
         output_error = isinstance(exc, OutputError)
         pressure = output_error and "pressure" in str(exc)
         try:
+            if gate_write is not None:
+                # Closing the gate unopened refuses the child's launch.
+                with suppress(OSError):
+                    os.close(gate_write)
+                gate_write = None
             release_authority = (_finalize_failure if exec_receipt is None else partial(
-                _finalize_exec_failure, receipt_path=exec_receipt))(
+                _finalize_exec_failure, streams_eof=True))(
                 command, descriptor, repository,
                 reason=("storage_pressure" if pressure else "output_storage_failed")
                     if output_error else "supervisor_error",
@@ -498,6 +545,10 @@ def run_descriptor(path: str | Path) -> int:
             pass
         return 1
     finally:
+        for descriptor_fd in (gate_read, gate_write):
+            if descriptor_fd is not None:
+                with suppress(OSError):
+                    os.close(descriptor_fd)
         if selector is not None:
             with suppress(Exception):
                 selector.close()
@@ -634,6 +685,11 @@ def _normal_exit_unproven(command: subprocess.Popen, job_id: str, observed_desce
     except (OSError, subprocess.SubprocessError, ValueError):
         return "process_table_unavailable"
     return None
+
+
+_TRANSIENT_SCAN_REASONS = frozenset({
+    "process_environment_unavailable", "process_environment_scan_timed_out",
+    "process_table_unavailable"})
 
 
 # Like each ``ps`` call: reading another process's environment takes its mmap

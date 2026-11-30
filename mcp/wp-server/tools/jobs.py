@@ -412,7 +412,11 @@ def job_reconcile(*, limit: int = 200, remote: str | None = None) -> dict:
     try:
         if remote:
             return _remote_transport().control(remote, ["job-reconcile", "--limit", str(limit)])
-        return _job_service.reconcile_startup(limit=limit)
+        result = _job_service.reconcile_startup(limit=limit)
+        # Proving WordPress exec containers gone is this bounded step's,
+        # never a status read's.
+        from sandbox.jobs import exec_cessation
+        return exec_cessation.reconcile_into(result, _job_service)
     except Exception as exc:
         return {"ok": False, "code": "reconciliation_failed", "error": str(exc)}
 

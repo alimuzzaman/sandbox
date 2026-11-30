@@ -699,41 +699,66 @@ checkout with a commit are all refused. Keep a committed descriptor in the
 checkout root or its `.config/sandbox`.
 
 WordPress projects using Docker run argv in a one-off container of the `wp`
-service: `docker compose run --rm --no-deps -T --name sandbox-exec-<id>
---entrypoint <argv[0]> wp <argv[1:]>`. It has the service's image, volumes,
-network, user and environment; argv[0] is the entrypoint, so no image
-entrypoint script or shell runs in front of it. Each stream is capped at 1 MiB.
-On a timeout, SIGTERM or SIGINT, Sandbox stops the docker client, runs
-`docker rm -f` on that exact name and reports `container_removed` only when
-`docker ps -a` no longer lists it. A timeout returns exit 124 with reason
-`exec_timed_out` and the output written before it. Herd instances have no
-container and are refused. Compose projects use their declared public service.
+service: `docker compose run -d --no-deps -T --name sandbox-exec-<job id>
+--label sandbox.job=<job id> --label sandbox.job.binding=<nonce>
+--entrypoint <argv[0]> wp <argv[1:]>`, then `docker wait` and `docker logs` on
+that container's ID. It has the service's image, volumes, network, user and
+environment; argv[0] is the entrypoint, so no image entrypoint script or shell
+runs in front of it. Each stream is capped at 1 MiB and stdout and stderr stay
+apart. On a timeout, SIGTERM or SIGINT, Sandbox stops waiting, keeps the output
+written so far and removes the container. A timeout returns exit 124 with
+reason `exec_timed_out`. Herd instances have no container and are refused.
+Compose projects use their declared public service.
 
 WordPress exec always runs as a durable job of its own kind,
 `wordpress-exec`: bare `sb exec` waits on one attached, and MCP
-`instance_exec` submits one. The adapter refuses to start a container
+`instance_exec` submits one and returns its `job_id` (read it with
+`job_status` and `job_output`). The adapter refuses to start a container
 anywhere else (`wordpress_exec_requires_job`), including a `runtime-exec` job
-from a controller older than this. Only the `wordpress-exec` supervisor
-exports `SANDBOX_DURABLE_DEADLINE_AT` and `SANDBOX_DURABLE_EXEC_RECEIPT`. The
-command gets the job deadline minus a 20 s cleanup reserve. Locally, the lease
-key is the resolved instance (registry name, root and label), so two
-submissions that differ only in `--workspace` share one lease.
+from a controller older than this. The command gets the job deadline minus a
+20 s cleanup reserve. The workspace label stays the lease key. Admission on the
+execution host also takes a per-instance lock (`wp-exec-<hash>` of the project
+root and instance label), so two exec jobs of one instance queue behind each
+other whatever their `--workspace`, and a remote job and host-local exec on the
+same staged instance contend for the same lock.
 
-Before the child starts, the supervisor records the container binding
-(`sandbox-exec-<job id>`) in the job's events. From then on the registry
-refuses to end the job or free its lease without a removal proof. The proof is
-either the child's receipt of a verified removal, or a Docker check that finds
-the name absent twice, a settle interval apart, after the job's supervisor,
-command and process group are proven gone. The supervisor's normal and error
-paths, startup reconciliation and attached `sb exec` all use that one check.
+Docker is the source of truth for whether the job's container is gone:
+
+- Before the child starts, the supervisor records the binding: the Docker
+  daemon (`docker info` ID and endpoint), a random label nonce and the hash of
+  a one-time launch token. A daemon that cannot be identified fails the job
+  (`exec_daemon_unavailable`) before anything starts.
+- The child may create a container only with the token, which the supervisor
+  writes to the child's gate pipe after it has persisted the child's identity.
+  The adapter checks the token against the job, its lease and the instance
+  lock, and that Docker still reaches the recorded daemon
+  (`wordpress_exec_launch_refused` otherwise). Every docker call names that
+  daemon and runs in the job's process group.
+- Cleanup and proofs act on the recorded daemon only, by container ID, and
+  only on a container whose binding label matches. A container that merely has
+  the job's name is never removed.
+- The registry refuses to end the job or free its lease until a proof for the
+  current binding is recorded. Only the supervisor or a reconciler records one:
+  after the launcher (process group, session, observed descendants and any
+  process carrying the job's ID) is proven gone, two listings of the binding
+  label on the recorded daemon, a settle interval apart, must be empty; or the
+  launch was never authorized. The child's receipt reports the command's
+  outcome only, never the removal. A proof planned before a later fence no
+  longer applies. Settlement is serialized per job, and the scheduler's lease
+  reaper keeps the leases of any fenced job.
+
 Without a proof the job keeps the lease and stays `cancelling` with health
 `orphaned` and reason `exec_container_cleanup_unverified`; attached `sb exec`
-exits 1 naming the job. `sb job-reconcile --job-id <id>` plans the recovery of
-such a job; `--confirm --expected-plan <digest>` removes the container, proves
-it gone, ends the job `interrupted` (`exec_container_reconciled`) and frees the
-lease. If the proof still fails, the fence stays. A command stopped at the
-deadline ends `timed_out` (CLI exit 124); an argv that itself exits 124 ends
-`failed` with exit 124.
+stops and points at `sb job-reconcile --job-id <id>`. A job whose supervisor
+died is reported the same way. Status reads and service startup never call
+Docker; the global `sb job-reconcile` (and MCP `job_reconcile`) proves
+launcher-less jobs gone in the background, retrying a job at most once a
+minute after a Docker failure. `sb job-reconcile --job-id <id>` plans the
+recovery of one job; `--confirm --expected-plan <digest>` removes the
+container, proves it gone, ends the job `interrupted`
+(`exec_container_reconciled`) and frees the lease. If the proof still fails,
+the fence stays. A command stopped at the deadline ends `timed_out` (CLI exit
+124); an argv that itself exits 124 ends `failed` with exit 124.
 
 Before staging a remote WordPress exec, the controller asks the remote's
 installed `sb` for `job.wordpress-exec.v1` through the job transport. It gives

@@ -1027,7 +1027,12 @@ def cmd_job_reconcile(_cfg, args) -> None:
             remote_sb_path=_remote.remote_sb_path,
         ).control(args.remote, ["job-reconcile", "--limit", str(args.limit)])
     else:
-        result = durable_job_dependencies()["job_service"].reconcile_startup(limit=args.limit)
+        service = durable_job_dependencies()["job_service"]
+        result = service.reconcile_startup(limit=args.limit)
+        # The bounded background step that proves WordPress exec containers
+        # gone; status reads and service startup never call Docker.
+        from sandbox.jobs import exec_cessation
+        exec_cessation.reconcile_into(result, service)
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:

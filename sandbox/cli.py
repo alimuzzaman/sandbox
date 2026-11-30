@@ -891,13 +891,16 @@ Per-project (each plugin carries its own sandbox.config.json):
              "0 keeps all of it (default: 6000). Forwarded to --async and remote children")
     ci_p.add_argument("--isolated", action="store_true",
         help="run act with an environment of its own: an allow-listed environment, "
-             "empty HOME, XDG config and Docker config, no gh or Git credentials, and "
-             "GITHUB_TOKEN empty unless given; the JSON result then says "
-             "\"isolation\": \"v1\". Local runs only")
+             "empty HOME, XDG config, act config and Docker config, a local Docker "
+             "socket only, no Docker socket in jobs, no gh, Docker or Git credentials, "
+             "GITHUB_TOKEN empty unless given, and an empty working folder; the JSON "
+             "result then says \"isolation\": \"v1\". Local runs only")
     ci_p.add_argument("--act-arg", dest="act_args", action="append", default=None,
         metavar="--OPTION[=VALUE]",
         help="pass one option to act (repeatable; write it as --act-arg=--network=NAME). "
-             "An --isolated act reads no act config file, so its options come this way")
+             "Only --container-daemon-socket=-, --container-options-policy=auto|restrict|allow, "
+             "--network=NAME (not host) and --no-cache-server. An --isolated act reads no "
+             "act config file, so its options come this way")
     ci_p.add_argument("--runtime", choices=("sandbox", "none"), default="sandbox",
         help="CI runtime mode: sandbox provisions a per-cell runtime (default); "
              "none runs act without a WordPress/runtime instance")

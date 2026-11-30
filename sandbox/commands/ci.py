@@ -567,46 +567,87 @@ _ACT_SOCKETS = ("/var/run/docker.sock", "/run/podman/podman.sock",
                 "$HOME/.colima/docker.sock", "$XDG_RUNTIME_DIR/docker.sock",
                 "$XDG_RUNTIME_DIR/podman/podman.sock", "$HOME/.docker/run/docker.sock")
 # What an isolated act keeps of the caller's environment; nothing else.
-_ISOLATED_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
-                  "DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
+# DOCKER_HOST is checked on its own (_isolated_docker_host); no TLS files.
+_ISOLATED_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR")
+# Docker credential helpers an isolated act could reach on PATH; each is
+# shadowed by one that answers nothing, with any other found on PATH.
+_CREDENTIAL_HELPERS = ("desktop", "osxkeychain", "secretservice", "pass", "wincred",
+                       "ecr-login", "gcloud", "gcr", "acr-env", "env")
+# A Docker config with no login and no credential helper.
+_EMPTY_DOCKER_CONFIG = '{"auths":{},"credsStore":"","credHelpers":{}}'
 # The result's word for it, given only when all of it was applied.
 ISOLATION = "v1"
+
+
+class IsolationError(ValueError):
+    """--isolated cannot be applied as asked; act does not run."""
+
+
+def _isolated_docker_host(base: dict, real: str) -> str:
+    """A local unix socket only: the caller's DOCKER_HOST if it is one,
+    else the first of act's own socket paths that exists. tcp://, ssh:// or
+    no socket at all is refused, since those need TLS files or keys."""
+    given = base.get("DOCKER_HOST")
+    if given:
+        if not given.startswith("unix:///"):
+            raise IsolationError("--isolated needs a local Docker socket (DOCKER_HOST=unix://...), "
+                                 "not " + given.split("://", 1)[0] + "://")
+        return given
+    runtime_dir = base.get("XDG_RUNTIME_DIR") or ""
+    for p in _ACT_SOCKETS:
+        if "$XDG_RUNTIME_DIR" in p and not runtime_dir:
+            continue
+        path = p.replace("$HOME", real).replace("$XDG_RUNTIME_DIR", runtime_dir)
+        if os.path.lexists(path):
+            return "unix://" + path
+    raise IsolationError("--isolated needs a local Docker socket, and none was found")
+
+
+def _stub(path: str) -> None:
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\nexit 1\n")
+    os.chmod(path, 0o755)
 
 
 def _isolated_act_env(scratch: str, base: dict | None = None) -> dict:
     """act's environment for ``ci run --isolated``: built from an allow-list,
     never a copy of the caller's.
 
-    act reads flags from ``$HOME/.actrc`` and ``$XDG_CONFIG_HOME/act/actrc``,
-    Docker registry logins and credential helpers from ``DOCKER_CONFIG``, and
-    without a GITHUB_TOKEN in its secret file asks ``gh auth token``. Here
-    HOME, XDG_CONFIG_HOME and DOCKER_CONFIG are empty folders under
-    ``scratch``, ``gh`` is one that answers nothing, and Git reads no global
-    or system config (no credential helper). From the caller's HOME only what
-    act would find there and is no credential is kept: the Docker socket, as
-    DOCKER_HOST in act's own order, and act's action cache (XDG_CACHE_HOME;
-    an empty one counts as unset)."""
+    act reads flags from ``$XDG_CONFIG_HOME/act/actrc`` (or, when it cannot
+    make that folder, from ``$XDG_CONFIG_DIRS``, /etc/xdg by default),
+    ``$HOME/.actrc`` and ``./.actrc``; Docker logins and credential helpers
+    from ``DOCKER_CONFIG`` and PATH; and without a GITHUB_TOKEN in its secret
+    file asks ``gh auth token``. Here HOME, XDG_CONFIG_HOME and XDG_CONFIG_DIRS
+    are folders under ``scratch`` with an empty act config, DOCKER_CONFIG one
+    whose config.json has no login and no helper, ``gh`` and every Docker
+    credential helper answer nothing, and Git reads no global or system
+    config. From the caller only what is no credential is kept: a local
+    Docker socket (_isolated_docker_host) and act's action cache
+    (XDG_CACHE_HOME; an empty one counts as unset). ./.actrc is left to the
+    caller: act runs in an empty folder (_run_cell_with_act)."""
     base = os.environ if base is None else base
     real = base.get("HOME") or os.path.expanduser("~")
     env = {k: base[k] for k in _ISOLATED_KEEP if base.get(k)}
+    env["DOCKER_HOST"] = _isolated_docker_host(base, real)
     env["XDG_CACHE_HOME"] = base.get("XDG_CACHE_HOME") or os.path.join(real, ".cache")
-    if "DOCKER_HOST" not in env:
-        runtime_dir = base.get("XDG_RUNTIME_DIR") or ""
-        for p in _ACT_SOCKETS:
-            if "$XDG_RUNTIME_DIR" in p and not runtime_dir:
-                continue
-            path = p.replace("$HOME", real).replace("$XDG_RUNTIME_DIR", runtime_dir)
-            if os.path.lexists(path):
-                env["DOCKER_HOST"] = "unix://" + path
-                break
-    dirs = {name: os.path.join(scratch, name) for name in ("home", "config", "docker", "bin")}
+    dirs = {name: os.path.join(scratch, name) for name in ("home", "config", "config-dirs", "docker", "bin")}
     for d in dirs.values():
         os.makedirs(d, mode=0o700, exist_ok=True)
-    gh = os.path.join(dirs["bin"], "gh")
-    with open(gh, "w") as f:
-        f.write("#!/bin/sh\nexit 1\n")
-    os.chmod(gh, 0o755)
-    env.update(HOME=dirs["home"], XDG_CONFIG_HOME=dirs["config"], DOCKER_CONFIG=dirs["docker"],
+    os.makedirs(os.path.join(dirs["config"], "act"), mode=0o700, exist_ok=True)
+    open(os.path.join(dirs["config"], "act", "actrc"), "w").close()
+    with open(os.path.join(dirs["docker"], "config.json"), "w") as f:
+        f.write(_EMPTY_DOCKER_CONFIG)
+    helpers = {"docker-credential-" + h for h in _CREDENTIAL_HELPERS}
+    for d in (base.get("PATH") or "").split(os.pathsep):
+        try:
+            helpers.update(n for n in os.listdir(d) if n.startswith("docker-credential-"))
+        except OSError:
+            pass
+    for name in sorted(helpers | {"gh"}):
+        if "/" not in name:
+            _stub(os.path.join(dirs["bin"], name))
+    env.update(HOME=dirs["home"], XDG_CONFIG_HOME=dirs["config"], XDG_CONFIG_DIRS=dirs["config-dirs"],
+               DOCKER_CONFIG=dirs["docker"],
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
                PATH=dirs["bin"] + os.pathsep + env.get("PATH", os.defpath))
     return env
@@ -721,6 +762,10 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
 
     # act's optional first positional is the simulated event; without it act
     # uses `push`, so steps gated on workflow_dispatch/pull_request diverge.
+    if isolated:
+        # act runs in an empty folder (no ./.actrc), so every path is absolute.
+        root, patched_workflow_path, secrets_path = (Path(os.path.abspath(p)) for p in
+                                                     (root, patched_workflow_path, secrets_path))
     cmd = [act_bin, *([event] if event else []), "-j", job_id, "-W", str(patched_workflow_path),
            "--directory", str(root),
            # Keep ordinary workflow output in the isolated workspace so the
@@ -746,6 +791,9 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
     for k, v in cell.items():
         cmd += ["--env", f"MATRIX_{str(k).upper()}={v}"]
     cmd += (extra_act_args or [])
+    if isolated:
+        # Last, so nothing before it decides: no Docker socket in any job container.
+        cmd += ["--container-daemon-socket=-"]
 
     # ``act``'s Docker resources are not safely namespaced across independent
     # host processes.  Matrix cells retain their independent workspaces and
@@ -756,9 +804,16 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
     scratch = tempfile.mkdtemp(prefix="sandbox-act-isolated-") if isolated else None
     mark = {"isolated": True} if isolated else {}
     try:
+        env, cwd = None, str(root)
+        if isolated:
+            try:
+                env = _isolated_act_env(scratch)
+            except IsolationError as exc:
+                return {"status": "failed", "error": str(exc), "matrix": cell}
+            cwd = os.path.join(scratch, "cwd")
+            os.mkdir(cwd, 0o700)
         with sc.project_lock(RUNTIME_DIR / ".ci-act"):
-            res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(root), timeout=timeout,
-                                 env=_isolated_act_env(scratch) if isolated else None)
+            res = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as exc:
         return {"status": "failed", "error": f"timed out after {timeout}s",
                 "cmd": " ".join(cmd),
@@ -775,8 +830,28 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
     }
 
 
-# One act option for --act-arg: --name or --name=value, on one line.
-_ACT_ARG_RE = re.compile(r"--[a-z][a-z0-9-]*(?:=[^\n\r\x00]*)?")
+# The act options --act-arg takes, and the values each may have (None: a flag
+# with no value). Only what keeps act off host resources: never a secret, env
+# or var, a volume or bind, container options, privileges or capabilities,
+# the Docker socket or the host network.
+_ACT_ARGS = {
+    "container-daemon-socket": re.compile(r"-"),
+    "container-options-policy": re.compile(r"auto|restrict|allow"),
+    # A named network, never host or another container's.
+    "network": re.compile(r"(?!host$)(?!container$)[A-Za-z0-9][A-Za-z0-9_.-]{0,62}"),
+    "no-cache-server": None,
+}
+
+
+def _act_arg_problem(arg: str) -> str | None:
+    """Why ``--act-arg`` refuses ``arg``, or None for an allowed option."""
+    m = re.fullmatch(r"--([a-z][a-z0-9-]*)(?:=(.*))?", arg, re.S)
+    if not m or m.group(1) not in _ACT_ARGS:
+        return f"--act-arg takes only {', '.join('--' + k for k in _ACT_ARGS)}, not {arg!r}"
+    value, pattern = m.group(2), _ACT_ARGS[m.group(1)]
+    if (pattern is None) != (value is None) or (pattern is not None and not pattern.fullmatch(value)):
+        return f"--act-arg {arg!r}: not a value act may be given here"
+    return None
 
 
 def _isolation_of(isolated: bool, units) -> dict:
@@ -1093,8 +1168,9 @@ def cmd_ci(cfg, args) -> None:
     isolated = bool(getattr(args, "isolated", False))
     act_args = list(getattr(args, "act_args", None) or ())
     for a in act_args:
-        if not _ACT_ARG_RE.fullmatch(a):
-            die(f"--act-arg takes one act option as --name or --name=value, not {a!r}")
+        problem = _act_arg_problem(a)
+        if problem:
+            die(problem)
     runtime = getattr(args, "runtime", "sandbox")
     if runtime not in {"sandbox", "none"}:
         die("CI runtime must be 'sandbox' or 'none'")

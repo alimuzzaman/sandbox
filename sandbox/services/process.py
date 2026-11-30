@@ -105,7 +105,8 @@ class ProcessRunner(Protocol):
     def run(self, argv: Sequence[str], *, cwd: str | None = None,
             env: Mapping[str, str] | None = None,
             timeout: float | None = None, cancellation=None,
-            json_output: bool = False, stdin: int | None = None, start_new_session: bool = True) -> ProcessResult: ...
+            json_output: bool = False, stdin: int | None = None, start_new_session: bool = True,
+            on_output=None) -> ProcessResult: ...
 
 
 class BoundedProcessRunner:
@@ -248,7 +249,14 @@ class BoundedProcessRunner:
     def run(self, argv: Sequence[str], *, cwd: str | None = None,
             env: Mapping[str, str] | None = None,
             timeout: float | None = None, cancellation=None,
-            json_output: bool = False, stdin: int | None = None, start_new_session: bool = True) -> ProcessResult:
+            json_output: bool = False, stdin: int | None = None, start_new_session: bool = True,
+            on_output=None) -> ProcessResult:
+        """Run argv with both streams bounded.
+
+        ``on_output(stream, chunk)`` receives each raw chunk as it is read, so
+        a caller can forward output while it arrives; the returned result is
+        still bounded and redacted. A failing callback never stops the drain.
+        """
         if type(start_new_session) is not bool:
             raise ValueError('process session selection must be boolean')
         if isinstance(argv, (str, bytes)) or not argv:
@@ -311,6 +319,11 @@ class BoundedProcessRunner:
                     if not chunk:
                         return
                     output[name].append(chunk)
+                    if on_output is not None:
+                        try:
+                            on_output(name, chunk)
+                        except Exception:
+                            pass
                     if output[name].truncated:
                         output_limit_reached.set()
             except (OSError, ValueError):

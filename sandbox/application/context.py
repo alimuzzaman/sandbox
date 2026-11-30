@@ -894,6 +894,89 @@ def managed_native_dependencies(cfg, *, registry, allowed_roots,
     )
 
 
+# `sb exec` in a WordPress container runs argv under this POSIX shell. It
+# records its own PID so a timeout or cancellation can stop the command tree
+# inside the container, then runs argv unchanged and returns its status.
+# Called as: sh -c _EXEC_WRAPPER sandbox-exec <pidfile> <argv...>
+_EXEC_WRAPPER = r'''pidfile=$1
+shift
+echo "$$" > "$pidfile" 2>/dev/null
+"$@"
+status=$?
+rm -f "$pidfile"
+exit "$status"
+'''
+
+# Stops the tree recorded by _EXEC_WRAPPER and proves it is gone. It reads
+# /proc only (no ps/pkill in many images): it freezes every descendant with
+# SIGSTOP until a pass finds nothing new, so nothing forks past it, adds the
+# process group when the recorded PID leads one, kills them all, and exits 0
+# only when none is left (a zombie counts as gone). Exit 3 means no PID was
+# recorded; 1 means something survived. A process that left the tree by
+# re-parenting itself (a double-forked daemon) cannot be found this way.
+# Called as: sh -c _EXEC_STOP sandbox-exec-stop <pidfile>
+_EXEC_STOP = r'''pidfile=$1
+root=
+read -r root < "$pidfile" 2>/dev/null
+case $root in ''|*[!0-9]*) exit 3;; esac
+stat_of() {
+  line=
+  read -r line < "/proc/$1/stat" 2>/dev/null || return 1
+  rest=${line##*) }
+  set -- $rest
+  st=$1; pp=$2; pg=$3
+}
+alive() {
+  stat_of "$1" || return 1
+  case $st in Z|X) return 1;; esac
+  return 0
+}
+collect() {
+  stat_of "$root" || return 0
+  leader=; [ "$pg" = "$root" ] && leader=$root
+  found=$root; todo=$root
+  while [ -n "$todo" ]; do
+    next=
+    for d in /proc/[0-9]*; do
+      c=${d#/proc/}
+      stat_of "$c" || continue
+      case " $found " in *" $c "*) continue;; esac
+      hit=
+      case " $todo " in *" $pp "*) hit=1;; esac
+      [ -n "$leader" ] && [ "$pg" = "$leader" ] && hit=1
+      [ -n "$hit" ] && { found="$found $c"; next="$next $c"; }
+    done
+    todo=$next
+  done
+  echo $found
+}
+all=
+pass=0
+while [ $pass -lt 10 ]; do
+  pass=$((pass + 1))
+  new=0
+  for p in $(collect); do
+    case " $all " in *" $p "*) continue;; esac
+    kill -STOP "$p" 2>/dev/null
+    all="$all $p"
+    new=1
+  done
+  [ $new -eq 0 ] && break
+done
+for p in $all; do kill -KILL "$p" 2>/dev/null; done
+tries=0
+while [ $tries -lt 50 ]; do
+  left=
+  for p in $all; do alive "$p" && left="$left $p"; done
+  [ -z "$left" ] && { rm -f "$pidfile"; exit 0; }
+  tries=$((tries + 1))
+  sleep 0.1 2>/dev/null || sleep 1
+done
+echo "still running:$left" >&2
+exit 1
+'''
+
+
 def runtime_service(cfg):
     """Compose WordPress compatibility and the framework-neutral Compose adapter."""
     import sandbox.core as core
@@ -963,7 +1046,13 @@ def runtime_service(cfg):
         }
 
     def wordpress_exec(request: OperationRequest):
+        import functools
+        import secrets
+        import signal
+        import sys
+        import threading
         from sandbox.runtimes.compose import _bounded_exec_output
+        from sandbox.services import BoundedProcessRunner
 
         command = request.arguments.get("argv")
         if (not isinstance(command, (list, tuple)) or not command or
@@ -981,24 +1070,67 @@ def runtime_service(cfg):
                     "instance": entry["instance"],
                     "stderr": "exec runs in the Docker wp service; this instance is served by "
                               "Herd, so use sb wp or a host shell"}
-        from sandbox.services import BoundedProcessRunner
+        instance = entry["instance"]
+        # The argv runs under a shell that records its PID in the container,
+        # so a timeout or cancellation can stop the work inside the container;
+        # stopping the docker client alone leaves it running there.
+        pidfile = f"/tmp/sandbox-exec-{secrets.token_hex(12)}.pid"
+
+        class Cancellation:
+            state = None
+
+            def terminal_status(self):
+                return self.state
+
+        cancellation = Cancellation()
+        previous = None
+        if threading.current_thread() is threading.main_thread():
+            def cancel(_signum, _frame):
+                cancellation.state = "cancelled"
+            previous = signal.signal(signal.SIGTERM, cancel)
+
+        def forward(name, chunk):
+            stream = sys.stdout if name == "stdout" else sys.stderr
+            stream.buffer.write(chunk)
+            stream.buffer.flush()
+
         # compose() keeps its runtime checks (remote-only controller, Docker
-        # on PATH, development ranges); the bounded runner caps each stream
-        # while it is read and turns a timeout into a result with the output
-        # the child wrote before it was stopped.
-        result = core.compose("exec", "-T", "wp", *command,
-                              instance=entry["instance"], check=False, timeout=timeout,
-                              runner=BoundedProcessRunner().run)
-        data = {"ok": result.returncode == 0, "mutated": False,
-                "instance": entry["instance"], "service": "wp",
+        # on PATH, development ranges). The bounded runner caps each stream
+        # while it is read, keeps the docker client in this process group so
+        # a durable supervisor's stop reaches it, and returns a timeout as a
+        # result with the output written so far. ``stream`` forwards output
+        # as it arrives, for a durable parent that retains it.
+        runner = functools.partial(
+            BoundedProcessRunner().run, start_new_session=False, cancellation=cancellation,
+            on_output=forward if request.arguments.get("stream") else None)
+        try:
+            result = core.compose("exec", "-T", "wp", "sh", "-c", _EXEC_WRAPPER, "sandbox-exec",
+                                  pidfile, *command, instance=instance, check=False,
+                                  timeout=timeout, runner=runner)
+            reason = getattr(result, "termination_reason", None) or (
+                "cancelled" if cancellation.state else None)
+            stopped = None
+            if reason is not None:
+                stop = core.compose("exec", "-T", "wp", "sh", "-c", _EXEC_STOP, "sandbox-exec-stop",
+                                    pidfile, instance=instance, check=False, timeout=20,
+                                    runner=BoundedProcessRunner(max_output=4096).run)
+                stopped = getattr(stop, "returncode", 1) == 0
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
+        data = {"ok": result.returncode == 0 and reason is None, "mutated": False,
+                "instance": instance, "service": "wp",
                 "stdout": _bounded_exec_output(result.stdout),
                 "stderr": _bounded_exec_output(result.stderr),
-                "exit_code": result.returncode}
-        reason = getattr(result, "termination_reason", None)
+                "exit_code": 124 if reason == "timeout" else result.returncode,
+                "streamed": bool(request.arguments.get("stream"))}
         if reason is not None:
-            data["ok"] = False
             data["reason"] = {"code": "exec_timed_out" if reason == "timeout" else f"exec_{reason}",
                               **({"timeout_seconds": timeout} if reason == "timeout" else {})}
+            data["in_container_stopped"] = stopped
+            if not stopped:
+                data["stderr"] += ("\nsandbox: could not prove the command stopped inside the "
+                                   f"wp container of {instance}; inspect it before running again\n")
         for stream in ("stdout", "stderr"):
             if getattr(result, f"{stream}_truncated", False):
                 data[f"{stream}_truncated"] = True

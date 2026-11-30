@@ -68,6 +68,10 @@ _CHILD_CONTEXT_KEYS = {
     "source_identity": "SANDBOX_DURABLE_SOURCE_IDENTITY",
     "source_commit": "SANDBOX_DURABLE_SOURCE_COMMIT",
     "source_dirty_digest": "SANDBOX_DURABLE_SOURCE_DIRTY_DIGEST",
+    # The child's own deadline (epoch seconds), so a nested bounded runner can
+    # time out first and stop its work while this supervisor still retains
+    # output (``sb exec --in-instance``).
+    "deadline_at": "SANDBOX_DURABLE_DEADLINE_AT",
 }
 
 
@@ -195,7 +199,11 @@ def run_descriptor(path: str | Path) -> int:
             return _run_managed_native(descriptor, repository, output)
         stdin = _inherited_server_cli_stdin(descriptor, current)
         original_remaining = _server_cli_deadline_remaining(descriptor, current)
-        with _child_identity_context(descriptor.get("authoritative_context"), descriptor.get('environment')) as environment:
+        child_context = dict(descriptor.get("authoritative_context") or {})
+        if descriptor.get('environment') is None:
+            # Adapter-built environments (the server CLI) stay exactly as built.
+            child_context["deadline_at"] = f"{time.time() + int(descriptor['deadline_seconds']):.3f}"
+        with _child_identity_context(child_context, descriptor.get('environment')) as environment:
             command = subprocess.Popen(
                 descriptor["argv"], cwd=descriptor["cwd"],
                 env=environment, stdin=stdin,

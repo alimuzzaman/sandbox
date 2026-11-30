@@ -687,21 +687,39 @@ Installed-controller and production verification remain separate gates.
 
 `sb exec` requires a project descriptor (`sandbox.config.json`, `.yml`, or
 `.yaml`). A plain directory is refused before source transfer or instance
-creation; use `sb job-start` for host commands. Remote exec also refuses a
-descriptor the exact-tree deploy would not carry: one in the shared config home
-under `$SANDBOX_HOME/projects`, or one Git ignores. Commit it in the project root
-or `.config/sandbox` instead.
+creation; use `sb job-start` for host commands. Remote exec pushes the whole Git
+checkout and runs at its root, so it also refuses, before any transfer
+(`exec_descriptor_not_transferred`), a descriptor that push would not carry: one
+in the shared config home under `$SANDBOX_HOME/projects`, one Git ignores
+(checked on its own path, and on its target when it is a symlink), one inside a
+submodule, a project root below the checkout root, or a directory that is not a
+Git checkout with a commit. Keep a tracked descriptor in the checkout root or
+its `.config/sandbox`.
 
 WordPress projects using Docker run argv in the `wp` service (including PHP-FPM
-behind nginx). Compose projects use their declared public service. Each stream
-is capped at 1 MiB while it is read; a timeout returns exit 124 with reason
-`exec_timed_out` and the output written before it. Local durable jobs resolve
-one instance before submission and pass its root, name and label to the
-instance path; `--project-dir`, `--instance` and `--label` that name different
-records are refused (`exec_selector_conflict`). Attached local exec prints the
-retained stdout and stderr on their own streams and exits with the child's
-status; `--json` returns them as `output.stdout` and `output.stderr`. Remote jobs ensure the declared instance before execution. Managed-native
-projects keep their isolated path and receive the original argv.
+behind nginx), under a small `sh` wrapper that records the command's PID in the
+container. Each stream is capped at 1 MiB while it is read. On a timeout or a
+SIGTERM, Sandbox stops the docker client, then freezes and kills the recorded
+process tree (and its process group when it leads one) inside the container
+through `/proc`, and reports `in_container_stopped`; a timeout returns exit 124
+with reason `exec_timed_out` and the output written before it. A process that
+re-parented itself out of that tree (a double-forked daemon) is not found.
+Compose projects use their declared public service.
+
+Durable exec has one deadline: the supervisor exports it as
+`SANDBOX_DURABLE_DEADLINE_AT`, the instance path takes that deadline minus a
+grace period (3-20 s), and it forwards WordPress output as it arrives. A job
+that hits its deadline exits 124; a signal status N exits 128+N. Local durable
+jobs decide host or managed-native once: the job service checks that decision
+again when it writes the descriptor and refuses a change
+(`execution_runtime_changed`) before anything starts. Managed-native jobs
+receive the original argv; Docker-backed jobs re-enter the instance path with
+the one instance resolved before submission. `--instance`, `--label` and their
+`SANDBOX_INSTANCE`/`SANDBOX_LABEL` variables must name the same record as the
+project on every local path, or exec refuses with `exec_selector_conflict`.
+Attached local exec prints retained stdout and stderr on their own streams and
+exits with the child's status. Remote jobs ensure the declared instance before
+execution.
 
 Generic Compose `exec` success returns stdout bounded to 1 MiB; overflow keeps
 both edges around an explicit truncation marker. Failures retain stdout and

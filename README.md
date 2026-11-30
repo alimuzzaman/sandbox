@@ -704,16 +704,27 @@ copies the `wp` service from the stack's resolved Compose config (`wp` named
 explicitly, so a profiled service counts) into a generated file: no ports,
 container name, dependencies, health check or restart policy; argv[0] as
 entrypoint; labels `sandbox.job=<job id>` and `sandbox.job.binding=<nonce>`.
-The stack's networks and named volumes are attached as `external`, and a
-`service:` reference in `volumes_from` or `network_mode` becomes that
-container's ID, so the stack must have been brought up (`sb up`) once. Because
-the project is separate, the stack's `up --remove-orphans` never removes an
-exec container, and an exec create never removes the stack's orphans
-(`COMPOSE_REMOVE_ORPHANS` and other `COMPOSE_*` selectors are cleared for exec
-calls). The resolved config already escapes `$`; only argv is escaped, and the
-file is read back through `compose config` before anything is created, so a
-value Compose would interpolate differently is refused
-(`wordpress_exec_service_unavailable`). The file holds resolved environment,
+The stack's networks and named volumes are attached as `external`. A
+`service:` or `container:` entry in `volumes_from` becomes that container's
+mounts, listed one by one with their access mode (`:ro`, or a read-only source
+mount, stays read-only), and a `service:` `network_mode` becomes that
+container's ID. Each referenced container is looked up again right before the
+create and right before the start; if it changed, nothing more is started
+(`wordpress_exec_service_unavailable`). The stack must be up: before any create
+is recorded, Docker must list every external network and volume and every
+referenced container, or the job ends refused with `wordpress_exec_stack_not_up`
+and the `sb up` remedy, holding no lease. Because the project is separate, the
+stack's `up --remove-orphans` never removes an exec container, and an exec
+create never removes the stack's orphans: `COMPOSE_REMOVE_ORPHANS` and other
+`COMPOSE_*` selectors are cleared for exec calls, and they run with
+`--env-file /dev/null` so the project's `.env` cannot set them again. The
+stack's config is read on the recorded endpoint too. The resolved config
+already escapes `$`; only argv is escaped, and the file is read back through
+`compose config` before anything is created. The read-back is private: it is
+parsed and compared in memory without the redaction used for shown output, and
+a difference names only the field (entrypoint, command, environment, working
+directory, user, network mode, mounts with their access mode), never its value. A value Compose would interpolate
+differently is refused (`wordpress_exec_service_unavailable`). The file holds resolved environment,
 so it is deleted once the create call returns, and settlement deletes any left
 over.
 
@@ -723,9 +734,13 @@ records the container ID that Docker lists under the binding label, then runs
 streams: each is capped at 1 MiB and stdout and stderr stay apart. When the
 attached client returns while Docker still reports the container running, the
 attachment broke: the container is removed and the result is exit 125 with
-reason `exec_attach_failed`. Streams that ended without the container's status
-are reported with `output_incomplete` (reason `exec_output_incomplete`). Either
-way the job's output is recorded as `partial`, never as a plain success. The
+reason `exec_attach_failed` and `output_incomplete`; the same happens when
+`docker wait` returns no exit status. Output is complete only when both
+attached streams reached their end, Docker reports the container exited and
+`docker wait` returns its code; the exit codes of the attached client and
+`wait` are not compared. A stream that hit its 1 MiB cap is never complete
+either: the result carries `stdout_truncated` or `stderr_truncated`. In each of
+these cases the job's output is recorded as `partial`, never as complete. The
 container logs with `json-file`, `max-size=1m`, `max-file=1`, so Docker keeps
 at most about 1 MiB of it on disk. On a timeout, SIGTERM or SIGINT, Sandbox
 stops waiting, keeps the output written so far and removes the container. A
@@ -767,9 +782,12 @@ Docker is the source of truth for whether the job's container is gone:
   (`wordpress_exec_launch_refused` otherwise).
 - The job has one create. The child records `exec_create_sent` before sending
   it, in a transaction that fails once the launch is revoked;
-  `exec_create_spawned` with the Compose launcher's PID before Compose may run
-  (Compose waits on a pipe for that record); and the acknowledged container ID
-  (`exec_container_created`) before starting it.
+  `exec_create_spawned` with the Compose launcher's PID and process group
+  before Compose may run (Compose waits on a pipe for that record, and the
+  Compose plugin it starts stays in that group); and the acknowledged container
+  ID (`exec_container_created`) before starting it. The pipe is opened only
+  after the record is written and the deadline and cancellation are checked
+  again, so a slow registry write cannot start a create late.
 - A proof is recorded only by the supervisor or a reconciler, from the
   registry and Docker, never from the child's receipt. A check runs on the
   recorded daemon: its ID must answer at the recorded endpoint, on the
@@ -787,12 +805,18 @@ Docker is the source of truth for whether the job's container is gone:
     then removed. An unknown create whose container never appears is released
     only by an operator: `sb job-reconcile --job-id <id>
     --release-unknown-create --reason "..."` plans the release with its
-    evidence (the supervisor, child and Compose launcher are gone, the
-    recorded daemon answers, and no container carries the label), and
-    `--confirm --expected-plan <digest>` records it with the actor and reason.
-- Cleanup acts on the recorded daemon only, by container ID, and only on a
-  container whose binding label matches. A container that merely has the
-  job's name is never removed.
+    evidence, in this order: the supervisor, the child, the Compose launcher
+    and every process in the launcher's group are gone; only then a fresh
+    Docker listing on the recorded daemon shows no container with the label.
+    `--confirm --expected-plan <digest>` checks again in the same order and
+    records the release with the actor and reason. A create request the daemon
+    had already accepted can still be in flight after its client is gone, so
+    the release is the operator's judgement, not a proof.
+- Cleanup acts on the recorded daemon only, and removes only the recorded or
+  adopted container ID, after its binding label matches. With no ID recorded
+  nothing is removed. A container that merely has the job's name is never
+  removed, and when the label lists any container other than the recorded
+  one, the job stays fenced and the report names those IDs.
 - The registry refuses to end the job or free its lease until a proof for the
   current binding is recorded. The generic event writer refuses the reserved
   exec event kinds, so these records cannot be appended any other way. A proof
@@ -806,14 +830,26 @@ local or `--remote`, stops and points at `sb job-reconcile --job-id <id>`
 reported the same way. Status reads and service startup never call Docker;
 the global `sb job-reconcile` (and MCP `job_reconcile`) settles up to
 `--limit` supervisor-less jobs. Only jobs that reach Docker count toward the
-limit, and each records its Docker attempt before the first probe, so a job is
-retried at most once a minute (checked under the job's lock). `sb
+limit, and each records its Docker attempt right before the first probe, so a
+job is retried at most once a minute (checked under the job's lock). A job
+whose child is still alive with a create sent but not spawned is reported as
+`waiting`: it runs no probe, records no attempt and does not count. `sb
 job-reconcile --job-id <id>` plans the recovery of one job; `--confirm
 --expected-plan <digest>` removes the container, proves it gone, ends the job
 `interrupted` (`exec_container_reconciled`) and frees the lease. If the proof
 still fails, the fence stays. A command stopped at the deadline ends
 `timed_out` (CLI exit 124); an argv that itself exits 124 ends `failed` with
 exit 124.
+
+Known limits of WordPress exec:
+
+- The socket is checked by device, inode and change time and by `docker
+  info` right before each call, but a socket replaced between that check and
+  the call's own connect is not detected. The check after the call narrows
+  this window; it cannot close it.
+- The operator release records an actor taken from the environment (user and
+  host). On a shared account it cannot tell which person ran it; the reason
+  text is the only record of that.
 
 Before staging a remote WordPress exec, the controller asks the remote's
 installed `sb` for `job.wordpress-exec.v1` through the job transport. It gives

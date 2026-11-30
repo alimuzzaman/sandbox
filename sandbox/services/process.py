@@ -122,7 +122,8 @@ class BoundedProcessRunner:
 
     def __init__(self, *, max_output: int = 1_048_576,
                  secret_values: Sequence[str] = (),
-                 terminate_on_output_limit: bool = False) -> None:
+                 terminate_on_output_limit: bool = False, redact: bool = True) -> None:
+        """``redact=False`` is only for output parsed in memory and never shown."""
         if isinstance(max_output, bool) or not isinstance(max_output, int) or max_output < 0:
             raise ValueError("max_output must be a non-negative integer")
         if not all(isinstance(value, str) for value in secret_values):
@@ -132,6 +133,9 @@ class BoundedProcessRunner:
         self.max_output = max_output
         self._secrets = tuple(value for value in secret_values if value)
         self.terminate_on_output_limit = terminate_on_output_limit
+        if not isinstance(redact, bool):
+            raise ValueError("redact must be boolean")
+        self._redact_output = redact
 
     def _redact_structure(self, value):
         """Redact every string inside a parsed payload, leaving syntax intact."""
@@ -150,6 +154,8 @@ class BoundedProcessRunner:
     def _redact_json(self, value: str) -> str:
         """Redact a JSON stream structurally so redaction cannot break it.
 
+        Without redaction the stream is only re-bounded.
+
         Text redaction rewrites secret-shaped assignments without regard for
         the quoting around them, which consumes a closing quote and leaves the
         payload unparseable. Parsing first keeps the document well formed while
@@ -157,6 +163,8 @@ class BoundedProcessRunner:
         payload that is not usable JSON falls back to text redaction, so this
         never widens what a caller can see.
         """
+        if not self._redact_output:
+            return self._redact(value)
         try:
             parsed = json.loads(value)
             # Keep the serialized form within the caller's byte budget when
@@ -175,7 +183,7 @@ class BoundedProcessRunner:
 
     def _redact(self, value: str) -> str:
         """Redact and re-bound one stream without losing its retained tail."""
-        redacted = redact_text(value, exact_values=self._secrets)
+        redacted = redact_text(value, exact_values=self._secrets) if self._redact_output else value
         encoded = redacted.encode("utf-8", errors="replace")
         if len(encoded) <= self.max_output:
             return redacted
@@ -312,7 +320,8 @@ class BoundedProcessRunner:
             except BaseException:
                 with contextlib.suppress(OSError):
                     process.kill()
-                process.wait()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=self._TERMINATION_GRACE * 10)
                 process.stdout.close()
                 process.stderr.close()
                 raise

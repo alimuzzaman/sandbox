@@ -383,7 +383,11 @@ def configure_reconcile_parser(parser) -> None:
     parser.add_argument("--expected-plan", help="sha256 plan binding required with --confirm")
     parser.add_argument("--release-unknown-create", action="store_true",
                         help="with --job-id: release a WordPress exec job whose container create "
-                             "has an unknown outcome, on recorded evidence (needs --reason)")
+                             "has an unknown outcome, on recorded evidence (needs --reason). "
+                             "It needs the job's processes and the launcher's process group "
+                             "gone, then a fresh Docker listing with no labelled container. "
+                             "A create request the daemon already accepted can still be in "
+                             "flight, so releasing is the operator's judgement")
     parser.add_argument("--reason", help="why the operator releases the unknown create")
     parser.add_argument("--remote",
                         help="reconcile durable jobs on a provisioned remote controller")

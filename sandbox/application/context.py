@@ -1031,11 +1031,24 @@ def runtime_service(cfg):
             return refused("wordpress_exec_launch_refused",
                            "the recorded Docker engine no longer answers at its recorded socket")
         try:
-            definition = core.exec_service_definition(
+            definition, references = core.exec_service_definition(
                 instance, binding, job_id=job_id, project=project, argv=list(command))
+        except core.ExecStackNotUp as exc:
+            return refused("wordpress_exec_stack_not_up",
+                           f"{exc}; bring the stack up with `sb up` and run exec again")
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return refused("wordpress_exec_service_unavailable",
                            f"the wp service cannot be copied for a one-off container: {exc}")
+        # Before any create is recorded: a stack that is not up refuses
+        # cleanly and the job releases, instead of a create that may have
+        # failed anywhere.
+        try:
+            missing = core.exec_prerequisites(binding, definition)
+        except RuntimeError as exc:
+            return refused("wordpress_exec_launch_refused", str(exc))
+        if missing is not None:
+            return refused("wordpress_exec_stack_not_up",
+                           f"{missing}; bring the stack up with `sb up` and run exec again")
         override = Path(receipt).parent / exec_cessation.OVERRIDE_NAME
 
         class Cancellation:
@@ -1070,7 +1083,8 @@ def runtime_service(cfg):
             descriptor = os.open(override, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(descriptor, "w") as handle:
                 json.dump(definition, handle)
-            problem = core.exec_definition_round_trips(binding, instance, override, definition)
+            problem = (core.exec_definition_round_trips(binding, instance, override, definition)
+                       or core.exec_references_unchanged(binding, references))
             if problem is None:
                 # Create only, in the job's own Compose project. Compose starts
                 # after its launcher's PID is recorded, so a create that was
@@ -1088,13 +1102,19 @@ def runtime_service(cfg):
                 if owned and len(owned) == 1 and exec_cessation.record_created(
                         registry, job_id, nonce, owned[0]):
                     container = owned[0]
+                    # The stack containers the copy references must still be
+                    # the ones it was created against.
+                    problem = core.exec_references_unchanged(binding, references)
+                if container is not None and problem is None:
                     started = core.exec_docker(binding, "start", "-a", container, socket=socket,
                                                timeout=max(1.0, end - time.monotonic()),
                                                cancellation=cancellation, max_output=1_048_576)
                     reason = getattr(started, "termination_reason", None)
                     if started is not None and reason is None:
                         # The attached client returns when the container exits
-                        # or when the attachment breaks; only Docker can tell.
+                        # or when the attachment breaks: both streams reached
+                        # EOF (no termination reason), and Docker must report
+                        # the container exited. The exit codes decide nothing.
                         running = core.exec_docker(binding, "inspect", "--format",
                                                    "{{.State.Running}}", container, socket=socket)
                         attach_ok = (running is not None and running.returncode == 0
@@ -1106,7 +1126,7 @@ def runtime_service(cfg):
                                     and waited.termination_reason is None
                                     and waited.stdout.strip().isdigit()):
                                 exit_code = int(waited.stdout.strip())
-                            attach_ok = exit_code is not None and started.returncode == exit_code
+                            attach_ok = exit_code is not None
         finally:
             with contextlib.suppress(OSError):
                 override.unlink()
@@ -1117,10 +1137,13 @@ def runtime_service(cfg):
             reason = reason or ("cancelled" if cancellation.state else None)
             outcome = ("deadline_exceeded" if reason == "timeout" else
                        "cancelled" if reason is not None else "completed")
+            # Capped streams are never the command's whole output.
+            capped = bool(getattr(started, "stdout_truncated", False)
+                          or getattr(started, "stderr_truncated", False))
             exec_cessation.write_receipt(receipt, {
                 "state": "finished", "outcome": outcome, "exit_code": exit_code,
                 "attach_exit": getattr(started, "returncode", None), "attach_ok": attach_ok,
-                "output_complete": bool(attach_ok)})
+                "output_capped": capped, "output_complete": bool(attach_ok) and not capped})
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
         source = started if started is not None else created
@@ -1147,13 +1170,8 @@ def runtime_service(cfg):
             data["output_incomplete"] = True
             data["reason"] = {"code": "exec_attach_failed",
                               "detail": "the attachment ended and Docker did not report the "
-                                        "container as exited"}
+                                        "container's exit status"}
             data["stderr"] += "\nsandbox: lost the container's output; it was stopped and removed\n"
-        elif not attach_ok:
-            data["output_incomplete"] = True
-            data["reason"] = {"code": "exec_output_incomplete",
-                              "detail": "the attached streams ended without the container's status"}
-            data["stderr"] += "\nsandbox: the command's output may be incomplete\n"
         if container is not None and not removed:
             data["reason"] = {"code": "exec_container_unverified", "container": container,
                               "detail": (cleanup or {}).get("detail")}

@@ -561,6 +561,38 @@ def _act_binary() -> str | None:
     return shutil.which("act")
 
 
+# act's own list of daemon sockets (pkg/container/docker_socket.go), in act's
+# order, without the Windows pipe.
+_ACT_SOCKETS = ("/var/run/docker.sock", "/run/podman/podman.sock",
+                "$HOME/.colima/docker.sock", "$XDG_RUNTIME_DIR/docker.sock",
+                "$XDG_RUNTIME_DIR/podman/podman.sock", "$HOME/.docker/run/docker.sock")
+
+
+def _act_env(home: str, base: dict | None = None) -> dict:
+    """act's environment, with HOME set to ``home``, an empty folder.
+
+    act reads flags from ``$HOME/.actrc``, and when the secret file has no
+    GITHUB_TOKEN it asks ``gh auth token``, which reads gh's config under
+    HOME. Neither belongs to the run. The real HOME still decides what act
+    would have found there and is not a credential: the Docker socket (passed
+    as DOCKER_HOST, the first one in act's own order) and act's cache of
+    actions (XDG_CACHE_HOME). A caller's own DOCKER_HOST, XDG_CACHE_HOME and
+    XDG_CONFIG_HOME are kept."""
+    env = dict(os.environ if base is None else base)
+    real = env.get("HOME") or os.path.expanduser("~")
+    env.setdefault("XDG_CACHE_HOME", os.path.join(real, ".cache"))
+    if "DOCKER_HOST" not in env:
+        for p in _ACT_SOCKETS:
+            if "$XDG_RUNTIME_DIR" in p and not env.get("XDG_RUNTIME_DIR"):
+                continue
+            path = p.replace("$HOME", real).replace("$XDG_RUNTIME_DIR", env.get("XDG_RUNTIME_DIR", ""))
+            if os.path.lexists(path):
+                env["DOCKER_HOST"] = "unix://" + path
+                break
+    env["HOME"] = home
+    return env
+
+
 _CONTAINER_LIMITS = {
     # key: (value pattern, docker options it becomes)
     "memory": (r"[1-9][0-9]{0,5}[kmg]", lambda v: [f"--memory={v}", f"--memory-swap={v}"]),
@@ -700,14 +732,17 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
     # durable lifecycle, but the short act execution itself must serialize to
     # prevent one cell's cleanup from removing another cell's runner container.
     sc = _core()
+    home = tempfile.mkdtemp(prefix="sandbox-act-home-")
     try:
         with sc.project_lock(RUNTIME_DIR / ".ci-act"):
             res = subprocess.run(cmd, capture_output=True, text=True,
-                                 cwd=str(root), timeout=timeout)
+                                 cwd=str(root), timeout=timeout, env=_act_env(home))
     except subprocess.TimeoutExpired as exc:
         return {"status": "failed", "error": f"timed out after {timeout}s",
                 "cmd": " ".join(cmd),
                 "output": _output_tail(exc.stdout, exc.stderr, output_limit)}
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
     return {
         "status": "passed" if res.returncode == 0 else "failed",
         "exit_code": res.returncode,
@@ -1174,6 +1209,9 @@ def cmd_ci(cfg, args) -> None:
                 f"empty value. Use `./sb ci run ... --list-secrets` to see "
                 f"what's needed.")
         resolved_secrets[name] = val
+    # Without a GITHUB_TOKEN key act asks `gh auth token` for one, and the job
+    # would get whatever gh account this host has. An empty key stops that.
+    resolved_secrets.setdefault("GITHUB_TOKEN", "")
 
     # Safety gate: neutralize deploy-class steps into no-op stubs (unless
     # --allow-deploy) in a PATCHED COPY of the workflow — act never sees the

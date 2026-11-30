@@ -962,6 +962,29 @@ def runtime_service(cfg):
             "observation": {"source": "registry", "freshness": "snapshot"},
         }
 
+    def wordpress_exec(request: OperationRequest):
+        from sandbox.runtimes.compose import _bounded_exec_output
+
+        command = request.arguments.get("argv")
+        if (not isinstance(command, (list, tuple)) or not command or
+                any(not isinstance(item, str) or not item or "\x00" in item for item in command)):
+            raise ValueError("exec requires a non-empty argv list without NUL bytes")
+        entry = sc.registry_get(request.project_root, label=request.label)
+        if not isinstance(entry, dict) or not entry.get("instance"):
+            return {"ok": False, "mutated": False, "exit_code": 126,
+                    "stderr": "no provisioned instance exists; run sb ensure first"}
+        timeout = request.arguments.get("timeout", 900)
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+            raise ValueError("exec timeout must be a positive integer")
+        result = core.compose("exec", "-T", "wp", *command,
+                              instance=entry["instance"], check=False, capture=True,
+                              timeout=timeout)
+        return {"ok": result.returncode == 0, "mutated": False,
+                "instance": entry["instance"], "service": "wp",
+                "stdout": _bounded_exec_output(result.stdout),
+                "stderr": _bounded_exec_output(result.stderr),
+                "exit_code": result.returncode}
+
     def _wordpress_power(request: OperationRequest, operation: str):
         """Start/stop an existing Docker WordPress stack without reconciling it.
 
@@ -1037,7 +1060,7 @@ def runtime_service(cfg):
         "compose.remote-deploy",
     })
     adapters = builtin_adapter_registry(
-        {"ensure": ensure, "apply": apply, "status": status,
+        {"ensure": ensure, "apply": apply, "status": status, "exec": wordpress_exec,
          "resume": lambda request: _wordpress_power(request, "resume"),
          "suspend": lambda request: _wordpress_power(request, "suspend")}, compose=compose,
     )

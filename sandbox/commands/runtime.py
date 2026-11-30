@@ -41,6 +41,8 @@ _GUIDES = {
          "Inspect the declared runtime after init/ensure; unregistered projects get a bootstrap hint."),
         ("wp", "./sb wp [--remote <name>] --timeout 60 -- <wp-cli args...>",
          "Run bounded WP-CLI locally or against an existing deployed remote instance; use --async for long work."),
+        ("exec", "./sb exec [--local|--remote <name>] --timeout <seconds> -- <argv...>",
+         "Run argv in the WordPress wp service; use --detach with --request-id for a durable job."),
         ("test", "./sb test [--local] --timeout <seconds>",
          "Run the configured test mode with a configured remote by default."),
         ("jobs", "./sb job-status <job-id> && ./sb job-output <job-id>",
@@ -102,7 +104,7 @@ def _public_command_catalog(invocation: str) -> list[dict[str, str]]:
 
 
 def configure_exec_parser(parser) -> None:
-    parser.description = "Run an argv list in a generic Compose public service."
+    parser.description = "Run argv in the WordPress wp service or declared Compose public service."
     parser.add_argument("--project-dir", default=None,
                         help="project directory whose registered instance should run (default: current directory)")
     parser.add_argument("command", nargs="...", help="argv after --; shell text is not inferred")
@@ -444,7 +446,7 @@ def _repair_workspace_ownership(cfg, args, project_dir: str) -> None:
 
 
 def cmd_exec(cfg, args) -> None:
-    """Execute explicit argv in a generic Compose service without MCP."""
+    """Execute explicit argv in a declared project instance without MCP."""
     project_dir = getattr(args, "project_dir", None) or str(Path.cwd())
     if getattr(args, "repair_workspace_ownership", False):
         _repair_workspace_ownership(cfg, args, project_dir)
@@ -509,12 +511,28 @@ def cmd_exec(cfg, args) -> None:
                 die(f"{exc.code}: {exc}")
         if target.kind == "remote":
             _require_matching_remote_instance(args, target)
+        from sandbox.config.descriptors import primary_config
+        if primary_config(target.project_root) is None:
+            die("exec requires a declared Sandbox project (sandbox.config.json/yml/yaml); "
+                "use sb job-start --project-dir DIR -- <argv> for a host command")
         policy = _resolved_execution_policy(target, args)
         output_profile = _resolved_output_profile(target, args.output_profile)
         source = _source_identity(target.project_root)
+        payload = tuple(command)
+        if target.kind == "local":
+            # The durable supervisor runs on the host. Re-enter the instance
+            # path so user argv runs in the selected container.
+            payload = (str(Path(__file__).resolve().parents[2] / "sb"), "exec",
+                       "--local", "--in-instance", "--project-dir", target.project_root,
+                       "--timeout", str(policy.deadline_seconds))
+            if getattr(args, "instance", None):
+                payload += ("--instance", args.instance)
+            if getattr(args, "label", None):
+                payload += ("--label", args.label)
+            payload += ("--", *command)
         submission = JobSubmission("runtime-exec" if target.kind == "remote" else "exec", target.project_root,
             _resolved_project_identity(target), target.kind,
-            target.workspace_label, tuple(command), policy.deadline_seconds, source,
+            target.workspace_label, payload, policy.deadline_seconds, source,
             remote_name=target.remote_name, output_profile=output_profile,
             output_profile_definition=(getattr(target, "runtime_policy", {}).get("outputProfiles", {})
                                        .get(output_profile)),

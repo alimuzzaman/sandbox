@@ -889,6 +889,7 @@ class RoundFiveTests(unittest.TestCase):
             with self.subTest(case=name), \
                     patch("sandbox.application.context.durable_job_dependencies",
                           return_value={"target_service": service}), \
+                    patch("sandbox.config.descriptors.primary_config", return_value="sandbox.config.json"), \
                     patch.object(runtime, "_require_matching_remote_instance"), \
                     patch.object(jobs_runtime, "_resolved_execution_policy", return_value=policy), \
                     patch.object(jobs_runtime, "_resolved_output_profile", return_value="default"), \

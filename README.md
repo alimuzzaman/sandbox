@@ -685,6 +685,15 @@ memory. Changed, unsupported, or oversized captures remain partial. The
 capability and producer wiring passed isolated supported CLI/MCP exercises.
 Installed-controller and production verification remain separate gates.
 
+`sb exec` requires a project descriptor (`sandbox.config.json`, `.yml`, or
+`.yaml`, including supported nested/shared config homes). A plain directory is
+refused before source transfer or instance creation; use `sb job-start` for host
+commands. WordPress projects using Docker run argv in the `wp` service (including
+PHP-FPM behind nginx). Compose projects use their declared public service.
+Local durable jobs re-enter the instance path; remote jobs ensure the declared
+instance before execution. `--detach` changes how results are collected.
+Managed-native projects retain their isolated execution path.
+
 Generic Compose `exec` success returns stdout bounded to 1 MiB; overflow keeps
 both edges around an explicit truncation marker. Failures retain stdout and
 stderr independently, each bounded to the 1 MiB process-runner limit; when a
@@ -880,7 +889,7 @@ Use the same runtime operations without an MCP client:
 ./sb skill show sandbox-cli       # CLI-first operating skill
 ./sb ensure                       # start/reconcile local instance
 ./sb ensure --json --reveal-login # ...and emit a usable admin autologin URL
-./sb exec -- sh -lc 'npm test'    # generic Compose projects only
+./sb exec -- sh -lc 'npm test'    # WordPress wp service or Compose public service
 ./sb exec --project-dir <dir> -- sh -lc 'npm test'  # select project from any cwd
 ./sb deploy --remote <name> --ensure --expose
 ./sb wp --remote <name> --project-dir . --timeout 60 -- plugin list

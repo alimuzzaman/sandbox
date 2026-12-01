@@ -70,13 +70,15 @@ _CHILD_CONTEXT_KEYS = {
     "source_commit": "SANDBOX_DURABLE_SOURCE_COMMIT",
     "source_dirty_digest": "SANDBOX_DURABLE_SOURCE_DIRTY_DIGEST",
     # WordPress exec jobs only (exec_reaper.BOUND_KINDS): the job's deadline
-    # in epoch seconds, the receipt the command's outcome is reported in, and
-    # the registry label its container carries.
+    # in epoch seconds, the receipt the command's outcome is reported in, the
+    # registry ID its container carries as a label, and the registry's path
+    # (read once before the command starts, for the job's lifecycle).
     "deadline_at": "SANDBOX_DURABLE_DEADLINE_AT",
     "exec_receipt": "SANDBOX_DURABLE_EXEC_RECEIPT",
-    "exec_scope": "SANDBOX_DURABLE_EXEC_SCOPE",
+    "exec_registry_id": "SANDBOX_DURABLE_EXEC_REGISTRY_ID",
+    "exec_registry": "SANDBOX_DURABLE_EXEC_REGISTRY",
 }
-_EXEC_CONTEXT = ("deadline_at", "exec_receipt", "exec_scope")
+_EXEC_CONTEXT = ("deadline_at", "exec_receipt", "exec_registry_id", "exec_registry")
 
 
 @contextmanager
@@ -210,15 +212,19 @@ def run_descriptor(path: str | Path) -> int:
             child_context.pop(field, None)
         if (child_context.get("execution_kind") in exec_reaper.BOUND_KINDS
                 and descriptor.get('environment') is None):
-            # The child names its one-off container after this job and this
-            # registry; whatever earlier exec jobs left behind is swept first.
+            # The child labels its one-off container with this job and this
+            # registry's ID; whatever earlier exec jobs left behind is swept first.
             exec_job = True
+            try:
+                child_context["exec_registry_id"] = exec_reaper.registry_id(repository)
+            except Exception:  # noqa: BLE001 - without it the child refuses to launch
+                pass
+            child_context["exec_registry"] = str(repository.path)
             exec_reaper.sweep_quietly(repository)
             exec_receipt = storage.job_dir(job_id) / exec_reaper.RECEIPT_NAME
             exec_reaper.write_receipt(exec_receipt, {"state": "reserved"})
             child_context["deadline_at"] = f"{time.time() + int(descriptor['deadline_seconds']):.3f}"
             child_context["exec_receipt"] = str(exec_receipt)
-            child_context["exec_scope"] = exec_reaper.registry_scope(descriptor["registry_path"])
         with _child_identity_context(child_context, descriptor.get('environment')) as environment:
             command = subprocess.Popen(
                 descriptor["argv"], cwd=descriptor["cwd"],
@@ -396,7 +402,10 @@ def run_descriptor(path: str | Path) -> int:
                 return_code = 124
 
         if timed_out:
-            terminal_exit_code = 124 if (return_code is None or return_code == 0) else return_code
+            # A timed-out WordPress exec always records 124, whatever signal
+            # ended its child, as the job's own result says.
+            terminal_exit_code = 124 if (exec_job or return_code is None or return_code == 0) \
+                else return_code
             repository.transition(job_id, Lifecycle.TIMED_OUT, exit_code=terminal_exit_code,
                 termination_reason="deadline_exceeded", output_completeness=output_completeness,
                 integrity_sha256=integrity, result_json=cessation)

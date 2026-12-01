@@ -914,7 +914,8 @@ def cmd_exec(cfg, args) -> None:
                 owner = _local_exec_owner(args, target.project_root)
                 payload = _in_instance_payload(owner, command, policy.deadline_seconds)
         # A WordPress exec job is its own kind: only its supervisor exports the
-        # deadline and container receipt, and keeps the lease on that receipt.
+        # deadline, the outcome receipt and the registry ID its container is
+        # labelled with, and sweeps exec containers when the job starts and ends.
         kind = ("wordpress-exec" if wordpress else
                 "runtime-exec" if target.kind == "remote" else "exec")
         submission = JobSubmission(kind, target.project_root,
@@ -998,7 +999,8 @@ def cmd_exec(cfg, args) -> None:
                             print(f"{name} continues; resume with `sb job-output "
                                   f"{accepted['job_id']} --stream {name} --cursor {cursor}`",
                                   file=sys.stderr)
-                if state["lifecycle"] != "succeeded":
+                # The shell exit follows the same rule as the JSON ``ok``.
+                if not _job_ok(state):
                     if not args.json:
                         print(f"job {accepted['job_id']} {state['lifecycle']} "
                               f"(exit={state.get('exit_code')})", file=sys.stderr)

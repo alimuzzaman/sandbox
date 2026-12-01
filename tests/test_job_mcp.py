@@ -397,11 +397,14 @@ class JobMcpTests(unittest.TestCase):
                                                                    "released_leases": []})
         with patch.object(jobs, "_job_service", service), \
                 patch.object(exec_reaper, "sweep", return_value={
-                    "removed": ["d" * 64], "kept": 0, "error": None}) as sweep:
+                    "removed": ["d" * 64], "failed": [{"id": "e" * 64, "error": "busy"}],
+                    "kept": 0, "ignored": 0, "error": "1 container(s) were not removed"}) as sweep:
             result = jobs.job_reconcile(limit=7)
         sweep.assert_called_once_with(service.repository)
         self.assertEqual(result["interrupted"], ["a" * 32])
         self.assertEqual(result["exec_containers_removed"], ["d" * 64])
+        self.assertEqual(result["exec_sweep_failures"], [{"id": "e" * 64, "error": "busy"}])
+        self.assertEqual(result["exec_sweep_error"], "1 container(s) were not removed")
 
     def _wordpress_instance_exec(self, target, **kwargs):
         import sandbox.commands.runtime as exec_runtime

@@ -1092,6 +1092,11 @@ class RemoteJobTransport:
             # ensures the deployed instance and performs the explicit argv
             # execution in its declared public service.
             sb = self.remote_sb_path(remote)
+            # The workspace's default instance, named the same way on every
+            # step: its root and label, never an ambient SANDBOX_INSTANCE or
+            # SANDBOX_LABEL. The remote admission locks the same pair
+            # (exec_reaper.row_lock_key: the job's project root, default label).
+            unselected = ["env", "-u", "SANDBOX_INSTANCE", "-u", "SANDBOX_LABEL"]
             controller = " && ".join((
                 f"cd {shlex.quote(workspace_path)}",
                 # The deployed project can itself be remote-first.  This
@@ -1099,13 +1104,15 @@ class RemoteJobTransport:
                 # must explicitly select the co-located runtime rather than
                 # recursively submit another remote job from inside the
                 # durable job supervisor.
-                shlex.join([sb, "ensure", "--local", "--json"]),
+                shlex.join([*unselected, sb, "ensure", "--local", "--json",
+                            "--project-dir", workspace_path]),
                 # This controller already runs on the selected VPS. Explicitly
                 # select that host's local runtime so a remote-first project
                 # policy cannot recursively submit to the same named remote.
                 with_ownership_repair(
-                    shlex.join([sb, "exec", "--local", "--in-instance", "--timeout",
-                                str(submission.deadline_seconds), "--", *argv]),
+                    shlex.join([*unselected, sb, "exec", "--local", "--in-instance",
+                                "--project-dir", workspace_path, "--label", "default",
+                                "--timeout", str(submission.deadline_seconds), "--", *argv]),
                     sb, workspace_path),
             ))
             argv = ["sh", "-lc", controller]

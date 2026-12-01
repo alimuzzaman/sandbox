@@ -885,8 +885,13 @@ class RemoteJobTransportTests(unittest.TestCase):
         transport.submit(JobSubmission("runtime-exec", "/p", "p", "remote", "workspace", ("npm", "test"), 60,
             SourceIdentity("ignored"), remote_name="r"))
         controller = calls[-1]
-        self.assertIn("/srv/sandbox/sb-src/sb ensure --local --json", controller)
-        self.assertIn("/srv/sandbox/sb-src/sb exec --local --in-instance --timeout 60 -- npm test", controller)
+        self.assertIn("env -u SANDBOX_INSTANCE -u SANDBOX_LABEL /srv/sandbox/sb-src/sb ensure "
+                      "--local --json --project-dir ", controller)
+        # The inner exec names the workspace's default instance by root and
+        # label, the pair the remote admission locks, never an ambient selector.
+        self.assertIn("env -u SANDBOX_INSTANCE -u SANDBOX_LABEL /srv/sandbox/sb-src/sb exec "
+                      "--local --in-instance --project-dir ", controller)
+        self.assertIn(" --label default --timeout 60 -- npm test", controller)
 
     def test_remote_job_commands_repair_workspace_ownership_and_keep_exit_status(self):
         for kind, argv in (("runtime-exec", ("npm", "test")),

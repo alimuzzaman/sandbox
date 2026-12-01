@@ -703,24 +703,34 @@ service, in a Compose project of its own, `sandbox-exec-<job id>`. Sandbox
 copies the `wp` service from the stack's resolved Compose config (`wp` named
 explicitly, so a profiled service counts) into a generated file: no ports,
 container name, dependencies, health check or restart policy; argv[0] as
-entrypoint; and three labels: `sandbox.job=<job id>`,
-`sandbox.job.binding=<nonce>` (one random value per launch) and
-`sandbox.job.registry=<registry>` (a digest of the job registry's path). The
+entrypoint; and four labels: `sandbox.job=<job id>`,
+`sandbox.job.binding=<nonce>` (one random value per launch),
+`sandbox.job.kind=wordpress-exec` and `sandbox.job.registry=<registry id>` (a
+random ID stored once in the job registry's own database, so a registry
+recreated at the same path gets a new one). The
 stack's networks and named volumes are attached as `external`. A `wp` service
 that uses `volumes_from` or a `service:`/`container:` network mode is refused
 with `wordpress_exec_unsupported_service_shape`, naming the field: Docker
 resolves those against other containers, which a one-off copy cannot
 reproduce, and no stack Sandbox generates uses them. The stack must be up:
-Docker must list every external network and volume before anything is
-created, or the job ends refused with `wordpress_exec_stack_not_up` and the
-`sb up` remedy. Only Docker's own "no such"/"not found" answer counts as
+Docker must list every external network and volume, and the stack's own `wp`
+container (found by its Compose project and service labels, one-off
+containers excluded) must be running, before anything is created and again
+right before the command starts. Otherwise the job ends refused with
+`wordpress_exec_stack_not_up` and the `sb up` remedy, and a container already
+created is removed. Only Docker's own "no such"/"not found" answer counts as
 absent; any other probe failure is an engine failure
 (`wordpress_exec_launch_refused`). Because the project is separate, the
 stack's `up --remove-orphans` never removes an exec container, and an exec
 create never removes the stack's orphans: `COMPOSE_REMOVE_ORPHANS` and other
 `COMPOSE_*` selectors are cleared for exec calls, and they run with
-`--env-file /dev/null` so the project's `.env` cannot set them again. The
-engine is the one the Docker CLI selects, as for the stack itself. The
+`--env-file /dev/null` so the project's `.env` cannot set them again. Each
+launch resolves its engine once: `DOCKER_HOST` when set, else the endpoint
+of the Docker CLI's current context. Every Docker and Compose call of that
+launch (preflight, create, the nonce lookup, start, inspect and removal) gets
+it as `DOCKER_HOST` with `DOCKER_CONTEXT` unset, so a context switch during
+the launch cannot move a step to another engine. A context with TLS material
+is pinned by name (`DOCKER_CONTEXT`) instead. The
 resolved config already escapes `$`; only argv is escaped, and the file is
 read back through `compose config` before anything is created. The read-back
 is private: it is parsed and compared in memory without the redaction used
@@ -729,7 +739,8 @@ environment, working directory, user, network mode, mounts with their access
 mode), never its value. A value Compose would interpolate differently is
 refused (`wordpress_exec_service_unavailable`). The command's timeout is one
 budget that starts before this preflight: every Docker probe, the range lock
-wait, the range allocation and the Compose calls get what is left, with no
+wait, the range preparation (its config read and allocation) and the Compose
+calls get what is left, with no
 minimum, and a step that runs out ends the job `timed_out` before anything is
 created. The file holds resolved environment, so it is deleted when the
 command ends, or by the supervisor when the job ends if the child was killed
@@ -737,7 +748,14 @@ first.
 
 Sandbox creates the container with `docker compose up --no-start --no-deps`,
 finds its ID by the nonce label, then runs `docker start -a` and `docker wait`
-on that ID, so Docker, not the attach client, reports the exit status. Output
+on that ID, so Docker, not the attach client, reports the exit status. Right
+before `docker start`, the child reads the job's lifecycle once from the
+registry: a job that is no longer `running` (cancelled, or ended while the
+container was created) never starts the command; its container is removed by
+nonce and the result is exit 130 with reason `exec_cancelled` or
+`exec_interrupted`, naming the lifecycle it saw. A start client that times out
+or is cancelled leaves the container to the same removal by nonce (`rm -f`
+stops it first) and reports the timeout or cancel. Output
 comes from the attached streams: each is capped at 1 MiB and stdout and
 stderr stay apart. When the attached client returns while Docker still
 reports the container running, the attachment broke: the result is exit 125
@@ -760,7 +778,8 @@ container logs with `json-file`, `max-size=1m`, `max-file=1`, so Docker keeps
 at most about 1 MiB of it on disk. On a timeout, SIGTERM or SIGINT, Sandbox
 stops waiting and keeps the output written so far. A timeout returns exit 124
 with reason `exec_timed_out`; a command stopped at the deadline ends the job
-`timed_out` (CLI exit 124), while an argv that itself exits 124 ends `failed`
+`timed_out` with exit code 124 in its durable row (CLI exit 124), whatever
+signal ended the child, while an argv that itself exits 124 ends `failed`
 with exit 124. Herd instances have no container and are refused. Compose
 projects use their declared public service.
 
@@ -771,7 +790,11 @@ WordPress exec always runs as a durable job of its own kind,
 anywhere else (`wordpress_exec_requires_job`), including a `runtime-exec` job
 from a controller older than this. The command gets the job deadline minus a
 20 s cleanup reserve. With `--json`, the top-level `ok` is true only when the
-job succeeded with exit code 0; local and remote exec use the same rule. The
+job succeeded with exit code 0; local and remote exec use the same rule, and
+so does the shell exit status without `--json`. A remote job's wrapper names
+the staged workspace's default instance explicitly (`--project-dir` and
+`--label default`, with `SANDBOX_INSTANCE` and `SANDBOX_LABEL` unset), the
+same pair its admission locks. The
 workspace label stays the lease key. Admission on the execution host also
 takes a per-instance lock (`wp-exec-<hash>` of the project root and instance
 label), so two exec jobs of one instance queue behind each other whatever
@@ -782,20 +805,33 @@ Cleanup is by label. When the command ends (success, failure, timeout or
 cancel), the job removes every container carrying its launch's nonce, then
 finishes normally and frees its lease; it never waits on Docker to prove
 anything. Whatever survives that (a crashed or killed child, a create that
-lands after the job ended) is removed by the sweep: every container labelled
-for this registry whose job is no longer running, or is unknown to the
-registry, and that is older than 60 seconds. The sweep runs when an exec
-job's supervisor starts and when it ends (its own job's containers are then
-removed at any age), in `sb job-reconcile` and MCP `job_reconcile` (the
-result lists `exec_containers_removed`), and at most once a minute when a
-controller starts on a host that has run exec jobs. It never removes a
-container by name, never touches a running job's container, and never
-touches containers labelled for another registry. `sb job-cancel` works as
-for any job: it marks the job cancelling and signals its process group.
+lands after the job ended, a removal that failed) is left to the sweep. A
+sweep considers only containers that carry this registry's whole label set
+(job, nonce, kind and registry ID) and whose Compose project and service
+labels are the job's own (`sandbox-exec-<job id>`, `exec`); any other
+container, including one with only the registry label, is ignored. Of those
+it removes the ones whose job is no longer running, or is unknown to the
+registry, once they are older than the 60-second grace period. The exception
+is the supervisor's own job when it ends: its containers are removed at once,
+at any age. A removal that fails is retried by the next eligible sweep.
+
+The sweep runs when an exec job's supervisor starts and when it ends, in `sb
+job-reconcile` and MCP `job_reconcile`, and at most once a minute in a
+detached process when a controller opens the job services on a host that has
+run exec jobs. That startup sweep is claimed under a non-blocking lock on
+`exec-sweep.stamp` beside the registry, so one process runs it and status or
+cancel never wait for Docker. `sb job-reconcile` runs its own sweep inline
+and reports it: `exec_containers_removed` (IDs removed),
+`exec_sweep_failures` (each container Docker did not remove, with its error)
+and `exec_sweep_error` (why the sweep did not finish). It never removes a
+container by name, never touches a running or cancelling job's container,
+and never touches another registry's containers. `sb job-cancel` works as
+for any job, `--force` included: it marks the job cancelling and signals its
+process group.
 
 A container left behind by a crash or a late create is removed by the next
-sweep (job end, reconcile or supervisor startup) once its job is no longer
-running.
+eligible sweep (job end, reconcile or controller startup) once its job is no
+longer running and the grace period has passed.
 
 Known limits of WordPress exec:
 
@@ -803,8 +839,9 @@ Known limits of WordPress exec:
   sweep: a create that lands late, or a child killed before it removed its
   container. Run `sb job-reconcile` to sweep at once.
 - The sweep asks the engine the Docker CLI selects at that moment. A
-  container created on another engine (a changed `DOCKER_HOST` or context) is
-  not seen until a sweep runs against that engine.
+  container created on another engine (the launch's engine, when
+  `DOCKER_HOST` or the context changed since) is not seen until a sweep runs
+  against that engine.
 - The attach client's exit status is the only attach-completion signal the
   Docker CLI gives. An attach error whose status happens to equal the
   command's own exit code cannot be told apart from a clean exit.

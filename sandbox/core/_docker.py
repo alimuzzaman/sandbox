@@ -926,20 +926,26 @@ def compose(*args: str, instance: str,
     return result
 
 
-# A WordPress exec job's one-off container carries three labels: its job, a
-# nonce for that one launch, and the registry that owns the job. Cleanup is
-# by label, never by container name (sandbox/jobs/exec_reaper.py).
+# A WordPress exec job's one-off container carries four labels: its job, a
+# nonce for that one launch, its kind and the ID of the registry that owns
+# the job. Cleanup is by label, never by container name
+# (sandbox/jobs/exec_reaper.py).
 EXEC_LABEL_JOB = "sandbox.job"
 EXEC_LABEL_BINDING = "sandbox.job.binding"
+EXEC_LABEL_KIND = "sandbox.job.kind"
 EXEC_LABEL_REGISTRY = "sandbox.job.registry"
+EXEC_KIND = "wordpress-exec"
 EXEC_SERVICE = "exec"
-_EXEC_LABEL_VALUE = re.compile(r"[0-9a-f]{24,32}")
+_COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
+_COMPOSE_SERVICE_LABEL = "com.docker.compose.service"
+_EXEC_LABEL_VALUE = re.compile(r"[0-9a-f]{32}")
 _EXEC_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 # Docker keeps at most this much of a one-off container's log on disk.
 EXEC_LOG_OPTIONS = {"max-size": "1m", "max-file": "1"}
 # Ambient settings that would widen what Compose does (orphan removal, other
-# files or profiles). The engine is the one the docker CLI selects, as for
-# the stack itself.
+# files or profiles). A launch's engine is resolved once (exec_engine_target)
+# and passed to each of its calls; sweeps use the engine the docker CLI
+# selects, as for the stack itself.
 _EXEC_CLEARED_ENVIRONMENT = frozenset({
     "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_REMOVE_ORPHANS",
     "COMPOSE_ENV_FILES", "COMPOSE_PATH_SEPARATOR"})
@@ -950,24 +956,66 @@ _EXEC_DROPPED_KEYS = (
     "tty", "stdin_open", "pull_policy", "extends", "hostname", "domainname", "mac_address")
 
 
-def _exec_environment() -> dict:
-    return {key: value for key, value in os.environ.items()
-            if key not in _EXEC_CLEARED_ENVIRONMENT}
+def _exec_environment(target: dict | None = None) -> dict:
+    """The environment of one exec Docker call: no ``COMPOSE_*`` selectors.
+
+    With ``target`` (``exec_engine_target``) the engine is that one alone:
+    the ambient ``DOCKER_HOST`` and ``DOCKER_CONTEXT`` are replaced by it.
+    """
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in _EXEC_CLEARED_ENVIRONMENT}
+    if target is not None:
+        environment.pop("DOCKER_HOST", None)
+        environment.pop("DOCKER_CONTEXT", None)
+        environment.update(target)
+    return environment
 
 
-def exec_docker(*args: str, timeout: float = 15.0, cancellation=None, max_output: int = 65_536):
+def exec_docker(*args: str, timeout: float = 15.0, cancellation=None, max_output: int = 65_536,
+                target: dict | None = None):
     """One bounded docker CLI call for WordPress exec; None when it cannot be made.
 
     None: no docker CLI, or no time left. Refuses on a remote-only controller
-    like every other local engine call.
+    like every other local engine call. ``target`` pins the engine
+    (``exec_engine_target``); without it the docker CLI picks one.
     """
     _require_local_docker_runtime()
     if timeout <= 0 or shutil.which("docker") is None:
         return None
     from sandbox.services import BoundedProcessRunner
     return BoundedProcessRunner(max_output=max_output).run(
-        ["docker", *args], cwd=str(ROOT), env=_exec_environment(), timeout=timeout,
+        ["docker", *args], cwd=str(ROOT), env=_exec_environment(target), timeout=timeout,
         cancellation=cancellation, start_new_session=False)
+
+
+def exec_engine_target(*, deadline: float | None = None) -> dict:
+    """The engine of one exec launch, resolved once: ``{"DOCKER_HOST": endpoint}``.
+
+    ``DOCKER_HOST`` when it is set, else the endpoint of the docker CLI's
+    current context. Every Docker and Compose call of the launch gets it,
+    with ``DOCKER_CONTEXT`` unset, so switching contexts mid-launch cannot
+    move a step to another engine. A context with TLS material cannot be
+    reduced to an endpoint; it is pinned by name instead
+    (``{"DOCKER_CONTEXT": name}``). Raises ``ExecEngineUnavailable`` when
+    the context cannot be read.
+    """
+    host = os.environ.get("DOCKER_HOST")
+    if host:
+        return {"DOCKER_HOST": host}
+    result = exec_docker("context", "inspect", "--format",
+                         "{{json .Name}}\t{{json .Endpoints.docker.Host}}\t{{json .TLSMaterial}}",
+                         timeout=_probe_timeout(deadline))
+    fields = (result.stdout.strip().split("\t") if _exec_ok(result) else [])
+    try:
+        name, endpoint, tls = (json.loads(item) for item in fields) if len(fields) == 3 else (
+            None, None, None)
+    except ValueError:
+        name = endpoint = tls = None
+    if not isinstance(name, str) or not name or not isinstance(endpoint, str) or not endpoint:
+        raise ExecEngineUnavailable("the docker CLI's current context could not be read")
+    if tls:
+        return {"DOCKER_CONTEXT": name}
+    return {"DOCKER_HOST": endpoint}
 
 
 def _exec_ok(result) -> bool:
@@ -975,46 +1023,60 @@ def _exec_ok(result) -> bool:
             and result.termination_reason is None)
 
 
-def _exec_listing(label: str, value: str, *, timeout: float = 15.0) -> list[str] | None:
+def _exec_listing(label: str, value: str, *, timeout: float = 15.0,
+                  target: dict | None = None) -> list[str] | None:
     """Full IDs of every container with ``label=value``; None when Docker did not answer."""
     if not _EXEC_LABEL_VALUE.fullmatch(str(value)):
         return None
     listed = exec_docker("ps", "-aq", "--no-trunc", "--filter", f"label={label}={value}",
-                         timeout=timeout)
+                         timeout=timeout, target=target)
     if not _exec_ok(listed):
         return None
     return [item for item in listed.stdout.split() if _EXEC_CONTAINER_ID.fullmatch(item)]
 
 
-def exec_owned_containers(nonce: str, *, deadline: float | None = None) -> list[str] | None:
+def exec_owned_containers(nonce: str, *, deadline: float | None = None,
+                          target: dict | None = None) -> list[str] | None:
     """Full IDs of the containers carrying this launch's nonce label."""
     timeout = _probe_timeout(deadline)
-    return _exec_listing(EXEC_LABEL_BINDING, nonce, timeout=timeout) if timeout > 0 else None
+    return (_exec_listing(EXEC_LABEL_BINDING, nonce, timeout=timeout, target=target)
+            if timeout > 0 else None)
 
 
-def exec_remove_containers(container_ids) -> list[str]:
-    """``docker rm -f`` each ID; returns the IDs now gone (removed, or already absent)."""
+def exec_remove_containers(container_ids, *, target: dict | None = None) -> dict:
+    """``docker rm -f`` each ID: ``{"removed": [...], "failed": [{"id", "error"}]}``.
+
+    ``removed`` holds the IDs now gone (removed, or already absent);
+    ``failed`` each other one, with Docker's error (bounded).
+    """
     ids = [item for item in container_ids if _EXEC_CONTAINER_ID.fullmatch(str(item))]
-    gone = []
+    outcome = {"removed": [], "failed": []}
     for container in ids:
-        result = exec_docker("rm", "-f", container, timeout=30)
+        result = exec_docker("rm", "-f", container, timeout=30, target=target)
         if _exec_ok(result) or (result is not None and result.termination_reason is None
                                 and "no such" in (result.stderr or "").lower()):
-            gone.append(container)
-    return gone
+            outcome["removed"].append(container)
+        else:
+            error = ("Docker did not answer" if result is None else
+                     f"docker rm {result.termination_reason}" if result.termination_reason else
+                     (result.stderr or "").strip()[:200] or f"docker rm exited {result.returncode}")
+            outcome["failed"].append({"id": container, "error": error})
+    return outcome
 
 
-def exec_remove_owned(nonce: str) -> dict:
+def exec_remove_owned(nonce: str, *, target: dict | None = None) -> dict:
     """Remove every container carrying this launch's nonce, then list again.
 
     ``removed_verified`` is true when the second listing is empty. A
     container left behind is removed by the next sweep (exec_reaper).
+    ``rm -f`` stops a running container first, so this also ends a command
+    whose start client timed out or was cancelled.
     """
-    listed = _exec_listing(EXEC_LABEL_BINDING, nonce)
+    listed = _exec_listing(EXEC_LABEL_BINDING, nonce, target=target)
     if listed is None:
         return {"removed_verified": False, "removed": [], "detail": "Docker did not answer"}
-    removed = exec_remove_containers(listed)
-    remaining = _exec_listing(EXEC_LABEL_BINDING, nonce)
+    removed = exec_remove_containers(listed, target=target)["removed"]
+    remaining = _exec_listing(EXEC_LABEL_BINDING, nonce, target=target)
     verified = remaining == []
     return {"removed_verified": verified, "removed": removed,
             "detail": None if verified else (
@@ -1022,33 +1084,50 @@ def exec_remove_owned(nonce: str) -> dict:
                 f"{len(remaining)} container(s) still carry this job's label")}
 
 
-def exec_labelled_containers(scope: str) -> list[dict] | None:
-    """Every exec container labelled for one registry: ``{id, job_id, created}``.
+_EXEC_INSPECTED = (("job_id", EXEC_LABEL_JOB), ("binding", EXEC_LABEL_BINDING),
+                   ("kind", EXEC_LABEL_KIND), ("registry", EXEC_LABEL_REGISTRY),
+                   ("project", _COMPOSE_PROJECT_LABEL), ("service", _COMPOSE_SERVICE_LABEL))
 
-    None when Docker did not answer. A container removed between the listing
-    and its inspection is left out.
+
+def exec_labelled_containers(registry: str) -> list[dict] | None:
+    """Every container labelled for one registry, with the labels a sweep checks.
+
+    Each is ``{id, created, job_id, binding, kind, registry, project,
+    service}`` (a missing label is None); exec_reaper decides which are
+    exec containers. None when Docker did not answer. A container removed
+    between the listing and its inspection is left out.
     """
-    listed = _exec_listing(EXEC_LABEL_REGISTRY, scope)
+    listed = _exec_listing(EXEC_LABEL_REGISTRY, registry)
     if not listed:
         return listed
+    labels = "".join('\t{{json (index .Config.Labels "%s")}}' % label
+                     for _key, label in _EXEC_INSPECTED)
     inspected = exec_docker(
-        "inspect", "--type", "container", "--format",
-        '{{.Id}}\t{{index .Config.Labels "%s"}}\t{{.Created}}' % EXEC_LABEL_JOB, *listed,
+        "inspect", "--type", "container", "--format", "{{.Id}}\t{{.Created}}" + labels, *listed,
         timeout=30, max_output=1_048_576)
     if inspected is None or inspected.termination_reason is not None:
         return None
     found = []
     for line in (inspected.stdout or "").splitlines():
         fields = line.split("\t")
-        if len(fields) == 3 and _EXEC_CONTAINER_ID.fullmatch(fields[0]):
-            found.append({"id": fields[0], "job_id": fields[1] or None, "created": fields[2]})
+        if len(fields) != 2 + len(_EXEC_INSPECTED) or not _EXEC_CONTAINER_ID.fullmatch(fields[0]):
+            continue
+        item = {"id": fields[0], "created": fields[1]}
+        for (key, _label), raw in zip(_EXEC_INSPECTED, fields[2:]):
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                value = None
+            item[key] = value if isinstance(value, str) and value else None
+        found.append(item)
     if inspected.returncode != 0 and not found:
         return None
     return found
 
 
 def exec_compose(instance: str, project: str, path, *args: str, timeout: float,
-                 cancellation=None, private: bool = False, deadline: float | None = None):
+                 cancellation=None, private: bool = False, deadline: float | None = None,
+                 target: dict | None = None):
     """``docker compose`` on a job's own exec project and generated file.
 
     The project (``sandbox-exec-<job>``) is not the stack's, so the stack's
@@ -1062,7 +1141,7 @@ def exec_compose(instance: str, project: str, path, *args: str, timeout: float,
     lock wait, range preparation and the command. A launch refused before
     Compose ran (no docker CLI, the range lock or preparation refused or out
     of budget) raises ``ExecLaunchRefused``. ``private`` output is parsed in
-    memory only, so it is not redacted.
+    memory only, so it is not redacted. ``target`` pins the engine.
     """
     _require_local_docker_runtime()
     if shutil.which("docker") is None:
@@ -1084,11 +1163,12 @@ def exec_compose(instance: str, project: str, path, *args: str, timeout: float,
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ExecLaunchRefused("the command's time ran out before Compose was launched")
-        return runner.run(argv, cwd=str(ROOT), env=_exec_environment(), timeout=remaining,
+        return runner.run(argv, cwd=str(ROOT), env=_exec_environment(target), timeout=remaining,
                           cancellation=cancellation, start_new_session=False)
 
 
-def _stack_config(instance: str, *services: str, timeout: float = 60) -> dict:
+def _stack_config(instance: str, *services: str, timeout: float = 60,
+                  target: dict | None = None) -> dict:
     """The stack's resolved Compose config (of ``services`` when named).
 
     The output is parsed in memory, never shown, so it is not redacted.
@@ -1096,7 +1176,7 @@ def _stack_config(instance: str, *services: str, timeout: float = 60) -> dict:
     from sandbox.services import BoundedProcessRunner
     result = BoundedProcessRunner(max_output=16 * 1_048_576, redact=False).run(
         [*_compose_base(instance), "--project-directory", str(ROOT), "config", "--format", "json",
-         *services], cwd=str(ROOT), env=_exec_environment(), timeout=timeout,
+         *services], cwd=str(ROOT), env=_exec_environment(target), timeout=timeout,
         start_new_session=False)
     if result.returncode != 0 or result.termination_reason is not None or result.stdout_truncated:
         raise ValueError("docker compose config of the stack failed")
@@ -1123,12 +1203,12 @@ def _probe_timeout(deadline: float | None, cap: float = 15.0) -> float:
     return cap if deadline is None else max(0.0, min(cap, deadline - time.monotonic()))
 
 
-def _probe(*args: str, deadline: float | None = None):
+def _probe(*args: str, deadline: float | None = None, target: dict | None = None):
     """One preflight probe: the result when it succeeded, None when Docker confirmed absence.
 
     Any other failure raises ``ExecEngineUnavailable``.
     """
-    result = exec_docker(*args, timeout=_probe_timeout(deadline))
+    result = exec_docker(*args, timeout=_probe_timeout(deadline), target=target)
     if _exec_ok(result):
         return result
     if (result is not None and result.termination_reason is None
@@ -1157,7 +1237,8 @@ def _unsupported_shape(wp: dict) -> str | None:
 
 
 def exec_service_definition(instance: str, *, job_id: str, project: str, argv, nonce: str,
-                            scope: str, deadline: float | None = None) -> dict:
+                            registry: str, deadline: float | None = None,
+                            target: dict | None = None) -> dict:
     """A one-off copy of the instance's ``wp`` service as its own Compose project.
 
     Taken from the resolved Compose config of ``wp`` (named explicitly, so a
@@ -1168,14 +1249,16 @@ def exec_service_definition(instance: str, *, job_id: str, project: str, argv, n
     (``ExecUnsupportedServiceShape``). Ports, dependencies, health checks,
     restarts and the container name are dropped. The config output already
     escapes ``$``; only values added here are escaped. The log is capped
-    (EXEC_LOG_OPTIONS) and the container carries the job, nonce and registry
-    labels. The stack's config is read within ``deadline`` (absolute,
-    monotonic). Raises ValueError when the service cannot be copied.
+    (EXEC_LOG_OPTIONS) and the container carries the job, nonce, kind and
+    registry labels. The stack's Compose project is kept as
+    ``x-sandbox-stack``, for ``exec_stack_running``. The stack's config is
+    read within ``deadline`` (absolute, monotonic). Raises ValueError when
+    the service cannot be copied.
     """
     budget = _probe_timeout(deadline, 60.0)
     if budget <= 0:
         raise ValueError("the command's time ran out before its service was read")
-    config = _stack_config(instance, "wp", timeout=budget)
+    config = _stack_config(instance, "wp", timeout=budget, target=target)
     wp = dict((config.get("services") or {}).get("wp") or {})
     if not wp.get("image"):
         raise ValueError("the wp service names no image")
@@ -1187,7 +1270,7 @@ def exec_service_definition(instance: str, *, job_id: str, project: str, argv, n
     stack = config.get("name") or project_name(instance)
     for key in _EXEC_DROPPED_KEYS:
         wp.pop(key, None)
-    definition = {"name": project, "services": {}}
+    definition = {"name": project, "services": {}, "x-sandbox-stack": stack}
     if wp.get("network_mode") is None:
         declared = config.get("networks") or {}
         networks = wp.get("networks") or {"default": None}
@@ -1219,15 +1302,16 @@ def exec_service_definition(instance: str, *, job_id: str, project: str, argv, n
     wp.update({"entrypoint": [_escape_compose(argv[0])],
                "command": [_escape_compose(item) for item in argv[1:]],
                "labels": {EXEC_LABEL_JOB: job_id, EXEC_LABEL_BINDING: nonce,
-                          EXEC_LABEL_REGISTRY: scope},
+                          EXEC_LABEL_KIND: EXEC_KIND, EXEC_LABEL_REGISTRY: registry},
                "logging": {"driver": "json-file", "options": dict(EXEC_LOG_OPTIONS)},
                "restart": "no", "pull_policy": "never", "tty": False, "stdin_open": False})
     definition["services"][EXEC_SERVICE] = wp
     return definition
 
 
-def exec_prerequisites(definition: dict, *, deadline: float | None = None) -> str | None:
-    """None, or which of the stack's external networks and volumes Docker says does not exist.
+def exec_prerequisites(definition: dict, *, deadline: float | None = None,
+                       target: dict | None = None) -> str | None:
+    """None, or what of the stack Docker says is missing: a network, a volume, a running wp.
 
     Raises ``ExecEngineUnavailable`` when the engine does not answer, which is
     not a stack that is down. Each probe gets what is left of ``deadline``.
@@ -1237,9 +1321,32 @@ def exec_prerequisites(definition: dict, *, deadline: float | None = None) -> st
             if not item.get("external"):
                 continue
             if _probe(noun, "inspect", "--format", "{{.Name}}", item["name"],
-                      deadline=deadline) is None:
+                      deadline=deadline, target=target) is None:
                 return f"the stack's {noun} {item['name']!r} does not exist"
+    if not exec_stack_running(definition, deadline=deadline, target=target):
+        return "the stack's wp service is not running"
     return None
+
+
+def exec_stack_running(definition: dict, *, deadline: float | None = None,
+                       target: dict | None = None) -> bool:
+    """Whether the stack's own ``wp`` service container is running.
+
+    Matched by the stack's Compose project and service labels, excluding
+    one-off containers. Raises ``ExecEngineUnavailable`` when the engine does
+    not answer.
+    """
+    stack = definition.get("x-sandbox-stack")
+    if not isinstance(stack, str) or not stack:
+        return False
+    result = exec_docker("ps", "-q", "--no-trunc", "--filter", "status=running",
+                         "--filter", f"label={_COMPOSE_PROJECT_LABEL}={stack}",
+                         "--filter", f"label={_COMPOSE_SERVICE_LABEL}=wp",
+                         "--filter", "label=com.docker.compose.oneoff=False",
+                         timeout=_probe_timeout(deadline), target=target)
+    if not _exec_ok(result):
+        raise ExecEngineUnavailable("the Docker engine did not answer docker ps")
+    return any(_EXEC_CONTAINER_ID.fullmatch(item) for item in result.stdout.split())
 
 
 def _exec_volume_keys(service: dict) -> list:
@@ -1248,7 +1355,8 @@ def _exec_volume_keys(service: dict) -> list:
 
 
 def exec_definition_round_trips(instance: str, path, definition: dict, *,
-                                deadline: float | None = None) -> str | None:
+                                deadline: float | None = None,
+                                target: dict | None = None) -> str | None:
     """Read the generated file back through Compose; None, or the field Compose read differently.
 
     Compose interpolates the file again, so a value whose escaping did not
@@ -1258,7 +1366,8 @@ def exec_definition_round_trips(instance: str, path, definition: dict, *,
     """
     try:
         result = exec_compose(instance, definition["name"], path, "config", "--format",
-                              "json", timeout=60, private=True, deadline=deadline)
+                              "json", timeout=60, private=True, deadline=deadline,
+                              target=target)
     except ExecLaunchRefused as exc:
         return f"Compose could not read the generated exec service: {exc}"
     if not _exec_ok(result):
@@ -1320,7 +1429,16 @@ def range_compose_session(instance: str, args, *, deadline: float | None = None)
     passes (``TimeoutError`` for the lock, a refusal for the allocation).
     """
     from sandbox.remote_network import runtime as range_runtime
-    ranges = range_runtime.default_runtime(compose_config=_compose_config,
+
+    def compose_config(name: str) -> dict:
+        # The preparation's config read gets what is left of the budget.
+        if deadline is None:
+            return _compose_config(name)
+        remaining = min(60.0, deadline - time.monotonic())
+        if remaining <= 0:
+            raise ValueError("no time was left to read the stack's networks")
+        return _compose_config(name, timeout=remaining)
+    ranges = range_runtime.default_runtime(compose_config=compose_config,
                                            workspace_of=_range_workspace)
     if ranges is None:
         yield [], ()
@@ -1345,12 +1463,12 @@ def _range_workspace(instance: str) -> str | None:
     return Path(root).name if isinstance(root, str) and root else None
 
 
-def _compose_config(instance: str) -> dict:
+def _compose_config(instance: str, *, timeout: float = 60) -> dict:
     """The stack's effective Compose config, without any range override."""
     # check=False: `run` exits the process on failure, which would skip the
     # caller's rollback; a failure here is a handled preparation refusal.
     result = run([*_compose_base(instance), "--project-directory", str(ROOT),
-                  "config", "--format", "json"], check=False, capture=True, timeout=60)
+                  "config", "--format", "json"], check=False, capture=True, timeout=timeout)
     if result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, "docker compose config")
     return json.loads(result.stdout)

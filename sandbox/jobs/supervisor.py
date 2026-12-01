@@ -212,15 +212,13 @@ def run_descriptor(path: str | Path) -> int:
             child_context.pop(field, None)
         if (child_context.get("execution_kind") in exec_reaper.BOUND_KINDS
                 and descriptor.get('environment') is None):
-            # The child labels its one-off container with this job and this
-            # registry's ID; whatever earlier exec jobs left behind is swept first.
+            # The child labels its one-off container with this job and registry ID.
             exec_job = True
             try:
                 child_context["exec_registry_id"] = exec_reaper.registry_id(repository)
             except Exception:  # noqa: BLE001 - without it the child refuses to launch
                 pass
             child_context["exec_registry"] = str(repository.path)
-            exec_reaper.sweep_quietly(repository)
             exec_receipt = storage.job_dir(job_id) / exec_reaper.RECEIPT_NAME
             exec_reaper.write_receipt(exec_receipt, {"state": "reserved"})
             child_context["deadline_at"] = f"{time.time() + int(descriptor['deadline_seconds']):.3f}"
@@ -376,8 +374,11 @@ def run_descriptor(path: str | Path) -> int:
         output.finish("stderr")
         integrity = output.complete()
         output_completeness = "complete" if streams_eof else "partial"
-        cessation = json.dumps({"owned_work_stopped": True, "stop_error": None,
-            "owned_descendants": sorted(observed_descendants)})
+        # Docker can accept a create after the child process group exits.
+        # Terminal exec status alone cannot prove source consumer cessation.
+        cessation = json.dumps({"owned_work_stopped": not exec_job, "stop_error": None,
+            "owned_descendants": sorted(observed_descendants),
+            **({"unproven": "exec_container_cessation_unverified"} if exec_job else {})})
         if unproven is not None:
             # Something the job started may still run: record that instead
             # of the proof, so no lease takeover or recovery relies on it.
@@ -448,7 +449,7 @@ def run_descriptor(path: str | Path) -> int:
                 completeness=("storage_pressure" if pressure else "write_failed")
                     if output_error else "partial",
                 detail={"error": type(exc).__name__, "detail": str(exc)},
-                observed_descendants=observed_descendants)
+                observed_descendants=observed_descendants, exec_job=exec_job)
         except Exception:
             pass
         return 1
@@ -921,7 +922,7 @@ def _stop_failed_child(command: subprocess.Popen, grace_seconds: int) -> bool:
 
 
 def _finalize_failure(command, descriptor, repository, *, reason, completeness, detail,
-                      observed_descendants: set[int] | None = None) -> bool:
+                      observed_descendants: set[int] | None = None, exec_job: bool = False) -> bool:
     stopped = command is None
     stop_error = None
     if command is not None:
@@ -932,8 +933,9 @@ def _finalize_failure(command, descriptor, repository, *, reason, completeness, 
     job_id = descriptor["job_id"]
     descendants = sorted(observed_descendants) if observed_descendants is not None else []
     detail = redact_structure({**detail, "termination_reason": reason,
-                               "owned_work_stopped": stopped, "stop_error": stop_error,
-                               "owned_descendants": descendants})
+                               "owned_work_stopped": stopped and not exec_job, "stop_error": stop_error,
+                               "owned_descendants": descendants,
+                               **({"unproven": "exec_container_cessation_unverified"} if exec_job else {})})
     if not stopped:
         # Immutable evidence also fences later startup reconciliation. Merely
         # losing this supervisor must not turn uncertain cessation into proof.

@@ -1716,13 +1716,14 @@ class ExecSupervisorTests(unittest.TestCase):
         self.assertEqual(scope, exec_reaper.registry_id(repository, create=False))
         self.assertRegex(scope, r"^[0-9a-f]{32}$")
 
-    def test_the_supervisor_sweeps_when_the_job_starts_and_when_it_ends(self):
+    def test_the_supervisor_sweeps_only_when_the_job_ends(self):
         from sandbox.jobs import exec_reaper
         repository, _service, _job_id, state = self._receipt_job(
             {"state": "finished", "outcome": "completed", "exit_code": 0, "output_complete": True}, 0)
         self.assertEqual(state["lifecycle"], "succeeded", state)
-        sweeps = _sweeps(self.temp, exec_reaper.registry_id(repository), at_least=2)
-        self.assertEqual(len(sweeps), 2, _docker_log(self.temp))
+        self.assertIs(json.loads(state["result_json"])["owned_work_stopped"], False)
+        sweeps = _sweeps(self.temp, exec_reaper.registry_id(repository), at_least=1)
+        self.assertEqual(len(sweeps), 1, _docker_log(self.temp))
 
     def test_an_exec_job_whose_create_never_reported_ends_normally(self):
         # The child said it was starting and exited: no outcome, no ID. The
@@ -1780,9 +1781,9 @@ class ExecSupervisorTests(unittest.TestCase):
         # The generated file the killed child left (it holds resolved
         # environment) is deleted when the job ends.
         self.assertFalse((Path(self.temp) / "jobs" / job_id / "exec-service.json").exists())
-        # Swept when it started and when it ended.
-        sweeps = _sweeps(self.temp, exec_reaper.registry_id(repository), at_least=2)
-        self.assertEqual(len(sweeps), 2, _docker_log(self.temp))
+        # Swept when it ended.
+        sweeps = _sweeps(self.temp, exec_reaper.registry_id(repository), at_least=1)
+        self.assertEqual(len(sweeps), 1, _docker_log(self.temp))
 
 
 class ReconcileCommandTests(unittest.TestCase):
@@ -1985,7 +1986,8 @@ class ExecReaperTests(unittest.TestCase):
         import fcntl
         from sandbox.jobs import exec_reaper
         stamp = Path(self.repository.path).parent / exec_reaper.STAMP_NAME
-        with mock.patch.object(exec_reaper.subprocess, "Popen") as popen:
+        with (mock.patch.object(exec_reaper.subprocess, "Popen") as popen,
+              mock.patch.object(exec_reaper.time, "time", return_value=200.00075)):
             self.assertTrue(exec_reaper.startup_sweep(self.repository))
             self.assertFalse(exec_reaper.startup_sweep(self.repository))
             # A claim older than a minute is claimed again, but never while

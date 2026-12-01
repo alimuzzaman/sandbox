@@ -18,7 +18,7 @@ unknown to the registry, once they are older than a grace period (60 s). The
 job whose supervisor just ended has its own containers removed at any age.
 A removal that fails is retried by the next eligible sweep.
 
-The sweep runs at the start and end of every exec job's supervisor, in
+The sweep runs when an exec job's supervisor finishes, in
 ``sb job-reconcile`` (and MCP ``job_reconcile``), and, at most once a minute,
 in a detached process started by a controller's startup reconcile, so
 status and cancel never wait for Docker. It removes only by label, never by
@@ -70,20 +70,20 @@ def registry_id(repository, *, create: bool = True) -> str | None:
     a test's) never claims another's containers. ``create=False`` only reads
     it: None when the registry has none yet.
     """
+    select_id = "SELECT registry_id FROM exec_registry_identity WHERE singleton=1"
     with repository.transaction() as connection:
         exists = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exec_registry_identity'"
         ).fetchone() is not None
-        if not exists and not create:
-            return None
-        if create:
+        row = connection.execute(select_id).fetchone() if exists else None
+    if row is None and create:
+        with repository.transaction(immediate=True) as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS exec_registry_identity ("
                 "singleton INTEGER PRIMARY KEY CHECK (singleton = 1), registry_id TEXT NOT NULL)")
             connection.execute("INSERT OR IGNORE INTO exec_registry_identity(singleton, registry_id) "
                                "VALUES(1, ?)", (uuid.uuid4().hex,))
-        row = connection.execute(
-            "SELECT registry_id FROM exec_registry_identity WHERE singleton=1").fetchone()
+            row = connection.execute(select_id).fetchone()
     value = row[0] if row else None
     return value if isinstance(value, str) and _ID.fullmatch(value) else None
 
@@ -289,7 +289,7 @@ def _claim_startup_sweep(stamp: Path) -> bool:
             return False
         os.lseek(descriptor, 0, os.SEEK_SET)
         os.ftruncate(descriptor, 0)
-        os.write(descriptor, f"{now:.3f}\n".encode())
+        os.write(descriptor, f"{now}\n".encode())
         return True
     finally:
         os.close(descriptor)

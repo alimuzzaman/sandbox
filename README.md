@@ -815,7 +815,7 @@ registry, once they are older than the 60-second grace period. The exception
 is the supervisor's own job when it ends: its containers are removed at once,
 at any age. A removal that fails is retried by the next eligible sweep.
 
-The sweep runs when an exec job's supervisor starts and when it ends, in `sb
+The sweep runs when an exec job's supervisor ends, in `sb
 job-reconcile` and MCP `job_reconcile`, and at most once a minute in a
 detached process when a controller opens the job services on a host that has
 run exec jobs. That startup sweep is claimed under a non-blocking lock on
@@ -837,7 +837,10 @@ Known limits of WordPress exec:
 
 - A container can keep running after its job has ended, until the next
   sweep: a create that lands late, or a child killed before it removed its
-  container. Run `sb job-reconcile` to sweep at once.
+  container. Run `sb job-reconcile` to sweep at once. A terminal exec result
+  cannot prove to rendered-source recovery that every Docker consumer stopped.
+- Cancellation or stack shutdown can coincide with Docker accepting a start
+  request. The same sweep handles a container left by that race.
 - The sweep asks the engine the Docker CLI selects at that moment. A
   container created on another engine (the launch's engine, when
   `DOCKER_HOST` or the context changed since) is not seen until a sweep runs

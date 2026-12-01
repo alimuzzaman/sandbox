@@ -1,5 +1,7 @@
 """CLI regression coverage for remote-first target selection."""
 
+from pathlib import Path
+
 import json
 import hashlib
 import subprocess
@@ -13,6 +15,55 @@ from sandbox.runtimes.base import OperationResult
 
 
 class RemoteFirstCliTests(unittest.TestCase):
+    def setUp(self):
+        # Transport fixtures represent projects with a primary descriptor.
+        declared = patch("sandbox.config.descriptors.primary_config", return_value=Path("sandbox.config.json"))
+        declared.start()
+        self.addCleanup(declared.stop)
+        # Descriptor staging and instance ownership have their own tests in
+        # tests/test_wordpress_exec.py; these fixtures have no real project.
+        for fixture in (
+            patch("sandbox.commands.runtime._remote_descriptor_refusal", return_value=None, create=True),
+            patch("sandbox.application.context.managed_native_project_selected", return_value=False),
+            patch("sandbox.commands.runtime._wordpress_exec_selected", return_value=False, create=True),
+            patch("sandbox.config.descriptors.discover_project_kind", return_value="compose"),
+            patch("sandbox.commands.runtime._local_exec_owner", create=True,
+                  side_effect=lambda args, root: {
+                      "instance": getattr(args, "instance", None) or "wp-default", "root": root,
+                      "label": getattr(args, "label", None) or "default"}),
+        ):
+            fixture.start()
+            self.addCleanup(fixture.stop)
+
+    def test_undeclared_directory_refuses_before_remote_submission(self):
+        target = SimpleNamespace(kind="remote", project_root="/plain", remote_name="vps",
+                                 sources={"identity": "project:plain"}, workspace_label="default", runtime_policy={})
+        dependencies = {"target_service": SimpleNamespace(resolve=lambda _request: target)}
+        with patch("sandbox.application.context.durable_job_dependencies", return_value=dependencies), \
+             patch("sandbox.config.descriptors.primary_config", return_value=None), \
+             patch("sandbox.transports.remote_jobs.RemoteJobTransport") as transport, \
+             patch("sys.stderr", StringIO()) as errors, self.assertRaises(SystemExit):
+            cmd_exec(None, self._args(remote="vps", detach=True))
+        transport.assert_not_called()
+        self.assertIn("sb job-start", errors.getvalue())
+
+    def test_local_detached_exec_submits_instance_controller_not_user_argv(self):
+        submissions = []
+        target = SimpleNamespace(kind="local", project_root="/project", remote_name=None,
+                                 sources={"identity": "project:local"}, workspace_label="default", runtime_policy={})
+        dependencies = {"target_service": SimpleNamespace(resolve=lambda _request: target),
+                        "job_service": SimpleNamespace(submit=lambda request: submissions.append(request) or
+                                                       {"job_id": "a" * 32})}
+        with patch("sandbox.application.context.durable_job_dependencies", return_value=dependencies), \
+             patch("sys.stdout", StringIO()):
+            cmd_exec(None, self._args(local=True, detach=True, instance="wp-unit", label="qa"))
+        argv = submissions[0].argv
+        self.assertEqual(argv[-3:], ("--", "npm", "test"))
+        self.assertEqual(argv[1:4], ("exec", "--local", "--in-instance"))
+        self.assertIn("/project", argv)
+        self.assertEqual(argv[argv.index("--instance") + 1], "wp-unit")
+        self.assertEqual(argv[argv.index("--label") + 1], "qa")
+
     def _args(self, **overrides):
         values = {
             "command": ["--", "npm", "test"], "local": False, "remote": None,

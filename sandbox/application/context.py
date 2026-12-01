@@ -962,6 +962,281 @@ def runtime_service(cfg):
             "observation": {"source": "registry", "freshness": "snapshot"},
         }
 
+    def _stream_truncated(result, stream: str) -> bool:
+        """A stream cut by any bounding pass: the runner's own, or the exec result's 1 MiB."""
+        from sandbox.runtimes.compose import _bounded_exec_output
+        raw = getattr(result, stream, "") or ""
+        return bool(getattr(result, f"{stream}_truncated", False)) or _bounded_exec_output(raw) != raw
+
+    def wordpress_exec(request: OperationRequest):
+        import contextlib
+        import json
+        import os
+        import secrets
+        import signal
+        import subprocess
+        import threading
+        import time
+        from pathlib import Path
+        from sandbox.jobs import exec_reaper
+        from sandbox.runtimes.compose import _bounded_exec_output
+
+        command = request.arguments.get("argv")
+        if (not isinstance(command, (list, tuple)) or not command or
+                any(not isinstance(item, str) or not item or "\x00" in item for item in command)):
+            raise ValueError("exec requires a non-empty argv list without NUL bytes")
+        entry = sc.registry_get(request.project_root, label=request.label)
+        if not isinstance(entry, dict) or not entry.get("instance"):
+            return {"ok": False, "mutated": False, "exit_code": 126,
+                    "stderr": "no provisioned instance exists; run sb ensure first"}
+        timeout = request.arguments.get("timeout", 900)
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+            raise ValueError("exec timeout must be a positive integer")
+        instance = entry["instance"]
+        # One budget for preflight and launch alike: every step gets what is
+        # left of it, never a fresh floor.
+        end = time.monotonic() + timeout
+        if core._is_herd_instance(instance):
+            return {"ok": False, "mutated": False, "exit_code": 126, "instance": instance,
+                    "stderr": "exec runs argv in a one-off container of the wp service; this "
+                              "instance is served by Herd and has none, so use sb wp or a host shell"}
+        # A container is created only inside a wordpress-exec job: its labels
+        # name the job and the registry that owns it, so the sweep can remove
+        # it once the job ends (exec_reaper). Any other entry point (an older
+        # controller's runtime-exec job, a direct call) is refused before
+        # Docker runs.
+        job_id = os.environ.get("SANDBOX_DURABLE_JOB_ID")
+        receipt = os.environ.get("SANDBOX_DURABLE_EXEC_RECEIPT")
+        registry = os.environ.get("SANDBOX_DURABLE_EXEC_REGISTRY_ID")
+        registry_path = os.environ.get("SANDBOX_DURABLE_EXEC_REGISTRY")
+        try:
+            project = exec_reaper.project_name(job_id)
+        except ValueError:
+            project = None
+        if (project is None or not receipt or not registry or not registry_path
+                or os.environ.get("SANDBOX_DURABLE_EXECUTION_KIND") not in exec_reaper.BOUND_KINDS
+                or not os.environ.get("SANDBOX_DURABLE_DEADLINE_AT")):
+            return {"ok": False, "mutated": False, "exit_code": 126, "instance": instance,
+                    "reason": {"code": "wordpress_exec_requires_job"},
+                    "stderr": "WordPress exec runs only inside a wordpress-exec durable job "
+                              "(sb exec or MCP instance_exec submit one); an older controller "
+                              "submits runtime-exec, so update it and run exec again"}
+
+        def refused(code, problem):
+            if time.monotonic() >= end:
+                # A step that failed because the budget ran out timed out.
+                exec_reaper.write_receipt(receipt, {
+                    "state": "finished", "outcome": "deadline_exceeded", "exit_code": None,
+                    "attach_ok": None, "output_complete": False})
+                return {"ok": False, "mutated": False, "exit_code": 124, "instance": instance,
+                        "reason": {"code": "exec_timed_out", "timeout_seconds": timeout},
+                        "stderr": "sandbox: the command's time ran out before it was started\n"}
+            exec_reaper.write_receipt(receipt, {"state": "refused", "outcome": "refused"})
+            return {"ok": False, "mutated": False, "exit_code": 126, "instance": instance,
+                    "reason": {"code": code, "detail": problem},
+                    "stderr": f"sandbox: WordPress exec launch refused: {problem}\n"}
+
+        nonce = secrets.token_hex(16)
+        # One engine for the whole launch, resolved once: preflight, create,
+        # the nonce lookup, start, inspect and removal all use it, so a
+        # context switch mid-launch cannot split them across engines.
+        try:
+            target = core.exec_engine_target(deadline=end)
+        except core.ExecEngineUnavailable as exc:
+            return refused("wordpress_exec_launch_refused", str(exc))
+        try:
+            definition = core.exec_service_definition(
+                instance, job_id=job_id, project=project, argv=list(command), nonce=nonce,
+                registry=registry, deadline=end, target=target)
+        except core.ExecUnsupportedServiceShape as exc:
+            return refused("wordpress_exec_unsupported_service_shape", str(exc))
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return refused("wordpress_exec_service_unavailable",
+                           f"the wp service cannot be copied for a one-off container: {exc}")
+        # A stack that is not up (its networks, volumes or running wp
+        # container) refuses cleanly, before anything is created.
+        not_up = "{}; bring the stack up with `sb up` and run exec again"
+        try:
+            missing = core.exec_prerequisites(definition, deadline=end, target=target)
+        except core.ExecEngineUnavailable as exc:
+            return refused("wordpress_exec_launch_refused", str(exc))
+        if missing is not None:
+            return refused("wordpress_exec_stack_not_up", not_up.format(missing))
+        override = Path(receipt).parent / exec_reaper.OVERRIDE_NAME
+
+        class Cancellation:
+            state = None
+
+            def terminal_status(self):
+                return self.state
+
+        cancellation = Cancellation()
+        prelaunch_code = "wordpress_exec_launch_refused"
+        ended = None
+        previous = {}
+        if threading.current_thread() is threading.main_thread():
+            def cancel(_signum, _frame):
+                cancellation.state = "cancelled"
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                previous[signum] = signal.signal(signum, cancel)
+        exec_reaper.write_receipt(receipt, {"state": "starting"})
+        container = created = started = None
+        reason = exit_code = attach_ok = ran = problem = prelaunch = cleanup = None
+        try:
+            descriptor = os.open(override, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, "w") as handle:
+                json.dump(definition, handle)
+            problem = core.exec_definition_round_trips(instance, override, definition,
+                                                       deadline=end, target=target)
+            if problem is None and time.monotonic() < end and not cancellation.state:
+                # Create only, in the job's own Compose project; the start is
+                # separate so Docker, not the client, reports the exit status.
+                try:
+                    created = core.exec_compose(
+                        instance, project, override, "up", "--no-start", "--no-deps",
+                        core.EXEC_SERVICE, timeout=120.0, deadline=end, cancellation=cancellation,
+                        target=target)
+                except core.ExecLaunchRefused as exc:
+                    prelaunch = str(exc)
+                reason = getattr(created, "termination_reason", None)
+                owned = (core.exec_owned_containers(nonce, deadline=end, target=target)
+                         if created is not None and reason is None else None)
+                if owned and len(owned) == 1:
+                    container = owned[0]
+                elif created is not None and reason is None:
+                    problem = (f"the container create failed: {(created.stderr or '').strip()[:300]}"
+                               if created.returncode != 0 else
+                               "the container create did not leave exactly one labelled container")
+            if container is not None and problem is None and reason is None:
+                # Last checks before the command runs, each one read: the
+                # stack is still up, and the job is still running (not
+                # cancelled or ended while the container was created).
+                # Otherwise the created container is removed below and the
+                # command never starts.
+                try:
+                    if not core.exec_stack_running(definition, deadline=end, target=target):
+                        prelaunch = not_up.format("the stack's wp service is not running")
+                        prelaunch_code = "wordpress_exec_stack_not_up"
+                except core.ExecEngineUnavailable as exc:
+                    prelaunch = str(exc)
+                if prelaunch is None:
+                    lifecycle = exec_reaper.job_lifecycle(registry_path, job_id)
+                    if lifecycle != "running":
+                        reason = ("cancelled" if lifecycle in ("cancelling", "cancelled")
+                                  else "interrupted")
+                        ended = lifecycle or "unreadable"
+            if reason is None and time.monotonic() >= end:
+                reason = "timeout"
+            if container is not None and problem is None and reason is None and prelaunch is None:
+                # A start client that times out or is cancelled leaves the
+                # container to the removal below (rm -f stops it first).
+                started = core.exec_docker("start", "-a", container,
+                                           timeout=end - time.monotonic(),
+                                           cancellation=cancellation, max_output=1_048_576,
+                                           target=target)
+                reason = getattr(started, "termination_reason", None)
+                if started is None and reason is None and time.monotonic() >= end:
+                    reason = "timeout"
+                if started is not None and reason is None:
+                    # The attached client returns when the container exits or
+                    # when the attachment breaks. Docker must show the
+                    # container started (a non-zero StartedAt: an attach that
+                    # failed first never starts it) and no longer running.
+                    # Outcome probes share the command's budget.
+                    state = core.exec_docker("inspect", "--format",
+                                             "{{.State.Running}} {{.State.StartedAt}}", container,
+                                             timeout=min(15.0, end - time.monotonic()),
+                                             target=target)
+                    fields = state.stdout.split() if core._exec_ok(state) else []
+                    running, started_at = fields if len(fields) == 2 else (None, None)
+                    # None: Docker did not say, which is not "never started".
+                    ran = None if started_at is None else not started_at.startswith("0001-01-01")
+                    if ran and running == "false":
+                        waited = core.exec_docker("wait", container,
+                                                  timeout=min(30.0, end - time.monotonic()),
+                                                  target=target)
+                        if (waited is not None and waited.returncode == 0
+                                and waited.termination_reason is None
+                                and waited.stdout.strip().isdigit()):
+                            exit_code = int(waited.stdout.strip())
+                    # Whole output: both streams at EOF, the container started
+                    # and exited, and the attach client exited with the
+                    # container's code; an attach error exits with its own.
+                    attach_ok = exit_code is not None and started.returncode == exit_code
+                    if exit_code is None and time.monotonic() >= end:
+                        reason = "timeout"
+        finally:
+            with contextlib.suppress(OSError):
+                override.unlink()
+            # Everything carrying this launch's nonce, whether or not its ID
+            # was learned. Whatever survives is the sweep's (exec_reaper).
+            # Removal has its own fixed budget, apart from the command's.
+            with contextlib.suppress(Exception):
+                cleanup = core.exec_remove_owned(nonce, target=target)
+            reason = reason or ("cancelled" if cancellation.state else None)
+            outcome = ("deadline_exceeded" if reason == "timeout" else
+                       "cancelled" if reason is not None else "completed")
+            # Capped streams are never the command's whole output: the
+            # runner's flags cover its capture, decoding and redaction passes,
+            # and the result's own bound is checked here too. Each stream is
+            # recorded on its own, from the result its text comes from.
+            truncated = {stream: _stream_truncated(origin, stream) for stream, origin in (
+                ("stdout", started), ("stderr", started if started is not None else created))}
+            capped = any(truncated.values())
+            exec_reaper.write_receipt(receipt, {
+                "state": "finished", "outcome": outcome, "exit_code": exit_code, "started": ran,
+                "attach_exit": getattr(started, "returncode", None), "attach_ok": attach_ok,
+                "stdout_truncated": truncated["stdout"], "stderr_truncated": truncated["stderr"],
+                "output_capped": capped, "output_complete": bool(attach_ok) and not capped})
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+        if prelaunch is not None and reason is None:
+            return refused(prelaunch_code, prelaunch)
+        source = started if started is not None else created
+        removed = bool(cleanup and cleanup["removed_verified"])
+        data = {"ok": exit_code == 0 and reason is None and bool(attach_ok),
+                "mutated": False, "instance": instance, "service": "wp", "container": container,
+                "container_removed": removed,
+                "stdout": _bounded_exec_output(getattr(started, "stdout", "") or ""),
+                "stderr": _bounded_exec_output(getattr(source, "stderr", "") or ""),
+                "exit_code": (124 if reason == "timeout" else 130 if reason is not None
+                              else exit_code if exit_code is not None else 125)}
+        if reason is not None:
+            data["reason"] = {"code": "exec_timed_out" if reason == "timeout" else f"exec_{reason}",
+                              **({"timeout_seconds": timeout} if reason == "timeout" else {})}
+            if ended is not None:
+                # The job was no longer running when its command was about to start.
+                data["reason"]["job_lifecycle"] = ended
+                data["stderr"] += (f"\nsandbox: the job was {ended} before its command started; "
+                                   "the command did not run\n")
+        elif problem is not None:
+            data["reason"] = {"code": "wordpress_exec_service_unavailable", "detail": problem}
+            data["stderr"] += f"\nsandbox: {problem}\n"
+        elif started is not None and ran is False:
+            data["output_incomplete"] = True
+            data["reason"] = {"code": "exec_not_started",
+                              "detail": "Docker never started the container; the command did not run"}
+            data["stderr"] += "\nsandbox: the container was never started; the command did not run\n"
+        elif exit_code is None:
+            data["output_incomplete"] = True
+            data["reason"] = {"code": "exec_attach_failed",
+                              "detail": "the attachment ended and Docker did not report the "
+                                        "container's exit status"}
+            data["stderr"] += "\nsandbox: lost the container's output; it was stopped and removed\n"
+        elif not attach_ok:
+            data["output_incomplete"] = True
+            data["reason"] = {"code": "exec_output_incomplete",
+                              "detail": "the attach client exited with its own status, not the "
+                                        "container's; its output may be incomplete"}
+            data["stderr"] += "\nsandbox: the command's output may be incomplete\n"
+        if not removed:
+            data["stderr"] += ("\nsandbox: the exec container was not confirmed removed; the next "
+                               "cleanup sweep removes it (sb job-reconcile runs one)\n")
+        for stream, origin in (("stdout", started), ("stderr", source)):
+            if _stream_truncated(origin, stream):
+                data[f"{stream}_truncated"] = True
+        return data
+
     def _wordpress_power(request: OperationRequest, operation: str):
         """Start/stop an existing Docker WordPress stack without reconciling it.
 
@@ -1037,7 +1312,7 @@ def runtime_service(cfg):
         "compose.remote-deploy",
     })
     adapters = builtin_adapter_registry(
-        {"ensure": ensure, "apply": apply, "status": status,
+        {"ensure": ensure, "apply": apply, "status": status, "exec": wordpress_exec,
          "resume": lambda request: _wordpress_power(request, "resume"),
          "suspend": lambda request: _wordpress_power(request, "suspend")}, compose=compose,
     )
@@ -1499,8 +1774,12 @@ def target_service():
                          remote_list=list_remotes, capability_discovery=get_execution_remote)
 
 
-def durable_job_dependencies():
-    """Compose host-local durable-job services for CLI and MCP adapters."""
+def durable_job_dependencies(*, exec_startup_sweep: bool = True):
+    """Compose host-local durable-job services for CLI and MCP adapters.
+
+    ``exec_startup_sweep=False`` skips the detached exec container sweep,
+    for a caller that runs and reports its own (``sb job-reconcile``).
+    """
     import time
     import sandbox_core as sc
 
@@ -1568,6 +1847,12 @@ def durable_job_dependencies():
     # interrupted. Reconcile bounded active state before exposing services so
     # callers never inherit a stale running/lease claim as healthy work.
     job.reconcile_startup()
+    # Exec containers whose jobs ended are removed here too, by a detached
+    # sweep (status and cancel never wait for Docker), at most once a minute
+    # and only where exec jobs ran (exec_reaper.startup_sweep).
+    if exec_startup_sweep:
+        from sandbox.jobs import exec_reaper
+        exec_reaper.startup_sweep(repository)
     return {
         "job_service": job,
         "target_service": target,

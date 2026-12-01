@@ -685,6 +685,188 @@ memory. Changed, unsupported, or oversized captures remain partial. The
 capability and producer wiring passed isolated supported CLI/MCP exercises.
 Installed-controller and production verification remain separate gates.
 
+`sb exec` requires a project descriptor (`sandbox.config.json`, `.yml`, or
+`.yaml`). A plain directory is refused before source transfer or instance
+creation; use `sb job-start` for host commands. Remote exec pushes the checkout's
+HEAD plus the deployer's dirty overlay and runs at the checkout root, so before
+any transfer it refuses (`exec_descriptor_not_transferred`) a descriptor that
+push would not carry. The overlay rule is the deployer's own (regular files
+only, no symbolic links); otherwise the descriptor must be in HEAD as a file, or
+as a committed relative symlink whose target is carried the same way. A shared
+config home under `$SANDBOX_HOME/projects`, an ignored or submodule path, a
+project root below the checkout root, and a directory that is not a Git
+checkout with a commit are all refused. Keep a committed descriptor in the
+checkout root or its `.config/sandbox`.
+
+WordPress projects using Docker run argv in a one-off container of the `wp`
+service, in a Compose project of its own, `sandbox-exec-<job id>`. Sandbox
+copies the `wp` service from the stack's resolved Compose config (`wp` named
+explicitly, so a profiled service counts) into a generated file: no ports,
+container name, dependencies, health check or restart policy; argv[0] as
+entrypoint; and four labels: `sandbox.job=<job id>`,
+`sandbox.job.binding=<nonce>` (one random value per launch),
+`sandbox.job.kind=wordpress-exec` and `sandbox.job.registry=<registry id>` (a
+random ID stored once in the job registry's own database, so a registry
+recreated at the same path gets a new one). The
+stack's networks and named volumes are attached as `external`. A `wp` service
+that uses `volumes_from` or a `service:`/`container:` network mode is refused
+with `wordpress_exec_unsupported_service_shape`, naming the field: Docker
+resolves those against other containers, which a one-off copy cannot
+reproduce, and no stack Sandbox generates uses them. The stack must be up:
+Docker must list every external network and volume, and the stack's own `wp`
+container (found by its Compose project and service labels, one-off
+containers excluded) must be running, before anything is created and again
+right before the command starts. Otherwise the job ends refused with
+`wordpress_exec_stack_not_up` and the `sb up` remedy, and a container already
+created is removed. Only Docker's own "no such"/"not found" answer counts as
+absent; any other probe failure is an engine failure
+(`wordpress_exec_launch_refused`). Because the project is separate, the
+stack's `up --remove-orphans` never removes an exec container, and an exec
+create never removes the stack's orphans: `COMPOSE_REMOVE_ORPHANS` and other
+`COMPOSE_*` selectors are cleared for exec calls, and they run with
+`--env-file /dev/null` so the project's `.env` cannot set them again. Each
+launch resolves its engine once: `DOCKER_HOST` when set, else the endpoint
+of the Docker CLI's current context. Every Docker and Compose call of that
+launch (preflight, create, the nonce lookup, start, inspect and removal) gets
+it as `DOCKER_HOST` with `DOCKER_CONTEXT` unset, so a context switch during
+the launch cannot move a step to another engine. A context with TLS material
+is pinned by name (`DOCKER_CONTEXT`) instead. The
+resolved config already escapes `$`; only argv is escaped, and the file is
+read back through `compose config` before anything is created. The read-back
+is private: it is parsed and compared in memory without the redaction used
+for shown output, and a difference names only the field (entrypoint, command,
+environment, working directory, user, network mode, mounts with their access
+mode), never its value. A value Compose would interpolate differently is
+refused (`wordpress_exec_service_unavailable`). The command's timeout is one
+budget that starts before this preflight: every Docker probe, the range lock
+wait, the range preparation (its config read and allocation) and the Compose
+calls get what is left, with no
+minimum, and a step that runs out ends the job `timed_out` before anything is
+created. The file holds resolved environment, so it is deleted when the
+command ends, or by the supervisor when the job ends if the child was killed
+first.
+
+Sandbox creates the container with `docker compose up --no-start --no-deps`,
+finds its ID by the nonce label, then runs `docker start -a` and `docker wait`
+on that ID, so Docker, not the attach client, reports the exit status. Right
+before `docker start`, the child reads the job's lifecycle once from the
+registry: a job that is no longer `running` (cancelled, or ended while the
+container was created) never starts the command; its container is removed by
+nonce and the result is exit 130 with reason `exec_cancelled` or
+`exec_interrupted`, naming the lifecycle it saw. A start client that times out
+or is cancelled leaves the container to the same removal by nonce (`rm -f`
+stops it first) and reports the timeout or cancel. Output
+comes from the attached streams: each is capped at 1 MiB and stdout and
+stderr stay apart. When the attached client returns while Docker still
+reports the container running, the attachment broke: the result is exit 125
+with reason `exec_attach_failed` and `output_incomplete`; the same happens
+when `docker wait` returns no exit status. A container Docker never started
+(its `State.StartedAt` is still zero, as when the attach fails before the
+start) did not run the command: the result is exit 125 with reason
+`exec_not_started`, never the created container's 0. Output is complete only
+when both attached streams reached their end, Docker shows the container
+started and exited, `docker wait` returns its code, and the attach client
+itself exited with that same code; a client that exited with its own status
+is reported `output_incomplete` (reason `exec_output_incomplete`) with the
+container's code. A stream that hit its 1 MiB cap is never complete either:
+the result carries `stdout_truncated` or `stderr_truncated`. That counts
+every pass that bounds the text: the raw capture, UTF-8 decoding, redaction
+and the result's own 1 MiB bound. Both flags are kept, one per stream, in the
+job's receipt and in its durable result (`result_json`). In each of these
+cases the job's output is recorded as `partial`, never as complete. The
+container logs with `json-file`, `max-size=1m`, `max-file=1`, so Docker keeps
+at most about 1 MiB of it on disk. On a timeout, SIGTERM or SIGINT, Sandbox
+stops waiting and keeps the output written so far. A timeout returns exit 124
+with reason `exec_timed_out`; a command stopped at the deadline ends the job
+`timed_out` with exit code 124 in its durable row (CLI exit 124), whatever
+signal ended the child, while an argv that itself exits 124 ends `failed`
+with exit 124. Herd instances have no container and are refused. Compose
+projects use their declared public service.
+
+WordPress exec always runs as a durable job of its own kind,
+`wordpress-exec`: bare `sb exec` waits on one attached, and MCP
+`instance_exec` submits one and returns its `job_id` (read it with
+`job_status` and `job_output`). The adapter refuses to start a container
+anywhere else (`wordpress_exec_requires_job`), including a `runtime-exec` job
+from a controller older than this. The command gets the job deadline minus a
+20 s cleanup reserve. With `--json`, the top-level `ok` is true only when the
+job succeeded with exit code 0; local and remote exec use the same rule, and
+so does the shell exit status without `--json`. A remote job's wrapper names
+the staged workspace's default instance explicitly (`--project-dir` and
+`--label default`, with `SANDBOX_INSTANCE` and `SANDBOX_LABEL` unset), the
+same pair its admission locks. The
+workspace label stays the lease key. Admission on the execution host also
+takes a per-instance lock (`wp-exec-<hash>` of the project root and instance
+label), so two exec jobs of one instance queue behind each other whatever
+their `--workspace`, and a remote job and host-local exec on the same staged
+instance contend for the same lock.
+
+Cleanup is by label. When the command ends (success, failure, timeout or
+cancel), the job removes every container carrying its launch's nonce, then
+finishes normally and frees its lease; it never waits on Docker to prove
+anything. Whatever survives that (a crashed or killed child, a create that
+lands after the job ended, a removal that failed) is left to the sweep. A
+sweep considers only containers that carry this registry's whole label set
+(job, nonce, kind and registry ID) and whose Compose project and service
+labels are the job's own (`sandbox-exec-<job id>`, `exec`); any other
+container, including one with only the registry label, is ignored. Of those
+it removes the ones whose job is no longer running, or is unknown to the
+registry, once they are older than the 60-second grace period. The exception
+is the supervisor's own job when it ends: its containers are removed at once,
+at any age. A removal that fails is retried by the next eligible sweep.
+
+The sweep runs when an exec job's supervisor ends, in `sb
+job-reconcile` and MCP `job_reconcile`, and at most once a minute in a
+detached process when a controller opens the job services on a host that has
+run exec jobs. That startup sweep is claimed under a non-blocking lock on
+`exec-sweep.stamp` beside the registry, so one process runs it and status or
+cancel never wait for Docker. `sb job-reconcile` runs its own sweep inline
+and reports it: `exec_containers_removed` (IDs removed),
+`exec_sweep_failures` (each container Docker did not remove, with its error)
+and `exec_sweep_error` (why the sweep did not finish). It never removes a
+container by name, never touches a running or cancelling job's container,
+and never touches another registry's containers. `sb job-cancel` works as
+for any job, `--force` included: it marks the job cancelling and signals its
+process group.
+
+A container left behind by a crash or a late create is removed by the next
+eligible sweep (job end, reconcile or controller startup) once its job is no
+longer running and the grace period has passed.
+
+Known limits of WordPress exec:
+
+- A container can keep running after its job has ended, until the next
+  sweep: a create that lands late, or a child killed before it removed its
+  container. Run `sb job-reconcile` to sweep at once. A terminal exec result
+  cannot prove to rendered-source recovery that every Docker consumer stopped.
+- Cancellation or stack shutdown can coincide with Docker accepting a start
+  request. The same sweep handles a container left by that race.
+- The sweep asks the engine the Docker CLI selects at that moment. A
+  container created on another engine (the launch's engine, when
+  `DOCKER_HOST` or the context changed since) is not seen until a sweep runs
+  against that engine.
+- The attach client's exit status is the only attach-completion signal the
+  Docker CLI gives. An attach error whose status happens to equal the
+  command's own exit code cannot be told apart from a clean exit.
+
+Before staging a remote WordPress exec, the controller asks the remote's
+installed `sb` for `job.wordpress-exec.v1` through the job transport. It gives
+the `sb remote service migrate` remedy only when the remote answers without
+the contract; SSH failures and timeouts are reported as transport errors.
+Descriptor symlinks may not contain `..`.
+
+Local durable jobs decide host or managed-native once: the job service checks
+that decision again when it writes the descriptor and refuses a change
+(`execution_runtime_changed`) before anything starts. Managed-native jobs
+receive the original argv; Docker-backed jobs re-enter the instance path with
+the one instance resolved before submission. On every local path the project is
+`--project-dir` or the current directory's project, and `--instance`/`--label`
+(or `SANDBOX_INSTANCE`/`SANDBOX_LABEL`, CLI first) must name a record of that
+project, or exec refuses with `exec_selector_conflict`. Attached local exec
+prints up to 1 MiB of each retained stream on its own stream, says how to resume
+the rest, and exits with the child's status (a deadline is 124, a signal N is
+128+N). Remote jobs ensure the declared instance before execution.
+
 Generic Compose `exec` success returns stdout bounded to 1 MiB; overflow keeps
 both edges around an explicit truncation marker. Failures retain stdout and
 stderr independently, each bounded to the 1 MiB process-runner limit; when a
@@ -880,7 +1062,7 @@ Use the same runtime operations without an MCP client:
 ./sb skill show sandbox-cli       # CLI-first operating skill
 ./sb ensure                       # start/reconcile local instance
 ./sb ensure --json --reveal-login # ...and emit a usable admin autologin URL
-./sb exec -- sh -lc 'npm test'    # generic Compose projects only
+./sb exec -- sh -lc 'npm test'    # WordPress wp service or Compose public service
 ./sb exec --project-dir <dir> -- sh -lc 'npm test'  # select project from any cwd
 ./sb deploy --remote <name> --ensure --expose
 ./sb wp --remote <name> --project-dir . --timeout 60 -- plugin list

@@ -16,6 +16,7 @@ from typing import Any, Iterator
 from sandbox.services.redaction import require_safe_argv
 
 from ._trace_snapshot import SnapshotBudget, SnapshotMissing, read_connection
+from .exec_reaper import release_instance
 from .models import Health, JobSubmission, Lifecycle, new_job_id, validate_job_id, validate_transition
 
 
@@ -1394,6 +1395,7 @@ class JobRepository:
             from .slot_handover import release_slot
             release_slot(connection, job_id)
             connection.execute("DELETE FROM workspace_leases WHERE job_id=?", (job_id,))
+            release_instance(connection, job_id)
 
     def mark_retained_metadata_unavailable(self, job_id: str, *, logs: bool = False,
                                            artifacts: bool = False,

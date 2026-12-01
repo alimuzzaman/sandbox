@@ -1027,7 +1027,13 @@ def cmd_job_reconcile(_cfg, args) -> None:
             remote_sb_path=_remote.remote_sb_path,
         ).control(args.remote, ["job-reconcile", "--limit", str(args.limit)])
     else:
-        result = durable_job_dependencies()["job_service"].reconcile_startup(limit=args.limit)
+        # The sweep runs here, inline, so its removals and failures are the
+        # ones reported; the detached startup sweep is skipped.
+        service = durable_job_dependencies(exec_startup_sweep=False)["job_service"]
+        result = service.reconcile_startup(limit=args.limit)
+        # Exec containers whose jobs ended or are unknown here (exec_reaper).
+        from sandbox.jobs import exec_reaper
+        exec_reaper.reconcile_into(result, service.repository)
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:

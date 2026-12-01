@@ -366,6 +366,12 @@ def instance_exec(command: list[str], project_dir: str,
     Shell text is intentionally not accepted; callers that need a shell must
     explicitly pass ``["sh", "-lc", ...]`` and therefore make that boundary
     visible to policy and audit logs.
+
+    A WordPress project (and any remote target) runs the argv as a durable
+    job and returns its ``job_id`` at once, without the command's output:
+    read progress and the result with ``job_status`` and the streams with
+    ``job_output``. A container the job could not remove is removed by the
+    next cleanup sweep (job end, ``job_reconcile`` or controller startup).
     """
     if not command or any(not isinstance(item, str) or not item for item in command):
         return {"ok": False, "code": "invalid_command",
@@ -374,16 +380,19 @@ def instance_exec(command: list[str], project_dir: str,
                    or execution_profile is not None or stall_seconds is not None
                    or cancel_grace_seconds is not None or cancel_on_stall is not None
                    or cleanup_policy is not None)
+    from sandbox.commands.runtime import _wordpress_exec_selected, wordpress_exec_job
     if not durable:
         # A project-level remote-first policy must route instance execution to
         # the durable remote controller even when the MCP caller omits target
-        # options. Local projects retain the historical direct invocation.
+        # options. A WordPress project always runs as a durable wordpress-exec
+        # job (its adapter refuses any other entry point). Other local
+        # projects retain the historical direct invocation.
         try:
             from sandbox.application.context import durable_job_dependencies
             from sandbox.jobs.models import TargetRequest
             target = durable_job_dependencies()["target_service"].resolve(
                 TargetRequest(project_dir=project_dir, required_capability="job.exec"))
-            durable = target.kind == "remote"
+            durable = target.kind == "remote" or _wordpress_exec_selected(target.project_root)
         except Exception:
             durable = False
     if durable:
@@ -393,7 +402,9 @@ def instance_exec(command: list[str], project_dir: str,
                                    execution_profile=execution_profile, stall_seconds=stall_seconds,
                                    cancel_grace_seconds=cancel_grace_seconds,
                                    cancel_on_stall=cancel_on_stall, cleanup_policy=cleanup_policy,
-                                   kind="runtime-exec")
+                                   kind="runtime-exec",
+                                   prepare=lambda target, argv, deadline: wordpress_exec_job(
+                                       target, argv, deadline, label=label))
         return {"ok": bool(job.get("ok")), "operation": "exec", **job}
     return _typed_invoke(project_dir, label, "exec", {"argv": command})
 

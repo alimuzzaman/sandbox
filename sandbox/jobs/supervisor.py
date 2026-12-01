@@ -21,6 +21,7 @@ from .storage import JobStorage
 from .artifacts import collect as collect_artifacts
 from .metrics import append as append_metric, sample as sample_metric
 from sandbox.services.redaction import redact_structure, redact_text
+from . import exec_reaper
 
 # Waits out the install gate's hold of job admission (pins.INSTALL_GATE),
 # which the unit's TimeoutStopSec=30 bounds, and other short writers.
@@ -68,7 +69,16 @@ _CHILD_CONTEXT_KEYS = {
     "source_identity": "SANDBOX_DURABLE_SOURCE_IDENTITY",
     "source_commit": "SANDBOX_DURABLE_SOURCE_COMMIT",
     "source_dirty_digest": "SANDBOX_DURABLE_SOURCE_DIRTY_DIGEST",
+    # WordPress exec jobs only (exec_reaper.BOUND_KINDS): the job's deadline
+    # in epoch seconds, the receipt the command's outcome is reported in, the
+    # registry ID its container carries as a label, and the registry's path
+    # (read once before the command starts, for the job's lifecycle).
+    "deadline_at": "SANDBOX_DURABLE_DEADLINE_AT",
+    "exec_receipt": "SANDBOX_DURABLE_EXEC_RECEIPT",
+    "exec_registry_id": "SANDBOX_DURABLE_EXEC_REGISTRY_ID",
+    "exec_registry": "SANDBOX_DURABLE_EXEC_REGISTRY",
 }
+_EXEC_CONTEXT = ("deadline_at", "exec_receipt", "exec_registry_id", "exec_registry")
 
 
 @contextmanager
@@ -167,6 +177,8 @@ def run_descriptor(path: str | Path) -> int:
     selector = None
     release_authority = True
     observed_descendants: set[int] = set()
+    exec_receipt = None
+    exec_job = False
     try:
         current = repository.get(job_id)
         if current["lifecycle"] in {
@@ -195,7 +207,23 @@ def run_descriptor(path: str | Path) -> int:
             return _run_managed_native(descriptor, repository, output)
         stdin = _inherited_server_cli_stdin(descriptor, current)
         original_remaining = _server_cli_deadline_remaining(descriptor, current)
-        with _child_identity_context(descriptor.get("authoritative_context"), descriptor.get('environment')) as environment:
+        child_context = dict(descriptor.get("authoritative_context") or {})
+        for field in _EXEC_CONTEXT:
+            child_context.pop(field, None)
+        if (child_context.get("execution_kind") in exec_reaper.BOUND_KINDS
+                and descriptor.get('environment') is None):
+            # The child labels its one-off container with this job and registry ID.
+            exec_job = True
+            try:
+                child_context["exec_registry_id"] = exec_reaper.registry_id(repository)
+            except Exception:  # noqa: BLE001 - without it the child refuses to launch
+                pass
+            child_context["exec_registry"] = str(repository.path)
+            exec_receipt = storage.job_dir(job_id) / exec_reaper.RECEIPT_NAME
+            exec_reaper.write_receipt(exec_receipt, {"state": "reserved"})
+            child_context["deadline_at"] = f"{time.time() + int(descriptor['deadline_seconds']):.3f}"
+            child_context["exec_receipt"] = str(exec_receipt)
+        with _child_identity_context(child_context, descriptor.get('environment')) as environment:
             command = subprocess.Popen(
                 descriptor["argv"], cwd=descriptor["cwd"],
                 env=environment, stdin=stdin,
@@ -346,16 +374,39 @@ def run_descriptor(path: str | Path) -> int:
         output.finish("stderr")
         integrity = output.complete()
         output_completeness = "complete" if streams_eof else "partial"
-        cessation = json.dumps({"owned_work_stopped": True, "stop_error": None,
-            "owned_descendants": sorted(observed_descendants)})
+        # Docker can accept a create after the child process group exits.
+        # Terminal exec status alone cannot prove source consumer cessation.
+        cessation = json.dumps({"owned_work_stopped": not exec_job, "stop_error": None,
+            "owned_descendants": sorted(observed_descendants),
+            **({"unproven": "exec_container_cessation_unverified"} if exec_job else {})})
         if unproven is not None:
             # Something the job started may still run: record that instead
             # of the proof, so no lease takeover or recovery relies on it.
             cessation = json.dumps({"owned_work_stopped": False, "stop_error": None,
                 "owned_descendants": sorted(observed_descendants), "unproven": unproven})
+        receipt = exec_reaper.read_receipt(exec_receipt) if exec_receipt is not None else None
+        if receipt is not None:
+            if receipt.get("output_complete") is False:
+                # The container's streams were cut short or never attached:
+                # the retained output is not the command's whole output.
+                output_completeness = "partial"
+            # Which of the command's streams was cut at its bound, each on its
+            # own, in the job's durable result.
+            cessation = json.dumps({**json.loads(cessation), **{
+                f"{stream}_truncated": receipt.get(f"{stream}_truncated") is True
+                for stream in ("stdout", "stderr")}})
+            if receipt.get("outcome") == "deadline_exceeded":
+                # The child stopped the command at the job's own deadline,
+                # keeping time to remove its container: a deadline expiry,
+                # unlike an argv that itself exits 124.
+                timed_out = True
+                return_code = 124
 
         if timed_out:
-            terminal_exit_code = 124 if (return_code is None or return_code == 0) else return_code
+            # A timed-out WordPress exec always records 124, whatever signal
+            # ended its child, as the job's own result says.
+            terminal_exit_code = 124 if (exec_job or return_code is None or return_code == 0) \
+                else return_code
             repository.transition(job_id, Lifecycle.TIMED_OUT, exit_code=terminal_exit_code,
                 termination_reason="deadline_exceeded", output_completeness=output_completeness,
                 integrity_sha256=integrity, result_json=cessation)
@@ -398,7 +449,7 @@ def run_descriptor(path: str | Path) -> int:
                 completeness=("storage_pressure" if pressure else "write_failed")
                     if output_error else "partial",
                 detail={"error": type(exc).__name__, "detail": str(exc)},
-                observed_descendants=observed_descendants)
+                observed_descendants=observed_descendants, exec_job=exec_job)
         except Exception:
             pass
         return 1
@@ -416,6 +467,14 @@ def run_descriptor(path: str | Path) -> int:
                 repository.release_leases(job_id)
         except Exception:
             pass
+        if exec_job:
+            # The generated Compose file holds resolved environment; a child
+            # killed before its own cleanup leaves it behind.
+            with suppress(OSError):
+                (storage.job_dir(job_id) / exec_reaper.OVERRIDE_NAME).unlink()
+            # The job has ended: remove its own container at any age (one the
+            # child could not), and other ended jobs' leftovers.
+            exec_reaper.sweep_quietly(repository, ended_job=job_id)
         try:
             from sandbox.application.workspace_service import finalize_terminal_workspace
             if release_authority:
@@ -863,7 +922,7 @@ def _stop_failed_child(command: subprocess.Popen, grace_seconds: int) -> bool:
 
 
 def _finalize_failure(command, descriptor, repository, *, reason, completeness, detail,
-                      observed_descendants: set[int] | None = None) -> bool:
+                      observed_descendants: set[int] | None = None, exec_job: bool = False) -> bool:
     stopped = command is None
     stop_error = None
     if command is not None:
@@ -874,8 +933,9 @@ def _finalize_failure(command, descriptor, repository, *, reason, completeness, 
     job_id = descriptor["job_id"]
     descendants = sorted(observed_descendants) if observed_descendants is not None else []
     detail = redact_structure({**detail, "termination_reason": reason,
-                               "owned_work_stopped": stopped, "stop_error": stop_error,
-                               "owned_descendants": descendants})
+                               "owned_work_stopped": stopped and not exec_job, "stop_error": stop_error,
+                               "owned_descendants": descendants,
+                               **({"unproven": "exec_container_cessation_unverified"} if exec_job else {})})
     if not stopped:
         # Immutable evidence also fences later startup reconciliation. Merely
         # losing this supervisor must not turn uncertain cessation into proof.

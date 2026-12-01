@@ -21,7 +21,7 @@ from .storage import JobStorage
 from .artifacts import collect as collect_artifacts
 from .metrics import append as append_metric, sample as sample_metric
 from sandbox.services.redaction import redact_structure, redact_text
-from . import exec_cessation
+from . import exec_reaper
 
 # Waits out the install gate's hold of job admission (pins.INSTALL_GATE),
 # which the unit's TimeoutStopSec=30 bounds, and other short writers.
@@ -69,63 +69,14 @@ _CHILD_CONTEXT_KEYS = {
     "source_identity": "SANDBOX_DURABLE_SOURCE_IDENTITY",
     "source_commit": "SANDBOX_DURABLE_SOURCE_COMMIT",
     "source_dirty_digest": "SANDBOX_DURABLE_SOURCE_DIRTY_DIGEST",
-    # WordPress exec jobs only (see _EXEC_HANDOFF_KINDS): the job's deadline
-    # in epoch seconds, the receipt the command's outcome is reported in, the
-    # launch gate's read end and the registry the launch is checked against.
+    # WordPress exec jobs only (exec_reaper.BOUND_KINDS): the job's deadline
+    # in epoch seconds, the receipt the command's outcome is reported in, and
+    # the registry label its container carries.
     "deadline_at": "SANDBOX_DURABLE_DEADLINE_AT",
     "exec_receipt": "SANDBOX_DURABLE_EXEC_RECEIPT",
-    "exec_gate": "SANDBOX_DURABLE_EXEC_GATE_FD",
-    "exec_registry": "SANDBOX_DURABLE_EXEC_REGISTRY",
+    "exec_scope": "SANDBOX_DURABLE_EXEC_SCOPE",
 }
-_EXEC_CONTEXT = ("deadline_at", "exec_receipt", "exec_gate", "exec_registry")
-
-# Job kinds whose child runs argv in a one-off container (``sb exec`` for a
-# WordPress project). Before the child starts, the supervisor binds the job
-# to its Docker engine and a label nonce; it opens the child's launch gate
-# only after the child's identity is persisted; and it lets the job end or
-# free its lease only once the child's one create is accounted for: never
-# sent, or its recorded container gone from Docker (exec_cessation).
-_EXEC_HANDOFF_KINDS = exec_cessation.BOUND_KINDS
-
-
-def _exec_settle(repository, job_id, *, stopped: bool, detail, exit_code=None) -> bool:
-    """Record the job's removal proof, or fence it; True when proven.
-
-    The job's one create decides (exec_cessation.resolve): never sent, sent
-    but never spawned, or the recorded (or adopted) container ID gone from
-    Docker. A group that could not be stopped keeps the fence. The child's
-    receipt is not a proof. The generated Compose file is deleted either way.
-    """
-    with exec_cessation.settling(repository, job_id):
-        if exec_cessation.binding(repository, job_id) is None:
-            return True
-        outcome = (exec_cessation.resolve(repository, job_id) if stopped
-                   else {"status": "unverified", "reason": "the job's process group did not stop"})
-        exec_cessation.discard_override(repository, job_id)
-        if outcome["status"] == "proven":
-            return True
-        detail = {**detail, "reason": outcome.get("reason"), "create": outcome.get("create")}
-        repository.put_heartbeat(job_id, supervisor_at=_iso(), health_evidence=detail)
-        exec_cessation.mark_unverified(repository, job_id, detail, exit_code=exit_code)
-        return False
-
-
-def _finalize_exec_failure(command, descriptor, repository, *, reason, completeness, detail,
-                           observed_descendants) -> bool:
-    """The supervisor-error path for a WordPress exec job: stop, prove, then fail."""
-    stopped = command is None
-    if command is not None:
-        try:
-            stopped = _stop_failed_child(command, int(descriptor.get("cancel_grace_seconds", 20)))
-        except BaseException:
-            stopped = False
-    observed = observed_descendants or set()
-    if not _exec_settle(repository, descriptor["job_id"], stopped=stopped,
-                        detail={"error": detail, "owned_descendants": sorted(observed)}):
-        return False
-    return _finalize_failure(None, descriptor, repository, reason=reason,
-                             completeness=completeness, detail=detail,
-                             observed_descendants=observed_descendants)
+_EXEC_CONTEXT = ("deadline_at", "exec_receipt", "exec_scope")
 
 
 @contextmanager
@@ -225,7 +176,7 @@ def run_descriptor(path: str | Path) -> int:
     release_authority = True
     observed_descendants: set[int] = set()
     exec_receipt = None
-    gate_read = gate_write = None
+    exec_job = False
     try:
         current = repository.get(job_id)
         if current["lifecycle"] in {
@@ -257,40 +208,24 @@ def run_descriptor(path: str | Path) -> int:
         child_context = dict(descriptor.get("authoritative_context") or {})
         for field in _EXEC_CONTEXT:
             child_context.pop(field, None)
-        if (child_context.get("execution_kind") in _EXEC_HANDOFF_KINDS
+        if (child_context.get("execution_kind") in exec_reaper.BOUND_KINDS
                 and descriptor.get('environment') is None):
-            daemon = exec_cessation.daemon_identity()
-            if not isinstance(daemon, dict):
-                # A refusal (str) is an engine WordPress exec does not support.
-                repository.transition(job_id, Lifecycle.FAILED, exit_code=126,
-                    termination_reason=("wordpress_exec_daemon_unsupported" if daemon
-                                        else "exec_daemon_unavailable"),
-                    output_completeness="complete",
-                    result_json=json.dumps({"error": daemon or "the Docker engine could not be identified"}))
-                return 1
-            exec_receipt = storage.job_dir(job_id) / exec_cessation.RECEIPT_NAME
-            # Bind first: from here the job ends only on a removal proof,
-            # whatever happens to this supervisor (exec_cessation).
-            exec_binding, exec_token = exec_cessation.bind(
-                repository, job_id, daemon,
-                gate_lock=storage.job_dir(job_id) / exec_cessation.GATE_LOCK_NAME)
-            exec_cessation.write_receipt(exec_receipt, {"state": "reserved"})
-            gate_read, gate_write = os.pipe()
+            # The child names its one-off container after this job and this
+            # registry; whatever earlier exec jobs left behind is swept first.
+            exec_job = True
+            exec_reaper.sweep_quietly(repository)
+            exec_receipt = storage.job_dir(job_id) / exec_reaper.RECEIPT_NAME
+            exec_reaper.write_receipt(exec_receipt, {"state": "reserved"})
             child_context["deadline_at"] = f"{time.time() + int(descriptor['deadline_seconds']):.3f}"
             child_context["exec_receipt"] = str(exec_receipt)
-            child_context["exec_gate"] = str(gate_read)
-            child_context["exec_registry"] = str(Path(descriptor["registry_path"]).resolve())
+            child_context["exec_scope"] = exec_reaper.registry_scope(descriptor["registry_path"])
         with _child_identity_context(child_context, descriptor.get('environment')) as environment:
             command = subprocess.Popen(
                 descriptor["argv"], cwd=descriptor["cwd"],
                 env=environment, stdin=stdin,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                start_new_session=True, close_fds=True,
-                pass_fds=() if gate_read is None else (gate_read,))
+                start_new_session=True, close_fds=True)
         release_authority = False
-        if gate_read is not None:
-            os.close(gate_read)
-            gate_read = None
         child = capture_process_identity(command.pid)
         if child is None:
             raise RuntimeError("could not capture child process identity")
@@ -306,16 +241,6 @@ def run_descriptor(path: str | Path) -> int:
                 child_cgroup if (child_cgroup := _linux_cgroup_path(command.pid))
                 not in {None, "/", _linux_cgroup_path(os.getpid())} else None),
             child_start_identity=child.start_identity)
-        if gate_write is not None:
-            # The child's identity is persisted: a recovery that finds this
-            # event knows which launcher to prove gone (exec_cessation).
-            exec_cessation.authorize(repository, job_id, exec_binding)
-            try:
-                os.write(gate_write, exec_token.encode("ascii"))
-            except BrokenPipeError:
-                pass  # the child already exited: it can no longer launch
-            os.close(gate_write)
-            gate_write = None
         observed_at = _iso()
         repository.put_heartbeat(job_id, supervisor_at=observed_at, health_evidence={
             "process_alive": True, "child_observed": True, "owned_descendants": [],
@@ -452,36 +377,24 @@ def run_descriptor(path: str | Path) -> int:
             # of the proof, so no lease takeover or recovery relies on it.
             cessation = json.dumps({"owned_work_stopped": False, "stop_error": None,
                 "owned_descendants": sorted(observed_descendants), "unproven": unproven})
-
-        if exec_receipt is not None:
-            # The job's one create is accounted for from recorded state and
-            # Docker, not from which processes remain (exec_cessation.resolve).
-            if not _exec_settle(repository, job_id, stopped=stopped, exit_code=return_code,
-                                detail={"owned_descendants": sorted(observed_descendants)}):
-                # A container may still run: keep the lease. Like any unproven
-                # stop (_finalize_failure), the job stays non-terminal: the
-                # registry refuses a terminal state behind this fence, and the
-                # lease reaper skips fenced jobs.
-                release_authority = False
-                return 1
-            # The receipt reports the command's outcome, never cessation.
-            receipt = exec_cessation.read_receipt(exec_receipt)
-            if receipt is not None and receipt.get("output_complete") is False:
+        receipt = exec_reaper.read_receipt(exec_receipt) if exec_receipt is not None else None
+        if receipt is not None:
+            if receipt.get("output_complete") is False:
                 # The container's streams were cut short or never attached:
                 # the retained output is not the command's whole output.
                 output_completeness = "partial"
-            if receipt is not None:
-                # Which of the command's streams was cut at its bound, each on
-                # its own, in the job's durable result.
-                cessation = json.dumps({**json.loads(cessation), **{
-                    f"{stream}_truncated": receipt.get(f"{stream}_truncated") is True
-                    for stream in ("stdout", "stderr")}})
-            if receipt is not None and receipt.get("outcome") == "deadline_exceeded":
-                # The child reserved cleanup time and stopped the command at
-                # the job's own deadline: that is a deadline expiry, unlike an
-                # argv that itself exits 124.
+            # Which of the command's streams was cut at its bound, each on its
+            # own, in the job's durable result.
+            cessation = json.dumps({**json.loads(cessation), **{
+                f"{stream}_truncated": receipt.get(f"{stream}_truncated") is True
+                for stream in ("stdout", "stderr")}})
+            if receipt.get("outcome") == "deadline_exceeded":
+                # The child stopped the command at the job's own deadline,
+                # keeping time to remove its container: a deadline expiry,
+                # unlike an argv that itself exits 124.
                 timed_out = True
                 return_code = 124
+
         if timed_out:
             terminal_exit_code = 124 if (return_code is None or return_code == 0) else return_code
             repository.transition(job_id, Lifecycle.TIMED_OUT, exit_code=terminal_exit_code,
@@ -519,13 +432,7 @@ def run_descriptor(path: str | Path) -> int:
         output_error = isinstance(exc, OutputError)
         pressure = output_error and "pressure" in str(exc)
         try:
-            if gate_write is not None:
-                # Closing the gate unopened refuses the child's launch.
-                with suppress(OSError):
-                    os.close(gate_write)
-                gate_write = None
-            release_authority = (_finalize_failure if exec_receipt is None
-                                 else _finalize_exec_failure)(
+            release_authority = _finalize_failure(
                 command, descriptor, repository,
                 reason=("storage_pressure" if pressure else "output_storage_failed")
                     if output_error else "supervisor_error",
@@ -537,10 +444,6 @@ def run_descriptor(path: str | Path) -> int:
             pass
         return 1
     finally:
-        for descriptor_fd in (gate_read, gate_write):
-            if descriptor_fd is not None:
-                with suppress(OSError):
-                    os.close(descriptor_fd)
         if selector is not None:
             with suppress(Exception):
                 selector.close()
@@ -554,6 +457,14 @@ def run_descriptor(path: str | Path) -> int:
                 repository.release_leases(job_id)
         except Exception:
             pass
+        if exec_job:
+            # The generated Compose file holds resolved environment; a child
+            # killed before its own cleanup leaves it behind.
+            with suppress(OSError):
+                (storage.job_dir(job_id) / exec_reaper.OVERRIDE_NAME).unlink()
+            # The job has ended: remove its own container at any age (one the
+            # child could not), and other ended jobs' leftovers.
+            exec_reaper.sweep_quietly(repository, ended_job=job_id)
         try:
             from sandbox.application.workspace_service import finalize_terminal_workspace
             if release_authority:

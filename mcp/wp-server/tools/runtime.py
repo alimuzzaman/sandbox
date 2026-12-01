@@ -370,8 +370,8 @@ def instance_exec(command: list[str], project_dir: str,
     A WordPress project (and any remote target) runs the argv as a durable
     job and returns its ``job_id`` at once, without the command's output:
     read progress and the result with ``job_status`` and the streams with
-    ``job_output``. A job that could not prove its container removed stays
-    ``cancelling``; ``job_reconcile`` proves it gone and frees the lease.
+    ``job_output``. A container the job could not remove is removed by the
+    next cleanup sweep (job end, ``job_reconcile`` or controller startup).
     """
     if not command or any(not isinstance(item, str) or not item for item in command):
         return {"ok": False, "code": "invalid_command",

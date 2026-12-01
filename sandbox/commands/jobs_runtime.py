@@ -381,19 +381,6 @@ def configure_reconcile_parser(parser) -> None:
     parser.add_argument("--job-id", help="plan recovery of only this original server host-exec lease")
     parser.add_argument("--confirm", action="store_true", help="retire the exact planned original exec lease")
     parser.add_argument("--expected-plan", help="sha256 plan binding required with --confirm")
-    parser.add_argument("--release-unknown-create", action="store_true",
-                        help="with --job-id: release a WordPress exec job whose container create "
-                             "has an unknown outcome, on recorded evidence (needs --reason and "
-                             "--accept-live-client-risk). It needs the job's processes and the "
-                             "launcher's process group gone, then a fresh Docker listing with no "
-                             "labelled container")
-    parser.add_argument("--reason", help="why the operator releases the unknown create")
-    parser.add_argument("--accept-live-client-risk", action="store_true",
-                        help="with --release-unknown-create: release although the evidence "
-                             "cannot prove every Compose client gone. A client that left the "
-                             "launcher's process group (setsid), or a request the daemon already "
-                             "accepted, can still create the container after the listing, and "
-                             "nothing would then hold it")
     parser.add_argument("--remote",
                         help="reconcile durable jobs on a provisioned remote controller")
     parser.add_argument("--json", action="store_true")
@@ -1007,18 +994,9 @@ def cmd_job_reconcile(_cfg, args) -> None:
     job_id = getattr(args, "job_id", None)
     confirm = getattr(args, "confirm", False)
     expected = getattr(args, "expected_plan", None)
-    release = bool(getattr(args, "release_unknown_create", False))
-    reason = getattr(args, "reason", None)
-    accept_risk = bool(getattr(args, "accept_live_client_risk", False))
     scoped = job_id is not None
-    if ((not scoped and (confirm or expected is not None or release or reason is not None
-                         or accept_risk))
-            or (scoped and args.limit != 200)):
+    if (not scoped and (confirm or expected is not None)) or (scoped and args.limit != 200):
         raise ValueError("exact exec recovery cannot be combined with global reconciliation options")
-    if release != (reason is not None):
-        raise ValueError("--release-unknown-create and --reason go together")
-    if accept_risk and not release:
-        raise ValueError("--accept-live-client-risk applies only with --release-unknown-create")
     if scoped:
         from sandbox.jobs.models import validate_job_id
         validate_job_id(job_id)
@@ -1029,10 +1007,6 @@ def cmd_job_reconcile(_cfg, args) -> None:
             from sandbox.core import _remote
             from sandbox.transports.remote_jobs import RemoteJobTransport
             argv = ["job-reconcile", "--job-id", job_id]
-            if release:
-                argv.extend(["--release-unknown-create", "--reason", reason])
-            if accept_risk:
-                argv.append("--accept-live-client-risk")
             if confirm:
                 argv.extend(["--confirm", "--expected-plan", expected])
             result = RemoteJobTransport(deploy=_remote.deploy_exact_working_tree,
@@ -1040,9 +1014,7 @@ def cmd_job_reconcile(_cfg, args) -> None:
                 remote_sb_path=_remote.remote_sb_path).control(args.remote, argv)
         else:
             from sandbox.application.server_cli_exec_recovery import reconcile_exec_lease
-            result = reconcile_exec_lease(job_id, confirm=confirm, expected_plan=expected,
-                                          release_unknown_create=release, reason=reason,
-                                          accept_live_client_risk=accept_risk)
+            result = reconcile_exec_lease(job_id, confirm=confirm, expected_plan=expected)
         print(json.dumps(result, sort_keys=True))
         return
     if args.remote:
@@ -1057,10 +1029,9 @@ def cmd_job_reconcile(_cfg, args) -> None:
     else:
         service = durable_job_dependencies()["job_service"]
         result = service.reconcile_startup(limit=args.limit)
-        # The bounded background step that proves WordPress exec containers
-        # gone; status reads and service startup never call Docker.
-        from sandbox.jobs import exec_cessation
-        exec_cessation.reconcile_into(result, service, limit=args.limit)
+        # Exec containers whose jobs ended or are unknown here (exec_reaper).
+        from sandbox.jobs import exec_reaper
+        exec_reaper.reconcile_into(result, service.repository)
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:
@@ -1324,8 +1295,7 @@ def _exec_recovery_preconfiguration(args) -> bool:
     # selected server where --remote is intentionally absent.
     if (getattr(args, "job_id", None) is not None
             or getattr(args, "expected_plan", None) is not None
-            or getattr(args, "confirm", False)
-            or getattr(args, "release_unknown_create", False)):
+            or getattr(args, "confirm", False)):
         cmd_job_reconcile({}, args)
         return True
     return False

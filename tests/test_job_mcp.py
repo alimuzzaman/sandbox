@@ -389,17 +389,19 @@ class JobMcpTests(unittest.TestCase):
         for phrase in ("job_id", "job_status", "job_output", "job_reconcile"):
             self.assertIn(phrase, runtime.instance_exec.__doc__)
 
-    def test_job_reconcile_runs_the_bounded_wordpress_exec_cleanup(self):
+    def test_job_reconcile_sweeps_wordpress_exec_containers(self):
         from tools import jobs
-        from sandbox.jobs import exec_cessation
+        from sandbox.jobs import exec_reaper
         service = SimpleNamespace(repository=object(), scheduler=None,
                                   reconcile_startup=lambda limit: {"ok": True, "interrupted": ["a" * 32],
                                                                    "released_leases": []})
         with patch.object(jobs, "_job_service", service), \
-                patch.object(exec_cessation, "reconcile_active", return_value=["b" * 32]) as cleanup:
+                patch.object(exec_reaper, "sweep", return_value={
+                    "removed": ["d" * 64], "kept": 0, "error": None}) as sweep:
             result = jobs.job_reconcile(limit=7)
-        cleanup.assert_called_once_with(service.repository, scheduler=None, limit=7)
-        self.assertEqual(result["interrupted"], ["a" * 32, "b" * 32])
+        sweep.assert_called_once_with(service.repository)
+        self.assertEqual(result["interrupted"], ["a" * 32])
+        self.assertEqual(result["exec_containers_removed"], ["d" * 64])
 
     def _wordpress_instance_exec(self, target, **kwargs):
         import sandbox.commands.runtime as exec_runtime
@@ -433,7 +435,7 @@ class JobMcpTests(unittest.TestCase):
         self.assertIn("--in-instance", submitted[0].argv)
         self.assertEqual(submitted[0].argv[-4:], ("wp", "option", "get", "home"))
         # The workspace label stays the lease key; admission adds the
-        # instance lock from the argv (exec_cessation.row_lock_key).
+        # instance lock from the argv (exec_reaper.row_lock_key).
         self.assertEqual(submitted[0].workspace_label, "node")
 
     def test_remote_wordpress_instance_exec_probes_the_remote_before_submitting(self):

@@ -16,7 +16,7 @@ from typing import Any, Iterator
 from sandbox.services.redaction import require_safe_argv
 
 from ._trace_snapshot import SnapshotBudget, SnapshotMissing, read_connection
-from .exec_cessation import RESERVED_EVENTS, authority_refusal, release_instance
+from .exec_reaper import release_instance
 from .models import Health, JobSubmission, Lifecycle, new_job_id, validate_job_id, validate_transition
 
 
@@ -1204,12 +1204,10 @@ class JobRepository:
             raise ValueError("unsupported job transition fields")
         with self.transaction(immediate=True) as connection:
             if target in {Lifecycle.SUCCEEDED, Lifecycle.FAILED, Lifecycle.TIMED_OUT,
-                          Lifecycle.CANCELLED, Lifecycle.INTERRUPTED}:
-                # An unproven stop, or a bound exec container without a
-                # removal proof, keeps the job's authority (exec_cessation).
-                refusal = authority_refusal(connection, job_id)
-                if refusal is not None:
-                    raise ValueError(refusal)
+                          Lifecycle.CANCELLED, Lifecycle.INTERRUPTED} and connection.execute(
+                    "SELECT 1 FROM job_events WHERE job_id=? AND kind='supervisor_stop_uncertain' LIMIT 1",
+                    (job_id,)).fetchone():
+                raise ValueError("owned work cessation is uncertain; retain job authority")
             current = connection.execute("SELECT lifecycle, queue_reason FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if current is None:
                 raise JobNotFound(f"job {job_id!r} was not found")
@@ -1283,10 +1281,6 @@ class JobRepository:
         )
 
     def append_event(self, job_id: str, kind: str, payload: dict) -> int:
-        if kind in RESERVED_EVENTS:
-            # WordPress exec authority events are written only by
-            # exec_cessation, which checks them against the job's binding.
-            raise ValueError(f"event kind {kind!r} is reserved")
         with self.transaction(immediate=True) as connection:
             row = connection.execute(
                 "SELECT COALESCE(MAX(sequence), -1) + 1 FROM job_events WHERE job_id=?", (job_id,)
@@ -1394,9 +1388,10 @@ class JobRepository:
 
     def release_leases(self, job_id: str) -> None:
         with self.transaction(immediate=True) as connection:
-            refusal = authority_refusal(connection, job_id)
-            if refusal is not None:
-                raise ValueError(refusal)
+            if connection.execute(
+                    "SELECT 1 FROM job_events WHERE job_id=? AND kind='supervisor_stop_uncertain' LIMIT 1",
+                    (job_id,)).fetchone():
+                raise ValueError("owned work cessation is uncertain; retain job authority")
             from .slot_handover import release_slot
             release_slot(connection, job_id)
             connection.execute("DELETE FROM workspace_leases WHERE job_id=?", (job_id,))

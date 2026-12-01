@@ -524,11 +524,6 @@ class JobService:
             self.repository.children(snapshot["job_id"]))
 
     def get(self, job_id: str, *, reconcile: bool = True):
-        if reconcile:
-            # A WordPress exec job whose supervisor is gone reports cancelling
-            # with its lease kept, even before its child was published.
-            from sandbox.jobs import exec_cessation
-            exec_cessation.hold_if_lost(self.repository, job_id)
         snapshot = self.repository.snapshot(job_id)
         # A CI matrix's children are themselves kind="ci".  Treat only an
         # actual aggregate (or a dedicated matrix/plan record) as a parent;
@@ -720,10 +715,7 @@ class JobService:
                             result_json=json.dumps({"reconciled": True,
                                 "evidence": evidence.get("reasons", [])}, sort_keys=True))
                     except ValueError:
-                        # Owned work is unproven stopped (a WordPress exec
-                        # container): report it cancelling, keep the lease.
-                        from sandbox.jobs import exec_cessation
-                        exec_cessation.hold_unresolved(self.repository, job_id)
+                        pass
                 snapshot = self.repository.snapshot(job_id)
             snapshot["health"] = health.value
             snapshot["health_evidence"] = evidence
@@ -1245,12 +1237,6 @@ class JobService:
                 except ValueError:
                     pass
                 continue
-            from sandbox.jobs import exec_cessation
-            if exec_cessation.waiting_on_child(self.repository, row["job_id"]):
-                # A WordPress exec job whose create was sent and whose live
-                # child may still start Compose waits for the child; it is
-                # not lost yet. Jobs without an exec binding never wait here.
-                continue
             try:
                 self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
                     termination_reason="supervisor_lost", output_completeness="partial",
@@ -1261,10 +1247,7 @@ class JobService:
                     self.scheduler.release(row["job_id"])
                 interrupted.append(row["job_id"])
             except ValueError:
-                # Database only: proving a WordPress exec container gone is
-                # the bounded `sb job-reconcile` step, never startup's.
-                from sandbox.jobs import exec_cessation
-                exec_cessation.hold_unresolved(self.repository, row["job_id"])
+                pass
         stale = self.scheduler.reconcile_stale() if self.scheduler is not None else []
         for job_id in interrupted:
             self._finalize_terminal_workspace(job_id)
@@ -1467,15 +1450,8 @@ class JobService:
         if not verify_owned_process_identity(identity):
             raise RuntimeError("process_identity_mismatch")
         if snapshot["lifecycle"] != Lifecycle.CANCELLING.value:
-            from sandbox.jobs import exec_cessation
             try:
-                # A WordPress exec child writes "go" under its gate lock; the
-                # cancel commits under it too, so it lands either before "go"
-                # (which it then refuses) or after it. Other jobs hold none.
-                with exec_cessation.gate_locked(self.repository, job_id):
-                    self.repository.transition(job_id, Lifecycle.CANCELLING)
-            except TimeoutError:
-                raise RuntimeError("exec_gate_busy") from None
+                self.repository.transition(job_id, Lifecycle.CANCELLING)
             except ValueError:
                 # A second canceller or the supervisor can win this transition.
                 current = self.repository.snapshot(job_id)

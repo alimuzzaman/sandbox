@@ -413,10 +413,9 @@ def job_reconcile(*, limit: int = 200, remote: str | None = None) -> dict:
         if remote:
             return _remote_transport().control(remote, ["job-reconcile", "--limit", str(limit)])
         result = _job_service.reconcile_startup(limit=limit)
-        # Proving WordPress exec containers gone is this bounded step's,
-        # never a status read's.
-        from sandbox.jobs import exec_cessation
-        return exec_cessation.reconcile_into(result, _job_service, limit=limit)
+        # Exec containers whose jobs ended or are unknown here (exec_reaper).
+        from sandbox.jobs import exec_reaper
+        return exec_reaper.reconcile_into(result, getattr(_job_service, "repository", None))
     except Exception as exc:
         return {"ok": False, "code": "reconciliation_failed", "error": str(exc)}
 

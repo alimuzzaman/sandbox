@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from sandbox.config.job_scheduler import (
     DEFAULT_POLICY, JobSchedulerConfigError, JobSchedulerPolicy,
 )
-from . import exec_cessation
+from . import exec_reaper
 
 
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -288,10 +288,10 @@ class JobScheduler:
             if not workspace_compatible(connection, row, parallel_safe=parallel_safe):
                 raise self._refuse(WorkspaceBusy(
                     f"workspace {row['workspace_label']!r} is busy; use an isolated label or wait"))
-            if row.get("kind") in exec_cessation.BOUND_KINDS:
+            if row.get("kind") in exec_reaper.BOUND_KINDS:
                 # One WordPress exec job per instance on this host, whatever
                 # its workspace label or which controller submitted it.
-                busy = exec_cessation.claim_instance(connection, row)
+                busy = exec_reaper.claim_instance(connection, row)
                 if busy is not None:
                     raise self._refuse(WorkspaceBusy(busy))
             borrow = borrows_parent_slot(connection, row)
@@ -443,16 +443,12 @@ class JobScheduler:
             "WHERE j.job_id IS NULL OR j.lifecycle IN "
             "('succeeded','failed','timed_out','cancelled','interrupted')",
         ).fetchall()
-        # A terminal job whose owned work is unproven stopped (a fence, or a
-        # WordPress exec container without a removal proof) keeps its leases,
-        # like the registry's own release (exec_cessation.authority_refusal).
-        ids = [row[0] for row in rows
-               if exec_cessation.authority_refusal(connection, row[0]) is None]
+        ids = [row[0] for row in rows]
         from .slot_handover import adopt_uncovered, release_slot
         for job_id in ids:
             release_slot(connection, job_id)
             connection.execute("DELETE FROM workspace_leases WHERE job_id=?", (job_id,))
-        exec_cessation.release_terminal_instances(connection)
+        exec_reaper.release_terminal_instances(connection)
         adopt_uncovered(connection, now.isoformat())
         return ids
 

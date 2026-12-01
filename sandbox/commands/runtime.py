@@ -253,7 +253,11 @@ def _validate_remote_exec_output(page: object, job_id: str) -> dict:
     return page
 
 
-_EXEC_CLEANUP_UNVERIFIED = "exec_container_cleanup_unverified"
+def _job_ok(state: dict) -> bool:
+    """One success rule for an exec job, local or remote: it succeeded with exit code 0."""
+    code = state.get("exit_code")
+    return (state.get("lifecycle") == "succeeded"
+            and isinstance(code, int) and not isinstance(code, bool) and code == 0)
 
 
 def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str,
@@ -292,10 +296,7 @@ def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str
         except ValueError as exc:
             _remote_exec_failure(remote_name, str(exc), job_id=job_id,
                                  accepted=True, as_json=as_json)
-        if lifecycle in _REMOTE_EXEC_TERMINAL_STATES or (
-                state.get("termination_reason") == _EXEC_CLEANUP_UNVERIFIED):
-            # A job that could not prove its container removed stays
-            # cancelling with its lease; waiting longer changes nothing.
+        if lifecycle in _REMOTE_EXEC_TERMINAL_STATES:
             terminal_state = state
             break
 
@@ -337,7 +338,7 @@ def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str
                              job_id=job_id, accepted=True, as_json=as_json)
 
     if as_json:
-        payload = {**accepted, "ok": terminal_state["lifecycle"] == "succeeded",
+        payload = {**accepted, "ok": _job_ok(terminal_state),
                    "result": terminal_state, "output": page}
         print(json.dumps(payload, sort_keys=True))
     elif not attached_human and page["data"]:
@@ -354,13 +355,6 @@ def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str
             file=sys.stderr,
         )
 
-    if terminal_state.get("termination_reason") == _EXEC_CLEANUP_UNVERIFIED:
-        command = shlex.join(["./sb", "job-reconcile", "--remote", remote_name,
-                              "--job-id", job_id])
-        print(f"remote exec job {job_id} could not prove its exec container was removed, so "
-              f"it stays cancelling and keeps the workspace lease; run `{command}` to prove "
-              "it gone and release the lease.", file=sys.stderr)
-        raise SystemExit(1)
     if terminal_state["lifecycle"] != "succeeded":
         code = _job_exit_code(terminal_state)
         if not as_json:
@@ -640,7 +634,7 @@ def _remote_descriptor_refusal(project_root: str) -> str | None:
 _EXEC_DEADLINE_ENV = "SANDBOX_DURABLE_DEADLINE_AT"
 _EXEC_RECEIPT_ENV = "SANDBOX_DURABLE_EXEC_RECEIPT"
 # Taken from the job's deadline before the command gets any of it: removing
-# the one-off container and proving it gone must fit after the command stops.
+# the one-off container must fit after the command stops.
 _EXEC_CLEANUP_RESERVE_SECONDS = 20
 WORDPRESS_EXEC_CONTRACT = "job.wordpress-exec.v1"
 
@@ -726,8 +720,8 @@ def _wordpress_exec_selected(project_root: str) -> bool:
 def _remote_wordpress_exec_refusal(remote_name: str, transport=None) -> str | None:
     """Refuse before staging when the remote's installed sb lacks WordPress exec.
 
-    The remote supervisor must bind the container and scope the deadline and
-    receipt to the job, which only a runtime that answers this probe does.
+    The remote supervisor must label the container for the job and scope the
+    deadline and receipt to it, which only a runtime that answers this probe does.
     The probe runs through the job transport, so an SSH failure or a timeout
     raises RemoteJobTransportError as itself instead of reading as outdated.
     """
@@ -981,8 +975,7 @@ def cmd_exec(cfg, args) -> None:
         service = durable_job_dependencies()["job_service"]
         while True:
             state = service.get(accepted["job_id"])
-            unverified = state.get("termination_reason") == _EXEC_CLEANUP_UNVERIFIED
-            if unverified or state["lifecycle"] in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}:
+            if state["lifecycle"] in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}:
                 # Read each retained stream on its own so the caller gets
                 # stdout and stderr where the child wrote them, and the
                 # child's own exit status rather than a generic failure.
@@ -993,11 +986,10 @@ def cmd_exec(cfg, args) -> None:
                     # Keep the combined page (data, cursor, has_more) and add
                     # each stream beside it.
                     output = {**service.read_output(accepted["job_id"]), **streams}
-                    # Like the remote follower: success is the job's final
+                    # As the remote follower: success is the job's final
                     # state and exit code, not the acceptance.
-                    ok = (not unverified and state["lifecycle"] == "succeeded"
-                          and state.get("exit_code") in (0, None))
-                    print(json.dumps({**accepted, "ok": ok, "result": state, "output": output}))
+                    print(json.dumps({**accepted, "ok": _job_ok(state), "result": state,
+                                      "output": output}))
                 else:
                     print(streams["stdout"], end="")
                     print(streams["stderr"], end="", file=sys.stderr)
@@ -1006,15 +998,6 @@ def cmd_exec(cfg, args) -> None:
                             print(f"{name} continues; resume with `sb job-output "
                                   f"{accepted['job_id']} --stream {name} --cursor {cursor}`",
                                   file=sys.stderr)
-                if unverified:
-                    # The supervisor kept the workspace lease: the one-off
-                    # container could not be proven gone.
-                    if not args.json:
-                        print(f"job {accepted['job_id']} could not prove its exec container "
-                              "was removed, so it stays cancelling and keeps the workspace "
-                              f"lease; run `sb job-reconcile --job-id {accepted['job_id']}` "
-                              "to prove it gone and release the lease.", file=sys.stderr)
-                    raise SystemExit(1)
                 if state["lifecycle"] != "succeeded":
                     if not args.json:
                         print(f"job {accepted['job_id']} {state['lifecycle']} "
@@ -1080,10 +1063,10 @@ def cmd_exec(cfg, args) -> None:
     arguments = {"argv": command}
     if args.in_instance:
         import os
-        from sandbox.jobs import exec_cessation
+        from sandbox.jobs import exec_reaper
         timeout, exhausted = _durable_exec_budget(timeout)
         if exhausted:
-            exec_cessation.write_receipt(os.environ.get(_EXEC_RECEIPT_ENV), {
+            exec_reaper.write_receipt(os.environ.get(_EXEC_RECEIPT_ENV), {
                 "state": "not_started", "outcome": "deadline_exceeded", "exit_code": 124})
             print("sandbox: the job deadline leaves no time to run the command and remove its "
                   "container; nothing was started", file=sys.stderr)

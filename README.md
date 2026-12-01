@@ -856,8 +856,13 @@ revert web server configuration fragments without manual container or SSH edits:
 ./sb server config show page-cache
 ./sb server config show page-cache --content   # deliberate exact stdout; incompatible with --json
 ./sb server config show page-cache --output ./exported.conf
-./sb server config revert page-cache
+./sb server config revert --name page-cache
 ```
+
+For generated nginx plugin rules, the operator can grant
+`wordpress-plugin-rules-v1` in the machine's `server_config.authorities`.
+Pass `--authority wordpress-plugin-rules-v1` when applying the fragment.
+See [plugin rules authority](docs/sandbox-config-reference.md#plugin-rules-authority-nginx).
 
 - **Scope & boundary**: Strictly instance-scoped. Modifies only the instance-specific
   container configuration mount; host Caddy, host DNS, and global server settings are

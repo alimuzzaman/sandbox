@@ -13,11 +13,9 @@ from dataclasses import dataclass, field
 import hashlib
 from typing import Any, Sequence
 
-from sandbox.server_config.adapters.base import (
-    AdapterDescriptor,
-    RenderedFile,
-    RenderedGeneration,
-)
+from sandbox.config.server_config import CACHE_AUTHORITY
+from sandbox.server_config.adapters.base import AdapterDescriptor, RenderedFile, RenderedGeneration
+from sandbox.server_config.adapters.manifest import NGINX_DESCRIPTOR
 from sandbox.server_config.models import (
     InstanceConfigAuthority,
     PhaseResult,
@@ -26,19 +24,7 @@ from sandbox.server_config.models import (
     ServerConfigFragment,
     ValidationEvidence,
 )
-from sandbox.server_config.policy import validate_common_authority
-
-
-_DESCRIPTOR = AdapterDescriptor(
-    server_type="nginx",
-    adapter_id="wordpress-cache/nginx/1",
-    authority_versions=("wordpress-cache-v1",),
-    renderer_revision="wordpress-cache-v1/nginx/1",
-    active_image_families=("nginx",),
-    web_service="nginx",
-    mount_layout="server-config-mount-v1/nginx",
-    readiness_contract="target-origin-effective-generation/v1",
-)
+from sandbox.server_config.policy import validate_authority
 
 
 @dataclass
@@ -60,13 +46,22 @@ class NginxAdapter:
 
     def __init__(
         self, gateway: Any = None, *, cache_status_header: str | None = None,
+        enabled_authorities: frozenset[str] | None = None,
     ) -> None:
         self.gateway = gateway
         self.cache_status_header = cache_status_header
+        self.enabled_authorities = enabled_authorities
+
+    def _check_authority(self, text: str, authority: str) -> None:
+        validate_authority(
+            text, authority=authority, server_type="nginx",
+            cache_status_header=self.cache_status_header,
+            enabled_authorities=self.enabled_authorities,
+        )
 
     @property
     def descriptor(self) -> AdapterDescriptor:
-        return _DESCRIPTOR
+        return NGINX_DESCRIPTOR
 
     # ------------------------------------------------------------------
     # Subset tokenizer/parser (T028)
@@ -192,14 +187,13 @@ class NginxAdapter:
         if isinstance(config, (str, bytes)):
             config_text = config.decode("utf-8") if isinstance(config, bytes) else config
             try:
-                validate_common_authority(
-                    config_text, server_type="nginx", cache_status_header=self.cache_status_header,
-                )
+                self._check_authority(config_text, kwargs.get("authority", CACHE_AUTHORITY))
                 statements = self.tokenize(config_text)
                 locations: set[str] = set()
                 for stmt in statements:
                     if stmt.directive == "location" and stmt.args:
-                        loc = stmt.args[0]
+                        # The modifier and the path together name a location.
+                        loc = " ".join(stmt.args)
                         if loc in locations:
                             raise ValueError("duplicate location %s" % loc)
                         locations.add(loc)
@@ -225,11 +219,10 @@ class NginxAdapter:
         except UnicodeDecodeError:
             raise ValueError("policy_rejected")
         # Authority refusals carry a closed code the service passes through.
-        validate_common_authority(
-            text, server_type="nginx", cache_status_header=self.cache_status_header,
-        )
+        authority = getattr(fragment, "authority", CACHE_AUTHORITY)
+        self._check_authority(text, authority)
         try:
-            self.validate(text)
+            self.validate(text, authority=authority)
         except Exception:
             raise ValueError("policy_rejected")
 
@@ -260,7 +253,8 @@ class NginxAdapter:
                 statements = self.tokenize(text)
                 for stmt in statements:
                     if stmt.directive == "location" and stmt.args:
-                        loc = stmt.args[0]
+                        # The modifier and the path together name a location.
+                        loc = " ".join(stmt.args)
                         if loc in locations:
                             raise Exception(
                                 "duplicate location %s across fragments" % loc

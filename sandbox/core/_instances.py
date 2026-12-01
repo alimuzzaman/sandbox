@@ -155,6 +155,11 @@ def resolve_instances(cfg: dict) -> dict[str, dict]:
         # renderer publishes on loopback (see `publish_hosts`).
         if inst.get("expose_to_network") is True:
             resolved["expose_to_network"] = True
+        if inst.get("object_cache"):
+            from sandbox.config.object_cache import OBJECT_CACHE_SERVICES
+            resolved["object_cache"] = [
+                name for name in OBJECT_CACHE_SERVICES if name in inst.get("object_cache")
+            ]
         if inst.get("instance_incarnation_id") is not None:
             resolved["instance_incarnation_id"] = inst.get("instance_incarnation_id")
         if inst.get("server_config_mount_id") is not None:
@@ -1094,6 +1099,12 @@ def _build_instance_block(cfg: dict, name: str, root: str, pconf: dict,
     # returns before this, so a change takes effect through `sb apply`.
     if pconf.get("exposeToNetwork") is True:
         block["expose_to_network"] = True
+    # Object-cache sidecars (Redis, Memcached) on the instance's Compose
+    # network. `sb up` starts the declared sidecars and removes old ones.
+    if pconf.get("objectCache"):
+        if server == "herd":
+            raise _core().ConfigError("objectCache requires a Docker WordPress server")
+        block["object_cache"] = list(pconf["objectCache"])
     # Local proxy TLD (sandbox.config.json `tld`, default tst). Persisted so the
     # MCP server + every `sb` invocation match a domain against its own TLD.
     block["tld"] = pconf.get("tld") or PROXY_TLD

@@ -453,8 +453,14 @@ def _web_apache(instance: str, inst_cfg: dict, plugins_host: Path) -> str:
     # exists." Once WP core is copied, a short background loop keeps those
     # dirs owned by www-data through the provisioning window; once set they
     # persist for the session (WP reuses the upgrade dir across installs).
+    #
+    # Load the modules a plugin's .htaccess rules commonly need (Header,
+    # ExpiresActive, AddOutputFilterByType DEFLATE/BROTLI_COMPRESS, SetEnvIf),
+    # as on typical shared hosts. a2enmod is idempotent; a module missing from
+    # a custom image is skipped instead of stopping Apache.
     command: >
       bash -c "sed -i 's|AllowOverride None|AllowOverride All|g' /etc/apache2/apache2.conf
+      ; a2enmod -q headers expires deflate brotli setenvif >/dev/null 2>&1 || true
       ; ( while [ ! -f /var/www/html/wp-load.php ]; do sleep 1; done
       ; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do mkdir -p /var/www/html/wp-content/plugins /var/www/html/wp-content/upgrade /var/www/html/wp-content/upgrade-temp-backup ; chown www-data:www-data /var/www/html/wp-content 2>/dev/null || true ; chmod 0777 /var/www/html/wp-content /var/www/html/wp-content/plugins /var/www/html/wp-content/upgrade /var/www/html/wp-content/upgrade-temp-backup /var/www/html/wp-content/uploads 2>/dev/null || true ; chown -R www-data:www-data /var/www/html/wp-content/plugins /var/www/html/wp-content/upgrade /var/www/html/wp-content/upgrade-temp-backup /var/www/html/wp-content/uploads 2>/dev/null || true ; sleep 4 ; done ) &
       docker-entrypoint.sh apache2-foreground"
@@ -537,6 +543,9 @@ def _web_nginx(instance: str, inst_cfg: dict, plugins_host: Path) -> str:
     volumes:
       # Same WP files nginx serves statically + computes $document_root from.
       - {RUNTIME_DIR}/wp-{instance}:/var/www/html:ro
+      # Uploads stay writable so a plugin-rules server-config fragment can log
+      # there (access_log opens at config load); the docroot above stays ro.
+      - {RUNTIME_DIR}/wp-{instance}/wp-content/uploads:/var/www/html/wp-content/uploads
       # Plugins are symlinked into wp-content/plugins as ABSOLUTE host paths
       # under plugins_host. nginx serves their static assets (js/css/images)
       # itself, so it must resolve those symlinks too — mount plugins_host at
@@ -697,10 +706,38 @@ services:
     ports:
 {_port_lines(inst_cfg, [(inst_cfg["mailpit_port"], 8025), ("", 1025)])}
 
-{wpcli_svc}
+{wpcli_svc}{_object_cache_services(inst_cfg)}
 volumes:
   db_data:
 """
+
+
+# Object-cache sidecars (project `objectCache`). Internal to the instance's
+# Compose network only (no published port): WordPress reaches them as
+# redis:6379 and memcached:11211. Bounded so a test cache cannot starve the
+# site; nothing is persisted.
+_OBJECT_CACHE_SERVICES = {
+    "redis": """  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no",
+              "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    mem_limit: 256m
+    cpus: 0.5
+""",
+    "memcached": """  memcached:
+    image: memcached:1.6-alpine
+    command: ["memcached", "-m", "64"]
+    mem_limit: 128m
+    cpus: 0.5
+""",
+}
+
+
+def _object_cache_services(inst_cfg: dict) -> str:
+    names = [name for name in _OBJECT_CACHE_SERVICES if name in (inst_cfg.get("object_cache") or ())]
+    if not names:
+        return ""
+    return "\n" + "\n".join(_OBJECT_CACHE_SERVICES[name] for name in names)
 
 
 # The shared download cache's layers, in display order. wp-cli holds wp-cli's
@@ -1247,14 +1284,14 @@ def write_env_for_compose(cfg: dict) -> None:
     )
 
 
-def _web_services(server: str) -> list[str]:
+def _web_services(server: str, object_cache: list[str] | None = None) -> list[str]:
     """Long-running services to boot for an instance. The nginx server adds
     an `nginx` sidecar in front of the php-fpm `wp` service; apache and
     litespeed are single web containers (`wp`)."""
     base = ["wp", "db", "mailpit"]
     if server == "nginx":
         base.insert(1, "nginx")
-    return base
+    return base + (object_cache or [])
 
 
 def _docker_preflight() -> int:
@@ -1411,7 +1448,14 @@ def _web_image(server: str, php=None, wp=None, explicit=None) -> str:
     if explicit and explicit not in ("wordpress:latest", "wordpress"):
         return explicit
     if server == "litespeed":
-        return f"litespeedtech/openlitespeed:1.8.2-lsphp{(php or '8.3').replace('.', '')}"
+        php = php or "8.3"
+        release = {
+            "7.4": "1.8.1",
+            "8.0": "1.8.1",
+            "8.4": "1.8.4",
+            "8.5": "1.8.4",
+        }.get(php, "1.8.2")
+        return f"litespeedtech/openlitespeed:{release}-lsphp{php.replace('.', '')}"
     fpm = "-fpm" if server == "nginx" else ""
     if php:
         return f"wordpress:php{php}{fpm}"

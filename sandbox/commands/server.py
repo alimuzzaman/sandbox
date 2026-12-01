@@ -25,9 +25,14 @@ _LEGACY_SERVER_TYPES = ("apache", "nginx", "litespeed", "herd")
 _REFUSAL_HINTS = {
     "authority_path_forbidden": (
         "wordpress-cache-v1 only allows file tests and rewrite targets under "
-        "wp-content/cache; image negotiation (webp/avif in wp-content/uploads) is "
-        "outside this authority and is not supported by `sb server config`. Handle "
-        "it in the plugin, or file an idea for a separate authority."
+        "wp-content/cache. On nginx, an operator can grant wordpress-plugin-rules-v1, "
+        "which also allows targets under wp-content/uploads (image negotiation) and "
+        "variable destinations; otherwise handle it in the plugin."
+    ),
+    "authority_not_enabled": (
+        "this machine has not granted the authority. The operator adds it to "
+        "server_config.authorities in $SANDBOX_HOME/sandbox.local.yml; project "
+        "configuration cannot grant it."
     ),
 }
 
@@ -68,7 +73,9 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     apply_parser.add_argument("--name", required=True, help="Fragment name")
     apply_parser.add_argument(
         "--authority", default="wordpress-cache-v1",
-        help="Fragment authority (default: wordpress-cache-v1)",
+        choices=("wordpress-cache-v1", "wordpress-plugin-rules-v1"),
+        help="Fragment authority (default: wordpress-cache-v1; "
+             "wordpress-plugin-rules-v1 is nginx-only and needs a machine grant)",
     )
     source_group = apply_parser.add_mutually_exclusive_group(required=True)
     source_group.add_argument("--file", dest="file", help="Path to fragment file")
@@ -214,10 +221,13 @@ def _handle_config(cfg: Any, args: argparse.Namespace) -> None:
             })
         return
 
-    from sandbox.config.server_config import ServerConfigPolicyError, machine_cache_status_header
+    from sandbox.config.server_config import (
+        ServerConfigPolicyError, machine_cache_status_header, machine_enabled_authorities,
+    )
 
     try:
         machine_cache_status_header(cfg)
+        machine_enabled_authorities(cfg)
     except ServerConfigPolicyError as exc:
         if use_json:
             _render_json({
@@ -374,6 +384,13 @@ def _config_apply(cfg: Any, args: argparse.Namespace, use_json: bool) -> None:
             raise SystemExit(1)
         print(f"Applied fragment '{name}' ({outcome_val})")
         return
+
+    if getattr(args, "authority", None) == "wordpress-plugin-rules-v1":
+        if use_json:
+            _render_json({"ok": False, "mutated": False, "error_code": "instance_unavailable"})
+            return
+        print("error: instance_unavailable", file=sys.stderr)
+        raise SystemExit(1)
 
     if use_json:
         payload = {

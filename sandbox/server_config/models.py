@@ -286,7 +286,7 @@ class ServerConfigFragment:
             raise ValueError("content_size must be an integer")
         if not 1 <= self.content_size <= 262144:
             raise ValueError("content_size is outside the supported bound")
-        if self.authority != "wordpress-cache-v1":
+        if self.authority not in ("wordpress-cache-v1", "wordpress-plugin-rules-v1"):
             raise ValueError("fragment authority is unsupported")
         if not isinstance(self.content_locator, str) or not self.content_locator:
             raise ValueError("content_locator is required")

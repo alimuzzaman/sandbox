@@ -226,7 +226,7 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done.
   stores `php_version`/`wp_version` on the instance block (not a pre-baked apache image);
   `resolve_instances` surfaces them; the new `_web_image(server, php, wp, explicit)` picks the
   right tag per stack — apache `wordpress:<wp>-php<php>`, nginx the `-fpm` flavor, litespeed
-  `litespeedtech/openlitespeed:1.8.2-lsphp<php>` — and an explicit non-default `wordpress_image`
+  `litespeedtech/openlitespeed:<release>-lsphp<php>` — and an explicit non-default `wordpress_image`
   still wins. The wpcli image follows the PHP pin too (`wordpress:cli-php<php>`) so phpunit runs
   on the project's PHP; the bare `wordpress:cli`/`wordpress:latest` defaults act as derive
   sentinels (no churn for unpinned instances — verified identical regen). `cmd_install` passes

@@ -681,7 +681,9 @@ authority. Lost acknowledgements use the original selector and ID; an
 ambiguous read stops, and no new trace, job, workload request, or initializer
 is created. Job evidence reads a bounded private snapshot, including validated
 committed WAL pages, without opening SQLite on owner files or changing shared
-memory. Changed, unsupported, or oversized captures remain partial. The
+memory. The database is copied and compared before sampling the WAL, so appends
+during that copy can enter the captured head. Checkpoints, unsupported formats,
+and oversized captures remain partial. The
 capability and producer wiring passed isolated supported CLI/MCP exercises.
 Installed-controller and production verification remain separate gates.
 

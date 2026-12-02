@@ -276,8 +276,10 @@ links, and recoveries, plus whether the producer projection was omitted.
 
 Job evidence uses a private in-memory snapshot, with no SQLite connection to
 owner files. Stable WAL commits are checked against the published index head
-and frame checksums. Capture is limited to 32 MiB of database and WAL bytes,
-a 32 MiB image, and 65,536 frames within the shared query budget. Changed,
+and frame checksums. The base is copied and compared before sampling the WAL;
+an append during that copy can enter the captured head, while a checkpoint
+still invalidates the read. Capture is limited to 256 MiB of database and WAL
+bytes, a 256 MiB image, and 65,536 frames within the shared query budget. Changed,
 unsafe, unsupported, or corrupt captures remain partial. Reads create no
 sidecars and make no application writes to owner state; filesystem access-time
 accounting can still occur.

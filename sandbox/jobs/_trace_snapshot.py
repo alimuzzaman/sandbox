@@ -193,6 +193,13 @@ def _capture(path, budget):
             descriptors[suffix] = descriptor
             _require(_identity(info) == _identity(os.fstat(descriptor)))
             sources[suffix] = (name, info)
+            if not suffix:
+                _require(0 <= info.st_size <= min(IMAGE_BYTES, SOURCE_BYTES))
+                # Copy the large base before sampling the WAL and its index.
+                # Appends during this copy can then be included in that later
+                # head. Compare the base bytes again after capturing that head.
+                base = _read(descriptor, info.st_size, budget)
+                _compare(descriptor, base, budget)
         _require(sources['-journal'][1] is None or sources['-journal'][1].st_size == 0)
         database_size = sources[''][1].st_size
         wal_size = sources['-wal'][1].st_size if sources['-wal'][1] is not None else 0
@@ -219,16 +226,15 @@ def _capture(path, budget):
                 _require(_read(descriptors['-wal'], min(32, wal_size), budget) == before_wal_header)
             budget.check()
 
-        base = _read(descriptors[''], database_size, budget)
         wal = _read(descriptors['-wal'], wal_size, budget) if wal_size else bytearray()
         stable()
         prefix = 0 if head is None else 32 + head['frames'] * (24 + head['page_size'])
         if wal_size:
             _require(prefix <= wal_size)
-        _compare(descriptors[''], base, budget)
         if wal_size:
             _compare(descriptors['-wal'], memoryview(wal)[:prefix], budget)
         stable()
+        _compare(descriptors[''], base, budget)
         return base, wal, head
     finally:
         for descriptor in descriptors.values():

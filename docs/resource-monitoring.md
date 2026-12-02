@@ -220,7 +220,9 @@ Capacity is published by the probe before any bounded work starts, and the
 transport keeps the richest record it received. A probe that is killed
 mid-measurement therefore still reports capacity as a `partial` result with
 `remote_probe: probe_incomplete_capacity_only`, instead of failing the whole
-command with `measurement_unavailable`. A probe that raises reports the phase
+command with `measurement_unavailable`. The probe re-publishes that record each time it
+starts a step, so the outcome also names the step that was running when it was
+killed (`phase`, for example `lifecycle_evidence`). A probe that raises reports the phase
 it failed in (`probe_failed_in_<phase>`) and still returns every resource and
 category outcome measured before the failure. A Docker storage or host
 filesystem step that raises is isolated: that category alone reports

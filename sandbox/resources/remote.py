@@ -78,6 +78,16 @@ def emit(payload):
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
+
+def enter_phase(phase):
+    # Re-publish the capacity envelope naming the step now running, so a
+    # probe killed at its deadline still says which step stalled.
+    global PHASE
+    PHASE = phase
+    if ENVELOPE is not None:
+        ENVELOPE["category_outcomes"][0]["phase"] = phase
+        emit(ENVELOPE)
+
 BYTE_SIZE = re.compile(
     r"^([0-9]+(?:\.[0-9]+)?)\s*([kmgtpe]?i?b)?$", re.I,
 )
@@ -978,13 +988,23 @@ def rank_directory_rows(
         for index, (measured, path) in enumerate(ranked[:300])
     ]
     paths = {os.path.normpath(path) for _measured, path in ranked}
+
+    def has_measured_ancestor(path):
+        # Walk up the path instead of testing every row against every other
+        # row: a full-depth walk of a busy host yields tens of thousands of
+        # rows, and the pairwise test ran past the probe deadline.
+        current = os.path.normpath(path)
+        while True:
+            parent = os.path.dirname(current)
+            if parent == current or not parent:
+                return False
+            if parent in paths:
+                return True
+            current = parent
+
     frontier_total = sum(
         measured for measured, path in ranked
-        if not any(
-            parent != os.path.normpath(path)
-            and os.path.normpath(path).startswith(parent.rstrip("/") + os.sep)
-            for parent in paths
-        )
+        if not has_measured_ancestor(path)
     )
     return findings, total if total is not None else frontier_total
 
@@ -3040,9 +3060,9 @@ def scan():
         "deep_attribution": None,
     }
     emit(ENVELOPE)
-    PHASE = "workspace_ownership"
+    enter_phase("workspace_ownership")
     workspace_projection = load_workspace_projection()
-    PHASE = "lifecycle_evidence"
+    enter_phase("lifecycle_evidence")
     (
         protected_paths,
         protected_projects,
@@ -3053,7 +3073,7 @@ def scan():
         lifecycle_complete,
         lifecycle_outcomes,
     ) = lifecycle_evidence(workspace_projection)
-    PHASE = "docker_inventory"
+    enter_phase("docker_inventory")
     if FAST:
         inventory = {
             "containers": [], "volumes": [], "networks": [], "images": [],
@@ -3087,7 +3107,7 @@ def scan():
     PROGRESS = (resources, outcomes)
     deep = None
     if not targeted and focus is None and deep_requested:
-        PHASE = "deep_attribution"
+        enter_phase("deep_attribution")
         try:
             deep = deep_attribution(
                 capacity,
@@ -3104,7 +3124,7 @@ def scan():
             ("docker_storage", docker_storage_resources),
             ("host_filesystem", host_capacity_resources),
         ):
-            PHASE = category
+            enter_phase(category)
             try:
                 category_resources, category_outcomes = measure(
                     thorough or deep_requested,
@@ -3127,7 +3147,7 @@ def scan():
     active_volumes = set()
     active_sources = set()
     active_projects = set()
-    PHASE = "docker_resource_classification"
+    enter_phase("docker_resource_classification")
     for container in inventory["containers"]:
         running = bool((container.get("State") or {}).get("Running"))
         labels = (container.get("Config") or {}).get("Labels") or {}
@@ -3459,7 +3479,7 @@ def scan():
                 "unused" if usage_count == 0 else "used",
             ),
         ))
-    PHASE = "managed_path_classification"
+    enter_phase("managed_path_classification")
     skip_worktrees_for_cache = focus == "cache" and not targeted
     if resource_thorough and not FAST:
         managed_paths = []
@@ -3597,7 +3617,7 @@ def scan():
             if state == "timed_out" and category_status == "complete":
                 category_status = "timed_out"
         outcomes.append(budget_outcome(category, category_status))
-    PHASE = "job_artifact_classification"
+    enter_phase("job_artifact_classification")
     terminal = {
         "succeeded", "failed", "timed_out", "cancelled", "interrupted",
     }
@@ -3678,7 +3698,7 @@ def scan():
         host_breakdown()
     reclaim = None
     if not targeted and focus != "cache" and REQUEST.get("reclaim") is not False:
-        PHASE = "reclaim_inventory"
+        enter_phase("reclaim_inventory")
         engine_complete = not FAST and all(
             item.get("status") == "complete"
             for item in outcomes
@@ -3703,7 +3723,7 @@ def scan():
             "status": reclaim.get("status", "unavailable"),
             "reason": reclaim.get("reason"),
         })
-    PHASE = "serialize"
+    enter_phase("serialize")
     return {
         "identity": identity,
         "capacity": capacity,

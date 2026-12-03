@@ -1688,8 +1688,11 @@ On a shared host, cap the container each job runs in with repeatable
 `pids=512` and `cgroup-parent=NAME.slice` (a systemd slice that caps every CI
 container together). Nothing else about the container can be set this way; an
 unknown key, a malformed value or a repeated key stops the run before anything
-starts. `act` runs one job at a time per host, so a second run waits for the
-first.
+starts. Each key you leave out gets a default: `memory=3g`, `cpus=2` and, on a
+host that installs `/etc/systemd/system/ci.slice`, `cgroup-parent=ci.slice`. A
+host without that file gets no parent slice. The defaults are filled in where
+`act` runs, so a remote run uses the remote host's slice. `act` runs one job at
+a time per host, so a second run waits for the first.
 
 Each cell's `output` in the result is the last 6000 characters of its `act`
 stdout and stderr. `--output-limit N` keeps the last N characters instead, and

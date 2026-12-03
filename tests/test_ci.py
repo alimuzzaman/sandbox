@@ -377,20 +377,44 @@ class TestContainerLimits(unittest.TestCase):
         self.assertEqual(value, "--add-host=host.docker.internal:host-gateway --memory=2g "
                                 "--memory-swap=2g --cpus=2 --cgroup-parent=miu-ci.slice")
 
-    @patch("sandbox.commands.ci._core")
-    @patch("sandbox.commands.ci.subprocess.run")
-    @patch("sandbox.commands.ci._act_binary", return_value="act")
-    def test_without_limits_the_options_are_unchanged(self, _act, run, core):
-        core.return_value.project_lock.return_value = nullcontext()
-        run.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
-        with __import__("tempfile").TemporaryDirectory() as temp:
+    def container_options(self, slice_unit, container_limits=None):
+        with patch("sandbox.commands.ci._core") as core, \
+                patch("sandbox.commands.ci.subprocess.run") as run, \
+                patch("sandbox.commands.ci._act_binary", return_value="act"), \
+                patch("sandbox.commands.ci._CI_SLICE_UNIT", slice_unit), \
+                __import__("tempfile").TemporaryDirectory() as temp:
+            core.return_value.project_lock.return_value = nullcontext()
+            run.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
             root = Path(temp)
             ci._run_cell_with_act(
                 {}, {"cell": {}, "job_id": "build"}, root, root / "workflow.yml",
-                root / "secrets.env", False, 30, runtime="none")
+                root / "secrets.env", False, 30, runtime="none",
+                container_limits=container_limits)
         command = run.call_args.args[0]
-        self.assertEqual(command[command.index("--container-options") + 1],
-                         "--add-host=host.docker.internal:host-gateway")
+        self.assertEqual(command.count("--container-options"), 1)
+        return command[command.index("--container-options") + 1]
+
+    def test_without_limits_the_job_gets_the_default_caps(self):
+        self.assertEqual(self.container_options(Path("/nonexistent/ci.slice")),
+                         "--add-host=host.docker.internal:host-gateway --memory=3g "
+                         "--memory-swap=3g --cpus=2")
+
+    def test_an_installed_ci_slice_becomes_the_default_parent(self):
+        with __import__("tempfile").TemporaryDirectory() as temp:
+            unit = Path(temp) / "ci.slice"
+            unit.write_text("[Slice]\n")
+            self.assertEqual(self.container_options(unit),
+                             "--add-host=host.docker.internal:host-gateway --memory=3g "
+                             "--memory-swap=3g --cpus=2 --cgroup-parent=ci.slice")
+
+    def test_a_given_limit_replaces_only_its_own_default(self):
+        with __import__("tempfile").TemporaryDirectory() as temp:
+            unit = Path(temp) / "ci.slice"
+            unit.write_text("[Slice]\n")
+            self.assertEqual(
+                self.container_options(unit, ("memory=2g", "cgroup-parent=miu-ci.slice")),
+                "--add-host=host.docker.internal:host-gateway --memory=2g --memory-swap=2g "
+                "--cgroup-parent=miu-ci.slice --cpus=2")
 
 
 class TestAsRunner(unittest.TestCase):
@@ -454,7 +478,7 @@ class TestAsRunner(unittest.TestCase):
         self.assertNotIn("act-22.04", " ".join(command))
         self.assertEqual(command[command.index("--container-options") + 1],
                          "--add-host=host.docker.internal:host-gateway --memory=2g "
-                         "--memory-swap=2g --cgroup-parent=miu-ci.slice")
+                         "--memory-swap=2g --cgroup-parent=miu-ci.slice --cpus=2")
         self.assertNotIn("--user", command[command.index("--container-options") + 1])
 
     @staticmethod

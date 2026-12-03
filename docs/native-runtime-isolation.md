@@ -13,6 +13,7 @@ surface for the managed Credential Vault; it does not enable the capability.
 | `compose` | Compose | container runtime | default; existing compatibility path |
 | `managed_native` | Ubuntu 24.04 systemd-nspawn | `managed_container` | only after every effective isolation gate and live hostile proof passes |
 | `incumbent_native` | Herd, official Valet, declared POSIX | `trusted_shared_host` | explicit selection and user-supplied database; never safe for hostile project code |
+| `owned_native` | Sandbox's own RexEnv instance (`rexenv`), Linux | `dedicated_host_user` | a machine default written by its install, or a per-project override; separated from other host users by its own user, slice and network namespace, not from other Sandbox workspaces; not yet registered (`docs/research/rexenv-runtime.md`) |
 | detect-only | Local, XAMPP, Laragon, WAMP | none | inspection only; cannot be adopted |
 
 An adapter that is implemented but lacks current live evidence remains

@@ -593,9 +593,11 @@ class RuntimeService:
             )
         spec = self._backends.resolve("wordpress", mode, adapter_id)
         if spec is None:
+            suggestion = ('Set wordpressRuntime {"mode": "compose"} in the project '
+                          "to use Docker for this site.") if mode == "owned_native" else None
             return None, OperationError("unsupported_runtime",
                                         f"runtime backend {adapter_id!r} is unavailable for {mode!r}",
-                                        "wordpress", request.operation)
+                                        "wordpress", request.operation, suggestion=suggestion)
         return spec, None
 
     @staticmethod

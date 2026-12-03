@@ -854,6 +854,19 @@ def _require_local_docker_runtime() -> None:
         die(remote_only_message(selection))
 
 
+def _refuse_owned_native_instance(instance: str) -> None:
+    try:
+        entry = registry_find_instance(instance) or {}
+    except (OSError, ValueError):
+        # An unreadable registry is reported by the commands that need it;
+        # this guard only refuses when it positively knows the runtime.
+        return
+    runtime = entry.get("wordpress_runtime") if isinstance(entry, dict) else None
+    if isinstance(runtime, dict) and runtime.get("mode") == "owned_native":
+        die(f"instance '{instance}' runs on Sandbox's RexEnv runtime, not Docker "
+            "Compose; this command has no RexEnv path yet.")
+
+
 def compose(*args: str, instance: str,
             check: bool = True, capture: bool = False,
             timeout: float | None = None, stdin=None, stdout=None):
@@ -863,7 +876,10 @@ def compose(*args: str, instance: str,
     generated compose file. Caller must have run write_compose_files()
     at least once (the CLI entrypoint does this on every invocation).
     Refuses on a remote-only controller (spec 082) before running Docker.
+    Refuses for an instance that runs on Sandbox's RexEnv runtime: its
+    operations dispatch to that backend and never fall back to Docker.
     """
+    _refuse_owned_native_instance(instance)
     _require_local_docker_runtime()
     if shutil.which("docker") is None:
         # Answer a missing engine here, where it first goes wrong, instead of

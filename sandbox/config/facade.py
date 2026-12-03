@@ -5,7 +5,7 @@ from typing import Callable, Mapping
 import hashlib
 import re
 
-from .descriptors import discover_project_kind
+from .descriptors import _load_mapping, _sandbox_home, discover_project_kind
 from .compose import ComposeSchemaProvider
 from .registry import SchemaRegistry
 from .wordpress import WordPressSchemaProvider
@@ -138,8 +138,14 @@ def resolve_project_config(
     schemas: SchemaRegistry | None = None,
     root_finder: Callable | None = None,
     config_file: str | Path | None = None,
+    persisted_runtime: Callable | None = None,
 ) -> dict:
-    """Select a schema before invoking any kind-specific normalization."""
+    """Select a schema before invoking any kind-specific normalization.
+
+    ``persisted_runtime(root, label)`` returns the WordPress runtime an
+    existing instance was created with, or None. The registry owner supplies
+    it; this module never reads registry state itself.
+    """
     root = root_finder(project_dir) if root_finder else Path(project_dir).expanduser()
     kind = discover_project_kind(root, config_file)
     registry = schemas or SchemaRegistry()
@@ -160,4 +166,38 @@ def resolve_project_config(
     if not isinstance(result, dict):
         raise TypeError(f"schema {kind!r} returned {type(result).__name__}, expected dict")
     result.setdefault("kind", kind)
+    if getattr(spec.provider, "machine_runtime_layers", False):
+        _add_wordpress_runtime_layers(result, root, label, persisted_runtime)
     return apply_common_config(result)
+
+
+def machine_wordpress_runtime_default(home: Path | None = None) -> dict:
+    """``defaults.wordpressRuntime`` from the machine's ``sandbox.local.yml``.
+
+    An install of Sandbox's own RexEnv instance writes this block; it is
+    machine-local and never comes from a project checkout.
+    """
+    path = (home or _sandbox_home()) / "sandbox.local.yml"
+    if not path.is_file():
+        return {}
+    defaults = _load_mapping(path).get("defaults") or {}
+    if not isinstance(defaults, Mapping):
+        raise ValueError("sandbox.local.yml defaults must be an object")
+    value = defaults.get("wordpressRuntime") or {}
+    if not isinstance(value, Mapping):
+        raise ValueError("defaults.wordpressRuntime must be an object")
+    return dict(value)
+
+
+def _add_wordpress_runtime_layers(result: dict, root, label, persisted_runtime) -> None:
+    raw = result.get("_wordpress_runtime_raw")
+    if not isinstance(raw, dict):
+        return
+    default = machine_wordpress_runtime_default()
+    if default:
+        raw["machine_default"] = default
+        # Only needed when a machine default exists: it is the one layer the
+        # persisted mode outranks.
+        if persisted_runtime is not None:
+            raw["persisted"] = persisted_runtime(
+                str(result.get("root") or root), label or "default")

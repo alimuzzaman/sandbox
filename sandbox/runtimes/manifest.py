@@ -22,6 +22,13 @@ RUNTIME_DECLARATIONS = (
      "platforms": ("darwin",), "isolation": "trusted_shared_host",
      "support_tier": "implemented_unproven", "evidence_id": None,
      "adoptable": False},
+    # Sandbox's own RexEnv instance: a dedicated Unix user, systemd slice and
+    # network namespace on the host (docs/research/rexenv-runtime.md). Not a
+    # container boundary; workspaces in it share one user and database root.
+    {"adapter_id": "rexenv", "modes": ("owned_native",),
+     "platforms": ("linux",), "isolation": "dedicated_host_user",
+     "support_tier": "implemented_unproven", "evidence_id": None,
+     "adoptable": False},
     {"adapter_id": "declared-posix", "modes": ("incumbent_native",),
      "platforms": ("linux", "darwin"), "isolation": "trusted_shared_host",
      "support_tier": "conditional", "evidence_id": None,

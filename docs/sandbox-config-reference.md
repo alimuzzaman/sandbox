@@ -1574,6 +1574,36 @@ reference in the operation/local secret configuration. Passwords and tokens must
 placed in `sandbox.config.json`, runtime ownership state, or committed overrides. Herd,
 Valet, and POSIX status truthfully reports shared-host/lower isolation.
 
+### Machine default: Sandbox's RexEnv runtime (`owned-native`)
+
+A machine can name a default WordPress runtime in `$SANDBOX_HOME/sandbox.local.yml`.
+Installing Sandbox's own RexEnv instance writes it; a project checkout never does:
+
+```yaml
+defaults:
+  wordpressRuntime:
+    mode: owned-native   # Sandbox's RexEnv instance (docs/research/rexenv-runtime.md)
+    adapter: rexenv
+```
+
+Selection, first match wins:
+
+1. the project's gitignored override (`sandbox.config.override.json`);
+2. an explicit `"mode": "compose"` in the committed project file: the per-site Docker
+   fallback;
+3. the runtime an existing instance was created with. A registry entry without a
+   recorded runtime is Compose, so a new default never converts an existing instance;
+4. the machine default;
+5. Compose.
+
+A committed native request that differs from the machine default still needs the
+override, as before. `sb status` shows the chosen mode and its `source`
+(`machine_override`, `project_requirement`, `persisted`, `machine_default`, `default`).
+
+The RexEnv backend is `implemented_unproven` and not yet registered: a selection that
+resolves to `owned-native` refuses with `unsupported_runtime` before any effect, and
+never falls back to Docker. `compose()` refuses an instance recorded as `owned_native`.
+
 Mode/adapter changes are refused once an instance contains data. Export/recreate/import is a
 separate future workflow; ordinary `ensure` and `apply` never migrate between runtimes.
 Use `./sb native support --json` and `./sb native preflight --project-dir . --json` before

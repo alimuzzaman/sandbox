@@ -242,7 +242,8 @@ class Tmp(Harness):
         os.utime(path, (age, age))
         info = path.lstat()
         return KeepSetItem("tmp", str(path), "sandbox", "dedicated_host", "remove", "idle_tmp",
-                           bytes=1, digest=evidence_digest(info.st_ino, age, info.st_uid))
+                           bytes=1, digest=evidence_digest(info.st_ino, age, info.st_uid),
+                           extra={"device": info.st_dev, "inode": info.st_ino})
 
     def test_idle_owned_child_is_removed(self):
         item = self.make("build-1")

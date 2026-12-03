@@ -1,8 +1,11 @@
-"""Workspace job evidence and stack teardown for remote reclaim (spec 066).
+"""Workspace job evidence, stack teardown and safe tree removal for reclaim (spec 066).
 
-Both functions are injected verbatim into the remote resource program (see
+The functions are injected verbatim into the remote resource program (see
 ``remote._program``), so they import only the standard library, inside the
-function body, and take every side effect as an argument.
+function body, and take every side effect as an argument (Python 3.8).
+:func:`privileged_remover_source` alone runs on the controller: it builds
+the ``sudo -n python3 -I`` program from :func:`read_mount_points` and
+:func:`remove_tree_nofollow`.
 """
 from __future__ import annotations
 
@@ -575,3 +578,174 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
                 result["ok"] = False
                 result["failures"].append("network_rm_failed")
     return result
+
+
+def read_mount_points():
+    """Every mount point in ``/proc/self/mountinfo``, or None when it cannot be read.
+
+    Stdlib only, imports inside: injected into the remote resource program
+    and into the privileged remover (:func:`privileged_remover_source`).
+    """
+    import os
+
+    points = []
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="surrogateescape") as table:
+            for line in table:
+                fields = line.split(" ")
+                if len(fields) < 5:
+                    return None
+                point, index, decoded = fields[4], 0, ""
+                while index < len(point):
+                    chunk = point[index:index + 4]
+                    if len(chunk) == 4 and chunk[0] == "\\" and chunk[1:].isdigit():
+                        decoded += chr(int(chunk[1:], 8))
+                        index += 4
+                    else:
+                        decoded += point[index]
+                        index += 1
+                points.append(os.path.normpath(decoded))
+    except OSError:
+        return None
+    return points or None
+
+
+def remove_tree_nofollow(root, components, expected, mounts):
+    """Remove ``root/<components>`` by descriptor, never following a link or entering a mount.
+
+    ``root`` is a trusted directory and is opened as given. Every name in
+    ``components`` is opened from its parent's descriptor with
+    ``O_NOFOLLOW``, so a component swapped for a symlink fails the open
+    instead of being followed; nothing is resolved again by path. The last
+    component is the leaf: its ``(st_dev, st_ino)`` must equal ``expected``
+    (when given) and its parent's device, and it is removed from the
+    validated parent descriptor. A directory leaf is emptied through its own
+    descriptor; before any directory is entered its path must not be a mount
+    point, its device must be the leaf's and its ``(st_dev, st_ino)`` must
+    not be any mount point's (a same-filesystem bind mount of it elsewhere).
+
+    ``mounts`` lists the host's mount points; None reads them with
+    :func:`read_mount_points`. Returns None once removed, ``"absent"`` when
+    the leaf is gone, ``"changed"`` when the leaf is not the expected one,
+    ``"mount"`` on a mount at or below the leaf (nothing more is removed)
+    and ``"mount_table"`` when the table cannot be read; raises OSError
+    otherwise. Stdlib only, imports inside, Python 3.8.
+    """
+    import os
+    import stat
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    names = [str(part) for part in components]
+    base = os.path.normpath(str(root))
+    if (not base.startswith("/") or not names
+            or any(not name or name in (".", "..") or "/" in name or "\0" in name for name in names)):
+        raise OSError("refusing an unsafe path")
+    if mounts is None:
+        mounts = read_mount_points()
+        if mounts is None:
+            return "mount_table"
+    # The mount table names canonical paths: only the trusted root is
+    # resolved, never a component below it.
+    target = os.path.join(os.path.realpath(base), *names)
+    points = {os.path.normpath(str(mount)) for mount in mounts}
+    prefix = target.rstrip("/") + "/"
+    if any(point == target or point.startswith(prefix) for point in points):
+        return "mount"
+    identities = set()
+    for point in points:
+        if point in ("/proc", "/sys") or point.startswith(("/proc/", "/sys/")):
+            continue
+        try:
+            info = os.stat(point)
+        except OSError:
+            continue
+        identities.add((info.st_dev, info.st_ino))
+    wanted = None if expected is None else (int(expected[0]), int(expected[1]))
+
+    def empty(directory, where, device):
+        with os.scandir(directory) as entries:
+            children = [entry.name for entry in entries]
+        for name in children:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                os.unlink(name, dir_fd=directory)
+                continue
+            child_path = where + "/" + name
+            if (child_path in points or info.st_dev != device
+                    or (info.st_dev, info.st_ino) in identities):
+                return "mount"
+            child = os.open(name, flags, dir_fd=directory)
+            try:
+                opened = os.fstat(child)
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise OSError("directory replaced during removal: " + child_path)
+                crossing = empty(child, child_path, device)
+            finally:
+                os.close(child)
+            if crossing:
+                return crossing
+            os.rmdir(name, dir_fd=directory)
+        return None
+
+    parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        for name in names[:-1]:
+            following = os.open(name, flags, dir_fd=parent)
+            os.close(parent)
+            parent = following
+        leaf_name = names[-1]
+        holder = os.fstat(parent)
+        try:
+            info = os.stat(leaf_name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return "absent"
+        identity = (info.st_dev, info.st_ino)
+        if wanted is not None and identity != wanted:
+            return "changed"
+        if identity in identities or info.st_dev != holder.st_dev:
+            return "mount"
+        if not stat.S_ISDIR(info.st_mode):
+            os.unlink(leaf_name, dir_fd=parent)
+            return None
+        leaf = os.open(leaf_name, flags, dir_fd=parent)
+        try:
+            opened = os.fstat(leaf)
+            if (opened.st_dev, opened.st_ino) != identity:
+                return "changed"
+            crossing = empty(leaf, target, opened.st_dev)
+        finally:
+            os.close(leaf)
+        if crossing:
+            return crossing
+        os.rmdir(leaf_name, dir_fd=parent)
+    finally:
+        os.close(parent)
+    return None
+
+
+PRIVILEGED_REMOVER_EXIT = {None: 0, "mount": 3, "mount_table": 4, "changed": 5, "absent": 6}
+
+
+def privileged_remover_source():
+    """The ``sudo -n python3 -I -c`` program that runs :func:`remove_tree_nofollow`.
+
+    Its one argument is JSON ``{"root", "components", "expected"}``: the
+    same trusted root, un-resolved components and expected leaf identity
+    the unprivileged walk used, so the retry repeats that walk exactly.
+    Exit codes are :data:`PRIVILEGED_REMOVER_EXIT`; 1 is any other failure.
+    """
+    import inspect
+
+    return (inspect.getsource(read_mount_points) + "\n\n"
+            + inspect.getsource(remove_tree_nofollow) + "\n\n"
+            "import json\n"
+            "import sys\n"
+            "try:\n"
+            "    spec = json.loads(sys.argv[1])\n"
+            "    expected = spec.get('expected')\n"
+            "    verdict = remove_tree_nofollow(\n"
+            "        spec['root'], list(spec['components']),\n"
+            "        None if expected is None else (int(expected[0]), int(expected[1])), None)\n"
+            "except (OSError, ValueError, KeyError, TypeError, IndexError):\n"
+            "    sys.exit(1)\n"
+            "sys.exit(" + repr(PRIVILEGED_REMOVER_EXIT) + ".get(verdict, 1))\n")

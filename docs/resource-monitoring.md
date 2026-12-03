@@ -559,10 +559,18 @@ Tiers are strictly nested and the nesting is asserted by tests.
   checkout and names the container. A plan made before this change names no
   strays, and the host refuses an unlabeled bound container as before. The
   remote probe applies this only after `sb remote service migrate`.
-- **Root-owned trees.** Removal escalates once through bounded
-  `sudo -n timeout -k 1 N rm -rf --` and then re-stats the path. If anything
-  remains, the outcome is `failed` with `partial_removal_detected` and its bytes
-  are excluded from the reclaimed total. A partial delete is never success.
+- **Mounts and root-owned trees.** Before the stack teardown the host reads
+  `/proc/self/mountinfo` and skips a path with a mount point at or below it
+  (`mount_inside_target`) or when the table cannot be read
+  (`mount_table_unreadable`). Removal then walks from the Sandbox home by
+  descriptor, opening every component with `O_NOFOLLOW`; it never crosses a
+  device or enters a mount point (or a same-filesystem bind mount root) and
+  removes the path only while its device and inode are the ones read before
+  the teardown (`candidate_replaced` otherwise). A permission failure is
+  retried once through `sudo -n python3 -I` running that same walk, never
+  `rm -rf`, and the path is stat'ed again. If anything remains, the outcome is
+  `failed` with `partial_removal_detected` and its bytes are excluded from the
+  reclaimed total. A partial delete is never success.
 - **Growth exclusion.** The plan records `(size, mtime)`; the apply refuses a
   candidate whose mtime advanced (`candidate_modified_since_plan`). A size
   difference with an unchanged mtime is a measurement race, not growth, and is
@@ -818,8 +826,15 @@ as unknown ownership. Any other invalid value refuses the run
 - **Workspace package volumes**: a standalone `sandbox-<workspace>_*node-modules`
   volume is removed only when its labels name it as its own Sandbox Compose
   project's volume, no container uses it, and no pin (`volume:<name>` or the
-  name) or co-tenant declaration covers it; this is checked when planning and
-  again, from the engine, right before its removal.
+  name) or co-tenant declaration covers it, and it has been idle for the
+  window: its creation time (required) and, when `sudo -n` can read it, its
+  data directory's mtime. This is checked when planning and again, from the
+  engine, right before its removal, together with its creation time, labels
+  and mountpoint as planned (a volume created again under the same name is
+  `changed`; an approval binds to the same evidence). A package volume whose
+  workspace checkout is still on disk is never a standalone item
+  (`owned_by_present_workspace`): only that workspace's scoped teardown
+  removes it, once the workspace itself is approved and passes every check.
 - **What a run removes**: idle checkouts (orphan, expired registry-only,
   released, finished-job and idle base checkouts) with their workspace volumes
   and stacks through the probe executor, expired runtime scratch, then on the
@@ -840,13 +855,17 @@ as unknown ownership. Any other invalid value refuses the run
   lock `host apply` takes) the path, the mount table (`findmnt`, as `host
   destroy` reads it: nothing mounted at or below the source) and every
   reference (records, leases, containers, processes, pins) are checked again,
-  then it is removed by descriptor from `/` along its resolved path with
-  `O_NOFOLLOW`, so a directory swapped for a symlink fails instead of being
-  followed. A directory that is a mount point, on another device, or the
+  and the source's device and inode are read; then it is removed by
+  descriptor from the Sandbox home through `deploy-src`, `hosts` and the
+  source, each opened with `O_NOFOLLOW` and nothing resolved again, so a
+  directory swapped for a symlink fails instead of being followed, and only
+  while the source is still that inode (`changed` otherwise). A directory that is a mount point, on another device, or the
   root of a same-filesystem bind mount (its device and inode match a mount
   point's) is never entered (`mount_inside_source`). Container-written files
-  get one `sudo -n python3 -I` retry of that same walk, never a recursive
-  `rm`. An unreadable mount table under the lock stops the run (`partial`). The build cache
+  get one `sudo -n python3 -I` retry of that same walk (same components and
+  inode), never a recursive `rm`. An idle `/tmp` child is removed the same
+  way from its `/tmp` parent, only while it is the device and inode the plan
+  recorded, never into a mount; an unreadable mount table stops the run. An unreadable mount table under the lock stops the run (`partial`). The build cache
   ignores the idle window: `docker buildx prune -f --max-used-space <cap>`
   (falling back to `docker builder prune -f --keep-storage <cap>`) trims least
   recently used cache; cache a running build holds stays and counts toward
@@ -867,7 +886,8 @@ as unknown ownership. Any other invalid value refuses the run
   `changed`; losing or failing to complete any safety source mid-apply stops
   the run (`partial`), never as a removal failure, and every later item is
   recorded as `stopped_<evidence>`. A probe answer that does not account for
-  the submitted checkout (an error, no outcome) stops the run the same way
+  the submitted checkout (an error, no outcome, or an outcome row without the
+  same `seq` and locator, a known status and a reason) stops the run the same way
   (`probe_indeterminate`): earlier outcomes are kept and no host-local item
   is removed. Every outcome goes to the run's deletion manifest.
 - **Plans**: the probe plan a keep-set run makes is marked for the keep-set

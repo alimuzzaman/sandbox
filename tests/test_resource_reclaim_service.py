@@ -494,6 +494,8 @@ def fake_run(argv, timeout):
             return 0, "1\t" + str(path), ""
     return 127, "", "synthetic command denied"
 namespace["run"] = fake_run
+# A synthetic host whose only mount is its root: no /proc on every test host.
+namespace["read_mount_points"] = lambda: ["/"]
 namespace["load_workspace_projection"] = lambda: {"records": [], "counts": {}}
 namespace["RECLAIM_BLOCKING_LOCKS"] = ()
 namespace["docker_storage_resources"] = lambda *_args: ([], [])

@@ -93,6 +93,20 @@ def _candidate_digest(item: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def _approval_digest(item: Mapping[str, Any], docker: Mapping[str, Any]) -> str:
+    """The digest an approval binds to: the candidate's, plus a package volume's evidence.
+
+    For a standalone volume the creation time, labels and mountpoint join
+    the digest, so a volume removed and created again under the approved
+    name since the preview is ``changed``.
+    """
+    digest = _candidate_digest(item)
+    if item.get("kind") != "volume":
+        return digest
+    evidence = package_volume_evidence(docker).get(str(item.get("locator") or ""))
+    return hashlib.sha256(f"{digest}\n{evidence}".encode()).hexdigest()
+
+
 def _container_identities(item: Mapping[str, Any]) -> list[str]:
     ids = [str(value) for value in item.get("stop_containers") or () if value]
     ids += [str(entry.get("id")) for entry in item.get("remove_containers") or ()
@@ -109,20 +123,39 @@ def _stray_ids(item: Mapping[str, Any]) -> list[str]:
             if isinstance(entry, Mapping) and entry.get("id")]
 
 
-def _package_volume_keep(name: str, docker: Mapping[str, Any], policy: kp.HostCleanupPolicy,
-                         pins: Mapping[str, Any]) -> str | None:
-    """Keep reason for a workspace package volume from the planning snapshot."""
+def _package_volume_row(docker: Mapping[str, Any], name: str) -> Mapping[str, Any] | None:
     if not docker.get("complete"):
-        return "volume_evidence_missing"
-    row = next((volume for volume in docker.get("volumes") or ()
-                if isinstance(volume, Mapping) and volume.get("name") == name), None)
+        return None
+    return next((volume for volume in docker.get("volumes") or ()
+                 if isinstance(volume, Mapping) and volume.get("name") == name), None)
+
+
+def _package_volume_keep(name: str, docker: Mapping[str, Any], policy: kp.HostCleanupPolicy,
+                         pins: Mapping[str, Any], now: float) -> str | None:
+    """Keep reason for a workspace package volume from the planning snapshot.
+
+    Ownership, labels, co-tenants, pins and attachment, then idleness: its
+    creation time (required) and data mtime (when measured) must be older
+    than the idle window, so a volume just created under a reused name stays.
+    """
+    row = _package_volume_row(docker, name)
     if row is None:
         return "volume_evidence_missing"
     users = [str(container.get("id")) for container in docker.get("containers") or ()
              if isinstance(container, Mapping) and any(
                  mount.get("type") == "volume" and mount.get("name") == name
                  for mount in container.get("mounts") or () if isinstance(mount, Mapping))]
-    return kp.package_volume_keep(name, row.get("labels"), users, policy, pins)
+    return (kp.package_volume_keep(name, row.get("labels"), users, policy, pins)
+            or kp.package_volume_idle_keep(row.get("created_at"), row.get("data_mtime"), now,
+                                           policy.idle_window_seconds))
+
+
+def package_volume_evidence(docker: Mapping[str, Any]) -> dict[str, str | None]:
+    """Evidence digest per workspace package volume in a planning snapshot."""
+    return {str(row.get("name")): kp.package_volume_evidence(row)
+            for row in (docker.get("volumes") or () if docker.get("complete") else ())
+            if isinstance(row, Mapping)
+            and tier_policy.WORKSPACE_VOLUME_PATTERN.fullmatch(str(row.get("name") or ""))}
 
 
 def _kept_counts(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
@@ -251,7 +284,7 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
                 # A standalone package volume passes the same ownership,
                 # label, co-tenant, pin and attachment checks as a host-local
                 # volume removal; without engine evidence it is kept.
-                reason = _package_volume_keep(name, docker, policy, pins)
+                reason = _package_volume_keep(name, docker, policy, pins, now)
                 if reason:
                     names[name] = reason
         for scratch in block.get("scratch") or ():
@@ -379,10 +412,29 @@ def stack_protection(stack: Mapping[str, Any], policy: kp.HostCleanupPolicy | No
     return None
 
 
+def _owning_workspace_present(env: HostEnv, volume: str) -> bool:
+    """Whether a checkout the volume's (possibly truncated) workspace names is on disk.
+
+    An unreadable ``deploy-src`` stops the run: ownership is unknown.
+    """
+    match = tier_policy.WORKSPACE_VOLUME_PATTERN.fullmatch(volume)
+    if match is None:
+        return True
+    workspace = match.group("workspace")
+    try:
+        names = os.listdir(env.sandbox_home / "deploy-src")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise EvidenceLost("workspace_ownership") from None
+    return bool(tier_policy._workspace_matches(workspace, names))
+
+
 def probe_revalidator(env: HostEnv, *, deadline: float,
                       extra: Callable[[Mapping[str, Any]], str | None] | None = None,
                       policy: kp.HostCleanupPolicy | None = None,
-                      approved: frozenset | None = None):
+                      approved: frozenset | None = None,
+                      volume_evidence: Mapping[str, str | None] | None = None):
     """Fresh safety evidence, pins, process paths, git state and stack per candidate.
 
     Nothing is reused from one candidate to the next. A workspace's stack is
@@ -390,8 +442,12 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
     remove); a pinned, co-tenant or shared member keeps the workspace, and
     with ``approved`` every member must have been approved. The exact
     members checked are kept in ``revalidate.scopes[locator]`` for the
-    teardown to enforce.
+    teardown to enforce. A standalone package volume must still have no
+    workspace on disk, be idle (creation time and data mtime) and match the
+    planned ``volume_evidence`` (creation time, labels, mountpoint);
+    without that evidence it is ``changed``.
     """
+    planned_volumes = dict(volume_evidence or {})
     safety = _safety_check(env)
 
     def revalidate(item: Mapping[str, Any]) -> str | None:
@@ -423,9 +479,10 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
             if locator in busy or os.path.realpath(locator) in busy:
                 return "in_use"
         if item.get("kind") == "volume":
-            # Fresh ownership, labels, co-tenants, pins and attachment.
+            # Fresh ownership, labels, co-tenants, pins, attachment, idleness
+            # and the planned evidence; a workspace on disk owns it instead.
             try:
-                state = ev.volume_state(env.run, locator, data_mtime=False)
+                state = ev.volume_state(env.run, locator)
             except (OSError, ValueError):
                 raise EvidenceLost("container_engine") from None
             if state is None:
@@ -436,6 +493,15 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
                                             policy, pins)
             if reason:
                 return reason
+            if _owning_workspace_present(env, locator):
+                return "owned_by_present_workspace"
+            reason = kp.package_volume_idle_keep(state.get("created_at"), state.get("data_mtime"),
+                                                 env.wall(), policy.idle_window_seconds)
+            if reason:
+                return reason
+            planned = planned_volumes.get(locator)
+            if planned is None or kp.package_volume_evidence(state) != planned:
+                return "changed"
         if item.get("kind") == "worktree":
             if Path(locator).exists():
                 git, _detail = ev.git_state(locator, env.run)
@@ -618,7 +684,8 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
     manifest = env.runtime / "resources" / "deletions" / f"{run_id}.jsonl"
     if result.probe_candidates:
         revalidate = probe_revalidator(env, deadline=deadline, extra=probe_extra,
-                                       policy=result.policy, approved=approved)
+                                       policy=result.policy, approved=approved,
+                                       volume_evidence=package_volume_evidence(result.docker))
 
         def scope(item: Mapping[str, Any]) -> dict:
             if item.get("kind") != "worktree":
@@ -770,7 +837,7 @@ def preview_items(result: KeepSetRun, env: HostEnv | None = None,
             "kind": item.get("kind"), "locator": item.get("locator"),
             "display_name": item.get("display_name"), "reason": item.get("reason"),
             "bytes": item.get("bytes"), "size_state": item.get("size_state", "measured"),
-            "digest": _candidate_digest(item),
+            "digest": _approval_digest(item, result.docker),
             "containers": members["containers"],
             "stack": [value for values in members.values() for value in values],
         })
@@ -953,7 +1020,7 @@ def apply_approved(service, env: HostEnv, *, host_config: Mapping[str, Any] | No
         row = rows.get(identity)
         if row is None or identity not in approved_set:
             return "not_approved"
-        if _candidate_digest(item) != row.get("digest"):
+        if _approval_digest(item, result.docker) != row.get("digest"):
             return "changed"
         # Every stack member the preview listed must be approved too; the
         # revalidator also requires it of every member listed now.

@@ -1027,6 +1027,12 @@ def _release(store, request, now):
     records, invalid = store.load()
     record = records.get(compose_project)
     if record is None:
+        if compose_project in invalid and request.get("expect_copy_id") is not None:
+            # A conditional release names the copy it read; an invalid record
+            # cannot show which copy it is, so it is neither set aside nor
+            # reported released.
+            raise StoreRefusal(RECORD_INVALID, "the record for %s is invalid; its copy cannot be "
+                               "verified and nothing was released" % compose_project)
         if compose_project in invalid and not request.get("force_owner"):
             raise StoreRefusal(RECORD_INVALID, "the record for %s is invalid; pass --force-owner to "
                                "release it" % compose_project)

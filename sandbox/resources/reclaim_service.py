@@ -34,12 +34,38 @@ from .service import ResourceError, result
 
 
 _TERMINAL_ITEM_STATES = {"removed", "already_absent"}
+# Every status the host probe reports for one candidate.
+_PROBE_ITEM_STATES = frozenset({"removed", "skipped", "failed", "already_absent", "timed_out"})
 # Spec 090: plans only their own execution path may run (see ReclaimService.plan).
 EXECUTION_PURPOSES = frozenset({"keep_set"})
 
 
 class EvidenceLost(RuntimeError):
     """Safety evidence became unreadable during apply (spec 090 FR-009)."""
+
+
+def _probe_outcome_valid(row: Any, item: Mapping[str, Any]) -> bool:
+    """Whether ``row`` is a complete probe account of submitted ``item``.
+
+    The same ``seq`` and locator, a known status, a non-empty reason and a
+    byte count that is absent or a non-negative integer. Anything less is an
+    unknown outcome, never a removal.
+    """
+    if not isinstance(row, Mapping):
+        return False
+    seq = item.get("seq")
+    if seq is None or isinstance(seq, bool) or row.get("seq") != seq or isinstance(row.get("seq"), bool):
+        return False
+    locator = row.get("locator")
+    if not isinstance(locator, str) or not locator or locator != str(item.get("locator") or ""):
+        return False
+    if row.get("status") not in _PROBE_ITEM_STATES:
+        return False
+    reason = row.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return False
+    size = row.get("bytes")
+    return size is None or (isinstance(size, int) and not isinstance(size, bool) and size >= 0)
 
 
 def _digest(value: str) -> str:
@@ -862,9 +888,8 @@ class ReclaimService:
                         break
                     if (not isinstance(response, Mapping) or response.get("ok") is not True
                             or not isinstance(response.get("outcomes"), list)
-                            or any(not isinstance(row, Mapping) or row.get("seq") != item.get("seq")
-                                   for row in response["outcomes"])
-                            or len(response["outcomes"]) != 1):
+                            or len(response["outcomes"]) != 1
+                            or not _probe_outcome_valid(response["outcomes"][0], item)):
                         # What happened to this item is unknown: record it as
                         # failed, keep every earlier outcome and submit nothing
                         # more; the run is partial, never a plain success.

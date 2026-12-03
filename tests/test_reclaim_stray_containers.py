@@ -688,7 +688,8 @@ class ReclaimRunTest(unittest.TestCase):
         exec(source, scope)
         scope.update(HOME=root, DEPLOY=checkout.parent, RUNTIME=runtime,
                      DELETION_DIR=runtime / "deletions", hosted_site_names=lambda: set(),
-                     reconcile_after_removal=lambda *a: {}, run=engine)
+                     reconcile_after_removal=lambda *a: {}, run=engine,
+                     read_mount_points=lambda: ["/"])
         old = {"project_root": str(checkout), "lifecycle": "succeeded",
                "cleanup_state": "retained", "finished_at": time.time() - 8 * 3600}
         with mock.patch("sandbox.jobs.registry.read_resource_index",

@@ -39,7 +39,11 @@ import sys
 import time
 
 REQUEST = json.loads(__REQUEST__)
+# remove_tree_nofollow as a standalone program, for the one sudo retry.
+PRIVILEGED_REMOVER = __PRIVILEGED_REMOVER__
 HOME = Path(os.environ.get("SANDBOX_HOME") or (Path.home() / "sandbox")).resolve()
+# The home as configured, before resolving: a trusted root for removal walks too.
+HOME_AS_GIVEN = os.path.abspath(os.environ.get("SANDBOX_HOME") or str(Path.home() / "sandbox"))
 RUNTIME = HOME / "runtime"
 DEPLOY = HOME / "deploy-src"
 SB = HOME / "sb-src" / "sb"
@@ -2576,27 +2580,61 @@ def refuse_target(kind, locator):
     return None
 
 
-def remove_path(path):
-    # Remove a tree, escalating once, and verify it is actually gone.
+def mount_refusal(locator, mounts):
+    # Why ``locator`` must not be removed: a mount point at or below it, or
+    # an unreadable mount table.  None when neither.
+    if mounts is None:
+        return "mount_table_unreadable"
+    targets = {os.path.normpath(locator)}
+    try:
+        targets.add(os.path.realpath(locator))
+    except OSError:
+        pass
+    for point in mounts:
+        for target in targets:
+            if point == target or point.startswith(target.rstrip("/") + "/"):
+                return "mount_inside_target"
+    return None
+
+
+def remove_path(path, expected=None):
+    # Remove a tree by descriptor and verify it is actually gone.
     #
-    # Containers run as root, so ``.pnpm-store`` subtrees are root-owned and an
-    # unprivileged ``rmtree`` fails part way through.  Reporting that as success
-    # would both corrupt the byte accounting and hide a real failure, so absence
-    # is verified before any success is claimed.
+    # The walk starts at HOME and opens every component below it with
+    # O_NOFOLLOW (``remove_tree_nofollow``): it never follows a link, never
+    # crosses a device or enters a mount point (the mount table is read again
+    # here), and removes the leaf only while its (st_dev, st_ino) is
+    # ``expected``.  Containers run as root, so ``.pnpm-store`` subtrees are
+    # root-owned: a permission failure is retried once through ``sudo -n``
+    # running that same walk, never ``rm -rf``.  Reporting a partial removal
+    # as success would corrupt the byte accounting and hide a real failure,
+    # so absence is verified before any success is claimed.
+    # The trusted root is the Sandbox home, resolved or as configured,
+    # whichever the locator is written under.
+    # Returns (absent, elevated, failure, verdict).
     elevated = False
     failure = None
+    target = os.path.normpath(str(path))
+    roots = [str(item).rstrip("/") for item in (HOME, HOME_AS_GIVEN)]
+    roots = [item for item in roots if item and target.startswith(item + "/")]
+    if not roots:
+        return False, False, None, "path_escape"
+    root = max(roots, key=len)
+    components = target[len(root) + 1:].split("/")
     try:
-        if path.is_symlink() or path.is_file():
-            path.unlink()
-        else:
-            shutil.rmtree(str(path))
+        verdict = remove_tree_nofollow(root, components, expected, None)
+    except PermissionError as exc:
+        failure = exc
+        elevated = True
+        spec = json.dumps({"root": root, "components": components,
+                           "expected": None if expected is None else list(expected)})
+        code = run(["sudo", "-n", "python3", "-I", "-c", PRIVILEGED_REMOVER, spec], 120)[0]
+        verdict = {0: None, 3: "mount", 4: "mount_table", 5: "changed", 6: "absent"}.get(code, "failed")
     except OSError as exc:
         failure = exc
-    if path.exists() or path.is_symlink():
-        elevated = True
-        run(["sudo", "-n", "rm", "-rf", "--", str(path)], 120)
+        verdict = "failed"
     absent = not (path.exists() or path.is_symlink())
-    return absent, elevated, failure
+    return absent, elevated, failure, verdict
 
 
 def apply_transaction_active():
@@ -2745,6 +2783,34 @@ def reclaim_run():
                         "bytes": None, "at": now,
                     })
                     continue
+        identity = None
+        if kind != "volume":
+            # Nothing mounted at or inside the target, checked before the
+            # stack teardown; the removal walk checks again and deletes only
+            # this (st_dev, st_ino).
+            try:
+                info = os.lstat(locator)
+            except FileNotFoundError:
+                refusal = None
+            except OSError:
+                refusal = "path_unreadable"
+            else:
+                identity = (info.st_dev, info.st_ino)
+                refusal = mount_refusal(locator, read_mount_points())
+            if refusal is not None:
+                outcomes.append({
+                    "seq": seq, "locator": locator, "status": "skipped",
+                    "reason": refusal, "bytes": planned_bytes,
+                    "elevated": False, "verified_absent": False,
+                })
+                manifest_append(manifest, {
+                    "schema": 1, "run_id": run_id, "seq": seq,
+                    "phase": "outcome", "path": locator,
+                    "status": "skipped", "reason": refusal,
+                    "elevated": False, "verified_absent": False,
+                    "bytes": None, "at": now,
+                })
+                continue
         manifest_append(manifest, {
             "schema": 1, "run_id": run_id, "seq": seq, "phase": "intent",
             "path": locator, "kind": kind, "bytes": planned_bytes,
@@ -2862,12 +2928,19 @@ def reclaim_run():
                         run(["docker", "stop", "-t", "5", container], 30)
                         run(["docker", "rm", "-f", container], 30)
                         stopped.add(container)
+            verdict = None
             if teardown is not None and not teardown.get("ok"):
                 absent, elevated, failure = False, False, None
             else:
-                absent, elevated, failure = remove_path(Path(locator))
+                absent, elevated, failure, verdict = remove_path(Path(locator), identity)
             if teardown is not None and not teardown.get("ok"):
                 status, reason = "failed", "stack_teardown_incomplete"
+            elif verdict == "changed" and not absent:
+                status, reason = "skipped", "candidate_replaced"
+            elif verdict in {"mount", "mount_table", "path_escape"} and not absent:
+                status, reason = "failed", {"mount": "mount_inside_target",
+                                            "mount_table": "mount_table_unreadable",
+                                            "path_escape": "path_escape"}[verdict]
             elif absent:
                 status, reason = ("already_absent", "already_absent") if source_missing else ("removed", "removed")
             elif failure is not None and isinstance(failure, PermissionError):
@@ -3938,9 +4011,12 @@ def _program(request: dict) -> str:
         inspect.getsource(workspace_teardown.owns_compose_project),
         inspect.getsource(workspace_teardown.assess_stray_container),
         inspect.getsource(workspace_teardown.teardown_workspace_stack),
+        inspect.getsource(workspace_teardown.read_mount_points),
+        inspect.getsource(workspace_teardown.remove_tree_nofollow),
     ))
     return _REMOTE_PROGRAM.replace("__JOB_LIST_PARSER__", parser_source).replace(
         "__WORKSPACE_TEARDOWN__", teardown_source).replace(
+        "__PRIVILEGED_REMOVER__", repr(workspace_teardown.privileged_remover_source())).replace(
         "__REQUEST__", repr(encoded),
     )
 

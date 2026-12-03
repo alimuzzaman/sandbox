@@ -1657,7 +1657,11 @@ This machine's stack records for the target on that remote are removed (only the
 the remote record names, when it names one) with their `runtime/stacks/<slug>`
 directory, which stays while a record of the same slug on another remote still uses it.
 When the remote record cannot be read or released, no local record is removed
-(`lifetime_unverified`); `forgotten` in the JSON output reports both. Destroy refuses while the state file of the target, or of
+(`lifetime_unverified`). When the listing names the target's record as invalid, its
+copy cannot be checked: nothing is released and no local record is removed
+(`lifetime_invalid`), and the store refuses a release that names a copy for an invalid
+record (`stack_record_invalid`) instead of setting it aside. `forgotten` in the JSON
+output reports each case. Destroy refuses while the state file of the target, or of
 any target sharing its Compose name, cannot be read.
 
 Any failed step keeps the state entry, so the command can be re-run; Cloudflare

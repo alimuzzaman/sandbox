@@ -17,11 +17,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import shutil
 import time
 from typing import Any
 
 from ..reclaim_service import EvidenceLost
+from ..workspace_teardown import (PRIVILEGED_REMOVER_EXIT, privileged_remover_source,
+                                  remove_tree_nofollow)
 from . import evidence as ev
 from .policy import (HostCleanupPolicy, KeepSetItem, evidence_digest, hosted_image_keep,
                      hosted_source_keep)
@@ -182,6 +183,9 @@ class Revalidator:
             return "recent"
         if evidence_digest(state["inode"], newest, state["uid"]) != item.digest:
             return "changed"
+        # The removal walk deletes only the (st_dev, st_ino) the plan saw.
+        if _planned_identity(item) != (state.get("device"), state.get("inode")):
+            return "changed"
         return None
 
     def _hosted_source(self, item: KeepSetItem) -> str | None:
@@ -227,124 +231,23 @@ class _StopAfterItem(EvidenceLost):
         self.reason = reason
 
 
-def remove_tree_nofollow(path, mounts):
-    """Remove ``path`` without following a link, leaving its device or entering a mount.
-
-    Stdlib only, imports inside: the privileged retry runs this same source
-    with ``python3 -I`` (see :func:`_privileged_remover`). Every directory is
-    reached by ``openat`` with ``O_NOFOLLOW`` from ``/`` along the canonical
-    ``path``, so a directory swapped for a symlink fails the open instead of
-    being followed. ``mounts`` lists the host's mount points (``None`` reads
-    ``/proc/self/mountinfo``). Before entering a directory its path must not
-    be a mount point, its device must be the root's, and its ``(st_dev,
-    st_ino)`` must not be any mount point's (a same-filesystem bind mount
-    of it elsewhere). Returns None once removed, ``"mount"`` on a mount
-    crossing (nothing more is removed), ``"mount_table"`` when ``mounts`` is
-    None and the table cannot be read; raises OSError otherwise.
-    """
-    import os
-    import stat
-
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    target = os.path.normpath(str(path))
-    parts = [part for part in target.split("/") if part]
-    if not target.startswith("/") or not parts:
-        raise OSError("refusing an unsafe path")
-    if mounts is None:
-        mounts = []
-        try:
-            with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="surrogateescape") as table:
-                for line in table:
-                    fields = line.split(" ")
-                    if len(fields) < 5:
-                        return "mount_table"
-                    point, index = fields[4], 0
-                    decoded = ""
-                    while index < len(point):
-                        chunk = point[index:index + 4]
-                        if len(chunk) == 4 and chunk[0] == "\\" and chunk[1:].isdigit():
-                            decoded += chr(int(chunk[1:], 8))
-                            index += 4
-                        else:
-                            decoded += point[index]
-                            index += 1
-                    mounts.append(decoded)
-        except OSError:
-            return "mount_table"
-        if not mounts:
-            return "mount_table"
-    points = {os.path.normpath(str(mount)) for mount in mounts}
-    prefix = target.rstrip("/") + "/"
-    if any(point == target or point.startswith(prefix) for point in points):
-        return "mount"
-    identities = set()
-    for point in points:
-        if point in ("/proc", "/sys") or point.startswith(("/proc/", "/sys/")):
-            continue
-        try:
-            info = os.stat(point)
-        except OSError:
-            continue
-        identities.add((info.st_dev, info.st_ino))
-
-    def empty(directory, where, device):
-        with os.scandir(directory) as entries:
-            names = [entry.name for entry in entries]
-        for name in names:
-            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            if not stat.S_ISDIR(info.st_mode):
-                os.unlink(name, dir_fd=directory)
-                continue
-            child_path = where + "/" + name
-            if (child_path in points or info.st_dev != device
-                    or (info.st_dev, info.st_ino) in identities):
-                return "mount"
-            child = os.open(name, flags, dir_fd=directory)
-            try:
-                opened = os.fstat(child)
-                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                    raise OSError("directory replaced during removal: " + child_path)
-                crossing = empty(child, child_path, device)
-            finally:
-                os.close(child)
-            if crossing:
-                return crossing
-            os.rmdir(name, dir_fd=directory)
-        return None
-
-    parent = os.open("/", flags)
-    try:
-        for part in parts[:-1]:
-            following = os.open(part, flags, dir_fd=parent)
-            os.close(parent)
-            parent = following
-        leaf = os.open(parts[-1], flags, dir_fd=parent)
-        try:
-            info = os.fstat(leaf)
-            if (info.st_dev, info.st_ino) in identities:
-                return "mount"
-            crossing = empty(leaf, target, info.st_dev)
-        finally:
-            os.close(leaf)
-        if crossing:
-            return crossing
-        os.rmdir(parts[-1], dir_fd=parent)
-    finally:
-        os.close(parent)
+def _planned_identity(item: KeepSetItem) -> tuple[int, int] | None:
+    """The ``(st_dev, st_ino)`` the plan recorded for a ``/tmp`` item, if any."""
+    device, inode = item.extra.get("device"), item.extra.get("inode")
+    if (isinstance(device, int) and not isinstance(device, bool)
+            and isinstance(inode, int) and not isinstance(inode, bool)):
+        return device, inode
     return None
 
 
-def _privileged_remover() -> str:
-    import inspect
-
-    return inspect.getsource(remove_tree_nofollow) + (
-        "\nimport sys\n"
-        "try:\n"
-        "    verdict = remove_tree_nofollow(sys.argv[1], None)\n"
-        "except OSError:\n"
-        "    sys.exit(1)\n"
-        "sys.exit({None: 0, 'mount': 3, 'mount_table': 4}.get(verdict, 1))\n"
-    )
+def _privileged_retry(run: ev.Runner, root: str, components: list[str],
+                      expected: tuple[int, int]) -> str | None:
+    """One ``sudo -n python3 -I`` retry of the same descriptor walk, never ``rm``."""
+    spec = json.dumps({"root": root, "components": components, "expected": list(expected)})
+    code, _out, _err = run(["sudo", "-n", "python3", "-I", "-c", privileged_remover_source(),
+                            spec], 300)
+    verdicts = {value: key for key, value in PRIVILEGED_REMOVER_EXIT.items()}
+    return verdicts.get(code, "failed")
 
 
 def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Path | None,
@@ -357,10 +260,13 @@ def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Pa
     check (records, leases, containers, processes, pins) before anything is
     removed. :class:`EvidenceLost` from ``recheck`` propagates, and so does
     an unreadable mount table (``mount_table``): it stops the run instead of
-    skipping only this item. Removal walks the canonical path by descriptor
-    without following links (:func:`remove_tree_nofollow`); a permission
-    failure is retried once through ``sudo -n`` with that same walk, never
-    a recursive ``rm``.
+    skipping only this item. The source's ``(st_dev, st_ino)`` is read under
+    the lock before ``recheck``; removal then walks from the trusted home
+    through ``deploy-src``, ``hosts`` and the leaf by descriptor with
+    ``O_NOFOLLOW`` (:func:`remove_tree_nofollow`, nothing resolved again)
+    and removes the leaf only while it is that same inode. A permission
+    failure is retried once through ``sudo -n`` with those same components
+    and identity, never a recursive ``rm``.
     """
     if sandbox_home is None:
         return "skipped", "unsupported_resource_kind"
@@ -398,31 +304,75 @@ def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Pa
             raise EvidenceLost("mount_table")
         if ev.mounted_within(run, path, mounts=mounts):
             return "skipped", "mount"
+        # The identity validated under the lock; the walk removes only this
+        # directory, reached again from the trusted home by descriptor.
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return "already_absent", "already_absent"
+        except OSError:
+            return "skipped", "unsafe_path"
+        expected = (info.st_dev, info.st_ino)
         if recheck is not None:
             reason = recheck(item)
             if reason:
                 return ("already_absent", "already_absent") if reason == "already_absent" \
                     else ("skipped", reason)
-        canonical = os.path.realpath(path)
+        root = str(sandbox_home)
+        components = ["deploy-src", "hosts", project]
         try:
-            verdict = remove_tree_nofollow(canonical, mounts)
+            verdict = remove_tree_nofollow(root, components, expected, mounts)
         except PermissionError:
             # Container-written files are root-owned: one non-interactive
-            # retry with the same no-follow, one-device walk.
-            code, _out, _err = run(["sudo", "-n", "python3", "-I", "-c", _privileged_remover(),
-                                    canonical], 300)
-            verdict = {0: None, 3: "mount", 4: "mount_table"}.get(code, "failed")
+            # retry with the same no-follow, one-device, same-inode walk.
+            verdict = _privileged_retry(run, root, components, expected)
         except OSError:
             verdict = "failed"
+        if verdict == "changed":
+            return "skipped", "changed"
         if verdict == "mount":
             return "failed", "mount_inside_source"
         gone = not (path.exists() or path.is_symlink())
+        if verdict == "absent":
+            return ("already_absent", "already_absent") if gone else ("skipped", "changed")
         if verdict == "mount_table":
             raise _StopAfterItem("mount_table", "removed" if gone else "failed",
                                  "removed" if gone else "partial_removal_detected")
         return ("removed", "removed") if gone else ("failed", "partial_removal_detected")
     finally:
         os.close(descriptor)
+
+
+def _remove_tmp(item: KeepSetItem, *, run: ev.Runner) -> tuple[str, str]:
+    """Remove one direct ``/tmp`` child by descriptor, never across a link or mount.
+
+    The walk starts at the item's ``/tmp`` parent, opens the leaf with
+    ``O_NOFOLLOW`` and removes it only while its ``(st_dev, st_ino)`` is the
+    one the plan recorded and revalidation confirmed. An unreadable mount
+    table stops the run before anything is removed.
+    """
+    path = Path(item.locator)
+    expected = _planned_identity(item)
+    if expected is None:
+        return "skipped", "changed"
+    mounts = ev.mount_targets(run)
+    if mounts is None:
+        raise EvidenceLost("mount_table")
+    if ev.mounted_within(run, path, mounts=mounts):
+        return "skipped", "mount"
+    try:
+        verdict = remove_tree_nofollow(str(path.parent), [path.name], expected, mounts)
+    except OSError:
+        verdict = "failed"
+    if verdict == "absent":
+        return "already_absent", "already_absent"
+    if verdict == "changed":
+        return "skipped", "changed"
+    if verdict == "mount":
+        return "failed", "mount_inside_tmp_item"
+    if verdict is None and not (path.exists() or path.is_symlink()):
+        return "removed", "removed"
+    return "failed", "partial_removal_detected"
 
 
 def _remove(item: KeepSetItem, *, run: ev.Runner, policy: HostCleanupPolicy,
@@ -440,18 +390,7 @@ def _remove(item: KeepSetItem, *, run: ev.Runner, policy: HostCleanupPolicy,
     elif item.kind == "hosted_source":
         return _remove_hosted_source(item, run=run, sandbox_home=sandbox_home, recheck=recheck)
     elif item.kind == "tmp":
-        path = Path(item.locator)
-        try:
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path)
-            else:
-                path.unlink()
-        except FileNotFoundError:
-            return "already_absent", "already_absent"
-        except OSError:
-            return "failed", "partial_removal_detected"
-        return ("failed", "partial_removal_detected") if (path.exists() or path.is_symlink()) \
-            else ("removed", "removed")
+        return _remove_tmp(item, run=run)
     else:
         return "skipped", "unsupported_resource_kind"
     if code == 0:

@@ -1452,6 +1452,42 @@ class StackCommandTests(unittest.TestCase):
         self.assertEqual(released, [])
         self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo", "r/demo2"])
 
+    def test_an_invalid_lifetime_record_keeps_every_local_copy(self):
+        # Round-3 finding 5: a target listed under "invalid" is not absent;
+        # its copy cannot be checked, so nothing is released or forgotten.
+        compose_project = hoststore.compose_project_for("xspeed-hub-demo", "sandbox")
+        released = []
+        with stack_registry.locked() as registry:
+            for slug, copy in (("demo", "0000000a"), ("demo2", "0000000b")):
+                registry.put({"remote": "r", "slug": slug, "project": "xspeed-hub-demo",
+                              "environment": "sandbox", "worktrees": [], "copy_id": copy})
+        for invalid in ([{"compose_project": compose_project, "reason": "unreadable"}],
+                        [{"reason": "no key"}], "not-a-list"):
+            with self.subTest(invalid=invalid):
+                store = SimpleNamespace(
+                    list=lambda invalid=invalid: {"records": [], "invalid": invalid},
+                    call=lambda *a, **k: released.append(k) or {"released": True})
+                with patch.object(host_stack, "_store", return_value=store):
+                    out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo",
+                                                             "sandbox")
+                self.assertEqual(out["lifetime_record"], "kept:lifetime_invalid")
+                self.assertEqual(sorted(out["stacks"], key=lambda row: row["slug"]),
+                                 [{"slug": "demo", "status": "kept", "reason": "lifetime_invalid"},
+                                  {"slug": "demo2", "status": "kept", "reason": "lifetime_invalid"}])
+        self.assertEqual(released, [])
+        self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo", "r/demo2"])
+        # Another target's invalid record does not block this one.
+        store = SimpleNamespace(
+            list=lambda: {"records": [], "invalid": [{"compose_project": "sandbox-host-other-x",
+                                                      "reason": "unreadable"}]},
+            call=lambda *a, **k: released.append(k) or {"released": False})
+        from sandbox.hosting.tailnet_names import stack_mail
+        with patch.object(host_stack, "_store", return_value=store), \
+                patch.object(stack_mail, "release", return_value=[]):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo", "sandbox")
+        self.assertEqual(out["lifetime_record"], "absent")
+        self.assertEqual(len(released), 1)
+
     def test_the_release_names_the_copy_it_read_and_a_changed_copy_keeps_everything(self):
         compose_project = hoststore.compose_project_for("xspeed-hub-demo", "sandbox")
         calls = []

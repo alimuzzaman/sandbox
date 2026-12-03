@@ -1,4 +1,4 @@
-"""Spec 090 keep-set safety boundaries (round-2 review findings 1-7).
+"""Spec 090 keep-set safety boundaries (round-2 findings 1-7, round-3 findings 1-5).
 
 Seeded hosts and injected runners only: no Docker, no git, no ``/proc``, no
 remote and no parent environment.
@@ -135,7 +135,7 @@ class TeardownOrder(unittest.TestCase):
             scope.update(HOME=home, DEPLOY=deploy, RUNTIME=runtime,
                          DELETION_DIR=runtime / "deletions", hosted_site_names=lambda: set(),
                          reconcile_after_removal=lambda *a: {}, run=lambda *a: (0, "", ""),
-                         teardown_workspace_stack=spy)
+                         teardown_workspace_stack=spy, read_mount_points=lambda: ["/"])
             scope["reclaim_run"]()
             return calls, path.exists()
 
@@ -250,22 +250,31 @@ class NetworkAndStrayProtection(SeededHost):
         self.assertIs(self.host.reclaimed[0]["require_teardown_scope"], True)
 
 
-class PackageVolumes(SeededHost):
-    """Finding 3: standalone package volumes get the live volume checks."""
+class PackageVolumeHost(SeededHost):
+    """A seeded host with one orphan workspace package volume."""
 
     def setUp(self):
         super().setUp()
         self.volume_labels = {"com.docker.compose.project": "sandbox-gone-workspace-9",
                               "com.docker.compose.volume": "node-modules"}
         self.volume_users = []
+        self.created = "2026-01-01T00:00:00Z"
+        self.mountpoint = "/var/lib/docker/volumes/" + PKG + "/_data"
+        self.data_mtime = None
         self.block["volumes"] = [{"name": PKG, "size_bytes": 10, "mounted_running": False}]
         real = self.runner.__call__
 
         def run(argv, timeout):
             if argv == ["docker", "volume", "ls", "-q"]:
                 return 0, routine_base.ANON + "\n" + PKG + "\n", ""
+            if argv[:3] == ["sudo", "-n", "stat"] and PKG in argv[-1]:
+                return (1, "", "") if self.data_mtime is None else (0, f"{self.data_mtime:.0f}\n", "")
+            if argv[:3] == ["sudo", "-n", "find"] and self.data_mtime is not None:
+                # The planning snapshot's data-directory mtimes.
+                return 0, f"{self.data_mtime:.1f} /var/lib/docker/volumes/{PKG}\n", ""
             if argv[:3] == ["docker", "volume", "inspect"] and PKG in argv:
-                rows = [{"Name": PKG, "Labels": self.volume_labels, "CreatedAt": "2026-01-01T00:00:00Z"}]
+                rows = [{"Name": PKG, "Labels": self.volume_labels, "CreatedAt": self.created,
+                         "Mountpoint": self.mountpoint}]
                 rows += json.loads(real(["docker", "volume", "inspect", routine_base.ANON], timeout)[1]) \
                     if routine_base.ANON in argv else []
                 return 0, json.dumps(rows), ""
@@ -279,6 +288,15 @@ class PackageVolumes(SeededHost):
         return {"seq": 1, "kind": "volume", "locator": PKG, "display_name": PKG,
                 "class": "VOLUME", "reason": "workspace_scoped_volume_orphaned", "bytes": 10}
 
+    def revalidate(self, item, policy=None):
+        # The evidence the routine binds to: the planning snapshot's.
+        planned = keepset.plan_keepset(self.service(), policy or self.policy(), self.env,
+                                       budget_seconds=60)
+        check = keepset.probe_revalidator(
+            self.env, deadline=time.monotonic() + 60, policy=policy or self.policy(),
+            volume_evidence=keepset.package_volume_evidence(planned.docker))
+        return check(item), check
+
     def planned_volume(self, policy=None):
         result = keepset.plan_keepset(self.service(), policy or self.policy(), self.env,
                                       budget_seconds=60)
@@ -286,6 +304,9 @@ class PackageVolumes(SeededHost):
         kept = {row["locator"]: row["reason"] for row in result.probe_data.get("skipped") or ()
                 if row.get("kind") == "volume"}
         return volume, kept.get(PKG)
+
+class PackageVolumes(PackageVolumeHost):
+    """Finding 3: standalone package volumes get the live volume checks."""
 
     def test_an_owned_idle_package_volume_is_planned_and_revalidated(self):
         volumes, _kept = self.planned_volume()
@@ -342,8 +363,8 @@ class PackageVolumes(SeededHost):
             "unknown_ownership")
 
 
-class ProbeIndeterminate(SeededHost):
-    """Finding 5: an unknown probe answer stops the run as partial."""
+class ProbeHost(SeededHost):
+    """A seeded host with two clean workspaces for the probe executor."""
 
     def setUp(self):
         super().setUp()
@@ -378,6 +399,9 @@ class ProbeIndeterminate(SeededHost):
         # No host-local item is removed after an unknown probe answer.
         self.assertEqual(self.runner.removals(), [])
         self.assertTrue((self.tmp / "old-build").exists())
+
+class ProbeIndeterminate(ProbeHost):
+    """Finding 5: an unknown probe answer stops the run as partial."""
 
     def test_an_error_response_keeps_earlier_outcomes_and_stops(self):
         for response in ({"ok": False, "reason": "manifest_unavailable"},
@@ -486,9 +510,11 @@ class SourceRemoval(apply_base.Harness):
     def test_a_mount_point_below_a_directory_is_refused_by_path(self):
         item = self.make()
         canonical = os.path.realpath(item.locator)
-        self.assertEqual(ap.remove_tree_nofollow(canonical, ["/", canonical + "/wp"]), "mount")
+        parts = ["deploy-src", "hosts", "old"]
+        self.assertEqual(ap.remove_tree_nofollow(str(self.home), parts, None,
+                                                 ["/", canonical + "/wp"]), "mount")
         self.assertTrue(Path(item.locator, "wp", "f").exists())
-        self.assertIsNone(ap.remove_tree_nofollow(canonical, ["/"]))
+        self.assertIsNone(ap.remove_tree_nofollow(str(self.home), parts, None, ["/"]))
         self.assertFalse(Path(item.locator).exists())
 
     def test_the_privileged_retry_uses_the_same_walk_never_rm(self):
@@ -504,7 +530,12 @@ class SourceRemoval(apply_base.Harness):
         sudo = [call for call in docker.calls if call[:2] == ["sudo", "-n"]]
         self.assertEqual(len(sudo), 1)
         self.assertEqual(sudo[0][2:5], ["python3", "-I", "-c"])
-        self.assertEqual(sudo[0][-1], os.path.realpath(item.locator))
+        # The un-resolved trusted root, the components and the inode the
+        # walk checked under the lock; the helper repeats exactly that walk.
+        info = Path(item.locator).lstat()
+        self.assertEqual(json.loads(sudo[0][-1]), {
+            "root": str(self.home), "components": ["deploy-src", "hosts", "old"],
+            "expected": [info.st_dev, info.st_ino]})
         self.assertIn("O_NOFOLLOW", sudo[0][5])
         self.assertNotIn("rm", sudo[0][:5])
         compile(sudo[0][5], "remover", "exec")
@@ -515,7 +546,8 @@ class SourceRemoval(apply_base.Harness):
         os.utime(path, (apply_base.OLD, apply_base.OLD))
         info = path.lstat()
         first = KeepSetItem("tmp", str(path), "sandbox", "dedicated_host", "remove", "idle_tmp",
-                            digest=evidence_digest(info.st_ino, apply_base.OLD, info.st_uid))
+                            digest=evidence_digest(info.st_ino, apply_base.OLD, info.st_uid),
+                            extra={"device": info.st_dev, "inode": info.st_ino})
         source = self.make()
         later = self.make("later")
 
@@ -525,8 +557,9 @@ class SourceRemoval(apply_base.Harness):
             def __call__(self, argv, timeout):
                 if argv[0] == "findmnt":
                     Flaky.reads += 1
-                    # Readable when the item is revalidated, not under the lock.
-                    if Flaky.reads >= 2:
+                    # Readable for the /tmp removal and the source's
+                    # revalidation, not under the source lock.
+                    if Flaky.reads >= 3:
                         self.calls.append(list(argv))
                         return 1, "", "findmnt: cannot read"
                 return super().__call__(argv, timeout)
@@ -618,6 +651,500 @@ class ReleaseComparesTheCopy(unittest.TestCase):
         self.assertTrue(self.release(expect_copy_id="0000000a")["result"]["released"])
         self.assertNotIn(self.project, self.lifetime.hs.Store(self.home).load()[0])
 
+
+# ==========================================================================
+# Round 3
+# ==========================================================================
+
+WS = stray_base.WS
+
+
+def _victim(root: Path) -> Path:
+    victim = root / "elsewhere"
+    (victim / "old").mkdir(parents=True)
+    (victim / "old" / "keep").write_text("precious")
+    return victim
+
+
+class HostedSourceIdentity(apply_base.Harness):
+    """Round-3 finding 1: trusted components, O_NOFOLLOW and the locked inode."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.dir / "home"
+        self.root = self.home / "deploy-src" / "hosts"
+
+    make = apply_base.HostedSource.make
+
+    def remove(self, item, recheck, run=None):
+        return ap._remove_hosted_source(item, run=run or apply_base.FakeDocker(),
+                                        sandbox_home=self.home, recheck=recheck)
+
+    def test_a_source_replaced_after_the_locked_check_is_not_removed(self):
+        item = self.make()
+        source = Path(item.locator)
+
+        def replace_source(_item):
+            source.rename(source.with_name("old.moved"))
+            (source / "wp").mkdir(parents=True)
+            (source / "wp" / "new").write_text("new")
+            return None
+
+        self.assertEqual(self.remove(item, replace_source), ("skipped", "changed"))
+        self.assertEqual((source / "wp" / "new").read_text(), "new")
+        self.assertTrue((source.with_name("old.moved") / "wp" / "f").exists())
+
+    def test_a_hosts_parent_swapped_for_a_symlink_is_never_followed(self):
+        item = self.make()
+        victim = _victim(self.dir)
+
+        def swap_hosts(_item):
+            self.root.rename(self.root.with_name("hosts.real"))
+            os.symlink(victim, self.root)
+            return None
+
+        status = self.remove(item, swap_hosts)
+        self.assertEqual(status[0], "failed")
+        self.assertEqual((victim / "old" / "keep").read_text(), "precious")
+
+    def test_the_privileged_retry_carries_the_locked_identity(self):
+        item = self.make()
+        docker = apply_base.FakeDocker()
+        source = Path(item.locator)
+        info = source.lstat()
+
+        def replace_then_deny(_item):
+            source.rename(source.with_name("old.moved"))
+            source.mkdir()
+            (source / "new").write_text("new")
+            return None
+
+        real = ap.remove_tree_nofollow
+
+        def denied(*args, **kwargs):
+            raise PermissionError("root-owned")
+
+        with mock.patch.object(ap, "remove_tree_nofollow", denied):
+            ap._remove_hosted_source(item, run=docker, sandbox_home=self.home,
+                                     recheck=replace_then_deny)
+        spec = json.loads(next(c for c in docker.calls if c[:2] == ["sudo", "-n"])[-1])
+        # The identity read under the lock, not the replacement's.
+        self.assertEqual(spec["expected"], [info.st_dev, info.st_ino])
+        self.assertNotEqual(spec["expected"][1], source.lstat().st_ino)
+        self.assertIs(ap.remove_tree_nofollow, real)
+
+    def test_a_retry_that_reports_a_changed_inode_keeps_the_source(self):
+        item = self.make()
+
+        class Changed(apply_base.FakeDocker):
+            def __call__(self, argv, timeout):
+                if argv[:2] == ["sudo", "-n"]:
+                    self.calls.append(list(argv))
+                    return 5, "", ""
+                return super().__call__(argv, timeout)
+
+        def denied(*args, **kwargs):
+            raise PermissionError("root-owned")
+
+        with mock.patch.object(ap, "remove_tree_nofollow", denied):
+            status = ap._remove_hosted_source(item, run=Changed(), sandbox_home=self.home)
+        self.assertEqual(status, ("skipped", "changed"))
+        self.assertTrue(Path(item.locator, "wp", "f").exists())
+
+
+class PrivilegedRemoverProgram(unittest.TestCase):
+    """Round-3 finding 1: the sudo helper repeats the walk and the inode check."""
+
+    def setUp(self):
+        from sandbox.resources import workspace_teardown
+
+        self.wt = workspace_teardown
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.home = self.dir / "home"
+        self.source = self.home / "deploy-src" / "hosts" / "old"
+        (self.source / "wp").mkdir(parents=True)
+        (self.source / "wp" / "f").write_text("x")
+
+    def helper(self, expected, mounts=("/",)):
+        # The program as sudo runs it; the mount table is supplied because a
+        # test host has no /proc (the real helper reads /proc/self/mountinfo).
+        source = self.wt.privileged_remover_source().replace(
+            "def read_mount_points():", "def read_mount_points():\n    return " + repr(list(mounts))
+            + "\n\ndef _unused_read_mount_points():", 1)
+        spec = json.dumps({"root": str(self.home), "components": ["deploy-src", "hosts", "old"],
+                           "expected": expected})
+        from tests.subprocess_support import run_test_process
+        import sys
+
+        return run_test_process([sys.executable, "-I", "-c", source, spec],
+                                capture_output=True, text=True).returncode
+
+    def identity(self):
+        info = self.source.lstat()
+        return [info.st_dev, info.st_ino]
+
+    def test_another_inode_is_refused_and_nothing_removed(self):
+        wrong = self.identity()
+        wrong[1] += 1
+        self.assertEqual(self.helper(wrong), self.wt.PRIVILEGED_REMOVER_EXIT["changed"])
+        self.assertTrue((self.source / "wp" / "f").exists())
+
+    def test_a_symlinked_component_fails_the_walk(self):
+        victim = _victim(self.dir)
+        expected = [victim.lstat().st_dev, (victim / "old").lstat().st_ino]
+        hosts = self.home / "deploy-src" / "hosts"
+        hosts.rename(hosts.with_name("hosts.real"))
+        os.symlink(victim, hosts)
+        self.assertEqual(self.helper(expected), 1)
+        self.assertEqual((victim / "old" / "keep").read_text(), "precious")
+
+    def test_a_mount_below_the_source_is_refused(self):
+        mount = os.path.realpath(self.source / "wp")
+        self.assertEqual(self.helper(self.identity(), ("/", mount)),
+                         self.wt.PRIVILEGED_REMOVER_EXIT["mount"])
+        self.assertTrue((self.source / "wp" / "f").exists())
+
+    def test_the_locked_inode_is_removed(self):
+        self.assertEqual(self.helper(self.identity()), 0)
+        self.assertFalse(self.source.exists())
+
+
+class PresentOwnerVolumes(SeededHost):
+    """Round-3 finding 2: a present workspace's package volume goes with its teardown."""
+
+    VOLUME = PROJECT + "_node-modules"
+
+    def setUp(self):
+        super().setUp()
+        labels = {"com.docker.compose.project": PROJECT, "com.docker.compose.volume": "node-modules"}
+        self.block["volumes"] = [{"name": self.VOLUME, "size_bytes": 10, "mounted_running": False}]
+        real = self.runner.__call__
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.old))
+
+        def run(argv, timeout):
+            if argv == ["docker", "volume", "ls", "-q"]:
+                return 0, routine_base.ANON + "\n" + self.VOLUME + "\n", ""
+            if argv[:3] == ["docker", "volume", "inspect"] and self.VOLUME in argv:
+                rows = [{"Name": self.VOLUME, "Labels": labels, "CreatedAt": old}]
+                rows += json.loads(real(["docker", "volume", "inspect", routine_base.ANON], timeout)[1]) \
+                    if routine_base.ANON in argv else []
+                return 0, json.dumps(rows), ""
+            return real(argv, timeout)
+
+        self.env = replace(self.env, run=run)
+
+    def test_the_volume_is_never_a_standalone_candidate(self):
+        result = keepset.plan_keepset(self.service(), self.policy(), self.env, budget_seconds=60)
+        self.assertEqual([row["kind"] for row in result.probe_candidates], ["worktree"])
+        kept = {row["locator"]: row["reason"] for row in result.probe_data.get("skipped") or ()}
+        self.assertEqual(kept[self.VOLUME], "owned_by_present_workspace")
+
+    def test_a_pinned_network_keeps_the_workspace_and_its_volume(self):
+        ev.write_pins(self.env.store_root, {f"network:{NID}": {"pinned_at": "t"}})
+        self.run_once()
+        self.assertEqual(self.host.reclaimed, [])
+
+    def test_the_probe_revalidation_refuses_it_while_the_checkout_is_on_disk(self):
+        item = {"seq": 1, "kind": "volume", "locator": self.VOLUME, "display_name": self.VOLUME,
+                "class": "VOLUME", "reason": "workspace_scoped_volume", "bytes": 10}
+        planned = keepset.plan_keepset(self.service(), self.policy(), self.env, budget_seconds=60)
+        check = keepset.probe_revalidator(
+            self.env, deadline=time.monotonic() + 60, policy=self.policy(),
+            volume_evidence=keepset.package_volume_evidence(planned.docker))
+        self.assertEqual(check(item), "owned_by_present_workspace")
+
+    def test_the_legacy_selection_is_unchanged(self):
+        from sandbox.resources import reclaim as tier_policy
+
+        inventory = {"entries": [{"name": "x-workspace-1", "path": "/d/x-workspace-1",
+                                  "is_workspace": True, "size_bytes": 1, "size_state": "measured",
+                                  "mtime": 0, "containers": []}],
+                     "volumes": [{"name": "sandbox-x-workspace-1_node-modules", "size_bytes": 1}],
+                     "engine_complete": True, "deployment_inventory_complete": True}
+        legacy = tier_policy.tier_candidates(inventory, "all", now=10 * 86400)
+        keep = tier_policy.tier_candidates(inventory, "all", now=10 * 86400,
+                                           keep_set=tier_policy.KeepSetContext())
+        name = "sandbox-x-workspace-1_node-modules"
+        self.assertEqual(sorted((c.kind, c.locator) for c in legacy.candidates),
+                         [("volume", name), ("worktree", "/d/x-workspace-1")])
+        # Keep-set mode: the workspace stays a candidate, its volume does not.
+        self.assertEqual([(c.kind, c.locator) for c in keep.candidates],
+                         [("worktree", "/d/x-workspace-1")])
+        self.assertIn({"kind": "volume", "locator": name, "display_name": name, "class": "VOLUME",
+                       "reason": "owned_by_present_workspace", "bytes": 1}, list(keep.skipped))
+
+
+class OrphanVolumeEvidence(PackageVolumeHost):
+    """Round-3 finding 2: idleness and creation evidence bind an orphan volume."""
+
+    def test_a_volume_created_again_since_the_plan_is_changed(self):
+        planned = keepset.plan_keepset(self.service(), self.policy(), self.env, budget_seconds=60)
+        evidence = keepset.package_volume_evidence(planned.docker)
+        self.created = "2026-02-01T00:00:00Z"
+        check = keepset.probe_revalidator(self.env, deadline=time.monotonic() + 60,
+                                          policy=self.policy(), volume_evidence=evidence)
+        self.assertEqual(check(self.item()), "changed")
+        self.created = "2026-01-01T00:00:00Z"
+        self.mountpoint = "/elsewhere/_data"
+        self.assertEqual(check(self.item()), "changed")
+
+    def test_a_recent_or_unknown_creation_or_recent_data_is_kept(self):
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+        for arrange, reason in ((lambda: setattr(self, "created", recent), "recent"),
+                                (lambda: setattr(self, "created", ""), "activity_unknown"),
+                                (lambda: setattr(self, "data_mtime", time.time() - 60), "recent")):
+            with self.subTest(reason=reason):
+                self.created, self.data_mtime = "2026-01-01T00:00:00Z", None
+                arrange()
+                volumes, kept = self.planned_volume()
+                self.assertEqual((volumes, kept), ([], reason))
+                self.assertEqual(self.revalidate(self.item())[0], reason)
+
+    def test_without_planned_evidence_it_is_changed(self):
+        check = keepset.probe_revalidator(self.env, deadline=time.monotonic() + 60,
+                                          policy=self.policy())
+        self.assertEqual(check(self.item()), "changed")
+
+    def test_an_approval_binds_to_the_volume_evidence(self):
+        planned = keepset.plan_keepset(self.service(), self.policy(), self.env, budget_seconds=60)
+        first = keepset._approval_digest(self.item(), planned.docker)
+        self.created = "2026-02-01T00:00:00Z"
+        again = keepset.plan_keepset(self.service(), self.policy(), self.env, budget_seconds=60)
+        self.assertNotEqual(keepset._approval_digest(self.item(), again.docker), first)
+
+
+class TmpRemoval(apply_base.Harness):
+    """Round-3 finding 3: /tmp items are removed by descriptor, never into a mount."""
+
+    make = apply_base.Tmp.make
+
+    def item_with_sub(self, name="build"):
+        item = self.make(name)
+        (Path(item.locator) / "sub").mkdir()
+        (Path(item.locator) / "sub" / "g").write_text("g")
+        os.utime(Path(item.locator), (apply_base.OLD, apply_base.OLD))
+        info = Path(item.locator).lstat()
+        return replace(item, digest=evidence_digest(info.st_ino, apply_base.OLD, info.st_uid))
+
+    def test_a_mount_below_the_item_keeps_it(self):
+        item = self.item_with_sub()
+        mounts = apply_base.FakeDocker(mounts=(0, f"/\n{os.path.realpath(item.locator)}/sub\n", ""))
+        outcome = self.apply([item], mounts)["outcomes"][0]
+        self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "mount"))
+        self.assertTrue(Path(item.locator, "sub", "g").exists())
+
+    def test_a_same_filesystem_bind_mount_inside_is_never_entered(self):
+        item = self.item_with_sub()
+        point = self.dir.parent / (self.dir.name + "-bindpoint")
+        os.symlink(Path(item.locator) / "sub", point)
+        self.addCleanup(os.unlink, point)
+        outcome = self.apply([item], apply_base.FakeDocker(mounts=(0, f"/\n{point}\n", "")))["outcomes"][0]
+        self.assertEqual((outcome["status"], outcome["reason"]), ("failed", "mount_inside_tmp_item"))
+        self.assertTrue(Path(item.locator, "sub", "g").exists())
+
+    def test_an_unreadable_mount_table_stops_the_run_before_removal(self):
+        item = self.make("build")
+        # A failed read, or an empty table (a host always has its root).
+        for answer in ((1, "", ""), (0, "", "")):
+            with self.subTest(answer=answer):
+                result = self.apply([item], apply_base.FakeDocker(mounts=answer))
+                self.assertEqual(result["stopped"], "mount_table")
+                self.assertEqual(result["outcomes"][0]["reason"], "stopped_mount_table")
+                self.assertTrue(Path(item.locator, "f").exists())
+
+    def test_an_item_replaced_after_revalidation_is_not_removed(self):
+        item = self.make("build")
+        victim = _victim(self.dir)
+        real = self.revalidator(apply_base.FakeDocker())
+
+        def swap(current):
+            reason = real(current)
+            path = Path(current.locator)
+            path.rename(path.with_name("build.moved"))
+            os.symlink(victim / "old", path)
+            return reason
+
+        result = ap.apply_items([item], run_id="r1", manifest=self.manifest, revalidate=swap,
+                                run=apply_base.FakeDocker(), policy=apply_base.POLICY,
+                                deadline=time.monotonic() + 60)
+        outcome = result["outcomes"][0]
+        self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "changed"))
+        self.assertEqual((victim / "old" / "keep").read_text(), "precious")
+        self.assertTrue(Path(item.locator).is_symlink())
+
+    def test_an_item_without_its_planned_identity_is_changed(self):
+        item = replace(self.make("build"), extra={})
+        outcome = self.apply([item], apply_base.FakeDocker())["outcomes"][0]
+        self.assertEqual(outcome["reason"], "changed")
+        self.assertTrue(Path(item.locator).exists())
+
+
+class ProbeRemoval(unittest.TestCase):
+    """Round-3 finding 3: the host probe checks mounts and walks by descriptor."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        self.deploy = self.home / "deploy-src"
+        self.path = self.deploy / WS
+        (self.path / "sub").mkdir(parents=True)
+        (self.path / "sub" / "f").write_text("keep")
+        self.sub = os.path.realpath(self.path / "sub")
+
+    def run_probe(self, mounts, *, teardown=None, run=None, **scope_extra):
+        runtime = self.home / "runtime"
+        request = {"action": "reclaim", "run_id": "a" * 32, "budget_seconds": 30,
+                   "candidates": [{"seq": 1, "kind": "worktree", "locator": str(self.path),
+                                   "reason": "orphan", "remove_containers": []}]}
+        source = remote._program(request).split("\nACTIONS = {", 1)[0]
+        scope = {}
+        exec(source, scope)  # noqa: S102 -- the shipped probe body, as the host runs it
+        self.teardown = teardown or mock.Mock(return_value={"ok": True})
+        scope.update(HOME=self.home, DEPLOY=self.deploy, RUNTIME=runtime,
+                     DELETION_DIR=runtime / "deletions", hosted_site_names=lambda: set(),
+                     reconcile_after_removal=lambda *a: {}, run=run or (lambda *a: (0, "", "")),
+                     read_mount_points=mounts, teardown_workspace_stack=self.teardown,
+                     **scope_extra)
+        with mock.patch("sandbox.jobs.registry.read_resource_index", return_value={"jobs": []}):
+            result = scope["reclaim_run"]()
+        lines = [json.loads(line) for line in
+                 (runtime / "deletions" / ("a" * 32 + ".jsonl")).read_text().splitlines()]
+        return result["outcomes"][0], lines
+
+    def test_a_mount_inside_the_checkout_refuses_before_teardown(self):
+        for mounts, reason in (((lambda: ["/", self.sub]), "mount_inside_target"),
+                               ((lambda: None), "mount_table_unreadable")):
+            with self.subTest(reason=reason):
+                outcome, lines = self.run_probe(mounts)
+                self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", reason))
+                self.teardown.assert_not_called()
+                self.assertFalse(any(line.get("phase") == "intent" for line in lines))
+                self.assertTrue((self.path / "sub" / "f").exists())
+
+    def test_a_mount_that_appears_during_teardown_is_never_entered(self):
+        tables = iter((["/"], ["/", self.sub]))
+        outcome, _lines = self.run_probe(lambda: next(tables))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("failed", "mount_inside_target"))
+        self.teardown.assert_called_once()
+        self.assertTrue((self.path / "sub" / "f").exists())
+
+    def test_a_same_filesystem_bind_mount_inside_is_never_entered(self):
+        point = self.home / "bindpoint"
+        os.symlink(self.path / "sub", point)
+        outcome, _lines = self.run_probe(lambda: ["/", str(point)])
+        self.assertEqual((outcome["status"], outcome["reason"]), ("failed", "mount_inside_target"))
+        self.assertTrue((self.path / "sub" / "f").exists())
+
+    def test_a_checkout_replaced_during_teardown_is_not_removed(self):
+        def replace_checkout(*_args, **_kwargs):
+            self.path.rename(self.path.with_name(WS + ".moved"))
+            self.path.mkdir()
+            (self.path / "new").write_text("new")
+            return {"ok": True}
+
+        outcome, _lines = self.run_probe(lambda: ["/"], teardown=mock.Mock(side_effect=replace_checkout))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "candidate_replaced"))
+        self.assertTrue((self.path / "new").exists())
+
+    def test_a_permission_failure_retries_the_same_walk_never_rm(self):
+        calls = []
+
+        def run(argv, timeout):
+            calls.append(list(argv))
+            return 3, "", ""
+
+        def denied(*_args, **_kwargs):
+            raise PermissionError("root-owned")
+
+        info = self.path.lstat()
+        outcome, _lines = self.run_probe(lambda: ["/"], run=run, remove_tree_nofollow=denied)
+        sudo = [call for call in calls if call[:2] == ["sudo", "-n"]]
+        self.assertEqual(len(sudo), 1)
+        self.assertEqual(sudo[0][2:5], ["python3", "-I", "-c"])
+        self.assertNotIn("rm", sudo[0])
+        self.assertEqual(json.loads(sudo[0][-1]), {
+            "root": str(self.home).rstrip("/"), "components": ["deploy-src", WS],
+            "expected": [info.st_dev, info.st_ino]})
+        compile(sudo[0][5], "remover", "exec")
+        self.assertEqual((outcome["status"], outcome["reason"]), ("failed", "mount_inside_target"))
+        self.assertTrue(outcome["elevated"])
+
+    def test_an_idle_checkout_is_removed(self):
+        outcome, _lines = self.run_probe(lambda: ["/"])
+        self.assertEqual((outcome["status"], outcome["reason"]), ("removed", "removed"))
+        self.assertFalse(self.path.exists())
+
+
+class MalformedProbeRows(ProbeHost):
+    """Round-3 finding 4: every probe outcome row is validated."""
+
+    def answer_second_with_rows(self, make_rows):
+        def reclaim(candidates, **kwargs):
+            if self.host.batches:
+                self.host.batches.append([item["locator"] for item in candidates])
+                return {"ok": True, "run_id": kwargs.get("run_id"), "manifest_path": "x",
+                        "outcomes": make_rows(candidates[0]), "budget_exhausted": False}
+            return self.original(candidates, **kwargs)
+
+        self.host.reclaim = reclaim
+
+    def test_a_malformed_row_stops_the_run(self):
+        def full(item, **changes):
+            return [{"seq": item["seq"], "locator": item["locator"], "status": "removed",
+                     "reason": "removed", "bytes": 0, **changes}]
+
+        shapes = {
+            "seq_only": lambda item: [{"seq": item["seq"]}],
+            "other_locator": lambda item: full(item, locator="/elsewhere"),
+            "unknown_status": lambda item: full(item, status="gone"),
+            "empty_reason": lambda item: full(item, reason=""),
+            "negative_bytes": lambda item: full(item, bytes=-1),
+        }
+        for name, rows in shapes.items():
+            with self.subTest(shape=name):
+                self.host.batches.clear()
+                self.host.reclaimed.clear()
+                self.runner.calls.clear()
+                self.answer_second_with_rows(rows)
+                payload = self.run_once()
+                self.assertEqual(len(self.host.batches), 2)
+                self.assert_stopped_partial(payload["run"])
+
+    def test_the_row_rule(self):
+        from sandbox.resources.reclaim_service import _probe_outcome_valid
+
+        item = {"seq": 3, "locator": "/d/x"}
+        good = {"seq": 3, "locator": "/d/x", "status": "already_absent", "reason": "already_absent",
+                "bytes": None}
+        self.assertTrue(_probe_outcome_valid(good, item))
+        for bad in ({"seq": 3}, {**good, "seq": True}, {**good, "seq": 4}, {**good, "locator": None},
+                    {**good, "status": None}, {**good, "reason": None}, {**good, "bytes": "1"},
+                    {**good, "bytes": False}, ["seq", 3]):
+            self.assertFalse(_probe_outcome_valid(bad, item), bad)
+
+
+class InvalidRecordRelease(unittest.TestCase):
+    """Round-3 finding 5: a conditional release never drops an invalid record."""
+
+    setUp = ReleaseComparesTheCopy.setUp
+    release = ReleaseComparesTheCopy.release
+
+    def corrupt(self):
+        path = self.lifetime.hs.Store(self.home).path(self.project)
+        path.write_text("{not json")
+        return path
+
+    def test_a_conditional_release_refuses_an_invalid_record(self):
+        path = self.corrupt()
+        for expected in ("0000000a", ""):
+            with self.subTest(expect_copy_id=expected):
+                refused = self.release(expect_copy_id=expected)
+                self.assertEqual(refused.get("code"), self.lifetime.hs.RECORD_INVALID)
+                self.assertEqual(path.read_text(), "{not json")
+                self.assertIn(self.project, self.lifetime.hs.Store(self.home).load()[1])
+        # The unconditional, forced release still sets it aside.
+        self.assertTrue(self.release()["result"]["released"])
 
 if __name__ == "__main__":
     unittest.main()

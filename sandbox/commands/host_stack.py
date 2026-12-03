@@ -1193,6 +1193,7 @@ def forget_destroyed_target(entry: dict, remote_name: str, project: str, environ
     out: dict = {"lifetime_record": None, "stacks": []}
     copy_id = None
     verified = False
+    unverified = "lifetime_unverified"
     try:
         try:
             caller = _caller(Path.cwd(), SimpleNamespace(owner=None))
@@ -1207,18 +1208,27 @@ def forget_destroyed_target(entry: dict, remote_name: str, project: str, environ
         except Exception as exc:  # noqa: BLE001 -- fail closed: keep everything
             out["lifetime_record"] = f"kept:{getattr(exc, 'code', None) or 'lifetime_lookup_failed'}"
         else:
-            current = next((item for item in records
-                            if isinstance(item, dict) and item.get("compose_project") == compose_project),
-                           None)
-            copy_id = (current or {}).get("copy_id") or None
-            # expect_copy_id: the store compares the record it releases with
-            # the one read here, under its lock and the target lease.
-            released = store.call("release", compose_project=compose_project, force_owner=True,
-                                  expect_copy_id=copy_id or "")
-            out["lifetime_record"] = "released" if released.get("released") else "absent"
-            # Only once the store confirmed that copy (or that no record is
-            # left) is the local registry trusted to match it.
-            verified = True
+            invalid = listing.get("invalid") or []
+            if not isinstance(invalid, list) or any(
+                    not isinstance(row, dict) or not isinstance(row.get("compose_project"), str)
+                    or row.get("compose_project") == compose_project for row in invalid):
+                # An invalid record for this target cannot show which copy it
+                # is: the target is not absent, so nothing is released or
+                # forgotten (an unreadable invalid list is treated the same).
+                unverified = "lifetime_invalid"
+                out["lifetime_record"] = "kept:lifetime_invalid"
+            else:
+                current = next((item for item in records if isinstance(item, dict)
+                                and item.get("compose_project") == compose_project), None)
+                copy_id = (current or {}).get("copy_id") or None
+                # expect_copy_id: the store compares the record it releases
+                # with the one read here, under its lock and the target lease.
+                released = store.call("release", compose_project=compose_project, force_owner=True,
+                                      expect_copy_id=copy_id or "")
+                out["lifetime_record"] = "released" if released.get("released") else "absent"
+                # Only once the store confirmed that copy (or that no record
+                # is left) is the local registry trusted to match it.
+                verified = True
     except Exception as exc:  # noqa: BLE001 -- the target is already destroyed
         out["lifetime_record"] = f"kept:{getattr(exc, 'code', None) or type(exc).__name__}"
     slugs = []
@@ -1229,7 +1239,7 @@ def forget_destroyed_target(entry: dict, remote_name: str, project: str, environ
                     continue
                 if not verified:
                     out["stacks"].append({"slug": record.get("slug"), "status": "kept",
-                                          "reason": "lifetime_unverified"})
+                                          "reason": unverified})
                     continue
                 if copy_id and record.get("copy_id") != copy_id:
                     out["stacks"].append({"slug": record.get("slug"), "status": "kept",

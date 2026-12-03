@@ -434,6 +434,38 @@ def package_volume_keep(name: str, labels: Mapping[str, Any] | None, users: Iter
     return None
 
 
+def package_volume_idle_keep(created_at: Any, data_mtime: Any, now: float,
+                             window: int) -> str | None:
+    """Why an orphan workspace package volume is not provably idle.
+
+    ``CreatedAt`` is required: without it the volume may have been created a
+    moment ago under a reused name (``activity_unknown``). The newest of the
+    creation time and, when measured, the data directory's mtime must be
+    older than the idle window (``recent`` otherwise, a future stamp too).
+    """
+    def number(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    if not number(created_at):
+        return "activity_unknown"
+    latest = max([created_at] + ([data_mtime] if number(data_mtime) else []))
+    return _recent(latest, now, window)
+
+
+def package_volume_evidence(row: Mapping[str, Any] | None) -> str | None:
+    """Digest binding an approved package volume to the object the plan saw.
+
+    ``CreatedAt``, labels and mountpoint: a volume removed and created again
+    under the same name differs in at least its creation time, so it is
+    ``changed``, never the approved one. None when no evidence is known.
+    """
+    if not isinstance(row, Mapping):
+        return None
+    labels = row.get("labels") if isinstance(row.get("labels"), Mapping) else {}
+    return evidence_digest(row.get("created_at"), sorted((str(k), str(v)) for k, v in labels.items()),
+                           str(row.get("mountpoint") or ""))
+
+
 def select_volumes(volumes, containers, policy: HostCleanupPolicy, *, now: float,
                    pins: Mapping[str, Any], present_entries: Iterable[str]) -> list[KeepSetItem]:
     attached = _container_volume_refs(containers)
@@ -590,10 +622,15 @@ def select_tmp(tmp_items, policy: HostCleanupPolicy, *, now: float, pins: Mappin
             keep = "unknown_ownership"
         size = item.get("size_bytes")
         size = size if isinstance(size, int) and not isinstance(size, bool) else None
+        extra: dict[str, Any] = {"cotenant": cotenant} if cotenant else {}
+        if all(isinstance(item.get(key), int) and not isinstance(item.get(key), bool)
+               for key in ("device", "inode")):
+            # The removal walk deletes only this (st_dev, st_ino).
+            extra.update(device=item["device"], inode=item["inode"])
         items.append(KeepSetItem(
             "tmp", path, owner, basis, "keep" if keep else "remove", keep or "tmp_idle",
             size, evidence_digest(item.get("inode"), item.get("newest_mtime"), item.get("uid")),
-            "tmp", {"cotenant": cotenant} if cotenant else {},
+            "tmp", extra,
         ))
     return items
 
@@ -915,7 +952,7 @@ def reconcile_attribution(*, used_bytes: int | None, categories: Mapping[str, in
 
 
 __all__ = [
-    "package_volume_keep",
+    "package_volume_evidence", "package_volume_idle_keep", "package_volume_keep",
     "CachePlan", "CoTenant", "DEFAULT_BUILD_CACHE_CAP", "DEFAULT_IDLE_WINDOW_SECONDS",
     "HostCleanupPolicy", "KeepSetContext", "KeepSetItem", "KeepSetPlan", "hosted_image_keep",
     "KeepSetPolicyError", "LEGACY_GLOB_REPORT_RUNS", "evidence_digest",

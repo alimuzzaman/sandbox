@@ -103,6 +103,9 @@ class Runner:
                     return 0, " M index.php\n", ""
                 return 0, "?? notes.txt\n" if Path(path).name in self.untracked else "", ""
             raise AssertionError(argv)
+        if argv[0] == "findmnt":
+            # A host whose only mount is the root.
+            return 0, "/\n", ""
         if argv[0] != "docker":
             return 127, "", "not available in tests"
         if not self.engine_up:

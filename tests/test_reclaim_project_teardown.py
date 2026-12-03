@@ -213,7 +213,8 @@ class ReclaimExecutionTest(unittest.TestCase):
             exec(source,scope)
             scope.update(HOME=home, DEPLOY=deploy, RUNTIME=runtime,
                          DELETION_DIR=runtime/'deletions', hosted_site_names=lambda: set(),
-                         reconcile_after_removal=lambda *a: {}, run=lambda *a: (0,'',''))
+                         reconcile_after_removal=lambda *a: {}, run=lambda *a: (0,'',''),
+                         read_mount_points=lambda: ['/'])
             teardown = mock.Mock(return_value={'ok':teardown_ok})
             scope['teardown_workspace_stack'] = teardown
             old = {'project_root':str(path),'lifecycle':'succeeded','cleanup_state':'retained',

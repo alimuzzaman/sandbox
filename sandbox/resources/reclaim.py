@@ -856,6 +856,14 @@ def tier_candidates(
             volume, reclaimable_workspaces=reclaimable_names.keys(),
             present_workspaces=present_names,
         )
+        if (keep_set is not None and decision.eligible
+                and decision.reason == "workspace_scoped_volume"):
+            # Spec 090: the owning workspace is still listed, so its scoped
+            # teardown removes this volume, and only once the workspace is
+            # approved and passes every check. A standalone removal first
+            # would delete it even when a pinned network or stray keeps the
+            # workspace.
+            decision = replace(decision, eligible=False, reason="owned_by_present_workspace")
         if keep_set is not None and decision.eligible and keep_set.kept_names.get(decision.name):
             decision = replace(decision, eligible=False,
                                reason=str(keep_set.kept_names[decision.name]))

@@ -374,7 +374,7 @@ def volume_state(run: Runner, name: str, *, data_mtime: bool = True) -> dict | N
             data_mtime = None
     return {"name": item.get("Name"), "labels": dict(item.get("Labels") or {}),
             "created_at": _epoch(item.get("CreatedAt")), "users": users,
-            "data_mtime": data_mtime}
+            "mountpoint": str(item.get("Mountpoint") or ""), "data_mtime": data_mtime}
 
 
 def image_state(run: Runner, locator: str) -> dict | None:
@@ -696,6 +696,7 @@ def tmp_items(tmp_root: str | Path = "/tmp", *, uid: int | None = None,
                                   else _walk_newest(path, limit=TMP_WALK_LIMIT, deadline=deadline))
         items.append({
             "name": name, "path": str(path), "uid": info.st_uid, "inode": info.st_ino,
+            "device": info.st_dev,
             "symlink": link, "special": special, "newest_mtime": newest,
             "size_bytes": size, "walk_complete": complete,
         })
@@ -710,7 +711,8 @@ def tmp_item_state(path: str | Path, *, deadline: float) -> dict | None:
         return None
     newest, _size, complete = (_walk_newest(target, limit=TMP_WALK_LIMIT, deadline=deadline)
                                if stat.S_ISDIR(info.st_mode) else (info.st_mtime, None, True))
-    return {"uid": info.st_uid, "inode": info.st_ino, "symlink": stat.S_ISLNK(info.st_mode),
+    return {"uid": info.st_uid, "inode": info.st_ino, "device": info.st_dev,
+            "symlink": stat.S_ISLNK(info.st_mode),
             "is_dir": stat.S_ISDIR(info.st_mode), "regular": stat.S_ISREG(info.st_mode),
             "newest_mtime": newest, "walk_complete": complete,
             "parent": str(target.parent)}
@@ -789,7 +791,8 @@ def mount_targets(run: Runner, *, timeout: float = 30.0) -> list[str] | None:
         # findmnt --raw escapes blanks and backslashes as \xNN.
         mount = re.sub(r"\\x([0-9a-fA-F]{2})", lambda match: chr(int(match.group(1), 16)), mount)
         targets.append(os.path.normpath(mount))
-    return targets
+    # A host always has its root mounted: an empty table was not read.
+    return targets or None
 
 
 def mounted_within(run: Runner, path: str | Path, *, timeout: float = 30.0,

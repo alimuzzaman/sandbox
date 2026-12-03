@@ -57,6 +57,29 @@ Facts corrected:
 - The debug PHP-FPM base is 9900.
 - RexEnv's update check never runs `dpkg` by itself (`core/app_update.rs:188`).
 
+Facts for the installer and client (RexEnv `fc55cca6`, read for slice 2):
+- The service runs `/usr/bin/rexenv --headless`, which needs Xvfb and xauth and picks
+  its own display. Without `--headless-setup` it writes nothing outside its data
+  directory (`$HOME/.local/share/rexenv/`, with `rexenv.db` and the CLI socket).
+- Edge ports are the settings `edge_http_port` and `edge_https_port`, set with
+  `rex config set` while the app runs and refused once a site exists
+  (`core/edge_ports.rs:70-83`). They are read at Start all, not at boot, so the first
+  headless launch skips the edge (443 needs root) and the installer sets the ports
+  and then runs `rex start`. The update check is the setting
+  `app_update_auto_check`, set to `false`.
+- If `/etc/systemd/system/rexenv-edge.service` exists, RexEnv treats it as its own
+  root edge even on high ports (`platform/linux/mod.rs:874`), hence the hidden
+  `/etc/systemd/system`.
+- Site creation installs a resolver (`/etc/rexenv/dns.d/<tld>`,
+  `rexenv-dns-route.service`) when that file is absent, through `sudo`, which fails
+  headless and creates nothing (`core/dns.rs:578`). The service therefore sees a
+  Sandbox-owned `/etc/rexenv` holding `dns.d/rex`. Slice 0 checks this is enough.
+- `rex --json` prints only the reply's `data`. On failure stdout is empty, stderr
+  reads `rex: <message>`, and it exits 1, or 2 when the app is not running.
+- `site create --path` needs an existing absolute folder, downloads WordPress into it
+  unless `wp-load.php` is there, refuses `--starter-db`, and `site delete` leaves such
+  a folder in place.
+
 ## 1. Runtime abstraction
 
 - **Selection** uses the existing `wordpressRuntime` (`sandbox/config/wordpress_runtime.py`):
@@ -189,11 +212,24 @@ relaxed on purpose: one user, one database root, one PHP pool per version.
 | Namespace | named netns `sandbox-rexenv`, with `pasta` giving NAT, DNS and two forwards: host `127.0.0.1:28088` → namespace nginx 18088, and host `127.0.0.1:28025` → Mailpit API 18025. Fallback if `pasta` is missing: a veth pair, plain MASQUERADE, `/etc/netns/sandbox-rexenv/resolv.conf` and `systemd-socket-proxyd` units with `JoinsNamespaceOf=` for the two forwards |
 | Service | `sandbox-rexenv.service`, written by the installer, never by `--headless-setup`. `User=sandbox-rex`, `NetworkNamespacePath=`, `KillMode=process`, `TemporaryFileSystem=/etc/systemd/system:ro`, edge ports pre-seeded to 28180/28543 before the first site |
 | Slice | `sandbox-rexenv.slice`, `MemoryHigh=3G`, `MemoryMax=4G`, `TasksMax=4096`. No CPU quota until measured. Exec'd work runs in the same slice |
-| Helper | `/usr/local/libexec/sandbox-rexenv-helper`, two verbs: `rex <argv>` (runs `rex` as `sandbox-rex`) and `run <argv>` (transient service: `--uid=sandbox-rex`, the namespace, the slice, `RuntimeMaxSec`, `--pipe --wait`). One sudoers line for the Sandbox user |
-| Files | `wp_dir` and the plugin deploy trees: group `sandbox-rex`, setgid, default ACL `rwX` for both users, `x` on parent directories; `UMask=0002` in both the service and `run` |
+| Helper | `/usr/local/libexec/sandbox-rexenv-helper` (`tools/rexenv-helper/`), three verbs: `rex <argv>` (runs `rex --json` as `sandbox-rex` inside the namespace; instance-wide commands refused), `run <argv>` (transient service: `--uid=sandbox-rex`, the namespace, the slice, `RuntimeMaxSec`, `--pipe --wait`) and `stop-run <unit>` (cancellation). Settings in a root-owned `/etc/sandbox-rexenv/helper.json`. One sudoers line for the Sandbox user |
+| Files | `wp_dir` and the plugin deploy trees: group `sandbox-rex`, setgid, default ACL `rwX` for both users, set by Sandbox when it creates the site (the controller owns them and is in the group, so no root); the installer only grants `x` on the allowed roots and their parents. `UMask=0002` in both the service and `run` |
 | Binding | in the instance block and registry: native name `sb-<instance>.rex`, `site_id`, generation, canonical URL |
 
 Nothing touches Miu's user, unit, slice, sites, sockets or binary.
+
+**Records and admission stay Sandbox's own** (constraint from the setup branch
+`feat/native-hub-and-rexenv-default` at `513f2c2`, which withdrew shared records after
+review). The setup repo's `rexenv-site` records have no per-record `instance` field,
+so its delete and sweep act on every record in their directory, and
+`/etc/xs-rexenv/disposable` matches exact names only, refusing wildcard lines.
+Sandbox's instance therefore:
+- keeps its site bindings in Sandbox's own instance block and registry (and, for
+  hosting, its own target records), never in Miu's `/srv/miu-data` records;
+- decides which sites it may create, change and delete from those bindings and the
+  `sb-*.rex` naming, never from the setup repo's disposable list;
+- never runs the setup repo's `rexenv-site` delete or sweep, and the setup repo's
+  tools never act on Sandbox's sites.
 
 ## 6. URLs and ingress
 
@@ -223,7 +259,7 @@ starting design:
 
 | Stub | Replacement |
 |---|---|
-| `wordpress` | a `rexenv-site` service kind: a site in this instance; `sb host exec` uses the `run` verb |
+| `wordpress` | a Sandbox `rexenv-site` service kind (not the setup repo's tool of that name): a site in this instance, recorded in Sandbox's own target records (section 5); `sb host exec` uses the `run` verb |
 | `edge` | first, routes rendered into the front-door file; a per-target nginx unit only if a stack's edge template cannot be expressed there |
 | `gate` (`sandbox-login`) | `sandbox-login@<target>.service`, the same stdlib runtime file, `DynamicUser`, tmpfs, loopback port = target port + 3000 |
 | `mail` | dropped |
@@ -259,13 +295,16 @@ never on the Mac.
    - `miu.slice` memory events and Miu's site responses unchanged.
 
    A failure here changes the design before any provider code depends on it.
-1. **Selection and dispatch.** `owned-native` mode, the precedence change, `--runtime`,
-   the operation-boundary check and the `compose()` guard. No host effect. Can run
+1. **Selection and dispatch.** `owned-native` mode, the precedence change, the
+   operation-boundary check and the `compose()` guard (`--runtime` moved to slice 3,
+   where it has a backend to select). No host effect. Can run
    while slice 0 waits.
-2. **Client, helper and installer.** The `rex` client, the two-verb helper, the
-   installer used in slice 0.
+2. **Client, helper and installer.** The `rex` client
+   (`sandbox/runtimes/rexenv/client.py`), the helper, and the installer used in slice 0
+   (`tools/rexenv-helper/install-sandbox-rexenv.sh`, a dry run unless `--apply`).
 3. **Lifecycle and execution.** Create (with pending-binding reconcile), start, stop,
-   status, apply, delete; wp-cli, eval, exec, composer, PHPUnit.
+   status, apply, delete; wp-cli, eval, exec, composer, PHPUnit; a per-command
+   `--runtime` choice for new instances.
 4. **Remote end to end.** Runtime-aware remote admission (no subnets, the storage
    floor without `/var/lib/docker`), the creation receipt for `owned_native`, nginx
    `instance_routes` bound to the instance incarnation (not the shared port),

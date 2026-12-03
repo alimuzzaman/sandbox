@@ -274,7 +274,7 @@ def evidence_digest(*parts: Any) -> str:
 
 @dataclass(frozen=True)
 class KeepSetItem:
-    kind: str                 # volume | image | build_cache | tmp | worktree | container
+    kind: str                 # volume | image | build_cache | tmp | hosted_source | worktree | container
     locator: str
     owner: str                # sandbox | cotenant | unknown
     basis: str                # ownership basis or unknown reason
@@ -553,6 +553,86 @@ def select_tmp(tmp_items, policy: HostCleanupPolicy, *, now: float, pins: Mappin
     return items
 
 
+def _inside(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def hosted_source_keep(item: Mapping[str, Any], references: Mapping[str, Any],
+                       containers: Sequence[Mapping[str, Any]], policy: HostCleanupPolicy, *,
+                       now: float, pins: Mapping[str, Any], in_use: Iterable[str]) -> str | None:
+    """Why ``deploy-src/hosts/<project>`` must stay, or None when it is an orphan.
+
+    An orphan has no record anywhere (runtime directory, lifetime record,
+    stack record, host state), no apply lease, no container using it, no
+    process holding it, no pin or co-tenant claim, and has been idle for the
+    whole window.
+    """
+    name, path = str(item.get("name") or ""), str(item.get("path") or "")
+    if not name or not path:
+        return "invalid_entry"
+    if item.get("symlink"):
+        return "symlink"
+    if not item.get("is_dir"):
+        return "not_a_directory"
+    if any(_inside(path, root) or _inside(root, path) for c in policy.cotenants for root in c.paths):
+        return "cotenant"
+    if _pinned(pins, name, path, f"hosted_source:{path}"):
+        return "pinned"
+    if not references.get("complete"):
+        return str(references.get("reason") or "hosted_references_unreadable")
+    if references.get("all"):
+        return str(references["all"])
+    projects = references.get("projects") or {}
+    if name in projects:
+        return str(projects[name])
+    if any(str(key).startswith(f"sandbox-host-{name}-") for key in references.get("invalid_records") or ()):
+        return "lifetime_record_invalid"
+    if any(str(lease).startswith(f"host-apply-{name}-") for lease in references.get("leases") or ()):
+        return "active_apply"
+    for container in containers:
+        labels = container.get("labels") or {}
+        project = str(labels.get("com.docker.compose.project") or "")
+        working = str(labels.get("com.docker.compose.project.working_dir") or "")
+        if project.startswith((f"sandbox-host-{name}-", f"sandbox-hostside-{name}-")):
+            return "container_use"
+        if working and _inside(working, path):
+            return "container_use"
+        for mount in container.get("mounts") or ():
+            source = str((mount or {}).get("source") or "")
+            if source and (_inside(source, path) or _inside(path, source)):
+                return "container_use"
+    busy = set(in_use)
+    if path in busy:
+        return "in_use"
+    if item.get("walk_complete") is False:
+        return "activity_unknown"
+    return _recent(item.get("newest_mtime"), now, policy.idle_window_seconds)
+
+
+def select_hosted_sources(sources: Mapping[str, Any] | None, references: Mapping[str, Any] | None,
+                          containers: Sequence[Mapping[str, Any]], policy: HostCleanupPolicy, *,
+                          now: float, pins: Mapping[str, Any], in_use: Iterable[str]) -> list[KeepSetItem]:
+    if not sources or not sources.get("complete"):
+        return []
+    busy = frozenset(in_use)
+    items: list[KeepSetItem] = []
+    for item in sources.get("items") or ():
+        path = str(item.get("path") or "")
+        if not path:
+            continue
+        keep = hosted_source_keep(item, references or {}, containers, policy, now=now, pins=pins,
+                                  in_use=busy)
+        size = item.get("size_bytes")
+        size = size if isinstance(size, int) and not isinstance(size, bool) else None
+        items.append(KeepSetItem(
+            "hosted_source", path, "sandbox", "sandbox_root", "keep" if keep else "remove",
+            keep or "hosted_source_orphan", size,
+            evidence_digest(item.get("inode"), item.get("newest_mtime"), item.get("uid")),
+            "deployment_sources",
+        ))
+    return items
+
+
 @dataclass(frozen=True)
 class CachePlan:
     total_bytes: int | None
@@ -673,7 +753,8 @@ def select(evidence: Mapping[str, Any], policy: HostCleanupPolicy, *, now: float
            pins: Mapping[str, Any], in_use_paths: Iterable[str] = (),
            present_entries: Iterable[str] = (), hosted_image_refs: Iterable[str] = (),
            hosted_config_complete: bool = True) -> KeepSetPlan:
-    """Decide every host-local item (volumes, image tags, ``/tmp``, build cache)."""
+    """Decide every host-local item (volumes, image tags, ``/tmp``, orphan hosted
+    sources, build cache)."""
     docker = evidence.get("docker") or {}
     containers = list(docker.get("containers") or ())
     items: list[KeepSetItem] = []
@@ -691,6 +772,9 @@ def select(evidence: Mapping[str, Any], policy: HostCleanupPolicy, *, now: float
     if tmp.get("complete"):
         items += select_tmp(tmp.get("items") or (), policy, now=now, pins=pins,
                             in_use=in_use_paths)
+    if docker.get("complete"):
+        items += select_hosted_sources(evidence.get("hosted_sources"), evidence.get("hosted_references"),
+                                       containers, policy, now=now, pins=pins, in_use=in_use_paths)
     items.append(cache.item())
     return KeepSetPlan(tuple(items), cache)
 

@@ -171,6 +171,87 @@ class Selection(unittest.TestCase):
         self.assertEqual(no_declarations[0].decision, "keep")
 
 
+SOURCE = "/h/deploy-src/hosts/old"
+
+
+def source(name="old", **overrides):
+    item = {"name": name, "path": "/h/deploy-src/hosts/" + name, "symlink": False, "is_dir": True,
+            "newest_mtime": NOW - 3 * DAY, "walk_complete": True, "uid": 1, "inode": 2,
+            "size_bytes": 4096}
+    item.update(overrides)
+    return item
+
+
+def references(**overrides):
+    refs = {"complete": True, "reason": None, "projects": {"live": "hosted_runtime"},
+            "invalid_records": ["sandbox-host-broken-sandbox"],
+            "leases": ["host-apply-applying-sandbox.lease"], "all": None}
+    refs.update(overrides)
+    return refs
+
+
+class HostedSources(unittest.TestCase):
+    def keep(self, item, refs=None, containers=(), policy=None, pins=None, in_use=()):
+        return kp.hosted_source_keep(item, references() if refs is None else refs, list(containers),
+                                     policy or host_policy(), now=NOW, pins=pins or {}, in_use=in_use)
+
+    def test_an_idle_unreferenced_source_is_an_orphan(self):
+        self.assertIsNone(self.keep(source()))
+
+    def test_every_reference_keeps_the_source(self):
+        cotenant = host_policy(cotenants=[{"name": "miu", "paths": ["/h/deploy-src/hosts/miu"]}])
+        mounted = {"labels": {}, "mounts": [{"type": "bind", "source": SOURCE + "/wp-content"}]}
+        cases = [
+            (source(symlink=True), {}, "symlink"),
+            (source(is_dir=False), {}, "not_a_directory"),
+            (source("miu"), {"policy": cotenant}, "cotenant"),
+            (source(), {"pins": {"hosted_source:" + SOURCE: {}}}, "pinned"),
+            (source(), {"pins": {"old": {}}}, "pinned"),
+            (source(), {"refs": references(complete=False, reason="stack_registry_unreadable")},
+             "stack_registry_unreadable"),
+            (source(), {"refs": references(all="leased")}, "leased"),
+            (source("live"), {}, "hosted_runtime"),
+            (source("broken"), {}, "lifetime_record_invalid"),
+            (source("applying"), {}, "active_apply"),
+            (source(), {"containers": [{"labels": {"com.docker.compose.project": "sandbox-host-old-prod"}}]},
+             "container_use"),
+            (source(), {"containers": [{"labels": {
+                "com.docker.compose.project": "other",
+                "com.docker.compose.project.working_dir": SOURCE + "/compose"}}]}, "container_use"),
+            (source(), {"containers": [mounted]}, "container_use"),
+            (source(), {"in_use": {SOURCE}}, "in_use"),
+            (source(walk_complete=False), {}, "activity_unknown"),
+            (source(newest_mtime=NOW - 60), {}, "recent"),
+            (source(newest_mtime=None), {}, "activity_unknown"),
+        ]
+        for item, kwargs, reason in cases:
+            with self.subTest(reason=reason, name=item["name"]):
+                self.assertEqual(self.keep(item, **kwargs), reason)
+
+    def test_selection_plans_orphans_and_reports_kept_sources(self):
+        sources = {"complete": True, "items": [source(), source("live")]}
+        items = kp.select_hosted_sources(sources, references(), [], host_policy(), now=NOW, pins={},
+                                         in_use=())
+        self.assertEqual([(i.locator, i.decision, i.reason, i.category) for i in items], [
+            (SOURCE, "remove", "hosted_source_orphan", "deployment_sources"),
+            ("/h/deploy-src/hosts/live", "keep", "hosted_runtime", "deployment_sources")])
+        self.assertEqual(items[0].kind, "hosted_source")
+        self.assertEqual(items[0].bytes, 4096)
+        self.assertEqual(items[0].digest, kp.evidence_digest(2, NOW - 3 * DAY, 1))
+        self.assertEqual(kp.select_hosted_sources({"complete": False}, references(), [], host_policy(),
+                                                  now=NOW, pins={}, in_use=()), [])
+
+    def test_no_source_is_planned_without_complete_container_evidence(self):
+        evidence = {"docker": {"complete": False, "containers": []},
+                    "hosted_sources": {"complete": True, "items": [source()]},
+                    "hosted_references": references()}
+        plan = kp.select(evidence, host_policy(), now=NOW, pins={})
+        self.assertFalse([i for i in plan.items if i.kind == "hosted_source"])
+        evidence["docker"] = {"complete": True, "containers": [], "volumes": [], "images": []}
+        plan = kp.select(evidence, host_policy(), now=NOW, pins={})
+        self.assertEqual([i.decision for i in plan.items if i.kind == "hosted_source"], ["remove"])
+
+
 class BuildCache(unittest.TestCase):
     def cache(self, *records, total=None, records_complete=True):
         rows = [{"id": f"r{i}", "size_bytes": size, "last_used": stamp, **flags}

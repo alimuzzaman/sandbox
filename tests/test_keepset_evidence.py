@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import socket
 import tempfile
+import time
 import unittest
 
 from sandbox.resources.keepset import evidence as ev
@@ -119,6 +120,36 @@ class ProcessPaths(unittest.TestCase):
         self.assertIn("/x", ev.process_paths(self.proc, uid=os.getuid())[0])
         self.assertNotIn("/x", ev.process_paths(self.proc, uid=os.getuid() + 1)[0])
         self.assertEqual(ev.process_paths(self.proc / "absent")[1:], (False, "process_table_unreadable"))
+
+
+    def test_every_users_processes_are_read_through_sudo_when_allowed(self):
+        self.process(12, "/mine")
+        calls = []
+
+        def run(argv, timeout):
+            calls.append(list(argv))
+            if argv == ["sudo", "-n", "true"]:
+                return 0, "", ""
+            self.assertEqual(argv[:4], ["sudo", "-n", "find", os.path.normpath(str(self.proc))])
+            self.assertNotIn("-delete", argv)
+            return 1, "/srv/other/site\0/tmp/x (deleted)\0socket:[1]\0", "find: '/proc/9/fd': gone"
+
+        busy, complete, _reason = ev.process_paths(self.proc, uid=os.getuid(), run=run)
+        self.assertTrue(complete)
+        for path in ("/mine", "/srv/other/site", "/srv/other", "/tmp/x"):
+            self.assertIn(path, busy)
+        self.assertFalse(any("socket:" in item for item in busy))
+        self.assertEqual(len(calls), 2)
+
+    def test_without_sudo_only_this_uids_processes_are_read(self):
+        self.process(13, "/mine")
+        denied = lambda argv, timeout: (1, "", "sudo: a password is required")  # noqa: E731
+        busy, complete, _reason = ev.process_paths(self.proc, uid=os.getuid(), run=denied)
+        self.assertTrue(complete)
+        self.assertIn("/mine", busy)
+        self.assertIsNone(ev.privileged_process_targets(denied, self.proc))
+        failed = lambda argv, timeout: (0, "", "") if argv[-1] == "true" else (1, "", "boom")  # noqa: E731
+        self.assertIsNone(ev.privileged_process_targets(failed, self.proc))
 
 
 class TmpItems(unittest.TestCase):
@@ -259,6 +290,75 @@ class SafetyRecords(unittest.TestCase):
         refs, complete = ev.hosted_image_refs(home)
         self.assertTrue(complete)
         self.assertEqual(refs, frozenset({"wordpress:6.5-php8.2"}))
+
+
+class HostedSources(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+
+    def test_sources_are_direct_children_with_activity(self):
+        self.assertEqual(ev.hosted_sources(self.home), {"complete": True, "items": []})
+        root = self.home / "deploy-src" / "hosts"
+        (root / "site" / "wp").mkdir(parents=True)
+        (root / "site" / "wp" / "f").write_text("x")
+        os.utime(root / "site" / "wp" / "f", (1000, 1000))
+        os.utime(root / "site" / "wp", (900, 900))
+        os.utime(root / "site", (900, 900))
+        os.symlink(root / "site", root / "link")
+        items = {item["name"]: item for item in ev.hosted_sources(self.home)["items"]}
+        self.assertEqual(set(items), {"site", "link"})
+        self.assertEqual(items["site"]["newest_mtime"], 1000)
+        self.assertTrue(items["site"]["is_dir"] and items["site"]["walk_complete"])
+        self.assertTrue(items["link"]["symlink"])
+        self.assertIsNone(ev.hosted_source_state(root / "absent", deadline=time.monotonic() + 5))
+
+    def test_references_come_from_every_sandbox_record(self):
+        from sandbox.hosting.lifetime import hoststore as hs
+        from tests.test_target_lifetime import _write_record, stack_record
+
+        self.assertEqual(ev.hosted_references(self.home)["projects"], {})
+        (self.home / "runtime" / "hosts" / "runtime-site").mkdir(parents=True)
+        _write_record(self.home, stack_record("live"))
+        _write_record(self.home, stack_record("gone", state="reaped", reap_run={
+            "run_id": "r0", "started_at": hs.to_rfc3339(1), "reason": "expired",
+            "finished_at": hs.to_rfc3339(2), "dns_left": False}))
+        records = hs.Store(self.home).root
+        (records / "sandbox-host-broken-sandbox.json").write_text("{")
+        stacks = self.home / "runtime" / "stacks"
+        stacks.mkdir(parents=True)
+        (stacks / "registry.json").write_text(json.dumps({"version": 1, "stacks": {
+            "box/demo": {"project": "stacked"}}}))
+        (self.home / "runtime" / "hosts.json").write_text(json.dumps({"version": 1, "hosts": {
+            "box/managed/production": {}}}))
+        guard = self.home / ".sandbox"
+        guard.mkdir()
+        (guard / "host-apply-applying-sandbox.lease").write_text("")
+        (guard / "host-source-applying.lock").write_text("")
+        refs = ev.hosted_references(self.home)
+        self.assertTrue(refs["complete"], refs)
+        self.assertEqual(refs["projects"], {"runtime-site": "hosted_runtime", "hub-live": "lifetime_record",
+                                            "stacked": "stack_record", "managed": "host_state"})
+        self.assertEqual(refs["invalid_records"], ["sandbox-host-broken-sandbox"])
+        self.assertEqual(refs["leases"], ["host-apply-applying-sandbox.lease"])
+        self.assertIsNone(refs["all"])
+        leases = self.home / "runtime" / "resources" / "leases"
+        leases.mkdir(parents=True)
+        (leases / "hosts.json").write_text("{}")
+        self.assertEqual(ev.hosted_references(self.home)["all"], "leased")
+
+    def test_an_unreadable_record_makes_the_answer_incomplete(self):
+        stacks = self.home / "runtime" / "stacks"
+        stacks.mkdir(parents=True)
+        (stacks / "registry.json").write_text("{")
+        self.assertEqual(ev.hosted_references(self.home)["reason"], "stack_registry_unreadable")
+        (stacks / "registry.json").unlink()
+        (self.home / "runtime" / "hosts.json").write_text("[]")
+        self.assertEqual(ev.hosted_references(self.home)["reason"], "host_state_unreadable")
+        (self.home / "runtime" / "hosts.json").unlink()
+        (self.home / "runtime" / "hosts").write_text("not a directory")
+        refs = ev.hosted_references(self.home)
+        self.assertEqual((refs["complete"], refs["reason"]), (False, "hosted_runtime_unreadable"))
 
 
 if __name__ == "__main__":

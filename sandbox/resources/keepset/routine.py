@@ -2,12 +2,13 @@
 
 One plan per invocation (spec 090):
 
-1. host-local evidence: Docker objects, own-uid process paths, ``/tmp``,
-   pins, hosted-site and lease records;
+1. host-local evidence: Docker objects, process paths (every user's through
+   ``sudo -n`` when allowed, else this uid's), ``/tmp``, pins, hosted-site and
+   lease records, and the ``deploy-src/hosts`` sources;
 2. the probe plan (safe tier) with a :class:`KeepSetContext` built from the
    probe's own inventory, so pins, processes and git state keep checkouts;
-3. host-local selection of anonymous volumes, image tags, build cache and
-   ``/tmp`` items (:func:`policy.select`);
+3. host-local selection of anonymous volumes, image tags, build cache,
+   ``/tmp`` items and orphan hosted sources (:func:`policy.select`);
 4. apply, unless safety evidence is missing: the probe executor for
    checkouts, workspace volumes and runtime artifacts, then the host-local
    executor, each item revalidated just before removal;
@@ -172,9 +173,11 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
     started = env.monotonic()
     now = env.wall()
     docker = ev.docker_objects(env.run, now=now, remote_only=env.docker_remote_only)
-    busy, processes_ok, _reason = ev.process_paths(env.proc_root, uid=env.uid)
+    busy, processes_ok, _reason = ev.process_paths(env.proc_root, uid=env.uid, run=env.run)
     tmp = ev.tmp_items(env.tmp_root, uid=env.uid, budget_seconds=min(60.0, budget_seconds / 10))
     pins, pins_ok = ev.read_pins(env.store_root)
+    sources = ev.hosted_sources(env.sandbox_home, budget_seconds=min(120.0, budget_seconds / 10))
+    references = ev.hosted_references(env.sandbox_home)
     missing: list[str] = []
     if not docker.get("complete"):
         missing.append("container_engine")
@@ -243,7 +246,7 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
     present = [str(entry.get("name")) for entry in block.get("entries") or ()
                if isinstance(entry, Mapping) and entry.get("name")]
     host_plan = kp.select(
-        {"docker": docker, "tmp": tmp}, policy, now=now, pins=pins, in_use_paths=busy,
+        {"docker": docker, "tmp": tmp, "hosted_sources": sources, "hosted_references": references}, policy, now=now, pins=pins, in_use_paths=busy,
         present_entries=present, hosted_image_refs=hosted_refs,
         hosted_config_complete=hosted_config_ok,
     )
@@ -288,7 +291,7 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
             if lost:
                 raise EvidenceLost(lost)
             pins, ok = ev.read_pins(env.store_root)
-            busy, processes_ok, _ = ev.process_paths(env.proc_root, uid=env.uid)
+            busy, processes_ok, _ = ev.process_paths(env.proc_root, uid=env.uid, run=env.run)
             if not ok:
                 raise EvidenceLost("pins")
             if not processes_ok:
@@ -506,8 +509,9 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
     fresh = Revalidator(
         policy=result.policy, run=env.run, now=env.wall,
         pins=lambda: _fresh_pins(env),
-        busy_paths=lambda: ev.process_paths(env.proc_root, uid=env.uid)[0],
+        busy_paths=lambda: ev.process_paths(env.proc_root, uid=env.uid, run=env.run)[0],
         safety=_safety_check(env), uid=env.uid, tmp_root=env.tmp_root,
+        sandbox_home=env.sandbox_home,
     )
 
     def revalidator(item: kp.KeepSetItem) -> str | None:
@@ -519,7 +523,7 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
             return out
         out["host"] = apply_items(host_items, run_id=run_id, manifest=manifest,
                                   revalidate=revalidator, run=env.run, policy=result.policy,
-                                  deadline=deadline, trigger=trigger)
+                                  deadline=deadline, trigger=trigger, sandbox_home=env.sandbox_home)
     out["stopped"] = out["host"].get("stopped")
     return out
 

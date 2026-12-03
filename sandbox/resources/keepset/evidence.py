@@ -527,11 +527,35 @@ def _clean_link(target: str) -> str | None:
     return os.path.normpath(target)
 
 
-def process_paths(proc_root: str | Path = "/proc", *, uid: int | None = None) -> tuple[frozenset, bool, str | None]:
-    """Paths (and every ancestor) of own-uid process working dirs and open files.
+def privileged_process_targets(run: Runner, proc_root: str | Path = "/proc") -> list[str] | None:
+    """Working dirs and open files of every user's processes, through ``sudo -n``.
 
-    Returns ``(busy_paths, complete, reason)``. A process that exits or that
-    belongs to another user is skipped; an unlistable ``/proc`` is incomplete.
+    Read-only (``find -printf %l`` of ``<pid>/cwd`` and ``<pid>/fd/*``). None
+    when ``sudo -n`` is not allowed or the listing failed; a process that
+    exits during the walk only makes ``find`` exit 1 with the rest listed.
+    """
+    code, _out, _err = run(["sudo", "-n", "true"], 10)
+    if code != 0:
+        return None
+    root = os.path.normpath(str(proc_root))
+    code, out, _err = run(["sudo", "-n", "find", root, "-mindepth", "2", "-maxdepth", "3",
+                           "(", "-path", f"{root}/[0-9]*/cwd", "-o", "-path", f"{root}/[0-9]*/fd/*", ")",
+                           "-printf", "%l\\0"], 60)
+    if code not in (0, 1) or (code == 1 and not out):
+        return None
+    return [item for item in out.split("\0") if item]
+
+
+def process_paths(proc_root: str | Path = "/proc", *, uid: int | None = None,
+                  run: Runner | None = None) -> tuple[frozenset, bool, str | None]:
+    """Paths (and every ancestor) of process working dirs and open files.
+
+    Returns ``(busy_paths, complete, reason)``. With ``run``, every user's
+    processes are read through ``sudo -n`` first (another account, such as a
+    co-tenant's agent, may hold a Sandbox path); without it, or when that is
+    not allowed, only this uid's processes are read and a process of another
+    user is skipped. A process that exits is skipped; an unlistable ``/proc``
+    is incomplete.
     """
     uid = os.getuid() if uid is None else uid
     root = Path(proc_root)
@@ -572,6 +596,8 @@ def process_paths(proc_root: str | Path = "/proc", *, uid: int | None = None) ->
                 add(_clean_link(os.readlink(base / "fd" / fd)))
             except OSError:
                 continue
+    for target in (privileged_process_targets(run, root) if run is not None else None) or ():
+        add(_clean_link(target))
     # Bound Unix sockets (any user's): a listener in /tmp is in use even when
     # no process of ours holds it open.
     try:
@@ -663,6 +689,146 @@ def tmp_item_state(path: str | Path, *, deadline: float) -> dict | None:
             "is_dir": stat.S_ISDIR(info.st_mode), "regular": stat.S_ISREG(info.st_mode),
             "newest_mtime": newest, "walk_complete": complete,
             "parent": str(target.parent)}
+
+
+# --------------------------------------------------------------------------
+# hosted deployment sources (deploy-src/hosts/<project>)
+# --------------------------------------------------------------------------
+
+HOSTED_SOURCE_WALK_LIMIT = 200000
+
+
+def hosted_sources(sandbox_home: Path, *, budget_seconds: float = 120.0) -> dict:
+    """Direct children of ``deploy-src/hosts`` with their newest activity and size."""
+    root = Path(sandbox_home) / "deploy-src" / "hosts"
+    deadline = time.monotonic() + budget_seconds
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return {"complete": True, "items": []}
+    except OSError:
+        return {"complete": False, "reason": "hosted_sources_unreadable", "items": []}
+    items = []
+    for name in names:
+        path = root / name
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        link = stat.S_ISLNK(info.st_mode)
+        directory = stat.S_ISDIR(info.st_mode)
+        newest, size, complete = ((info.st_mtime, None, True) if link or not directory
+                                  else _walk_newest(path, limit=HOSTED_SOURCE_WALK_LIMIT, deadline=deadline))
+        items.append({"name": name, "path": str(path), "uid": info.st_uid, "inode": info.st_ino,
+                      "symlink": link, "is_dir": directory, "newest_mtime": newest,
+                      "size_bytes": size, "walk_complete": complete})
+    return {"complete": True, "items": items}
+
+
+def hosted_source_state(path: str | Path, *, deadline: float) -> dict | None:
+    target = Path(path)
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return None
+    directory = stat.S_ISDIR(info.st_mode)
+    newest, _size, complete = (_walk_newest(target, limit=HOSTED_SOURCE_WALK_LIMIT, deadline=deadline)
+                               if directory else (info.st_mtime, None, True))
+    return {"uid": info.st_uid, "inode": info.st_ino, "symlink": stat.S_ISLNK(info.st_mode),
+            "is_dir": directory, "newest_mtime": newest, "walk_complete": complete}
+
+
+def hosted_references(sandbox_home: Path) -> dict:
+    """What still refers to each hosted project on this host, from Sandbox's own records.
+
+    Returns ``{"complete", "reason", "projects": {project: reason},
+    "invalid_records": [compose project], "leases": [lease file], "all"}``: a
+    project is referenced by its runtime directory, a lifetime record that is
+    not ``reaped``, this host's stack registry or host state, or an apply lease
+    (``host-apply-<project>-<environment>.lease``). An invalid lifetime record
+    protects every project its name could belong to; a deploy-src lease on
+    ``hosts`` protects all (``all``). An unreadable source of truth makes the
+    answer incomplete, which keeps every source.
+    """
+    home = Path(sandbox_home)
+    projects: dict[str, str] = {}
+    invalid_records: list[str] = []
+    leases: list[str] = []
+    out = {"complete": True, "reason": None, "projects": projects, "invalid_records": invalid_records,
+           "leases": leases, "all": None}
+
+    def fail(reason: str) -> dict:
+        out.update(complete=False, reason=reason)
+        return out
+
+    runtime_hosts = home / "runtime" / "hosts"
+    try:
+        for name in os.listdir(runtime_hosts):
+            projects.setdefault(name, "hosted_runtime")
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return fail("hosted_runtime_unreadable")
+    from sandbox.hosting.lifetime import hoststore
+
+    store = hoststore.Store(home)
+    if not _listable(store.root):
+        return fail("lifetime_records_unreadable")
+    records, invalid = store.load()
+    for record in records.values():
+        if record.state != "reaped":
+            projects.setdefault(record.project, "lifetime_record")
+    invalid_records.extend(sorted(invalid))
+    registry = home / "runtime" / "stacks" / "registry.json"
+    try:
+        from sandbox.hosting import stack_registry
+
+        stacks = stack_registry.read(registry)["stacks"].values()
+    except Exception:  # noqa: BLE001 -- unreadable registry keeps everything
+        return fail("stack_registry_unreadable")
+    for item in stacks:
+        if isinstance(item, Mapping) and isinstance(item.get("project"), str):
+            projects.setdefault(item["project"], "stack_record")
+    state_file = home / "runtime" / "hosts.json"
+    if state_file.exists() or state_file.is_symlink():
+        try:
+            from sandbox.core._hosting import load_host_state
+
+            hosts = load_host_state(state_file).get("hosts") or {}
+        except Exception:  # noqa: BLE001
+            return fail("host_state_unreadable")
+        for key in hosts:
+            parts = str(key).split("/")
+            if len(parts) != 3:
+                return fail("host_state_unreadable")
+            projects.setdefault(parts[1], "host_state")
+    lease_dir = home / ".sandbox"
+    try:
+        for name in os.listdir(lease_dir):
+            if name.startswith("host-apply-") and (name.endswith(".lease") or name.endswith(".rollback.reserve")):
+                leases.append(name)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return fail("apply_leases_unreadable")
+    lease_records = home / "runtime" / "resources" / "leases"
+    try:
+        if (lease_records / "hosts.json").exists():
+            out["all"] = "leased"
+    except OSError:
+        return fail("lease_records_unreadable")
+    return out
+
+
+def container_rows(run: Runner) -> list[dict] | None:
+    """Every container (stopped too), as :func:`docker_objects` reports them."""
+    ids = _ids(run, ["docker", "ps", "-aq", "--no-trunc"])
+    if ids is None:
+        return None
+    rows = _inspect(run, ["container"], ids) if ids else []
+    if rows is None:
+        return None
+    return [_container_row(item) for item in rows if isinstance(item, Mapping)]
 
 
 def valid_pin_name(name: Any) -> bool:
@@ -934,5 +1100,7 @@ __all__ = [
     "activity_mtime", "attribution_sizes", "build_cache_total", "capacity", "default_run", "docker_objects",
     "du_bytes", "git_state", "hosted_image_refs", "hosted_registry_readable", "image_state",
     "lease_records_readable", "privileged_allowed", "process_paths", "read_pins",
+    "hosted_sources", "hosted_source_state", "hosted_references", "container_rows",
+    "privileged_process_targets",
     "tmp_item_state", "tmp_items", "valid_pin_name", "volume_state", "write_pins",
 ]

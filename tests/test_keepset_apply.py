@@ -195,5 +195,87 @@ class Tmp(Harness):
         self.assertEqual(self.apply([item], FakeDocker())["outcomes"][0]["reason"], "changed")
 
 
+class HostedSource(Harness):
+    def setUp(self):
+        super().setUp()
+        self.home = self.dir / "home"
+        self.root = self.home / "deploy-src" / "hosts"
+
+    def make(self, name="old", age=OLD):
+        path = self.root / name
+        (path / "wp").mkdir(parents=True)
+        (path / "wp" / "f").write_text("x")
+        for target in (path / "wp" / "f", path / "wp", path):
+            os.utime(target, (age, age))
+        info = path.lstat()
+        return KeepSetItem("hosted_source", str(path), "sandbox", "sandbox_root", "remove",
+                           "hosted_source_orphan", bytes=4096,
+                           digest=evidence_digest(info.st_ino, age, info.st_uid), category="deployment_sources")
+
+    def apply(self, items, run, policy=POLICY, tmp_root=None, home="default"):
+        home = self.home if home == "default" else home
+        revalidate = ap.Revalidator(policy=policy, run=run, now=lambda: self.now, pins=lambda: self.pins,
+                                    busy_paths=lambda: self.busy, safety=lambda: self.lost,
+                                    tmp_root=str(self.dir), sandbox_home=home)
+        return ap.apply_items(items, run_id="r1", manifest=self.manifest, revalidate=revalidate, run=run,
+                              policy=policy, deadline=time.monotonic() + 60, sandbox_home=home)
+
+    def test_an_orphan_is_removed_under_its_source_lock_with_intent_first(self):
+        item = self.make()
+        result = self.apply([item], FakeDocker())
+        self.assertEqual(result["outcomes"][0]["status"], "removed")
+        self.assertFalse(Path(item.locator).exists())
+        self.assertTrue((self.home / ".sandbox" / "host-source-old.lock").exists())
+        phases = [(r["phase"], r.get("status"), r["kind"]) for r in self.records()]
+        self.assertEqual(phases, [("intent", None, "hosted_source"), ("outcome", "removed", "hosted_source")])
+
+    def test_a_held_source_lock_or_a_new_lease_keeps_the_source(self):
+        import fcntl
+
+        item = self.make()
+        guard = self.home / ".sandbox"
+        guard.mkdir()
+        with open(guard / "host-source-old.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            outcome = self.apply([item], FakeDocker())["outcomes"][0]
+        self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "source_lock_busy"))
+        self.assertTrue(Path(item.locator).exists())
+        (guard / "host-apply-old-sandbox.lease").write_text("")
+        self.assertEqual(ap._remove_hosted_source(item, run=FakeDocker(), sandbox_home=self.home),
+                         ("skipped", "active_apply"))
+        self.assertEqual(self.apply([item], FakeDocker())["outcomes"][0]["reason"], "active_apply")
+        self.assertTrue(Path(item.locator).exists())
+
+    def test_fresh_evidence_keeps_a_referenced_busy_or_changed_source(self):
+        live = self.make("live")
+        (self.home / "runtime" / "hosts" / "live").mkdir(parents=True)
+        busy = self.make("busy")
+        self.busy = frozenset({busy.locator})
+        changed = self.make("changed")
+        os.utime(Path(changed.locator) / "wp" / "f", (OLD + 10, OLD + 10))
+        recent = self.make("recent", age=NOW - 60)
+        self.pins = {"hosted_source:" + str(self.root / "pinned"): {}}
+        pinned = self.make("pinned")
+        nested = KeepSetItem("hosted_source", str(self.root / "busy" / "wp"), "sandbox", "sandbox_root",
+                             "remove", "hosted_source_orphan")
+        result = self.apply([live, busy, changed, recent, pinned, nested], FakeDocker())
+        self.assertEqual([o["reason"] for o in result["outcomes"]],
+                         ["hosted_runtime", "in_use", "changed", "recent", "pinned", "not_direct_hosts_child"])
+        for item in (live, busy, changed, recent, pinned):
+            self.assertTrue(Path(item.locator).exists())
+
+    def test_lost_records_or_engine_stop_the_run(self):
+        item = self.make()
+        stacks = self.home / "runtime" / "stacks"
+        stacks.mkdir(parents=True)
+        (stacks / "registry.json").write_text("{")
+        self.assertEqual(self.apply([item], FakeDocker())["stopped"], "hosted_site_registry")
+        (stacks / "registry.json").unlink()
+        self.assertEqual(self.apply([item], FakeDocker(engine_up=False))["stopped"], "container_engine")
+        self.assertTrue(Path(item.locator).exists())
+        self.assertEqual(self.apply([item], FakeDocker(), home=None)["outcomes"][0]["reason"],
+                         "unsupported_resource_kind")
+
+
 if __name__ == "__main__":
     unittest.main()

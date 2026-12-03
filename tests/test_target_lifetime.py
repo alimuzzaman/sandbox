@@ -693,6 +693,11 @@ class ReaperTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="sb-reaper-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.home, ignore_errors=True))
+        # Stack records here are made through names this host does not
+        # register as remotes of its own, never the machine's real registry.
+        patcher = unittest.mock.patch("sandbox.core._remote.get_remote", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.old = hs.to_rfc3339(NOW - 3 * 86400)
 
     def expired(self, slug="demo", **extra):

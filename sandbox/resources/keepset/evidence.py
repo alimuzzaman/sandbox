@@ -347,8 +347,11 @@ def _attach_sizes(run: Runner, result: dict, now: float) -> None:
             result["build_cache"]["total_bytes"] = sum(item["size_bytes"] for item in records)
 
 
-def volume_state(run: Runner, name: str) -> dict | None:
-    """Fresh state of one volume for revalidation; raises on engine loss."""
+def volume_state(run: Runner, name: str, *, data_mtime: bool = True) -> dict | None:
+    """Fresh state of one volume for revalidation; raises on engine loss.
+
+    ``data_mtime=False`` skips the privileged data-directory ``stat``.
+    """
     code, out, err = run(["docker", "volume", "inspect", name], DOCKER_TIMEOUT)
     if code != 0:
         if "no such volume" in str(err).lower():
@@ -359,9 +362,9 @@ def volume_state(run: Runner, name: str) -> dict | None:
     users = _ids(run, ["docker", "ps", "-aq", "--no-trunc", "--filter", f"volume={name}"])
     if users is None:
         raise OSError("container_engine_unavailable")
-    data_mtime = None
+    measure, data_mtime = data_mtime, None
     code, out = 1, ""
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", name):
+    if measure and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", name):
         code, out, _err = run(["sudo", "-n", "stat", "-c", "%Y",
                                f"/var/lib/docker/volumes/{name}/_data"], 30)
     if code == 0:
@@ -769,26 +772,47 @@ def hosted_source_path_safe(sandbox_home: Path, path: str | Path) -> str | None:
     return None
 
 
-def mounted_within(run: Runner, path: str | Path, *, timeout: float = 30.0) -> bool | None:
-    """Whether ``path`` or anything below it is a mount point; None when unreadable.
+def mount_targets(run: Runner, *, timeout: float = 30.0) -> list[str] | None:
+    """Every mount point on the host, normalised; None when the table is unreadable.
 
     The same mount-table read ``host destroy`` makes before removing a source
-    (``findmnt -rn --raw -o TARGET``), so a bind or volume mounted inside the
-    tree is never descended into.
+    (``findmnt -rn --raw -o TARGET``).
     """
     code, out, _err = run(["findmnt", "-rn", "--raw", "-o", "TARGET"], timeout)
     if code != 0:
         return None
-    target = os.path.normpath(str(path))
+    targets = []
     for line in str(out or "").splitlines():
         mount = line.strip()
         if not mount:
             continue
         # findmnt --raw escapes blanks and backslashes as \xNN.
         mount = re.sub(r"\\x([0-9a-fA-F]{2})", lambda match: chr(int(match.group(1), 16)), mount)
-        mount = os.path.normpath(mount)
-        if mount == target or mount.startswith(target.rstrip("/") + "/"):
-            return True
+        targets.append(os.path.normpath(mount))
+    return targets
+
+
+def mounted_within(run: Runner, path: str | Path, *, timeout: float = 30.0,
+                   mounts: list[str] | None = None) -> bool | None:
+    """Whether ``path`` (or its canonical form) or anything below it is a mount point.
+
+    None when the mount table is unreadable, so a bind or volume mounted
+    inside the tree is never descended into. ``mounts`` reuses a table
+    already read by :func:`mount_targets`.
+    """
+    if mounts is None:
+        mounts = mount_targets(run, timeout=timeout)
+        if mounts is None:
+            return None
+    targets = {os.path.normpath(str(path))}
+    try:
+        targets.add(os.path.realpath(str(path)))
+    except OSError:
+        pass
+    for mount in mounts:
+        for target in targets:
+            if mount == target or mount.startswith(target.rstrip("/") + "/"):
+                return True
     return False
 
 
@@ -931,6 +955,17 @@ def container_rows(run: Runner) -> list[dict] | None:
     return [_container_row(item) for item in rows if isinstance(item, Mapping)]
 
 
+def container_details(run: Runner, ids: Iterable[str]) -> list[dict] | None:
+    """Fresh rows for the named containers; a vanished one is dropped, None when unreadable."""
+    wanted = list(dict.fromkeys(str(value) for value in ids if value))
+    if not wanted:
+        return []
+    rows = _inspect(run, ["container"], wanted)
+    if rows is None:
+        return None
+    return [_container_row(item) for item in rows if isinstance(item, Mapping)]
+
+
 def workspace_stack(run: Runner, workspace: str) -> dict | None:
     """Every container, volume and network a workspace's stack teardown would remove.
 
@@ -991,7 +1026,7 @@ def workspace_stack(run: Runner, workspace: str) -> dict | None:
         for row in nrows:
             if isinstance(row, Mapping) and row.get("Id"):
                 out["networks"].append({"id": str(row["Id"]), "name": str(row.get("Name") or ""),
-                                        "project": project,
+                                        "project": project, "labels": dict(row.get("Labels") or {}),
                                         "endpoints": sorted(str(key) for key in (row.get("Containers") or {}))})
     for volume in out["volumes"]:
         users = _ids(run, ["docker", "ps", "-aq", "--no-trunc", "--filter", "volume=" + volume["name"]])
@@ -1274,6 +1309,6 @@ __all__ = [
     "lease_records_readable", "privileged_allowed", "process_paths", "read_pins",
     "hosted_sources", "hosted_source_state", "hosted_references", "container_rows",
     "privileged_process_scan", "privileged_process_targets",
-    "hosted_sources_root", "hosted_source_path_safe", "mounted_within", "workspace_stack",
+    "hosted_sources_root", "hosted_source_path_safe", "mount_targets", "mounted_within", "workspace_stack",
     "tmp_item_state", "tmp_items", "valid_pin_name", "volume_state", "write_pins",
 ]

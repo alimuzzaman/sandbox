@@ -1183,12 +1183,16 @@ def forget_destroyed_target(entry: dict, remote_name: str, project: str, environ
     this release. ``host destroy`` removes a target whatever its owner, so
     the release is forced (and audited as an override on the remote). Only
     this remote's stack records for the target are forgotten, and when the
-    remote record names a stack copy, only the record of that copy. Never
-    raises: each step reports what it did.
+    remote record names a stack copy, only the record of that copy; the
+    release names that copy too, so the store compares it atomically under
+    the lease. When the remote record cannot be read, nothing is released
+    or forgotten: an unverified copy is never widened to every local record
+    of the target. Never raises: each step reports what it did.
     """
     compose_project = hoststore.compose_project_for(project, environment)
     out: dict = {"lifetime_record": None, "stacks": []}
     copy_id = None
+    verified = False
     try:
         try:
             caller = _caller(Path.cwd(), SimpleNamespace(owner=None))
@@ -1196,14 +1200,25 @@ def forget_destroyed_target(entry: dict, remote_name: str, project: str, environ
             caller = lifetime_client.controller_owner("sb host destroy")
         store = _store(entry, caller)
         try:
-            current = next((item for item in store.list().get("records") or []
+            listing = store.list()
+            records = listing.get("records") if isinstance(listing, dict) else None
+            if not isinstance(records, list):
+                raise ValueError("lifetime listing without records")
+        except Exception as exc:  # noqa: BLE001 -- fail closed: keep everything
+            out["lifetime_record"] = f"kept:{getattr(exc, 'code', None) or 'lifetime_lookup_failed'}"
+        else:
+            current = next((item for item in records
                             if isinstance(item, dict) and item.get("compose_project") == compose_project),
                            None)
             copy_id = (current or {}).get("copy_id") or None
-        except Exception:  # noqa: BLE001 -- no copy to bind to; the remote name and target still are
-            copy_id = None
-        released = store.call("release", compose_project=compose_project, force_owner=True)
-        out["lifetime_record"] = "released" if released.get("released") else "absent"
+            # expect_copy_id: the store compares the record it releases with
+            # the one read here, under its lock and the target lease.
+            released = store.call("release", compose_project=compose_project, force_owner=True,
+                                  expect_copy_id=copy_id or "")
+            out["lifetime_record"] = "released" if released.get("released") else "absent"
+            # Only once the store confirmed that copy (or that no record is
+            # left) is the local registry trusted to match it.
+            verified = True
     except Exception as exc:  # noqa: BLE001 -- the target is already destroyed
         out["lifetime_record"] = f"kept:{getattr(exc, 'code', None) or type(exc).__name__}"
     slugs = []
@@ -1211,6 +1226,10 @@ def forget_destroyed_target(entry: dict, remote_name: str, project: str, environ
         with stack_registry.locked(timeout_seconds=60) as registry:
             for record in list(stack_registry.records_for_remote(registry.data, remote_name)):
                 if (record.get("project"), record.get("environment")) != (project, environment):
+                    continue
+                if not verified:
+                    out["stacks"].append({"slug": record.get("slug"), "status": "kept",
+                                          "reason": "lifetime_unverified"})
                     continue
                 if copy_id and record.get("copy_id") != copy_id:
                     out["stacks"].append({"slug": record.get("slug"), "status": "kept",

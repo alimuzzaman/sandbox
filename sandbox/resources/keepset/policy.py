@@ -172,6 +172,10 @@ class HostCleanupPolicy:
         return next((c.name for c in self.cotenants
                      if _glob_match(name, c.container_globs) or c.matches_labels(labels)), None)
 
+    def cotenant_for_network(self, name: str, labels) -> str | None:
+        return next((c.name for c in self.cotenants
+                     if _glob_match(name, c.network_names) or c.matches_labels(labels)), None)
+
     def to_dict(self) -> dict:
         return {
             "mode": self.mode,
@@ -404,6 +408,30 @@ def _container_image_ids(containers: Sequence[Mapping[str, Any]]) -> set[str]:
 
 def _container_image_refs(containers: Sequence[Mapping[str, Any]]) -> set[str]:
     return {str(item.get("image_ref")) for item in containers if item.get("image_ref")}
+
+
+def package_volume_keep(name: str, labels: Mapping[str, Any] | None, users: Iterable[str],
+                        policy: HostCleanupPolicy, pins: Mapping[str, Any]) -> str | None:
+    """Why a workspace package volume (``WORKSPACE_VOLUME_PATTERN``) must stay.
+
+    The same ownership, label, co-tenant, pin and attachment rules as a
+    host-local volume removal: a pin (by name or ``volume:<name>``), a
+    declared co-tenant, any container that uses it, or labels that do not
+    say it is this Sandbox Compose project's own volume keep it.
+    """
+    labels = labels if isinstance(labels, Mapping) else {}
+    if _pinned(pins, name, f"volume:{name}", f"stack_volume:{name}"):
+        return "pinned"
+    if policy.cotenant_for_volume(name, labels):
+        return "cotenant"
+    if any(users):
+        return "container_use"
+    project = labels.get("com.docker.compose.project")
+    if (not isinstance(project, str) or not project.startswith("sandbox-")
+            or is_hosted_project(project) or not name.startswith(project + "_")
+            or labels.get("com.docker.compose.volume") != name[len(project) + 1:]):
+        return "unknown_ownership"
+    return None
 
 
 def select_volumes(volumes, containers, policy: HostCleanupPolicy, *, now: float,
@@ -887,6 +915,7 @@ def reconcile_attribution(*, used_bytes: int | None, categories: Mapping[str, in
 
 
 __all__ = [
+    "package_volume_keep",
     "CachePlan", "CoTenant", "DEFAULT_BUILD_CACHE_CAP", "DEFAULT_IDLE_WINDOW_SECONDS",
     "HostCleanupPolicy", "KeepSetContext", "KeepSetItem", "KeepSetPlan", "hosted_image_keep",
     "KeepSetPolicyError", "LEGACY_GLOB_REPORT_RUNS", "evidence_digest",

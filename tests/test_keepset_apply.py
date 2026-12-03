@@ -127,8 +127,10 @@ class Volumes(Harness):
     def test_engine_loss_stops_the_run_as_partial(self):
         result = self.apply([volume_item(), volume_item(name="c" * 64)], FakeDocker(engine_up=False))
         self.assertEqual(result["stopped"], "container_engine")
-        self.assertEqual(result["outcomes"], [])
-        self.assertFalse(self.manifest.exists())
+        # Every planned item is kept as stopped_<evidence>, never a failure.
+        self.assertEqual([(o["status"], o["reason"]) for o in result["outcomes"]],
+                         [("skipped", "stopped_container_engine")] * 2)
+        self.assertEqual([r["phase"] for r in self.records()], ["outcome", "outcome"])
 
     def test_safety_evidence_loss_stops_before_the_next_item(self):
         self.lost = "process_table"
@@ -175,7 +177,9 @@ class Images(Harness):
 
     def test_unreadable_site_configuration_stops_the_run(self):
         result, run = self.apply_with_refs(lambda: (frozenset(), False))
-        self.assertEqual((result["stopped"], result["outcomes"]), ("hosted_site_configuration", []))
+        self.assertEqual(result["stopped"], "hosted_site_configuration")
+        self.assertEqual([(o["status"], o["reason"]) for o in result["outcomes"]],
+                         [("skipped", "stopped_hosted_site_configuration")])
         self.assertFalse(any(call[1:3] == ["image", "rm"] for call in run.calls))
 
     def test_an_unclaimed_tag_is_removed(self):
@@ -205,7 +209,9 @@ class FreshEvidence(Harness):
                                digest=evidence_digest(info.st_ino, OLD, info.st_uid))
             result = ap.apply_items([item], run_id="r1", manifest=self.manifest, revalidate=revalidate,
                                     run=FakeDocker(), policy=POLICY, deadline=time.monotonic() + 60)
-            self.assertEqual((result["stopped"], result["outcomes"]), (expected, []))
+            self.assertEqual(result["stopped"], expected)
+            self.assertEqual([(o["status"], o["reason"]) for o in result["outcomes"]],
+                             [("skipped", "stopped_" + expected)])
             self.assertTrue(path.exists())
 
 
@@ -360,9 +366,9 @@ class HostedSource(Harness):
         self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "mount"))
         self.assertEqual(ap._remove_hosted_source(item, run=mounted, sandbox_home=self.home),
                          ("skipped", "mount"))
-        self.assertEqual(ap._remove_hosted_source(item, run=FakeDocker(mounts=(1, "", "")),
-                                                  sandbox_home=self.home),
-                         ("skipped", "mount_table_unreadable"))
+        # An unreadable mount table under the source lock stops the run.
+        with self.assertRaises(EvidenceLost):
+            ap._remove_hosted_source(item, run=FakeDocker(mounts=(1, "", "")), sandbox_home=self.home)
         self.assertEqual(self.apply([item], FakeDocker(mounts=(1, "", "")))["stopped"], "mount_table")
         self.assertTrue(Path(item.locator, "wp", "f").exists())
 
@@ -393,18 +399,18 @@ class HostedSource(Harness):
         self.assertTrue(Path(item.locator, "wp", "f").exists())
 
     def test_removal_never_enters_another_device(self):
-        # A mount that appears after the mount-table check: the source's own
-        # device differs from its child directory's, so the walk refuses it.
+        # A mount that appears after the mount-table check: the child
+        # directory's device differs from the source's, so the walk refuses it.
         item = self.make()
-        real_lstat = Path.lstat
+        real_stat = os.stat
 
-        def other_device(path):
-            info = real_lstat(path)
-            if str(path) == item.locator:
+        def other_device(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if path == "wp" and kwargs.get("dir_fd") is not None:
                 return os.stat_result((info.st_mode, info.st_ino, info.st_dev + 1) + tuple(info)[3:])
             return info
 
-        with unittest.mock.patch.object(Path, "lstat", other_device):
+        with unittest.mock.patch("os.stat", other_device):
             status = ap._remove_hosted_source(item, run=FakeDocker(), sandbox_home=self.home)
         self.assertEqual(status, ("failed", "mount_inside_source"))
         self.assertTrue(Path(item.locator, "wp", "f").exists())

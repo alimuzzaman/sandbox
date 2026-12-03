@@ -671,6 +671,12 @@ def _routine_keepset_operation(args, mode: str) -> dict:
         host_config = load_config()
         if mode == "--routine-preview":
             data = keepset.preview(reclaim_service(None), env, host_config=host_config)
+            if data.get("plan_id") is None:
+                # Missing safety evidence: a report with nothing to approve.
+                return _routine_envelope(
+                    None, ok=False, status="incomplete", data={"preview": data},
+                    code="safety_evidence_missing",
+                    message="safety evidence missing: " + ", ".join(data.get("missing") or ()))
             return _routine_envelope(None, ok=True, status="previewed", data={"preview": data})
         if not getattr(args, "confirm", False):
             return _routine_refusal(

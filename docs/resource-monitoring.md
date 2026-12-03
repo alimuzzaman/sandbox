@@ -806,11 +806,20 @@ as unknown ownership. Any other invalid value refuses the run
   project's container or an unfinished job keeps it.
 - **Workspace stacks**: a workspace goes with every container, volume and
   network of the Compose projects it owns. They are listed again right before
-  its removal; a pinned or co-tenant member, a volume another container uses
-  or a network with an outside endpoint keeps the whole workspace, and the
-  teardown is given exactly the members checked: anything else it finds
-  refuses the workspace (`unapproved_stack_member`) before anything is
-  removed.
+  its removal, with every container bound to the checkout (the planned strays
+  included); a pinned or co-tenant member (container globs, network names,
+  Docker labels, Compose projects), a volume another container uses or a
+  network with an outside endpoint keeps the whole workspace, in the preview
+  and again before removal. The teardown is given exactly the members checked
+  and runs every check (stack members and planned strays) before its first
+  stop or remove: anything outside the set refuses the workspace
+  (`unapproved_stack_member`) with nothing touched, and a keep-set request
+  whose scope is missing or malformed refuses it (`invalid_teardown_scope`).
+- **Workspace package volumes**: a standalone `sandbox-<workspace>_*node-modules`
+  volume is removed only when its labels name it as its own Sandbox Compose
+  project's volume, no container uses it, and no pin (`volume:<name>` or the
+  name) or co-tenant declaration covers it; this is checked when planning and
+  again, from the engine, right before its removal.
 - **What a run removes**: idle checkouts (orphan, expired registry-only,
   released, finished-job and idle base checkouts) with their workspace volumes
   and stacks through the probe executor, expired runtime scratch, then on the
@@ -831,8 +840,13 @@ as unknown ownership. Any other invalid value refuses the run
   lock `host apply` takes) the path, the mount table (`findmnt`, as `host
   destroy` reads it: nothing mounted at or below the source) and every
   reference (records, leases, containers, processes, pins) are checked again,
-  then it is removed without leaving its filesystem, with one `sudo -n rm -rf
-  --one-file-system` retry for container-written files. The build cache
+  then it is removed by descriptor from `/` along its resolved path with
+  `O_NOFOLLOW`, so a directory swapped for a symlink fails instead of being
+  followed. A directory that is a mount point, on another device, or the
+  root of a same-filesystem bind mount (its device and inode match a mount
+  point's) is never entered (`mount_inside_source`). Container-written files
+  get one `sudo -n python3 -I` retry of that same walk, never a recursive
+  `rm`. An unreadable mount table under the lock stops the run (`partial`). The build cache
   ignores the idle window: `docker buildx prune -f --max-used-space <cap>`
   (falling back to `docker builder prune -f --keep-storage <cap>`) trims least
   recently used cache; cache a running build holds stays and counts toward
@@ -851,8 +865,11 @@ as unknown ownership. Any other invalid value refuses the run
   the hosted sites' Compose files. Checkouts go to the probe one at a time,
   each right after its own check. A changed or replaced item is skipped as
   `changed`; losing or failing to complete any safety source mid-apply stops
-  the run (`partial`), never as a removal failure. Every outcome goes to the
-  run's deletion manifest.
+  the run (`partial`), never as a removal failure, and every later item is
+  recorded as `stopped_<evidence>`. A probe answer that does not account for
+  the submitted checkout (an error, no outcome) stops the run the same way
+  (`probe_indeterminate`): earlier outcomes are kept and no host-local item
+  is removed. Every outcome goes to the run's deletion manifest.
 - **Plans**: the probe plan a keep-set run makes is marked for the keep-set
   path only, and saved only when no safety evidence is missing. `resources
   cleanup --plan-id` refuses it (`plan_purpose_mismatch`), and a preview
@@ -891,7 +908,10 @@ its whole stack under `stack`; a workspace whose stack cannot be read or has a
 pinned, co-tenant or shared member is not offered and is listed under
 `summary.workspaces_kept`. With a
 policy still in `legacy` mode it previews as `keep_set`; with no policy it
-refuses (`cleanup_policy_absent`). `--routine-apply-preview` removes only the
+refuses (`cleanup_policy_absent`). When safety evidence is missing, the
+preview reports what is missing with `plan_id: null` (status `incomplete`,
+`safety_evidence_missing`) and writes no preview file, so nothing can be
+approved from it. `--routine-apply-preview` removes only the
 identities listed in `--select-file` (a JSON list or one per line) from that
 preview within 24 hours: no other pass runs (not the hosted-target reaper),
 every rule is applied again, an item whose evidence changed is skipped as

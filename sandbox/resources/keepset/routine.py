@@ -100,6 +100,31 @@ def _container_identities(item: Mapping[str, Any]) -> list[str]:
     return ["container:" + value for value in dict.fromkeys(ids)]
 
 
+def _bound_ids(item: Mapping[str, Any]) -> list[str]:
+    return [value.split(":", 1)[1] for value in _container_identities(item)]
+
+
+def _stray_ids(item: Mapping[str, Any]) -> list[str]:
+    return [str(entry.get("id")) for entry in item.get("remove_containers") or ()
+            if isinstance(entry, Mapping) and entry.get("id")]
+
+
+def _package_volume_keep(name: str, docker: Mapping[str, Any], policy: kp.HostCleanupPolicy,
+                         pins: Mapping[str, Any]) -> str | None:
+    """Keep reason for a workspace package volume from the planning snapshot."""
+    if not docker.get("complete"):
+        return "volume_evidence_missing"
+    row = next((volume for volume in docker.get("volumes") or ()
+                if isinstance(volume, Mapping) and volume.get("name") == name), None)
+    if row is None:
+        return "volume_evidence_missing"
+    users = [str(container.get("id")) for container in docker.get("containers") or ()
+             if isinstance(container, Mapping) and any(
+                 mount.get("type") == "volume" and mount.get("name") == name
+                 for mount in container.get("mounts") or () if isinstance(mount, Mapping))]
+    return kp.package_volume_keep(name, row.get("labels"), users, policy, pins)
+
+
 def _kept_counts(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
     summary: dict[str, dict[str, int]] = {}
     for row in rows:
@@ -222,6 +247,13 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
             name = str((volume or {}).get("name") or "")
             if name in pins:
                 names[name] = "pinned"
+            elif tier_policy.WORKSPACE_VOLUME_PATTERN.fullmatch(name):
+                # A standalone package volume passes the same ownership,
+                # label, co-tenant, pin and attachment checks as a host-local
+                # volume removal; without engine evidence it is kept.
+                reason = _package_volume_keep(name, docker, policy, pins)
+                if reason:
+                    names[name] = reason
         for scratch in block.get("scratch") or ():
             name = str((scratch or {}).get("name") or "")
             if name in pins:
@@ -312,13 +344,20 @@ def stack_identities(stack: Mapping[str, Any], item: Mapping[str, Any]) -> dict[
 
 
 def stack_protection(stack: Mapping[str, Any], policy: kp.HostCleanupPolicy | None,
-                     pins: Mapping[str, Any]) -> str | None:
-    """Why a workspace's stack must stay whole: a pinned, co-tenant or shared member."""
-    for row in stack.get("containers") or ():
-        if row.get("id") in pins or row.get("name") in pins or f"container:{row.get('id')}" in pins:
+                     pins: Mapping[str, Any], bound: Iterable[Mapping[str, Any]] = ()) -> str | None:
+    """Why a workspace's stack must stay whole: a pinned, co-tenant or shared member.
+
+    Every Compose container, volume and network of the stack, and every
+    container ``bound`` to the checkout (the planned strays included), is
+    checked against the pins and the declared co-tenants: container globs,
+    network names, Docker labels and Compose projects.
+    """
+    for row in list(stack.get("containers") or ()) + list(bound):
+        ident, name = str(row.get("id") or ""), str(row.get("name") or "")
+        if any(value in pins for value in (ident, name, f"container:{ident}", f"container:{name}")
+               if value and not value.endswith(":")):
             return "stack_pinned"
-        if policy is not None and policy.cotenant_for_container(str(row.get("name") or ""),
-                                                                row.get("labels")):
+        if policy is not None and policy.cotenant_for_container(name, row.get("labels")):
             return "stack_cotenant"
     for row in stack.get("volumes") or ():
         name = str(row.get("name") or "")
@@ -329,6 +368,12 @@ def stack_protection(stack: Mapping[str, Any], policy: kp.HostCleanupPolicy | No
         if row.get("outside_users"):
             return "stack_volume_shared"
     for row in stack.get("networks") or ():
+        ident, name = str(row.get("id") or ""), str(row.get("name") or "")
+        if any(value in pins for value in (ident, name, f"network:{ident}", f"network:{name}")
+               if value and not value.endswith(":")):
+            return "stack_pinned"
+        if policy is not None and policy.cotenant_for_network(name, row.get("labels")):
+            return "stack_cotenant"
         if row.get("outside_endpoints"):
             return "stack_network_shared"
     return None
@@ -377,15 +422,30 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
         if item.get("kind") in {"worktree", "runtime"}:
             if locator in busy or os.path.realpath(locator) in busy:
                 return "in_use"
+        if item.get("kind") == "volume":
+            # Fresh ownership, labels, co-tenants, pins and attachment.
+            try:
+                state = ev.volume_state(env.run, locator, data_mtime=False)
+            except (OSError, ValueError):
+                raise EvidenceLost("container_engine") from None
+            if state is None:
+                return "already_absent"
+            if policy is None:
+                return "unknown_ownership"
+            reason = kp.package_volume_keep(locator, state.get("labels"), state.get("users") or (),
+                                            policy, pins)
+            if reason:
+                return reason
         if item.get("kind") == "worktree":
             if Path(locator).exists():
                 git, _detail = ev.git_state(locator, env.run)
                 if git != "clean":
                     return git
             stack = ev.workspace_stack(env.run, Path(locator).name)
-            if stack is None:
+            bound = ev.container_details(env.run, _bound_ids(item)) if stack is not None else None
+            if stack is None or bound is None:
                 raise EvidenceLost("container_engine")
-            protected = stack_protection(stack, policy, pins)
+            protected = stack_protection(stack, policy, pins, bound)
             if protected:
                 return protected
             identities = stack_identities(stack, item)
@@ -393,7 +453,10 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
                     value not in approved for values in identities.values() for value in values):
                 return "incompletely_approved"
             revalidate.scopes[locator] = {
-                "containers": [str(row["id"]) for row in stack.get("containers") or ()],
+                # The planned strays too: the teardown removes no container
+                # this set does not name.
+                "containers": list(dict.fromkeys(
+                    [str(row["id"]) for row in stack.get("containers") or ()] + _stray_ids(item))),
                 "volumes": [str(row["name"]) for row in stack.get("volumes") or ()],
                 "networks": [str(row["id"]) for row in stack.get("networks") or ()],
             }
@@ -560,9 +623,10 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
         def scope(item: Mapping[str, Any]) -> dict:
             if item.get("kind") != "worktree":
                 return {}
-            # Always present for a workspace: the teardown removes nothing else.
-            return {"teardown_scope": revalidate.scopes.get(
-                str(item.get("locator") or ""), {"containers": [], "volumes": [], "networks": []})}
+            # Always sent for a workspace: the teardown removes nothing else,
+            # and a scope the revalidator did not record (None) refuses it.
+            return {"teardown_scope": revalidate.scopes.get(str(item.get("locator") or "")),
+                    "require_teardown_scope": True}
 
         payload = service.cleanup(
             plan_id=data["plan_id"], confirm=True, trigger=trigger,
@@ -593,6 +657,18 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
             return out
         if payload.get("status") == "skipped":
             out["stopped"] = "host_reclaim_busy"
+            return out
+        data_out = payload.get("data")
+        if not isinstance(data_out, Mapping) or not isinstance(data_out.get("outcomes"), list):
+            # No account of what the probe did: never go on to host-local
+            # removals, and never report the run as a success.
+            out["stopped"] = "probe_indeterminate"
+            return out
+        if data_out.get("budget_exhausted"):
+            # The run bound is spent; the record reports it as timed out.
+            return out
+        if payload.get("ok") is not True or payload.get("status") not in {"completed", "partial"}:
+            out["stopped"] = "probe_indeterminate"
             return out
     host_items = [item for item in (result.host_plan.items if result.host_plan else ())
                   if item.decision == "remove"]
@@ -680,8 +756,9 @@ def preview_items(result: KeepSetRun, env: HostEnv | None = None,
         stack = {"containers": [], "volumes": [], "networks": []}
         if env is not None and item.get("kind") == "worktree":
             listed = ev.workspace_stack(env.run, Path(str(item.get("locator") or "")).name)
-            protected = "stack_unreadable" if listed is None else stack_protection(
-                listed, result.policy, result.pins)
+            bound = ev.container_details(env.run, _bound_ids(item)) if listed is not None else None
+            protected = "stack_unreadable" if listed is None or bound is None else stack_protection(
+                listed, result.policy, result.pins, bound)
             if protected:
                 if kept is not None:
                     kept.append({"identity": identity, "reason": protected})
@@ -812,10 +889,19 @@ def preview(service, env: HostEnv, *, host_config: Mapping[str, Any] | None,
     # plan made here can be executed by any cleanup path.
     result = plan_keepset(service, policy, env, budget_seconds=budget_seconds * 0.7, persist=False)
     now = env.wall()
+    block = summary(result)
+    if result.missing:
+        # Missing safety evidence: report it, offer nothing to approve and
+        # write no preview file, so no apply can be bound to this plan.
+        return {
+            "plan_id": None, "preview_path": None, "configured_mode": configured_mode,
+            "previewed_as": "keep_set", "expires_at": None,
+            "missing": list(result.missing), "summary": block,
+            "item_count": 0, "items": [], "items_truncated": False,
+        }
     plan_id = secrets.token_hex(16)
     kept: list[dict] = []
     items = preview_items(result, env, kept)
-    block = summary(result)
     if kept:
         block["workspaces_kept"] = kept[:100]
     capacity_now = env.capacity()

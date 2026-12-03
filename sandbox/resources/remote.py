@@ -2846,10 +2846,10 @@ def reclaim_run():
                     }, **extra)),
                     strays=candidate.get("remove_containers"),
                     checkout=locator,
-                    # Spec 090: the exact members a keep-set run approved;
-                    # a present but malformed scope refuses the workspace.
-                    scope=(candidate.get("teardown_scope") if "teardown_scope" in candidate
-                           else None))
+                    # Spec 090: a keep-set request without a valid scope refuses.
+                    scope=candidate.get("teardown_scope"),
+                    require_scope=("teardown_scope" in candidate
+                                   or candidate.get("require_teardown_scope") is True))
             # Worktree containers are handled exclusively by the ownership
             # checked helper. Never fall back to removing arbitrary bind users.
             if kind != "worktree":

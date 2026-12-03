@@ -72,6 +72,7 @@ LIMITS_INVALID = "stack_limits_invalid"
 PORT_UNAVAILABLE = "stack_port_unavailable"
 HOSTNAME_OWNED = "hostname_owned_by_other_project"
 REQUEST_INVALID = "stack_record_unavailable"
+COPY_CHANGED = "stack_copy_changed"
 
 
 class StoreRefusal(Exception):
@@ -1035,6 +1036,12 @@ def _release(store, request, now):
                 store.audit("release", compose_project, caller, now, invalid=True, kept=kept)
             return {"released": bool(kept), "kept": kept}
         return {"released": store.delete(compose_project)}
+    # The copy the caller read before it decided to release: compared under
+    # the store lock, so a record another copy claimed since is never dropped.
+    expected = request.get("expect_copy_id")
+    if expected is not None and (record.stack.copy_id if record.stack is not None else "") != expected:
+        raise StoreRefusal(COPY_CHANGED, "the record for %s now names another copy; nothing was "
+                           "released" % compose_project)
     copy_id = request.get("copy_id")
     if (record.stack is not None and copy_id and record.stack.copy_id == copy_id
             and record.owner.same_person(caller)):

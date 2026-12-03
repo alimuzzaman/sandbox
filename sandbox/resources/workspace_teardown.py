@@ -190,7 +190,8 @@ def job_workspace_references(jobs, *, now, idle_seconds):
 
 
 def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
-                             strays=None, checkout=None, pause=None, scope=None):
+                             strays=None, checkout=None, pause=None, scope=None,
+                             require_scope=False):
     """Remove the compose project(s) exclusively owned by one workspace.
 
     Spec 090: ``scope`` (``{"containers": [...], "volumes": [...],
@@ -200,7 +201,10 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
     not in ``scope`` refuses the whole workspace
     (``unapproved_stack_member:<kind>:<id>``), so nothing outside the set is
     ever removed. Without ``scope`` the teardown removes what it finds, as
-    before.
+    before, unless ``require_scope`` is set (a keep-set request): then a
+    missing or malformed scope refuses the workspace before any engine call.
+    Every check, the scope's included, runs before the first stop or remove,
+    so a refusal leaves planned strays and project members untouched.
 
     Spec 080: ``strays`` (a list, possibly empty, of the plan's
     ``remove_containers``) and ``checkout`` (the planned path) switch on the
@@ -228,6 +232,17 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
               "networks_removed": [], "networks_kept": [], "failures": []}
 
     record = record or (lambda kind, locator, **extra: None)
+    allowed = None
+    if scope is not None or require_scope:
+        # Spec 090: validate the approved set before any engine call.
+        allowed = {}
+        for kind in ("containers", "volumes", "networks"):
+            values = scope.get(kind) if isinstance(scope, dict) else None
+            if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+                result["ok"] = False
+                result["failures"].append("invalid_teardown_scope")
+                return result
+            allowed[kind] = set(values)
     if not isinstance(workspace, str) or "-workspace-" not in workspace:
         return result
 
@@ -377,6 +392,15 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
                 return "running"
             return "match"
 
+        stray_plan = (planned, matched, current)
+        ids = []
+
+    def remove_strays():
+        # Runs only after every check below passed: nothing is stopped or
+        # removed while a later check could still refuse the workspace.
+        if strays is None:
+            return None
+        planned, matched, current = stray_plan
         for identity in planned:
             if identity not in matched:
                 result["strays_removed"].append(identity)
@@ -418,7 +442,8 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
                 else:
                     return refuse("stray_rm_failed:" + identity)
             result["strays_removed"].append(identity)
-        ids = []
+        return None
+
     if ids:
         code, out, _err = run(["docker", "inspect", "--format",
                                '{{json .Config.Labels}}'] + ids, 60)
@@ -452,17 +477,9 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
             if owned(project) and project not in projects:
                 projects.append(project)
     result["projects"] = projects
-    if scope is not None:
+    if allowed is not None:
         # Spec 090: list every member with full identities and refuse before
         # any mutation when one was not in the reviewed set.
-        allowed = {}
-        for kind in ("containers", "volumes", "networks"):
-            values = scope.get(kind) if isinstance(scope, dict) else None
-            if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
-                result["ok"] = False
-                result["failures"].append("invalid_teardown_scope")
-                return result
-            allowed[kind] = set(values)
         for project in projects:
             label = "label=com.docker.compose.project=" + project
             for kind, argv in (
@@ -480,16 +497,25 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
                         result["failures"].append(
                             "unapproved_stack_member:" + kind[:-1] + ":" + member)
                         return result
+        if strays is not None:
+            # A planned stray is removed only when the approved set names it.
+            for identity in stray_plan[0]:
+                if identity not in allowed["containers"]:
+                    result["ok"] = False
+                    result["failures"].append("unapproved_stack_member:container:" + identity)
+                    return result
+    if remove_strays() is not None:
+        return result
     for project in projects:
         label = "label=com.docker.compose.project=" + project
-        members = lines(*run(["docker", "ps", "-aq"] + (["--no-trunc"] if scope is not None else [])
+        members = lines(*run(["docker", "ps", "-aq"] + (["--no-trunc"] if allowed is not None else [])
                              + ["--filter", label], 30)[:2])
         if members is None:
             result["ok"] = False
             result["failures"].append("list_containers_failed:" + project)
             continue
         for container in members:
-            if scope is not None and container not in allowed["containers"]:
+            if allowed is not None and container not in allowed["containers"]:
                 # Appeared after the check above: never removed unreviewed.
                 result["ok"] = False
                 result["failures"].append("unapproved_stack_member:container:" + container)
@@ -508,7 +534,7 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
             result["failures"].append("list_volumes_failed:" + project)
             volumes = []
         for volume in volumes:
-            if scope is not None and volume not in allowed["volumes"]:
+            if allowed is not None and volume not in allowed["volumes"]:
                 result["ok"] = False
                 result["failures"].append("unapproved_stack_member:volume:" + volume)
                 continue
@@ -528,14 +554,14 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
                 result["ok"] = False
                 result["failures"].append("volume_rm_failed")
         networks = lines(*run(["docker", "network", "ls", "-q"]
-                              + (["--no-trunc"] if scope is not None else [])
+                              + (["--no-trunc"] if allowed is not None else [])
                               + ["--filter", label], 30)[:2])
         if networks is None:
             result["ok"] = False
             result["failures"].append("list_networks_failed:" + project)
             networks = []
         for network in networks:
-            if scope is not None and network not in allowed["networks"]:
+            if allowed is not None and network not in allowed["networks"]:
                 result["ok"] = False
                 result["failures"].append("unapproved_stack_member:network:" + network)
                 continue

@@ -1651,10 +1651,13 @@ references with safe characters) are the other labelled images. After a confirme
 destroy, the target's lifetime record on the remote is released (forced, recorded as an
 override) while destroy still holds the target lease, so a new apply's claim on the same
 target can never be the record released; `host stack down` releases under the lease the
-same way. This machine's stack records for the target on that remote are removed (only
-the copy the remote record names, when it names one) with their `runtime/stacks/<slug>`
-directory, which stays while a record of the same slug on another remote still uses it;
-`forgotten` in the JSON output reports both. Destroy refuses while the state file of the target, or of
+same way. The release names the copy destroy read, and the remote store compares it
+under its lock: a record another copy claimed since is kept (`stack_copy_changed`).
+This machine's stack records for the target on that remote are removed (only the copy
+the remote record names, when it names one) with their `runtime/stacks/<slug>`
+directory, which stays while a record of the same slug on another remote still uses it.
+When the remote record cannot be read or released, no local record is removed
+(`lifetime_unverified`); `forgotten` in the JSON output reports both. Destroy refuses while the state file of the target, or of
 any target sharing its Compose name, cannot be read.
 
 Any failed step keeps the state entry, so the command can be re-run; Cloudflare
@@ -2148,8 +2151,10 @@ other environment of the project remains; the outcome's `source` says what happe
 Then the host's own stack record for the target (one a follow created on the host) and
 its `runtime/stacks/<slug>` are removed, unless a follow still names the stack. Only the
 record of the reaped copy goes (same project, environment, slug and copy id); a record of
-the same stack on another remote, or more than one match, is kept, and the slug
-directory stays while another record uses it. The
+the same stack on another remote, or more than one match, is kept, and so is a match made
+through a remote name this host itself registers (another machine, `other_remote`) or
+whose remote registry cannot be read (`remote_unverified`). The slug directory stays
+while another record uses it. The
 record becomes `reaped`; an interrupted pass leaves `reaping` and the next run finishes
 it. A target the pass skips (an unsupported front door, an apply in the last two hours,
 an invalid record) is listed under `skipped` and counted in the routine's run record as

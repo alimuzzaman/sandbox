@@ -706,7 +706,11 @@ class ReclaimService:
         before that candidate alone is submitted to the host, so every
         removal sees fresh evidence; it returns ``None`` to proceed or a skip
         reason. :class:`EvidenceLost` stops the run: nothing more is submitted
-        and the outcome is partial, never a removal failure.
+        and the outcome is partial, never a removal failure. A host answer
+        that does not account for exactly the submitted item (an error, an
+        exception, a missing or foreign outcome) stops the run the same way
+        (``evidence_lost: probe_indeterminate``): that item is recorded as
+        failed and every earlier outcome is kept.
         ``candidate_extra(item)`` adds keys to that item's host request (the
         exact teardown scope a workspace may remove). ``execution_purpose``
         must match the plan's own (see :meth:`plan`).
@@ -838,7 +842,10 @@ class ReclaimService:
                     if reason:
                         skip(item, reason)
                         continue
-                    response = submit([item], max(deadline - time.monotonic(), 1.0))
+                    try:
+                        response = submit([item], max(deadline - time.monotonic(), 1.0))
+                    except Exception:  # noqa: BLE001 -- an unknown answer stops the run
+                        response = None
                     if (isinstance(response, Mapping) and response.get("ok") is not True
                             and response.get("reason") == "host_reclaim_busy"):
                         if not submitted:
@@ -848,9 +855,24 @@ class ReclaimService:
                         evidence_lost = "host_reclaim_busy"
                         skip(item, "stopped_host_reclaim_busy")
                         continue
-                    if not isinstance(response, Mapping) or response.get("ok") is not True:
-                        merged = response
+                    if (isinstance(response, Mapping) and response.get("ok") is True
+                            and response.get("outcomes") == [] and response.get("budget_exhausted")):
+                        # The host's bound ran out before it reached this item.
+                        merged["budget_exhausted"] = True
                         break
+                    if (not isinstance(response, Mapping) or response.get("ok") is not True
+                            or not isinstance(response.get("outcomes"), list)
+                            or any(not isinstance(row, Mapping) or row.get("seq") != item.get("seq")
+                                   for row in response["outcomes"])
+                            or len(response["outcomes"]) != 1):
+                        # What happened to this item is unknown: record it as
+                        # failed, keep every earlier outcome and submit nothing
+                        # more; the run is partial, never a plain success.
+                        evidence_lost = "probe_indeterminate"
+                        prechecked.append(CleanupItemOutcome(
+                            str(item.get("locator") or "unknown"), "failed",
+                            "probe_response_indeterminate", 0, False, self.clock()))
+                        continue
                     submitted.append(item)
                     merged["manifest_path"] = response.get("manifest_path") or merged["manifest_path"]
                     merged["outcomes"].extend(response.get("outcomes") or ())
@@ -950,7 +972,8 @@ class ReclaimService:
         except ResourcePlanError:
             pass
         self._finish(stored.plan_id,
-                     "indeterminate" if indeterminate else "completed")
+                     "indeterminate" if indeterminate or evidence_lost == "probe_indeterminate"
+                     else "completed")
         payload = run.to_dict()
         payload.update({
             "tier": stored.scope,

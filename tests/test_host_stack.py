@@ -1393,7 +1393,8 @@ class StackCommandTests(unittest.TestCase):
             LifetimeRefusal("stack_record_unavailable", "unreachable")))
         with patch.object(host_stack, "_store", return_value=failing):
             out = host_stack.forget_destroyed_target(self.entry, "r", "nothing", "sandbox")
-        self.assertEqual(out, {"lifetime_record": "kept:stack_record_unavailable", "stacks": []})
+        # The store cannot even be listed: nothing is released or forgotten.
+        self.assertEqual(out, {"lifetime_record": "kept:lifetime_lookup_failed", "stacks": []})
 
     def test_forget_stack_keeps_a_slug_directory_another_remote_uses(self):
         directory = stack_registry.stack_dir("demo")
@@ -1429,6 +1430,49 @@ class StackCommandTests(unittest.TestCase):
                          [{"slug": "demo", "status": "removed"},
                           {"slug": "demo2", "status": "kept", "reason": "other_copy"}])
         self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo2"])
+
+    def test_a_failed_lifetime_lookup_forgets_no_copy(self):
+        # Round-2 finding 6: an unreadable remote record never widens the
+        # forget to every local record of the target.
+        released = []
+        failing = SimpleNamespace(
+            list=lambda: (_ for _ in ()).throw(lifetime_client.LifetimeRefusal(
+                "stack_record_unavailable", "unreachable")),
+            call=lambda *a, **k: released.append(k) or {"released": True})
+        with stack_registry.locked() as registry:
+            for slug, copy in (("demo", "0000000a"), ("demo2", "0000000b")):
+                registry.put({"remote": "r", "slug": slug, "project": "xspeed-hub-demo",
+                              "environment": "sandbox", "worktrees": [], "copy_id": copy})
+        with patch.object(host_stack, "_store", return_value=failing):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo", "sandbox")
+        self.assertEqual(out["lifetime_record"], "kept:stack_record_unavailable")
+        self.assertEqual(sorted(out["stacks"], key=lambda row: row["slug"]),
+                         [{"slug": "demo", "status": "kept", "reason": "lifetime_unverified"},
+                          {"slug": "demo2", "status": "kept", "reason": "lifetime_unverified"}])
+        self.assertEqual(released, [])
+        self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo", "r/demo2"])
+
+    def test_the_release_names_the_copy_it_read_and_a_changed_copy_keeps_everything(self):
+        compose_project = hoststore.compose_project_for("xspeed-hub-demo", "sandbox")
+        calls = []
+
+        def call(op, **fields):
+            calls.append((op, fields))
+            raise lifetime_client.LifetimeRefusal(hoststore.COPY_CHANGED, "another copy")
+
+        store = SimpleNamespace(
+            list=lambda: {"records": [{"compose_project": compose_project, "copy_id": "0000000a"}]},
+            call=call)
+        with stack_registry.locked() as registry:
+            registry.put({"remote": "r", "slug": "demo", "project": "xspeed-hub-demo",
+                          "environment": "sandbox", "worktrees": [], "copy_id": "0000000a"})
+        with patch.object(host_stack, "_store", return_value=store):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo", "sandbox")
+        self.assertEqual(calls, [("release", {"compose_project": compose_project, "force_owner": True,
+                                              "expect_copy_id": "0000000a"})])
+        self.assertEqual(out["lifetime_record"], "kept:" + hoststore.COPY_CHANGED)
+        self.assertEqual(out["stacks"], [{"slug": "demo", "status": "kept", "reason": "lifetime_unverified"}])
+        self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo"])
 
     def test_list_and_down(self):
         self.enterContext(patch.object(host_stack, "job_view", return_value={"lifecycle": "succeeded"}))

@@ -18,7 +18,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import stat
 import time
 from typing import Any
 
@@ -219,33 +218,133 @@ class Revalidator:
         return None
 
 
-class _CrossesMount(OSError):
-    pass
+class _StopAfterItem(EvidenceLost):
+    """Evidence lost while removing one item: record ``status``/``reason`` and stop."""
+
+    def __init__(self, evidence: str, status: str, reason: str) -> None:
+        super().__init__(evidence)
+        self.status = status
+        self.reason = reason
 
 
-def _remove_tree_one_filesystem(root: Path) -> None:
-    """Remove a directory tree without following links or entering another device.
+def remove_tree_nofollow(path, mounts):
+    """Remove ``path`` without following a link, leaving its device or entering a mount.
 
-    The mount table was checked under the source lock; this refuses a mount
-    that appeared since (a different device) rather than emptying it.
+    Stdlib only, imports inside: the privileged retry runs this same source
+    with ``python3 -I`` (see :func:`_privileged_remover`). Every directory is
+    reached by ``openat`` with ``O_NOFOLLOW`` from ``/`` along the canonical
+    ``path``, so a directory swapped for a symlink fails the open instead of
+    being followed. ``mounts`` lists the host's mount points (``None`` reads
+    ``/proc/self/mountinfo``). Before entering a directory its path must not
+    be a mount point, its device must be the root's, and its ``(st_dev,
+    st_ino)`` must not be any mount point's (a same-filesystem bind mount
+    of it elsewhere). Returns None once removed, ``"mount"`` on a mount
+    crossing (nothing more is removed), ``"mount_table"`` when ``mounts`` is
+    None and the table cannot be read; raises OSError otherwise.
     """
-    device = root.lstat().st_dev
+    import os
+    import stat
 
-    def empty(directory: str) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    target = os.path.normpath(str(path))
+    parts = [part for part in target.split("/") if part]
+    if not target.startswith("/") or not parts:
+        raise OSError("refusing an unsafe path")
+    if mounts is None:
+        mounts = []
+        try:
+            with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="surrogateescape") as table:
+                for line in table:
+                    fields = line.split(" ")
+                    if len(fields) < 5:
+                        return "mount_table"
+                    point, index = fields[4], 0
+                    decoded = ""
+                    while index < len(point):
+                        chunk = point[index:index + 4]
+                        if len(chunk) == 4 and chunk[0] == "\\" and chunk[1:].isdigit():
+                            decoded += chr(int(chunk[1:], 8))
+                            index += 4
+                        else:
+                            decoded += point[index]
+                            index += 1
+                    mounts.append(decoded)
+        except OSError:
+            return "mount_table"
+        if not mounts:
+            return "mount_table"
+    points = {os.path.normpath(str(mount)) for mount in mounts}
+    prefix = target.rstrip("/") + "/"
+    if any(point == target or point.startswith(prefix) for point in points):
+        return "mount"
+    identities = set()
+    for point in points:
+        if point in ("/proc", "/sys") or point.startswith(("/proc/", "/sys/")):
+            continue
+        try:
+            info = os.stat(point)
+        except OSError:
+            continue
+        identities.add((info.st_dev, info.st_ino))
+
+    def empty(directory, where, device):
         with os.scandir(directory) as entries:
-            children = list(entries)
-        for entry in children:
-            info = entry.stat(follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode):
-                if info.st_dev != device:
-                    raise _CrossesMount(entry.path)
-                empty(entry.path)
-                os.rmdir(entry.path)
-            else:
-                os.unlink(entry.path)
+            names = [entry.name for entry in entries]
+        for name in names:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                os.unlink(name, dir_fd=directory)
+                continue
+            child_path = where + "/" + name
+            if (child_path in points or info.st_dev != device
+                    or (info.st_dev, info.st_ino) in identities):
+                return "mount"
+            child = os.open(name, flags, dir_fd=directory)
+            try:
+                opened = os.fstat(child)
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise OSError("directory replaced during removal: " + child_path)
+                crossing = empty(child, child_path, device)
+            finally:
+                os.close(child)
+            if crossing:
+                return crossing
+            os.rmdir(name, dir_fd=directory)
+        return None
 
-    empty(str(root))
-    os.rmdir(root)
+    parent = os.open("/", flags)
+    try:
+        for part in parts[:-1]:
+            following = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = following
+        leaf = os.open(parts[-1], flags, dir_fd=parent)
+        try:
+            info = os.fstat(leaf)
+            if (info.st_dev, info.st_ino) in identities:
+                return "mount"
+            crossing = empty(leaf, target, info.st_dev)
+        finally:
+            os.close(leaf)
+        if crossing:
+            return crossing
+        os.rmdir(parts[-1], dir_fd=parent)
+    finally:
+        os.close(parent)
+    return None
+
+
+def _privileged_remover() -> str:
+    import inspect
+
+    return inspect.getsource(remove_tree_nofollow) + (
+        "\nimport sys\n"
+        "try:\n"
+        "    verdict = remove_tree_nofollow(sys.argv[1], None)\n"
+        "except OSError:\n"
+        "    sys.exit(1)\n"
+        "sys.exit({None: 0, 'mount': 3, 'mount_table': 4}.get(verdict, 1))\n"
+    )
 
 
 def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Path | None,
@@ -256,7 +355,12 @@ def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Pa
     ``hosts`` or leaf, canonical path directly under ``deploy-src/hosts``,
     nothing mounted at or below it) and ``recheck`` repeats every reference
     check (records, leases, containers, processes, pins) before anything is
-    removed. :class:`EvidenceLost` from ``recheck`` propagates.
+    removed. :class:`EvidenceLost` from ``recheck`` propagates, and so does
+    an unreadable mount table (``mount_table``): it stops the run instead of
+    skipping only this item. Removal walks the canonical path by descriptor
+    without following links (:func:`remove_tree_nofollow`); a permission
+    failure is retried once through ``sudo -n`` with that same walk, never
+    a recursive ``rm``.
     """
     if sandbox_home is None:
         return "skipped", "unsupported_resource_kind"
@@ -289,26 +393,34 @@ def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Pa
         if unsafe:
             return ("already_absent", "already_absent") if unsafe == "already_absent" \
                 else ("skipped", unsafe)
-        mounted = ev.mounted_within(run, path)
-        if mounted is None:
-            return "skipped", "mount_table_unreadable"
-        if mounted:
+        mounts = ev.mount_targets(run)
+        if mounts is None:
+            raise EvidenceLost("mount_table")
+        if ev.mounted_within(run, path, mounts=mounts):
             return "skipped", "mount"
         if recheck is not None:
             reason = recheck(item)
             if reason:
                 return ("already_absent", "already_absent") if reason == "already_absent" \
                     else ("skipped", reason)
+        canonical = os.path.realpath(path)
         try:
-            _remove_tree_one_filesystem(path)
-        except _CrossesMount:
-            return "failed", "mount_inside_source"
+            verdict = remove_tree_nofollow(canonical, mounts)
+        except PermissionError:
+            # Container-written files are root-owned: one non-interactive
+            # retry with the same no-follow, one-device walk.
+            code, _out, _err = run(["sudo", "-n", "python3", "-I", "-c", _privileged_remover(),
+                                    canonical], 300)
+            verdict = {0: None, 3: "mount", 4: "mount_table"}.get(code, "failed")
         except OSError:
-            # Container-written files are root-owned; one non-interactive retry
-            # that stays on this filesystem, like `host destroy`'s.
-            run(["sudo", "-n", "rm", "-rf", "--one-file-system", "--", str(path)], 300)
-        return ("failed", "partial_removal_detected") if (path.exists() or path.is_symlink()) \
-            else ("removed", "removed")
+            verdict = "failed"
+        if verdict == "mount":
+            return "failed", "mount_inside_source"
+        gone = not (path.exists() or path.is_symlink())
+        if verdict == "mount_table":
+            raise _StopAfterItem("mount_table", "removed" if gone else "failed",
+                                 "removed" if gone else "partial_removal_detected")
+        return ("removed", "removed") if gone else ("failed", "partial_removal_detected")
     finally:
         os.close(descriptor)
 
@@ -366,6 +478,16 @@ def apply_items(items: Iterable[KeepSetItem], *, run_id: str, manifest: Path,
         if item.kind not in APPLY_KINDS or item.decision != "remove":
             continue
         seq = SEQ_BASE + index
+        record = {"schema": 1, "run_id": run_id, "seq": seq, "path": item.locator,
+                  "kind": item.kind, "identity": item.identity, "at": _now_iso()}
+        if stopped is not None:
+            # Evidence was lost earlier in this run: every later item is kept.
+            reason = "stopped_" + stopped[:48]
+            manifest_append(manifest, {**record, "phase": "outcome", "status": "skipped",
+                                       "reason": reason, "bytes": 0, "verified_absent": False})
+            outcomes.append({"identity": item.identity, "status": "skipped", "reason": reason,
+                             "bytes": 0})
+            continue
         if time.monotonic() >= deadline:
             budget_exhausted = True
             break
@@ -373,9 +495,12 @@ def apply_items(items: Iterable[KeepSetItem], *, run_id: str, manifest: Path,
             reason = revalidate(item)
         except EvidenceLost as exc:
             stopped = str(exc) or "safety_evidence"
-            break
-        record = {"schema": 1, "run_id": run_id, "seq": seq, "path": item.locator,
-                  "kind": item.kind, "identity": item.identity, "at": _now_iso()}
+            reason = "stopped_" + stopped[:48]
+            manifest_append(manifest, {**record, "phase": "outcome", "status": "skipped",
+                                       "reason": reason, "bytes": 0, "verified_absent": False})
+            outcomes.append({"identity": item.identity, "status": "skipped", "reason": reason,
+                             "bytes": 0})
+            continue
         if reason:
             status = "already_absent" if reason == "already_absent" else "skipped"
             manifest_append(manifest, {**record, "phase": "outcome", "status": status,
@@ -392,16 +517,21 @@ def apply_items(items: Iterable[KeepSetItem], *, run_id: str, manifest: Path,
             status, why = _remove(item, run=run, policy=policy, sandbox_home=sandbox_home,
                                   recheck=revalidate)
         except EvidenceLost as exc:
-            # Evidence lost under the source lock: nothing was removed. Record
-            # the item as kept and stop; it is never a removal failure.
+            # Evidence lost under the source lock: record the item as kept
+            # (or as what the interrupted removal left) and stop; later items
+            # are kept as stopped_<evidence>, never removal failures.
             stopped = str(exc) or "safety_evidence"
-            manifest_append(manifest, {**record, "phase": "outcome", "status": "skipped",
-                                       "reason": "stopped_" + stopped[:48], "bytes": 0,
-                                       "size_state": item.size_state, "verified_absent": False,
+            status = getattr(exc, "status", "skipped")
+            why = getattr(exc, "reason", "stopped_" + stopped[:48])
+            removed_bytes = item.bytes if status == "removed" and isinstance(item.bytes, int) else 0
+            manifest_append(manifest, {**record, "phase": "outcome", "status": status,
+                                       "reason": why, "bytes": removed_bytes,
+                                       "size_state": item.size_state,
+                                       "verified_absent": status == "removed",
                                        "at": _now_iso()})
-            outcomes.append({"identity": item.identity, "status": "skipped",
-                             "reason": "stopped_" + stopped[:48], "bytes": 0})
-            break
+            outcomes.append({"identity": item.identity, "status": status, "reason": why,
+                             "bytes": removed_bytes, "size_state": item.size_state})
+            continue
         removed_bytes = item.bytes if status == "removed" and isinstance(item.bytes, int) else 0
         manifest_append(manifest, {**record, "phase": "outcome", "status": status, "reason": why,
                                    "bytes": removed_bytes if status == "removed" else 0,
@@ -413,4 +543,5 @@ def apply_items(items: Iterable[KeepSetItem], *, run_id: str, manifest: Path,
     return {"outcomes": outcomes, "stopped": stopped, "budget_exhausted": budget_exhausted}
 
 
-__all__ = ["APPLY_KINDS", "EvidenceLost", "Revalidator", "apply_items", "manifest_append"]
+__all__ = ["APPLY_KINDS", "EvidenceLost", "Revalidator", "apply_items", "manifest_append",
+           "remove_tree_nofollow"]

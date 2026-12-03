@@ -196,6 +196,22 @@ def _followed(remote: str | None, slug: str | None) -> bool:
     return False
 
 
+def _remote_is_this_host(remote: object) -> bool | None:
+    """Whether a stack record's remote name can be this host; None when unknown.
+
+    A name this host registers as one of its own remotes is another machine
+    (as for ``login-url --here``): its record belongs to a copy there.
+    """
+    if not isinstance(remote, str) or not remote:
+        return False
+    import sandbox.core._remote as remote_registry
+    try:
+        own = remote_registry.get_remote(remote, adopt_joined=False)
+    except Exception:  # noqa: BLE001 -- fail closed: an unreadable registry keeps the record
+        return None
+    return own is None
+
+
 def _host_stack_cleanup(home: Path, record: hs.TargetRecord, manifest: Manifest) -> list[dict]:
     """Remove this host's own stack record and ``runtime/stacks/<slug>`` for the target.
 
@@ -205,7 +221,9 @@ def _host_stack_cleanup(home: Path, record: hs.TargetRecord, manifest: Manifest)
     stack copy, and only the one local record of that copy (same project,
     environment, slug and copy id, whatever remote name it was made through)
     is forgotten; a record of the same stack on another remote is another
-    copy and stays, and more than one match keeps them all. A slug directory
+    copy and stays, and more than one match keeps them all. A match made
+    through a remote name this host itself registers (another machine), or
+    one whose remote cannot be checked, is kept too. A slug directory
     another record still uses stays too (:func:`host_stack.forget_stack`).
     """
     if not _host_local(home) or record.stack is None or not record.stack.copy_id:
@@ -223,6 +241,12 @@ def _host_stack_cleanup(home: Path, record: hs.TargetRecord, manifest: Manifest)
             if len(matches) > 1:
                 return [{"slug": item.get("slug"), "remote": item.get("remote"), "status": "kept",
                          "reason": "ambiguous_copy"} for item in matches]
+            for item in list(matches):
+                local = _remote_is_this_host(item.get("remote"))
+                if local is not True:
+                    rows.append({"slug": item.get("slug"), "remote": item.get("remote"), "status": "kept",
+                                 "reason": "other_remote" if local is False else "remote_unverified"})
+                    matches.remove(item)
             for item in matches:
                 slug, remote = item.get("slug"), item.get("remote")
                 if _followed(remote, slug):

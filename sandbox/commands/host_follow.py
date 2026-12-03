@@ -206,12 +206,43 @@ def _remove(args) -> dict:
             raise FollowError("follow_attempt_running",
                               f"follow {name} has attempt {attempt.get('id')} running; remove it afterwards")
         store.delete(name)
-        store.audit("remove", name, actor=_actor(context))
+        # The stack renders its own worktrees (runtime/stacks/<slug>), so the
+        # clones serve only this follow's polls and attempts.
+        work = store.remove_work(name)
+        store.audit("remove", name, actor=_actor(context), work_dir=work)
     with store.units_lock():
         timer = units.remove() if not store.names() else {"timer": units.TIMER, "removed": False}
+        keys = _remove_unused_keys(store, [repo["github"] for repo in record["repos"]])
     return {"ok": True, "action": "follow-remove", "name": name, "timer": timer,
-            "kept": ["deploy keys", "the follow's clones (the stack's worktrees point into them)",
-                     "the stack itself"]}
+            "work_dir": work, "deploy_keys_removed": keys,
+            "kept": ["deploy keys another follow uses", "the stack itself"]}
+
+
+def _remove_unused_keys(store: FollowStore, githubs: list[str]) -> list[str]:
+    """Delete the deploy keys of ``githubs`` no remaining follow uses (units lock held).
+
+    An unreadable follow keeps every key. The key added in GitHub stays there.
+    """
+    used = set()
+    try:
+        for other in store.names():
+            record = store.read(other)
+            used.update(str(repo.get("github") or "").lower() for repo in (record or {}).get("repos") or ())
+    except FollowError:
+        return []
+    removed = []
+    for github in dict.fromkeys(githubs):
+        if github.lower() in used:
+            continue
+        private = git.key_path(store.keys, github)
+        public = private.with_name(private.name + ".pub")
+        if private.is_symlink() or public.is_symlink():
+            continue
+        if private.exists() or public.exists():
+            private.unlink(missing_ok=True)
+            public.unlink(missing_ok=True)
+            removed.append(github)
+    return removed
 
 
 def _tick(args) -> dict:

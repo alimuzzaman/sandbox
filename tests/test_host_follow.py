@@ -247,8 +247,12 @@ class OwnerCommandTests(FollowCase):
         self.assert_no_private_material(json.dumps(payload), host_follow._render(payload))
         self.assertEqual(self.audit_events(), ["add", "key"])
 
-    def test_remove_refuses_a_running_attempt_then_keeps_keys_and_drops_the_last_timer(self):
+    def test_remove_refuses_a_running_attempt_then_drops_clones_unused_keys_and_the_last_timer(self):
         self.add()
+        clone = self.store.repo_dir("dev", "hub")
+        (clone / ".git" / "objects").mkdir(parents=True)
+        (clone / ".git" / "objects" / "pack").write_text("x")
+        (clone / ".git" / "objects" / "pack").chmod(0o444)
         with self.store.lock("dev"):
             record = self.store.read("dev")
             record["state"]["attempt"] = {"id": "1" * 16, "status": "running"}
@@ -261,11 +265,39 @@ class OwnerCommandTests(FollowCase):
             record = self.store.read("dev")
             record["state"]["attempt"]["status"] = "failed"
             self.store.write(record)
+        self.assertTrue(clone.exists())  # a refused remove keeps everything
         payload = host_follow._remove(owner_args("remove"))
         self.assertTrue(payload["timer"]["removed"])
         self.assertEqual(self.store.names(), [])
-        self.assertTrue(git.key_path(self.store.keys, "WPDevelopers/xspeed-hub").exists())
+        self.assertEqual(payload["work_dir"], "removed")
+        self.assertFalse(self.store.work_dir("dev").exists())
+        self.assertEqual(sorted(payload["deploy_keys_removed"]),
+                         ["WPDevelopers/xspeed-dev-setup", "WPDevelopers/xspeed-hub"])
+        for github in ("WPDevelopers/xspeed-hub", "WPDevelopers/xspeed-dev-setup"):
+            key = git.key_path(self.store.keys, github)
+            self.assertFalse(key.exists())
+            self.assertFalse(key.with_name(key.name + ".pub").exists())
         self.assertEqual(self.audit_events(), ["add", "remove"])
+
+    def test_remove_keeps_a_deploy_key_another_follow_still_uses(self):
+        self.add()
+        self.add(name="staging", follow_repo=["hub=WPDevelopers/xspeed-hub@staging"],
+                 stack_template="{repo:hub}/stack.yml", prepare=None)
+        payload = host_follow._remove(owner_args("remove"))
+        self.assertEqual(payload["deploy_keys_removed"], ["WPDevelopers/xspeed-dev-setup"])
+        self.assertTrue(git.key_path(self.store.keys, "WPDevelopers/xspeed-hub").exists())
+        self.assertFalse(git.key_path(self.store.keys, "WPDevelopers/xspeed-dev-setup").exists())
+
+    def test_remove_never_follows_a_symlinked_work_directory(self):
+        self.add()
+        outside = self.home / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("x")
+        self.store.work_dir("dev").parent.mkdir(parents=True, exist_ok=True)
+        self.store.work_dir("dev").symlink_to(outside)
+        payload = host_follow._remove(owner_args("remove"))
+        self.assertEqual(payload["work_dir"], "kept:unsafe_path")
+        self.assertTrue((outside / "keep.txt").exists())
 
     def test_remove_keeps_the_timer_while_another_follow_exists(self):
         self.add()
@@ -493,11 +525,16 @@ class TickTests(FollowCase):
             record = self.store.read("dev")
             record["state"]["stack_seen"] = True
             self.store.write(record)
+        clone = self.store.repo_dir("dev", "hub")
+        clone.mkdir(parents=True)
         row = self.tick()
         self.assertEqual((row["action"], row["reason"]), ("pause", "stack_removed"))
         self.assertTrue(self.state()["paused"])
         self.assertEqual(self.submitted, [])
         self.assertIn("auto_pause", self.audit_events())
+        # The stack is gone, so its follow's clones go too; a resume fetches them again.
+        self.assertEqual(row["work_dir"], "removed")
+        self.assertFalse(self.store.work_dir("dev").exists())
 
     def test_an_unknown_submission_is_replayed_with_the_identical_request_only(self):
         def unknown(argv):
@@ -552,10 +589,14 @@ class TickTests(FollowCase):
     def test_a_reaped_stack_pauses_its_follow_and_a_reaping_one_is_busy(self):
         self.stack = {"project": "p", "environment": "e"}
         self.lifetime_value = "reaping"
+        self.store.repo_dir("dev", "hub").mkdir(parents=True)
         row = self.tick()
         self.assertEqual((row["action"], row["reason"]), ("skip", "stack_reaping"))
+        self.assertTrue(self.store.work_dir("dev").exists())  # busy is not gone
         self.lifetime_value = "reaped"
         row = self.tick()
+        self.assertEqual(row["work_dir"], "removed")
+        self.assertFalse(self.store.work_dir("dev").exists())
         self.assertEqual((row["action"], row["reason"]), ("pause", "stack_reaped"))
         self.assertEqual((self.state()["paused"], self.state()["pause_reason"]), (True, "stack_reaped"))
         self.assertEqual(self.submitted, [])

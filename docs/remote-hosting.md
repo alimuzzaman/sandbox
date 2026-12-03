@@ -1618,9 +1618,10 @@ bind mount, or mount inside the source tree also keeps the source. JSON output r
 outcome in `deploy_source_cleanup`.
 
 It supports targets on the nginx front door; a Caddy target refuses with
-`front_door_capability_unavailable`. It removes the Compose stack's containers,
-volumes and networks, the images built for it (by its own `<project>-<service>`
-tags, never forced, so a shared image survives), the edge route and its
+`front_door_capability_unavailable` (the server reaper handles expired Caddy targets).
+It removes the Compose stack's containers with their anonymous volumes
+(`docker rm -f -v`), its volumes and networks, the images built for it (by its own
+`<project>-<service>` tags, never forced, so a shared image survives), the edge route and its
 certificates (including a Certbot lineage), the remote runtime
 directory (where generated passwords live), the Cloudflare DNS records Sandbox
 created (a record that existed before is restored to its captured value instead),
@@ -1631,14 +1632,22 @@ with `server_cli_owner_target_unavailable: owner source destination is unsafe`.
 Sandbox creates it under `umask 022`; a directory made earlier by an SSH login with
 umask 002 is `0775` and needs `chmod g-w` on that one directory. Containers, volumes and networks are selected by the Compose project label,
 never through `docker compose down`, so a Compose file elsewhere on the host cannot
-widen what is removed. Images are owned only when they carry the project label and a
-`<compose-name>-` tag. Other labelled images, including one named by `image:` in the
-Compose file, may be shared with a sibling target that sets `compose.build: false`, so
-destroy keeps them, lists them as `kept ... not proven ours`, and still reads
-`nothing to remove` when nothing else is left. Remove one by hand with a non-forced
-`docker rmi` once nothing needs it. Count fields in `--json`: `images` is owned tags;
-`retained_images`, `retained_untagged` and `retained_refs` (at most 20 references with
-safe characters) are what stays. Destroy refuses while the state file of the target, or of
+widen what is removed. Images are owned when they carry the project label and a
+`<compose-name>-` tag; those must go, or the teardown fails with state kept. Other
+images with the project label, such as one built under an explicit `image:` name
+(`xspeed-ocp/web`, `pr-hub-api`), go after the stack's containers when no remaining
+container uses them, with a non-forced `docker rmi`; one another container uses (a
+sibling target with `compose.build: false`) is kept and reported as shared, and a
+refused removal is reported, never an error. JSON output lists them in
+`named_images` (`removed`, `kept` with `shared|refused|unverified`). Untagged labelled
+images are kept. A target whose stack is otherwise gone still reads `nothing to remove`
+and keeps such images (`kept ... not proven ours`). Count fields in `--json`: `images`
+is owned tags; `retained_images`, `retained_untagged` and `retained_refs` (at most 20
+references with safe characters) are the other labelled images. After a confirmed
+destroy, the target's lifetime record on the remote is released (forced, recorded as an
+override) and this machine's stack records for the target are removed with their
+`runtime/stacks/<slug>` directory, as `host stack down` does; `forgotten` in the JSON
+output reports both. Destroy refuses while the state file of the target, or of
 any target sharing its Compose name, cannot be read.
 
 Any failed step keeps the state entry, so the command can be re-run; Cloudflare
@@ -1852,6 +1861,10 @@ into a deployed stack, pass `--target` or `--name` (see `sb host exec` below).
 ./sb host stack down --name pr-12 --remote myvps --confirm
 ```
 
+Tear a temporary stack down with `stack down --confirm` once its verification is
+done, unless someone asked to keep the preview live. A stack you leave behind
+expires after 3 days (the default TTL) and the server's cleanup reaps it then.
+
 `up` resolves `--ref` on this controller (default: the checkout's `HEAD`; a branch
 that exists only locally works, so does a commit or a remote-tracking branch) and
 reads the template as committed at that commit, never the working file. With
@@ -2049,7 +2062,7 @@ Every target has one lifetime:
 
 | Lifetime | For | Reaped |
 |---|---|---|
-| `temporary` | default for every stack (a PR or feature ref, or a personal copy of the dev branch) | once its TTL passes (default 14 days) or its commit is merged into the repo's dev branch |
+| `temporary` | default for every stack (a PR or feature ref, or a personal copy of the dev branch) | once its TTL passes (default 3 days) or its commit is merged into the repo's dev branch |
 | `hosted` | the one canonical stack of a repo's dev branch on a remote, set with `--lifetime hosted` | never |
 | `permanent` | apps that are not tied to a PR (Agent Notes, mockups) | never |
 
@@ -2061,7 +2074,9 @@ Record fields (flat, `schema_version` 1, agreed with the panel): `created_at`,
 listed). A classified target has null stack fields, `commit`/`repo` when known, and
 `classified_by`/`classified_at`. `sb host stack list --remote R --json` returns the
 same fields per row. Records are written to a temp file, flushed and renamed; a
-malformed one reads as unclassified.
+malformed one reads as unclassified. The default TTL applies when a record is first
+claimed: a stack claimed before the default changed from 14 to 3 days keeps its stored
+`expires_at` until `stack ttl` renews it.
 
 **No record is not a delete signal.** A target with no record, or an unreadable or
 invalid one, is protected and listed as unclassified until someone classifies it.
@@ -2069,7 +2084,7 @@ Replacing or clearing an invalid record needs `--force-owner`; the bad file is
 renamed to `<compose_project>.json.invalid-<epoch>` and kept, never overwritten.
 
 ```bash
-./sb host stack up --template T --remote R --confirm                # generated name, temporary, 14d
+./sb host stack up --template T --remote R --confirm                # generated name, temporary, 3d
 ./sb host stack up --template T --name dev --ref dev --lifetime hosted --remote R --confirm
 ./sb host stack up --template T --name pr-12 --ref stack/pr-12 --ttl 3d --remote R --confirm
 ./sb host stack ttl  --name pr-12 --remote R --ttl 14d --confirm      # expiry = now + 14d
@@ -2117,11 +2132,21 @@ that is expired or merged, and not claimed in the last two hours, the pass re-re
 record under its lock, marks it `reaping`, lists the target's containers, volumes,
 networks, own image tags, route file, certificates and runtime directory, writes one
 intent line per item to `runtime/resources/deletions/hosted-<run>.jsonl`, then removes
-the route through the nginx transaction, the certificates, and the stack with `host
-destroy`'s own command; the source directory goes only once no environment of the
-project remains. The record becomes `reaped`; an interrupted pass leaves `reaping` and
-the next run finishes it. Only the nginx front door is supported (a Caddy target is
-skipped). Shared wildcard coverage and the fallback route are never touched.
+the route (the nginx transaction; on a Caddy target the route file, then `caddy
+validate` and a reload when Caddy is running), the certificates, and the stack with
+`host destroy`'s own command, including its labelled images with other names when no
+container uses them. The source directory goes in the same command, with destroy's
+guards (source lock, mounts, sibling apply leases, containers using it), only once no
+other environment of the project remains; the outcome's `source` says what happened.
+Then the host's own stack record for the target (one a follow created on the host) and
+its `runtime/stacks/<slug>` are removed, unless a follow still names the stack. The
+record becomes `reaped`; an interrupted pass leaves `reaping` and the next run finishes
+it. A target the pass skips (an unsupported front door, an apply in the last two hours,
+an invalid record) is listed under `skipped` and counted in the routine's run record as
+`hosted_<reason>`. Shared wildcard coverage and the fallback route are never touched.
+A `reaped` record that left no DNS behind is pruned 7 days after its teardown finished
+(audit op `pruned`, manifest kind `lifetime_record`), unless a stack record on the host
+still names it.
 
 **After a reap.** The server cannot remove per-hostname DNS records or the
 controller's hosting state; the reaped record says `dns_left` when DNS may remain.
@@ -2271,8 +2296,11 @@ recorded) and `resume` re-enables them without retrying failed heads. `run-now` 
 one-shot retry, which also re-applies unchanged heads, and starts a poll at once; it is
 refused for a paused follow (`follow_paused`). `remove` is refused while an attempt runs
 (`follow_attempt_running`), deletes the declaration and, with the last follow, the
-timer, and keeps the stack, the keys and the clones (the stack's worktrees point into
-them). `status` shows the tracked branches, key fingerprints, applied and failed heads,
+timer, removes the follow's clones (`work/<name>`; the stack renders its own worktrees)
+and the deploy keys of its repositories that no remaining follow uses, and keeps the
+stack. The key added in GitHub stays there. A follow that pauses itself as
+`stack_removed` or `stack_reaped` also removes its clones; `resume` fetches them again.
+`status` shows the tracked branches, key fingerprints, applied and failed heads,
 the last attempt with its job ids, and the last poll's reason.
 
 **Files.** Under `$SANDBOX_HOME/runtime/hosting/follow/`: `follows/<name>.json`,

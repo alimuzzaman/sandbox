@@ -785,7 +785,9 @@ as unknown ownership. Any other invalid value refuses the run
 - **Keep-set**: kept regardless of age are items any container uses (running
   or stopped), registered hosted sites with their sources, configured images
   (read from their Compose files) and data volumes, active jobs, leases and
-  reservations, items a process has open or uses as its working directory,
+  reservations, items a process has open or uses as its working directory
+  (every user's processes, read through `sudo -n find /proc/<pid>/{cwd,fd}`
+  when permitted, otherwise only the Sandbox user's),
   items touched within the idle window, pinned items, co-tenant items, and
   checkouts whose Git state is uncommitted, unpushed or unverifiable.
 - **Git state**: `deploy-src` checkouts have no Git remote. Sandbox pushes a
@@ -805,7 +807,20 @@ as unknown ownership. Any other invalid value refuses the run
   released, finished-job and idle base checkouts) with their workspace volumes
   and stacks through the probe executor, expired runtime scratch, then on the
   host itself: idle orphan volumes, unused image tags (`docker image rm`, never
-  `-f`), build cache above the cap and idle `/tmp` children. The build cache
+  `-f`), build cache above the cap, idle `/tmp` children and orphan hosted
+  sources.
+- **Orphan hosted sources**: `deploy-src/hosts/<project>` is removed only when
+  nothing refers to the project: no `runtime/hosts/<project>`, no lifetime
+  record other than `reaped` (an invalid one keeps every project its name could
+  belong to), no stack record or host state entry on this host, no
+  `host-apply-<project>-*` lease, no lease on `hosts`, no container labelled
+  with the project or using a path inside it (working directory or bind
+  mount), no process holding it, no pin (`hosted_source:<path>`, the name or
+  the path) or co-tenant path, and nothing in it changed within the idle
+  window. The item is revalidated with fresh records and containers, then
+  removed under the project's source lock (`.sandbox/host-source-<project>.lock`,
+  the lock `host apply` takes), with one `sudo -n rm -rf --one-file-system`
+  retry for container-written files. The build cache
   ignores the idle window: `docker buildx prune -f --max-used-space <cap>`
   (falling back to `docker builder prune -f --keep-storage <cap>`) trims least
   recently used cache; cache a running build holds stays and counts toward
@@ -849,7 +864,8 @@ On the host, without the timer:
 `--routine-preview` plans and attributes exactly as a run would, removes
 nothing, and writes `cleanup-routine/previews/<plan_id>.json` with every
 removable item's identity (`worktree:<path>`, `container:<id>`,
-`volume:<name>`, `image:<repo:tag>`, `build_cache:trim`, `tmp:<path>`). With a
+`volume:<name>`, `image:<repo:tag>`, `build_cache:trim`, `tmp:<path>`,
+`hosted_source:<path>`). With a
 policy still in `legacy` mode it previews as `keep_set`; with no policy it
 refuses (`cleanup_policy_absent`). `--routine-apply-preview` removes only the
 identities listed in `--select-file` (a JSON list or one per line) from that

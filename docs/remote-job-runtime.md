@@ -561,10 +561,14 @@ Reconciliation verifies the recorded boot/PID/start identity. A missing or
 mismatched supervisor becomes `interrupted`, never `succeeded`, and its partial
 output remains available. Expired workspace and capacity leases are released;
 active jobs with a matching supervisor are left untouched.
-An accepted or queued job that never started within its deadline plus 24 hours
-becomes `interrupted` with `termination_reason=queue_expired`, so abandoned rows stop
-counting as active inventory. Active rows are scanned on their own, so an old row is
-reached even when the registry holds more jobs than one reconcile page.
+An unstarted CI job expires six hours after acceptance. Other accepted or
+queued jobs use their execution deadline plus a 24-hour grace period.
+Expiration records `interrupted` with `termination_reason=queue_expired`.
+`sb ci run` caps each execution timeout at six hours. A durable CI job's
+supervisor also counts queue time against the six-hour deadline. A matrix still
+listed as active after six hours is reconciled from its terminal children.
+An empty matrix is interrupted. A matrix with an active child keeps its
+status and ownership. Active rows are scanned separately from finished rows.
 
 ### A stuck remote source lock
 
@@ -714,7 +718,8 @@ behavior until the open remote and measured-reclamation gates in Spec 032 pass.
 `job-cleanup` is terminal-only and reports which logs/artifacts were removed.
 Cleanup failure (such as workspace release errors or release exceptions) reports
 `ok: false` truthfully, while valid policy retention (such as intentional workspace retention where the release result is `ok: true`) remains `ok: true` with cleanup state `retained`. Direct cleanup retires the CI materialization before removing any file, so a retirement failure raises fail-closed with nothing removed, while `retention_sweep` handles candidate retirement and cleanup failures at the per-row boundary to preserve an `ok: false` structured outcome without aborting the sweep page; a retirement or materialization-check failure removes nothing and reports `cleanup_state: retained` with `removed: []`. Any later failure (a workspace release, a file removal, a registry update, or a materialization check after files were removed) reports `ok: false` and `cleanup_state: retained`; `removed` then lists every kind whose removal started, including one a failure left partly removed. Both `job-cleanup` and `job-retention` print an `ok: false` envelope and still exit 0, so local callers must read `ok`; the remote control transport parses the envelope and raises on `ok: false`. For scheduled/maintenance cleanup, apply the configured age explicitly with
-`./sb job-retention --retention-days 7 --json`; it removes terminal output,
+`./sb job-retention --retention-days 7 --json`; CI uses a three-day maximum
+and respects shorter requested retention. Cleanup removes terminal output,
 metrics, declared artifacts, and retained CI rematerialization archives, then records
 `cleanup_state` in the registry. Removing a job's output also deletes its per-chunk
 `output` rows from the registry's `job_events` (they index only the removed files);
@@ -722,10 +727,11 @@ the newest event of the job stays, and every other event kind is kept. Without t
 the registry only grows: job evidence reads copy the whole database and its WAL into
 memory and refuse above 256 MiB (it was 32 MiB until a busy server's registry crossed
 it and every nested apply refused with `recovery_context_invalid`). The host also runs
-this sweep by default: each job that releases its slot on the host's own registry then
-looks at no more than 10 candidates and cleans those finished more than 7 days ago
-(the same rules and full cleanup as `job-retention`, the same bookmark; policy-retained
-CI rows are looked at again, so the scan budget keeps one release short), so a host nobody runs `job-retention` on still catches up. It also prunes, at most 10 at a
+this sweep by default after slot release and on the admission tick. Each
+pass examines at most 10 candidates, with a three-day age for CI and seven
+days for other jobs. The two paths share the `job-retention` bookmark and
+cleanup rules, including for policy-retained CI jobs. After each release the
+host also prunes, at most 10 at a
 time, the output rows of terminal jobs whose logs an earlier cleanup removed before this
 pruning existed. Freed pages are reused but the file does not shrink; reclaiming space
 needs a `VACUUM` while no job runs. Candidate selection reaches noncompleted terminal

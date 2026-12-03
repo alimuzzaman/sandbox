@@ -11,9 +11,10 @@ import sys
 import threading
 import time
 from contextlib import contextmanager, suppress
+from datetime import datetime
 from pathlib import Path
 
-from .models import Health, Lifecycle
+from .models import CI_MAX_AGE_SECONDS, Health, Lifecycle
 from .output import JobOutputStore, OutputError
 from .process import capture_process_identity
 from .registry import JobRepository
@@ -196,6 +197,17 @@ def run_descriptor(path: str | Path) -> int:
             supervisor_nonce_hash=descriptor["nonce_hash"])
         repository.transition(job_id, Lifecycle.RUNNING)
         output = JobOutputStore(storage, repository, job_id, secrets=descriptor.get("redaction_secrets", ()))
+        ci_deadline = None
+        if current["kind"] == "ci":
+            accepted = datetime.fromisoformat(current["accepted_at"].replace("Z", "+00:00"))
+            if accepted.tzinfo is None:
+                raise ValueError("CI acceptance time has no time zone")
+            remaining = accepted.timestamp() + CI_MAX_AGE_SECONDS - time.time()
+            if remaining <= 0:
+                repository.transition(job_id, Lifecycle.TIMED_OUT, termination_reason="deadline_exceeded")
+                return 124
+            ci_deadline = time.monotonic() + remaining
+            descriptor["deadline_seconds"] = min(int(descriptor["deadline_seconds"]), max(1, int(remaining)))
         parent_reason = _server_cli_parent_reason(descriptor, repository)
         if parent_reason is not None:
             repository.transition(job_id, Lifecycle.TIMED_OUT if parent_reason == 'parent_deadline_exceeded' else Lifecycle.CANCELLED,
@@ -254,6 +266,8 @@ def run_descriptor(path: str | Path) -> int:
         selector.register(command.stdout, selectors.EVENT_READ, "stdout")
         selector.register(command.stderr, selectors.EVENT_READ, "stderr")
         deadline = time.monotonic() + int(descriptor["deadline_seconds"])
+        if ci_deadline is not None:
+            deadline = min(deadline, ci_deadline)
         if original_remaining is not None:
             deadline = min(deadline, time.monotonic() + _server_cli_deadline_remaining(descriptor, current))
         next_metric = time.monotonic()

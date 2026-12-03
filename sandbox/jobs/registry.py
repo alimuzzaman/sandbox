@@ -852,6 +852,13 @@ class JobRepository:
             # Returning an existing receipt is not new admission. Fence only
             # new rows, atomically with the insertion and cancellation intent.
             if submission.parent_job_id:
+                parent = connection.execute(
+                    "SELECT kind, termination_reason FROM jobs WHERE job_id=?",
+                    (submission.parent_job_id,),
+                ).fetchone()
+                if (parent and parent["kind"] == "matrix" and not submission.retry_of_job_id
+                        and parent["termination_reason"] in {"matrix_reconciled", "matrix_expired"}):
+                    raise JobTransitionConflict("matrix acceptance has expired")
                 from .server_cli_lineage import check_server_cli_lineage, MAX_ANCESTORS, ServerCliLineageError
                 ancestors = self._server_cli_ancestry(connection, submission.parent_job_id)
                 check_server_cli_lineage(ancestors)
@@ -1132,6 +1139,7 @@ class JobRepository:
         *,
         limit: int = 50,
         before_finished_at: str | None = None,
+        ci_before_finished_at: str | None = None,
         cursor_job_id: str | None = None,
         active_ci_workspace_ids: Any = None,
     ) -> list[dict[str, Any]]:
@@ -1145,7 +1153,10 @@ class JobRepository:
             "finished_at != ''",
             "(cleanup_state != 'completed' OR (kind = 'ci' AND workspace_authority_digest IS NOT NULL))",
         ]
-        if before_finished_at is not None:
+        if before_finished_at is not None and ci_before_finished_at is not None:
+            clauses.append("(finished_at <= ? OR (kind = 'ci' AND finished_at <= ?))")
+            values.extend((before_finished_at, ci_before_finished_at))
+        elif before_finished_at is not None:
             clauses.append("finished_at <= ?")
             values.append(before_finished_at)
         if cursor_job_id is not None:
@@ -1188,6 +1199,8 @@ class JobRepository:
     def transition(self, job_id: str, target: Lifecycle | str, *,
                    expected_lifecycles: frozenset[str] | None = None,
                    unless_queue_reason: str | None = None,
+                   quiescent_matrix_members: frozenset[str] | None = None,
+                   require_unlaunched: bool = False,
                    **fields: Any) -> dict[str, Any]:
         """Move a job to ``target``.
 
@@ -1203,6 +1216,22 @@ class JobRepository:
         if set(fields) - allowed_fields:
             raise ValueError("unsupported job transition fields")
         with self.transaction(immediate=True) as connection:
+            if quiescent_matrix_members is not None:
+                members = connection.execute(
+                    "SELECT job_id FROM jobs WHERE parent_job_id=?", (job_id,),
+                ).fetchall()
+                active_descendant = connection.execute(
+                    """WITH RECURSIVE descendants(job_id) AS (
+                        SELECT job_id FROM jobs WHERE parent_job_id=?
+                        UNION
+                        SELECT j.job_id FROM jobs j JOIN descendants d ON j.parent_job_id=d.job_id
+                    )
+                    SELECT 1 FROM descendants d JOIN jobs j ON j.job_id=d.job_id
+                    WHERE j.lifecycle NOT IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+                    LIMIT 1""", (job_id,),
+                ).fetchone()
+                if active_descendant or {member[0] for member in members} != quiescent_matrix_members:
+                    raise JobTransitionConflict("matrix membership or lifecycle changed")
             if target in {Lifecycle.SUCCEEDED, Lifecycle.FAILED, Lifecycle.TIMED_OUT,
                           Lifecycle.CANCELLED, Lifecycle.INTERRUPTED} and connection.execute(
                     "SELECT 1 FROM job_events WHERE job_id=? AND kind='supervisor_stop_uncertain' LIMIT 1",
@@ -1214,6 +1243,15 @@ class JobRepository:
             if ((expected_lifecycles is not None and current[0] not in expected_lifecycles)
                     or (unless_queue_reason is not None and current[1] == unless_queue_reason)):
                 raise JobTransitionConflict(f"job {job_id!r} is now {current[0]}")
+            if require_unlaunched and (
+                    (current[1] or "").startswith("sync_generation")
+                    or connection.execute(
+                        "SELECT 1 FROM workspace_leases WHERE job_id=? UNION ALL "
+                        "SELECT 1 FROM host_capacity_leases WHERE job_id=? UNION ALL "
+                        "SELECT 1 FROM process_identities WHERE job_id=? LIMIT 1",
+                        (job_id, job_id, job_id),
+                    ).fetchone() is not None):
+                raise JobTransitionConflict("job has launch or admission evidence")
             validate_transition(current[0], target)
             now = _now()
             timing = {}

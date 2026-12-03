@@ -485,6 +485,8 @@ class DrainAfterReleaseTests(unittest.TestCase):
                                return_value=dependencies) as build:
             context.run_admission_tick()
         build.assert_called_once()
+        dependencies["job_service"].retention_sweep.assert_called_once_with(
+            retention_days=7, limit=10, max_scanned=10)
         dependencies["job_service"].repository.close.assert_called_once()
 
 

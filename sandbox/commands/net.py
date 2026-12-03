@@ -93,7 +93,7 @@ def cmd_server(cfg, args) -> None:
     #    unchanged.
     inst = resolve_instances(cfg)[name]
     compose("up", "-d", "--force-recreate", "--remove-orphans",
-            *_web_services(target), instance=name, check=False)
+            *_web_services(target, inst.get("object_cache")), instance=name, check=False)
 
     # 4. litespeed needs: literal DB creds in wp-config (lsphp doesn't inherit
     #    the container env that getenv_docker relies on, so env-based config

@@ -12,7 +12,7 @@ import datetime
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
 import time
@@ -200,29 +200,7 @@ class LocalDockerServerConfigGateway:
             native_ok = False
             if self.server_type == ServerType.NGINX:
                 # Write minimal synthetic nginx.conf
-                conf_text = (
-                    "events {}\n"
-                    "http {\n"
-                    "    server {\n"
-                    "        listen 80;\n"
-                    "        include /tmp/fragments.conf;\n"
-                    "    }\n"
-                    "}\n"
-                )
-                (temp_path / "nginx.conf").write_text(conf_text)
-                cmd = [
-                    "docker", "run", "--rm",
-                    "--entrypoint", "nginx",
-                    "--network", network_mode,
-                    "--read-only",
-                    "--tmpfs", "/tmp:size=16m,mode=1777",
-                    "--tmpfs", "/run:size=16m,mode=1777",
-                    "--tmpfs", "/var/cache/nginx:size=16m,mode=1777",
-                    "-v", f"{temp_path / 'nginx.conf'}:/etc/nginx/nginx.conf:ro",
-                    "-v", f"{temp_path / 'fragments.conf'}:/tmp/fragments.conf:ro",
-                    image_id,
-                    "-t", "-c", "/etc/nginx/nginx.conf",
-                ]
+                cmd = nginx_validation_command(temp_path, image_id, network_mode, frag_conf_bytes)
                 res = subprocess.run(cmd, capture_output=True, text=True)
                 native_ok = (res.returncode == 0)
             elif self.server_type == ServerType.LITESPEED:
@@ -339,6 +317,12 @@ class LocalDockerServerConfigGateway:
         """Reload the target web server process."""
         now = datetime.datetime.now(datetime.timezone.utc)
         if self.server_type == ServerType.NGINX:
+            result = subprocess.run(
+                ["docker", "exec", self.container_name, "nginx", "-t"],
+                capture_output=True, text=True,
+            )
+            if result.returncode != 0:
+                raise RuntimeError("nginx rejected the live configuration")
             cmd = ["docker", "exec", self.container_name, "nginx", "-s", "reload"]
         else:
             cmd = [
@@ -400,3 +384,64 @@ class LocalDockerServerConfigGateway:
             evidence_id=generation_id,
             observed_at=now,
         )
+
+
+def _validation_log_mounts(temp_path: Path, fragments_conf: bytes) -> list[str]:
+    """Give `nginx -t` a writable stand-in for the docroot uploads.
+
+    A plugin-rules fragment may log to an absolute path under the docroot's
+    uploads, and `nginx -t` opens every log. The live nginx mounts the real
+    uploads directory read-write for this; the validation container gets an
+    empty scratch tree with only the log directories, never the site's files.
+    """
+    from sandbox.server_config.policy import NGINX_UPLOADS_ROOT, access_log_paths
+
+    try:
+        text = fragments_conf.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    paths = access_log_paths(text)
+    if not paths:
+        return []
+    uploads = temp_path / "uploads"
+    uploads.mkdir(mode=0o777, exist_ok=True)
+    uploads.chmod(0o777)
+    for path in paths:
+        relative = PurePosixPath(path.removeprefix(NGINX_UPLOADS_ROOT)).parent
+        directory = uploads
+        for part in relative.parts:
+            directory = directory / part
+            directory.mkdir(mode=0o777, exist_ok=True)
+            directory.chmod(0o777)
+    return ["-v", f"{uploads}:{NGINX_UPLOADS_ROOT.rstrip('/')}"]
+
+
+def nginx_validation_command(
+    temp_path: Path, image_id: str, network_mode: str, fragments_conf: bytes,
+) -> list[str]:
+    """`nginx -t` of fragments.conf (already in temp_path) in a sealed container."""
+    conf_text = (
+        "events {}\n"
+        "http {\n"
+        "    server {\n"
+        "        listen 80;\n"
+        "        include /tmp/fragments.conf;\n"
+        "    }\n"
+        "}\n"
+    )
+    (temp_path / "nginx.conf").write_text(conf_text)
+    return [
+        "docker", "run", "--rm",
+        "--cpus", "2", "--memory", "3g",
+        "--entrypoint", "nginx",
+        "--network", network_mode,
+        "--read-only",
+        "--tmpfs", "/tmp:size=16m,mode=1777",
+        "--tmpfs", "/run:size=16m,mode=1777",
+        "--tmpfs", "/var/cache/nginx:size=16m,mode=1777",
+        "-v", f"{temp_path / 'nginx.conf'}:/etc/nginx/nginx.conf:ro",
+        "-v", f"{temp_path / 'fragments.conf'}:/tmp/fragments.conf:ro",
+        *_validation_log_mounts(temp_path, fragments_conf),
+        image_id,
+        "-t", "-c", "/etc/nginx/nginx.conf",
+    ]

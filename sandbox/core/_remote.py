@@ -122,6 +122,16 @@ class RemoteHomeResolutionTimeout(RuntimeError):
         )
 
 
+class SourceNotGitCheckout(RuntimeError):
+    """The project directory has no Git commit, so there is no source to push."""
+
+    error_code = "source_not_git_checkout"
+    public_message = (
+        "the project directory is not a Git checkout with a commit; remote jobs "
+        "push committed source. Run `git init` and commit, or use --local"
+    )
+
+
 class RemoteBranchDiverged(RuntimeError):
     """Safe, actionable failure when the managed remote branch moved ahead.
 
@@ -606,6 +616,11 @@ def deploy_exact_working_tree(
         **({'require_clean': False} if committed_only else {})) if source_ref is not None else None)
     diff_text, untracked = (capture_uncommitted(root) if resolved_source is None else ("", []))
     overlay = snapshot_dirty_overlay(root, diff_text, untracked)
+    # A detached HEAD (the normal PR-review checkout) is pushed to an
+    # immutable sandbox-source-<sha> ref; only a named branch is pushed by name.
+    # Resolved here, before the first remote operation, so a project without a
+    # commit is refused without touching the remote.
+    branch = current_branch(root, allow_detached=True) if resolved_source is None else None
     # Source and artifact limits are validated locally before admission. The
     # capacity probe remains the first remote operation and must precede
     # ensure_deploy_repo(), push, reset, upload, and workspace staging.
@@ -633,9 +648,6 @@ def deploy_exact_working_tree(
         if storage_floor is not None and storage_floor.get("ok") is not True:
             raise StorageFloorAdmissionError(storage_floor)
     target = ensure_deploy_repo(remote, root, home_timeout=push_timeout)
-    # A detached HEAD (the normal PR-review checkout) is pushed to an
-    # immutable sandbox-source-<sha> ref; only a named branch is pushed by name.
-    branch = current_branch(root, allow_detached=True) if resolved_source is None else None
     push_options = dict(source_ref=source_ref, resolved_sha=resolved_source,
                         source_root=source_root, push_timeout=push_timeout,
                         allow_detached=True)
@@ -2342,13 +2354,16 @@ def _set_remote_instance_url_legacy(remote: dict, target_path: str,
 def current_branch(project_root, *, allow_detached: bool = False) -> str | None:
     """The local project's current git branch name. Raises on a detached
     HEAD -- deploy needs a named branch to push to."""
-    res = subprocess.run(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-        cwd=str(project_root), env=git_environment(), capture_output=True, text=True, check=False,
-    )
-    branch = (res.stdout or "").strip()
-    if res.returncode != 0 or not branch:
-        raise RuntimeError(
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(project_root), env=git_environment(), capture_output=True, text=True, check=False,
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        res = None
+    branch = (res.stdout or "").strip() if res is not None else ""
+    if res is None or res.returncode != 0 or not branch:
+        raise SourceNotGitCheckout(
             f"{project_root} is not a git checkout with a commit -- remote "
             "deploys push committed source; run `git init` and commit, or use --local"
         )

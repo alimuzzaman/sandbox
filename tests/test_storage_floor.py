@@ -159,6 +159,7 @@ class WiringTest(unittest.TestCase):
                    "floor_bytes": 30 * GB, "estimate_source": "default"}
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(_remote, "capture_uncommitted", return_value=("", [])), \
+                mock.patch.object(_remote, "current_branch", return_value="main"), \
                 mock.patch.object(_remote, "snapshot_dirty_overlay", return_value={"digest": "d"}), \
                 mock.patch.object(_remote, "remote_network_capacity_admission",
                                   return_value={"ok": True}), \
@@ -176,6 +177,7 @@ class WiringTest(unittest.TestCase):
         from sandbox.core import _remote
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(_remote, "capture_uncommitted", return_value=("", [])), \
+                mock.patch.object(_remote, "current_branch", return_value="main"), \
                 mock.patch.object(_remote, "snapshot_dirty_overlay", return_value={"digest": "d"}), \
                 mock.patch.object(_remote, "remote_network_capacity_admission",
                                   return_value={"ok": True}), \

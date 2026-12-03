@@ -1129,8 +1129,11 @@ sb server config show page-cache --content
 sb server config show page-cache --output ./exported.conf
 
 # Revert a fragment safely
-sb server config revert page-cache
+sb server config revert --name page-cache
 ```
+
+On nginx, apply generated plugin rules with `--authority wordpress-plugin-rules-v1`.
+The operator grants that authority in the machine's `server_config.authorities`.
 
 ### Exact-content warning
 

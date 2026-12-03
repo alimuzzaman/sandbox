@@ -810,8 +810,12 @@ image tag at all:
 |---|---|---|
 | `apache` | `wordpress:php<php>` | `wp core download --version=<wp>` at install; unpinned uses the direct official latest archive |
 | `nginx` | `wordpress:php<php>-fpm` | `wp core download --version=<wp>` at install; unpinned uses the direct official latest archive |
-| `litespeed` | `litespeedtech/openlitespeed:1.8.2-lsphp<php_nodot>` | `wp core download --version=<wp>` at install; unpinned uses the direct official latest archive |
+| `litespeed` | `litespeedtech/openlitespeed:<release>-lsphp<php_nodot>` | `wp core download --version=<wp>` at install; unpinned uses the direct official latest archive |
 | `herd` | host PHP via `herd isolate php@<php>` (web) + `php<MM>` binary (CLI/phpunit) | host `wp core download --version=<wp>` at install; unpinned uses the direct official latest archive |
+
+OpenLiteSpeed uses release 1.8.1 for PHP 7.4 and 8.0, release 1.8.4 for PHP 8.4
+and 8.5, and release 1.8.2 by default, including PHP 8.3. The release must
+publish an image for the requested PHP version and host architecture.
 
 The WP version is deliberately kept OUT of the image tag (the @wordpress/env
 approach): a PHP-only base image plus an in-container core download avoids
@@ -1009,6 +1013,28 @@ non-destructive alternative to `recreate_instance` / `./sb instance delete` +
 tier is force-recreated against the new image, and a `wpVersion` change (or a
 REMOVED pin) lands because apply reconciles WordPress core itself. See
 **In-place reconcile (`sb apply`)** below.
+
+## Object-cache services (`objectCache`)
+
+```json
+{ "objectCache": { "redis": true, "memcached": true } }
+```
+
+Adds a `redis` (`redis:7.4-alpine`, 128 MB LRU, no persistence) and/or a
+`memcached` (`memcached:1.6-alpine`, 64 MB) service to the instance's Compose
+project. They are reachable from WordPress as `redis:6379` and
+`memcached:11211` and publish no host port. Each is capped at half a CPU.
+Point the plugin at them through `config`, for example
+`"config": {"WP_REDIS_HOST": "redis"}`. On an existing instance, run
+`./sb apply --project-dir <DIR>` to save the change, then
+`./sb up --project-dir <DIR>` to start the enabled services and remove disabled
+ones. A fresh Docker WordPress instance starts the enabled services on its
+first boot.
+
+The official WordPress images do not ship the `redis`, `memcached` or `relay`
+PHP extensions, and Sandbox builds extensions only from official packages, so
+a plugin that needs one of them (rather than a pure-PHP client) cannot use the
+service yet. See `docs/research/qa-testing-parity.md`.
 
 ## Network exposure (`exposeToNetwork`)
 
@@ -1784,7 +1810,7 @@ mounts, or shared host infrastructure.
   Lists active server configuration fragments and their metadata (name, authority, size, digest).
 - `sb server config show <NAME> [--content | --output <PATH>] [--json]`
   Shows fragment metadata. With `--content`, writes raw exact fragment bytes directly to stdout buffer (incompatible with `--json`). With `--output <PATH>`, exports raw bytes to an owner-only (0600) regular file with safe parent directory validation.
-- `sb server config revert <NAME> [--json]`
+- `sb server config revert --name <NAME> [--json]`
   Reverts and removes the named fragment, validates the remaining configuration, and reloads the server.
 
 ### Cache status header
@@ -1806,13 +1832,72 @@ header is set, new or changed fragments that use it are refused. Existing
 active fragments keep working. A malformed machine setting refuses server
 config commands with `server_config_policy_invalid`.
 
+### Plugin rules authority (nginx)
+
+`wordpress-cache-v1` admits only a small cache shape. A plugin's exact nginx
+output (xSpeed's unified block, for example) usually needs more: variables
+built from request headers, `if` tests on `$http_*` values, rewrite targets
+that contain variables, more than one response header, gzip settings and a hit
+log. `wordpress-plugin-rules-v1` admits that shape on nginx only, so the rules a
+plugin generates can be tested unchanged on a Sandbox WordPress stack.
+
+The operator grants it per machine in `$SANDBOX_HOME/sandbox.local.yml`;
+project configuration cannot grant it:
+
+```yaml
+server_config:
+  authorities: [wordpress-plugin-rules-v1]
+```
+
+Then apply the fragment with the authority named:
+
+```bash
+./sb server config apply --name xspeed --file xspeed-nginx.conf --authority wordpress-plugin-rules-v1
+```
+
+Without the grant the apply is refused with `authority_not_enabled`; on
+OpenLiteSpeed it is refused with `server_unsupported`. An unknown name in
+`server_config.authorities` refuses server config commands with
+`server_config_policy_invalid`. Removing the grant refuses new or changed
+fragments of that authority; active ones keep working until reverted.
+
+What the authority admits, all at server level or one block deep:
+
+- `set $name value;` and `if (<test>) { set ...; rewrite ...; break; }`. A test
+  is a variable, a comparison (`=`, `!=`, `~`, `~*`, `!~`, `!~*`) of a variable,
+  or a file test (`-f`, `-e`, `-d`, negated or not) on
+  `$document_root/wp-content/cache/...` or `.../wp-content/uploads/...`.
+- `rewrite <regex> <target> last|break;` with a target under
+  `/wp-content/cache/` or `/wp-content/uploads/` ending in `.html`, `.webp`,
+  or `.avif`. The path can contain variables. For image negotiation, nginx
+  can test for a WebP or AVIF sibling of the request URI and append that
+  suffix to a JPEG or PNG request.
+- An `internal` prefix location at `location ^~ /wp-content/cache/<directory>/` and
+  `location ~|~* \.(ext|ext)$` for file extensions other than PHP ones. Inside:
+  `internal`, `expires`, `etag`, `add_header` with a literal value (no
+  variables; `Set-Cookie`, `Location`, `Content-Type`, `X-Sandbox-*`,
+  `X-Forwarded-*` and credential-like names are refused) and
+  `access_log off` or `access_log /var/www/html/wp-content/uploads/<path>.log
+  [combined] [buffer=N] [flush=T]`. nginx blocks HTTP access to uploads
+  paths ending in `.log`.
+- The `gzip` directives at server level (they override the site's http-level
+  gzip).
+
+Proxying, `include`, `return`, `root`, `listen`, FastCGI, server-level
+`add_header`, URLs and the login, admin, REST and Sandbox paths stay refused.
+The nginx service mounts the docroot read-only with a writable
+`wp-content/uploads` mount for hit logs. Create the log's parent directory
+before applying the fragment. For an existing nginx instance, run
+`./sb apply --project-dir <DIR>` to reconcile the writable mount first.
+The isolated `nginx -t` check mounts an empty scratch tree for uploads.
+
 ### Bounds and input validation
 
 - **Size bounds**: 1 to 262,144 bytes (256 KB). Empty input and oversized files are refused.
 - **Naming**: 1 to 64 lowercase alphanumeric characters, dashes, and underscores (`^[a-z0-9-_]{1,64}$`).
 - **Forbidden directives**: Refuses global listener, SSL, upstream, resolver, module, and admin directives.
-- **Refusal codes**: An authority refusal names its reason (`authority_forbidden`, `authority_scope_forbidden`, `authority_path_forbidden`, `authority_directive_unknown`, `authority_syntax_invalid`, `authority_header_forbidden`, `server_unsupported`). `policy_rejected` is left for adapter checks such as duplicate locations or non-UTF-8 input. A refused `sb server config apply --json` sets `error_code` to that reason, plus a `hint` where one exists.
-- **Image negotiation is out of scope**: `wordpress-cache-v1` allows file tests and rewrite targets only under `wp-content/cache`. A WebP/AVIF `Accept` rewrite to `wp-content/uploads` siblings is refused with `authority_path_forbidden`. Serve those formats from the plugin, or propose a separate authority; the cache authority is not widened for it.
+- **Refusal codes**: An authority refusal names its reason (`authority_forbidden`, `authority_scope_forbidden`, `authority_path_forbidden`, `authority_directive_unknown`, `authority_syntax_invalid`, `authority_header_forbidden`, `authority_not_enabled`, `authority_unsupported`, `server_unsupported`). `policy_rejected` is left for adapter checks such as duplicate locations or non-UTF-8 input. A refused `sb server config apply --json` sets `error_code` to that reason, plus a `hint` where one exists.
+- **Image negotiation is outside the cache authority**: `wordpress-cache-v1` allows file tests and rewrite targets only under `wp-content/cache`. A WebP/AVIF `Accept` rewrite to `wp-content/uploads` siblings is refused with `authority_path_forbidden`. On nginx, `wordpress-plugin-rules-v1` admits it once the operator grants that authority; the cache authority is not widened for it.
 - **Secret detection**: Refuses payloads matching high-confidence credential or secret token patterns.
 - **Safe source checks**: Refuses device files (`/dev/null`, `/dev/zero`), FIFOs, symlinks, directories, and mid-read mutated files.
 

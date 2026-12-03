@@ -77,6 +77,48 @@ class TestRenderCompose(unittest.TestCase):
         self.assertIn("docker-entrypoint.sh php-fpm", out)  # FPM must repair permissions before serving
         self.assertIn("fpm-sandbox.conf:/usr/local/etc/php-fpm.d/zz-sandbox.conf:ro", out)
 
+    def test_apache_loads_the_modules_htaccess_rules_need(self):
+        command = yaml.safe_load(self._render("apache"))["services"]["wp"]["command"]
+        self.assertIn("a2enmod -q headers expires deflate brotli setenvif", command)
+        self.assertLess(command.index("a2enmod"), command.index("docker-entrypoint.sh apache2-foreground"))
+
+    def test_nginx_mounts_only_uploads_writable(self):
+        volumes = yaml.safe_load(self._render("nginx"))["services"]["nginx"]["volumes"]
+        docroot = [v for v in volumes if v.endswith(":/var/www/html:ro")]
+        uploads = [v for v in volumes if v.endswith(":/var/www/html/wp-content/uploads")]
+        self.assertEqual(len(docroot), 1)
+        self.assertEqual(len(uploads), 1)
+        self.assertTrue(uploads[0].startswith(docroot[0].split(":")[0] + "/wp-content/uploads:"))
+        self.assertEqual([v for v in volumes if ":/var/www/html" in v and not v.endswith(":ro")], uploads)
+
+    def test_object_cache_sidecars_are_internal_and_bounded(self):
+        for server in ("apache", "nginx", "litespeed"):
+            with self.subTest(server=server):
+                cfg = self._cfg(server)
+                self.assertNotIn("redis", yaml.safe_load(
+                    core.render_compose("ti", cfg, Path("/tmp/plugins-host")))["services"])
+                cfg["object_cache"] = ["redis", "memcached"]
+                self.assertEqual(core._web_services(server, cfg["object_cache"])[-2:],
+                                 ["redis", "memcached"])
+                services = yaml.safe_load(
+                    core.render_compose("ti", cfg, Path("/tmp/plugins-host")))["services"]
+                for name, image in (("redis", "redis:7.4-alpine"), ("memcached", "memcached:1.6-alpine")):
+                    self.assertEqual(services[name]["image"], image)
+                    self.assertNotIn("ports", services[name])
+                    self.assertIn("mem_limit", services[name])
+                    self.assertIn("cpus", services[name])
+
+    def test_object_cache_config_is_closed(self):
+        from sandbox.config.object_cache import ObjectCacheConfigError, normalize_object_cache
+
+        self.assertEqual(normalize_object_cache(None), ())
+        self.assertEqual(normalize_object_cache({"memcached": True, "redis": True}), ("redis", "memcached"))
+        self.assertEqual(normalize_object_cache({"redis": False}), ())
+        for bad in ([], {"relay": True}, {"redis": "yes"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ObjectCacheConfigError):
+                    normalize_object_cache(bad)
+
     def test_litespeed_compose(self):
         out = self._render("litespeed")
         self.assertIn("openlitespeed", out)

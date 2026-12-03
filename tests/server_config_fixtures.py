@@ -51,11 +51,12 @@ def fragment(
     name: str = "page-cache",
     server_type: ServerType = ServerType.NGINX,
     content: bytes | None = None,
+    authority: str = "wordpress-cache-v1",
 ) -> ServerConfigFragment:
     payload = content if content is not None else fixture_bytes(server_type.value, "valid")
     return ServerConfigFragment.create(
         name=name,
-        authority="wordpress-cache-v1",
+        authority=authority,
         server_type=server_type,
         content=payload,
         content_locator=(
@@ -63,7 +64,7 @@ def fragment(
         ),
         instance_incarnation_id=FIXED_INCARNATION,
         created_at=FIXED_NOW,
-        policy_revision=f"wordpress-cache-v1/{server_type.value}/1",
+        policy_revision=f"{authority}/{server_type.value}/1",
     )
 
 

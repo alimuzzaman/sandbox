@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import re
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .workspace_teardown import MAX_STRAYS_PER_CHECKOUT, owns_compose_project
 
@@ -487,6 +487,9 @@ class ReclaimCandidate:
     # Spec 080: owned strays the cleanup may stop and remove, each
     # ``{id, name, fingerprint, evidence}`` from ``assess_stray_container``.
     remove_containers: tuple[Mapping[str, Any], ...] = ()
+    # Spec 090: keep-set mode may plan an entry whose size was not measured in
+    # time; it is reported, never used as a reason to keep.
+    size_state: str = "measured"
 
     def identity(self) -> str:
         return self.kind + "-" + hashlib.sha256(
@@ -517,7 +520,30 @@ class ReclaimCandidate:
             "reason": self.reason,
             "stop_containers": list(self.stop_containers),
             "remove_containers": [dict(item) for item in self.remove_containers],
+            **({"size_state": self.size_state} if self.size_state != "measured" else {}),
         }
+
+
+@dataclass(frozen=True)
+class KeepSetContext:
+    """Spec 090: the keep-set a general pass honours (``None`` = legacy).
+
+    ``kept_names`` maps an entry or volume name to the keep reason computed
+    from host evidence before planning (pins, a process using it).  ``check``
+    is asked lazily, only for an entry that would otherwise be a candidate,
+    so expensive evidence (git state) is read for candidates alone; it gets
+    the entry and whether it is a finished-job workspace (FR-012) and returns
+    a keep reason or ``None``.
+    """
+
+    window_seconds: int = 24 * 3600
+    kept_names: Mapping[str, str] = field(default_factory=dict)
+    check: Callable[[Any, bool], str | None] | None = None
+    # Activity time per entry name that ignores Git metadata (a `git status`
+    # rewrites .git/index); the probe's own mtime still binds the plan.
+    activity_mtimes: Mapping[str, float] = field(default_factory=dict)
+    allow_unmeasured: bool = True
+    keep_container_bound: bool = True
 
 
 @dataclass(frozen=True)
@@ -606,6 +632,35 @@ def _entry_tier(entry: ClassifiedEntry) -> tuple[str, str] | None:
     return None
 
 
+def _keepset_entry_tier(entry: ClassifiedEntry,
+                       context: KeepSetContext) -> tuple[str | None, str]:
+    """Spec 090: ``(tier, reason)`` for a keep-set candidate, else ``(None, keep_reason)``.
+
+    Differences from :func:`_entry_tier`: the idle window comes from the host
+    policy; any container (running or stopped) keeps an entry unless it is a
+    finished-job workspace (FR-012); an idle base checkout is a safe candidate.
+    """
+    if entry.lifecycle_class in {"PROTECTED", "UNKNOWN"}:
+        return None, entry.reason
+    running = any(item.get("running") is True for item in entry.containers)
+    if entry.finished_job_idle and entry.in_use_reason in {
+            None, "recent_activity", "activity_unknown"}:
+        return "safe", "finished_job_idle"
+    if entry.lease.state == "released":
+        return ("all" if running else "safe"), "lease_released"
+    if entry.in_use:
+        return None, entry.in_use_reason or "in_use"
+    if entry.containers and context.keep_container_bound:
+        return None, "container_use"
+    if entry.lifecycle_class == "ORPHAN":
+        return "safe", "orphan_workspace"
+    if entry.lifecycle_class == "REGONLY" and entry.lease.state == "expired":
+        return "safe", "registry_only_expired"
+    if entry.lifecycle_class == "BASE" and entry.lease.state == "expired":
+        return "safe", "idle_base_checkout"
+    return None, "lease_active"
+
+
 def _bound_containers(entry: ClassifiedEntry) -> tuple[tuple[dict, ...], tuple[dict, ...], str | None]:
     """Spec 080: split a workspace's bound containers into owned strays and
     protected ones. Returns ``(remove_containers, protected, skip_reason)``.
@@ -653,21 +708,37 @@ def tier_candidates(
     *,
     now: float,
     hosted_sites: Iterable[str] = (),
+    keep_set: KeepSetContext | None = None,
 ) -> TierSelection:
     """Select the reviewed candidate set for one tier.
 
     Tiers are strictly nested: ``safe`` candidates are a subset of ``tmp``
     candidates, which are a subset of ``all``.
+
+    With ``keep_set`` (spec 090) the same selection honours the host keep-set:
+    see :class:`KeepSetContext`.  Without it the result is unchanged.
     """
     rank = tier_rank(tier)
     complete = _engine_complete(inventory)
     deployment_complete = _deployment_inventory_complete(inventory)
     entries = tuple(inventory.get("entries") or ())
+    probe_mtimes: dict[str, float | None] = {}
+    if keep_set is not None and keep_set.activity_mtimes and entries and isinstance(entries[0], Mapping):
+        adjusted = []
+        for item in entries:
+            name = str(item.get("name") or "")
+            if name in keep_set.activity_mtimes:
+                probe_mtimes[name] = _epoch(item.get("mtime"))
+                item = dict(item, mtime=keep_set.activity_mtimes[name])
+            adjusted.append(item)
+        entries = tuple(adjusted)
     if entries and isinstance(entries[0], Mapping):
         leases = inventory.get("leases") or {}
         entries = tuple(
             classify_entry(item, now=now, hosted_sites=hosted_sites,
-                           leases=leases, inventory_complete=complete)
+                           leases=leases, inventory_complete=complete,
+                           default_window_seconds=(
+                               keep_set.window_seconds if keep_set is not None else None))
             for item in entries
         )
     candidates: list[ReclaimCandidate] = []
@@ -676,12 +747,19 @@ def tier_candidates(
     present_names = {item.name for item in entries}
 
     for entry in sorted(entries, key=lambda item: item.name):
-        decision = _entry_tier(entry)
+        keep_reason = None
+        if keep_set is None:
+            decision = _entry_tier(entry)
+        else:
+            keep_tier, keep_reason = _keepset_entry_tier(entry, keep_set)
+            decision = None if keep_tier is None else (keep_tier, keep_reason)
+            if decision is not None:
+                keep_reason = None
         if decision is None:
             row = {
                 "kind": "worktree", "locator": entry.path,
                 "display_name": entry.name, "class": entry.lifecycle_class,
-                "reason": entry.in_use_reason or entry.reason,
+                "reason": keep_reason or entry.in_use_reason or entry.reason,
                 "bytes": entry.size_bytes,
             }
             binding = entry.retained_terminal_jobs
@@ -705,7 +783,18 @@ def tier_candidates(
                 "reason": f"requires_tier_{entry_tier}", "bytes": entry.size_bytes,
             })
             continue
-        if entry.size_bytes is None:
+        if keep_set is not None:
+            kept = keep_set.kept_names.get(entry.name)
+            if kept is None and keep_set.check is not None:
+                kept = keep_set.check(entry, reason == "finished_job_idle")
+            if kept:
+                skipped.append({
+                    "kind": "worktree", "locator": entry.path,
+                    "display_name": entry.name, "class": entry.lifecycle_class,
+                    "reason": str(kept), "bytes": entry.size_bytes,
+                })
+                continue
+        if entry.size_bytes is None and not (keep_set is not None and keep_set.allow_unmeasured):
             skipped.append({
                 "kind": "worktree", "locator": entry.path,
                 "display_name": entry.name, "class": entry.lifecycle_class,
@@ -726,7 +815,9 @@ def tier_candidates(
         reclaimable_names[entry.name] = entry_tier
         candidates.append(ReclaimCandidate(
             seq=0, kind="worktree", locator=entry.path, display_name=entry.name,
-            bytes=int(entry.size_bytes), mtime=entry.mtime,
+            bytes=int(entry.size_bytes or 0),
+            # The probe re-checks its own mtime before removal.
+            mtime=probe_mtimes.get(entry.name, entry.mtime),
             lifecycle_class=entry.lifecycle_class, tier=entry_tier,
             reason=reason,
             stop_containers=tuple(dict.fromkeys(
@@ -735,6 +826,7 @@ def tier_candidates(
                 if item.get("id") or item.get("name")
             )),
             remove_containers=remove_containers,
+            size_state="measured" if entry.size_bytes is not None else "unmeasured",
         ))
 
     for volume in sorted(inventory.get("volumes") or (),
@@ -764,6 +856,9 @@ def tier_candidates(
             volume, reclaimable_workspaces=reclaimable_names.keys(),
             present_workspaces=present_names,
         )
+        if keep_set is not None and decision.eligible and keep_set.kept_names.get(decision.name):
+            decision = replace(decision, eligible=False,
+                               reason=str(keep_set.kept_names[decision.name]))
         if not decision.eligible:
             skipped.append({
                 "kind": "volume", "locator": decision.name,
@@ -800,13 +895,30 @@ def tier_candidates(
                 "reason": "not_disposable_scratch", "bytes": size,
             })
             continue
-        if rank < tier_rank("tmp"):
+        scratch_tier = "tmp"
+        if keep_set is not None:
+            # Spec 090: an expired runtime artifact is a general-pass item.
+            kept = keep_set.kept_names.get(name)
+            mtime = _epoch(scratch.get("mtime"))
+            if not kept and (mtime is None or mtime > now):
+                kept = "activity_unknown" if mtime is None else "recent"
+            elif not kept and now - mtime < keep_set.window_seconds:
+                kept = "recent"
+            if kept:
+                skipped.append({
+                    "kind": "runtime", "locator": path, "display_name": name,
+                    "class": "SCRATCH", "reason": str(kept), "bytes": size,
+                })
+                continue
+            scratch_tier = "safe"
+        if tier_rank(scratch_tier) > rank:
             skipped.append({
                 "kind": "runtime", "locator": path, "display_name": name,
                 "class": "SCRATCH", "reason": "requires_tier_tmp", "bytes": size,
             })
             continue
-        if not isinstance(size, int) or isinstance(size, bool):
+        measured = isinstance(size, int) and not isinstance(size, bool)
+        if not measured and not (keep_set is not None and keep_set.allow_unmeasured):
             skipped.append({
                 "kind": "runtime", "locator": path, "display_name": name,
                 "class": "SCRATCH", "reason": "size_unmeasured", "bytes": None,
@@ -814,9 +926,10 @@ def tier_candidates(
             continue
         candidates.append(ReclaimCandidate(
             seq=0, kind="runtime", locator=path, display_name=name,
-            bytes=int(size), mtime=_epoch(scratch.get("mtime")),
-            lifecycle_class="SCRATCH", tier="tmp",
+            bytes=int(size) if measured else 0, mtime=_epoch(scratch.get("mtime")),
+            lifecycle_class="SCRATCH", tier=scratch_tier,
             reason="disposable_scratch",
+            size_state="measured" if measured else "unmeasured",
         ))
 
     ordered = tuple(
@@ -1112,7 +1225,7 @@ def build_report(
 __all__ = [
     "build_report",
     "ClassifiedEntry", "ClassifiedVolume", "LeaseState", "LIFECYCLE_CLASSES",
-    "PROTECTION_RULES", "ReclaimCandidate", "ReclaimPolicyError",
+    "KeepSetContext", "PROTECTION_RULES", "ReclaimCandidate", "ReclaimPolicyError",
     "SCRATCH_PATTERNS", "TIERS", "TierSelection", "WORKSPACE_MARKERS",
     "WORKSPACE_VOLUME_PATTERN", "DEFAULT_BASE_TTL_SECONDS",
     "DEFAULT_WORKSPACE_TTL_SECONDS", "classify_entry", "classify_volume",

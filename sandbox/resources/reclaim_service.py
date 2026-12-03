@@ -36,6 +36,10 @@ from .service import ResourceError, result
 _TERMINAL_ITEM_STATES = {"removed", "already_absent"}
 
 
+class EvidenceLost(RuntimeError):
+    """Safety evidence became unreadable during apply (spec 090 FR-009)."""
+
+
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -480,14 +484,40 @@ class ReclaimService:
 
     def _selection(self, tier: str, *, budget_seconds: float,
                    directory_cache: str | None, exclude_kinds=(),
-                   exclude_names=()) -> tuple:
+                   exclude_names=(), keep_set=None, only_locators=None,
+                   block_hook=None) -> tuple:
         block, capacity = self._evidence(
             budget_seconds=budget_seconds, directory_cache=directory_cache,
         )
+        if block_hook is not None:
+            # Spec 090: the keep-set routine reads the probe's evidence
+            # (completeness, hosted sites, entries) before selection, so its
+            # lazy checks see the same inventory the plan is made from.
+            keep_set = block_hook(block, capacity) or keep_set
         now = self.monotonic()
         selection = policy.tier_candidates(
             block, tier, now=now, hosted_sites=block.get("hosted_sites") or (),
+            **({"keep_set": keep_set} if keep_set is not None else {}),
         )
+        if only_locators is not None:
+            # Spec 090 FR-016: a one-time operation narrows the plan to the
+            # approved identities; it never adds anything.
+            approved = frozenset(only_locators)
+            selection = _replace(
+                selection,
+                candidates=tuple(
+                    _replace(item, seq=index + 1) for index, item in enumerate(
+                        item for item in selection.candidates if item.locator in approved)
+                ),
+                skipped=selection.skipped + tuple(
+                    {
+                        "kind": item.kind, "locator": item.locator,
+                        "display_name": item.display_name, "class": item.lifecycle_class,
+                        "reason": "not_approved", "bytes": item.bytes,
+                    }
+                    for item in selection.candidates if item.locator not in approved
+                ),
+            )
         def name_excluded(name: str) -> bool:
             return any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude_names)
 
@@ -534,7 +564,8 @@ class ReclaimService:
 
     def plan(self, tier: str, *, budget_seconds: float = 60,
              directory_cache: str | None = None, exclude_kinds=(),
-             exclude_names=()) -> dict:
+             exclude_names=(), keep_set=None, only_locators=None,
+             block_hook=None) -> dict:
         try:
             policy.tier_rank(tier)
         except policy.ReclaimPolicyError as exc:
@@ -544,7 +575,8 @@ class ReclaimService:
             selection, block, _capacity = self._selection(
                 tier, budget_seconds=budget_seconds,
                 directory_cache=directory_cache, exclude_kinds=exclude_kinds,
-                exclude_names=exclude_names,
+                exclude_names=exclude_names, keep_set=keep_set,
+                only_locators=only_locators, block_hook=block_hook,
             )
             target = self.target()
             evidence = {
@@ -588,6 +620,9 @@ class ReclaimService:
                 # container evidence whole. Unmeasured sizes only skip entries.
                 **evidence,
                 "requires_confirmation": True,
+                **({"keep_set": True, "index_available": block.get("index_available"),
+                    "inventory_reason": block.get("reason")}
+                   if keep_set is not None or block_hook is not None else {}),
             },
         )
 
@@ -615,7 +650,14 @@ class ReclaimService:
                 budget_seconds: float = 900,
                 directory_cache: str | None = None,
                 exclude_kinds=(), exclude_names=(),
-                run_id: str | None = None) -> dict:
+                run_id: str | None = None, revalidate=None) -> dict:
+        """Execute a plan.
+
+        ``revalidate`` (spec 090) is asked about every planned candidate just
+        before the host run; it returns ``None`` to proceed or a skip reason.
+        :class:`EvidenceLost` stops the run: nothing more is submitted and the
+        outcome is partial, never a removal failure.
+        """
         if not confirm:
             return result(
                 False, "cleanup", status="refused",
@@ -680,8 +722,35 @@ class ReclaimService:
         # A caller-supplied id lets the scheduled routine name its manifest
         # before the host run starts (spec 057).
         run_id = run_id or secrets.token_hex(16)
+        prechecked: list[CleanupItemOutcome] = []
+        evidence_lost = None
+        if revalidate is not None:
+            proceed = []
+            for item in candidates:
+                reason = None
+                if evidence_lost is None:
+                    try:
+                        reason = revalidate(item)
+                    except EvidenceLost as exc:
+                        evidence_lost = str(exc) or "safety_evidence_lost"
+                if evidence_lost is not None:
+                    reason = "stopped_" + evidence_lost
+                if reason:
+                    prechecked.append(CleanupItemOutcome(
+                        str(item.get("locator") or "unknown"), "skipped",
+                        str(reason)[:64], 0, True, self.clock()))
+                else:
+                    proceed.append(item)
+            planned_all, candidates = candidates, proceed
+        else:
+            planned_all = candidates
         try:
-            response = self.provider.reclaim(
+            # Spec 090: when revalidation kept every candidate there is
+            # nothing to submit, so the host run is not started at all.
+            response = {
+                "ok": True, "run_id": run_id, "manifest_path": None, "outcomes": [],
+                "budget_exhausted": False, "reconciled": {},
+            } if revalidate is not None and not candidates else self.provider.reclaim(
                 [
                     {
                         "seq": item.get("seq"),
@@ -740,7 +809,7 @@ class ReclaimService:
                 ),
             )
 
-        outcomes = []
+        outcomes = list(prechecked)
         by_seq = {item.get("seq"): item for item in candidates}
         reclaimed = 0
         indeterminate = bool(response.get("budget_exhausted"))
@@ -765,7 +834,7 @@ class ReclaimService:
             "indeterminate" if indeterminate
             else "partial" if any(
                 item.status not in _TERMINAL_ITEM_STATES for item in outcomes
-            ) or len(outcomes) < len(candidates)
+            ) or len(outcomes) < len(planned_all)
             else "completed"
         )
         run = CleanupRun(
@@ -796,9 +865,12 @@ class ReclaimService:
             "manifest_path": response.get("manifest_path"),
             "reconciled": response.get("reconciled"),
             "budget_exhausted": bool(response.get("budget_exhausted")),
-            "planned_candidates": len(candidates),
+            "planned_candidates": len(planned_all),
             "processed_candidates": len(outcomes),
         })
+        if revalidate is not None:
+            payload["revalidated_skips"] = len(prechecked)
+            payload["evidence_lost"] = evidence_lost
         return result(
             not indeterminate, "cleanup", status=run_status,
             target=stored.target, data=payload,

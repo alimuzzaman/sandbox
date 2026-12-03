@@ -83,6 +83,50 @@ def _image_tag_filter(name: str) -> tuple[str, str]:
     return tags, shlex.quote(f"^{re.escape(name)}-[^:]*:")
 
 
+# Only references made of these characters are acted on and reported.
+_SAFE_REF = shlex.quote("^[A-Za-z0-9._/:@-]+$")
+
+
+def _named_images_shell(own: str) -> str:
+    """Remove this project's explicitly named images (``image:`` plus ``build:``).
+
+    Runs after the stack's containers are gone, with ``$t`` holding every tag
+    labelled ``com.docker.compose.project=<this project>``. A tag outside the
+    ``<project>-<service>`` pattern is removed only when no remaining container
+    uses its image, and never forced: a refusal (another tag's child image, a
+    container created meanwhile) keeps it. Each tag is reported as
+    ``image_removed=<ref>`` or ``image_kept=<reason>:<ref>``; nothing here fails
+    the teardown.
+    """
+    return (
+        "ids=$(docker ps -aq) || exit 3; used=''; named_ok=1; "
+        "if [ -n \"$ids\" ]; then used=$(docker inspect --type container --format '{{.Image}}' $ids) "
+        "|| named_ok=0; fi; "
+        f"printf '%s\\n' \"$t\" | sort -u | grep -Ev {own} | grep -Fxv '<none>:<none>' "
+        f"| grep -E {_SAFE_REF} | while IFS= read -r ref; do "
+        "if [ \"$named_ok\" != 1 ]; then echo \"image_kept=unverified:$ref\"; continue; fi; "
+        "id=$(docker image inspect --format '{{.Id}}' \"$ref\" 2>/dev/null) || id=''; "
+        "if [ -z \"$id\" ]; then echo \"image_kept=unverified:$ref\"; continue; fi; "
+        "if printf '%s\\n' \"$used\" | grep -Fxq -- \"$id\"; then echo \"image_kept=shared:$ref\"; continue; fi; "
+        "if docker rmi \"$ref\" >/dev/null 2>&1; then echo \"image_removed=$ref\"; "
+        "else echo \"image_kept=refused:$ref\"; fi; done; "
+    )
+
+
+def parse_named_images(lines) -> dict:
+    """``{"removed": [...], "kept": [{"ref", "reason"}]}`` from teardown output."""
+    removed, kept = [], []
+    for line in lines or ():
+        line = line.strip()
+        if line.startswith("image_removed="):
+            removed.append(line.removeprefix("image_removed="))
+        elif line.startswith("image_kept="):
+            reason, _sep, ref = line.removeprefix("image_kept=").partition(":")
+            if ref:
+                kept.append({"ref": ref, "reason": reason})
+    return {"removed": removed[:50], "kept": kept[:50]}
+
+
 def _probe_command(name: str, paths: dict, route: str, certs: list[str]) -> str:
     tags, own = _image_tag_filter(name)
     label = shlex.quote(f"label=com.docker.compose.project={name}")
@@ -325,7 +369,10 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
 
     Images are removed by this project's own tags (``<project>-<service>``) and
     never forced: another tag keeps a shared image, and an image a remaining
-    container still uses makes the command fail with state kept. Everything is
+    container still uses makes the command fail with state kept. Labelled images
+    with other names (an explicit ``image:`` next to ``build:``) follow, each
+    only when no container uses it (:func:`_named_images_shell`). Containers go
+    with ``-v``, so their anonymous volumes go too. Everything is
     selected by the project label, never through ``docker compose down``, which
     would read whatever Compose file sits in the login directory and could
     remove an explicitly named volume belonging to something else.
@@ -387,12 +434,13 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
     return (
         "set -u; docker info >/dev/null 2>&1 || exit 3; "
         f"docker ps -aq --filter {side} | xargs -r docker rm -f -v >/dev/null || exit 4; "
-        f"docker ps -aq --filter {label} | xargs -r docker rm -f >/dev/null || exit 4; "
+        f"docker ps -aq --filter {label} | xargs -r docker rm -f -v >/dev/null || exit 4; "
         f"docker network ls -q --filter {side_net} | xargs -r docker network rm >/dev/null || exit 4; "
         f"docker volume ls -q --filter {label} | xargs -r docker volume rm >/dev/null || exit 4; "
         f"docker network ls -q --filter {label} | xargs -r docker network rm >/dev/null || exit 4; "
         f"t=$({tags}) || exit 3; "
         f"printf '%s\\n' \"$t\" | grep -E {own} | xargs -r docker rmi >/dev/null || exit 5; "
+        f"{_named_images_shell(own)}"
         f"rm -rf {quoted} || exit 6; "
         f"rmdir {shlex.quote(paths['project_runtime'])} 2>/dev/null || true; "
         f"for path in {quoted}; do [ ! -e \"$path\" ] || exit 6; done; "
@@ -458,6 +506,23 @@ def edge_cleanup_command(name: str, front_door: str) -> str:
         command += ("; $SUDO flock -w 60 /run/lock/sandbox-edge-nginx.lock "
                     "sh -c 'nginx -t >/dev/null 2>&1 && systemctl reload nginx' || exit 1")
     return command
+
+
+def caddy_route_cleanup_command(name: str) -> str:
+    """Shell that removes a Caddy target's route file and reloads a running Caddy.
+
+    The reload runs whenever Caddy is active, also when the file is already gone,
+    so a retry after an interrupted removal still makes the loaded config match
+    disk. A host where Caddy is not installed or not running has nothing serving
+    the route, so the file removal alone is enough.
+    """
+    route = shlex.quote(_route_file(name, "caddy"))
+    return ("set -u; if [ \"$(id -u)\" = 0 ]; then SUDO=; else SUDO=sudo; fi; "
+            f"$SUDO rm -f {route} || exit 1; ! $SUDO test -e {route} || exit 1; "
+            "if command -v caddy >/dev/null 2>&1 && systemctl is-active --quiet caddy; then "
+            "$SUDO caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 || exit 1; "
+            "$SUDO systemctl reload caddy || exit 1; echo caddy=reloaded; else echo caddy=inactive; fi; "
+            "echo route=absent")
 
 
 def nginx_edge_name(name: str) -> str:
@@ -687,6 +752,7 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
         if result.returncode != 0 or "removed" not in output:
             raise DestroyError(f"remote teardown incomplete (exit {result.returncode}); state kept",
                                "remote_teardown_incomplete")
+        found["named_images"] = parse_named_images((result.stdout or "").splitlines())
         found["deploy_source_cleanup"] = next(
             (line.removeprefix("source=") for line in output if line in {
                 "source=removed", "source=absent", "source=kept:shared_or_unverified",
@@ -776,10 +842,60 @@ def _kept_text(remote: dict) -> str:
     return text + f", {untagged} untagged"
 
 
+def _refs_text(refs: list, total: int) -> str:
+    text = ": " + ", ".join(refs) if refs else ""
+    return text + (f" (+{total - len(refs)} more)" if total > len(refs) else "")
+
+
+def _named_plan_text(remote: dict) -> str:
+    """Dry run of a found target: its other labelled images go unless shared."""
+    named = int(remote.get("retained_images") or 0)
+    untagged = int(remote.get("retained_untagged") or 0)
+    lines = []
+    if named:
+        lines.append(f"{named} labelled images with other names, removed unless another container "
+                     "uses them" + _refs_text(list(remote.get("retained_refs") or []), named))
+    if untagged:
+        lines.append(f"kept {untagged} untagged labelled images")
+    return "; ".join(lines)
+
+
+def _named_result_lines(result: dict) -> list[str]:
+    images = result.get("named_images") or {}
+    lines = []
+    removed = list(images.get("removed") or [])
+    if removed:
+        lines.append(f"removed {len(removed)} labelled images with other names: " + ", ".join(removed))
+    for reason in ("shared", "refused", "unverified"):
+        refs = [row["ref"] for row in images.get("kept") or () if row.get("reason") == reason]
+        if refs:
+            why = {"shared": "another container uses them", "refused": "docker refused to remove them",
+                   "unverified": "their users could not be checked"}[reason]
+            lines.append(f"kept {len(refs)} labelled images ({why}): " + ", ".join(refs))
+    untagged = int((result.get("remote") or {}).get("retained_untagged") or 0)
+    if untagged:
+        lines.append(f"kept {untagged} untagged labelled images")
+    return lines
+
+
+def _forgotten_lines(result: dict) -> list[str]:
+    forgotten = result.get("forgotten")
+    if not isinstance(forgotten, dict):
+        return []
+    lines = []
+    if forgotten.get("lifetime_record") not in (None, "absent"):
+        lines.append(f"lifetime record {forgotten['lifetime_record']}")
+    for row in forgotten.get("stacks") or ():
+        lines.append(f"stack record {row.get('slug') or '?'} {row.get('status')}"
+                     + (f" ({row['reason']})" if row.get("reason") else ""))
+    return lines
+
+
 def render(result: dict, *, confirmed: bool) -> str:
     if result.get("state") == "absent" or not result.get("found", True):
         kept = _kept_text(result.get("remote") or {})
-        return f"{result['target']}: nothing to remove" + (f"; {kept}" if kept else "")
+        text = f"{result['target']}: nothing to remove" + (f"; {kept}" if kept else "")
+        return "\n".join([text, *(f"  {line}" for line in _forgotten_lines(result))])
     r = result["remote"]
     lines = [f"{result['target']} ({result['compose_project']}, {result['front_door']} front door)"]
     lines.append(f"  containers {r['containers']}, volumes {r['volumes']}, images {r['images']}")
@@ -817,15 +933,15 @@ def render(result: dict, *, confirmed: bool) -> str:
             lines.append(f"  DNS record {row['record_id']} in zone {row['zone_id']} was already gone")
         elif row.get("state") == "kept_shared":
             lines.append(f"  DNS record {row['record_id']} in zone {row['zone_id']} is now held by another target; left in place")
-    kept = _kept_text(r)
     if not confirmed:
+        kept = _named_plan_text(r)
         if kept:
             lines.append(f"  {kept}")
         lines.append("dry run; re-run with --confirm to remove")
     else:
         lines.append("removed")
-        if kept:
-            lines.append(f"  {kept}")
+        lines.extend(f"  {line}" for line in _named_result_lines(result))
+        lines.extend(f"  {line}" for line in _forgotten_lines(result))
     return "\n".join(lines)
 
 

@@ -162,9 +162,12 @@ def run_routine(
     hosted = _hosted_pass(runtime, record["run_id"], bound - (monotonic() - started))
     record["hosted_targets"] = hosted
     hosted_removed = sum(1 for item in hosted.get("outcomes") or () if item.get("status") == "reaped")
+    # Targets the reaper left alone before trying (``skipped``: front door, recent
+    # apply, invalid record) count too, so no expired target is hidden.
     hosted_skipped = _skipped_counts(
         {"reason": "hosted_" + str(item.get("reason") or "skipped")}
-        for item in hosted.get("outcomes") or () if item.get("status") in {"failed", "skipped"})
+        for item in [*(hosted.get("skipped") or ()), *(hosted.get("outcomes") or ())]
+        if isinstance(item, Mapping) and item.get("status") in {"failed", "skipped"})
     record["removed"] = hosted_removed
     record["skipped_reasons"] = dict(hosted_skipped)
     record["skipped"] = sum(hosted_skipped.values())

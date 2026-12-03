@@ -1348,6 +1348,42 @@ class StackCommandTests(unittest.TestCase):
             host_stack._up(self.args("up", confirm=True, generate_secrets=True))
         write.assert_called_once_with("XSPEED_HUB_SBX_DEMO_PG_PASSWORD", "generated")
 
+    def test_host_destroy_releases_the_lifetime_record_and_forgets_the_stack(self):
+        self.enterContext(patch.object(host_stack, "job_view", return_value={"lifecycle": "succeeded"}))
+        with patch.object(host_stack, "_submit", return_value="job-1"):
+            created = host_stack._up(self.args("up", confirm=True))
+        self.assertIn("sandbox-host-xspeed-hub-demo-sandbox", self.remote_records())
+        # Another owner's record is released too: host destroy already removed the target.
+        self.owner = dict(OWNER_B)
+        from sandbox.hosting import destroy
+        from sandbox.hosting.tailnet_names import stack_mail
+        args = SimpleNamespace(remote="r", target="xspeed-hub-demo/sandbox", confirm=True, json=True,
+                               clear_fenced=False, lock_wait=600)
+        with patch.object(hosting_cmd, "host_target", return_value=self.entry), \
+                patch.object(destroy, "execute", return_value={"state": "destroyed", "target": "r/x"}), \
+                patch.object(stack_mail, "release", return_value=[]) as release, \
+                patch("builtins.print") as printed:
+            hosting_cmd._cmd_host_destroy(args)
+        payload = json.loads(printed.call_args.args[0])
+        self.assertEqual(payload["forgotten"]["lifetime_record"], "released")
+        self.assertEqual(payload["forgotten"]["stacks"], [{"slug": "demo", "status": "removed"}])
+        release.assert_called_once_with("r", "demo")
+        self.assertEqual(self.remote_records(), {})
+        self.assertNotIn("r/demo", stack_registry.read()["stacks"])
+        self.assertFalse(stack_registry.stack_dir("demo").exists())
+        self.assertFalse(Path(created["source_root"]).exists())
+        audit = (self.remote_home / "runtime" / "target-lifetimes" / "audit.jsonl").read_text()
+        self.assertIn('"op": "release"', audit)
+        self.assertIn('"action": "down"', audit)  # the forced release is recorded as an override
+
+    def test_forgetting_a_destroyed_target_never_raises(self):
+        from sandbox.hosting.lifetime.client import LifetimeRefusal
+        failing = SimpleNamespace(call=lambda *a, **k: (_ for _ in ()).throw(
+            LifetimeRefusal("stack_record_unavailable", "unreachable")))
+        with patch.object(host_stack, "_store", return_value=failing):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "nothing", "sandbox")
+        self.assertEqual(out, {"lifetime_record": "kept:stack_record_unavailable", "stacks": []})
+
     def test_list_and_down(self):
         self.enterContext(patch.object(host_stack, "job_view", return_value={"lifecycle": "succeeded"}))
         with patch.object(host_stack, "_submit", return_value="job-1"):
@@ -1383,7 +1419,7 @@ class StackCommandTests(unittest.TestCase):
     def test_plan_checks_the_remote_without_claiming(self):
         result = host_stack._up(self.args("up", plan=True))
         self.assertEqual(result["lifetime"], "temporary")
-        self.assertEqual(result["ttl_seconds"], 14 * 86400)
+        self.assertEqual(result["ttl_seconds"], 3 * 86400)
         self.assertEqual(result["owner"]["label"], "alice")
         self.assertEqual(self.remote_records(), {})
 

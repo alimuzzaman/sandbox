@@ -182,7 +182,9 @@ class ClaimDecisionTests(unittest.TestCase):
         decision = claim([], stack_record())
         self.assertTrue(decision.is_new)
         self.assertEqual(decision.stored.lifetime, "temporary")
-        self.assertEqual(decision.stored.ttl_seconds, 14 * 86400)
+        self.assertEqual(decision.stored.ttl_seconds, 3 * 86400)
+        self.assertEqual(hs.DEFAULT_TTL_SECONDS, 3 * 86400)
+        self.assertEqual(decision.stored.expires_at, hs.to_rfc3339(NOW + 3 * 86400))
 
     def test_other_owner_same_slug_is_refused(self):
         held = parsed(stack_record(owner=OWNER_A))
@@ -731,14 +733,37 @@ class ReaperTests(unittest.TestCase):
         self.assertEqual(record.reap_run.reason, "expired")
         self.assertFalse(record.reap_run.dns_left)
 
-    def test_source_is_removed_only_when_no_environment_remains(self):
+    def teardown_command(self, shell):
+        return next(command for command in shell.commands if "xargs -r docker volume rm" in command)
+
+    def test_source_is_removed_through_destroys_guards_when_no_environment_remains(self):
         source = self.home / "deploy-src" / "hosts" / "hub-demo"
         source.mkdir(parents=True)
+        # The target's own runtime directory still exists before the teardown.
+        (self.home / "runtime" / "hosts" / "hub-demo" / "sandbox").mkdir(parents=True)
         _write_record(self.home, self.expired())
         shell = FakeShell()
         self.reap(shell)
-        self.assertIn("source", shell.kinds())
+        teardown = self.teardown_command(shell)
+        # The source goes inside host destroy's teardown: lock, mounts, leases, containers.
+        self.assertIn(f"{self.home}/.sandbox/host-source-hub-demo.lock", teardown)
+        self.assertIn("findmnt", teardown)
+        self.assertIn("source=kept:active_apply", teardown)
+        self.assertIn("source=kept:container", teardown)
+        self.assertNotIn("source", shell.kinds())
         self.assertTrue(any(line.get("kind") == "source" for line in self.manifest()))
+
+    def test_source_is_kept_while_another_environment_remains(self):
+        (self.home / "deploy-src" / "hosts" / "hub-demo").mkdir(parents=True)
+        (self.home / "runtime" / "hosts" / "hub-demo" / "production").mkdir(parents=True)
+        _write_record(self.home, self.expired())
+        shell = FakeShell()
+        result = self.reap(shell)
+        self.assertEqual(result["outcomes"][0]["status"], "reaped")
+        self.assertIn("source=kept:shared_or_unverified", self.teardown_command(shell))
+        self.assertNotIn("host-source-", self.teardown_command(shell))
+        self.assertFalse(any(line.get("kind") == "source" for line in self.manifest()))
+        self.assertFalse(result["outcomes"][0]["source_removed"])
 
     def test_protected_records_are_never_touched(self):
         _write_record(self.home, self.expired("hosted", lifetime="hosted", ref_branch="dev", copy_id="00000001"))
@@ -775,12 +800,116 @@ class ReaperTests(unittest.TestCase):
         self.assertEqual(shell.commands, [])
         self.assertEqual(result["skipped"][0]["reason"], "recently_applied")
 
-    def test_caddy_front_door_is_skipped(self):
+    def test_expired_caddy_target_is_reaped(self):
+        # An expired Caddy target used to stay `active` forever (front_door_capability_unavailable).
         _write_record(self.home, self.expired(front_door="caddy"))
+        shell = FakeShell(inventory=["done=1"])
+        result = self.reap(shell)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["skipped"], [])
+        self.assertEqual([item["status"] for item in result["outcomes"]], ["reaped"])
+        route = next(command for command in shell.commands if "caddy validate" in command)
+        self.assertIn("rm -f /etc/caddy/conf.d/sandbox-host-hub-demo-sandbox.caddy", route)
+        self.assertIn("systemctl reload caddy", route)
+        self.assertIn("systemctl is-active --quiet caddy", route)
+        self.assertTrue(any("rm -rf /etc/caddy/certs/sandbox-host-hub-demo-sandbox" in command
+                            for command in shell.commands))
+        self.assertFalse(any("certbot" in command or "sandbox-nginx" in command for command in shell.commands))
+        self.assertEqual(self.records()[0]["sandbox-host-hub-demo-sandbox"].state, "reaped")
+
+    def test_caddy_route_cleanup_reloads_only_a_running_caddy(self):
+        from sandbox.hosting import destroy
+        command = destroy.caddy_route_cleanup_command("sandbox-host-hub-demo-sandbox")
+        with tempfile.TemporaryDirectory() as directory:
+            shims = Path(directory)
+            log = shims / "log"
+            for name, body in (("sudo", 'exec "$@"'), ("systemctl", 'echo "systemctl $*" >> "$LOG"; exit "$ACTIVE"'),
+                               ("caddy", 'echo "caddy $*" >> "$LOG"')):
+                (shims / name).write_text(f"#!/bin/sh\n{body}\n")
+                (shims / name).chmod(0o755)
+            for active, expected in (("3", "caddy=inactive"), ("0", "caddy=reloaded")):
+                log.write_text("")
+                done = run_test_process(["bash", "-c", command], capture_output=True, text=True,
+                                        env={"PATH": f"{shims}:/usr/bin:/bin", "LOG": str(log),
+                                             "ACTIVE": active})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(expected, done.stdout)
+                self.assertIn("route=absent", done.stdout)
+                self.assertEqual("systemctl reload caddy" in log.read_text(), active == "0")
+
+    def reaped(self, slug, *, finished, dns_left=False, copy_id="0000000f"):
+        data = stack_record(slug, copy_id=copy_id, state="reaped", reap_run={
+            "run_id": "r0", "started_at": hs.to_rfc3339(finished - 60), "reason": "expired",
+            "finished_at": hs.to_rfc3339(finished), "dns_left": dns_left})
+        data["updated_at"] = hs.to_rfc3339(finished)
+        return data
+
+    def test_prunable_rule(self):
+        old = NOW - hs.REAPED_RETENTION_SECONDS
+        self.assertTrue(hs.prunable(parsed(self.reaped("a", finished=old)), NOW))
+        self.assertFalse(hs.prunable(parsed(self.reaped("a", finished=old + 1)), NOW))
+        self.assertFalse(hs.prunable(parsed(self.reaped("a", finished=old, dns_left=True)), NOW))
+        self.assertFalse(hs.prunable(parsed(self.expired()), NOW))
+        unfinished = self.reaped("a", finished=old)
+        unfinished["reap_run"]["finished_at"] = None
+        self.assertFalse(hs.prunable(parsed(unfinished), NOW))
+
+    def test_old_reaped_records_without_dns_are_pruned(self):
+        week = hs.REAPED_RETENTION_SECONDS
+        _write_record(self.home, self.reaped("old", finished=NOW - week - 60, copy_id="00000001"))
+        _write_record(self.home, self.reaped("dns", finished=NOW - week - 60, dns_left=True, copy_id="00000002"))
+        _write_record(self.home, self.reaped("new", finished=NOW - 3600, copy_id="00000003"))
+        from sandbox.hosting.lifetime import reaper
+        planned = reaper.reap(self.home, now=NOW, run_id="run1", confirm=False, runner=FakeShell())
+        self.assertEqual(planned["prunable"], ["sandbox-host-hub-old-sandbox"])
+        self.assertIn("sandbox-host-hub-old-sandbox", self.records()[0])
         shell = FakeShell()
         result = self.reap(shell)
         self.assertEqual(shell.commands, [])
-        self.assertEqual(result["skipped"][0]["reason"], "front_door_capability_unavailable")
+        self.assertEqual(result["pruned"], ["sandbox-host-hub-old-sandbox"])
+        self.assertEqual(sorted(self.records()[0]), ["sandbox-host-hub-dns-sandbox", "sandbox-host-hub-new-sandbox"])
+        kinds = [(line["phase"], line.get("kind")) for line in self.manifest() if line.get("kind")]
+        self.assertEqual(kinds, [("intent", "lifetime_record"), ("outcome", "lifetime_record")])
+        audit = (self.home / "runtime" / "target-lifetimes" / "audit.jsonl").read_text()
+        self.assertIn('"op": "pruned"', audit)
+
+    def test_reaped_record_still_named_by_a_host_stack_record_is_not_pruned(self):
+        from sandbox.hosting import stack_registry
+        _write_record(self.home, self.reaped("old", finished=NOW - hs.REAPED_RETENTION_SECONDS - 60))
+        with unittest.mock.patch("sandbox.core._paths.RUNTIME_DIR", self.home / "runtime"):
+            with stack_registry.locked() as registry:
+                registry.put({"remote": "r", "slug": "old", "project": "hub-old", "environment": "sandbox"})
+            result = self.reap(FakeShell())
+        self.assertNotIn("pruned", result)
+        self.assertIn("sandbox-host-hub-old-sandbox", self.records()[0])
+
+    def test_host_stack_record_and_directory_go_with_the_reap_unless_followed(self):
+        from sandbox.hosting import stack_registry
+        from sandbox.hosting.follow.store import FollowStore
+        _write_record(self.home, self.expired())
+        _write_record(self.home, self.expired("kept", copy_id="0000000b"))
+        with unittest.mock.patch("sandbox.core._paths.RUNTIME_DIR", self.home / "runtime"):
+            with stack_registry.locked() as registry:
+                for slug in ("demo", "kept"):
+                    (stack_registry.stack_dir(slug) / "source").mkdir(parents=True)
+                    registry.put({"remote": "r", "slug": slug, "project": f"hub-{slug}",
+                                  "environment": "sandbox", "worktrees": []})
+            FollowStore().write({"name": "kept", "remote": "r", "repos": [], "state": {}})
+            result = self.reap(FakeShell())
+            stacks = stack_registry.read()["stacks"]
+            demo_dir, kept_dir = stack_registry.stack_dir("demo"), stack_registry.stack_dir("kept")
+        rows = {row["compose_project"]: row["host_stacks"] for row in result["outcomes"]}
+        self.assertEqual(rows["sandbox-host-hub-demo-sandbox"], [{"slug": "demo", "status": "removed"}])
+        self.assertEqual(rows["sandbox-host-hub-kept-sandbox"],
+                         [{"slug": "kept", "status": "kept", "reason": "followed"}])
+        self.assertEqual(sorted(stacks), ["r/kept"])
+        self.assertFalse(demo_dir.exists())
+        self.assertTrue(kept_dir.exists())
+        self.assertTrue(any(line.get("kind") == "stack_dir" for line in self.manifest()))
+
+    def test_a_test_home_never_touches_this_process_stack_registry(self):
+        from sandbox.hosting.lifetime import reaper
+        self.assertFalse(reaper._host_local(self.home))
 
     def test_failed_teardown_stays_reaping_and_the_next_run_resumes(self):
         _write_record(self.home, self.expired())
@@ -858,6 +987,28 @@ class RoutinePassTests(unittest.TestCase):
             self.assertEqual(record["hosted_targets"]["outcomes"][0]["status"], "reaped")
             records, _invalid = hs.Store(case.home).load()
             self.assertEqual(records["sandbox-host-hub-demo-sandbox"].state, "reaped")
+        finally:
+            case.doCleanups()
+
+    def test_skipped_hosted_targets_are_counted_in_the_run_record(self):
+        from tests.test_cleanup_routine_run import RunCase
+        from sandbox.hosting.lifetime import reaper
+
+        class Case(RunCase):
+            def runTest(self):
+                pass
+        case = Case()
+        case.setUp()
+        try:
+            now = int(__import__("time").time())
+            data = stack_record(expires=hs.to_rfc3339(now - 60))
+            data["updated_at"] = hs.to_rfc3339(now - 60)  # applied in the last two hours
+            _write_record(case.home, data)
+            with unittest.mock.patch.object(reaper, "local_runner", FakeShell()):
+                record = case.run_once()["run"]
+            self.assertEqual(record["hosted_targets"]["skipped"][0]["reason"], "recently_applied")
+            self.assertEqual(record["skipped_reasons"].get("hosted_recently_applied"), 1)
+            self.assertGreaterEqual(record["skipped"], 1)
         finally:
             case.doCleanups()
 

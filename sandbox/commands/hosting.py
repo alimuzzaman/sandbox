@@ -9469,6 +9469,10 @@ def _cmd_host_destroy(args) -> None:
             result = destroy.execute(entry, args.remote, project, environment,
                                      clear_fenced=bool(getattr(args, "clear_fenced", False)),
                                      lock_wait=_host_apply_lock_wait(args))
+            if result.get("state") in ("destroyed", "absent"):
+                # Like `host stack down`: no lifetime record or stack record outlives it.
+                from sandbox.commands.host_stack import forget_destroyed_target
+                result["forgotten"] = forget_destroyed_target(entry, args.remote, project, environment)
         else:
             result = destroy.plan(hosting.load_host_state(), entry, args.remote, project, environment)
     except TimeoutError:

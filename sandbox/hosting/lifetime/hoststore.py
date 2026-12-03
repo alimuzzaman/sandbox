@@ -33,9 +33,12 @@ STATES = ("active", "reaping", "reaped")
 KINDS = ("stack", "target")
 REAP_REASONS = ("expired", "merged")
 DNS_MODES = ("wildcard", "exact", "unknown")
-DEFAULT_TTL_SECONDS = 14 * 86400
+DEFAULT_TTL_SECONDS = 3 * 86400
 TTL_MIN_SECONDS = 3600
 TTL_MAX_SECONDS = 90 * 86400
+# A reaped record is kept this long after its teardown finished, then pruned
+# unless it still reports DNS left behind.
+REAPED_RETENTION_SECONDS = 7 * 86400
 DEFAULT_POLICY = {"per_owner": 5, "total": 40, "min_free_bytes": 20 * 1024 ** 3}
 DOCKER_ROOT = "/var/lib/docker"
 
@@ -493,6 +496,21 @@ def eligibility(record, now):
     if expires is not None and now >= expires:
         return Eligibility(True, "expired")
     return Eligibility(False, "not_expired")
+
+
+def prunable(record, now, retention=REAPED_RETENTION_SECONDS):
+    """Whether a reaped record may be deleted from the store at epoch ``now``.
+
+    Only a ``reaped`` record whose teardown finished at least ``retention``
+    seconds ago and that left no DNS behind. Anything else, including a record
+    without ``finished_at``, stays.
+    """
+    if not isinstance(record, TargetRecord) or record.state != "reaped" or record.reap_run is None:
+        return False
+    if record.reap_run.dns_left:
+        return False
+    finished = parse_rfc3339(record.reap_run.finished_at)
+    return finished is not None and now - finished >= retention
 
 
 def _holder(record):

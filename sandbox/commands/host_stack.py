@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 import sandbox.core._hosting as hosting
 import sandbox.core._remote as remote
@@ -1148,6 +1149,65 @@ def _check_owner(remote_item: dict | None, caller: dict, local: dict | None, for
             f"{owner.get('label')}; pass --force-owner to {action} it anyway")
 
 
+def forget_stack(registry: stack_registry.Registry, record: dict) -> None:
+    """Remove one stack's local files and its registry record (registry lock held).
+
+    Its rendered worktrees, its manifest and ``runtime/stacks/<slug>``, then the
+    record. Shared by ``stack down``, ``host destroy`` and the server reaper.
+    """
+    slug = record["slug"]
+    for path in record.get("worktrees") or []:
+        _remove_worktree(record.get("checkout"), path)
+    manifest = Path(record.get("manifest") or "")
+    if manifest.name == stack_template.MANIFEST_NAME and manifest.parent == stack_registry.stack_dir(slug):
+        manifest.unlink(missing_ok=True)
+    directory = stack_registry.stack_dir(slug)
+    if directory.is_dir() and stack_registry.stacks_dir().resolve() in directory.resolve().parents:
+        shutil.rmtree(directory, ignore_errors=True)
+    registry.delete(record["remote"], slug)
+
+
+def forget_destroyed_target(entry: dict, remote_name: str, project: str, environment: str) -> dict:
+    """After ``sb host destroy``: release the target's lifetime record and local stacks.
+
+    ``host destroy`` removes a target whatever its owner, so the release is
+    forced (and audited as an override on the remote). Never raises: each step
+    reports what it did.
+    """
+    compose_project = hoststore.compose_project_for(project, environment)
+    out: dict = {"lifetime_record": None, "stacks": []}
+    try:
+        try:
+            caller = _caller(Path.cwd(), SimpleNamespace(owner=None))
+        except hosting.HostingRefusal:  # no git user.name here: name the command instead
+            caller = lifetime_client.controller_owner("sb host destroy")
+        released = _store(entry, caller).call("release", compose_project=compose_project, force_owner=True)
+        out["lifetime_record"] = "released" if released.get("released") else "absent"
+    except Exception as exc:  # noqa: BLE001 -- the target is already destroyed
+        out["lifetime_record"] = f"kept:{getattr(exc, 'code', None) or type(exc).__name__}"
+    slugs = []
+    try:
+        with stack_registry.locked(timeout_seconds=60) as registry:
+            for record in list(stack_registry.records_for_remote(registry.data, remote_name)):
+                if (record.get("project"), record.get("environment")) != (project, environment):
+                    continue
+                try:
+                    forget_stack(registry, record)
+                    out["stacks"].append({"slug": record["slug"], "status": "removed"})
+                    slugs.append(record["slug"])
+                except (OSError, RuntimeError) as exc:
+                    out["stacks"].append({"slug": record.get("slug"), "status": "kept",
+                                          "reason": type(exc).__name__})
+    except (TimeoutError, OSError, stack_registry.StackRegistryError) as exc:
+        out["stacks"].append({"status": "kept", "reason": type(exc).__name__})
+    if slugs:
+        from sandbox.hosting.tailnet_names import stack_mail
+        mail = [report for slug in slugs for report in stack_mail.release(remote_name, slug)]
+        if mail:
+            out["mail_names"] = mail
+    return out
+
+
 def _down(args) -> dict:
     if not getattr(args, "confirm", False):
         raise StackCommandError(CONFIRMATION_REQUIRED,
@@ -1185,15 +1245,7 @@ def _down(args) -> dict:
             store.call("release", compose_project=remote_item["compose_project"],
                        copy_id=(record or {}).get("copy_id"), force_owner=force)
         if record:
-            for path in record.get("worktrees") or []:
-                _remove_worktree(record.get("checkout"), path)
-            manifest = Path(record.get("manifest") or "")
-            if manifest.name == stack_template.MANIFEST_NAME and manifest.parent == stack_registry.stack_dir(slug):
-                manifest.unlink(missing_ok=True)
-            directory = stack_registry.stack_dir(slug)
-            if directory.is_dir() and stack_registry.stacks_dir().resolve() in directory.resolve().parents:
-                shutil.rmtree(directory, ignore_errors=True)
-            registry.delete(remote_name, slug)
+            forget_stack(registry, record)
     # Outside the registry lock: each removal is its own tailnet-name transaction.
     from sandbox.hosting.tailnet_names import stack_mail
     mail_names = stack_mail.release(remote_name, slug)

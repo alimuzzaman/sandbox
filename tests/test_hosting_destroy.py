@@ -212,9 +212,15 @@ class Planning(unittest.TestCase):
                          ["r1/site-blue/sandbox", "r1/site/blue-sandbox"])
         self.assertEqual(destroy.namesakes("r1", "site", "prod"), ["r1/site/prod"])
 
-    def test_caddy_front_door_refuses(self):
+    def test_caddy_front_door_is_planned(self):
+        found = destroy.plan({"hosts": {KEY: _record(front_door="caddy")}}, ENTRY, "r1", "site",
+                             "sandbox", probe={**EMPTY_PROBE, "containers": 1})
+        self.assertEqual(found["front_door"], "caddy")
+        self.assertTrue(found["found"])
+
+    def test_an_unknown_front_door_still_refuses(self):
         with self.assertRaises(destroy.DestroyError) as caught:
-            destroy.plan({"hosts": {KEY: _record(front_door="caddy")}}, ENTRY, "r1", "site",
+            destroy.plan({"hosts": {KEY: _record(front_door="traefik")}}, ENTRY, "r1", "site",
                          "sandbox", probe=dict(EMPTY_PROBE))
         self.assertEqual(caught.exception.code, "front_door_capability_unavailable")
 
@@ -437,6 +443,47 @@ class Execution(unittest.TestCase):
         self.assertIn("systemctl reload nginx", commands[1])
         self.assertIn("flock -w 60 /run/lock/sandbox-edge-nginx.lock sh -c", commands[1],
                       "the cleanup reload holds the edge lock")
+
+    def test_caddy_target_route_goes_under_the_caddy_apply_lock(self):
+        client = FakeClient()
+        result, commands, state = self._run(
+            _record(front_door="caddy"),
+            [self.PROBE, "caddy=reloaded\nroute=absent\n", "", "removed\n"], client)
+        self.assertEqual(result["state"], "destroyed")
+        self.assertIn("flock -w 30 /run/lock/sandbox-hosting-caddy.lock sh -c", commands[1])
+        self.assertTrue(commands[1].endswith(" /etc/caddy/conf.d/sandbox-host-site-sandbox.caddy"))
+        self.assertIn("rm -rf /etc/caddy/certs/sandbox-host-site-sandbox", commands[2])
+        self.assertNotIn(KEY, state["hosts"])
+
+    def test_caddy_state_unknown_keeps_the_target(self):
+        # `systemctl is-active` gave no clean answer (exit 72): nothing else runs.
+        client = FakeClient()
+        with self.assertRaises(destroy.DestroyError) as caught:
+            self._run(_record(front_door="caddy"), [self.PROBE, (72, "caddy=observe_failed\n")], client)
+        self.assertEqual(caught.exception.code, "edge_cleanup_failed")
+        self.assertEqual(client.calls, [])
+        self.assertIn(KEY, self._last_state()["hosts"])
+
+    def test_after_removal_runs_while_the_target_lease_is_held(self):
+        events = []
+
+        @contextlib.contextmanager
+        def lease(*_args):
+            events.append("lease")
+            try:
+                yield None
+            finally:
+                events.append("lease_released")
+
+        def after(result):
+            events.append(("after", result["state"]))
+            return {"lifetime_record": "released"}
+
+        with mock.patch.object(destroy, "_target_lease", lease):
+            result, _, _ = self._run(_record(), [self.PROBE, "", "removed\n"], FakeClient(),
+                                     after_removal=after)
+        self.assertEqual(events, ["lease", ("after", "destroyed"), "lease_released"])
+        self.assertEqual(result["forgotten"], {"lifetime_record": "released"})
 
     def test_failed_certificate_cleanup_keeps_state(self):
         client = FakeClient()

@@ -1617,9 +1617,13 @@ source under the same project lock. A sibling apply lease, rollback reservation,
 bind mount, or mount inside the source tree also keeps the source. JSON output reports the
 outcome in `deploy_source_cleanup`.
 
-It supports targets on the nginx front door; a Caddy target refuses with
-`front_door_capability_unavailable` (the server reaper handles expired Caddy targets).
-It removes the Compose stack's containers with their anonymous volumes
+It supports targets on the nginx and Caddy front doors. A Caddy route is removed
+under the same host lock as every Caddy fragment apply
+(`/run/lock/sandbox-hosting-caddy.lock`), then `caddy validate` and a reload run when
+`systemctl is-active caddy` says active; only its exit code 3 counts as not running, and
+any other answer, a timeout or a missing `systemctl` fails the destroy with state kept
+(`edge_cleanup_failed`). The reload also runs when the file is already gone, so a retry
+after an interrupted run still unloads the route. It removes the Compose stack's containers with their anonymous volumes
 (`docker rm -f -v`), its volumes and networks, the images built for it (by its own
 `<project>-<service>` tags, never forced, so a shared image survives), the edge route and its
 certificates (including a Certbot lineage), the remote runtime
@@ -1645,9 +1649,12 @@ and keeps such images (`kept ... not proven ours`). Count fields in `--json`: `i
 is owned tags; `retained_images`, `retained_untagged` and `retained_refs` (at most 20
 references with safe characters) are the other labelled images. After a confirmed
 destroy, the target's lifetime record on the remote is released (forced, recorded as an
-override) and this machine's stack records for the target are removed with their
-`runtime/stacks/<slug>` directory, as `host stack down` does; `forgotten` in the JSON
-output reports both. Destroy refuses while the state file of the target, or of
+override) while destroy still holds the target lease, so a new apply's claim on the same
+target can never be the record released; `host stack down` releases under the lease the
+same way. This machine's stack records for the target on that remote are removed (only
+the copy the remote record names, when it names one) with their `runtime/stacks/<slug>`
+directory, which stays while a record of the same slug on another remote still uses it;
+`forgotten` in the JSON output reports both. Destroy refuses while the state file of the target, or of
 any target sharing its Compose name, cannot be read.
 
 Any failed step keeps the state entry, so the command can be re-run; Cloudflare
@@ -2133,13 +2140,16 @@ record under its lock, marks it `reaping`, lists the target's containers, volume
 networks, own image tags, route file, certificates and runtime directory, writes one
 intent line per item to `runtime/resources/deletions/hosted-<run>.jsonl`, then removes
 the route (the nginx transaction; on a Caddy target the route file, then `caddy
-validate` and a reload when Caddy is running), the certificates, and the stack with
+validate` and a reload when Caddy is running, under the Caddy apply lock), the certificates, and the stack with
 `host destroy`'s own command, including its labelled images with other names when no
 container uses them. The source directory goes in the same command, with destroy's
 guards (source lock, mounts, sibling apply leases, containers using it), only once no
 other environment of the project remains; the outcome's `source` says what happened.
 Then the host's own stack record for the target (one a follow created on the host) and
-its `runtime/stacks/<slug>` are removed, unless a follow still names the stack. The
+its `runtime/stacks/<slug>` are removed, unless a follow still names the stack. Only the
+record of the reaped copy goes (same project, environment, slug and copy id); a record of
+the same stack on another remote, or more than one match, is kept, and the slug
+directory stays while another record uses it. The
 record becomes `reaped`; an interrupted pass leaves `reaping` and the next run finishes
 it. A target the pass skips (an unsupported front door, an apply in the last two hours,
 an invalid record) is listed under `skipped` and counted in the routine's run record as

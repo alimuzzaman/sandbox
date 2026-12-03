@@ -10,8 +10,10 @@ One plan per invocation (spec 090):
 3. host-local selection of anonymous volumes, image tags, build cache,
    ``/tmp`` items and orphan hosted sources (:func:`policy.select`);
 4. apply, unless safety evidence is missing: the probe executor for
-   checkouts, workspace volumes and runtime artifacts, then the host-local
-   executor, each item revalidated just before removal;
+   checkouts, workspace volumes and runtime artifacts (one item per host
+   run, each revalidated against freshly read evidence just before it is
+   submitted; a workspace's stack is held to the exact members checked),
+   then the host-local executor, each item revalidated the same way;
 5. whole-disk attribution of the end state for the run record.
 """
 
@@ -35,6 +37,10 @@ from . import policy as kp
 from .apply import Revalidator, apply_items, manifest_append
 
 PREVIEW_DIR = "previews"
+# A keep-set plan is executable only through this module (ReclaimService.plan).
+EXECUTION_PURPOSE = "keep_set"
+# Bound on one ``sudo -n`` /proc scan made while revalidating one item.
+REVALIDATION_SCAN_SECONDS = 30.0
 PREVIEW_TTL_SECONDS = 24 * 3600
 _MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 _PLAN_ID = __import__("re").compile(r"^[A-Za-z0-9_-]{8,128}$")
@@ -137,19 +143,18 @@ class KeepSetRun:
 
 
 def _git_keep(env: HostEnv, cache: dict, deadline: float) -> Callable[[Any, bool], str | None]:
-    def check(entry, finished: bool) -> str | None:
+    def check(entry, _finished: bool) -> str | None:
+        # FR-002/FR-012: uncommitted (tracked or untracked), unpushed or
+        # unverifiable work keeps a checkout, a finished job's workspace too;
+        # FR-012 only lets that workspace's recent mtime and its own stack's
+        # containers stop protecting it.
         path = str(getattr(entry, "path", "") or "")
         if path not in cache:
             if env.monotonic() >= deadline:
                 return "unverifiable"
             cache[path] = ev.git_state(path, env.run)
         state, _detail = cache[path]
-        if state == "clean":
-            return None
-        if state == "uncommitted" and finished:
-            # FR-012: a finished job's own edits do not keep its workspace.
-            return None
-        return state
+        return None if state == "clean" else state
     return check
 
 
@@ -168,12 +173,20 @@ def _missing_from_block(block: Mapping[str, Any], data: Mapping[str, Any]) -> li
 
 
 def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
-                 budget_seconds: float, only_locators: Iterable[str] | None = None) -> KeepSetRun:
-    """Collect evidence and plan every general pass; removes nothing."""
+                 budget_seconds: float, only_locators: Iterable[str] | None = None,
+                 persist: bool = True) -> KeepSetRun:
+    """Collect evidence and plan every general pass; removes nothing.
+
+    The probe plan is saved only when ``persist`` is true and no safety
+    evidence is missing, and only as a keep-set plan that ordinary tier
+    cleanup refuses (spec 090): a preview never leaves an executable plan.
+    """
     started = env.monotonic()
     now = env.wall()
     docker = ev.docker_objects(env.run, now=now, remote_only=env.docker_remote_only)
-    busy, processes_ok, _reason = ev.process_paths(env.proc_root, uid=env.uid, run=env.run)
+    busy, processes_ok, _reason = ev.process_paths(
+        env.proc_root, uid=env.uid, run=env.run,
+        timeout=max(min(ev.PROCESS_SCAN_TIMEOUT, budget_seconds / 4), 1.0))
     tmp = ev.tmp_items(env.tmp_root, uid=env.uid, budget_seconds=min(60.0, budget_seconds / 10))
     pins, pins_ok = ev.read_pins(env.store_root)
     sources = ev.hosted_sources(env.sandbox_home, budget_seconds=min(120.0, budget_seconds / 10))
@@ -215,6 +228,7 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
                 names[name] = "pinned"
             elif str((scratch or {}).get("path") or "") in busy:
                 names[name] = "in_use"
+        seen["missing"] = _missing_from_block(block, {})
         activity: dict[str, float] = {}
         for entry in block.get("entries") or ():
             if not isinstance(entry, Mapping):
@@ -233,7 +247,8 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
     try:
         planned = service.plan(
             "safe", budget_seconds=max(budget_seconds * 0.6, 1.0),
-            keep_set=None, block_hook=hook,
+            keep_set=None, block_hook=hook, execution_purpose=EXECUTION_PURPOSE,
+            persist=lambda: persist and not missing and not seen.get("missing"),
             **({"only_locators": tuple(only_locators)} if only_locators is not None else {}),
         )
     except Exception:
@@ -271,11 +286,68 @@ def _safety_check(env: HostEnv) -> Callable[[], str | None]:
     return check
 
 
+def _fresh_busy(env: HostEnv, deadline: float) -> frozenset:
+    """This moment's process paths; a scan that is incomplete stops the run.
+
+    The ``sudo -n`` scan is bounded by what is left of the run's budget
+    (at most :data:`REVALIDATION_SCAN_SECONDS`), never a fixed minute.
+    """
+    timeout = max(min(deadline - env.monotonic(), REVALIDATION_SCAN_SECONDS), 1.0)
+    busy, complete, _reason = ev.process_paths(env.proc_root, uid=env.uid, run=env.run,
+                                               timeout=timeout)
+    if not complete:
+        raise EvidenceLost("process_table")
+    return busy
+
+
+def stack_identities(stack: Mapping[str, Any], item: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Identities of a workspace's stack: its project members plus bound containers."""
+    containers = [str(row.get("id")) for row in stack.get("containers") or () if row.get("id")]
+    containers += [value.split(":", 1)[1] for value in _container_identities(item)]
+    return {
+        "containers": ["container:" + value for value in dict.fromkeys(containers)],
+        "volumes": ["stack_volume:" + str(row.get("name")) for row in stack.get("volumes") or ()],
+        "networks": ["network:" + str(row.get("id")) for row in stack.get("networks") or ()],
+    }
+
+
+def stack_protection(stack: Mapping[str, Any], policy: kp.HostCleanupPolicy | None,
+                     pins: Mapping[str, Any]) -> str | None:
+    """Why a workspace's stack must stay whole: a pinned, co-tenant or shared member."""
+    for row in stack.get("containers") or ():
+        if row.get("id") in pins or row.get("name") in pins or f"container:{row.get('id')}" in pins:
+            return "stack_pinned"
+        if policy is not None and policy.cotenant_for_container(str(row.get("name") or ""),
+                                                                row.get("labels")):
+            return "stack_cotenant"
+    for row in stack.get("volumes") or ():
+        name = str(row.get("name") or "")
+        if name in pins or f"volume:{name}" in pins or f"stack_volume:{name}" in pins:
+            return "stack_pinned"
+        if policy is not None and policy.cotenant_for_volume(name, row.get("labels")):
+            return "stack_cotenant"
+        if row.get("outside_users"):
+            return "stack_volume_shared"
+    for row in stack.get("networks") or ():
+        if row.get("outside_endpoints"):
+            return "stack_network_shared"
+    return None
+
+
 def probe_revalidator(env: HostEnv, *, deadline: float,
-                      extra: Callable[[Mapping[str, Any]], str | None] | None = None):
-    """Fresh pins, process paths, git state and safety evidence per candidate."""
+                      extra: Callable[[Mapping[str, Any]], str | None] | None = None,
+                      policy: kp.HostCleanupPolicy | None = None,
+                      approved: frozenset | None = None):
+    """Fresh safety evidence, pins, process paths, git state and stack per candidate.
+
+    Nothing is reused from one candidate to the next. A workspace's stack is
+    listed again (every container, volume and network its teardown would
+    remove); a pinned, co-tenant or shared member keeps the workspace, and
+    with ``approved`` every member must have been approved. The exact
+    members checked are kept in ``revalidate.scopes[locator]`` for the
+    teardown to enforce.
+    """
     safety = _safety_check(env)
-    state: dict[str, Any] = {}
 
     def revalidate(item: Mapping[str, Any]) -> str | None:
         reason = _decide(item)
@@ -284,38 +356,47 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
         return reason
 
     revalidate.skipped = []
+    revalidate.scopes = {}
 
     def _decide(item: Mapping[str, Any]) -> str | None:
-        if "busy" not in state:
-            lost = safety()
-            if lost:
-                raise EvidenceLost(lost)
-            pins, ok = ev.read_pins(env.store_root)
-            busy, processes_ok, _ = ev.process_paths(env.proc_root, uid=env.uid, run=env.run)
-            if not ok:
-                raise EvidenceLost("pins")
-            if not processes_ok:
-                raise EvidenceLost("process_table")
-            state.update(pins=pins, busy=busy)
+        if env.monotonic() >= deadline:
+            return "revalidation_budget_exhausted"
+        lost = safety()
+        if lost:
+            raise EvidenceLost(lost)
+        pins = _fresh_pins(env)
+        busy = _fresh_busy(env, deadline)
         if extra is not None:
             reason = extra(item)
             if reason:
                 return reason
         locator = str(item.get("locator") or "")
         name = str(item.get("display_name") or Path(locator).name)
-        if name in state["pins"] or locator in state["pins"]:
+        if name in pins or locator in pins:
             return "pinned"
         if item.get("kind") in {"worktree", "runtime"}:
-            if locator in state["busy"] or os.path.realpath(locator) in state["busy"]:
+            if locator in busy or os.path.realpath(locator) in busy:
                 return "in_use"
-        if item.get("kind") == "worktree" and Path(locator).exists():
-            if env.monotonic() >= deadline:
-                return "revalidation_budget_exhausted"
-            git, _detail = ev.git_state(locator, env.run)
-            if git == "uncommitted" and item.get("reason") == "finished_job_idle":
-                git = "clean"
-            if git != "clean":
-                return git
+        if item.get("kind") == "worktree":
+            if Path(locator).exists():
+                git, _detail = ev.git_state(locator, env.run)
+                if git != "clean":
+                    return git
+            stack = ev.workspace_stack(env.run, Path(locator).name)
+            if stack is None:
+                raise EvidenceLost("container_engine")
+            protected = stack_protection(stack, policy, pins)
+            if protected:
+                return protected
+            identities = stack_identities(stack, item)
+            if approved is not None and any(
+                    value not in approved for values in identities.values() for value in values):
+                return "incompletely_approved"
+            revalidate.scopes[locator] = {
+                "containers": [str(row["id"]) for row in stack.get("containers") or ()],
+                "volumes": [str(row["name"]) for row in stack.get("volumes") or ()],
+                "networks": [str(row["id"]) for row in stack.get("networks") or ()],
+            }
         return None
 
     return revalidate
@@ -465,7 +546,7 @@ def legacy_globs(result: KeepSetRun, globs: Iterable[str], run_index: int) -> di
 def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: str,
             deadline: float, host_filter: Callable[[kp.KeepSetItem], str | None] | None = None,
             probe_extra: Callable[[Mapping[str, Any]], str | None] | None = None,
-            runtime: Path | None = None) -> dict:
+            runtime: Path | None = None, approved: frozenset | None = None) -> dict:
     """Apply the plan: probe executor first, then host-local kinds."""
     from ..host_guard import try_reclaim_guard
 
@@ -473,11 +554,21 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
     data = result.probe_data
     manifest = env.runtime / "resources" / "deletions" / f"{run_id}.jsonl"
     if result.probe_candidates:
-        revalidate = probe_revalidator(env, deadline=deadline, extra=probe_extra)
+        revalidate = probe_revalidator(env, deadline=deadline, extra=probe_extra,
+                                       policy=result.policy, approved=approved)
+
+        def scope(item: Mapping[str, Any]) -> dict:
+            if item.get("kind") != "worktree":
+                return {}
+            # Always present for a workspace: the teardown removes nothing else.
+            return {"teardown_scope": revalidate.scopes.get(
+                str(item.get("locator") or ""), {"containers": [], "volumes": [], "networks": []})}
+
         payload = service.cleanup(
             plan_id=data["plan_id"], confirm=True, trigger=trigger,
             budget_seconds=max(deadline - env.monotonic(), 1.0), run_id=run_id,
-            revalidate=revalidate,
+            revalidate=revalidate, execution_purpose=EXECUTION_PURPOSE,
+            candidate_extra=scope,
         )
         out["probe"] = payload
         # Items revalidation kept never reached the probe; record them in the
@@ -497,6 +588,9 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
         if lost:
             out["stopped"] = lost
             return out
+        if payload.get("status") == "refused":
+            out["stopped"] = str((payload.get("error") or {}).get("code") or "plan_refused")[:64]
+            return out
         if payload.get("status") == "skipped":
             out["stopped"] = "host_reclaim_busy"
             return out
@@ -506,12 +600,15 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
         host_items = [item for item in host_items if host_filter(item) != "not_approved"]
     if not host_items:
         return out
+    def image_refs() -> tuple[frozenset, bool]:
+        return ev.hosted_image_refs(env.sandbox_home)
+
     fresh = Revalidator(
         policy=result.policy, run=env.run, now=env.wall,
         pins=lambda: _fresh_pins(env),
-        busy_paths=lambda: ev.process_paths(env.proc_root, uid=env.uid, run=env.run)[0],
+        busy_paths=lambda: _fresh_busy(env, deadline),
         safety=_safety_check(env), uid=env.uid, tmp_root=env.tmp_root,
-        sandbox_home=env.sandbox_home,
+        sandbox_home=env.sandbox_home, image_refs=image_refs,
     )
 
     def revalidator(item: kp.KeepSetItem) -> str | None:
@@ -568,21 +665,44 @@ def applied_counts(applied: Mapping[str, Any]) -> dict:
 # preview and one-time approved apply
 # --------------------------------------------------------------------------
 
-def preview_items(result: KeepSetRun) -> list[dict]:
+def preview_items(result: KeepSetRun, env: HostEnv | None = None,
+                  kept: list | None = None) -> list[dict]:
+    """Removable identities; a workspace lists every member its teardown would remove.
+
+    With ``env``, each workspace's stack (every Compose container, volume and
+    network of its projects, plus containers bound to the checkout) is listed
+    as separate identities. A stack that cannot be read or has a pinned,
+    co-tenant or shared member is not offered; it goes to ``kept``.
+    """
     rows: list[dict] = []
     for item in result.probe_candidates:
+        identity = f"{item.get('kind')}:{item.get('locator')}"
+        stack = {"containers": [], "volumes": [], "networks": []}
+        if env is not None and item.get("kind") == "worktree":
+            listed = ev.workspace_stack(env.run, Path(str(item.get("locator") or "")).name)
+            protected = "stack_unreadable" if listed is None else stack_protection(
+                listed, result.policy, result.pins)
+            if protected:
+                if kept is not None:
+                    kept.append({"identity": identity, "reason": protected})
+                continue
+            stack = listed
+        members = stack_identities(stack, item)
         rows.append({
-            "identity": f"{item.get('kind')}:{item.get('locator')}",
+            "identity": identity,
             "kind": item.get("kind"), "locator": item.get("locator"),
             "display_name": item.get("display_name"), "reason": item.get("reason"),
             "bytes": item.get("bytes"), "size_state": item.get("size_state", "measured"),
             "digest": _candidate_digest(item),
-            "containers": _container_identities(item),
+            "containers": members["containers"],
+            "stack": [value for values in members.values() for value in values],
         })
-        for identity in _container_identities(item):
-            rows.append({"identity": identity, "kind": "container",
-                         "workspace": f"{item.get('kind')}:{item.get('locator')}",
-                         "reason": "workspace_stack"})
+        for kind, values in (("container", members["containers"]),
+                             ("stack_volume", members["volumes"]),
+                             ("network", members["networks"])):
+            for value in values:
+                rows.append({"identity": value, "kind": kind, "workspace": identity,
+                             "reason": "workspace_stack"})
     for item in (result.host_plan.items if result.host_plan else ()):
         if item.decision == "remove":
             rows.append({**item.to_dict()})
@@ -688,11 +808,16 @@ def preview(service, env: HostEnv, *, host_config: Mapping[str, Any] | None,
     """Plan and attribute like the routine; write the preview file; remove nothing."""
     policy, configured_mode = preview_policy(host_config)
     begin = env.monotonic()
-    result = plan_keepset(service, policy, env, budget_seconds=budget_seconds * 0.7)
+    # The probe plan is never saved: the one-time apply plans again, and no
+    # plan made here can be executed by any cleanup path.
+    result = plan_keepset(service, policy, env, budget_seconds=budget_seconds * 0.7, persist=False)
     now = env.wall()
-    plan_id = str(result.probe_data.get("plan_id") or secrets.token_hex(16))
-    items = preview_items(result)
+    plan_id = secrets.token_hex(16)
+    kept: list[dict] = []
+    items = preview_items(result, env, kept)
     block = summary(result)
+    if kept:
+        block["workspaces_kept"] = kept[:100]
     capacity_now = env.capacity()
     block["attribution"] = attribution(
         env, result, capacity_before=capacity_now, capacity_after=capacity_now, removal_bytes=0,
@@ -744,8 +869,11 @@ def apply_approved(service, env: HostEnv, *, host_config: Mapping[str, Any] | No
             return "not_approved"
         if _candidate_digest(item) != row.get("digest"):
             return "changed"
+        # Every stack member the preview listed must be approved too; the
+        # revalidator also requires it of every member listed now.
         if item.get("kind") == "worktree" and any(
-                container not in approved_set for container in _container_identities(item)):
+                member not in approved_set
+                for member in list(row.get("stack") or ()) + _container_identities(item)):
             return "incompletely_approved"
         return None
 
@@ -758,14 +886,16 @@ def apply_approved(service, env: HostEnv, *, host_config: Mapping[str, Any] | No
 
     run_id = secrets.token_hex(16)
     applied = execute(service, result, env, run_id=run_id, trigger="one_time_approved",
-                      deadline=deadline, host_filter=host_filter, probe_extra=probe_extra)
+                      deadline=deadline, host_filter=host_filter, probe_extra=probe_extra,
+                      approved=frozenset(approved_set))
     counts = applied_counts(applied)
     host_planned = {item.identity for item in (result.host_plan.items if result.host_plan else ())
                     if item.decision == "remove"}
     probe_planned = {f"{item.get('kind')}:{item.get('locator')}" for item in result.probe_candidates}
     no_longer_eligible = sorted(
         key for key in approved_set
-        if not key.startswith("container:") and key not in host_planned and key not in probe_planned)
+        if not key.startswith(("container:", "stack_volume:", "network:"))
+        and key not in host_planned and key not in probe_planned)
     report = {
         "plan_id": plan_id, "run_id": run_id,
         "manifest": f"deletions/{run_id}.jsonl",
@@ -787,5 +917,5 @@ __all__ = [
     "OperationRefused", "apply_approved", "preview", "preview_policy",
     "HostEnv", "KeepSetRun", "applied_counts", "attribution", "execute", "legacy_globs",
     "plan_keepset", "preview_items", "probe_revalidator", "read_preview", "read_selection",
-    "summary", "write_preview",
+    "stack_identities", "stack_protection", "summary", "write_preview",
 ]

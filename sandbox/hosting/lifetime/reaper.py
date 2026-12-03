@@ -197,13 +197,18 @@ def _followed(remote: str | None, slug: str | None) -> bool:
 
 
 def _host_stack_cleanup(home: Path, record: hs.TargetRecord, manifest: Manifest) -> list[dict]:
-    """Remove this host's own stack records and ``runtime/stacks/<slug>`` for the target.
+    """Remove this host's own stack record and ``runtime/stacks/<slug>`` for the target.
 
     Only when the stack registry is under ``home`` (the reaper's own host), and
     never for a stack a follow names: its next poll must still see the record
-    to pause as ``stack_reaped`` (spec 089).
+    to pause as ``stack_reaped`` (spec 089). The reaped record must name a
+    stack copy, and only the one local record of that copy (same project,
+    environment, slug and copy id, whatever remote name it was made through)
+    is forgotten; a record of the same stack on another remote is another
+    copy and stays, and more than one match keeps them all. A slug directory
+    another record still uses stays too (:func:`host_stack.forget_stack`).
     """
-    if not _host_local(home):
+    if not _host_local(home) or record.stack is None or not record.stack.copy_id:
         return []
     from sandbox.commands import host_stack
     from sandbox.hosting import stack_registry
@@ -213,7 +218,11 @@ def _host_stack_cleanup(home: Path, record: hs.TargetRecord, manifest: Manifest)
             matches = [item for item in registry.data["stacks"].values() if isinstance(item, dict)
                        and item.get("project") == record.project
                        and item.get("environment") == record.environment
-                       and (record.slug is None or item.get("slug") == record.slug)]
+                       and item.get("slug") == record.slug
+                       and item.get("copy_id") == record.stack.copy_id]
+            if len(matches) > 1:
+                return [{"slug": item.get("slug"), "remote": item.get("remote"), "status": "kept",
+                         "reason": "ambiguous_copy"} for item in matches]
             for item in matches:
                 slug, remote = item.get("slug"), item.get("remote")
                 if _followed(remote, slug):
@@ -222,8 +231,8 @@ def _host_stack_cleanup(home: Path, record: hs.TargetRecord, manifest: Manifest)
                 manifest.append({"phase": "intent", "kind": "stack_dir",
                                  "path": str(stack_registry.stack_dir(slug)),
                                  "compose_project": record.compose_project})
-                host_stack.forget_stack(registry, item)
-                rows.append({"slug": slug, "status": "removed"})
+                forgotten = host_stack.forget_stack(registry, item)
+                rows.append({"slug": slug, "status": "removed", **forgotten})
     except (TimeoutError, OSError, RuntimeError, stack_registry.StackRegistryError) as exc:
         rows.append({"status": "kept", "reason": type(exc).__name__})
     return rows
@@ -292,7 +301,8 @@ def _teardown(home: Path, record: hs.TargetRecord, store: hs.Store, manifest: Ma
     # Steps run in order; each is safe to repeat after an interruption. A Caddy
     # route is always cleaned: the reload also covers a file an earlier run removed.
     if found["route"] or front_door == "caddy":
-        timeout = nginx_edge.TRANSACTION_TIMEOUT_SECONDS + 30 if front_door == "nginx" else 120
+        timeout = (nginx_edge.TRANSACTION_TIMEOUT_SECONDS + 30 if front_door == "nginx"
+                   else destroy.CADDY_LOCK_WAIT_SECONDS + 4 * destroy.CADDY_PHASE_TIMEOUT_SECONDS + 30)
         result = runner(_route_command(name, front_door, route), timeout)
         if result.returncode != 0:
             raise RuntimeError(f"route removal failed (exit {result.returncode})")

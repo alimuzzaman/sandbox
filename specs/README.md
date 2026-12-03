@@ -90,6 +90,7 @@ may also add `research.md`, `data-model.md`, contracts, and quickstarts.
 | 084 | Front-Door-Only Refresh for Hosted Targets | In progress | Live refresh by the orchestrator after merge | Feedback e674a79e |
 | 088 | Stack Page Access | Open (6 of 26) | — | Internal |
 | 089 | Stack Branch Follower | Open (1 of 13) | — | Internal |
+| 090 | Keep-Set-First Host Cleanup Routine | Open (1 of 15) | — | Internal |
 
 Statuses are counted from each feature's `tasks.md` (reconciled 2026-10-08). `Ledger closed`
 means no unchecked task; `Open (n of m)` counts unchecked tasks, which are mostly

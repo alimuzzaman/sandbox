@@ -59,7 +59,17 @@ class GitState(unittest.TestCase):
         for argv in fake.calls:
             self.assertIn("--no-optional-locks", argv)
             self.assertIn("core.fsmonitor=false", argv)
-        self.assertIn(["status", "--porcelain", "-uno"], [c[c.index("-C") + 2:] for c in fake.calls])
+        verbs = [c[c.index("-C") + 2:] for c in fake.calls]
+        self.assertIn(["status", "--porcelain", "--untracked-files=normal"], verbs)
+        self.assertFalse(any("-uno" in verb for verb in verbs))
+
+    def test_untracked_files_are_uncommitted_work(self):
+        # An idle checkout holding a new source file or a patch nobody added
+        # is not clean: deleting it would lose that work.
+        self.assertEqual(ev.git_state(self.root, FakeGit(status="?? patch.diff\n?? src/new.php\n")),
+                         ("uncommitted", "untracked_files"))
+        self.assertEqual(ev.git_state(self.root, FakeGit(status="?? new.php\n M a.php\n")),
+                         ("uncommitted", "tracked_files_modified"))
 
     def test_immutable_source_branch_and_private_gitdir(self):
         shutil.rmtree(self.root / ".git")
@@ -150,6 +160,80 @@ class ProcessPaths(unittest.TestCase):
         self.assertIsNone(ev.privileged_process_targets(denied, self.proc))
         failed = lambda argv, timeout: (0, "", "") if argv[-1] == "true" else (1, "", "boom")  # noqa: E731
         self.assertIsNone(ev.privileged_process_targets(failed, self.proc))
+
+
+    def test_a_failed_or_timed_out_privileged_scan_is_incomplete(self):
+        # sudo is allowed, so other users' processes must be read; a scan that
+        # fails or runs out of time never passes as a complete process table.
+        self.process(14, "/mine")
+        timeouts = []
+
+        def run(argv, timeout):
+            timeouts.append(timeout)
+            if argv == ["sudo", "-n", "true"]:
+                return 0, "", ""
+            return 124, "", ""
+
+        busy, complete, reason = ev.process_paths(self.proc, uid=os.getuid(), run=run, timeout=7.5)
+        self.assertFalse(complete)
+        self.assertEqual(reason, "privileged_process_scan_failed")
+        self.assertEqual(timeouts[-1], 7.5)
+        self.assertEqual(ev.privileged_process_scan(run, self.proc, timeout=3.0), (None, False))
+        denied = lambda argv, timeout: (1, "", "")  # noqa: E731
+        self.assertEqual(ev.privileged_process_scan(denied, self.proc), (None, True))
+
+
+class WorkspaceStack(unittest.TestCase):
+    WS = "repo-workspace-0123456789ab"
+    PROJECT = "sandbox-repo-workspace-0123456789ab"
+
+    def engine(self, *, outside_user=False, outside_endpoint=False, fail=None):
+        label = "label=com.docker.compose.project=" + self.PROJECT
+
+        def run(argv, timeout):
+            if fail and fail in argv:
+                return 1, "", "Cannot connect"
+            if argv[:3] == ["docker", "ps", "-a"] and "--format" in argv:
+                return 0, f"{self.PROJECT}\nsandbox-host-site-prod\nother\n", ""
+            if argv[:3] == ["docker", "volume", "ls"] and "--format" in argv:
+                return 0, f"{self.PROJECT}\n", ""
+            if argv == ["docker", "ps", "-aq", "--no-trunc", "--filter", label]:
+                return 0, "c" * 64 + "\n", ""
+            if argv[:3] == ["docker", "container", "inspect"]:
+                return 0, json.dumps([{"Id": "c" * 64, "Name": "/web", "Config": {"Labels": {
+                    "com.docker.compose.project": self.PROJECT}}, "State": {}, "Mounts": []}]), ""
+            if argv == ["docker", "volume", "ls", "-q", "--filter", label]:
+                return 0, self.PROJECT + "_db\n", ""
+            if argv[:3] == ["docker", "volume", "inspect"]:
+                return 0, json.dumps([{"Name": self.PROJECT + "_db", "Labels": {}}]), ""
+            if argv == ["docker", "network", "ls", "-q", "--no-trunc", "--filter", label]:
+                return 0, "n" * 64 + "\n", ""
+            if argv[:3] == ["docker", "network", "inspect"]:
+                endpoints = {"c" * 64: {}}
+                if outside_endpoint:
+                    endpoints["x" * 64] = {}
+                return 0, json.dumps([{"Id": "n" * 64, "Name": self.PROJECT + "_default",
+                                       "Containers": endpoints}]), ""
+            if argv[:5] == ["docker", "ps", "-aq", "--no-trunc", "--filter"] and argv[5].startswith("volume="):
+                return 0, "c" * 64 + ("\n" + "y" * 64 if outside_user else "") + "\n", ""
+            raise AssertionError(argv)
+        return run
+
+    def test_every_member_is_listed_with_what_could_keep_it(self):
+        stack = ev.workspace_stack(self.engine(), self.WS)
+        self.assertEqual(stack["projects"], [self.PROJECT])
+        self.assertEqual([row["id"] for row in stack["containers"]], ["c" * 64])
+        self.assertEqual([row["name"] for row in stack["volumes"]], [self.PROJECT + "_db"])
+        self.assertEqual([row["id"] for row in stack["networks"]], ["n" * 64])
+        self.assertEqual(stack["volumes"][0]["outside_users"], [])
+        self.assertEqual(stack["networks"][0]["outside_endpoints"], [])
+        shared = ev.workspace_stack(self.engine(outside_user=True, outside_endpoint=True), self.WS)
+        self.assertEqual(shared["volumes"][0]["outside_users"], ["y" * 64])
+        self.assertEqual(shared["networks"][0]["outside_endpoints"], ["x" * 64])
+
+    def test_unreadable_engine_and_non_workspaces(self):
+        self.assertIsNone(ev.workspace_stack(self.engine(fail="network"), self.WS))
+        self.assertEqual(ev.workspace_stack(self.engine(), "plain-checkout")["containers"], [])
 
 
 class TmpItems(unittest.TestCase):
@@ -312,6 +396,35 @@ class HostedSources(unittest.TestCase):
         self.assertTrue(items["site"]["is_dir"] and items["site"]["walk_complete"])
         self.assertTrue(items["link"]["symlink"])
         self.assertIsNone(ev.hosted_source_state(root / "absent", deadline=time.monotonic() + 5))
+
+    def test_a_symlinked_deploy_src_or_hosts_is_never_listed(self):
+        elsewhere = self.home / "elsewhere"
+        (elsewhere / "hosts" / "victim").mkdir(parents=True)
+        os.symlink(elsewhere, self.home / "deploy-src")
+        listed = ev.hosted_sources(self.home)
+        self.assertEqual((listed["complete"], listed["items"]), (False, []))
+        self.assertEqual(ev.hosted_source_path_safe(self.home, self.home / "deploy-src" / "hosts" / "victim"),
+                         "unsafe_path")
+        (self.home / "deploy-src").unlink()
+        (self.home / "deploy-src").mkdir()
+        os.symlink(elsewhere / "hosts", self.home / "deploy-src" / "hosts")
+        self.assertFalse(ev.hosted_sources(self.home)["complete"])
+        self.assertEqual(ev.hosted_source_path_safe(self.home, self.home / "deploy-src" / "hosts" / "victim"),
+                         "unsafe_path")
+        (self.home / "deploy-src" / "hosts").unlink()
+        (self.home / "deploy-src" / "hosts" / "site").mkdir(parents=True)
+        self.assertIsNone(ev.hosted_source_path_safe(self.home, self.home / "deploy-src" / "hosts" / "site"))
+        os.symlink(elsewhere / "hosts" / "victim", self.home / "deploy-src" / "hosts" / "leaf")
+        self.assertEqual(ev.hosted_source_path_safe(self.home, self.home / "deploy-src" / "hosts" / "leaf"),
+                         "unsafe_path")
+
+    def test_mount_table_reads_nested_mounts(self):
+        table = "/\n/srv/home/deploy-src/hosts/site/wp/uploads\n/srv/with\\x20space\n"
+        run = lambda argv, timeout: (0, table, "")  # noqa: E731
+        self.assertTrue(ev.mounted_within(run, "/srv/home/deploy-src/hosts/site"))
+        self.assertFalse(ev.mounted_within(run, "/srv/home/deploy-src/hosts/other"))
+        self.assertTrue(ev.mounted_within(run, "/srv/with space"))
+        self.assertIsNone(ev.mounted_within(lambda argv, timeout: (1, "", "no findmnt"), "/x"))
 
     def test_references_come_from_every_sandbox_record(self):
         from sandbox.hosting.lifetime import hoststore as hs

@@ -304,10 +304,9 @@ def plan(state: dict, entry: dict, remote_name: str, project: str, environment: 
                            " cannot be read; repair it before destroying", "state_unreadable")
     from sandbox.hosting.front_door import front_door_mode
     front_door = (record or {}).get("front_door") or front_door_mode(entry)
-    if front_door != "nginx":
-        # Caddy route removal cannot prove its reload took effect on a retry.
-        raise DestroyError(f"host destroy supports the nginx front door; this target uses {front_door}",
-                           "front_door_capability_unavailable")
+    if front_door not in ("nginx", "caddy"):
+        raise DestroyError(f"host destroy supports the nginx and caddy front doors; this target uses "
+                           f"{front_door}", "front_door_capability_unavailable")
     home = remote.resolve_sandbox_home(entry)
     paths = _paths(home, project, environment)
     route = _route_file(name, front_door)
@@ -478,8 +477,18 @@ def _other_lifetime_source_owner(entry, project: str, name: str) -> bool:
 
 
 def _remove_edge(entry: dict, name: str, front_door: str, route_present: bool) -> None:
-    """Remove the route if present, then always the certificates (retries included)."""
-    if route_present:
+    """Remove the route if present, then always the certificates (retries included).
+
+    A Caddy route is always cleaned, under the Caddy transaction lock: the
+    reload also covers a file an earlier, interrupted run already removed.
+    """
+    if front_door == "caddy":
+        result = remote.ssh_run(entry, caddy_route_cleanup_command(name),
+                                timeout=CADDY_LOCK_WAIT_SECONDS + 4 * CADDY_PHASE_TIMEOUT_SECONDS + 30)
+        if result.returncode != 0 or "route=absent" not in (result.stdout or "").split():
+            raise DestroyError(f"Caddy route removal failed (exit {result.returncode}); state kept",
+                               "edge_cleanup_failed")
+    elif route_present:
         from sandbox.hosting.front_door import nginx as nginx_edge
         nginx_edge.remove_route(entry, nginx_edge_name(name))
     result = remote.ssh_run(entry, edge_cleanup_command(name, front_door), timeout=120)
@@ -508,21 +517,52 @@ def edge_cleanup_command(name: str, front_door: str) -> str:
     return command
 
 
+# The host-global lock every Caddy fragment transaction holds
+# (``sandbox.commands.hosting._CADDY_LOCK_PATH``; listed in
+# ``sandbox.resources.host_guard.APPLY_TRANSACTION_LOCKS``).
+CADDY_LOCK_PATH = "/run/lock/sandbox-hosting-caddy.lock"
+CADDY_LOCK_WAIT_SECONDS = 30
+CADDY_PHASE_TIMEOUT_SECONDS = 30
+_CADDY_ROUTE_SCRIPT = """set -u
+route=$1
+rm -f "$route" || exit 1
+if [ -e "$route" ]; then exit 1; fi
+if ! command -v systemctl >/dev/null 2>&1; then echo caddy=observe_failed; exit 72; fi
+timeout {timeout} systemctl is-active --quiet caddy
+state=$?
+if [ "$state" = 0 ]; then
+  command -v caddy >/dev/null 2>&1 || {{ echo caddy=observe_failed; exit 72; }}
+  timeout {timeout} caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 || exit 70
+  timeout {timeout} systemctl reload caddy || exit 71
+  echo caddy=reloaded
+elif [ "$state" = 3 ]; then
+  echo caddy=inactive
+else
+  echo caddy=observe_failed
+  exit 72
+fi
+echo route=absent
+"""
+
+
 def caddy_route_cleanup_command(name: str) -> str:
     """Shell that removes a Caddy target's route file and reloads a running Caddy.
 
-    The reload runs whenever Caddy is active, also when the file is already gone,
-    so a retry after an interrupted removal still makes the loaded config match
-    disk. A host where Caddy is not installed or not running has nothing serving
-    the route, so the file removal alone is enough.
+    It runs under the same host-global lock as every Caddy fragment apply
+    (:data:`CADDY_LOCK_PATH`), so a teardown can never remove a file or
+    reload between another transaction's validation and its reload. The
+    reload runs whenever Caddy is active, also when the file is already gone,
+    so a retry after an interrupted removal still makes the loaded config
+    match disk. Only ``systemctl is-active`` exit 3 counts as inactive
+    (nothing serves the route); any other failure, a timeout or a missing
+    ``systemctl`` means the state is unknown and the command fails (72).
     """
     route = shlex.quote(_route_file(name, "caddy"))
+    script = _CADDY_ROUTE_SCRIPT.format(timeout=CADDY_PHASE_TIMEOUT_SECONDS)
     return ("set -u; if [ \"$(id -u)\" = 0 ]; then SUDO=; else SUDO=sudo; fi; "
-            f"$SUDO rm -f {route} || exit 1; ! $SUDO test -e {route} || exit 1; "
-            "if command -v caddy >/dev/null 2>&1 && systemctl is-active --quiet caddy; then "
-            "$SUDO caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 || exit 1; "
-            "$SUDO systemctl reload caddy || exit 1; echo caddy=reloaded; else echo caddy=inactive; fi; "
-            "echo route=absent")
+            "$SUDO install -d -m 0755 /run/lock || exit 1; "
+            f"$SUDO flock -w {CADDY_LOCK_WAIT_SECONDS} {shlex.quote(CADDY_LOCK_PATH)} "
+            f"sh -c {shlex.quote(script)} sandbox-caddy-route {route}")
 
 
 def nginx_edge_name(name: str) -> str:
@@ -654,12 +694,17 @@ def _bounded_lock(factory, label: str, deadline: float, *, after_effects: bool =
 
 def execute(entry: dict, remote_name: str, project: str, environment: str, *,
             clear_fenced: bool = False, client_factory=None,
-            lock_wait: float = 600) -> dict:
+            lock_wait: float = 600, after_removal=None) -> dict:
     """Remove the target under its mutation transaction; state goes last.
 
     The shared state lock is never held across an SSH call, so a slow remote does not
     stall other targets. It is held across the Cloudflare calls and the state removal,
     which are bounded per request, so another target's apply cannot land between them.
+
+    ``after_removal(result)`` runs once the target is destroyed (or found
+    absent) while the target lease and locks are still held, so releasing its
+    lifetime record cannot race a new apply's claim; its return value is
+    reported as ``forgotten``.
     """
     from sandbox.hosting.recovery.repository import RecoveryRepository
     key = f"{remote_name}/{project}/{environment}"
@@ -718,9 +763,11 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                     else:
                         markers.pop(key, None)
                     repository._write(latest)
-                return {"state": "absent", "target": key, "remote": _retained(found["remote"]),
-                        "coverage_release": "unknown" if remaining else "released"}
-            return {"state": "absent", "target": key, "remote": _retained(found["remote"])}
+                return _after(after_removal, {
+                    "state": "absent", "target": key, "remote": _retained(found["remote"]),
+                    "coverage_release": "unknown" if remaining else "released"})
+            return _after(after_removal, {"state": "absent", "target": key,
+                                          "remote": _retained(found["remote"])})
         if found["fences"] and not clear_fenced:
             raise DestroyError(
                 "target is fenced by " + ", ".join(found["fences"]) +
@@ -818,12 +865,19 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                 release_status = "unknown" if remaining else "released"
             except Exception:
                 release_status = "unknown"
-    found.pop("_records", None)
-    result = {"state": "destroyed", **found, "cloudflare": cloud}
-    if claims:
-        result["shared_coverage_rows"] = found.get("shared_coverage_retained", [])
-        result["shared_coverage_retained"] = True
-        result["coverage_release"] = release_status
+        found.pop("_records", None)
+        result = {"state": "destroyed", **found, "cloudflare": cloud}
+        if claims:
+            result["shared_coverage_rows"] = found.get("shared_coverage_retained", [])
+            result["shared_coverage_retained"] = True
+            result["coverage_release"] = release_status
+        return _after(after_removal, result)
+
+
+def _after(after_removal, result: dict) -> dict:
+    """Run ``execute``'s ``after_removal`` (locks still held) and report it."""
+    if after_removal is not None:
+        result["forgotten"] = after_removal(result)
     return result
 
 

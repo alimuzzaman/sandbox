@@ -457,14 +457,35 @@ def select_volumes(volumes, containers, policy: HostCleanupPolicy, *, now: float
     return items
 
 
+def hosted_image_keep(locator: str, tagged: bool, hosted_image_refs: Iterable[str],
+                      hosted_config_complete: bool) -> str | None:
+    """Why a registered hosted site's Compose files keep this image reference.
+
+    ``hosted_site_image`` when a hosted site names it (a pinned tag, a bare
+    repository, or a ``${VAR}`` pattern), ``hosted_configuration_unreadable``
+    when those files could not all be read. Used at planning and again, with
+    freshly read references, right before a tag is removed.
+    """
+    configured = set(hosted_image_refs)
+    configured_repos = {ref.split("@", 1)[0].rsplit(":", 1)[0] if ":" in ref.split("/")[-1] else ref
+                        for ref in configured if "${" in ref or ":" not in ref.split("/")[-1]}
+    repo = locator.rsplit(":", 1)[0] if tagged and ":" in locator.split("/")[-1] else (
+        locator if tagged else "")
+    if tagged and (locator in configured or repo in configured_repos
+                   or any(_glob_match(locator, [ref.replace("${", "*").split("}")[0] + "*"])
+                          for ref in configured if "${" in ref)):
+        return "hosted_site_image"
+    if not hosted_config_complete:
+        return "hosted_configuration_unreadable"
+    return None
+
+
 def select_images(images, containers, policy: HostCleanupPolicy, *, now: float,
                   pins: Mapping[str, Any], hosted_image_refs: Iterable[str],
                   hosted_config_complete: bool) -> list[KeepSetItem]:
     used_ids = _container_image_ids(containers)
     used_refs = _container_image_refs(containers)
-    configured = set(hosted_image_refs)
-    configured_repos = {ref.split("@", 1)[0].rsplit(":", 1)[0] if ":" in ref.split("/")[-1] else ref
-                        for ref in configured if "${" in ref or ":" not in ref.split("/")[-1]}
+    configured = frozenset(hosted_image_refs)
     items: list[KeepSetItem] = []
     for image in images:
         image_id = str(image.get("id") or "")
@@ -492,12 +513,8 @@ def select_images(images, containers, policy: HostCleanupPolicy, *, now: float,
                 keep = "pinned"
             elif is_hosted_project((labels or {}).get("com.docker.compose.project")):
                 keep = "hosted_site"
-            elif tags and (locator in configured or repo in configured_repos
-                           or any(_glob_match(locator, [ref.replace("${", "*").split("}")[0] + "*"])
-                                  for ref in configured if "${" in ref)):
-                keep = "hosted_site_image"
-            elif not hosted_config_complete:
-                keep = "hosted_configuration_unreadable"
+            else:
+                keep = hosted_image_keep(locator, bool(tags), configured, hosted_config_complete)
             if keep is None:
                 keep = _recent(created, now, policy.idle_window_seconds)
             if keep is None and owner != "sandbox":
@@ -871,7 +888,7 @@ def reconcile_attribution(*, used_bytes: int | None, categories: Mapping[str, in
 
 __all__ = [
     "CachePlan", "CoTenant", "DEFAULT_BUILD_CACHE_CAP", "DEFAULT_IDLE_WINDOW_SECONDS",
-    "HostCleanupPolicy", "KeepSetContext", "KeepSetItem", "KeepSetPlan",
+    "HostCleanupPolicy", "KeepSetContext", "KeepSetItem", "KeepSetPlan", "hosted_image_keep",
     "KeepSetPolicyError", "LEGACY_GLOB_REPORT_RUNS", "evidence_digest",
     "image_ownership", "is_anonymous_volume", "kept_by_reason", "legacy_glob_report",
     "parse_policy", "parse_size", "plan_build_cache", "reconcile_attribution",

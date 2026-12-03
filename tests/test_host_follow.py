@@ -987,6 +987,50 @@ class ReviewCommandTests(FollowCase):
         self.assertEqual(held, [True, True])
 
 
+    def test_deploy_keys_change_under_the_follow_lock_then_the_units_lock(self):
+        """Finding 8: key creation, reuse and deletion share one lock order."""
+        order, held = [], []
+        lock, units_lock = self.store.lock, self.store.units_lock
+
+        @contextlib.contextmanager
+        def named(name):
+            order.append("follow")
+            with lock(name):
+                yield
+
+        @contextlib.contextmanager
+        def units_first():
+            order.append("units")
+            with units_lock():
+                yield
+
+        def probe(step):
+            follow = self.store._name("dev") + ".state"
+            with self.store._flock(follow, blocking=False) as free_follow, \
+                    self.store._flock("units", blocking=False) as free_units:
+                held.append((step, not free_follow, not free_units))
+
+        ensure_key, remove_unused = git.ensure_key, host_follow._remove_unused_keys
+
+        def ensure(*args, **kwargs):
+            probe("ensure_key")
+            return ensure_key(*args, **kwargs)
+
+        def remove(*args, **kwargs):
+            probe("remove_keys")
+            return remove_unused(*args, **kwargs)
+
+        with patch.object(self.store, "lock", named), patch.object(self.store, "units_lock", units_first), \
+                patch.object(git, "ensure_key", side_effect=ensure), \
+                patch.object(host_follow, "_remove_unused_keys", side_effect=remove):
+            self.add()
+            host_follow._key(owner_args("key"))
+            host_follow._remove(owner_args("remove"))
+        self.assertEqual(order, ["follow", "units"] * 3)
+        self.assertTrue(held)
+        self.assertEqual({step for step, *_ in held}, {"ensure_key", "remove_keys"})
+        self.assertTrue(all(follow and units for _step, follow, units in held), held)
+
 class OwnerTargetTests(unittest.TestCase):
     def test_a_changed_retained_context_is_a_json_refusal_not_a_traceback(self):
         from sandbox.hosting.server_cli_target import OwnerTargetUnavailable

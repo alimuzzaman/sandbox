@@ -478,11 +478,16 @@ def git_state(path: str | Path, run: Runner = default_run) -> tuple[str, str]:
            for line in out.splitlines()):
         # A commit made here and then moved away from is still local work.
         return "unpushed", "local_commits_in_reflog"
-    code, out, _err = run([*git, "status", "--porcelain", "-uno"], GIT_TIMEOUT)
+    # Untracked files count: a new source file or a patch nobody added is work
+    # too (ignored files are not listed).
+    code, out, _err = run([*git, "status", "--porcelain", "--untracked-files=normal"], GIT_TIMEOUT)
     if code != 0:
         return "unverifiable", "status_unreadable"
-    if out.strip():
+    lines = [line for line in out.splitlines() if line.strip()]
+    if any(not line.startswith("??") for line in lines):
         return "uncommitted", "tracked_files_modified"
+    if lines:
+        return "uncommitted", "untracked_files"
     return "clean", "materialized_commit"
 
 
@@ -527,35 +532,48 @@ def _clean_link(target: str) -> str | None:
     return os.path.normpath(target)
 
 
-def privileged_process_targets(run: Runner, proc_root: str | Path = "/proc") -> list[str] | None:
+PROCESS_SCAN_TIMEOUT = 60.0
+
+
+def privileged_process_scan(run: Runner, proc_root: str | Path = "/proc", *,
+                            timeout: float = PROCESS_SCAN_TIMEOUT) -> tuple[list[str] | None, bool]:
     """Working dirs and open files of every user's processes, through ``sudo -n``.
 
-    Read-only (``find -printf %l`` of ``<pid>/cwd`` and ``<pid>/fd/*``). None
-    when ``sudo -n`` is not allowed or the listing failed; a process that
-    exits during the walk only makes ``find`` exit 1 with the rest listed.
+    Read-only (``find -printf %l`` of ``<pid>/cwd`` and ``<pid>/fd/*``).
+    Returns ``(targets, ok)``: ``(None, True)`` when ``sudo -n`` is not
+    allowed (only this uid's processes can be read), ``(None, False)`` when it
+    is allowed but the listing failed or timed out. A process that exits
+    during the walk only makes ``find`` exit 1 with the rest listed.
     """
-    code, _out, _err = run(["sudo", "-n", "true"], 10)
+    code, _out, _err = run(["sudo", "-n", "true"], min(10.0, max(timeout, 1.0)))
     if code != 0:
-        return None
+        return None, True
     root = os.path.normpath(str(proc_root))
     code, out, _err = run(["sudo", "-n", "find", root, "-mindepth", "2", "-maxdepth", "3",
                            "(", "-path", f"{root}/[0-9]*/cwd", "-o", "-path", f"{root}/[0-9]*/fd/*", ")",
-                           "-printf", "%l\\0"], 60)
+                           "-printf", "%l\\0"], max(timeout, 1.0))
     if code not in (0, 1) or (code == 1 and not out):
-        return None
-    return [item for item in out.split("\0") if item]
+        return None, False
+    return [item for item in out.split("\0") if item], True
+
+
+def privileged_process_targets(run: Runner, proc_root: str | Path = "/proc") -> list[str] | None:
+    """:func:`privileged_process_scan`'s targets; None when unavailable or failed."""
+    return privileged_process_scan(run, proc_root)[0]
 
 
 def process_paths(proc_root: str | Path = "/proc", *, uid: int | None = None,
-                  run: Runner | None = None) -> tuple[frozenset, bool, str | None]:
+                  run: Runner | None = None,
+                  timeout: float = PROCESS_SCAN_TIMEOUT) -> tuple[frozenset, bool, str | None]:
     """Paths (and every ancestor) of process working dirs and open files.
 
     Returns ``(busy_paths, complete, reason)``. With ``run``, every user's
     processes are read through ``sudo -n`` first (another account, such as a
     co-tenant's agent, may hold a Sandbox path); without it, or when that is
     not allowed, only this uid's processes are read and a process of another
-    user is skipped. A process that exits is skipped; an unlistable ``/proc``
-    is incomplete.
+    user is skipped. A process that exits is skipped; an unlistable ``/proc``,
+    or an allowed ``sudo -n`` scan that failed or ran out of ``timeout``, is
+    incomplete.
     """
     uid = os.getuid() if uid is None else uid
     root = Path(proc_root)
@@ -596,8 +614,12 @@ def process_paths(proc_root: str | Path = "/proc", *, uid: int | None = None,
                 add(_clean_link(os.readlink(base / "fd" / fd)))
             except OSError:
                 continue
-    for target in (privileged_process_targets(run, root) if run is not None else None) or ():
-        add(_clean_link(target))
+    if run is not None:
+        targets, scanned = privileged_process_scan(run, root, timeout=timeout)
+        if not scanned:
+            return frozenset(busy), False, "privileged_process_scan_failed"
+        for target in targets or ():
+            add(_clean_link(target))
     # Bound Unix sockets (any user's): a listener in /tmp is in use even when
     # no process of ours holds it open.
     try:
@@ -698,9 +720,87 @@ def tmp_item_state(path: str | Path, *, deadline: float) -> dict | None:
 HOSTED_SOURCE_WALK_LIMIT = 200000
 
 
+def hosted_sources_root(sandbox_home: Path) -> Path | None:
+    """``<home>/deploy-src/hosts`` when no part below the home is a symlink.
+
+    None when ``deploy-src`` or ``hosts`` is a symlink, is not a directory,
+    or resolves anywhere but directly under the resolved home: following one
+    would list (and later remove) another tree. A missing directory is fine.
+    """
+    home = Path(sandbox_home)
+    root = home / "deploy-src" / "hosts"
+    for part in (home / "deploy-src", root):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            return root
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return None
+    try:
+        if Path(os.path.realpath(root)) != Path(os.path.realpath(home)) / "deploy-src" / "hosts":
+            return None
+    except OSError:
+        return None
+    return root
+
+
+def hosted_source_path_safe(sandbox_home: Path, path: str | Path) -> str | None:
+    """None when ``path`` is a real directory directly under a safe hosts root, else why not."""
+    root = hosted_sources_root(sandbox_home)
+    if root is None:
+        return "unsafe_path"
+    target = Path(path)
+    if os.path.normpath(str(target.parent)) != os.path.normpath(str(root)):
+        return "not_direct_hosts_child"
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return "already_absent"
+    except OSError:
+        return "unsafe_path"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return "unsafe_path"
+    canonical_root = os.path.realpath(root)
+    canonical = os.path.realpath(target)
+    if os.path.dirname(canonical) != canonical_root or os.path.basename(canonical) != target.name:
+        return "unsafe_path"
+    return None
+
+
+def mounted_within(run: Runner, path: str | Path, *, timeout: float = 30.0) -> bool | None:
+    """Whether ``path`` or anything below it is a mount point; None when unreadable.
+
+    The same mount-table read ``host destroy`` makes before removing a source
+    (``findmnt -rn --raw -o TARGET``), so a bind or volume mounted inside the
+    tree is never descended into.
+    """
+    code, out, _err = run(["findmnt", "-rn", "--raw", "-o", "TARGET"], timeout)
+    if code != 0:
+        return None
+    target = os.path.normpath(str(path))
+    for line in str(out or "").splitlines():
+        mount = line.strip()
+        if not mount:
+            continue
+        # findmnt --raw escapes blanks and backslashes as \xNN.
+        mount = re.sub(r"\\x([0-9a-fA-F]{2})", lambda match: chr(int(match.group(1), 16)), mount)
+        mount = os.path.normpath(mount)
+        if mount == target or mount.startswith(target.rstrip("/") + "/"):
+            return True
+    return False
+
+
 def hosted_sources(sandbox_home: Path, *, budget_seconds: float = 120.0) -> dict:
-    """Direct children of ``deploy-src/hosts`` with their newest activity and size."""
-    root = Path(sandbox_home) / "deploy-src" / "hosts"
+    """Direct children of ``deploy-src/hosts`` with their newest activity and size.
+
+    Incomplete when ``deploy-src`` or ``hosts`` is a symlink or escapes the
+    home (:func:`hosted_sources_root`), so nothing there is ever selected.
+    """
+    root = hosted_sources_root(sandbox_home)
+    if root is None:
+        return {"complete": False, "reason": "hosted_sources_unsafe_path", "items": []}
     deadline = time.monotonic() + budget_seconds
     try:
         names = sorted(os.listdir(root))
@@ -829,6 +929,78 @@ def container_rows(run: Runner) -> list[dict] | None:
     if rows is None:
         return None
     return [_container_row(item) for item in rows if isinstance(item, Mapping)]
+
+
+def workspace_stack(run: Runner, workspace: str) -> dict | None:
+    """Every container, volume and network a workspace's stack teardown would remove.
+
+    The same discovery :func:`~sandbox.resources.workspace_teardown.teardown_workspace_stack`
+    makes (every Compose project the workspace owns, found from the engine),
+    listed by full identity so a preview can name each one and the teardown
+    can be held to exactly that set. Each entry also says what could keep it:
+    a volume another project's container uses, a network with an outside
+    endpoint. None when the engine cannot be read; a checkout that is not a
+    workspace owns no stack.
+    """
+    from sandbox.resources.workspace_teardown import owns_compose_project
+
+    empty = {"projects": [], "containers": [], "volumes": [], "networks": []}
+    if not isinstance(workspace, str) or "-workspace-" not in workspace:
+        return empty
+    label_format = '{{.Label "com.docker.compose.project"}}'
+    projects: list[str] = []
+    for argv in (["docker", "ps", "-a", "--format", label_format],
+                 ["docker", "volume", "ls", "--format", label_format]):
+        names = _ids(run, argv)
+        if names is None:
+            return None
+        projects += [name for name in names if owns_compose_project(workspace, name)
+                     and name not in projects]
+    out = {"projects": sorted(projects), "containers": [], "volumes": [], "networks": []}
+    members: set[str] = set()
+    for project in sorted(projects):
+        label = "label=com.docker.compose.project=" + project
+        ids = _ids(run, ["docker", "ps", "-aq", "--no-trunc", "--filter", label])
+        if ids is None:
+            return None
+        rows = _inspect(run, ["container"], ids) if ids else []
+        if rows is None:
+            return None
+        for row in rows:
+            if isinstance(row, Mapping) and row.get("Id"):
+                item = _container_row(row)
+                item["project"] = project
+                out["containers"].append(item)
+                members.add(item["id"])
+        volumes = _ids(run, ["docker", "volume", "ls", "-q", "--filter", label])
+        if volumes is None:
+            return None
+        vrows = _inspect(run, ["volume"], volumes) if volumes else []
+        if vrows is None:
+            return None
+        for row in vrows:
+            if isinstance(row, Mapping) and row.get("Name"):
+                out["volumes"].append({"name": str(row["Name"]), "project": project,
+                                       "labels": dict(row.get("Labels") or {})})
+        networks = _ids(run, ["docker", "network", "ls", "-q", "--no-trunc", "--filter", label])
+        if networks is None:
+            return None
+        nrows = _inspect(run, ["network"], networks) if networks else []
+        if nrows is None:
+            return None
+        for row in nrows:
+            if isinstance(row, Mapping) and row.get("Id"):
+                out["networks"].append({"id": str(row["Id"]), "name": str(row.get("Name") or ""),
+                                        "project": project,
+                                        "endpoints": sorted(str(key) for key in (row.get("Containers") or {}))})
+    for volume in out["volumes"]:
+        users = _ids(run, ["docker", "ps", "-aq", "--no-trunc", "--filter", "volume=" + volume["name"]])
+        if users is None:
+            return None
+        volume["outside_users"] = sorted(user for user in users if user not in members)
+    for network in out["networks"]:
+        network["outside_endpoints"] = [item for item in network.pop("endpoints") if item not in members]
+    return out
 
 
 def valid_pin_name(name: Any) -> bool:
@@ -1101,6 +1273,7 @@ __all__ = [
     "du_bytes", "git_state", "hosted_image_refs", "hosted_registry_readable", "image_state",
     "lease_records_readable", "privileged_allowed", "process_paths", "read_pins",
     "hosted_sources", "hosted_source_state", "hosted_references", "container_rows",
-    "privileged_process_targets",
+    "privileged_process_scan", "privileged_process_targets",
+    "hosted_sources_root", "hosted_source_path_safe", "mounted_within", "workspace_stack",
     "tmp_item_state", "tmp_items", "valid_pin_name", "volume_state", "write_pins",
 ]

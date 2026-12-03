@@ -794,15 +794,23 @@ as unknown ownership. Any other invalid value refuses the run
   commit to a local branch (`master`, or the immutable
   `sandbox-source-<sha>`) and resets a detached `HEAD` to it. A checkout is
   clean when `HEAD` is that materialized commit (a branch tip written by a
-  push) and `git status --porcelain -uno` is empty; a commit on top of it is
-  `unpushed`, a modified tracked file `uncommitted`, anything that cannot be
-  read `unverifiable`. Git runs only for planned candidates, with repository
+  push) and `git status --porcelain --untracked-files=normal` is empty; a
+  commit on top of it is `unpushed`, a modified tracked file or an untracked
+  (not ignored) file `uncommitted`, anything that cannot be read
+  `unverifiable`. Git runs only for planned candidates, with repository
   hooks and fsmonitor disabled.
 - **Finished-job workspaces (FR-012)**: a workspace whose every job finished
   longer ago than the finished-job threshold is retired with its own stack
-  even if its directory is recent or its tracked files were edited by the
-  job; a pin, lease, unpushed or unverifiable work, a process using it,
-  another project's container or an unfinished job keeps it.
+  even if its directory was modified within the idle window; uncommitted,
+  unpushed or unverifiable work, a pin, lease, a process using it, another
+  project's container or an unfinished job keeps it.
+- **Workspace stacks**: a workspace goes with every container, volume and
+  network of the Compose projects it owns. They are listed again right before
+  its removal; a pinned or co-tenant member, a volume another container uses
+  or a network with an outside endpoint keeps the whole workspace, and the
+  teardown is given exactly the members checked: anything else it finds
+  refuses the workspace (`unapproved_stack_member`) before anything is
+  removed.
 - **What a run removes**: idle checkouts (orphan, expired registry-only,
   released, finished-job and idle base checkouts) with their workspace volumes
   and stacks through the probe executor, expired runtime scratch, then on the
@@ -817,10 +825,14 @@ as unknown ownership. Any other invalid value refuses the run
   with the project or using a path inside it (working directory or bind
   mount), no process holding it, no pin (`hosted_source:<path>`, the name or
   the path) or co-tenant path, and nothing in it changed within the idle
-  window. The item is revalidated with fresh records and containers, then
-  removed under the project's source lock (`.sandbox/host-source-<project>.lock`,
-  the lock `host apply` takes), with one `sudo -n rm -rf --one-file-system`
-  retry for container-written files. The build cache
+  window. Neither `deploy-src`, `hosts` nor the source may be a symlink, and
+  its resolved path must sit directly under the resolved `deploy-src/hosts`.
+  Under the project's source lock (`.sandbox/host-source-<project>.lock`, the
+  lock `host apply` takes) the path, the mount table (`findmnt`, as `host
+  destroy` reads it: nothing mounted at or below the source) and every
+  reference (records, leases, containers, processes, pins) are checked again,
+  then it is removed without leaving its filesystem, with one `sudo -n rm -rf
+  --one-file-system` retry for container-written files. The build cache
   ignores the idle window: `docker buildx prune -f --max-used-space <cap>`
   (falling back to `docker builder prune -f --keep-storage <cap>`) trims least
   recently used cache; cache a running build holds stays and counts toward
@@ -833,9 +845,18 @@ as unknown ownership. Any other invalid value refuses the run
   expired-hosted-target pass still runs first under its own rules.
 - **Revalidation**: every item is checked again immediately before removal
   (attachment, pins, open files, Git state, ownership, idle time, evidence
-  digest). A changed or replaced item is skipped as `changed`; losing safety
-  evidence mid-apply stops the run (`partial`), never as a removal failure.
-  Every outcome goes to the run's deletion manifest.
+  digest), with every safety source read again for that item: engine,
+  hosted-site and lease records, pins, the process table (its `sudo -n` scan
+  bounded by the time left in the run, at most 30 s) and, for an image tag,
+  the hosted sites' Compose files. Checkouts go to the probe one at a time,
+  each right after its own check. A changed or replaced item is skipped as
+  `changed`; losing or failing to complete any safety source mid-apply stops
+  the run (`partial`), never as a removal failure. Every outcome goes to the
+  run's deletion manifest.
+- **Plans**: the probe plan a keep-set run makes is marked for the keep-set
+  path only, and saved only when no safety evidence is missing. `resources
+  cleanup --plan-id` refuses it (`plan_purpose_mismatch`), and a preview
+  saves none at all.
 - **Name globs**: `--exclude` and `resources.reclaim_exclude` protect nothing
   in keep-set mode. Run records 1 to 7 list under `keep_set.legacy_globs` the
   space each glob would have kept; pin what still matters.
@@ -864,15 +885,19 @@ On the host, without the timer:
 `--routine-preview` plans and attributes exactly as a run would, removes
 nothing, and writes `cleanup-routine/previews/<plan_id>.json` with every
 removable item's identity (`worktree:<path>`, `container:<id>`,
-`volume:<name>`, `image:<repo:tag>`, `build_cache:trim`, `tmp:<path>`,
-`hosted_source:<path>`). With a
+`stack_volume:<name>`, `network:<id>`, `volume:<name>`, `image:<repo:tag>`,
+`build_cache:trim`, `tmp:<path>`, `hosted_source:<path>`). A workspace row lists
+its whole stack under `stack`; a workspace whose stack cannot be read or has a
+pinned, co-tenant or shared member is not offered and is listed under
+`summary.workspaces_kept`. With a
 policy still in `legacy` mode it previews as `keep_set`; with no policy it
 refuses (`cleanup_policy_absent`). `--routine-apply-preview` removes only the
 identities listed in `--select-file` (a JSON list or one per line) from that
 preview within 24 hours: no other pass runs (not the hosted-target reaper),
 every rule is applied again, an item whose evidence changed is skipped as
-`changed`, and a workspace whose own stack containers are not all approved is
-skipped as `incompletely_approved`. Pins live in
+`changed`, and a workspace whose stack members (containers, volumes and
+networks, as listed then and again now) are not all approved is skipped as
+`incompletely_approved`; its teardown removes only the approved members. Pins live in
 `cleanup-routine/pins.json` (0600) and match item names, paths or identities;
 `build_cache` pins the whole cache.
 

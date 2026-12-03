@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 from sandbox.resources.keepset import apply as ap
 from sandbox.resources.keepset.policy import KeepSetItem, evidence_digest, parse_policy
@@ -24,13 +25,16 @@ POLICY = parse_policy({"resources": {"cleanup_policy": {
 
 class FakeDocker:
     def __init__(self, *, volume_users="", volume_labels=None, removal=(0, "", ""), engine_up=True,
-                 cache="5GB"):
+                 cache="5GB", mounts=(0, "/\n", "")):
         self.volume_users, self.removal, self.engine_up, self.cache = volume_users, removal, engine_up, cache
+        self.mounts = mounts
         self.volume_labels = {"com.docker.volume.anonymous": ""} if volume_labels is None else volume_labels
         self.calls = []
 
     def __call__(self, argv, timeout):
         self.calls.append(list(argv))
+        if argv[0] == "findmnt":
+            return self.mounts
         if not self.engine_up:
             return 1, "", "Cannot connect to the Docker daemon"
         if argv[:3] == ["docker", "volume", "inspect"]:
@@ -137,6 +141,72 @@ class Volumes(Harness):
         outcome = self.apply([volume_item()], docker)["outcomes"][0]
         self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "container_use"))
         self.assertEqual(self.records()[-1]["verified_absent"], False)
+
+
+class Images(Harness):
+    def item(self, tag="app:old"):
+        from sandbox.resources.keepset.evidence import _epoch
+        return KeepSetItem("image", tag, "sandbox", "dedicated_host", "remove", "unused_image_tag",
+                           bytes=10, digest=evidence_digest("sha256:i1", _epoch("2033-05-15T00:00:00Z")),
+                           extra={"image_id": "sha256:i1"})
+
+    def apply_with_refs(self, refs):
+        revalidate = ap.Revalidator(policy=POLICY, run=FakeDocker(), now=lambda: self.now,
+                                    pins=lambda: self.pins, busy_paths=lambda: self.busy,
+                                    safety=lambda: self.lost, image_refs=refs)
+        run = FakeDocker()
+        return ap.apply_items([self.item()], run_id="r1", manifest=self.manifest, revalidate=revalidate,
+                              run=run, policy=POLICY, deadline=time.monotonic() + 60), run
+
+    def test_a_site_registered_since_the_plan_keeps_its_image(self):
+        # A containerless hosted site that now names the tag in its Compose file.
+        reads = []
+
+        def refs():
+            reads.append(1)
+            return frozenset({"app:old"}), True
+
+        result, run = self.apply_with_refs(refs)
+        self.assertEqual(result["outcomes"][0]["reason"], "hosted_site_image")
+        self.assertEqual(reads, [1])
+        self.assertFalse(any(call[1:3] == ["image", "rm"] for call in run.calls))
+        result, _run = self.apply_with_refs(lambda: (frozenset({"app"}), True))
+        self.assertEqual(result["outcomes"][0]["reason"], "hosted_site_image")
+
+    def test_unreadable_site_configuration_stops_the_run(self):
+        result, run = self.apply_with_refs(lambda: (frozenset(), False))
+        self.assertEqual((result["stopped"], result["outcomes"]), ("hosted_site_configuration", []))
+        self.assertFalse(any(call[1:3] == ["image", "rm"] for call in run.calls))
+
+    def test_an_unclaimed_tag_is_removed(self):
+        result, run = self.apply_with_refs(lambda: (frozenset({"other:1"}), True))
+        self.assertEqual(result["outcomes"][0]["status"], "removed")
+        self.assertIn(["docker", "image", "rm", "app:old"], run.calls)
+
+
+class FreshEvidence(Harness):
+    def test_process_or_pin_evidence_lost_before_an_item_stops_without_a_failure(self):
+        def lost_processes():
+            raise EvidenceLost("process_table")
+
+        def lost_pins():
+            raise EvidenceLost("pins")
+
+        for kwargs, expected in (({"busy_paths": lost_processes}, "process_table"),
+                                 ({"pins": lost_pins}, "pins")):
+            options = {"pins": lambda: self.pins, "busy_paths": lambda: self.busy, **kwargs}
+            revalidate = ap.Revalidator(policy=POLICY, run=FakeDocker(), now=lambda: self.now,
+                                        safety=lambda: None, tmp_root=str(self.dir), **options)
+            path = self.dir / "old"
+            path.mkdir(exist_ok=True)
+            os.utime(path, (OLD, OLD))
+            info = path.lstat()
+            item = KeepSetItem("tmp", str(path), "sandbox", "dedicated_host", "remove", "idle_tmp",
+                               digest=evidence_digest(info.st_ino, OLD, info.st_uid))
+            result = ap.apply_items([item], run_id="r1", manifest=self.manifest, revalidate=revalidate,
+                                    run=FakeDocker(), policy=POLICY, deadline=time.monotonic() + 60)
+            self.assertEqual((result["stopped"], result["outcomes"]), (expected, []))
+            self.assertTrue(path.exists())
 
 
 class BuildCache(Harness):
@@ -263,6 +333,81 @@ class HostedSource(Harness):
                          ["hosted_runtime", "in_use", "changed", "recent", "pinned", "not_direct_hosts_child"])
         for item in (live, busy, changed, recent, pinned):
             self.assertTrue(Path(item.locator).exists())
+
+    def test_a_symlinked_deploy_src_or_hosts_parent_keeps_the_target(self):
+        victim = self.dir / "elsewhere" / "old"
+        (victim / "wp").mkdir(parents=True)
+        (victim / "wp" / "f").write_text("x")
+        for target in (victim / "wp" / "f", victim / "wp", victim):
+            os.utime(target, (OLD, OLD))
+        info = victim.lstat()
+        self.home.mkdir()
+        (self.home / "deploy-src").mkdir()
+        os.symlink(self.dir / "elsewhere", self.root)
+        item = KeepSetItem("hosted_source", str(self.root / "old"), "sandbox", "sandbox_root", "remove",
+                           "hosted_source_orphan", digest=evidence_digest(info.st_ino, OLD, info.st_uid))
+        outcome = self.apply([item], FakeDocker())["outcomes"][0]
+        self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "unsafe_path"))
+        self.assertTrue((victim / "wp" / "f").exists())
+        self.assertEqual(ap._remove_hosted_source(item, run=FakeDocker(), sandbox_home=self.home),
+                         ("skipped", "unsafe_path"))
+        self.assertTrue((victim / "wp" / "f").exists())
+
+    def test_a_mount_inside_the_source_keeps_it(self):
+        item = self.make()
+        mounted = FakeDocker(mounts=(0, f"/\n{item.locator}/wp\n", ""))
+        outcome = self.apply([item], mounted)["outcomes"][0]
+        self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "mount"))
+        self.assertEqual(ap._remove_hosted_source(item, run=mounted, sandbox_home=self.home),
+                         ("skipped", "mount"))
+        self.assertEqual(ap._remove_hosted_source(item, run=FakeDocker(mounts=(1, "", "")),
+                                                  sandbox_home=self.home),
+                         ("skipped", "mount_table_unreadable"))
+        self.assertEqual(self.apply([item], FakeDocker(mounts=(1, "", "")))["stopped"], "mount_table")
+        self.assertTrue(Path(item.locator, "wp", "f").exists())
+
+    def test_references_are_checked_again_under_the_source_lock(self):
+        # A record that appears after the pre-check, while the lock is being
+        # taken, still keeps the source: every check repeats under the lock.
+        item = self.make()
+        checks = []
+
+        def recheck(current):
+            checks.append(current.identity)
+            (self.home / "runtime" / "hosts" / "old").mkdir(parents=True, exist_ok=True)
+            return ap.Revalidator(policy=POLICY, run=FakeDocker(), now=lambda: self.now,
+                                  pins=lambda: self.pins, busy_paths=lambda: self.busy,
+                                  safety=lambda: None, tmp_root=str(self.dir),
+                                  sandbox_home=self.home)(current)
+
+        self.assertEqual(ap._remove_hosted_source(item, run=FakeDocker(), sandbox_home=self.home,
+                                                  recheck=recheck), ("skipped", "hosted_runtime"))
+        self.assertEqual(checks, [item.identity])
+        self.assertTrue(Path(item.locator, "wp", "f").exists())
+
+        def lost(_current):
+            raise EvidenceLost("hosted_site_registry")
+
+        with self.assertRaises(EvidenceLost):
+            ap._remove_hosted_source(item, run=FakeDocker(), sandbox_home=self.home, recheck=lost)
+        self.assertTrue(Path(item.locator, "wp", "f").exists())
+
+    def test_removal_never_enters_another_device(self):
+        # A mount that appears after the mount-table check: the source's own
+        # device differs from its child directory's, so the walk refuses it.
+        item = self.make()
+        real_lstat = Path.lstat
+
+        def other_device(path):
+            info = real_lstat(path)
+            if str(path) == item.locator:
+                return os.stat_result((info.st_mode, info.st_ino, info.st_dev + 1) + tuple(info)[3:])
+            return info
+
+        with unittest.mock.patch.object(Path, "lstat", other_device):
+            status = ap._remove_hosted_source(item, run=FakeDocker(), sandbox_home=self.home)
+        self.assertEqual(status, ("failed", "mount_inside_source"))
+        self.assertTrue(Path(item.locator, "wp", "f").exists())
 
     def test_lost_records_or_engine_stop_the_run(self):
         item = self.make()

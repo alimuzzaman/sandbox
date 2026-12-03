@@ -18,12 +18,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import time
 from typing import Any
 
 from ..reclaim_service import EvidenceLost
 from . import evidence as ev
-from .policy import HostCleanupPolicy, KeepSetItem, evidence_digest, hosted_source_keep
+from .policy import (HostCleanupPolicy, KeepSetItem, evidence_digest, hosted_image_keep,
+                     hosted_source_keep)
 
 SEQ_BASE = 100000
 APPLY_KINDS = ("volume", "image", "build_cache", "tmp", "hosted_source")
@@ -47,14 +49,22 @@ def manifest_append(path: Path, record: Mapping[str, Any]) -> None:
 
 
 class Revalidator:
-    """Fresh, per-item checks. Returns ``None`` to remove or a skip reason."""
+    """Fresh, per-item checks. Returns ``None`` to remove or a skip reason.
+
+    Every safety source is read again for every item: ``pins``,
+    ``busy_paths`` and ``image_refs`` raise :class:`EvidenceLost` (or return
+    an incomplete answer) instead of reusing an older snapshot, and
+    ``safety`` names engine, hosted-site or lease evidence that became
+    unreadable.
+    """
 
     def __init__(self, *, policy: HostCleanupPolicy, run: ev.Runner, now: Callable[[], float],
                  pins: Callable[[], Mapping[str, Any]],
                  busy_paths: Callable[[], frozenset],
                  safety: Callable[[], str | None],
                  uid: int | None = None, tmp_root: str = "/tmp",
-                 sandbox_home: Path | None = None) -> None:
+                 sandbox_home: Path | None = None,
+                 image_refs: Callable[[], tuple[frozenset, bool]] | None = None) -> None:
         self.policy = policy
         self.run = run
         self.now = now
@@ -64,6 +74,9 @@ class Revalidator:
         self.uid = os.getuid() if uid is None else uid
         self.tmp_root = os.path.normpath(tmp_root)
         self.sandbox_home = Path(sandbox_home) if sandbox_home is not None else None
+        self.image_refs = image_refs or (
+            (lambda: ev.hosted_image_refs(self.sandbox_home)) if self.sandbox_home is not None
+            else (lambda: (frozenset(), True)))
 
     def __call__(self, item: KeepSetItem) -> str | None:
         lost = self.safety()
@@ -121,6 +134,15 @@ class Revalidator:
             return "unknown_ownership"
         if not item.extra.get("image_id") or item.extra.get("image_id") != state.get("id"):
             return "changed"
+        # A hosted site registered since the plan may name this tag before it
+        # has a container; read the Compose files again right before removal.
+        refs, complete = self.image_refs()
+        if not complete:
+            raise EvidenceLost("hosted_site_configuration")
+        tagged = item.locator != item.extra.get("image_id")
+        keep = hosted_image_keep(item.locator, tagged, refs, True)
+        if keep:
+            return keep
         return None
 
     def _cache(self, item: KeepSetItem) -> str | None:
@@ -170,6 +192,14 @@ class Revalidator:
         root = self.sandbox_home / "deploy-src" / "hosts"
         if os.path.normpath(str(path.parent)) != os.path.normpath(str(root)):
             return "not_direct_hosts_child"
+        unsafe = ev.hosted_source_path_safe(self.sandbox_home, path)
+        if unsafe:
+            return unsafe
+        mounted = ev.mounted_within(self.run, path)
+        if mounted is None:
+            raise EvidenceLost("mount_table")
+        if mounted:
+            return "mount"
         state = ev.hosted_source_state(path, deadline=time.monotonic() + 60)
         if state is None:
             return "already_absent"
@@ -189,8 +219,45 @@ class Revalidator:
         return None
 
 
-def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Path | None) -> tuple[str, str]:
-    """Remove one orphan hosted source under its source lock (``host apply`` takes it too)."""
+class _CrossesMount(OSError):
+    pass
+
+
+def _remove_tree_one_filesystem(root: Path) -> None:
+    """Remove a directory tree without following links or entering another device.
+
+    The mount table was checked under the source lock; this refuses a mount
+    that appeared since (a different device) rather than emptying it.
+    """
+    device = root.lstat().st_dev
+
+    def empty(directory: str) -> None:
+        with os.scandir(directory) as entries:
+            children = list(entries)
+        for entry in children:
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                if info.st_dev != device:
+                    raise _CrossesMount(entry.path)
+                empty(entry.path)
+                os.rmdir(entry.path)
+            else:
+                os.unlink(entry.path)
+
+    empty(str(root))
+    os.rmdir(root)
+
+
+def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Path | None,
+                          recheck: Callable[[KeepSetItem], str | None] | None = None) -> tuple[str, str]:
+    """Remove one orphan hosted source under its source lock (``host apply`` takes it too).
+
+    Under the lock the path is checked again (no symlinked ``deploy-src``,
+    ``hosts`` or leaf, canonical path directly under ``deploy-src/hosts``,
+    nothing mounted at or below it) and ``recheck`` repeats every reference
+    check (records, leases, containers, processes, pins) before anything is
+    removed. :class:`EvidenceLost` from ``recheck`` propagates.
+    """
     if sandbox_home is None:
         return "skipped", "unsupported_resource_kind"
     path = Path(item.locator)
@@ -218,12 +285,27 @@ def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Pa
             return "skipped", "active_apply"
         if not path.exists() and not path.is_symlink():
             return "already_absent", "already_absent"
-        if path.is_symlink() or not path.is_dir():
-            return "skipped", "unsafe_path"
+        unsafe = ev.hosted_source_path_safe(Path(sandbox_home), path)
+        if unsafe:
+            return ("already_absent", "already_absent") if unsafe == "already_absent" \
+                else ("skipped", unsafe)
+        mounted = ev.mounted_within(run, path)
+        if mounted is None:
+            return "skipped", "mount_table_unreadable"
+        if mounted:
+            return "skipped", "mount"
+        if recheck is not None:
+            reason = recheck(item)
+            if reason:
+                return ("already_absent", "already_absent") if reason == "already_absent" \
+                    else ("skipped", reason)
         try:
-            shutil.rmtree(path)
+            _remove_tree_one_filesystem(path)
+        except _CrossesMount:
+            return "failed", "mount_inside_source"
         except OSError:
-            # Container-written files are root-owned; one non-interactive retry.
+            # Container-written files are root-owned; one non-interactive retry
+            # that stays on this filesystem, like `host destroy`'s.
             run(["sudo", "-n", "rm", "-rf", "--one-file-system", "--", str(path)], 300)
         return ("failed", "partial_removal_detected") if (path.exists() or path.is_symlink()) \
             else ("removed", "removed")
@@ -232,7 +314,8 @@ def _remove_hosted_source(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Pa
 
 
 def _remove(item: KeepSetItem, *, run: ev.Runner, policy: HostCleanupPolicy,
-            sandbox_home: Path | None = None) -> tuple[str, str]:
+            sandbox_home: Path | None = None,
+            recheck: Callable[[KeepSetItem], str | None] | None = None) -> tuple[str, str]:
     if item.kind == "volume":
         code, _out, err = run(["docker", "volume", "rm", item.locator], 60)
     elif item.kind == "image":
@@ -243,7 +326,7 @@ def _remove(item: KeepSetItem, *, run: ev.Runner, policy: HostCleanupPolicy,
         if code != 0 and code != 124 and "unknown flag" in str(err).lower():
             code, _out, err = run(["docker", "builder", "prune", "-f", "--keep-storage", cap], 900)
     elif item.kind == "hosted_source":
-        return _remove_hosted_source(item, run=run, sandbox_home=sandbox_home)
+        return _remove_hosted_source(item, run=run, sandbox_home=sandbox_home, recheck=recheck)
     elif item.kind == "tmp":
         path = Path(item.locator)
         try:
@@ -305,7 +388,20 @@ def apply_items(items: Iterable[KeepSetItem], *, run_id: str, manifest: Path,
                                    "size_state": item.size_state, "category": item.category,
                                    "reason": item.reason, "owner_basis": item.basis,
                                    "trigger": trigger})
-        status, why = _remove(item, run=run, policy=policy, sandbox_home=sandbox_home)
+        try:
+            status, why = _remove(item, run=run, policy=policy, sandbox_home=sandbox_home,
+                                  recheck=revalidate)
+        except EvidenceLost as exc:
+            # Evidence lost under the source lock: nothing was removed. Record
+            # the item as kept and stop; it is never a removal failure.
+            stopped = str(exc) or "safety_evidence"
+            manifest_append(manifest, {**record, "phase": "outcome", "status": "skipped",
+                                       "reason": "stopped_" + stopped[:48], "bytes": 0,
+                                       "size_state": item.size_state, "verified_absent": False,
+                                       "at": _now_iso()})
+            outcomes.append({"identity": item.identity, "status": "skipped",
+                             "reason": "stopped_" + stopped[:48], "bytes": 0})
+            break
         removed_bytes = item.bytes if status == "removed" and isinstance(item.bytes, int) else 0
         manifest_append(manifest, {**record, "phase": "outcome", "status": status, "reason": why,
                                    "bytes": removed_bytes if status == "removed" else 0,

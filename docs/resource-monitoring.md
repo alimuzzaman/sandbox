@@ -741,6 +741,125 @@ service (`POST /resources`); no SSH is opened.
   tokens or file contents. A run that ends `skipped_busy`, `timed_out` or
   `refused` exits non-zero, so systemd shows the service as failed.
 
+### Keep-set cleanup routine (spec 090)
+
+A host can switch its routine from the safe-tier pass above to a keep-set
+pass: keep only what live work needs and remove every other item Sandbox
+owns. It is opt-in per host, in that host's own `sandbox.local.yml`:
+
+```yaml
+resources:
+  cleanup_policy:
+    mode: keep_set          # absent or legacy: the routine above, unchanged
+    idle_window: 24h        # default 24h
+    build_cache_cap: 10GB   # default 10GB
+    dedicated: true         # the host runs Sandbox plus the co-tenants below
+    cotenants:              # required for the dedicated-host rule
+      - name: miu
+        tmp_globs: ["miu-ci.*", "miu-ci-config.*", "miu-ci-mirror-*", "miu-check-*",
+                    "miu-gmail-check-*", "miu-test-*", "miu-clip-*", "miu-sandboxci-*"]
+        docker_labels: ["miu.ci-net=1"]
+        image_repos: ["catthehacker/ubuntu"]
+        container_globs: ["act-*"]
+        network_names: ["miu-ci"]
+        paths: ["/srv/miu-data", "/srv/miu-releases", "/opt/miu", "/home/miu"]
+      - name: infisical
+        compose_projects: ["sandbox-infisical-office"]
+```
+
+Co-tenant entries take `tmp_globs`, `docker_labels` (`key` or `key=value`),
+`image_repos`, `container_globs`, `network_names`, `compose_projects`,
+`volume_globs`, `paths` and `build_cache: true`. A malformed or missing list
+turns the dedicated-host rule off everywhere (preview, timer, one-time), so
+anonymous volumes, dangling images, build cache and `/tmp` items are then kept
+as unknown ownership. Any other invalid value refuses the run
+(`cleanup_policy_invalid`).
+
+- **Ownership (deny by default)**: an item is removed only when Sandbox owns
+  it: a `deploy-src` entry or runtime artifact, a Docker object labelled with
+  a Sandbox Compose project, or, on a dedicated host with readable
+  declarations, an unlabelled anonymous volume, a dangling image, build cache
+  or a `/tmp` child of the Sandbox user that matches no co-tenant. Everything
+  else (an unlabelled named volume, a pulled image with no Sandbox label) is
+  reported under `unknown` with its size and kept.
+- **Keep-set**: kept regardless of age are items any container uses (running
+  or stopped), registered hosted sites with their sources, configured images
+  (read from their Compose files) and data volumes, active jobs, leases and
+  reservations, items a process has open or uses as its working directory,
+  items touched within the idle window, pinned items, co-tenant items, and
+  checkouts whose Git state is uncommitted, unpushed or unverifiable.
+- **Git state**: `deploy-src` checkouts have no Git remote. Sandbox pushes a
+  commit to a local branch (`master`, or the immutable
+  `sandbox-source-<sha>`) and resets a detached `HEAD` to it. A checkout is
+  clean when `HEAD` is that materialized commit (a branch tip written by a
+  push) and `git status --porcelain -uno` is empty; a commit on top of it is
+  `unpushed`, a modified tracked file `uncommitted`, anything that cannot be
+  read `unverifiable`. Git runs only for planned candidates, with repository
+  hooks and fsmonitor disabled.
+- **Finished-job workspaces (FR-012)**: a workspace whose every job finished
+  longer ago than the finished-job threshold is retired with its own stack
+  even if its directory is recent or its tracked files were edited by the
+  job; a pin, lease, unpushed or unverifiable work, a process using it,
+  another project's container or an unfinished job keeps it.
+- **What a run removes**: idle checkouts (orphan, expired registry-only,
+  released, finished-job and idle base checkouts) with their workspace volumes
+  and stacks through the probe executor, expired runtime scratch, then on the
+  host itself: idle orphan volumes, unused image tags (`docker image rm`, never
+  `-f`), build cache above the cap and idle `/tmp` children. The build cache
+  ignores the idle window: `docker buildx prune -f --max-used-space <cap>`
+  (falling back to `docker builder prune -f --keep-storage <cap>`) trims least
+  recently used cache; cache a running build holds stays and counts toward
+  the cap. An unmeasured size never blocks removal; it is recorded as
+  `unmeasured` and freed space comes from capacity before and after.
+- **Missing safety evidence**: if the container engine, hosted-site records,
+  job ledger, lease records, workspace ownership or index, the process table
+  or the pin file cannot be read, no general pass removes anything and the
+  record names what was missing (`refused`, `safety_evidence_missing`). The
+  expired-hosted-target pass still runs first under its own rules.
+- **Revalidation**: every item is checked again immediately before removal
+  (attachment, pins, open files, Git state, ownership, idle time, evidence
+  digest). A changed or replaced item is skipped as `changed`; losing safety
+  evidence mid-apply stops the run (`partial`), never as a removal failure.
+  Every outcome goes to the run's deletion manifest.
+- **Name globs**: `--exclude` and `resources.reclaim_exclude` protect nothing
+  in keep-set mode. Run records 1 to 7 list under `keep_set.legacy_globs` the
+  space each glob would have kept; pin what still matters.
+- **Run record**: an additive `keep_set` block: policy, missing evidence,
+  checkouts and host items kept by reason, unknown ownership (top 15), build
+  cache (total, protected by reason, planned trim, excess), stopped and running
+  container counts (reported, never removed), what was applied and a whole-disk
+  `attribution`: used = attributed by category + unknown + unexplained, with
+  net change shown apart from removal-attributed bytes. Image layers count
+  once (the engine total). With `sudo -n` permitted it also measures
+  `/var/lib/docker`, `/var/lib/containerd` (Docker 29's image and cache
+  store), container logs, declared co-tenant `paths` and other users' homes;
+  without it those are unexplained with "not readable without privilege".
+  Home-directory leftovers are reported, never removed.
+
+On the host, without the timer:
+
+```sh
+./sb resources routine --routine-preview [--json]
+./sb resources routine --routine-apply-preview PLAN_ID --select-file approved.json --confirm
+./sb resources pin NAME      # keep NAME out of every pass
+./sb resources unpin NAME
+./sb resources pins
+```
+
+`--routine-preview` plans and attributes exactly as a run would, removes
+nothing, and writes `cleanup-routine/previews/<plan_id>.json` with every
+removable item's identity (`worktree:<path>`, `container:<id>`,
+`volume:<name>`, `image:<repo:tag>`, `build_cache:trim`, `tmp:<path>`). With a
+policy still in `legacy` mode it previews as `keep_set`; with no policy it
+refuses (`cleanup_policy_absent`). `--routine-apply-preview` removes only the
+identities listed in `--select-file` (a JSON list or one per line) from that
+preview within 24 hours: no other pass runs (not the hosted-target reaper),
+every rule is applied again, an item whose evidence changed is skipped as
+`changed`, and a workspace whose own stack containers are not all approved is
+skipped as `incompletely_approved`. Pins live in
+`cleanup-routine/pins.json` (0600) and match item names, paths or identities;
+`build_cache` pins the whole cache.
+
 ### What needs a host runtime sync
 
 `resources status|plan|cleanup` and `workspace release|ttl|reap` ship their probe

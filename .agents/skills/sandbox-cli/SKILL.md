@@ -244,7 +244,12 @@ refuses an incomplete inventory, and executes it with trigger
 hosting apply holds the host, and keeps 30 run records. Cadence is a systemd
 calendar expression (default `daily`); the timeout and jitter come from the
 remote's storage-monitor policy. It needs systemd with lingering and a matching
-runtime revision (`sb remote service migrate R --confirm`).
+runtime revision (`sb remote service migrate R --confirm`). A host whose own
+`sandbox.local.yml` sets `resources.cleanup_policy.mode: keep_set` runs the
+spec 090 keep-set pass instead (keep what live work needs, remove other
+Sandbox-owned items, never unknown ones); on that host preview it with
+`sb resources routine --routine-preview --json` and keep items with
+`sb resources pin NAME` (see `docs/resource-monitoring.md`).
 
 Runtime installs and rollback (release layout, a controller with
 side-by-side release support): `sb remote service migrate R --plan --json` then `--confirm --json`,

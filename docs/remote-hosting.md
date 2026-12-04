@@ -2148,12 +2148,14 @@ networks, own image tags, route file, certificates and runtime directory, writes
 intent line per item to `runtime/resources/deletions/hosted-<run>.jsonl`, then removes
 the route (the nginx transaction; on a Caddy target the route file, then `caddy
 validate` and a reload when Caddy is running, under the Caddy apply lock), the certificates, and the stack with
-`host destroy`'s own command, including its labelled images with other names when no
-container uses them. The source directory goes in the same command, with destroy's
+`host destroy`'s own command. Explicitly named image tags are kept because an image
+label does not establish ownership of its tags. The source directory goes in the same command, with destroy's
 guards (source lock, mounts, sibling apply leases, containers using it), only once no
 other environment of the project remains; the outcome's `source` says what happened.
-Then the host's own stack record for the target (one a follow created on the host) and
-its `runtime/stacks/<slug>` are removed, unless a follow still names the stack. Only the
+An explicit reap or a keep-set routine can then remove the host's own stack
+record and `runtime/stacks/<slug>`. The directory walk refuses mounts, and
+the reap can retry if deletion is incomplete. A follow keeps the stack record
+and directory until it is removed. Only the
 record of the reaped copy goes (same project, environment, slug and copy id); a record of
 the same stack on another remote, or more than one match, is kept, and so is a match made
 through a remote name this host itself registers (another machine, `other_remote`) or
@@ -2163,7 +2165,8 @@ record becomes `reaped`; an interrupted pass leaves `reaping` and the next run f
 it. A target the pass skips (an unsupported front door, an apply in the last two hours,
 an invalid record) is listed under `skipped` and counted in the routine's run record as
 `hosted_<reason>`. Shared wildcard coverage and the fallback route are never touched.
-A `reaped` record that left no DNS behind is pruned 7 days after its teardown finished
+A `reaped` record that left no DNS behind can be pruned by an explicit reap or
+keep-set routine 7 days after its teardown finished
 (audit op `pruned`, manifest kind `lifetime_record`), unless a stack record on the host
 still names it.
 

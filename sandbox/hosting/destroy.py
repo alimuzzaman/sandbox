@@ -88,28 +88,10 @@ _SAFE_REF = shlex.quote("^[A-Za-z0-9._/:@-]+$")
 
 
 def _named_images_shell(own: str) -> str:
-    """Remove this project's explicitly named images (``image:`` plus ``build:``).
-
-    Runs after the stack's containers are gone, with ``$t`` holding every tag
-    labelled ``com.docker.compose.project=<this project>``. A tag outside the
-    ``<project>-<service>`` pattern is removed only when no remaining container
-    uses its image, and never forced: a refusal (another tag's child image, a
-    container created meanwhile) keeps it. Each tag is reported as
-    ``image_removed=<ref>`` or ``image_kept=<reason>:<ref>``; nothing here fails
-    the teardown.
-    """
+    """Report tags whose ownership cannot be established from the image label."""
     return (
-        "ids=$(docker ps -aq) || exit 3; used=''; named_ok=1; "
-        "if [ -n \"$ids\" ]; then used=$(docker inspect --type container --format '{{.Image}}' $ids) "
-        "|| named_ok=0; fi; "
         f"printf '%s\\n' \"$t\" | sort -u | grep -Ev {own} | grep -Fxv '<none>:<none>' "
-        f"| grep -E {_SAFE_REF} | while IFS= read -r ref; do "
-        "if [ \"$named_ok\" != 1 ]; then echo \"image_kept=unverified:$ref\"; continue; fi; "
-        "id=$(docker image inspect --format '{{.Id}}' \"$ref\" 2>/dev/null) || id=''; "
-        "if [ -z \"$id\" ]; then echo \"image_kept=unverified:$ref\"; continue; fi; "
-        "if printf '%s\\n' \"$used\" | grep -Fxq -- \"$id\"; then echo \"image_kept=shared:$ref\"; continue; fi; "
-        "if docker rmi \"$ref\" >/dev/null 2>&1; then echo \"image_removed=$ref\"; "
-        "else echo \"image_kept=refused:$ref\"; fi; done; "
+        f"| grep -E {_SAFE_REF} | sed 's/^/image_kept=unverified:/'; "
     )
 
 
@@ -369,8 +351,8 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
     Images are removed by this project's own tags (``<project>-<service>``) and
     never forced: another tag keeps a shared image, and an image a remaining
     container still uses makes the command fail with state kept. Labelled images
-    with other names (an explicit ``image:`` next to ``build:``) follow, each
-    only when no container uses it (:func:`_named_images_shell`). Containers go
+    with other names (an explicit ``image:`` next to ``build:``) stay because
+    the shared image label cannot establish ownership of each tag. Containers go
     with ``-v``, so their anonymous volumes go too. Everything is
     selected by the project label, never through ``docker compose down``, which
     would read whatever Compose file sits in the login directory and could

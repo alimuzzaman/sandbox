@@ -255,7 +255,7 @@ def _host_stack_cleanup(home: Path, record: hs.TargetRecord, manifest: Manifest)
                 manifest.append({"phase": "intent", "kind": "stack_dir",
                                  "path": str(stack_registry.stack_dir(slug)),
                                  "compose_project": record.compose_project})
-                forgotten = host_stack.forget_stack(registry, item)
+                forgotten = host_stack.forget_stack(registry, item, guarded=True)
                 rows.append({"slug": slug, "status": "removed", **forgotten})
     except (TimeoutError, OSError, RuntimeError, stack_registry.StackRegistryError) as exc:
         rows.append({"status": "kept", "reason": type(exc).__name__})
@@ -357,8 +357,9 @@ def reap(home: Path, *, now: int | None = None, run_id: str | None = None, trigg
         raise ValueError("invalid run id or trigger")
     store = hs.Store(home)
     front_doors = FRONT_DOORS if trigger == "stack_reap" or allow_caddy else ("nginx",)
+    forget_local = trigger == "stack_reap" or allow_caddy
     eligible, skipped = _candidates(store, now, front_doors)
-    prunable = _prunable(store, now, home)
+    prunable = _prunable(store, now, home) if forget_local else []
     result = {"ok": True, "action": "stack-reap", "mode": "confirm" if confirm else "plan",
               "run_id": run_id, "candidates": eligible, "skipped": skipped, "outcomes": [],
               "prunable": prunable}
@@ -391,6 +392,11 @@ def reap(home: Path, *, now: int | None = None, run_id: str | None = None, trigg
                 store.audit("reaping", key, caller, now, run_id=run_id, reason=verdict.reason)
         try:
             removed = _teardown(home, record, store, manifest, runner)
+            removed["host_stacks"] = _host_stack_cleanup(home, record, manifest) if forget_local else []
+            if any(row.get("status") == "kept" and row.get("reason") not in {
+                    "ambiguous_copy", "other_remote", "remote_unverified", "followed"}
+                   for row in removed["host_stacks"]):
+                raise RuntimeError("local stack cleanup incomplete")
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             reason = str(exc)[:200]
             result["outcomes"].append({"compose_project": key, "status": "failed", "reason": reason})
@@ -405,10 +411,6 @@ def reap(home: Path, *, now: int | None = None, run_id: str | None = None, trigg
                 dns_left=current.dns_mode != "wildcard"))
             store.write(finished)
             store.audit("reaped", key, caller, now, run_id=run_id)
-        try:
-            removed["host_stacks"] = _host_stack_cleanup(home, record, manifest)
-        except Exception as exc:  # noqa: BLE001 -- the target itself is reaped
-            removed["host_stacks"] = [{"status": "kept", "reason": type(exc).__name__}]
         manifest.append({"phase": "outcome", "path": key, "status": "removed", **removed})
         result["outcomes"].append({"compose_project": key, "status": "reaped", "reason": verdict.reason,
                                    **removed})

@@ -1150,7 +1150,7 @@ def _check_owner(remote_item: dict | None, caller: dict, local: dict | None, for
             f"{owner.get('label')}; pass --force-owner to {action} it anyway")
 
 
-def forget_stack(registry: stack_registry.Registry, record: dict) -> dict:
+def forget_stack(registry: stack_registry.Registry, record: dict, *, guarded: bool = False) -> dict:
     """Remove one stack's local files and its registry record (registry lock held).
 
     Its rendered worktrees, its manifest and ``runtime/stacks/<slug>``, then the
@@ -1162,7 +1162,29 @@ def forget_stack(registry: stack_registry.Registry, record: dict) -> dict:
     slug = record["slug"]
     others = [item for item in stack_registry.records_for_slug(registry.data, slug)
               if item.get("remote") != record.get("remote")]
-    if not others:
+    if not others and guarded:
+        from sandbox.resources.workspace_teardown import remove_tree_nofollow
+
+        directory = stack_registry.stack_dir(slug)
+        for raw_path in record.get("worktrees") or ():
+            path = Path(raw_path)
+            if path.exists() and (path.parent != directory / "source"
+                                  or not _worktree_backing(path).is_dir()
+                                  or _worktree_backing(path).is_symlink()):
+                raise RuntimeError("rendered worktree ownership requires manual cleanup")
+        try:
+            state = directory.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            root = stack_registry.stacks_dir().parent.parent
+            if directory.is_symlink() or not directory.is_dir():
+                raise RuntimeError("stack path is not a directory")
+            verdict = remove_tree_nofollow(root, directory.relative_to(root).parts,
+                                           (state.st_dev, state.st_ino), None)
+            if verdict not in {None, "absent"} or directory.exists() or directory.is_symlink():
+                raise RuntimeError("stack directory was not removed: " + str(verdict or "changed"))
+    elif not others:
         for path in record.get("worktrees") or []:
             _remove_worktree(record.get("checkout"), path)
         manifest = Path(record.get("manifest") or "")

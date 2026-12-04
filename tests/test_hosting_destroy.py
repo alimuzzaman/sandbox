@@ -543,7 +543,7 @@ class Execution(unittest.TestCase):
             removed = log.read_text().split()
         self.assertEqual(removed, ["rmi", "sandbox-host-site-sandbox-web:latest"])
 
-    def _named_image_teardown(self, directory, *, used_ids, inspect_fails=False, rmi_fails=()):
+    def _named_image_teardown(self, directory):
         """Run the real teardown against a fake engine; return (result, docker calls)."""
         root = Path(directory)
         log = root / "docker.log"
@@ -555,11 +555,7 @@ class Execution(unittest.TestCase):
             "case \"$1\" in\n"
             "  images) [ -e \"$LOG.own\" ] || echo sandbox-host-site-sandbox-web:latest;"
             " printf '%s\\n' xspeed-ocp/web:1 pr-hub-api:2 '<none>:<none>' 'evil$(x):1' ;;\n"
-            "  rmi) case \"$2\" in sandbox-host-*) touch \"$LOG.own\" ;; esac;"
-            " for ref in $RMI_FAILS; do [ \"$2\" = \"$ref\" ] && exit 1; done ;;\n"
-            "  ps) case \"$*\" in *label*) ;; *) echo other-container ;; esac ;;\n"
-            "  inspect) [ -z \"$INSPECT_FAILS\" ] || exit 1; printf '%s\\n' $USED ;;\n"
-            "  image) case \"$5\" in xspeed-ocp/web:1) echo sha256:web ;; pr-hub-api:2) echo sha256:api ;; esac ;;\n"
+            "  rmi) case \"$2\" in sandbox-host-*) touch \"$LOG.own\" ;; esac ;;\n"
             "esac\n"
             "exit 0\n")
         fake.chmod(0o755)
@@ -567,8 +563,7 @@ class Execution(unittest.TestCase):
             "sandbox-host-site-sandbox", destroy._paths(directory, "site", "sandbox"))
         result = run_test_process(
             ["bash", "-c", command],
-            env={"LOG": str(log), "PATH": f"{fake.parent}:/usr/bin:/bin", "USED": " ".join(used_ids),
-                 "INSPECT_FAILS": "1" if inspect_fails else "", "RMI_FAILS": " ".join(rmi_fails)},
+            env={"LOG": str(log), "PATH": f"{fake.parent}:/usr/bin:/bin"},
             capture_output=True, text=True)
         return result, log.read_text().splitlines()
 
@@ -580,31 +575,17 @@ class Execution(unittest.TestCase):
         self.assertNotIn("rmi -f", command)
         self.assertNotIn("docker rm -f >", command)
 
-    def test_named_images_go_unless_another_container_uses_them(self):
+    def test_named_image_tags_are_retained_even_without_containers(self):
         with tempfile.TemporaryDirectory() as directory:
-            result, calls = self._named_image_teardown(directory, used_ids=["sha256:api"])
+            result, calls = self._named_image_teardown(directory)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("image_removed=xspeed-ocp/web:1", result.stdout.splitlines())
-        self.assertIn("image_kept=shared:pr-hub-api:2", result.stdout.splitlines())
         self.assertIn("removed", result.stdout.split())
         rmi = [line for line in calls if line.startswith("rmi")]
-        self.assertEqual(rmi, ["rmi sandbox-host-site-sandbox-web:latest", "rmi xspeed-ocp/web:1"])
+        self.assertEqual(rmi, ["rmi sandbox-host-site-sandbox-web:latest"])
         self.assertFalse(any("evil" in line for line in calls))
         self.assertEqual(destroy.parse_named_images(result.stdout.splitlines()),
-                         {"removed": ["xspeed-ocp/web:1"], "kept": [{"ref": "pr-hub-api:2", "reason": "shared"}]})
-
-    def test_a_refused_or_unverifiable_named_image_never_fails_the_teardown(self):
-        with tempfile.TemporaryDirectory() as directory:
-            refused, _calls = self._named_image_teardown(directory, used_ids=[], rmi_fails=["xspeed-ocp/web:1"])
-        self.assertEqual(refused.returncode, 0, refused.stderr)
-        self.assertIn("image_kept=refused:xspeed-ocp/web:1", refused.stdout.splitlines())
-        self.assertIn("image_removed=pr-hub-api:2", refused.stdout.splitlines())
-        with tempfile.TemporaryDirectory() as directory:
-            unverified, calls = self._named_image_teardown(directory, used_ids=[], inspect_fails=True)
-        self.assertEqual(unverified.returncode, 0, unverified.stderr)
-        self.assertIn("image_kept=unverified:xspeed-ocp/web:1", unverified.stdout.splitlines())
-        self.assertEqual([line for line in calls if line.startswith("rmi")],
-                         ["rmi sandbox-host-site-sandbox-web:latest"])
+                         {"removed": [], "kept": [{"ref": "pr-hub-api:2", "reason": "unverified"},
+                                                  {"ref": "xspeed-ocp/web:1", "reason": "unverified"}]})
 
     def test_probe_and_teardown_agree_on_owned_images(self):
         with tempfile.TemporaryDirectory() as directory:

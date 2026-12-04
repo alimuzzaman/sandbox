@@ -987,6 +987,39 @@ class ReaperTests(unittest.TestCase):
         self.assertEqual(sorted(stacks), ["other/demo"])
         self.assertTrue(demo_dir.exists())
 
+    def test_legacy_reap_retains_the_local_stack_copy(self):
+        from sandbox.hosting import stack_registry
+
+        _write_record(self.home, self.expired())
+        with unittest.mock.patch("sandbox.core._paths.RUNTIME_DIR", self.home / "runtime"):
+            path = stack_registry.stack_dir("demo")
+            path.mkdir(parents=True)
+            with stack_registry.locked() as registry:
+                registry.put({"remote": "r", "slug": "demo", "project": "hub-demo",
+                              "environment": "sandbox", "copy_id": "0000000a", "worktrees": []})
+            result = self.reap(FakeShell(), trigger="scheduled_routine")
+            self.assertEqual(result["outcomes"][0]["status"], "reaped")
+            self.assertTrue(path.is_dir())
+            self.assertIn("r/demo", stack_registry.read()["stacks"])
+
+    def test_failed_local_stack_cleanup_leaves_retry_state(self):
+        from sandbox.hosting import stack_registry
+
+        _write_record(self.home, self.expired())
+        with unittest.mock.patch("sandbox.core._paths.RUNTIME_DIR", self.home / "runtime"):
+            path = stack_registry.stack_dir("demo")
+            path.mkdir(parents=True)
+            with stack_registry.locked() as registry:
+                registry.put({"remote": "r", "slug": "demo", "project": "hub-demo",
+                              "environment": "sandbox", "copy_id": "0000000a", "worktrees": []})
+            with unittest.mock.patch("sandbox.commands.host_stack.forget_stack",
+                                     side_effect=RuntimeError("stack directory was not removed: mount")):
+                result = self.reap(FakeShell())
+            self.assertEqual(result["outcomes"][0]["status"], "failed")
+            self.assertTrue(path.is_dir())
+            self.assertIn("r/demo", stack_registry.read()["stacks"])
+            self.assertEqual(self.records()[0]["sandbox-host-hub-demo-sandbox"].state, "reaping")
+
     def test_reap_keeps_every_record_when_the_copy_is_ambiguous(self):
         from sandbox.hosting import stack_registry
         _write_record(self.home, self.expired())

@@ -2823,7 +2823,9 @@ def reclaim_run():
         "workspace_ownership_unreadable": "workspace_ownership",
     }
     stop_reason = None
-    for candidate in candidates:
+    # Legacy plans may list a workspace's volume before the workspace itself.
+    # Let the teardown remove its own volumes, then check anything left for an owner.
+    for candidate in sorted(candidates, key=lambda item: isinstance(item, dict) and item.get("kind") == "volume"):
         if time.monotonic() >= DEADLINE:
             budget_exhausted = True
             break

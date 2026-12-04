@@ -516,7 +516,7 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
         if members is None:
             result["ok"] = False
             result["failures"].append("list_containers_failed:" + project)
-            continue
+            return result
         for container in members:
             if allowed is not None and container not in allowed["containers"]:
                 # Appeared after the check above: never removed unreviewed.
@@ -535,7 +535,7 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
         if volumes is None:
             result["ok"] = False
             result["failures"].append("list_volumes_failed:" + project)
-            volumes = []
+            return result
         for volume in volumes:
             if allowed is not None and volume not in allowed["volumes"]:
                 result["ok"] = False
@@ -545,7 +545,7 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
             if users is None:
                 result["ok"] = False
                 result["failures"].append("volume_users_unknown")
-                continue
+                return result
             if users:
                 result["volumes_kept_shared"].append(volume)
                 continue
@@ -562,7 +562,7 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
         if networks is None:
             result["ok"] = False
             result["failures"].append("list_networks_failed:" + project)
-            networks = []
+            return result
         for network in networks:
             if allowed is not None and network not in allowed["networks"]:
                 result["ok"] = False
@@ -722,6 +722,16 @@ def remove_tree_nofollow(root, components, expected, mounts, mount_id=None, *, e
             return crossing
         return child, opened, child_id
 
+    def remove_directory(parent, name, opened):
+        try:
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return "absent"
+        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            return "changed"
+        os.rmdir(name, dir_fd=parent)
+        return None
+
     def empty(directory, where, directory_info, directory_id):
         with os.scandir(directory) as entries:
             children = [entry.name for entry in entries]
@@ -736,11 +746,12 @@ def remove_tree_nofollow(root, components, expected, mounts, mount_id=None, *, e
             child, child_info, child_id = entered
             try:
                 crossing = empty(child, where + "/" + name, child_info, child_id)
+                if not crossing:
+                    crossing = remove_directory(directory, name, child_info)
             finally:
                 os.close(child)
             if crossing:
-                return crossing
-            os.rmdir(name, dir_fd=directory)
+                return "changed" if crossing == "absent" else crossing
         return None
 
     parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
@@ -781,11 +792,12 @@ def remove_tree_nofollow(root, components, expected, mounts, mount_id=None, *, e
             crossing = mounted
             if not crossing and not empty_only:
                 crossing = empty(leaf, target, opened, leaf_id)
+            if not crossing:
+                crossing = remove_directory(parent, leaf_name, opened)
         finally:
             os.close(leaf)
         if crossing:
             return crossing
-        os.rmdir(leaf_name, dir_fd=parent)
     finally:
         os.close(parent)
     return None

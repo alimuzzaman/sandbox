@@ -466,7 +466,7 @@ def materialize(plan: MaterializationPlan, *,
                 publish_rename: Callable[..., object] = os.rename) -> CheckoutMaterializationReceipt:
     if type(plan) is not MaterializationPlan:
         raise WorkspaceMaterializationError('workspace_plan_invalid', 'materialization plan is invalid')
-    from sandbox.workspaces.content import active_checkout_rows
+    from sandbox.workspaces.content import active_checkout_rows, managed_checkout_publication
     with _checkout_admission(plan.workspace_path):
         live = active_checkout_rows(plan.workspace_path, request_id=plan.request_id,
                                     project_identity=plan.project_identity)
@@ -487,16 +487,8 @@ def materialize(plan: MaterializationPlan, *,
                         {'key': plan.lock_key, 'acquired': False, 'released': True})
             raise WorkspaceMaterializationError('workspace_materialization_busy',
                                                 'an admitted job still owns the checkout')
-        from sandbox.resources.host_guard import host_runtime, try_reclaim_guard
-
-        runtime = host_runtime()
-        if plan.workspace_path.parent.resolve() == runtime.parent / "deploy-src":
-            with try_reclaim_guard(runtime=runtime, shared=True) as acquired:
-                if not acquired:
-                    raise WorkspaceMaterializationError(
-                        "workspace_materialization_busy", "host cleanup holds the publication guard")
-                return _materialize_locked(plan, link=link, publish_rename=publish_rename)
-        return _materialize_locked(plan, link=link, publish_rename=publish_rename)
+        with managed_checkout_publication(plan.workspace_path):
+            return _materialize_locked(plan, link=link, publish_rename=publish_rename)
 
 
 def _materialize_locked(plan: MaterializationPlan, *, link, publish_rename):

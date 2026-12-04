@@ -2602,12 +2602,7 @@ def mount_refusal(locator, mounts):
 
 
 def expected_volume_refusal(name, expected):
-    # Spec 090: an orphan package volume is removed only while it is still
-    # the object the controller checked (CreatedAt, labels, mountpoint), no
-    # container mounts it and no checkout its workspace names is on disk,
-    # all read again here under the reclaim guard.  Returns None to remove,
-    # else (status, reason, verified absent).  An unreadable answer never
-    # removes anything; the controller stops the run on it.
+    # Spec 090: recheck the volume identity under the reclaim guard.
     if not isinstance(expected, dict) or expected.get("require_owner_absent") is not True:
         return "skipped", "changed", False
     created = expected.get("created_at")
@@ -2647,6 +2642,11 @@ def expected_volume_refusal(name, expected):
             return "failed", "volume_evidence_unreadable", False
         if current_mtime != mtime:
             return "skipped", "changed", False
+    return None
+
+
+def volume_ownership_refusal(name):
+    # Every standalone removal requires an orphan volume, including legacy plans.
     code, out, _err = run(["docker", "ps", "-aq", "--no-trunc", "--filter", "volume=" + name], 30)
     if code != 0:
         return "failed", "volume_evidence_unreadable", False
@@ -2816,6 +2816,13 @@ def reclaim_run():
     outcomes = []
     budget_exhausted = False
     stopped = set()
+    lost_evidence = {
+        "mount_table_unreadable": "mount_table",
+        "volume_evidence_unreadable": "container_engine",
+        "container_evidence_unreadable": "container_engine",
+        "workspace_ownership_unreadable": "workspace_ownership",
+    }
+    stop_reason = None
     for candidate in candidates:
         if time.monotonic() >= DEADLINE:
             budget_exhausted = True
@@ -2827,7 +2834,7 @@ def reclaim_run():
         locator = str(candidate.get("locator") or "")
         planned_bytes = candidate.get("bytes")
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        refusal = refuse_target(kind, locator)
+        refusal = stop_reason or refuse_target(kind, locator)
         if refusal is not None:
             outcomes.append({
                 "seq": seq, "locator": locator, "status": "skipped",
@@ -2896,6 +2903,8 @@ def reclaim_run():
                 identity = (info.st_dev, info.st_ino)
                 refusal = mount_refusal(locator, read_mount_points())
             if refusal is not None:
+                if refusal in lost_evidence:
+                    stop_reason = "stopped_" + lost_evidence[refusal]
                 outcomes.append({
                     "seq": seq, "locator": locator, "status": "skipped",
                     "reason": refusal, "bytes": planned_bytes,
@@ -2922,13 +2931,11 @@ def reclaim_run():
             # again here, under the guard, just before the removal.
             refused = (expected_volume_refusal(locator, candidate.get("expected_volume"))
                        if "expected_volume" in candidate else None)
+            if refused is None:
+                refused = volume_ownership_refusal(locator)
             if refused is not None:
                 status, reason, absent = refused
             else:
-                for container in (() if "expected_volume" in candidate else candidate.get("stop_containers") or ()):
-                    if isinstance(container, str) and container and container not in stopped:
-                        run(["docker", "stop", "-t", "5", container], 30)
-                        stopped.add(container)
                 code, _out, err = run(["docker", "volume", "rm", locator], 60)
                 if code == 0:
                     status, reason, absent = "removed", "removed", True
@@ -3071,6 +3078,8 @@ def reclaim_run():
                     Path(locator).mkdir(parents=True, exist_ok=True)
                 except OSError:
                     pass
+        if reason in lost_evidence:
+            stop_reason = "stopped_" + lost_evidence[reason]
         outcomes.append({
             "seq": seq, "locator": locator, "status": status, "reason": reason,
             "bytes": planned_bytes if status == "removed" else 0,

@@ -169,6 +169,21 @@ def checkout_guard(root):
             os.close(parent)
 
 
+@contextmanager
+def managed_checkout_publication(root):
+    """Exclude host reclaim only when publishing to the managed checkout directory."""
+    from sandbox.resources.host_guard import host_runtime, try_reclaim_guard
+
+    runtime = host_runtime()
+    if Path(root).parent.resolve() != runtime.parent / "deploy-src":
+        yield
+        return
+    with try_reclaim_guard(runtime=runtime, shared=True) as acquired:
+        if not acquired:
+            raise CheckoutAdmissionError("checkout_admission_busy")
+        yield
+
+
 def verify_content(root, expected, expected_commit=None):
     try:
         observed = content_digest(root, expected_commit=expected_commit)

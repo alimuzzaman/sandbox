@@ -1074,6 +1074,35 @@ class ProbeRemoval(unittest.TestCase):
         self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "candidate_replaced"))
         self.assertTrue((self.path / "new").exists())
 
+    def test_an_empty_replacement_created_during_the_walk_is_not_removed(self):
+        from sandbox.resources.workspace_teardown import remove_tree_nofollow
+
+        identity = self.path.lstat()
+        original = os.scandir
+        moved = self.path.with_name(WS + ".moved")
+
+        def scandir(directory):
+            if isinstance(directory, int) and os.fstat(directory).st_ino == identity.st_ino and not moved.exists():
+                self.path.rename(moved)
+                self.path.mkdir()
+            return original(directory)
+
+        with mock.patch.object(os, "scandir", side_effect=scandir):
+            result = remove_tree_nofollow(self.home, ["deploy-src", WS],
+                                          (identity.st_dev, identity.st_ino), ["/"])
+        self.assertEqual(result, "changed")
+        self.assertTrue(self.path.is_dir())
+
+    def test_a_legacy_volume_request_keeps_a_new_owner(self):
+        owner = self.deploy / "gone-workspace-9"
+        owner.mkdir()
+        run = mock.Mock(return_value=(0, "", ""))
+        outcome, _lines = self.run_probe(lambda: ["/"], run=run, candidate={
+            "seq": 1, "kind": "volume", "locator": PKG, "reason": "workspace_scoped_volume_orphaned"})
+        self.assertEqual(outcome["reason"], "owned_by_present_workspace")
+        self.assertFalse(any(call.args[0][:3] == ["docker", "volume", "rm"]
+                             for call in run.call_args_list))
+
     def test_orphan_volume_is_rechecked_before_removal(self):
         volume = {"Name": PKG, "Labels": {"com.docker.compose.volume": "node-modules"},
                   "CreatedAt": "2026-01-01T00:00:00Z", "Mountpoint": "/volumes/pkg"}

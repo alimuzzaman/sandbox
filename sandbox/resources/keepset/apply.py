@@ -370,6 +370,8 @@ def _remove_tmp(item: KeepSetItem, *, run: ev.Runner) -> tuple[str, str]:
         return "skipped", "changed"
     if verdict == "mount":
         return "failed", "mount_inside_tmp_item"
+    if verdict == "mount_table":
+        raise _StopAfterItem("mount_table", "failed", "mount_table_unreadable")
     if verdict is None and not (path.exists() or path.is_symlink()):
         return "removed", "removed"
     return "failed", "partial_removal_detected"

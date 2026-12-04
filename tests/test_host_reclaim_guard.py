@@ -41,6 +41,18 @@ class GuardCase(unittest.TestCase):
         with host_guard.try_reclaim_guard(runtime=self.runtime) as acquired:
             self.assertFalse(acquired)
 
+    def test_publishers_share_the_guard_and_exclude_cleanup(self):
+        with host_guard.try_reclaim_guard(runtime=self.runtime, shared=True) as publisher:
+            self.assertTrue(publisher)
+            with host_guard.try_reclaim_guard(runtime=self.runtime, shared=True) as second:
+                self.assertTrue(second)
+            with host_guard.try_reclaim_guard(runtime=self.runtime) as cleanup:
+                self.assertFalse(cleanup)
+        with host_guard.try_reclaim_guard(runtime=self.runtime) as cleanup:
+            self.assertTrue(cleanup)
+            with host_guard.try_reclaim_guard(runtime=self.runtime, shared=True) as publisher:
+                self.assertFalse(publisher)
+
 
 class ApplyLockProbeCase(unittest.TestCase):
     def setUp(self):

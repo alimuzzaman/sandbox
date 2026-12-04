@@ -504,6 +504,21 @@ class Execution(unittest.TestCase):
                                   capture_output=True, text=True)
         self.assertEqual(result.returncode, 3)
 
+    def test_teardown_does_not_follow_a_runtime_parent_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "other" / "site" / "sandbox"
+            data.mkdir(parents=True)
+            (data / "keep").write_text("persist")
+            (root / "runtime").mkdir()
+            (root / "runtime" / "hosts").symlink_to(root / "other")
+            command = destroy._remote_teardown_command(
+                "sandbox-host-site-sandbox", destroy._paths(directory, "site", "sandbox"))
+            result = run_test_process(["bash", "-c", "docker() { return 0; }; " + command],
+                                      capture_output=True, text=True)
+            self.assertEqual(result.returncode, 6, result.stderr)
+            self.assertEqual((data / "keep").read_text(), "persist")
+
     def test_teardown_removes_only_its_own_image_tags(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

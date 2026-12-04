@@ -50,7 +50,7 @@ def reclaim_guard_path(runtime: Path | None = None) -> Path:
 
 
 @contextmanager
-def try_reclaim_guard(*, runtime: Path | None = None) -> Iterator[bool]:
+def try_reclaim_guard(*, runtime: Path | None = None, shared: bool = False) -> Iterator[bool]:
     """Take the guard without blocking; yield whether it was acquired.
 
     A guard file that cannot be opened safely (a symlink, another owner, not a
@@ -69,7 +69,8 @@ def try_reclaim_guard(*, runtime: Path | None = None) -> Iterator[bool]:
             state = os.fstat(descriptor)
             if (stat.S_ISREG(state.st_mode) and state.st_uid == os.getuid()
                     and not stat.S_IMODE(state.st_mode) & 0o077):
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
                 acquired = True
         except OSError:
             acquired = False

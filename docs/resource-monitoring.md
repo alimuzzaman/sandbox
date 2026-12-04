@@ -775,6 +775,10 @@ resources:
         compose_projects: ["sandbox-infisical-office"]
 ```
 
+On Caddy hosts, the scheduled pass reaps expired temporary stacks only
+after keep-set mode is enabled. An explicit confirmed stack reap can still
+remove eligible Caddy stacks.
+
 Co-tenant entries take `tmp_globs`, `docker_labels` (`key` or `key=value`),
 `image_repos`, `container_globs`, `network_names`, `compose_projects`,
 `volume_globs`, `paths` and `build_cache: true`. A malformed or missing list

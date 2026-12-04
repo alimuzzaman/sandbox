@@ -610,7 +610,7 @@ def read_mount_points():
     return points or None
 
 
-def remove_tree_nofollow(root, components, expected, mounts, mount_id=None):
+def remove_tree_nofollow(root, components, expected, mounts, mount_id=None, *, empty_only=False):
     """Remove ``root/<components>`` by descriptor, never following a link or entering a mount.
 
     ``root`` is a trusted directory and is opened as given. Every name in
@@ -624,7 +624,8 @@ def remove_tree_nofollow(root, components, expected, mounts, mount_id=None):
     ``/proc/self/fdinfo`` reports ``mnt_id``, its parent's mount id. The
     last component is the leaf: its ``(st_dev, st_ino)`` must equal
     ``expected`` (when given) and it is removed from the validated parent
-    descriptor. A directory leaf is emptied through its own descriptor.
+    descriptor. A directory leaf is emptied through its own descriptor unless
+    ``empty_only`` requires it to be empty already.
 
     ``mounts`` lists the host's mount points; None reads them with
     :func:`read_mount_points`. ``mount_id(fd)`` returns a descriptor's mount
@@ -767,6 +768,8 @@ def remove_tree_nofollow(root, components, expected, mounts, mount_id=None):
         if identity in identities or info.st_dev != holder.st_dev:
             return "mount"
         if not stat.S_ISDIR(info.st_mode):
+            if empty_only:
+                return "changed"
             os.unlink(leaf_name, dir_fd=parent)
             return None
         leaf = os.open(leaf_name, flags, dir_fd=parent)
@@ -775,7 +778,9 @@ def remove_tree_nofollow(root, components, expected, mounts, mount_id=None):
             if (opened.st_dev, opened.st_ino) != identity:
                 return "changed"
             mounted, leaf_id = crosses(opened, target, holder, holder_id, leaf)
-            crossing = mounted or empty(leaf, target, opened, leaf_id)
+            crossing = mounted
+            if not crossing and not empty_only:
+                crossing = empty(leaf, target, opened, leaf_id)
         finally:
             os.close(leaf)
         if crossing:
@@ -808,7 +813,10 @@ def privileged_remover_source():
             "    expected = spec.get('expected')\n"
             "    verdict = remove_tree_nofollow(\n"
             "        spec['root'], list(spec['components']),\n"
-            "        None if expected is None else (int(expected[0]), int(expected[1])), None)\n"
+            "        None if expected is None else (int(expected[0]), int(expected[1])), None,\n"
+            "        empty_only=spec.get('empty_only') is True)\n"
+            "except PermissionError:\n"
+            "    sys.exit(7)\n"
             "except (OSError, ValueError, KeyError, TypeError, IndexError):\n"
             "    sys.exit(1)\n"
             "sys.exit(" + repr(PRIVILEGED_REMOVER_EXIT) + ".get(verdict, 1))\n")

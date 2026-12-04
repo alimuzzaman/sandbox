@@ -752,7 +752,7 @@ class ReaperTests(unittest.TestCase):
         teardown = self.teardown_command(shell)
         # The source goes inside host destroy's teardown: lock, mounts, leases, containers.
         self.assertIn(f"{self.home}/.sandbox/host-source-hub-demo.lock", teardown)
-        self.assertIn("findmnt", teardown)
+        self.assertIn("remove_tree_nofollow", teardown)
         self.assertIn("source=kept:active_apply", teardown)
         self.assertIn("source=kept:container", teardown)
         self.assertNotIn("source", shell.kinds())
@@ -823,6 +823,16 @@ class ReaperTests(unittest.TestCase):
                             for command in shell.commands))
         self.assertFalse(any("certbot" in command or "sandbox-nginx" in command for command in shell.commands))
         self.assertEqual(self.records()[0]["sandbox-host-hub-demo-sandbox"].state, "reaped")
+
+    def test_scheduled_caddy_reap_requires_keep_set_opt_in(self):
+        _write_record(self.home, self.expired(front_door="caddy"))
+        shell = FakeShell(inventory=["done=1"])
+        result = self.reap(shell, trigger="scheduled_routine")
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["skipped"][0]["reason"], "front_door_capability_unavailable")
+        self.assertEqual(shell.commands, [])
+        self.assertEqual(self.reap(shell, trigger="scheduled_routine", allow_caddy=True)["outcomes"][0]["status"],
+                         "reaped")
 
     def caddy_shims(self, directory):
         """sudo, install, flock, timeout, systemctl and caddy stand-ins that log their calls."""

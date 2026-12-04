@@ -157,9 +157,14 @@ def run_routine(
         return close("skipped_busy", "host_reclaim_busy")
 
     store.write_run(record)
+    host_config = _host_config() if host_config is None else host_config
+    from ..keepset.policy import parse_policy
+
+    cleanup_policy = parse_policy(host_config)
     # Spec 077: expired or merged temporary hosted targets go first, under the
     # guard; their removals count in this run, their record stays on the host.
-    hosted = _hosted_pass(runtime, record["run_id"], bound - (monotonic() - started))
+    hosted = _hosted_pass(runtime, record["run_id"], bound - (monotonic() - started),
+                          allow_caddy=cleanup_policy.keep_set)
     record["hosted_targets"] = hosted
     hosted_removed = sum(1 for item in hosted.get("outcomes") or () if item.get("status") == "reaped")
     # Targets the reaper left alone before trying (``skipped``: front door, recent
@@ -178,11 +183,7 @@ def run_routine(
     if bound - (monotonic() - started) > _RENEWAL_MIN_BUDGET:
         record["wildcard_renewal"] = _wildcard_renewal_pass()
         store.write_run(record)
-    host_config = _host_config() if host_config is None else host_config
     exclusions = effective_exclusions(routine, host_config)
-    from ..keepset.policy import parse_policy
-
-    cleanup_policy = parse_policy(host_config)
     if cleanup_policy.keep_set or cleanup_policy.mode == "invalid":
         return _keepset_pass(
             record, close, cleanup_policy, store=store, runtime=runtime,
@@ -327,7 +328,7 @@ def _keepset_pass(record: dict[str, Any], close: Callable, cleanup_policy, *,
     return close(outcome, reason)
 
 
-def _hosted_pass(runtime: Path, run_id: str, remaining: float) -> dict[str, Any]:
+def _hosted_pass(runtime: Path, run_id: str, remaining: float, *, allow_caddy: bool = False) -> dict[str, Any]:
     """Reap expired or merged temporary hosted targets; never raises."""
     try:
         from sandbox.hosting.lifetime import reaper
@@ -336,6 +337,7 @@ def _hosted_pass(runtime: Path, run_id: str, remaining: float) -> dict[str, Any]
             if not acquired:
                 return {"ok": True, "status": "skipped_busy", "outcomes": []}
             return reaper.reap(runtime.parent, run_id=run_id, trigger=TRIGGER, confirm=True,
+                               allow_caddy=allow_caddy,
                                budget_seconds=max(min(remaining / 2, 1500.0), 1.0))
     except Exception as exc:  # the workspace pass must still run
         return {"ok": False, "status": "failed", "error": type(exc).__name__, "outcomes": []}

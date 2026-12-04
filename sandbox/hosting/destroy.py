@@ -56,7 +56,7 @@ def compose_name(project: str, environment: str) -> str:
 def _paths(home: str, project: str, environment: str) -> dict:
     from sandbox.hosting.target_lease import source_lock_path
 
-    return {"runtime": f"{home}/runtime/hosts/{project}/{environment}",
+    return {"home": home, "runtime": f"{home}/runtime/hosts/{project}/{environment}",
             "project_runtime": f"{home}/runtime/hosts/{project}",
             "source": f"{home}/deploy-src/hosts/{project}",
             "source_lock": source_lock_path(home, project)}
@@ -381,10 +381,27 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
     verifying on the remote host that ``runtime/hosts/<project>`` is empty/gone
     and no remaining container has a Compose working dir inside that source dir.
     """
+    from sandbox.resources.workspace_teardown import privileged_remover_source
+
     label = shlex.quote(f"label=com.docker.compose.project={name}")
     tags, own = _image_tag_filter(name)
-    removals = [paths["runtime"]]
-    quoted = " ".join(shlex.quote(path) for path in removals)
+    runtime = shlex.quote(paths["runtime"])
+    home = paths["home"]
+    q_home = shlex.quote(json.dumps(home))
+    snapshot = shlex.quote(
+        "import json, os, stat, sys\n"
+        "try:\n"
+        "    info = os.lstat(sys.argv[1])\n"
+        "except FileNotFoundError:\n"
+        "    sys.exit(0)\n"
+        "if not stat.S_ISDIR(info.st_mode):\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps((info.st_dev, info.st_ino)))\n"
+    )
+    walker = shlex.quote(privileged_remover_source())
+    runtime_parts = shlex.quote(json.dumps(paths["runtime"][len(home.rstrip("/")) + 1:].split("/")))
+    project_parts = shlex.quote(json.dumps(paths["project_runtime"][len(home.rstrip("/")) + 1:].split("/")))
+    proj_rt = shlex.quote(paths["project_runtime"])
     # A blue-green side project a failed apply left serving (sandbox/hosting/blue_green.py):
     # its containers and its Sandbox-labelled network; it owns no volumes.
     side = shlex.quote("label=com.docker.compose.project=sandbox-hostside-"
@@ -396,7 +413,7 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
 
         source = paths["source"]
         src = shlex.quote(source)
-        proj_rt = shlex.quote(paths["project_runtime"])
+        source_parts = shlex.quote(json.dumps(source[len(home.rstrip("/")) + 1:].split("/")))
         guard_root = paths["source_lock"].rsplit("/", 1)[0]
         project = source.rsplit("/", 1)[1]
         environment = paths["runtime"].rsplit("/", 1)[1]
@@ -410,10 +427,8 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
             f"if [ ! -e {src} ] && [ ! -L {src} ]; then echo source=absent; exit 0; fi; "
             f'if [ ! -d {src} ] || [ -L {src} ] || [ "$(readlink -f -- {src})" != {src} ]; then '
             "echo source=kept:unsafe_path; exit 0; fi; "
-            "mounted=$(findmnt -rn --raw -o TARGET) || exit 3; "
-            f"nested=$(printf '%s\\n' \"$mounted\" | awk -v s={src} "
-            "'$0 == s || index($0, s \"/\") == 1') || exit 3; "
-            'if [ -n "$nested" ]; then echo source=kept:mount; exit 0; fi; '
+            f'source_id=$(dir_identity {src}) || exit 6; '
+            '[ -n "$source_id" ] || { echo source=absent; exit 0; }; '
             f"for claim in {lease_prefix}*.lease {lease_prefix}*.rollback.reserve; do "
             f'if [ "$claim" != {own_lease} ] && {{ [ -e "$claim" ] || [ -L "$claim" ]; }}; then '
             "echo source=kept:active_apply; exit 0; fi; done; "
@@ -426,12 +441,21 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
             "'$0 != \"\" && ($0 == s || $0 == \"/\" || index($0, s \"/\") == 1 "
             "|| index(s, $0 \"/\") == 1)') || exit 3; "
             'if [ -n "$in_use$bound" ]; then echo source=kept:container; exit 0; fi; '
-            f"(rm -rf --one-file-system -- {src} 2>/dev/null || "
-            f"sudo -n rm -rf --one-file-system -- {src}) || exit 6; "
+            f'remove_dir {source_parts} "$source_id"; verdict=$?; '
+            'case "$verdict" in 0) ;; 3) echo source=kept:mount; exit 0 ;; '
+            '5) echo source=kept:unsafe_path; exit 0 ;; 6) ;; *) exit 6 ;; esac; '
             f"[ ! -e {src} ] && [ ! -L {src} ] || exit 6; echo source=removed ) || exit $?; "
         )
     return (
         "set -u; docker info >/dev/null 2>&1 || exit 3; "
+        f'dir_identity() {{ if [ -e "$1" ] || [ -L "$1" ]; then python3 -I -c {snapshot} "$1"; fi; }}; '
+        'remove_dir() { '
+        f'spec=$(printf \'{{"root":%s,"components":%s,"expected":%s,"empty_only":%s}}\' '
+        f'{q_home} "$1" "$2" "${{3:-false}}"); '
+        f'python3 -I -c {walker} "$spec"; rc=$?; '
+        f'if [ "$rc" = 7 ]; then sudo -n python3 -I -c {walker} "$spec"; else return "$rc"; fi; }}; '
+        f'runtime_id=$(dir_identity {runtime}) || exit 6; '
+        f'project_id=$(dir_identity {proj_rt}) || exit 6; '
         f"docker ps -aq --filter {side} | xargs -r docker rm -f -v >/dev/null || exit 4; "
         f"docker ps -aq --filter {label} | xargs -r docker rm -f -v >/dev/null || exit 4; "
         f"docker network ls -q --filter {side_net} | xargs -r docker network rm >/dev/null || exit 4; "
@@ -440,9 +464,10 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
         f"t=$({tags}) || exit 3; "
         f"printf '%s\\n' \"$t\" | grep -E {own} | xargs -r docker rmi >/dev/null || exit 5; "
         f"{_named_images_shell(own)}"
-        f"rm -rf {quoted} || exit 6; "
-        f"rmdir {shlex.quote(paths['project_runtime'])} 2>/dev/null || true; "
-        f"for path in {quoted}; do [ ! -e \"$path\" ] || exit 6; done; "
+        'if [ -n "$runtime_id" ]; then '
+        f'remove_dir {runtime_parts} "$runtime_id"; rc=$?; [ "$rc" = 0 ] || [ "$rc" = 6 ] || exit 6; fi; '
+        f'if [ -n "$project_id" ]; then remove_dir {project_parts} "$project_id" true || true; fi; '
+        f"[ ! -e {runtime} ] && [ ! -L {runtime} ] || exit 6; "
         f"{source_cleanup}"
         f"c=$(docker ps -aq --filter {label}; docker ps -aq --filter {side}) || exit 3; "
         f"v=$(docker volume ls -q --filter {label}) || exit 3; "

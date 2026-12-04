@@ -43,6 +43,7 @@ EXECUTION_PURPOSES = frozenset({"keep_set"})
 _PROBE_STOP_REASONS = {
     "mount_table_unreadable": "mount_table",
     "volume_evidence_unreadable": "container_engine",
+    "container_evidence_unreadable": "container_engine",
     "workspace_ownership_unreadable": "workspace_ownership",
 }
 

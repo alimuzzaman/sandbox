@@ -487,6 +487,15 @@ def materialize(plan: MaterializationPlan, *,
                         {'key': plan.lock_key, 'acquired': False, 'released': True})
             raise WorkspaceMaterializationError('workspace_materialization_busy',
                                                 'an admitted job still owns the checkout')
+        from sandbox.resources.host_guard import host_runtime, try_reclaim_guard
+
+        runtime = host_runtime()
+        if plan.workspace_path.parent.resolve() == runtime.parent / "deploy-src":
+            with try_reclaim_guard(runtime=runtime, shared=True) as acquired:
+                if not acquired:
+                    raise WorkspaceMaterializationError(
+                        "workspace_materialization_busy", "host cleanup holds the publication guard")
+                return _materialize_locked(plan, link=link, publish_rename=publish_rename)
         return _materialize_locked(plan, link=link, publish_rename=publish_rename)
 
 

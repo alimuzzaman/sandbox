@@ -1142,6 +1142,12 @@ class ProbeRemoval(unittest.TestCase):
         self.assertEqual((outcome["status"], outcome["reason"]), ("failed", "stack_teardown_incomplete"))
         self.assertTrue((self.path / "sub" / "f").exists())
 
+    def test_unreadable_container_list_reports_evidence_loss(self):
+        teardown = mock.Mock(return_value={"ok": False, "failures": ["list_volumes_failed:project"]})
+        outcome, _lines = self.run_probe(lambda: ["/"], teardown=teardown)
+        self.assertEqual((outcome["status"], outcome["reason"]), ("failed", "container_evidence_unreadable"))
+        self.assertTrue((self.path / "sub" / "f").exists())
+
 
 class MalformedProbeRows(ProbeHost):
     """Round-3 finding 4: every probe outcome row is validated."""

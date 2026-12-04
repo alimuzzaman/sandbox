@@ -2667,6 +2667,23 @@ def expected_volume_refusal(name, expected):
     if any(entry == workspace or entry.startswith(workspace) or workspace.startswith(entry)
            for entry in entries):
         return "skipped", "owned_by_present_workspace", False
+    # Admission writes source-family reservations under the same guard.
+    try:
+        reservations = json.loads((RUNTIME / "storage" / "reservations.json").read_text())
+    except FileNotFoundError:
+        reservations = []
+    except (OSError, ValueError):
+        return "failed", "workspace_ownership_unreadable", False
+    if not isinstance(reservations, list):
+        return "failed", "workspace_ownership_unreadable", False
+    for reservation in reservations:
+        if (not isinstance(reservation, dict) or type(reservation.get("expires_at")) not in (int, float)
+                or not isinstance(reservation.get("target"), str) or not reservation["target"]):
+            return "failed", "workspace_ownership_unreadable", False
+        if reservation["expires_at"] > time.time():
+            family = Path(reservation["target"]).name
+            if workspace == family or workspace.startswith(family + "-workspace-"):
+                return "skipped", "job_active_since_plan", False
     return None
 
 
@@ -3027,7 +3044,16 @@ def reclaim_run():
             else:
                 absent, elevated, failure, verdict = remove_path(Path(locator), identity)
             if teardown is not None and not teardown.get("ok"):
-                status, reason = "failed", "stack_teardown_incomplete"
+                unreadable = {
+                    "bound_list_failed", "bound_inspect_failed", "inspect_failed", "inspect_invalid",
+                    "list_projects_failed", "list_containers_failed", "list_volumes_failed",
+                    "list_networks_failed", "volume_users_unknown", "stray_inspect_failed",
+                }
+                status = "failed"
+                reason = ("container_evidence_unreadable" if any(
+                    failure.split(":", 1)[0] in unreadable
+                    for failure in teardown.get("failures") or ()
+                ) else "stack_teardown_incomplete")
             elif verdict == "changed" and not absent:
                 status, reason = "skipped", "candidate_replaced"
             elif verdict in {"mount", "mount_table", "path_escape"} and not absent:

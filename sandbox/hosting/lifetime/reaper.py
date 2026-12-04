@@ -76,7 +76,7 @@ class Manifest:
             os.close(descriptor)
 
 
-def _candidates(store: hs.Store, now: int) -> tuple[list[dict], list[dict]]:
+def _candidates(store: hs.Store, now: int, front_doors=FRONT_DOORS) -> tuple[list[dict], list[dict]]:
     """(eligible targets, skipped targets with reasons); reads only."""
     records, invalid = store.load()
     eligible, skipped = [], []
@@ -88,7 +88,7 @@ def _candidates(store: hs.Store, now: int) -> tuple[list[dict], list[dict]]:
         row = {"compose_project": key, "reason": verdict.reason, "state": record.state,
                "slug": record.stack.slug if record.stack else None,
                "owner": record.owner.label, "expires_at": record.expires_at}
-        if record.front_door not in FRONT_DOORS:
+        if record.front_door not in front_doors:
             skipped.append({**row, "status": "skipped", "reason": "front_door_capability_unavailable"})
             continue
         updated = hs.parse_rfc3339(record.updated_at) or 0
@@ -346,6 +346,7 @@ def _teardown(home: Path, record: hs.TargetRecord, store: hs.Store, manifest: Ma
 
 def reap(home: Path, *, now: int | None = None, run_id: str | None = None, trigger: str = "stack_reap",
          confirm: bool, runner: Runner | None = None, budget_seconds: float = 1500,
+         allow_caddy: bool = False,
          monotonic: Callable[[], float] = time.monotonic) -> dict:
     """Plan or run one reap pass on this host. Never raises for a single target."""
     home = Path(home)
@@ -355,7 +356,8 @@ def reap(home: Path, *, now: int | None = None, run_id: str | None = None, trigg
     if not _ID.match(run_id) or trigger not in TRIGGERS:
         raise ValueError("invalid run id or trigger")
     store = hs.Store(home)
-    eligible, skipped = _candidates(store, now)
+    front_doors = FRONT_DOORS if trigger == "stack_reap" or allow_caddy else ("nginx",)
+    eligible, skipped = _candidates(store, now, front_doors)
     prunable = _prunable(store, now, home)
     result = {"ok": True, "action": "stack-reap", "mode": "confirm" if confirm else "plan",
               "run_id": run_id, "candidates": eligible, "skipped": skipped, "outcomes": [],
@@ -376,7 +378,7 @@ def reap(home: Path, *, now: int | None = None, run_id: str | None = None, trigg
             records, _invalid = store.load()
             record = records.get(key)
             verdict = hs.eligibility(record, now) if record is not None else None
-            if record is None or not verdict.eligible:
+            if record is None or not verdict.eligible or record.front_door not in front_doors:
                 result["outcomes"].append({"compose_project": key, "status": "skipped",
                                            "reason": "changed_since_plan"})
                 manifest.append({"phase": "outcome", "path": key, "status": "skipped",

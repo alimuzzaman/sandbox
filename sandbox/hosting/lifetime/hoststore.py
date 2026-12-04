@@ -754,8 +754,10 @@ class Store:
         try:
             with os.scandir(str(self.root)) as scan:
                 entries = sorted(scan, key=lambda entry: entry.name)
-        except OSError:
+        except FileNotFoundError:
             return {"records": records, "invalid": invalid, "truncated": truncated}
+        except OSError:
+            return {"records": records, "invalid": invalid, "truncated": True}
         seen = 0
         for entry in entries:
             name = entry.name

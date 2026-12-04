@@ -374,6 +374,8 @@ def volume_state(run: Runner, name: str, *, data_mtime: bool = True) -> dict | N
             data_mtime = None
     return {"name": item.get("Name"), "labels": dict(item.get("Labels") or {}),
             "created_at": _epoch(item.get("CreatedAt")), "users": users,
+            # As the engine printed it, for the host probe to compare again.
+            "created_at_raw": item.get("CreatedAt") if isinstance(item.get("CreatedAt"), str) else None,
             "mountpoint": str(item.get("Mountpoint") or ""), "data_mtime": data_mtime}
 
 

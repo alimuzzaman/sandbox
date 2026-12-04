@@ -2581,8 +2581,7 @@ def refuse_target(kind, locator):
 
 
 def mount_refusal(locator, mounts):
-    # Why ``locator`` must not be removed: a mount point at or below it, or
-    # an unreadable mount table.  None when neither.
+    # Check mounts above the checkout too, up to its trusted root.
     if mounts is None:
         return "mount_table_unreadable"
     targets = {os.path.normpath(locator)}
@@ -2590,14 +2589,88 @@ def mount_refusal(locator, mounts):
         targets.add(os.path.realpath(locator))
     except OSError:
         pass
+    roots = {os.path.normpath(str(HOME)), os.path.normpath(str(HOME_AS_GIVEN))}
+    roots.update(os.path.realpath(root) for root in tuple(roots))
     for point in mounts:
         for target in targets:
             if point == target or point.startswith(target.rstrip("/") + "/"):
                 return "mount_inside_target"
+            if target.startswith(point.rstrip("/") + "/") and any(
+                    point.startswith(root.rstrip("/") + "/") for root in roots):
+                return "mount_inside_target"
     return None
 
 
-def remove_path(path, expected=None):
+def expected_volume_refusal(name, expected):
+    # Spec 090: an orphan package volume is removed only while it is still
+    # the object the controller checked (CreatedAt, labels, mountpoint), no
+    # container mounts it and no checkout its workspace names is on disk,
+    # all read again here under the reclaim guard.  Returns None to remove,
+    # else (status, reason, verified absent).  An unreadable answer never
+    # removes anything; the controller stops the run on it.
+    if not isinstance(expected, dict) or expected.get("require_owner_absent") is not True:
+        return "skipped", "changed", False
+    created = expected.get("created_at")
+    labels = expected.get("labels")
+    mountpoint = expected.get("mountpoint")
+    if (not isinstance(created, str) or not created or not isinstance(labels, dict)
+            or not isinstance(mountpoint, str)):
+        return "skipped", "changed", False
+    code, out, err = run(["docker", "volume", "inspect", name], 30)
+    if code != 0:
+        if "no such volume" in str(err).lower():
+            return "already_absent", "already_absent", True
+        return "failed", "volume_evidence_unreadable", False
+    try:
+        rows = json.loads(out or "[]")
+    except ValueError:
+        return "failed", "volume_evidence_unreadable", False
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return "failed", "volume_evidence_unreadable", False
+    row = rows[0]
+    current = row.get("Labels")
+    if current is None:
+        current = {}
+    if (row.get("Name") != name or row.get("CreatedAt") != created
+            or not isinstance(current, dict) or dict(current) != labels
+            or str(row.get("Mountpoint") or "") != mountpoint):
+        return "skipped", "changed", False
+    mtime = expected.get("data_mtime")
+    if mtime is not None:
+        code, out, _err = run(["sudo", "-n", "stat", "-c", "%Y",
+                               "/var/lib/docker/volumes/" + name + "/_data"], 30)
+        if code != 0:
+            return "failed", "volume_evidence_unreadable", False
+        try:
+            current_mtime = int(out.strip())
+        except ValueError:
+            return "failed", "volume_evidence_unreadable", False
+        if current_mtime != mtime:
+            return "skipped", "changed", False
+    code, out, _err = run(["docker", "ps", "-aq", "--no-trunc", "--filter", "volume=" + name], 30)
+    if code != 0:
+        return "failed", "volume_evidence_unreadable", False
+    if out.strip():
+        return "skipped", "container_use", False
+    match = WORKSPACE_VOLUME.fullmatch(name)
+    if match is None:
+        return "skipped", "changed", False
+    workspace = match.group("workspace")
+    try:
+        entries = os.listdir(str(DEPLOY))
+    except FileNotFoundError:
+        entries = []
+    except OSError:
+        return "failed", "workspace_ownership_unreadable", False
+    # The volume's workspace segment may be truncated: any checkout it could
+    # name owns it (sandbox/resources/reclaim._workspace_matches).
+    if any(entry == workspace or entry.startswith(workspace) or workspace.startswith(entry)
+           for entry in entries):
+        return "skipped", "owned_by_present_workspace", False
+    return None
+
+
+def remove_path(path, expected):
     # Remove a tree by descriptor and verify it is actually gone.
     #
     # The walk starts at HOME and opens every component below it with
@@ -2611,9 +2684,13 @@ def remove_path(path, expected=None):
     # so absence is verified before any success is claimed.
     # The trusted root is the Sandbox home, resolved or as configured,
     # whichever the locator is written under.
-    # Returns (absent, elevated, failure, verdict).
+    # Returns (absent, elevated, failure, verdict).  Without an expected
+    # identity nothing is removed: whatever is there is not known to be the
+    # planned tree.
     elevated = False
     failure = None
+    if expected is None:
+        return not os.path.lexists(str(path)), False, None, "changed"
     target = os.path.normpath(str(path))
     roots = [str(item).rstrip("/") for item in (HOME, HOME_AS_GIVEN)]
     roots = [item for item in roots if item and target.startswith(item + "/")]
@@ -2784,6 +2861,9 @@ def reclaim_run():
                     })
                     continue
         identity = None
+        # Absent before the teardown: only the stack may be removed.  A
+        # checkout created at this path meanwhile is never the planned one.
+        was_absent = False
         if kind != "volume":
             # Nothing mounted at or inside the target, checked before the
             # stack teardown; the removal walk checks again and deletes only
@@ -2792,6 +2872,7 @@ def reclaim_run():
                 info = os.lstat(locator)
             except FileNotFoundError:
                 refusal = None
+                was_absent = True
             except OSError:
                 refusal = "path_unreadable"
             else:
@@ -2818,21 +2899,28 @@ def reclaim_run():
             "reason": candidate.get("reason"), "trigger": trigger, "at": now,
         })
         teardown = None
-        source_missing = kind != "volume" and not Path(locator).exists()
+        source_missing = kind != "volume" and (was_absent or not Path(locator).exists())
         if kind == "volume":
-            for container in candidate.get("stop_containers") or ():
-                if isinstance(container, str) and container and container not in stopped:
-                    run(["docker", "stop", "-t", "5", container], 30)
-                    stopped.add(container)
-            code, _out, err = run(["docker", "volume", "rm", locator], 60)
-            if code == 0:
-                status, reason, absent = "removed", "removed", True
-            elif code == 124:
-                status, reason, absent = "timed_out", "cleanup_timed_out", False
-            elif "no such volume" in str(err).lower():
-                status, reason, absent = "already_absent", "already_absent", True
+            # A keep-set request names the volume it checked; it is read
+            # again here, under the guard, just before the removal.
+            refused = (expected_volume_refusal(locator, candidate.get("expected_volume"))
+                       if "expected_volume" in candidate else None)
+            if refused is not None:
+                status, reason, absent = refused
             else:
-                status, reason, absent = "failed", "cleanup_failed", False
+                for container in (() if "expected_volume" in candidate else candidate.get("stop_containers") or ()):
+                    if isinstance(container, str) and container and container not in stopped:
+                        run(["docker", "stop", "-t", "5", container], 30)
+                        stopped.add(container)
+                code, _out, err = run(["docker", "volume", "rm", locator], 60)
+                if code == 0:
+                    status, reason, absent = "removed", "removed", True
+                elif code == 124:
+                    status, reason, absent = "timed_out", "cleanup_timed_out", False
+                elif "no such volume" in str(err).lower():
+                    status, reason, absent = "already_absent", "already_absent", True
+                else:
+                    status, reason, absent = "failed", "cleanup_failed", False
             elevated = False
         else:
             if kind == "worktree":
@@ -2931,6 +3019,11 @@ def reclaim_run():
             verdict = None
             if teardown is not None and not teardown.get("ok"):
                 absent, elevated, failure = False, False, None
+            elif was_absent or identity is None:
+                # Nothing to remove by identity: report what is there now.
+                elevated, failure = False, None
+                absent = not (os.path.lexists(locator))
+                verdict = None if absent else "changed"
             else:
                 absent, elevated, failure, verdict = remove_path(Path(locator), identity)
             if teardown is not None and not teardown.get("ok"):

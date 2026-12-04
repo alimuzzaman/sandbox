@@ -445,7 +445,9 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
     teardown to enforce. A standalone package volume must still have no
     workspace on disk, be idle (creation time and data mtime) and match the
     planned ``volume_evidence`` (creation time, labels, mountpoint);
-    without that evidence it is ``changed``.
+    without that evidence it is ``changed``. What was checked is kept in
+    ``revalidate.volumes[locator]`` for the probe to check again under its
+    reclaim guard.
     """
     planned_volumes = dict(volume_evidence or {})
     safety = _safety_check(env)
@@ -458,6 +460,7 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
 
     revalidate.skipped = []
     revalidate.scopes = {}
+    revalidate.volumes = {}
 
     def _decide(item: Mapping[str, Any]) -> str | None:
         if env.monotonic() >= deadline:
@@ -502,6 +505,13 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
             planned = planned_volumes.get(locator)
             if planned is None or kp.package_volume_evidence(state) != planned:
                 return "changed"
+            revalidate.volumes[locator] = {
+                "created_at": state.get("created_at_raw"),
+                "labels": dict(state.get("labels") or {}),
+                "mountpoint": str(state.get("mountpoint") or ""),
+                "data_mtime": state.get("data_mtime"),
+                "require_owner_absent": True,
+            }
         if item.get("kind") == "worktree":
             if Path(locator).exists():
                 git, _detail = ev.git_state(locator, env.run)
@@ -688,6 +698,11 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
                                        volume_evidence=package_volume_evidence(result.docker))
 
         def scope(item: Mapping[str, Any]) -> dict:
+            if item.get("kind") == "volume":
+                # Always sent: the probe re-inspects the volume under its
+                # guard, and evidence the revalidator did not record (None)
+                # refuses the removal.
+                return {"expected_volume": revalidate.volumes.get(str(item.get("locator") or ""))}
             if item.get("kind") != "worktree":
                 return {}
             # Always sent for a workspace: the teardown removes nothing else,

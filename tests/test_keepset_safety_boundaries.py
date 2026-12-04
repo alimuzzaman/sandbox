@@ -992,11 +992,11 @@ class ProbeRemoval(unittest.TestCase):
         (self.path / "sub" / "f").write_text("keep")
         self.sub = os.path.realpath(self.path / "sub")
 
-    def run_probe(self, mounts, *, teardown=None, run=None, **scope_extra):
+    def run_probe(self, mounts, *, teardown=None, run=None, candidate=None, **scope_extra):
         runtime = self.home / "runtime"
         request = {"action": "reclaim", "run_id": "a" * 32, "budget_seconds": 30,
-                   "candidates": [{"seq": 1, "kind": "worktree", "locator": str(self.path),
-                                   "reason": "orphan", "remove_containers": []}]}
+                   "candidates": [candidate or {"seq": 1, "kind": "worktree", "locator": str(self.path),
+                                                "reason": "orphan", "remove_containers": []}]}
         source = remote._program(request).split("\nACTIONS = {", 1)[0]
         scope = {}
         exec(source, scope)  # noqa: S102 -- the shipped probe body, as the host runs it
@@ -1029,6 +1029,21 @@ class ProbeRemoval(unittest.TestCase):
         self.teardown.assert_called_once()
         self.assertTrue((self.path / "sub" / "f").exists())
 
+    def test_a_mounted_parent_refuses_before_teardown(self):
+        outcome, _lines = self.run_probe(lambda: ["/", os.path.realpath(self.deploy)])
+        self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "mount_inside_target"))
+        self.teardown.assert_not_called()
+        self.assertTrue((self.path / "sub" / "f").exists())
+
+    def test_descriptor_mount_id_detects_a_mount_missing_from_the_snapshot(self):
+        from sandbox.resources.workspace_teardown import remove_tree_nofollow
+
+        deploy_inode = self.deploy.stat().st_ino
+        result = remove_tree_nofollow(self.home, ["deploy-src", WS], None, ["/"],
+                                      mount_id=lambda fd: 2 if os.fstat(fd).st_ino == deploy_inode else 1)
+        self.assertEqual(result, "mount")
+        self.assertTrue((self.path / "sub" / "f").exists())
+
     def test_a_same_filesystem_bind_mount_inside_is_never_entered(self):
         point = self.home / "bindpoint"
         os.symlink(self.path / "sub", point)
@@ -1046,6 +1061,53 @@ class ProbeRemoval(unittest.TestCase):
         outcome, _lines = self.run_probe(lambda: ["/"], teardown=mock.Mock(side_effect=replace_checkout))
         self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "candidate_replaced"))
         self.assertTrue((self.path / "new").exists())
+
+    def test_a_checkout_created_during_teardown_is_not_removed(self):
+        self.path.rename(self.path.with_name(WS + ".moved"))
+
+        def create_checkout(*_args, **_kwargs):
+            self.path.mkdir()
+            (self.path / "new").write_text("new")
+            return {"ok": True}
+
+        outcome, _lines = self.run_probe(lambda: ["/"], teardown=mock.Mock(side_effect=create_checkout))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "candidate_replaced"))
+        self.assertTrue((self.path / "new").exists())
+
+    def test_orphan_volume_is_rechecked_before_removal(self):
+        volume = {"Name": PKG, "Labels": {"com.docker.compose.volume": "node-modules"},
+                  "CreatedAt": "2026-01-01T00:00:00Z", "Mountpoint": "/volumes/pkg"}
+        candidate = {"seq": 1, "kind": "volume", "locator": PKG, "reason": "orphan",
+                     "stop_containers": [CID], "expected_volume": {
+                         "created_at": volume["CreatedAt"], "labels": volume["Labels"],
+                         "mountpoint": volume["Mountpoint"], "data_mtime": 123,
+                         "require_owner_absent": True}}
+        owner = self.deploy / "gone-workspace-9"
+        for change, reason in (("replacement", "changed"), ("mtime", "changed"),
+                               ("attached", "container_use"), ("owner", "owned_by_present_workspace"),
+                               ("none", "removed")):
+            with self.subTest(change=change):
+                calls = []
+
+                def run(argv, _timeout):
+                    calls.append(argv)
+                    if argv[:3] == ["docker", "volume", "inspect"]:
+                        return 0, json.dumps([{**volume, **({"CreatedAt": "different"}
+                                                            if change == "replacement" else {})}]), ""
+                    if argv[:3] == ["sudo", "-n", "stat"]:
+                        return 0, "124" if change == "mtime" else "123", ""
+                    if argv[:2] == ["docker", "ps"]:
+                        if change == "owner":
+                            owner.mkdir()
+                        return 0, CID if change == "attached" else "", ""
+                    return 0, "", ""
+
+                outcome, _lines = self.run_probe(lambda: ["/"], run=run, candidate=candidate)
+                self.assertEqual(outcome["reason"], reason)
+                self.assertEqual(["docker", "volume", "rm", PKG] in calls, reason == "removed")
+                self.assertNotIn(["docker", "stop", "-t", "5", CID], calls)
+                if owner.exists():
+                    owner.rmdir()
 
     def test_a_permission_failure_retries_the_same_walk_never_rm(self):
         calls = []
@@ -1075,6 +1137,11 @@ class ProbeRemoval(unittest.TestCase):
         self.assertEqual((outcome["status"], outcome["reason"]), ("removed", "removed"))
         self.assertFalse(self.path.exists())
 
+    def test_failed_stack_teardown_keeps_the_checkout(self):
+        outcome, _lines = self.run_probe(lambda: ["/"], teardown=mock.Mock(return_value={"ok": False}))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("failed", "stack_teardown_incomplete"))
+        self.assertTrue((self.path / "sub" / "f").exists())
+
 
 class MalformedProbeRows(ProbeHost):
     """Round-3 finding 4: every probe outcome row is validated."""
@@ -1098,6 +1165,8 @@ class MalformedProbeRows(ProbeHost):
             "seq_only": lambda item: [{"seq": item["seq"]}],
             "other_locator": lambda item: full(item, locator="/elsewhere"),
             "unknown_status": lambda item: full(item, status="gone"),
+            "array_status": lambda item: full(item, status=[]),
+            "float_seq": lambda item: full(item, seq=float(item["seq"])),
             "empty_reason": lambda item: full(item, reason=""),
             "negative_bytes": lambda item: full(item, bytes=-1),
         }
@@ -1110,6 +1179,17 @@ class MalformedProbeRows(ProbeHost):
                 payload = self.run_once()
                 self.assertEqual(len(self.host.batches), 2)
                 self.assert_stopped_partial(payload["run"])
+
+    def test_probe_mount_evidence_loss_stops_after_the_previous_success(self):
+        self.answer_second_with_rows(lambda item: [{
+            "seq": item["seq"], "locator": item["locator"], "status": "failed",
+            "reason": "mount_table_unreadable", "bytes": 0}])
+        payload = self.run_once()
+        applied = payload["run"]["keep_set"]["applied"]
+        self.assertEqual((applied["stopped"], applied["probe_status"]), ("mount_table", "partial"))
+        self.assertEqual(payload["run"]["removed"], 1)
+        self.assertTrue((self.tmp / "old-build").exists())
+        self.assertEqual(self.runner.removals(), [])
 
     def test_the_row_rule(self):
         from sandbox.resources.reclaim_service import _probe_outcome_valid

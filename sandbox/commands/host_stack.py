@@ -1208,8 +1208,8 @@ def forget_destroyed_target(entry: dict, remote_name: str, project: str, environ
         except Exception as exc:  # noqa: BLE001 -- fail closed: keep everything
             out["lifetime_record"] = f"kept:{getattr(exc, 'code', None) or 'lifetime_lookup_failed'}"
         else:
-            invalid = listing.get("invalid") or []
-            if not isinstance(invalid, list) or any(
+            invalid = listing.get("invalid")
+            if listing.get("truncated") or not isinstance(invalid, list) or any(
                     not isinstance(row, dict) or not isinstance(row.get("compose_project"), str)
                     or row.get("compose_project") == compose_project for row in invalid):
                 # An invalid record for this target cannot show which copy it

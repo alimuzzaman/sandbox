@@ -1415,7 +1415,8 @@ class StackCommandTests(unittest.TestCase):
     def test_forgetting_a_destroyed_target_keeps_another_copy(self):
         compose_project = hoststore.compose_project_for("xspeed-hub-demo", "sandbox")
         store = SimpleNamespace(
-            list=lambda: {"records": [{"compose_project": compose_project, "copy_id": "0000000a"}]},
+            list=lambda: {"records": [{"compose_project": compose_project, "copy_id": "0000000a"}],
+                          "invalid": []},
             call=lambda *a, **k: {"released": True})
         with stack_registry.locked() as registry:
             for slug, copy in (("demo", "0000000a"), ("demo2", "0000000b")):
@@ -1462,7 +1463,7 @@ class StackCommandTests(unittest.TestCase):
                 registry.put({"remote": "r", "slug": slug, "project": "xspeed-hub-demo",
                               "environment": "sandbox", "worktrees": [], "copy_id": copy})
         for invalid in ([{"compose_project": compose_project, "reason": "unreadable"}],
-                        [{"reason": "no key"}], "not-a-list"):
+                        [{"reason": "no key"}], "not-a-list", {}, False, None):
             with self.subTest(invalid=invalid):
                 store = SimpleNamespace(
                     list=lambda invalid=invalid: {"records": [], "invalid": invalid},
@@ -1476,6 +1477,13 @@ class StackCommandTests(unittest.TestCase):
                                   {"slug": "demo2", "status": "kept", "reason": "lifetime_invalid"}])
         self.assertEqual(released, [])
         self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo", "r/demo2"])
+        store = SimpleNamespace(
+            list=lambda: {"records": [], "invalid": [], "truncated": True},
+            call=lambda *a, **k: released.append(k) or {"released": True})
+        with patch.object(host_stack, "_store", return_value=store):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo", "sandbox")
+        self.assertEqual(out["lifetime_record"], "kept:lifetime_invalid")
+        self.assertEqual(released, [])
         # Another target's invalid record does not block this one.
         store = SimpleNamespace(
             list=lambda: {"records": [], "invalid": [{"compose_project": "sandbox-host-other-x",
@@ -1497,7 +1505,8 @@ class StackCommandTests(unittest.TestCase):
             raise lifetime_client.LifetimeRefusal(hoststore.COPY_CHANGED, "another copy")
 
         store = SimpleNamespace(
-            list=lambda: {"records": [{"compose_project": compose_project, "copy_id": "0000000a"}]},
+            list=lambda: {"records": [{"compose_project": compose_project, "copy_id": "0000000a"}],
+                          "invalid": []},
             call=call)
         with stack_registry.locked() as registry:
             registry.put({"remote": "r", "slug": "demo", "project": "xspeed-hub-demo",

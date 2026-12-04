@@ -828,11 +828,11 @@ as unknown ownership. Any other invalid value refuses the run
   project's volume, no container uses it, and no pin (`volume:<name>` or the
   name) or co-tenant declaration covers it, and it has been idle for the
   window: its creation time (required) and, when `sudo -n` can read it, its
-  data directory's mtime. This is checked when planning and again, from the
-  engine, right before its removal, together with its creation time, labels
-  and mountpoint as planned (a volume created again under the same name is
-  `changed`; an approval binds to the same evidence). A package volume whose
-  workspace checkout is still on disk is never a standalone item
+  data directory's mtime. Under the host reclaim lock, the probe checks for
+  containers and matching checkouts again. It also checks the volume's creation
+  time, labels, mountpoint and any measured data mtime against the evidence
+  supplied for removal. A replacement volume is kept as `changed`. A package
+  volume whose workspace checkout is still on disk is never a standalone item
   (`owned_by_present_workspace`): only that workspace's scoped teardown
   removes it, once the workspace itself is approved and passes every check.
 - **What a run removes**: idle checkouts (orphan, expired registry-only,
@@ -859,9 +859,10 @@ as unknown ownership. Any other invalid value refuses the run
   descriptor from the Sandbox home through `deploy-src`, `hosts` and the
   source, each opened with `O_NOFOLLOW` and nothing resolved again, so a
   directory swapped for a symlink fails instead of being followed, and only
-  while the source is still that inode (`changed` otherwise). A directory that is a mount point, on another device, or the
-  root of a same-filesystem bind mount (its device and inode match a mount
-  point's) is never entered (`mount_inside_source`). Container-written files
+  while the source is still that inode (`changed` otherwise). The walker checks
+  the device, the mount table and the Linux mount ID at every directory below
+  the Sandbox home. A mount anywhere along that path stops removal
+  (`mount_inside_source`). Container-written files
   get one `sudo -n python3 -I` retry of that same walk (same components and
   inode), never a recursive `rm`. An idle `/tmp` child is removed the same
   way from its `/tmp` parent, only while it is the device and inode the plan
@@ -887,7 +888,7 @@ as unknown ownership. Any other invalid value refuses the run
   the run (`partial`), never as a removal failure, and every later item is
   recorded as `stopped_<evidence>`. A probe answer that does not account for
   the submitted checkout (an error, no outcome, or an outcome row without the
-  same `seq` and locator, a known status and a reason) stops the run the same way
+  same integer `seq` and locator, a known status and a reason) stops the run the same way
   (`probe_indeterminate`): earlier outcomes are kept and no host-local item
   is removed. Every outcome goes to the run's deletion manifest.
 - **Plans**: the probe plan a keep-set run makes is marked for the keep-set

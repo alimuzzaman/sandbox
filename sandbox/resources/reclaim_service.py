@@ -38,6 +38,13 @@ _TERMINAL_ITEM_STATES = {"removed", "already_absent"}
 _PROBE_ITEM_STATES = frozenset({"removed", "skipped", "failed", "already_absent", "timed_out"})
 # Spec 090: plans only their own execution path may run (see ReclaimService.plan).
 EXECUTION_PURPOSES = frozenset({"keep_set"})
+# Spec 090: a probe outcome that reports lost safety evidence stops a
+# revalidated run (the evidence each reason names).
+_PROBE_STOP_REASONS = {
+    "mount_table_unreadable": "mount_table",
+    "volume_evidence_unreadable": "container_engine",
+    "workspace_ownership_unreadable": "workspace_ownership",
+}
 
 
 class EvidenceLost(RuntimeError):
@@ -54,12 +61,16 @@ def _probe_outcome_valid(row: Any, item: Mapping[str, Any]) -> bool:
     if not isinstance(row, Mapping):
         return False
     seq = item.get("seq")
-    if seq is None or isinstance(seq, bool) or row.get("seq") != seq or isinstance(row.get("seq"), bool):
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        return False
+    row_seq = row.get("seq")
+    if not isinstance(row_seq, int) or isinstance(row_seq, bool) or row_seq != seq:
         return False
     locator = row.get("locator")
     if not isinstance(locator, str) or not locator or locator != str(item.get("locator") or ""):
         return False
-    if row.get("status") not in _PROBE_ITEM_STATES:
+    status = row.get("status")
+    if not isinstance(status, str) or status not in _PROBE_ITEM_STATES:
         return False
     reason = row.get("reason")
     if not isinstance(reason, str) or not reason.strip():
@@ -899,6 +910,12 @@ class ReclaimService:
                             "probe_response_indeterminate", 0, False, self.clock()))
                         continue
                     submitted.append(item)
+                    stop = _PROBE_STOP_REASONS.get(response["outcomes"][0].get("reason"))
+                    if stop is not None:
+                        # The host lost safety evidence for this item: keep
+                        # its outcome and every earlier one, submit nothing
+                        # more; later items are stopped_<evidence>.
+                        evidence_lost = stop
                     merged["manifest_path"] = response.get("manifest_path") or merged["manifest_path"]
                     merged["outcomes"].extend(response.get("outcomes") or ())
                     merged["budget_exhausted"] = (merged["budget_exhausted"]

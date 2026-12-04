@@ -462,7 +462,7 @@ def _other_lifetime_source_owner(entry, project: str, name: str) -> bool:
         return True
     records = listing.get("records")
     invalid = listing.get("invalid")
-    if not isinstance(records, list) or not isinstance(invalid, list):
+    if listing.get("truncated") or not isinstance(records, list) or not isinstance(invalid, list):
         return True
     prefix = f"sandbox-host-{project}-"
     return any(

@@ -610,29 +610,35 @@ def read_mount_points():
     return points or None
 
 
-def remove_tree_nofollow(root, components, expected, mounts):
+def remove_tree_nofollow(root, components, expected, mounts, mount_id=None):
     """Remove ``root/<components>`` by descriptor, never following a link or entering a mount.
 
     ``root`` is a trusted directory and is opened as given. Every name in
     ``components`` is opened from its parent's descriptor with
     ``O_NOFOLLOW``, so a component swapped for a symlink fails the open
-    instead of being followed; nothing is resolved again by path. The last
-    component is the leaf: its ``(st_dev, st_ino)`` must equal ``expected``
-    (when given) and its parent's device, and it is removed from the
-    validated parent descriptor. A directory leaf is emptied through its own
-    descriptor; before any directory is entered its path must not be a mount
-    point, its device must be the leaf's and its ``(st_dev, st_ino)`` must
-    not be any mount point's (a same-filesystem bind mount of it elsewhere).
+    instead of being followed; nothing is resolved again by path. Every
+    directory opened below the root (each intermediate component, the leaf
+    and every directory the removal enters) must be on its parent's mount:
+    the same device, a ``(st_dev, st_ino)`` that is no mount point's (a
+    same-filesystem bind mount), a path that is not a mount point and, where
+    ``/proc/self/fdinfo`` reports ``mnt_id``, its parent's mount id. The
+    last component is the leaf: its ``(st_dev, st_ino)`` must equal
+    ``expected`` (when given) and it is removed from the validated parent
+    descriptor. A directory leaf is emptied through its own descriptor.
 
     ``mounts`` lists the host's mount points; None reads them with
-    :func:`read_mount_points`. Returns None once removed, ``"absent"`` when
-    the leaf is gone, ``"changed"`` when the leaf is not the expected one,
-    ``"mount"`` on a mount at or below the leaf (nothing more is removed)
-    and ``"mount_table"`` when the table cannot be read; raises OSError
+    :func:`read_mount_points`. ``mount_id(fd)`` returns a descriptor's mount
+    id or None; None reads ``/proc/self/fdinfo`` (no ``mnt_id`` there, as on
+    macOS, falls back to the device and mount point checks). Returns None
+    once removed, ``"absent"`` when the leaf is gone, ``"changed"`` when the
+    leaf is not the expected one, ``"mount"`` on a mount at, above (below
+    the root) or below the leaf (nothing more is removed) and
+    ``"mount_table"`` when the table cannot be read; raises OSError
     otherwise. Stdlib only, imports inside, Python 3.8.
     """
     import os
     import stat
+    import sys
 
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     names = [str(part) for part in components]
@@ -646,7 +652,8 @@ def remove_tree_nofollow(root, components, expected, mounts):
             return "mount_table"
     # The mount table names canonical paths: only the trusted root is
     # resolved, never a component below it.
-    target = os.path.join(os.path.realpath(base), *names)
+    trusted = os.path.realpath(base)
+    target = os.path.join(trusted, *names)
     points = {os.path.normpath(str(mount)) for mount in mounts}
     prefix = target.rstrip("/") + "/"
     if any(point == target or point.startswith(prefix) for point in points):
@@ -662,7 +669,59 @@ def remove_tree_nofollow(root, components, expected, mounts):
         identities.add((info.st_dev, info.st_ino))
     wanted = None if expected is None else (int(expected[0]), int(expected[1]))
 
-    def empty(directory, where, device):
+    def fdinfo_mount_id(descriptor):
+        try:
+            with open("/proc/self/fdinfo/%d" % descriptor, "r") as info_file:
+                for line in info_file:
+                    if line.startswith("mnt_id:"):
+                        return int(line.split(":", 1)[1].strip())
+        except (OSError, ValueError):
+            return None
+        return None
+
+    read_id = fdinfo_mount_id if mount_id is None else mount_id
+    require_id = sys.platform.startswith("linux")
+
+    def crosses(info, where, parent_info, parent_id, opened):
+        # Whether the directory ``opened`` (stat ``info``, path ``where``) is
+        # on another mount than its parent; ``opened`` may be None before it
+        # is opened. Returns (crossing, its mount id).
+        if (where in points or info.st_dev != parent_info.st_dev
+                or (info.st_dev, info.st_ino) in identities):
+            return "mount", None
+        if opened is None:
+            return None, None
+        child_id = read_id(opened)
+        if child_id is None and (require_id or parent_id is not None):
+            return "mount_table", None
+        if child_id != parent_id:
+            return "mount", child_id
+        return None, child_id
+
+    def enter(directory, name, where, parent_info, parent_id, info=None):
+        # Open ``name`` below ``directory`` with every mount check; returns
+        # (descriptor, stat, mount id) or a verdict string.
+        if info is None:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError("not a directory: " + where)
+        if crosses(info, where, parent_info, parent_id, None)[0]:
+            return "mount"
+        child = os.open(name, flags, dir_fd=directory)
+        try:
+            opened = os.fstat(child)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise OSError("directory replaced during removal: " + where)
+            crossing, child_id = crosses(opened, where, parent_info, parent_id, child)
+        except BaseException:
+            os.close(child)
+            raise
+        if crossing:
+            os.close(child)
+            return crossing
+        return child, opened, child_id
+
+    def empty(directory, where, directory_info, directory_id):
         with os.scandir(directory) as entries:
             children = [entry.name for entry in entries]
         for name in children:
@@ -670,16 +729,12 @@ def remove_tree_nofollow(root, components, expected, mounts):
             if not stat.S_ISDIR(info.st_mode):
                 os.unlink(name, dir_fd=directory)
                 continue
-            child_path = where + "/" + name
-            if (child_path in points or info.st_dev != device
-                    or (info.st_dev, info.st_ino) in identities):
-                return "mount"
-            child = os.open(name, flags, dir_fd=directory)
+            entered = enter(directory, name, where + "/" + name, directory_info, directory_id, info)
+            if isinstance(entered, str):
+                return entered
+            child, child_info, child_id = entered
             try:
-                opened = os.fstat(child)
-                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                    raise OSError("directory replaced during removal: " + child_path)
-                crossing = empty(child, child_path, device)
+                crossing = empty(child, where + "/" + name, child_info, child_id)
             finally:
                 os.close(child)
             if crossing:
@@ -689,12 +744,19 @@ def remove_tree_nofollow(root, components, expected, mounts):
 
     parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
     try:
-        for name in names[:-1]:
-            following = os.open(name, flags, dir_fd=parent)
-            os.close(parent)
-            parent = following
-        leaf_name = names[-1]
         holder = os.fstat(parent)
+        holder_id = read_id(parent)
+        if holder_id is None and require_id:
+            return "mount_table"
+        where = trusted
+        for name in names[:-1]:
+            where = where.rstrip("/") + "/" + name
+            entered = enter(parent, name, where, holder, holder_id)
+            if isinstance(entered, str):
+                return entered
+            os.close(parent)
+            parent, holder, holder_id = entered
+        leaf_name = names[-1]
         try:
             info = os.stat(leaf_name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
@@ -712,7 +774,8 @@ def remove_tree_nofollow(root, components, expected, mounts):
             opened = os.fstat(leaf)
             if (opened.st_dev, opened.st_ino) != identity:
                 return "changed"
-            crossing = empty(leaf, target, opened.st_dev)
+            mounted, leaf_id = crosses(opened, target, holder, holder_id, leaf)
+            crossing = mounted or empty(leaf, target, opened, leaf_id)
         finally:
             os.close(leaf)
         if crossing:

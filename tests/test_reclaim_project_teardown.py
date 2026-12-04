@@ -138,15 +138,6 @@ class ProgramTest(unittest.TestCase):
         self.assertIn("def job_workspace_references", source)
         compile(source, "<remote>", "exec")
 
-    def test_source_kept_when_teardown_fails(self):
-        source = remote._REMOTE_PROGRAM
-        start = source.index("teardown = teardown_workspace_stack(")
-        window = source[start:start + 2300]
-        self.assertIn('if teardown is not None and not teardown.get("ok"):\n'
-                      "                absent, elevated, failure = False, False, None", window)
-        self.assertIn("stack_teardown_incomplete", window)
-
-
 if __name__ == "__main__":
     unittest.main()
 

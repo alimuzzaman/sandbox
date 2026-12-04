@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from sandbox.resources import host_guard
 
@@ -40,6 +42,41 @@ class GuardCase(unittest.TestCase):
         host_guard.reclaim_guard_path(self.runtime).symlink_to(target)
         with host_guard.try_reclaim_guard(runtime=self.runtime) as acquired:
             self.assertFalse(acquired)
+
+    def test_publishers_share_the_guard_and_exclude_cleanup(self):
+        with host_guard.try_reclaim_guard(runtime=self.runtime, shared=True) as publisher:
+            self.assertTrue(publisher)
+            with host_guard.try_reclaim_guard(runtime=self.runtime, shared=True) as second:
+                self.assertTrue(second)
+            with host_guard.try_reclaim_guard(runtime=self.runtime) as cleanup:
+                self.assertFalse(cleanup)
+        with host_guard.try_reclaim_guard(runtime=self.runtime) as cleanup:
+            self.assertTrue(cleanup)
+            with host_guard.try_reclaim_guard(runtime=self.runtime, shared=True) as publisher:
+                self.assertFalse(publisher)
+
+    def test_ci_retry_restore_waits_for_the_reclaim_guard(self):
+        from sandbox.application.workspace_service import _file_sha256, _restore_checkout
+        from sandbox.workspaces.repository import WorkspaceIndexError
+
+        root = self.runtime.parent
+        (root / "deploy-src").mkdir()
+        source = root / "source"
+        source.mkdir()
+        (source / "keep").write_text("restored")
+        artifact = root / "owned.tar.gz"
+        with tarfile.open(artifact, "w:gz") as archive:
+            archive.add(source, arcname="workspace")
+        checkout = root / "deploy-src" / "retry-workspace-1"
+        args = (artifact, _file_sha256(artifact), artifact.stat().st_size, checkout)
+        with patch.object(host_guard, "host_runtime", return_value=self.runtime.resolve()):
+            with host_guard.try_reclaim_guard(runtime=self.runtime):
+                with self.assertRaises(WorkspaceIndexError) as error:
+                    _restore_checkout(*args)
+                self.assertEqual(error.exception.code, "workspace_materialization_busy")
+                self.assertFalse(checkout.exists())
+            _restore_checkout(*args)
+        self.assertEqual((checkout / "keep").read_text(), "restored")
 
 
 class ApplyLockProbeCase(unittest.TestCase):

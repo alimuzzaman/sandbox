@@ -39,7 +39,11 @@ import sys
 import time
 
 REQUEST = json.loads(__REQUEST__)
+# remove_tree_nofollow as a standalone program, for the one sudo retry.
+PRIVILEGED_REMOVER = __PRIVILEGED_REMOVER__
 HOME = Path(os.environ.get("SANDBOX_HOME") or (Path.home() / "sandbox")).resolve()
+# The home as configured, before resolving: a trusted root for removal walks too.
+HOME_AS_GIVEN = os.path.abspath(os.environ.get("SANDBOX_HOME") or str(Path.home() / "sandbox"))
 RUNTIME = HOME / "runtime"
 DEPLOY = HOME / "deploy-src"
 SB = HOME / "sb-src" / "sb"
@@ -77,6 +81,16 @@ def indexed_size(path):
 def emit(payload):
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
     sys.stdout.flush()
+
+
+def enter_phase(phase):
+    # Re-publish the capacity envelope naming the step now running, so a
+    # probe killed at its deadline still says which step stalled.
+    global PHASE
+    PHASE = phase
+    if ENVELOPE is not None:
+        ENVELOPE["category_outcomes"][0]["phase"] = phase
+        emit(ENVELOPE)
 
 BYTE_SIZE = re.compile(
     r"^([0-9]+(?:\.[0-9]+)?)\s*([kmgtpe]?i?b)?$", re.I,
@@ -978,13 +992,23 @@ def rank_directory_rows(
         for index, (measured, path) in enumerate(ranked[:300])
     ]
     paths = {os.path.normpath(path) for _measured, path in ranked}
+
+    def has_measured_ancestor(path):
+        # Walk up the path instead of testing every row against every other
+        # row: a full-depth walk of a busy host yields tens of thousands of
+        # rows, and the pairwise test ran past the probe deadline.
+        current = os.path.normpath(path)
+        while True:
+            parent = os.path.dirname(current)
+            if parent == current or not parent:
+                return False
+            if parent in paths:
+                return True
+            current = parent
+
     frontier_total = sum(
         measured for measured, path in ranked
-        if not any(
-            parent != os.path.normpath(path)
-            and os.path.normpath(path).startswith(parent.rstrip("/") + os.sep)
-            for parent in paths
-        )
+        if not has_measured_ancestor(path)
     )
     return findings, total if total is not None else frontier_total
 
@@ -2556,27 +2580,155 @@ def refuse_target(kind, locator):
     return None
 
 
-def remove_path(path):
-    # Remove a tree, escalating once, and verify it is actually gone.
+def mount_refusal(locator, mounts):
+    # Check mounts above the checkout too, up to its trusted root.
+    if mounts is None:
+        return "mount_table_unreadable"
+    targets = {os.path.normpath(locator)}
+    try:
+        targets.add(os.path.realpath(locator))
+    except OSError:
+        pass
+    roots = {os.path.normpath(str(HOME)), os.path.normpath(str(HOME_AS_GIVEN))}
+    roots.update(os.path.realpath(root) for root in tuple(roots))
+    for point in mounts:
+        for target in targets:
+            if point == target or point.startswith(target.rstrip("/") + "/"):
+                return "mount_inside_target"
+            if target.startswith(point.rstrip("/") + "/") and any(
+                    point.startswith(root.rstrip("/") + "/") for root in roots):
+                return "mount_inside_target"
+    return None
+
+
+def expected_volume_refusal(name, expected):
+    # Spec 090: recheck the volume identity under the reclaim guard.
+    if not isinstance(expected, dict) or expected.get("require_owner_absent") is not True:
+        return "skipped", "changed", False
+    created = expected.get("created_at")
+    labels = expected.get("labels")
+    mountpoint = expected.get("mountpoint")
+    if (not isinstance(created, str) or not created or not isinstance(labels, dict)
+            or not isinstance(mountpoint, str)):
+        return "skipped", "changed", False
+    code, out, err = run(["docker", "volume", "inspect", name], 30)
+    if code != 0:
+        if "no such volume" in str(err).lower():
+            return "already_absent", "already_absent", True
+        return "failed", "volume_evidence_unreadable", False
+    try:
+        rows = json.loads(out or "[]")
+    except ValueError:
+        return "failed", "volume_evidence_unreadable", False
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return "failed", "volume_evidence_unreadable", False
+    row = rows[0]
+    current = row.get("Labels")
+    if current is None:
+        current = {}
+    if (row.get("Name") != name or row.get("CreatedAt") != created
+            or not isinstance(current, dict) or dict(current) != labels
+            or str(row.get("Mountpoint") or "") != mountpoint):
+        return "skipped", "changed", False
+    mtime = expected.get("data_mtime")
+    if mtime is not None:
+        code, out, _err = run(["sudo", "-n", "stat", "-c", "%Y",
+                               "/var/lib/docker/volumes/" + name + "/_data"], 30)
+        if code != 0:
+            return "failed", "volume_evidence_unreadable", False
+        try:
+            current_mtime = int(out.strip())
+        except ValueError:
+            return "failed", "volume_evidence_unreadable", False
+        if current_mtime != mtime:
+            return "skipped", "changed", False
+    return None
+
+
+def volume_ownership_refusal(name):
+    # Every standalone removal requires an orphan volume, including legacy plans.
+    code, out, _err = run(["docker", "ps", "-aq", "--no-trunc", "--filter", "volume=" + name], 30)
+    if code != 0:
+        return "failed", "volume_evidence_unreadable", False
+    if out.strip():
+        return "skipped", "container_use", False
+    match = WORKSPACE_VOLUME.fullmatch(name)
+    if match is None:
+        return "skipped", "changed", False
+    workspace = match.group("workspace")
+    try:
+        entries = os.listdir(str(DEPLOY))
+    except FileNotFoundError:
+        entries = []
+    except OSError:
+        return "failed", "workspace_ownership_unreadable", False
+    # The volume's workspace segment may be truncated: any checkout it could
+    # name owns it (sandbox/resources/reclaim._workspace_matches).
+    if any(entry == workspace or entry.startswith(workspace) or workspace.startswith(entry)
+           for entry in entries):
+        return "skipped", "owned_by_present_workspace", False
+    # Admission writes source-family reservations under the same guard.
+    try:
+        reservations = json.loads((RUNTIME / "storage" / "reservations.json").read_text())
+    except FileNotFoundError:
+        reservations = []
+    except (OSError, ValueError):
+        return "failed", "workspace_ownership_unreadable", False
+    if not isinstance(reservations, list):
+        return "failed", "workspace_ownership_unreadable", False
+    for reservation in reservations:
+        if (not isinstance(reservation, dict) or type(reservation.get("expires_at")) not in (int, float)
+                or not isinstance(reservation.get("target"), str) or not reservation["target"]):
+            return "failed", "workspace_ownership_unreadable", False
+        if reservation["expires_at"] > time.time():
+            family = Path(reservation["target"]).name
+            if workspace == family or workspace.startswith(family + "-workspace-"):
+                return "skipped", "job_active_since_plan", False
+    return None
+
+
+def remove_path(path, expected):
+    # Remove a tree by descriptor and verify it is actually gone.
     #
-    # Containers run as root, so ``.pnpm-store`` subtrees are root-owned and an
-    # unprivileged ``rmtree`` fails part way through.  Reporting that as success
-    # would both corrupt the byte accounting and hide a real failure, so absence
-    # is verified before any success is claimed.
+    # The walk starts at HOME and opens every component below it with
+    # O_NOFOLLOW (``remove_tree_nofollow``): it never follows a link, never
+    # crosses a device or enters a mount point (the mount table is read again
+    # here), and removes the leaf only while its (st_dev, st_ino) is
+    # ``expected``.  Containers run as root, so ``.pnpm-store`` subtrees are
+    # root-owned: a permission failure is retried once through ``sudo -n``
+    # running that same walk, never ``rm -rf``.  Reporting a partial removal
+    # as success would corrupt the byte accounting and hide a real failure,
+    # so absence is verified before any success is claimed.
+    # The trusted root is the Sandbox home, resolved or as configured,
+    # whichever the locator is written under.
+    # Returns (absent, elevated, failure, verdict).  Without an expected
+    # identity nothing is removed: whatever is there is not known to be the
+    # planned tree.
     elevated = False
     failure = None
+    if expected is None:
+        return not os.path.lexists(str(path)), False, None, "changed"
+    target = os.path.normpath(str(path))
+    roots = [str(item).rstrip("/") for item in (HOME, HOME_AS_GIVEN)]
+    roots = [item for item in roots if item and target.startswith(item + "/")]
+    if not roots:
+        return False, False, None, "path_escape"
+    root = max(roots, key=len)
+    components = target[len(root) + 1:].split("/")
     try:
-        if path.is_symlink() or path.is_file():
-            path.unlink()
-        else:
-            shutil.rmtree(str(path))
+        verdict = remove_tree_nofollow(root, components, expected, None)
+    except PermissionError as exc:
+        failure = exc
+        elevated = True
+        spec = json.dumps({"root": root, "components": components,
+                           "expected": None if expected is None else list(expected)})
+        code = run(["sudo", "-n", "python3", "-I", "-c", PRIVILEGED_REMOVER, spec], 120)[0]
+        verdict = {0: None, 3: "mount", 4: "mount_table", 5: "changed", 6: "absent"}.get(code, "failed")
     except OSError as exc:
         failure = exc
-    if path.exists() or path.is_symlink():
-        elevated = True
-        run(["sudo", "-n", "rm", "-rf", "--", str(path)], 120)
+        verdict = "failed"
     absent = not (path.exists() or path.is_symlink())
-    return absent, elevated, failure
+    return absent, elevated, failure, verdict
 
 
 def apply_transaction_active():
@@ -2664,7 +2816,16 @@ def reclaim_run():
     outcomes = []
     budget_exhausted = False
     stopped = set()
-    for candidate in candidates:
+    lost_evidence = {
+        "mount_table_unreadable": "mount_table",
+        "volume_evidence_unreadable": "container_engine",
+        "container_evidence_unreadable": "container_engine",
+        "workspace_ownership_unreadable": "workspace_ownership",
+    }
+    stop_reason = None
+    # Legacy plans may list a workspace's volume before the workspace itself.
+    # Let the teardown remove its own volumes, then check anything left for an owner.
+    for candidate in sorted(candidates, key=lambda item: isinstance(item, dict) and item.get("kind") == "volume"):
         if time.monotonic() >= DEADLINE:
             budget_exhausted = True
             break
@@ -2675,7 +2836,7 @@ def reclaim_run():
         locator = str(candidate.get("locator") or "")
         planned_bytes = candidate.get("bytes")
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        refusal = refuse_target(kind, locator)
+        refusal = stop_reason or refuse_target(kind, locator)
         if refusal is not None:
             outcomes.append({
                 "seq": seq, "locator": locator, "status": "skipped",
@@ -2725,6 +2886,40 @@ def reclaim_run():
                         "bytes": None, "at": now,
                     })
                     continue
+        identity = None
+        # Absent before the teardown: only the stack may be removed.  A
+        # checkout created at this path meanwhile is never the planned one.
+        was_absent = False
+        if kind != "volume":
+            # Nothing mounted at or inside the target, checked before the
+            # stack teardown; the removal walk checks again and deletes only
+            # this (st_dev, st_ino).
+            try:
+                info = os.lstat(locator)
+            except FileNotFoundError:
+                refusal = None
+                was_absent = True
+            except OSError:
+                refusal = "path_unreadable"
+            else:
+                identity = (info.st_dev, info.st_ino)
+                refusal = mount_refusal(locator, read_mount_points())
+            if refusal is not None:
+                if refusal in lost_evidence:
+                    stop_reason = "stopped_" + lost_evidence[refusal]
+                outcomes.append({
+                    "seq": seq, "locator": locator, "status": "skipped",
+                    "reason": refusal, "bytes": planned_bytes,
+                    "elevated": False, "verified_absent": False,
+                })
+                manifest_append(manifest, {
+                    "schema": 1, "run_id": run_id, "seq": seq,
+                    "phase": "outcome", "path": locator,
+                    "status": "skipped", "reason": refusal,
+                    "elevated": False, "verified_absent": False,
+                    "bytes": None, "at": now,
+                })
+                continue
         manifest_append(manifest, {
             "schema": 1, "run_id": run_id, "seq": seq, "phase": "intent",
             "path": locator, "kind": kind, "bytes": planned_bytes,
@@ -2732,21 +2927,26 @@ def reclaim_run():
             "reason": candidate.get("reason"), "trigger": trigger, "at": now,
         })
         teardown = None
-        source_missing = kind != "volume" and not Path(locator).exists()
+        source_missing = kind != "volume" and (was_absent or not Path(locator).exists())
         if kind == "volume":
-            for container in candidate.get("stop_containers") or ():
-                if isinstance(container, str) and container and container not in stopped:
-                    run(["docker", "stop", "-t", "5", container], 30)
-                    stopped.add(container)
-            code, _out, err = run(["docker", "volume", "rm", locator], 60)
-            if code == 0:
-                status, reason, absent = "removed", "removed", True
-            elif code == 124:
-                status, reason, absent = "timed_out", "cleanup_timed_out", False
-            elif "no such volume" in str(err).lower():
-                status, reason, absent = "already_absent", "already_absent", True
+            # A keep-set request names the volume it checked; it is read
+            # again here, under the guard, just before the removal.
+            refused = (expected_volume_refusal(locator, candidate.get("expected_volume"))
+                       if "expected_volume" in candidate else None)
+            if refused is None:
+                refused = volume_ownership_refusal(locator)
+            if refused is not None:
+                status, reason, absent = refused
             else:
-                status, reason, absent = "failed", "cleanup_failed", False
+                code, _out, err = run(["docker", "volume", "rm", locator], 60)
+                if code == 0:
+                    status, reason, absent = "removed", "removed", True
+                elif code == 124:
+                    status, reason, absent = "timed_out", "cleanup_timed_out", False
+                elif "no such volume" in str(err).lower():
+                    status, reason, absent = "already_absent", "already_absent", True
+                else:
+                    status, reason, absent = "failed", "cleanup_failed", False
             elevated = False
         else:
             if kind == "worktree":
@@ -2825,7 +3025,11 @@ def reclaim_run():
                         "workspace": locator, "at": now,
                     }, **extra)),
                     strays=candidate.get("remove_containers"),
-                    checkout=locator)
+                    checkout=locator,
+                    # Spec 090: a keep-set request without a valid scope refuses.
+                    scope=candidate.get("teardown_scope"),
+                    require_scope=("teardown_scope" in candidate
+                                   or candidate.get("require_teardown_scope") is True))
             # Worktree containers are handled exclusively by the ownership
             # checked helper. Never fall back to removing arbitrary bind users.
             if kind != "worktree":
@@ -2838,12 +3042,33 @@ def reclaim_run():
                         run(["docker", "stop", "-t", "5", container], 30)
                         run(["docker", "rm", "-f", container], 30)
                         stopped.add(container)
+            verdict = None
             if teardown is not None and not teardown.get("ok"):
                 absent, elevated, failure = False, False, None
+            elif was_absent or identity is None:
+                # Nothing to remove by identity: report what is there now.
+                elevated, failure = False, None
+                absent = not (os.path.lexists(locator))
+                verdict = None if absent else "changed"
             else:
-                absent, elevated, failure = remove_path(Path(locator))
+                absent, elevated, failure, verdict = remove_path(Path(locator), identity)
             if teardown is not None and not teardown.get("ok"):
-                status, reason = "failed", "stack_teardown_incomplete"
+                unreadable = {
+                    "bound_list_failed", "bound_inspect_failed", "inspect_failed", "inspect_invalid",
+                    "list_projects_failed", "list_containers_failed", "list_volumes_failed",
+                    "list_networks_failed", "volume_users_unknown", "stray_inspect_failed",
+                }
+                status = "failed"
+                reason = ("container_evidence_unreadable" if any(
+                    failure.split(":", 1)[0] in unreadable
+                    for failure in teardown.get("failures") or ()
+                ) else "stack_teardown_incomplete")
+            elif verdict == "changed" and not absent:
+                status, reason = "skipped", "candidate_replaced"
+            elif verdict in {"mount", "mount_table", "path_escape"} and not absent:
+                status, reason = "failed", {"mount": "mount_inside_target",
+                                            "mount_table": "mount_table_unreadable",
+                                            "path_escape": "path_escape"}[verdict]
             elif absent:
                 status, reason = ("already_absent", "already_absent") if source_missing else ("removed", "removed")
             elif failure is not None and isinstance(failure, PermissionError):
@@ -2855,6 +3080,8 @@ def reclaim_run():
                     Path(locator).mkdir(parents=True, exist_ok=True)
                 except OSError:
                     pass
+        if reason in lost_evidence:
+            stop_reason = "stopped_" + lost_evidence[reason]
         outcomes.append({
             "seq": seq, "locator": locator, "status": status, "reason": reason,
             "bytes": planned_bytes if status == "removed" else 0,
@@ -3040,9 +3267,9 @@ def scan():
         "deep_attribution": None,
     }
     emit(ENVELOPE)
-    PHASE = "workspace_ownership"
+    enter_phase("workspace_ownership")
     workspace_projection = load_workspace_projection()
-    PHASE = "lifecycle_evidence"
+    enter_phase("lifecycle_evidence")
     (
         protected_paths,
         protected_projects,
@@ -3053,7 +3280,7 @@ def scan():
         lifecycle_complete,
         lifecycle_outcomes,
     ) = lifecycle_evidence(workspace_projection)
-    PHASE = "docker_inventory"
+    enter_phase("docker_inventory")
     if FAST:
         inventory = {
             "containers": [], "volumes": [], "networks": [], "images": [],
@@ -3087,7 +3314,7 @@ def scan():
     PROGRESS = (resources, outcomes)
     deep = None
     if not targeted and focus is None and deep_requested:
-        PHASE = "deep_attribution"
+        enter_phase("deep_attribution")
         try:
             deep = deep_attribution(
                 capacity,
@@ -3104,7 +3331,7 @@ def scan():
             ("docker_storage", docker_storage_resources),
             ("host_filesystem", host_capacity_resources),
         ):
-            PHASE = category
+            enter_phase(category)
             try:
                 category_resources, category_outcomes = measure(
                     thorough or deep_requested,
@@ -3127,7 +3354,7 @@ def scan():
     active_volumes = set()
     active_sources = set()
     active_projects = set()
-    PHASE = "docker_resource_classification"
+    enter_phase("docker_resource_classification")
     for container in inventory["containers"]:
         running = bool((container.get("State") or {}).get("Running"))
         labels = (container.get("Config") or {}).get("Labels") or {}
@@ -3459,7 +3686,7 @@ def scan():
                 "unused" if usage_count == 0 else "used",
             ),
         ))
-    PHASE = "managed_path_classification"
+    enter_phase("managed_path_classification")
     skip_worktrees_for_cache = focus == "cache" and not targeted
     if resource_thorough and not FAST:
         managed_paths = []
@@ -3597,7 +3824,7 @@ def scan():
             if state == "timed_out" and category_status == "complete":
                 category_status = "timed_out"
         outcomes.append(budget_outcome(category, category_status))
-    PHASE = "job_artifact_classification"
+    enter_phase("job_artifact_classification")
     terminal = {
         "succeeded", "failed", "timed_out", "cancelled", "interrupted",
     }
@@ -3678,7 +3905,7 @@ def scan():
         host_breakdown()
     reclaim = None
     if not targeted and focus != "cache" and REQUEST.get("reclaim") is not False:
-        PHASE = "reclaim_inventory"
+        enter_phase("reclaim_inventory")
         engine_complete = not FAST and all(
             item.get("status") == "complete"
             for item in outcomes
@@ -3703,7 +3930,7 @@ def scan():
             "status": reclaim.get("status", "unavailable"),
             "reason": reclaim.get("reason"),
         })
-    PHASE = "serialize"
+    enter_phase("serialize")
     return {
         "identity": identity,
         "capacity": capacity,
@@ -3914,9 +4141,12 @@ def _program(request: dict) -> str:
         inspect.getsource(workspace_teardown.owns_compose_project),
         inspect.getsource(workspace_teardown.assess_stray_container),
         inspect.getsource(workspace_teardown.teardown_workspace_stack),
+        inspect.getsource(workspace_teardown.read_mount_points),
+        inspect.getsource(workspace_teardown.remove_tree_nofollow),
     ))
     return _REMOTE_PROGRAM.replace("__JOB_LIST_PARSER__", parser_source).replace(
         "__WORKSPACE_TEARDOWN__", teardown_source).replace(
+        "__PRIVILEGED_REMOVER__", repr(workspace_teardown.privileged_remover_source())).replace(
         "__REQUEST__", repr(encoded),
     )
 

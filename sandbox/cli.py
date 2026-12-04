@@ -1178,7 +1178,7 @@ Per-project (each plugin carries its own sandbox.config.json):
         help="host stack up/ttl, host classify: temporary (default, reaped after its TTL or once merged), "
              "hosted (the one canonical dev-branch stack, never reaped) or permanent (never reaped)")
     host_p.add_argument("--ttl", default=None, metavar="36h|14d|2w",
-        help="host stack up/ttl, host classify: a temporary stack's time limit (default 14d); "
+        help="host stack up/ttl, host classify: a temporary stack's time limit (default 3d); "
              "`stack ttl` sets its expiry to now plus this. host share create: the link's "
              "lifetime (default 7d, at most 30d)")
     host_p.add_argument("--stack", dest="stack", default=None, metavar="SLUG",

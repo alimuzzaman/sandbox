@@ -328,7 +328,13 @@ def configure_parser(parser) -> None:
     parser.description = "Monitor host storage and safely clean managed resources"
     parser.add_argument(
         "action", choices=("status", "plan", "cleanup", "monitor", "schedule", "routine",
-                           "swap-status", "swap-plan", "swap-apply", "swap-history", "swap-disable")
+                           "swap-status", "swap-plan", "swap-apply", "swap-history", "swap-disable",
+                           "pin", "unpin", "pins")
+    )
+    parser.add_argument(
+        "name", nargs="?", default=None,
+        help="pin/unpin only: the item name to keep out of every cleanup pass "
+             "(a deploy-src entry, volume, image tag, /tmp entry or build_cache)",
     )
     parser.add_argument("--remote", default=None, help="configured remote name")
     parser.add_argument("--scope", choices=("cache", "stale"), default=None)
@@ -445,6 +451,25 @@ def configure_parser(parser) -> None:
     parser.add_argument("--routine-run", dest="routine_run", action="store_true",
                         help=argparse.SUPPRESS)
     parser.add_argument(
+        "--routine-preview", dest="routine_preview", action="store_true",
+        help="routine only, on the host: plan the keep-set routine and attribute the disk; "
+             "removes nothing and writes a preview file for --routine-apply-preview",
+    )
+    parser.add_argument(
+        "--routine-apply-preview", dest="routine_apply_preview", default=None,
+        metavar="PLAN_ID",
+        help="routine only, on the host: one-time removal of the identities in --select-file "
+             "from that preview (requires --confirm); every rule is re-applied",
+    )
+    parser.add_argument(
+        "--select-file", dest="select_file", default=None, metavar="PATH",
+        help="--routine-apply-preview only: approved item identities (JSON list or one per line)",
+    )
+    parser.add_argument(
+        "--local", dest="pin_local", action="store_true",
+        help="pin/unpin/pins only: act on this host's pins (the default; --remote is refused)",
+    )
+    parser.add_argument(
         "--cadence", default=None,
         help="routine --enable only: systemd calendar expression (default daily)",
     )
@@ -468,10 +493,14 @@ _ROUTINE_FLAGS = (
     ("--enable", "routine_enable"),
     ("--disable", "routine_disable"),
     ("--routine-run", "routine_run"),
+    ("--routine-preview", "routine_preview"),
+    ("--routine-apply-preview", "routine_apply_preview"),
     ("--cadence", "cadence"),
     ("--timeout", "routine_timeout"),
     ("--exclude", "routine_exclude"),
+    ("--select-file", "select_file"),
 )
+_ROUTINE_MODES = 6
 
 
 def _routine_adapter(remote: str):
@@ -515,7 +544,8 @@ def _run_routine(args) -> dict:
     from sandbox.resources.service import ResourceError
 
     remote = getattr(args, "remote", None)
-    modes = [flag for flag, dest in _ROUTINE_FLAGS[:4] if getattr(args, dest, False)]
+    modes = [flag for flag, dest in _ROUTINE_FLAGS[:_ROUTINE_MODES]
+             if getattr(args, dest, None) not in (None, False)]
     if len(modes) != 1:
         return _routine_refusal(
             remote, "invalid_mode",
@@ -531,14 +561,26 @@ def _run_routine(args) -> dict:
         ("--dry-run", bool(getattr(args, "dry_run", False))),
         ("--activate", bool(getattr(args, "activate", False))),
         ("--deactivate", bool(getattr(args, "deactivate", False))),
+        ("<name>", getattr(args, "name", None) is not None),
+        ("--local", bool(getattr(args, "pin_local", False))),
     ) if present), None)
-    enable_only = next((flag for flag, dest in _ROUTINE_FLAGS[4:]
-                        if getattr(args, dest, None) is not None), None)
-    if foreign or (enable_only and mode != "--enable"):
+    enable_only = next((flag for flag, dest in _ROUTINE_FLAGS[_ROUTINE_MODES:]
+                        if flag != "--select-file" and getattr(args, dest, None) is not None), None)
+    select_only = "--select-file" if getattr(args, "select_file", None) is not None \
+        and mode != "--routine-apply-preview" else None
+    if foreign or (enable_only and mode != "--enable") or select_only:
         return _routine_refusal(
             remote, "invalid_mode",
-            f"{foreign or enable_only} is not valid for resources routine {mode}",
+            f"{foreign or select_only or enable_only} is not valid for resources routine {mode}",
         )
+
+    if mode in {"--routine-preview", "--routine-apply-preview"}:
+        if remote:
+            return _routine_refusal(
+                remote, "invalid_mode",
+                f"{mode} runs on the host itself and takes no --remote",
+            )
+        return _routine_keepset_operation(args, mode)
 
     if mode == "--routine-run":
         if remote:
@@ -618,6 +660,87 @@ def _run_routine(args) -> dict:
                              status="enabled" if enabled else "disabled", data=data)
 
 
+def _routine_keepset_operation(args, mode: str) -> dict:
+    """Spec 090: host-local keep-set preview or one-time approved apply."""
+    from sandbox.core._config import load_config
+    from sandbox.resources.context import reclaim_service
+    from sandbox.resources.keepset import routine as keepset
+
+    env = keepset.HostEnv.from_host()
+    try:
+        host_config = load_config()
+        if mode == "--routine-preview":
+            data = keepset.preview(reclaim_service(None), env, host_config=host_config)
+            if data.get("plan_id") is None:
+                # Missing safety evidence: a report with nothing to approve.
+                return _routine_envelope(
+                    None, ok=False, status="incomplete", data={"preview": data},
+                    code="safety_evidence_missing",
+                    message="safety evidence missing: " + ", ".join(data.get("missing") or ()))
+            return _routine_envelope(None, ok=True, status="previewed", data={"preview": data})
+        if not getattr(args, "confirm", False):
+            return _routine_refusal(
+                None, "confirmation_required",
+                "a one-time cleanup removes data; re-run with --confirm")
+        if not getattr(args, "select_file", None):
+            return _routine_refusal(None, "invalid_mode",
+                                    "--routine-apply-preview needs --select-file")
+        try:
+            approved = keepset.read_selection(args.select_file)
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            return _routine_refusal(None, "invalid_selection", str(exc))
+        report = keepset.apply_approved(
+            reclaim_service(None), env, host_config=host_config,
+            plan_id=str(args.routine_apply_preview), approved=approved)
+        ok = report.get("stopped") is None
+        return _routine_envelope(None, ok=ok, status="applied" if ok else "partial",
+                                 data={"one_time": report},
+                                 code=None if ok else "safety_evidence_lost",
+                                 message="" if ok else str(report.get("stopped")))
+    except keepset.OperationRefused as exc:
+        return _routine_refusal(None, exc.code, str(exc))
+
+
+def _run_pins(args) -> dict:
+    """Spec 090 FR-014: pin, unpin or list this host's pins."""
+    from sandbox.resources.keepset import evidence as keepset_evidence
+    from sandbox.resources.keepset.routine import HostEnv
+    from sandbox.resources.service import ResourceError, result
+
+    action = args.action
+    if getattr(args, "remote", None):
+        return result(False, action, status="refused", error=ResourceError(
+            "pins live on the host that runs the routine; run this there", "invalid_mode"))
+    name = getattr(args, "name", None)
+    if action in {"pin", "unpin"} and not keepset_evidence.valid_pin_name(name):
+        return result(False, action, status="refused", error=ResourceError(
+            "a pin needs one item name (letters, digits and ._:@/+=-)", "invalid_pin_name"))
+    if action == "pins" and name is not None:
+        return result(False, action, status="refused", error=ResourceError(
+            "resources pins takes no name", "invalid_mode"))
+    root = HostEnv.from_host().store_root
+    pins, readable = keepset_evidence.read_pins(root)
+    if not readable:
+        return result(False, action, status="refused", error=ResourceError(
+            "the pin file is unreadable or unsafe; fix or remove it", "pins_unreadable"))
+    if action == "pin":
+        pins[name] = {"pinned_at": utc_iso_now()}
+        keepset_evidence.write_pins(root, pins)
+    elif action == "unpin":
+        if name not in pins:
+            return result(False, action, status="refused", error=ResourceError(
+                f"{name} is not pinned", "pin_not_found"))
+        pins.pop(name)
+        keepset_evidence.write_pins(root, pins)
+    return result(True, action, status="ok", data={"pins": dict(sorted(pins.items()))})
+
+
+def utc_iso_now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def _emit_routine(payload: dict, as_json: bool) -> None:
     if as_json:
         print(json.dumps(payload, sort_keys=True))
@@ -631,6 +754,19 @@ def _emit_routine(payload: dict, as_json: bool) -> None:
     run = data.get("run")
     if isinstance(run, dict):
         _emit_routine_run(run)
+    preview = data.get("preview")
+    if isinstance(preview, dict):
+        _emit_keepset_summary(preview.get("summary") or {})
+        print(f"  preview {preview.get('plan_id')}: {preview.get('item_count')} removable items"
+              f" ({preview.get('preview_path')})")
+    one_time = data.get("one_time")
+    if isinstance(one_time, dict):
+        print(f"  one-time {one_time.get('run_id')}: removed {one_time.get('removed')},"
+              f" reclaimed {_human_bytes(one_time.get('bytes_reclaimed'))},"
+              f" manifest {one_time.get('manifest')}")
+        skipped = one_time.get("skipped_reasons") or {}
+        if skipped:
+            print("    skipped: " + ", ".join(f"{k}={v}" for k, v in sorted(skipped.items())))
     routine = data.get("routine")
     if not isinstance(routine, dict):
         return
@@ -651,6 +787,33 @@ def _emit_routine(payload: dict, as_json: bool) -> None:
             _emit_routine_run(item)
 
 
+def _emit_keepset_summary(block: dict) -> None:
+    evidence = block.get("evidence") or {}
+    if evidence and not evidence.get("complete"):
+        print("  safety evidence missing: " + ", ".join(evidence.get("missing") or ()))
+    checkouts = block.get("checkouts") or {}
+    host = block.get("host_items") or {}
+    print(f"  checkouts: {checkouts.get('candidates', 0)} removable"
+          f" ({_human_bytes(checkouts.get('candidate_bytes'))});"
+          f" host items: {host.get('candidates', 0)} removable"
+          f" ({_human_bytes(host.get('candidate_bytes'))})")
+    cache = block.get("build_cache") or {}
+    if cache:
+        print(f"  build cache: total {_human_bytes(cache.get('total_bytes'))},"
+              f" cap {_human_bytes(cache.get('cap_bytes'))},"
+              f" trim {_human_bytes(cache.get('planned_trim_bytes'))} ({cache.get('reason')})")
+    unknown = block.get("unknown") or {}
+    if unknown.get("count"):
+        print(f"  unknown ownership (kept): {unknown.get('count')} items,"
+              f" {_human_bytes(unknown.get('bytes'))}")
+    attribution = block.get("attribution") or {}
+    if attribution.get("used_bytes") is not None:
+        print(f"  used {_human_bytes(attribution.get('used_bytes'))}:"
+              f" attributed {_human_bytes(attribution.get('attributed_bytes'))},"
+              f" unknown {_human_bytes(attribution.get('unknown_ownership_bytes'))},"
+              f" unexplained {_human_bytes(attribution.get('unexplained_bytes'))}")
+
+
 def _emit_routine_run(run: dict) -> None:
     reason = f" ({run.get('reason')})" if run.get("reason") else ""
     print(f"  run {run.get('run_id')} {run.get('started_at') or '-'}:"
@@ -663,6 +826,8 @@ def _emit_routine_run(run: dict) -> None:
             f"{key}={value}" for key, value in sorted(reasons.items())))
     if run.get("manifest"):
         print(f"    manifest: {run.get('manifest')}")
+    if isinstance(run.get("keep_set"), dict):
+        _emit_keepset_summary(run["keep_set"])
 
 
 def _human_bytes(value) -> str:
@@ -1650,6 +1815,21 @@ def cmd_resources(_cfg, args) -> None:
         if not payload.get("ok"):
             raise SystemExit(1)
         return
+    if action in {"pin", "unpin", "pins"}:
+        payload = _run_pins(args)
+        _emit(payload, bool(args.json))
+        if not payload.get("ok"):
+            raise SystemExit(1)
+        return
+    stray = ("<name>" if getattr(args, "name", None) is not None
+             else "--local" if getattr(args, "pin_local", False) else None)
+    if stray:
+        from sandbox.resources.service import ResourceError, result
+        payload = result(False, action, status="refused", error=ResourceError(
+            f"{stray} is valid only for resources pin, unpin and pins", "invalid_mode",
+        ))
+        _emit(payload, bool(args.json))
+        raise SystemExit(1)
     routine_flag = next((flag for flag, dest in _ROUTINE_FLAGS
                          if getattr(args, dest, None) not in (None, False)), None)
     if routine_flag:

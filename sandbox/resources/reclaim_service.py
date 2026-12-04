@@ -34,6 +34,50 @@ from .service import ResourceError, result
 
 
 _TERMINAL_ITEM_STATES = {"removed", "already_absent"}
+# Every status the host probe reports for one candidate.
+_PROBE_ITEM_STATES = frozenset({"removed", "skipped", "failed", "already_absent", "timed_out"})
+# Spec 090: plans only their own execution path may run (see ReclaimService.plan).
+EXECUTION_PURPOSES = frozenset({"keep_set"})
+# Spec 090: a probe outcome that reports lost safety evidence stops a
+# revalidated run (the evidence each reason names).
+_PROBE_STOP_REASONS = {
+    "mount_table_unreadable": "mount_table",
+    "volume_evidence_unreadable": "container_engine",
+    "container_evidence_unreadable": "container_engine",
+    "workspace_ownership_unreadable": "workspace_ownership",
+}
+
+
+class EvidenceLost(RuntimeError):
+    """Safety evidence became unreadable during apply (spec 090 FR-009)."""
+
+
+def _probe_outcome_valid(row: Any, item: Mapping[str, Any]) -> bool:
+    """Whether ``row`` is a complete probe account of submitted ``item``.
+
+    The same ``seq`` and locator, a known status, a non-empty reason and a
+    byte count that is absent or a non-negative integer. Anything less is an
+    unknown outcome, never a removal.
+    """
+    if not isinstance(row, Mapping):
+        return False
+    seq = item.get("seq")
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        return False
+    row_seq = row.get("seq")
+    if not isinstance(row_seq, int) or isinstance(row_seq, bool) or row_seq != seq:
+        return False
+    locator = row.get("locator")
+    if not isinstance(locator, str) or not locator or locator != str(item.get("locator") or ""):
+        return False
+    status = row.get("status")
+    if not isinstance(status, str) or status not in _PROBE_ITEM_STATES:
+        return False
+    reason = row.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return False
+    size = row.get("bytes")
+    return size is None or (isinstance(size, int) and not isinstance(size, bool) and size >= 0)
 
 
 def _digest(value: str) -> str:
@@ -480,14 +524,40 @@ class ReclaimService:
 
     def _selection(self, tier: str, *, budget_seconds: float,
                    directory_cache: str | None, exclude_kinds=(),
-                   exclude_names=()) -> tuple:
+                   exclude_names=(), keep_set=None, only_locators=None,
+                   block_hook=None) -> tuple:
         block, capacity = self._evidence(
             budget_seconds=budget_seconds, directory_cache=directory_cache,
         )
+        if block_hook is not None:
+            # Spec 090: the keep-set routine reads the probe's evidence
+            # (completeness, hosted sites, entries) before selection, so its
+            # lazy checks see the same inventory the plan is made from.
+            keep_set = block_hook(block, capacity) or keep_set
         now = self.monotonic()
         selection = policy.tier_candidates(
             block, tier, now=now, hosted_sites=block.get("hosted_sites") or (),
+            **({"keep_set": keep_set} if keep_set is not None else {}),
         )
+        if only_locators is not None:
+            # Spec 090 FR-016: a one-time operation narrows the plan to the
+            # approved identities; it never adds anything.
+            approved = frozenset(only_locators)
+            selection = _replace(
+                selection,
+                candidates=tuple(
+                    _replace(item, seq=index + 1) for index, item in enumerate(
+                        item for item in selection.candidates if item.locator in approved)
+                ),
+                skipped=selection.skipped + tuple(
+                    {
+                        "kind": item.kind, "locator": item.locator,
+                        "display_name": item.display_name, "class": item.lifecycle_class,
+                        "reason": "not_approved", "bytes": item.bytes,
+                    }
+                    for item in selection.candidates if item.locator not in approved
+                ),
+            )
         def name_excluded(name: str) -> bool:
             return any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude_names)
 
@@ -534,7 +604,22 @@ class ReclaimService:
 
     def plan(self, tier: str, *, budget_seconds: float = 60,
              directory_cache: str | None = None, exclude_kinds=(),
-             exclude_names=()) -> dict:
+             exclude_names=(), keep_set=None, only_locators=None,
+             block_hook=None, execution_purpose: str | None = None,
+             persist=None) -> dict:
+        """Plan one tier.
+
+        ``execution_purpose`` (spec 090) marks a plan that only its own path
+        may execute: :meth:`cleanup` refuses it unless called with the same
+        purpose and a revalidation callback, and refuses a plan without it
+        when a purpose is asked for. ``persist`` (a callable) is asked after
+        selection; when it returns false the plan is reported but not saved,
+        so no executable plan exists (a preview, or missing safety evidence).
+        """
+        if execution_purpose is not None and execution_purpose not in EXECUTION_PURPOSES:
+            return result(False, "plan", status="failed",
+                          error=ResourceError("unknown plan execution purpose",
+                                              "plan_purpose_invalid"))
         try:
             policy.tier_rank(tier)
         except policy.ReclaimPolicyError as exc:
@@ -544,7 +629,8 @@ class ReclaimService:
             selection, block, _capacity = self._selection(
                 tier, budget_seconds=budget_seconds,
                 directory_cache=directory_cache, exclude_kinds=exclude_kinds,
-                exclude_names=exclude_names,
+                exclude_names=exclude_names, keep_set=keep_set,
+                only_locators=only_locators, block_hook=block_hook,
             )
             target = self.target()
             evidence = {
@@ -562,9 +648,13 @@ class ReclaimService:
                     "workspace_ids": dict(block.get("workspace_ids") or {}),
                     "tier": tier,
                     **evidence,
+                    **({"execution_purpose": execution_purpose}
+                       if execution_purpose is not None else {}),
                 },
             )
-            self.plan_store.save(stored)
+            persisted = persist is None or bool(persist())
+            if persisted:
+                self.plan_store.save(stored)
         except (ResourceError, ResourcePlanError, OSError, RuntimeError) as exc:
             error = exc if isinstance(exc, (ResourceError, ResourcePlanError)) else (
                 ResourceError("reclaim plan failed", "cleanup_failed")
@@ -573,7 +663,10 @@ class ReclaimService:
         return result(
             True, "plan", status="planned", target=target,
             data={
-                "plan_id": stored.plan_id,
+                "plan_id": stored.plan_id if persisted else None,
+                "persisted": persisted,
+                **({"execution_purpose": execution_purpose}
+                   if execution_purpose is not None else {}),
                 "tier": tier,
                 "expires_at": stored.to_dict(public=True)["expires_at"],
                 "candidates": [item.to_dict() for item in selection.candidates],
@@ -588,13 +681,40 @@ class ReclaimService:
                 # container evidence whole. Unmeasured sizes only skip entries.
                 **evidence,
                 "requires_confirmation": True,
+                **({"keep_set": True, "index_available": block.get("index_available"),
+                    "inventory_reason": block.get("reason")}
+                   if keep_set is not None or block_hook is not None else {}),
             },
         )
 
     # -- execution --------------------------------------------------------
 
-    def _load_for_execution(self, plan_id: str, target: StorageTarget):
+    def _check_purpose(self, plan_id: str, execution_purpose: str | None,
+                       revalidate) -> None:
+        """Spec 090: a purpose-bound plan runs only on its own path.
+
+        A keep-set plan was made with keep-set evidence and is safe only with
+        its per-item revalidation; ordinary tier cleanup never executes or
+        resumes it, and the keep-set path never executes an ordinary plan.
+        """
+        stored = self.plan_store.load(plan_id)
+        purpose = (stored.metadata or {}).get("execution_purpose")
+        if purpose != execution_purpose:
+            raise ResourcePlanError(
+                "plan was made for another cleanup operation",
+                "plan_purpose_mismatch",
+            )
+        if purpose is not None and revalidate is None:
+            raise ResourcePlanError(
+                "this plan runs only with per-item revalidation",
+                "plan_purpose_mismatch",
+            )
+
+    def _load_for_execution(self, plan_id: str, target: StorageTarget, *,
+                            execution_purpose: str | None = None,
+                            revalidate=None):
         """Begin a plan, resuming one that a previous run left in progress."""
+        self._check_purpose(plan_id, execution_purpose, revalidate)
         try:
             return self.plan_store.begin(
                 plan_id, target, expected_scopes=policy.TIERS,
@@ -615,7 +735,24 @@ class ReclaimService:
                 budget_seconds: float = 900,
                 directory_cache: str | None = None,
                 exclude_kinds=(), exclude_names=(),
-                run_id: str | None = None) -> dict:
+                run_id: str | None = None, revalidate=None,
+                execution_purpose: str | None = None,
+                candidate_extra=None) -> dict:
+        """Execute a plan.
+
+        ``revalidate`` (spec 090) is asked about each planned candidate just
+        before that candidate alone is submitted to the host, so every
+        removal sees fresh evidence; it returns ``None`` to proceed or a skip
+        reason. :class:`EvidenceLost` stops the run: nothing more is submitted
+        and the outcome is partial, never a removal failure. A host answer
+        that does not account for exactly the submitted item (an error, an
+        exception, a missing or foreign outcome) stops the run the same way
+        (``evidence_lost: probe_indeterminate``): that item is recorded as
+        failed and every earlier outcome is kept.
+        ``candidate_extra(item)`` adds keys to that item's host request (the
+        exact teardown scope a workspace may remove). ``execution_purpose``
+        must match the plan's own (see :meth:`plan`).
+        """
         if not confirm:
             return result(
                 False, "cleanup", status="refused",
@@ -667,7 +804,9 @@ class ReclaimService:
                         "cleanup_inventory_incomplete",
                     )
             target = self.target()
-            stored, resumed = self._load_for_execution(plan_id, target)
+            stored, resumed = self._load_for_execution(
+                plan_id, target, execution_purpose=execution_purpose,
+                revalidate=revalidate)
         except (ResourcePlanError, ResourceError, OSError, RuntimeError) as exc:
             error = exc if isinstance(exc, (ResourcePlanError, ResourceError)) else (
                 ResourceError("cleanup target could not be resolved",
@@ -680,27 +819,116 @@ class ReclaimService:
         # A caller-supplied id lets the scheduled routine name its manifest
         # before the host run starts (spec 057).
         run_id = run_id or secrets.token_hex(16)
-        try:
-            response = self.provider.reclaim(
-                [
-                    {
-                        "seq": item.get("seq"),
-                        "kind": item.get("kind"),
-                        "locator": item.get("locator"),
-                        "bytes": item.get("bytes"),
-                        "class": item.get("class"),
-                        "tier": item.get("tier"),
-                        "reason": item.get("reason"),
-                        "expected_mtime": item.get("mtime"),
-                        "stop_containers": item.get("stop_containers") or [],
-                        **({"remove_containers": item["remove_containers"]}
-                           if isinstance(item.get("remove_containers"), list) else {}),
-                    }
-                    for item in candidates
-                ],
+        prechecked: list[CleanupItemOutcome] = []
+        evidence_lost = None
+
+        def request(item) -> dict:
+            return {
+                "seq": item.get("seq"),
+                "kind": item.get("kind"),
+                "locator": item.get("locator"),
+                "bytes": item.get("bytes"),
+                "class": item.get("class"),
+                "tier": item.get("tier"),
+                "reason": item.get("reason"),
+                "expected_mtime": item.get("mtime"),
+                "stop_containers": item.get("stop_containers") or [],
+                **({"remove_containers": item["remove_containers"]}
+                   if isinstance(item.get("remove_containers"), list) else {}),
+                **(dict(candidate_extra(item) or {}) if candidate_extra is not None else {}),
+            }
+
+        def submit(batch, budget):
+            return self.provider.reclaim(
+                [request(item) for item in batch],
                 run_id=run_id, trigger=trigger, workspace_ids=workspace_ids,
-                budget_seconds=budget_seconds,
+                budget_seconds=budget,
             )
+
+        def skip(item, reason) -> None:
+            prechecked.append(CleanupItemOutcome(
+                str(item.get("locator") or "unknown"), "skipped",
+                str(reason)[:64], 0, True, self.clock()))
+
+        planned_all = candidates
+        try:
+            if revalidate is None:
+                response = submit(candidates, budget_seconds)
+            else:
+                # Spec 090 FR-009: revalidate and submit one candidate at a
+                # time, so no removal acts on evidence older than its own
+                # check; the host-side guard and checks run for each one too.
+                deadline = time.monotonic() + max(float(budget_seconds), 1.0)
+                merged = {
+                    "ok": True, "run_id": run_id, "manifest_path": None,
+                    "outcomes": [], "budget_exhausted": False, "reconciled": {},
+                }
+                submitted = []
+                for item in candidates:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        merged["budget_exhausted"] = True
+                        break
+                    reason = None
+                    if evidence_lost is None:
+                        try:
+                            reason = revalidate(item)
+                        except EvidenceLost as exc:
+                            evidence_lost = str(exc) or "safety_evidence_lost"
+                    if evidence_lost is not None:
+                        reason = "stopped_" + evidence_lost
+                    if reason:
+                        skip(item, reason)
+                        continue
+                    try:
+                        response = submit([item], max(deadline - time.monotonic(), 1.0))
+                    except Exception:  # noqa: BLE001 -- an unknown answer stops the run
+                        response = None
+                    if (isinstance(response, Mapping) and response.get("ok") is not True
+                            and response.get("reason") == "host_reclaim_busy"):
+                        if not submitted:
+                            merged = response
+                            break
+                        # Another reclaim or an apply took the host: stop here.
+                        evidence_lost = "host_reclaim_busy"
+                        skip(item, "stopped_host_reclaim_busy")
+                        continue
+                    if (isinstance(response, Mapping) and response.get("ok") is True
+                            and response.get("outcomes") == [] and response.get("budget_exhausted")):
+                        # The host's bound ran out before it reached this item.
+                        merged["budget_exhausted"] = True
+                        break
+                    if (not isinstance(response, Mapping) or response.get("ok") is not True
+                            or not isinstance(response.get("outcomes"), list)
+                            or len(response["outcomes"]) != 1
+                            or not _probe_outcome_valid(response["outcomes"][0], item)):
+                        # What happened to this item is unknown: record it as
+                        # failed, keep every earlier outcome and submit nothing
+                        # more; the run is partial, never a plain success.
+                        evidence_lost = "probe_indeterminate"
+                        prechecked.append(CleanupItemOutcome(
+                            str(item.get("locator") or "unknown"), "failed",
+                            "probe_response_indeterminate", 0, False, self.clock()))
+                        continue
+                    submitted.append(item)
+                    stop = _PROBE_STOP_REASONS.get(response["outcomes"][0].get("reason"))
+                    if stop is not None:
+                        # The host lost safety evidence for this item: keep
+                        # its outcome and every earlier one, submit nothing
+                        # more; later items are stopped_<evidence>.
+                        evidence_lost = stop
+                    merged["manifest_path"] = response.get("manifest_path") or merged["manifest_path"]
+                    merged["outcomes"].extend(response.get("outcomes") or ())
+                    merged["budget_exhausted"] = (merged["budget_exhausted"]
+                                                  or bool(response.get("budget_exhausted")))
+                    if isinstance(response.get("reconciled"), Mapping):
+                        merged["reconciled"] = dict(response["reconciled"])
+                    merged.setdefault("capacity_before", response.get("capacity_before"))
+                    merged["capacity_after"] = response.get("capacity_after")
+                    if merged["budget_exhausted"]:
+                        break
+                response = merged
+                candidates = submitted
         except Exception:
             self._finish(stored.plan_id, "indeterminate")
             return result(
@@ -740,7 +968,7 @@ class ReclaimService:
                 ),
             )
 
-        outcomes = []
+        outcomes = list(prechecked)
         by_seq = {item.get("seq"): item for item in candidates}
         reclaimed = 0
         indeterminate = bool(response.get("budget_exhausted"))
@@ -765,7 +993,7 @@ class ReclaimService:
             "indeterminate" if indeterminate
             else "partial" if any(
                 item.status not in _TERMINAL_ITEM_STATES for item in outcomes
-            ) or len(outcomes) < len(candidates)
+            ) or len(outcomes) < len(planned_all)
             else "completed"
         )
         run = CleanupRun(
@@ -787,7 +1015,8 @@ class ReclaimService:
         except ResourcePlanError:
             pass
         self._finish(stored.plan_id,
-                     "indeterminate" if indeterminate else "completed")
+                     "indeterminate" if indeterminate or evidence_lost == "probe_indeterminate"
+                     else "completed")
         payload = run.to_dict()
         payload.update({
             "tier": stored.scope,
@@ -796,9 +1025,12 @@ class ReclaimService:
             "manifest_path": response.get("manifest_path"),
             "reconciled": response.get("reconciled"),
             "budget_exhausted": bool(response.get("budget_exhausted")),
-            "planned_candidates": len(candidates),
+            "planned_candidates": len(planned_all),
             "processed_candidates": len(outcomes),
         })
+        if revalidate is not None:
+            payload["revalidated_skips"] = len(prechecked)
+            payload["evidence_lost"] = evidence_lost
         return result(
             not indeterminate, "cleanup", status=run_status,
             target=stored.target, data=payload,

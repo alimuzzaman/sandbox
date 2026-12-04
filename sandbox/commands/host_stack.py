@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 import sandbox.core._hosting as hosting
 import sandbox.core._remote as remote
@@ -1117,11 +1118,12 @@ def _list(args) -> dict:
     return payload
 
 
-def _destroy(entry, remote_name, project, environment, lock_wait) -> dict:
+def _destroy(entry, remote_name, project, environment, lock_wait, after_removal=None) -> dict:
     from sandbox.hosting import destroy
     import sandbox.core._cloudflare as cloudflare
     try:
-        return destroy.execute(entry, remote_name, project, environment, lock_wait=lock_wait)
+        return destroy.execute(entry, remote_name, project, environment, lock_wait=lock_wait,
+                               after_removal=after_removal)
     except TimeoutError:
         raise StackCommandError(DESTROY_FAILED, "another host operation owns this target; "
                                 "the stack and its ports are kept") from None
@@ -1146,6 +1148,118 @@ def _check_owner(remote_item: dict | None, caller: dict, local: dict | None, for
         raise StackCommandError(
             hoststore.NOT_OWNER, f"stack {remote_item.get('slug')} belongs to "
             f"{owner.get('label')}; pass --force-owner to {action} it anyway")
+
+
+def forget_stack(registry: stack_registry.Registry, record: dict) -> dict:
+    """Remove one stack's local files and its registry record (registry lock held).
+
+    Its rendered worktrees, its manifest and ``runtime/stacks/<slug>``, then the
+    record. Shared by ``stack down``, ``host destroy`` and the server reaper.
+    ``runtime/stacks/<slug>`` is keyed by slug alone, so while another record
+    (the same slug on another remote) still uses it, only this record goes
+    and the directory, its manifest and its worktrees stay.
+    """
+    slug = record["slug"]
+    others = [item for item in stack_registry.records_for_slug(registry.data, slug)
+              if item.get("remote") != record.get("remote")]
+    if not others:
+        for path in record.get("worktrees") or []:
+            _remove_worktree(record.get("checkout"), path)
+        manifest = Path(record.get("manifest") or "")
+        if manifest.name == stack_template.MANIFEST_NAME and manifest.parent == stack_registry.stack_dir(slug):
+            manifest.unlink(missing_ok=True)
+        directory = stack_registry.stack_dir(slug)
+        if directory.is_dir() and stack_registry.stacks_dir().resolve() in directory.resolve().parents:
+            shutil.rmtree(directory, ignore_errors=True)
+    registry.delete(record["remote"], slug)
+    return {"stack_dir": "kept_shared" if others else "removed"}
+
+
+def forget_destroyed_target(entry: dict, remote_name: str, project: str, environment: str) -> dict:
+    """After ``sb host destroy``: release the target's lifetime record and local stacks.
+
+    Runs as ``destroy.execute``'s ``after_removal``, so the target lease is
+    still held: no new apply can claim the target between its teardown and
+    this release. ``host destroy`` removes a target whatever its owner, so
+    the release is forced (and audited as an override on the remote). Only
+    this remote's stack records for the target are forgotten, and when the
+    remote record names a stack copy, only the record of that copy; the
+    release names that copy too, so the store compares it atomically under
+    the lease. When the remote record cannot be read, nothing is released
+    or forgotten: an unverified copy is never widened to every local record
+    of the target. Never raises: each step reports what it did.
+    """
+    compose_project = hoststore.compose_project_for(project, environment)
+    out: dict = {"lifetime_record": None, "stacks": []}
+    copy_id = None
+    verified = False
+    unverified = "lifetime_unverified"
+    try:
+        try:
+            caller = _caller(Path.cwd(), SimpleNamespace(owner=None))
+        except hosting.HostingRefusal:  # no git user.name here: name the command instead
+            caller = lifetime_client.controller_owner("sb host destroy")
+        store = _store(entry, caller)
+        try:
+            listing = store.list()
+            records = listing.get("records") if isinstance(listing, dict) else None
+            if not isinstance(records, list):
+                raise ValueError("lifetime listing without records")
+        except Exception as exc:  # noqa: BLE001 -- fail closed: keep everything
+            out["lifetime_record"] = f"kept:{getattr(exc, 'code', None) or 'lifetime_lookup_failed'}"
+        else:
+            invalid = listing.get("invalid")
+            if listing.get("truncated") or not isinstance(invalid, list) or any(
+                    not isinstance(row, dict) or not isinstance(row.get("compose_project"), str)
+                    or row.get("compose_project") == compose_project for row in invalid):
+                # An invalid record for this target cannot show which copy it
+                # is: the target is not absent, so nothing is released or
+                # forgotten (an unreadable invalid list is treated the same).
+                unverified = "lifetime_invalid"
+                out["lifetime_record"] = "kept:lifetime_invalid"
+            else:
+                current = next((item for item in records if isinstance(item, dict)
+                                and item.get("compose_project") == compose_project), None)
+                copy_id = (current or {}).get("copy_id") or None
+                # expect_copy_id: the store compares the record it releases
+                # with the one read here, under its lock and the target lease.
+                released = store.call("release", compose_project=compose_project, force_owner=True,
+                                      expect_copy_id=copy_id or "")
+                out["lifetime_record"] = "released" if released.get("released") else "absent"
+                # Only once the store confirmed that copy (or that no record
+                # is left) is the local registry trusted to match it.
+                verified = True
+    except Exception as exc:  # noqa: BLE001 -- the target is already destroyed
+        out["lifetime_record"] = f"kept:{getattr(exc, 'code', None) or type(exc).__name__}"
+    slugs = []
+    try:
+        with stack_registry.locked(timeout_seconds=60) as registry:
+            for record in list(stack_registry.records_for_remote(registry.data, remote_name)):
+                if (record.get("project"), record.get("environment")) != (project, environment):
+                    continue
+                if not verified:
+                    out["stacks"].append({"slug": record.get("slug"), "status": "kept",
+                                          "reason": unverified})
+                    continue
+                if copy_id and record.get("copy_id") != copy_id:
+                    out["stacks"].append({"slug": record.get("slug"), "status": "kept",
+                                          "reason": "other_copy"})
+                    continue
+                try:
+                    forget_stack(registry, record)
+                    out["stacks"].append({"slug": record["slug"], "status": "removed"})
+                    slugs.append(record["slug"])
+                except (OSError, RuntimeError) as exc:
+                    out["stacks"].append({"slug": record.get("slug"), "status": "kept",
+                                          "reason": type(exc).__name__})
+    except (TimeoutError, OSError, stack_registry.StackRegistryError) as exc:
+        out["stacks"].append({"status": "kept", "reason": type(exc).__name__})
+    if slugs:
+        from sandbox.hosting.tailnet_names import stack_mail
+        mail = [report for slug in slugs for report in stack_mail.release(remote_name, slug)]
+        if mail:
+            out["mail_names"] = mail
+    return out
 
 
 def _down(args) -> dict:
@@ -1180,20 +1294,26 @@ def _down(args) -> dict:
         _refuse_if_active(record)
         project = (record or remote_item)["project"]
         environment = (record or remote_item)["environment"]
-        destroyed = _destroy(entry, remote_name, project, environment, lock_wait)
-        if remote_item:
-            store.call("release", compose_project=remote_item["compose_project"],
-                       copy_id=(record or {}).get("copy_id"), force_owner=force)
+        failed: list = []
+
+        def release(_result: dict) -> dict:
+            # Under the target lease destroy still holds: a new apply cannot
+            # claim the target between the teardown and this release.
+            if not remote_item:
+                return {"lifetime_record": "absent"}
+            try:
+                store.call("release", compose_project=remote_item["compose_project"],
+                           copy_id=(record or {}).get("copy_id"), force_owner=force)
+            except Exception as exc:  # noqa: BLE001 -- re-raised once destroy returns
+                failed.append(exc)
+                return {"lifetime_record": "kept"}
+            return {"lifetime_record": "released"}
+
+        destroyed = _destroy(entry, remote_name, project, environment, lock_wait, after_removal=release)
+        if failed:
+            raise failed[0]
         if record:
-            for path in record.get("worktrees") or []:
-                _remove_worktree(record.get("checkout"), path)
-            manifest = Path(record.get("manifest") or "")
-            if manifest.name == stack_template.MANIFEST_NAME and manifest.parent == stack_registry.stack_dir(slug):
-                manifest.unlink(missing_ok=True)
-            directory = stack_registry.stack_dir(slug)
-            if directory.is_dir() and stack_registry.stacks_dir().resolve() in directory.resolve().parents:
-                shutil.rmtree(directory, ignore_errors=True)
-            registry.delete(remote_name, slug)
+            forget_stack(registry, record)
     # Outside the registry lock: each removal is its own tailnet-name transaction.
     from sandbox.hosting.tailnet_names import stack_mail
     mail_names = stack_mail.release(remote_name, slug)

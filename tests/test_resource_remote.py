@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from sandbox.resources.remote import (
+    _salvage_payload,
     RemoteResourceAdapter,
     _program,
     parse_job_list_payload,
@@ -790,7 +791,7 @@ class TestRemoteProbeResilience(unittest.TestCase):
             "remote_name": "remote-a",
         })
         envelope_at = program.index('"stage": "envelope"')
-        self.assertLess(envelope_at, program.index('PHASE = "lifecycle_evidence"'))
+        self.assertLess(envelope_at, program.index('enter_phase("lifecycle_evidence")'))
         self.assertIn("emit(ENVELOPE)", program)
 
     def test_remote_volume_remove_refuses_recreated_same_name_identity(self):
@@ -838,6 +839,92 @@ class TestRemoteProbeResilience(unittest.TestCase):
             ("docker", "volume", "inspect", locator),
             ("docker", "volume", "rm", locator),
         ])
+
+    def test_killed_probe_reports_the_phase_it_stalled_in(self):
+        class Killed(BaseException):
+            pass
+
+        for stalled, stub in (
+            ("workspace_ownership", "load_workspace_projection"),
+            ("lifecycle_evidence", "lifecycle_evidence"),
+        ):
+            with self.subTest(stalled=stalled):
+                namespace = self._probe_namespace()
+                lines = []
+                namespace["emit"] = lambda payload: lines.append(json.dumps(payload))
+                if stub != "load_workspace_projection":
+                    namespace["load_workspace_projection"] = lambda: None
+
+                def stall(*_args, **_kwargs):
+                    raise Killed()
+
+                namespace[stub] = stall
+                with self.assertRaises(Killed):
+                    namespace["scan"]()
+                salvaged = _salvage_payload("\n".join(lines))
+                self.assertEqual(salvaged["stage"], "envelope")
+                self.assertEqual(salvaged["category_outcomes"], [{
+                    "category": "remote_probe", "status": "partial",
+                    "reason": "probe_incomplete_capacity_only",
+                    "phase": stalled,
+                }])
+
+    def test_directory_frontier_total_matches_ancestor_rule(self):
+        import os
+        import random
+
+        rank = self._probe_namespace()["rank_directory_rows"]
+        generator = random.Random(7)
+        names = ("a", "b", "c", "ab", "a.b")
+        for _ in range(40):
+            rows = []
+            for _ in range(generator.randint(1, 30)):
+                depth = generator.randint(1, 4)
+                path = "/data/" + "/".join(generator.choice(names) for _ in range(depth))
+                if generator.random() < 0.2:
+                    path += "/"
+                rows.append((generator.randint(1, 1000), path))
+            paths = {os.path.normpath(path) for _size, path in rows}
+            expected = sum(
+                size for size, path in rows
+                if not any(
+                    parent != os.path.normpath(path)
+                    and os.path.normpath(path).startswith(parent.rstrip("/") + os.sep)
+                    for parent in paths
+                )
+            )
+            self.assertEqual(rank(rows, "fs", "/data")[1], expected)
+
+    def test_directory_frontier_total_is_fast_for_a_large_walk(self):
+        rank = self._probe_namespace()["rank_directory_rows"]
+        rows = [(10, "/data/w%05d" % index) for index in range(20000)]
+        rows += [(1, "/data/w%05d/sub" % index) for index in range(20000)]
+        rows += [(1, "/data/w%05d/sub/leaf" % index) for index in range(20000)]
+        started = time.monotonic()
+        findings, total = rank(rows, "fs", "/data")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(total, 200000)
+        self.assertEqual(len(findings), 300)
+
+    def test_capacity_only_snapshot_keeps_the_stalled_phase(self):
+        stdout = "\n".join((
+            self._envelope_line(),
+            self._envelope_line(category_outcomes=[{
+                "category": "remote_probe", "status": "partial",
+                "reason": "probe_incomplete_capacity_only",
+                "phase": "lifecycle_evidence",
+            }]),
+        ))
+
+        def ssh(_remote, _command, *, input_data=None, timeout=0):
+            return ProcessResult(("ssh",), 124, stdout, "timed out")
+
+        snapshot = RemoteResourceAdapter(
+            "remote-a",
+            remote_lookup=lambda _name: {"ssh": "host", "provisioned": True},
+            service_request=ssh, clock=lambda: NOW,
+        ).observe(thorough=True, budget_seconds=2, deep=True)
+        self.assertEqual(snapshot.category_outcomes[0]["phase"], "lifecycle_evidence")
 
     def test_truncated_final_record_still_reports_capacity(self):
         stdout = self._envelope_line() + "\n" + '{"identity":"remote-ide'

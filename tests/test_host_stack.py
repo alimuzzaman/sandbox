@@ -1348,6 +1348,177 @@ class StackCommandTests(unittest.TestCase):
             host_stack._up(self.args("up", confirm=True, generate_secrets=True))
         write.assert_called_once_with("XSPEED_HUB_SBX_DEMO_PG_PASSWORD", "generated")
 
+    @staticmethod
+    def destroyed(result):
+        """A ``destroy.execute`` stand-in that runs ``after_removal`` as the real one does."""
+        def execute(*_args, after_removal=None, **_kwargs):
+            out = dict(result)
+            if after_removal is not None:
+                out["forgotten"] = after_removal(out)
+            return out
+        return execute
+
+    def test_host_destroy_releases_the_lifetime_record_and_forgets_the_stack(self):
+        self.enterContext(patch.object(host_stack, "job_view", return_value={"lifecycle": "succeeded"}))
+        with patch.object(host_stack, "_submit", return_value="job-1"):
+            created = host_stack._up(self.args("up", confirm=True))
+        self.assertIn("sandbox-host-xspeed-hub-demo-sandbox", self.remote_records())
+        # Another owner's record is released too: host destroy already removed the target.
+        self.owner = dict(OWNER_B)
+        from sandbox.hosting import destroy
+        from sandbox.hosting.tailnet_names import stack_mail
+        args = SimpleNamespace(remote="r", target="xspeed-hub-demo/sandbox", confirm=True, json=True,
+                               clear_fenced=False, lock_wait=600)
+        with patch.object(hosting_cmd, "host_target", return_value=self.entry), \
+                patch.object(destroy, "execute",
+                             side_effect=self.destroyed({"state": "destroyed", "target": "r/x"})), \
+                patch.object(stack_mail, "release", return_value=[]) as release, \
+                patch("builtins.print") as printed:
+            hosting_cmd._cmd_host_destroy(args)
+        payload = json.loads(printed.call_args.args[0])
+        self.assertEqual(payload["forgotten"]["lifetime_record"], "released")
+        self.assertEqual(payload["forgotten"]["stacks"], [{"slug": "demo", "status": "removed"}])
+        release.assert_called_once_with("r", "demo")
+        self.assertEqual(self.remote_records(), {})
+        self.assertNotIn("r/demo", stack_registry.read()["stacks"])
+        self.assertFalse(stack_registry.stack_dir("demo").exists())
+        self.assertFalse(Path(created["source_root"]).exists())
+        audit = (self.remote_home / "runtime" / "target-lifetimes" / "audit.jsonl").read_text()
+        self.assertIn('"op": "release"', audit)
+        self.assertIn('"action": "down"', audit)  # the forced release is recorded as an override
+
+    def test_forgetting_a_destroyed_target_never_raises(self):
+        from sandbox.hosting.lifetime.client import LifetimeRefusal
+        failing = SimpleNamespace(call=lambda *a, **k: (_ for _ in ()).throw(
+            LifetimeRefusal("stack_record_unavailable", "unreachable")))
+        with patch.object(host_stack, "_store", return_value=failing):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "nothing", "sandbox")
+        # The store cannot even be listed: nothing is released or forgotten.
+        self.assertEqual(out, {"lifetime_record": "kept:lifetime_lookup_failed", "stacks": []})
+
+    def test_forget_stack_keeps_a_slug_directory_another_remote_uses(self):
+        directory = stack_registry.stack_dir("demo")
+        (directory / "source").mkdir(parents=True)
+        with stack_registry.locked() as registry:
+            for remote in ("r", "other"):
+                registry.put({"remote": remote, "slug": "demo", "project": "p",
+                              "environment": "sandbox", "worktrees": []})
+            first = host_stack.forget_stack(registry, dict(registry.data["stacks"]["r/demo"]))
+        self.assertEqual(first, {"stack_dir": "kept_shared"})
+        self.assertTrue(directory.exists())
+        self.assertEqual(sorted(stack_registry.read()["stacks"]), ["other/demo"])
+        with stack_registry.locked() as registry:
+            last = host_stack.forget_stack(registry, dict(registry.data["stacks"]["other/demo"]))
+        self.assertEqual(last, {"stack_dir": "removed"})
+        self.assertFalse(directory.exists())
+
+    def test_forgetting_a_destroyed_target_keeps_another_copy(self):
+        compose_project = hoststore.compose_project_for("xspeed-hub-demo", "sandbox")
+        store = SimpleNamespace(
+            list=lambda: {"records": [{"compose_project": compose_project, "copy_id": "0000000a"}],
+                          "invalid": []},
+            call=lambda *a, **k: {"released": True})
+        with stack_registry.locked() as registry:
+            for slug, copy in (("demo", "0000000a"), ("demo2", "0000000b")):
+                registry.put({"remote": "r", "slug": slug, "project": "xspeed-hub-demo",
+                              "environment": "sandbox", "worktrees": [], "copy_id": copy})
+        from sandbox.hosting.tailnet_names import stack_mail
+        with patch.object(host_stack, "_store", return_value=store), \
+                patch.object(stack_mail, "release", return_value=[]):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo", "sandbox")
+        self.assertEqual(out["lifetime_record"], "released")
+        self.assertEqual(sorted(out["stacks"], key=lambda row: row["slug"]),
+                         [{"slug": "demo", "status": "removed"},
+                          {"slug": "demo2", "status": "kept", "reason": "other_copy"}])
+        self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo2"])
+
+    def test_a_failed_lifetime_lookup_forgets_no_copy(self):
+        # Round-2 finding 6: an unreadable remote record never widens the
+        # forget to every local record of the target.
+        released = []
+        failing = SimpleNamespace(
+            list=lambda: (_ for _ in ()).throw(lifetime_client.LifetimeRefusal(
+                "stack_record_unavailable", "unreachable")),
+            call=lambda *a, **k: released.append(k) or {"released": True})
+        with stack_registry.locked() as registry:
+            for slug, copy in (("demo", "0000000a"), ("demo2", "0000000b")):
+                registry.put({"remote": "r", "slug": slug, "project": "xspeed-hub-demo",
+                              "environment": "sandbox", "worktrees": [], "copy_id": copy})
+        with patch.object(host_stack, "_store", return_value=failing):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo", "sandbox")
+        self.assertEqual(out["lifetime_record"], "kept:stack_record_unavailable")
+        self.assertEqual(sorted(out["stacks"], key=lambda row: row["slug"]),
+                         [{"slug": "demo", "status": "kept", "reason": "lifetime_unverified"},
+                          {"slug": "demo2", "status": "kept", "reason": "lifetime_unverified"}])
+        self.assertEqual(released, [])
+        self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo", "r/demo2"])
+
+    def test_an_invalid_lifetime_record_keeps_every_local_copy(self):
+        # Round-3 finding 5: a target listed under "invalid" is not absent;
+        # its copy cannot be checked, so nothing is released or forgotten.
+        compose_project = hoststore.compose_project_for("xspeed-hub-demo", "sandbox")
+        released = []
+        with stack_registry.locked() as registry:
+            for slug, copy in (("demo", "0000000a"), ("demo2", "0000000b")):
+                registry.put({"remote": "r", "slug": slug, "project": "xspeed-hub-demo",
+                              "environment": "sandbox", "worktrees": [], "copy_id": copy})
+        for invalid in ([{"compose_project": compose_project, "reason": "unreadable"}],
+                        [{"reason": "no key"}], "not-a-list", {}, False, None):
+            with self.subTest(invalid=invalid):
+                store = SimpleNamespace(
+                    list=lambda invalid=invalid: {"records": [], "invalid": invalid},
+                    call=lambda *a, **k: released.append(k) or {"released": True})
+                with patch.object(host_stack, "_store", return_value=store):
+                    out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo",
+                                                             "sandbox")
+                self.assertEqual(out["lifetime_record"], "kept:lifetime_invalid")
+                self.assertEqual(sorted(out["stacks"], key=lambda row: row["slug"]),
+                                 [{"slug": "demo", "status": "kept", "reason": "lifetime_invalid"},
+                                  {"slug": "demo2", "status": "kept", "reason": "lifetime_invalid"}])
+        self.assertEqual(released, [])
+        self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo", "r/demo2"])
+        store = SimpleNamespace(
+            list=lambda: {"records": [], "invalid": [], "truncated": True},
+            call=lambda *a, **k: released.append(k) or {"released": True})
+        with patch.object(host_stack, "_store", return_value=store):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo", "sandbox")
+        self.assertEqual(out["lifetime_record"], "kept:lifetime_invalid")
+        self.assertEqual(released, [])
+        # Another target's invalid record does not block this one.
+        store = SimpleNamespace(
+            list=lambda: {"records": [], "invalid": [{"compose_project": "sandbox-host-other-x",
+                                                      "reason": "unreadable"}]},
+            call=lambda *a, **k: released.append(k) or {"released": False})
+        from sandbox.hosting.tailnet_names import stack_mail
+        with patch.object(host_stack, "_store", return_value=store), \
+                patch.object(stack_mail, "release", return_value=[]):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo", "sandbox")
+        self.assertEqual(out["lifetime_record"], "absent")
+        self.assertEqual(len(released), 1)
+
+    def test_the_release_names_the_copy_it_read_and_a_changed_copy_keeps_everything(self):
+        compose_project = hoststore.compose_project_for("xspeed-hub-demo", "sandbox")
+        calls = []
+
+        def call(op, **fields):
+            calls.append((op, fields))
+            raise lifetime_client.LifetimeRefusal(hoststore.COPY_CHANGED, "another copy")
+
+        store = SimpleNamespace(
+            list=lambda: {"records": [{"compose_project": compose_project, "copy_id": "0000000a"}],
+                          "invalid": []},
+            call=call)
+        with stack_registry.locked() as registry:
+            registry.put({"remote": "r", "slug": "demo", "project": "xspeed-hub-demo",
+                          "environment": "sandbox", "worktrees": [], "copy_id": "0000000a"})
+        with patch.object(host_stack, "_store", return_value=store):
+            out = host_stack.forget_destroyed_target(self.entry, "r", "xspeed-hub-demo", "sandbox")
+        self.assertEqual(calls, [("release", {"compose_project": compose_project, "force_owner": True,
+                                              "expect_copy_id": "0000000a"})])
+        self.assertEqual(out["lifetime_record"], "kept:" + hoststore.COPY_CHANGED)
+        self.assertEqual(out["stacks"], [{"slug": "demo", "status": "kept", "reason": "lifetime_unverified"}])
+        self.assertEqual(sorted(stack_registry.read()["stacks"]), ["r/demo"])
+
     def test_list_and_down(self):
         self.enterContext(patch.object(host_stack, "job_view", return_value={"lifecycle": "succeeded"}))
         with patch.object(host_stack, "_submit", return_value="job-1"):
@@ -1366,7 +1537,7 @@ class StackCommandTests(unittest.TestCase):
         self.assertIn("r/demo", stack_registry.read()["stacks"])
         from sandbox.hosting.tailnet_names import stack_mail
         removed = [{"fqdn": "mail-demo.example.test", "status": "removed"}]
-        with patch.object(destroy, "execute", return_value={"state": "destroyed"}) as execute, \
+        with patch.object(destroy, "execute", side_effect=self.destroyed({"state": "destroyed"})) as execute, \
                 patch.object(stack_mail, "release", return_value=removed) as release:
             down = host_stack._down(self.args("down", confirm=True))
         release.assert_called_once_with("r", "demo")
@@ -1383,7 +1554,7 @@ class StackCommandTests(unittest.TestCase):
     def test_plan_checks_the_remote_without_claiming(self):
         result = host_stack._up(self.args("up", plan=True))
         self.assertEqual(result["lifetime"], "temporary")
-        self.assertEqual(result["ttl_seconds"], 14 * 86400)
+        self.assertEqual(result["ttl_seconds"], 3 * 86400)
         self.assertEqual(result["owner"]["label"], "alice")
         self.assertEqual(self.remote_records(), {})
 
@@ -1512,7 +1683,7 @@ class StackCommandTests(unittest.TestCase):
             host_stack._down(self.args("down", confirm=True))
         self.assertEqual(caught.exception.code, "stack_not_owner")
         execute.assert_not_called()
-        with patch.object(destroy, "execute", return_value={"state": "destroyed"}) as execute:
+        with patch.object(destroy, "execute", side_effect=self.destroyed({"state": "destroyed"})) as execute:
             down = host_stack._down(self.args("down", confirm=True, force_owner=True))
         execute.assert_called_once()
         self.assertTrue(down["forced_owner"])

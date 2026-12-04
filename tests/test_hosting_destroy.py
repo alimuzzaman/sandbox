@@ -212,9 +212,15 @@ class Planning(unittest.TestCase):
                          ["r1/site-blue/sandbox", "r1/site/blue-sandbox"])
         self.assertEqual(destroy.namesakes("r1", "site", "prod"), ["r1/site/prod"])
 
-    def test_caddy_front_door_refuses(self):
+    def test_caddy_front_door_is_planned(self):
+        found = destroy.plan({"hosts": {KEY: _record(front_door="caddy")}}, ENTRY, "r1", "site",
+                             "sandbox", probe={**EMPTY_PROBE, "containers": 1})
+        self.assertEqual(found["front_door"], "caddy")
+        self.assertTrue(found["found"])
+
+    def test_an_unknown_front_door_still_refuses(self):
         with self.assertRaises(destroy.DestroyError) as caught:
-            destroy.plan({"hosts": {KEY: _record(front_door="caddy")}}, ENTRY, "r1", "site",
+            destroy.plan({"hosts": {KEY: _record(front_door="traefik")}}, ENTRY, "r1", "site",
                          "sandbox", probe=dict(EMPTY_PROBE))
         self.assertEqual(caught.exception.code, "front_door_capability_unavailable")
 
@@ -258,7 +264,9 @@ class Planning(unittest.TestCase):
         found = destroy.plan({"hosts": {KEY: _record()}}, ENTRY, "r1", "site", "sandbox", probe=probe)
         rendered = destroy.render(found, confirmed=False)
         lines = rendered.splitlines()
-        kept_idx = next(i for i, line in enumerate(lines) if "kept 1 labelled images not proven ours" in line)
+        kept_idx = next(i for i, line in enumerate(lines)
+                        if "1 labelled images with other names, removed unless another container uses them: "
+                           "shared/base:1" in line)
         dry_idx = next(i for i, line in enumerate(lines) if "dry run; re-run with --confirm to remove" in line)
         self.assertLess(kept_idx, dry_idx)
 
@@ -436,6 +444,47 @@ class Execution(unittest.TestCase):
         self.assertIn("flock -w 60 /run/lock/sandbox-edge-nginx.lock sh -c", commands[1],
                       "the cleanup reload holds the edge lock")
 
+    def test_caddy_target_route_goes_under_the_caddy_apply_lock(self):
+        client = FakeClient()
+        result, commands, state = self._run(
+            _record(front_door="caddy"),
+            [self.PROBE, "caddy=reloaded\nroute=absent\n", "", "removed\n"], client)
+        self.assertEqual(result["state"], "destroyed")
+        self.assertIn("flock -w 30 /run/lock/sandbox-hosting-caddy.lock sh -c", commands[1])
+        self.assertTrue(commands[1].endswith(" /etc/caddy/conf.d/sandbox-host-site-sandbox.caddy"))
+        self.assertIn("rm -rf /etc/caddy/certs/sandbox-host-site-sandbox", commands[2])
+        self.assertNotIn(KEY, state["hosts"])
+
+    def test_caddy_state_unknown_keeps_the_target(self):
+        # `systemctl is-active` gave no clean answer (exit 72): nothing else runs.
+        client = FakeClient()
+        with self.assertRaises(destroy.DestroyError) as caught:
+            self._run(_record(front_door="caddy"), [self.PROBE, (72, "caddy=observe_failed\n")], client)
+        self.assertEqual(caught.exception.code, "edge_cleanup_failed")
+        self.assertEqual(client.calls, [])
+        self.assertIn(KEY, self._last_state()["hosts"])
+
+    def test_after_removal_runs_while_the_target_lease_is_held(self):
+        events = []
+
+        @contextlib.contextmanager
+        def lease(*_args):
+            events.append("lease")
+            try:
+                yield None
+            finally:
+                events.append("lease_released")
+
+        def after(result):
+            events.append(("after", result["state"]))
+            return {"lifetime_record": "released"}
+
+        with mock.patch.object(destroy, "_target_lease", lease):
+            result, _, _ = self._run(_record(), [self.PROBE, "", "removed\n"], FakeClient(),
+                                     after_removal=after)
+        self.assertEqual(events, ["lease", ("after", "destroyed"), "lease_released"])
+        self.assertEqual(result["forgotten"], {"lifetime_record": "released"})
+
     def test_failed_certificate_cleanup_keeps_state(self):
         client = FakeClient()
         with self.assertRaises(destroy.DestroyError) as caught:
@@ -454,6 +503,21 @@ class Execution(unittest.TestCase):
         result = run_test_process(["bash", "-c", "docker() { return 1; }; " + command],
                                   capture_output=True, text=True)
         self.assertEqual(result.returncode, 3)
+
+    def test_teardown_does_not_follow_a_runtime_parent_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "other" / "site" / "sandbox"
+            data.mkdir(parents=True)
+            (data / "keep").write_text("persist")
+            (root / "runtime").mkdir()
+            (root / "runtime" / "hosts").symlink_to(root / "other")
+            command = destroy._remote_teardown_command(
+                "sandbox-host-site-sandbox", destroy._paths(directory, "site", "sandbox"))
+            result = run_test_process(["bash", "-c", "docker() { return 0; }; " + command],
+                                      capture_output=True, text=True)
+            self.assertEqual(result.returncode, 6, result.stderr)
+            self.assertEqual((data / "keep").read_text(), "persist")
 
     def test_teardown_removes_only_its_own_image_tags(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -478,6 +542,69 @@ class Execution(unittest.TestCase):
             self.assertEqual(result.returncode, 7, result.stderr)
             removed = log.read_text().split()
         self.assertEqual(removed, ["rmi", "sandbox-host-site-sandbox-web:latest"])
+
+    def _named_image_teardown(self, directory, *, used_ids, inspect_fails=False, rmi_fails=()):
+        """Run the real teardown against a fake engine; return (result, docker calls)."""
+        root = Path(directory)
+        log = root / "docker.log"
+        fake = root / "bin" / "docker"
+        fake.parent.mkdir()
+        fake.write_text(
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$LOG\"\n"
+            "case \"$1\" in\n"
+            "  images) [ -e \"$LOG.own\" ] || echo sandbox-host-site-sandbox-web:latest;"
+            " printf '%s\\n' xspeed-ocp/web:1 pr-hub-api:2 '<none>:<none>' 'evil$(x):1' ;;\n"
+            "  rmi) case \"$2\" in sandbox-host-*) touch \"$LOG.own\" ;; esac;"
+            " for ref in $RMI_FAILS; do [ \"$2\" = \"$ref\" ] && exit 1; done ;;\n"
+            "  ps) case \"$*\" in *label*) ;; *) echo other-container ;; esac ;;\n"
+            "  inspect) [ -z \"$INSPECT_FAILS\" ] || exit 1; printf '%s\\n' $USED ;;\n"
+            "  image) case \"$5\" in xspeed-ocp/web:1) echo sha256:web ;; pr-hub-api:2) echo sha256:api ;; esac ;;\n"
+            "esac\n"
+            "exit 0\n")
+        fake.chmod(0o755)
+        command = destroy._remote_teardown_command(
+            "sandbox-host-site-sandbox", destroy._paths(directory, "site", "sandbox"))
+        result = run_test_process(
+            ["bash", "-c", command],
+            env={"LOG": str(log), "PATH": f"{fake.parent}:/usr/bin:/bin", "USED": " ".join(used_ids),
+                 "INSPECT_FAILS": "1" if inspect_fails else "", "RMI_FAILS": " ".join(rmi_fails)},
+            capture_output=True, text=True)
+        return result, log.read_text().splitlines()
+
+    def test_teardown_removes_containers_with_their_anonymous_volumes(self):
+        command = destroy._remote_teardown_command(
+            "sandbox-host-site-sandbox", destroy._paths("/nonexistent", "site", "sandbox"))
+        self.assertIn("--filter label=com.docker.compose.project=sandbox-host-site-sandbox "
+                      "| xargs -r docker rm -f -v", command)
+        self.assertNotIn("rmi -f", command)
+        self.assertNotIn("docker rm -f >", command)
+
+    def test_named_images_go_unless_another_container_uses_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls = self._named_image_teardown(directory, used_ids=["sha256:api"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("image_removed=xspeed-ocp/web:1", result.stdout.splitlines())
+        self.assertIn("image_kept=shared:pr-hub-api:2", result.stdout.splitlines())
+        self.assertIn("removed", result.stdout.split())
+        rmi = [line for line in calls if line.startswith("rmi")]
+        self.assertEqual(rmi, ["rmi sandbox-host-site-sandbox-web:latest", "rmi xspeed-ocp/web:1"])
+        self.assertFalse(any("evil" in line for line in calls))
+        self.assertEqual(destroy.parse_named_images(result.stdout.splitlines()),
+                         {"removed": ["xspeed-ocp/web:1"], "kept": [{"ref": "pr-hub-api:2", "reason": "shared"}]})
+
+    def test_a_refused_or_unverifiable_named_image_never_fails_the_teardown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            refused, _calls = self._named_image_teardown(directory, used_ids=[], rmi_fails=["xspeed-ocp/web:1"])
+        self.assertEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn("image_kept=refused:xspeed-ocp/web:1", refused.stdout.splitlines())
+        self.assertIn("image_removed=pr-hub-api:2", refused.stdout.splitlines())
+        with tempfile.TemporaryDirectory() as directory:
+            unverified, calls = self._named_image_teardown(directory, used_ids=[], inspect_fails=True)
+        self.assertEqual(unverified.returncode, 0, unverified.stderr)
+        self.assertIn("image_kept=unverified:xspeed-ocp/web:1", unverified.stdout.splitlines())
+        self.assertEqual([line for line in calls if line.startswith("rmi")],
+                         ["rmi sandbox-host-site-sandbox-web:latest"])
 
     def test_probe_and_teardown_agree_on_owned_images(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -869,12 +996,19 @@ class Execution(unittest.TestCase):
                  "retained_images=1\nretained_untagged=0\nruntime_kb=0\nsource_kb=0\nroute=0\ncerts=0\n"
                  "retained_image=shared/base:1\n")
         client = FakeClient()
-        result, _, _ = self._run(_record(), [probe, "", "removed\n"], client)
+        teardown = "image_removed=named/web:1\nimage_kept=shared:shared/base:1\nremoved\n"
+        result, _, _ = self._run(_record(), [probe, "", teardown], client)
         self.assertEqual(result["state"], "destroyed")
+        self.assertEqual(result["named_images"], {"removed": ["named/web:1"],
+                                                  "kept": [{"ref": "shared/base:1", "reason": "shared"}]})
         rendered = destroy.render(result, confirmed=True)
         lines = rendered.splitlines()
         removed_idx = next(i for i, line in enumerate(lines) if line == "removed")
-        kept_idx = next(i for i, line in enumerate(lines) if "kept 1 labelled images not proven ours" in line)
+        named_idx = next(i for i, line in enumerate(lines)
+                         if "removed 1 labelled images with other names: named/web:1" in line)
+        kept_idx = next(i for i, line in enumerate(lines)
+                        if "kept 1 labelled images (another container uses them): shared/base:1" in line)
+        self.assertLess(removed_idx, named_idx)
         self.assertLess(removed_idx, kept_idx)
 
     def shared_fixture(self, record=None, *, fail_teardown=False, fail_store=False, project="site", environment="sandbox", probe=None, on_edge=None):

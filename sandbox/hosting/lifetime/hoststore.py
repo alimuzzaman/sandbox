@@ -33,9 +33,12 @@ STATES = ("active", "reaping", "reaped")
 KINDS = ("stack", "target")
 REAP_REASONS = ("expired", "merged")
 DNS_MODES = ("wildcard", "exact", "unknown")
-DEFAULT_TTL_SECONDS = 14 * 86400
+DEFAULT_TTL_SECONDS = 3 * 86400
 TTL_MIN_SECONDS = 3600
 TTL_MAX_SECONDS = 90 * 86400
+# A reaped record is kept this long after its teardown finished, then pruned
+# unless it still reports DNS left behind.
+REAPED_RETENTION_SECONDS = 7 * 86400
 DEFAULT_POLICY = {"per_owner": 5, "total": 40, "min_free_bytes": 20 * 1024 ** 3}
 DOCKER_ROOT = "/var/lib/docker"
 
@@ -69,6 +72,7 @@ LIMITS_INVALID = "stack_limits_invalid"
 PORT_UNAVAILABLE = "stack_port_unavailable"
 HOSTNAME_OWNED = "hostname_owned_by_other_project"
 REQUEST_INVALID = "stack_record_unavailable"
+COPY_CHANGED = "stack_copy_changed"
 
 
 class StoreRefusal(Exception):
@@ -495,6 +499,21 @@ def eligibility(record, now):
     return Eligibility(False, "not_expired")
 
 
+def prunable(record, now, retention=REAPED_RETENTION_SECONDS):
+    """Whether a reaped record may be deleted from the store at epoch ``now``.
+
+    Only a ``reaped`` record whose teardown finished at least ``retention``
+    seconds ago and that left no DNS behind. Anything else, including a record
+    without ``finished_at``, stays.
+    """
+    if not isinstance(record, TargetRecord) or record.state != "reaped" or record.reap_run is None:
+        return False
+    if record.reap_run.dns_left:
+        return False
+    finished = parse_rfc3339(record.reap_run.finished_at)
+    return finished is not None and now - finished >= retention
+
+
 def _holder(record):
     stack = record.stack
     return {"compose_project": record.compose_project, "owner": record.owner.label,
@@ -735,8 +754,10 @@ class Store:
         try:
             with os.scandir(str(self.root)) as scan:
                 entries = sorted(scan, key=lambda entry: entry.name)
-        except OSError:
+        except FileNotFoundError:
             return {"records": records, "invalid": invalid, "truncated": truncated}
+        except OSError:
+            return {"records": records, "invalid": invalid, "truncated": True}
         seen = 0
         for entry in entries:
             name = entry.name
@@ -1008,6 +1029,12 @@ def _release(store, request, now):
     records, invalid = store.load()
     record = records.get(compose_project)
     if record is None:
+        if compose_project in invalid and request.get("expect_copy_id") is not None:
+            # A conditional release names the copy it read; an invalid record
+            # cannot show which copy it is, so it is neither set aside nor
+            # reported released.
+            raise StoreRefusal(RECORD_INVALID, "the record for %s is invalid; its copy cannot be "
+                               "verified and nothing was released" % compose_project)
         if compose_project in invalid and not request.get("force_owner"):
             raise StoreRefusal(RECORD_INVALID, "the record for %s is invalid; pass --force-owner to "
                                "release it" % compose_project)
@@ -1017,6 +1044,12 @@ def _release(store, request, now):
                 store.audit("release", compose_project, caller, now, invalid=True, kept=kept)
             return {"released": bool(kept), "kept": kept}
         return {"released": store.delete(compose_project)}
+    # The copy the caller read before it decided to release: compared under
+    # the store lock, so a record another copy claimed since is never dropped.
+    expected = request.get("expect_copy_id")
+    if expected is not None and (record.stack.copy_id if record.stack is not None else "") != expected:
+        raise StoreRefusal(COPY_CHANGED, "the record for %s now names another copy; nothing was "
+                           "released" % compose_project)
     copy_id = request.get("copy_id")
     if (record.stack is not None and copy_id and record.stack.copy_id == copy_id
             and record.owner.same_person(caller)):

@@ -1134,6 +1134,8 @@ def cmd_guide(_cfg, args) -> None:
     print(f"  skill:   {invocation} skill show sandbox-cli")
     print("  Configured remote execution is the default; use --local deliberately.")
     print("  MCP is optional; for live remote jobs prefer the co-located remote MCP server.")
+    print("  Tear down what you start when done (down, instance delete, workspace release,")
+    print("  host stack down --confirm) unless asked to keep it; ad-hoc containers use --rm.")
     for item in commands:
         print(f"  {item['command']:<58} {item['purpose']}")
     print("  public command catalog:")

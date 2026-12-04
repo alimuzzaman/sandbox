@@ -107,8 +107,14 @@ def run_routine(
     revision: str | None = None,
     clock: Callable = utc_now,
     monotonic: Callable[[], float] = time.monotonic,
+    keepset_env: Any = None,
 ) -> dict[str, Any]:
-    """Run once and return ``{"ok", "run"}`` (or a typed refusal)."""
+    """Run once and return ``{"ok", "run"}`` (or a typed refusal).
+
+    With ``resources.cleanup_policy.mode: keep_set`` in the host config the
+    general passes follow spec 090 (:func:`_keepset_pass`); otherwise the run
+    is the spec 057 safe-tier pass, unchanged.
+    """
     runtime = Path(runtime or host_runtime())
     store = store or RoutineStore(runtime / "resources" / "cleanup-routine")
     routine = store.read_config()
@@ -151,14 +157,22 @@ def run_routine(
         return close("skipped_busy", "host_reclaim_busy")
 
     store.write_run(record)
+    host_config = _host_config() if host_config is None else host_config
+    from ..keepset.policy import parse_policy
+
+    cleanup_policy = parse_policy(host_config)
     # Spec 077: expired or merged temporary hosted targets go first, under the
     # guard; their removals count in this run, their record stays on the host.
-    hosted = _hosted_pass(runtime, record["run_id"], bound - (monotonic() - started))
+    hosted = _hosted_pass(runtime, record["run_id"], bound - (monotonic() - started),
+                          allow_caddy=cleanup_policy.keep_set and cleanup_policy.valid)
     record["hosted_targets"] = hosted
     hosted_removed = sum(1 for item in hosted.get("outcomes") or () if item.get("status") == "reaped")
+    # Targets the reaper left alone before trying (``skipped``: front door, recent
+    # apply, invalid record) count too, so no expired target is hidden.
     hosted_skipped = _skipped_counts(
         {"reason": "hosted_" + str(item.get("reason") or "skipped")}
-        for item in hosted.get("outcomes") or () if item.get("status") in {"failed", "skipped"})
+        for item in [*(hosted.get("skipped") or ()), *(hosted.get("outcomes") or ())]
+        if isinstance(item, Mapping) and item.get("status") in {"failed", "skipped"})
     record["removed"] = hosted_removed
     record["skipped_reasons"] = dict(hosted_skipped)
     record["skipped"] = sum(hosted_skipped.values())
@@ -169,9 +183,15 @@ def run_routine(
     if bound - (monotonic() - started) > _RENEWAL_MIN_BUDGET:
         record["wildcard_renewal"] = _wildcard_renewal_pass()
         store.write_run(record)
-    exclusions = effective_exclusions(
-        routine, _host_config() if host_config is None else host_config,
-    )
+    exclusions = effective_exclusions(routine, host_config)
+    if cleanup_policy.keep_set or cleanup_policy.mode == "invalid":
+        return _keepset_pass(
+            record, close, cleanup_policy, store=store, runtime=runtime,
+            service_factory=service_factory, exclusions=exclusions,
+            hosted_removed=hosted_removed, hosted_skipped=hosted_skipped,
+            remaining=bound - (monotonic() - started), monotonic=monotonic,
+            env=keepset_env,
+        )
     service = (service_factory or _default_service)()
 
     remaining = bound - (monotonic() - started)
@@ -227,7 +247,88 @@ def run_routine(
     return close("reclaimed", None if payload.get("status") == "completed" else "partial")
 
 
-def _hosted_pass(runtime: Path, run_id: str, remaining: float) -> dict[str, Any]:
+def _keepset_pass(record: dict[str, Any], close: Callable, cleanup_policy, *,
+                  store: RoutineStore, runtime: Path, service_factory, exclusions,
+                  hosted_removed: int, hosted_skipped: Mapping[str, int],
+                  remaining: float, monotonic: Callable[[], float], env=None) -> dict[str, Any]:
+    """Spec 090: one keep-set for every general pass; deny by default."""
+    from ..keepset import routine as keepset
+
+    if not cleanup_policy.valid:
+        record["keep_set"] = {"policy": cleanup_policy.to_dict()}
+        return close("refused", "cleanup_policy_invalid")
+    env = env or keepset.HostEnv.from_host(runtime)
+    service = (service_factory or _default_service)()
+    begin = monotonic()
+    deadline = begin + max(remaining, 0.0)
+    capacity_before = env.capacity()
+    result = keepset.plan_keepset(
+        service, cleanup_policy, env,
+        budget_seconds=max(min(remaining * _PLAN_SHARE, _PLAN_BUDGET_CAP), 1.0),
+    )
+    previous = sum(1 for item in store.runs() if isinstance(item.get("keep_set"), dict))
+    block = keepset.summary(result)
+    block["run_index"] = previous + 1
+    globs = keepset.legacy_globs(result, exclusions, previous + 1)
+    if globs is not None:
+        block["legacy_globs"] = globs
+    record["keep_set"] = block
+    kept = {f"kept_{key}"[:64]: value["count"] for key, value in {
+        **block["checkouts"]["kept_by_reason"]}.items()}
+    record["skipped_reasons"] = _merge_counts(hosted_skipped, kept)
+    record["skipped"] = sum(record["skipped_reasons"].values())
+    store.write_run(record)
+
+    applied: dict[str, Any] = {}
+    if not result.complete:
+        outcome, reason = "refused", "safety_evidence_missing"
+    elif deadline - monotonic() < _MIN_REMOVAL_BUDGET:
+        outcome, reason = "timed_out", "run_bound_exceeded"
+    else:
+        # Leave the attribution and the record their share of the bound.
+        removal_deadline = deadline - min(max((deadline - monotonic()) * 0.15, 30.0), 300.0)
+        applied = keepset.execute(
+            service, result, env, run_id=record["run_id"], trigger=TRIGGER,
+            deadline=max(removal_deadline, monotonic() + _MIN_REMOVAL_BUDGET), runtime=runtime,
+        )
+        record["manifest"] = manifest_reference(record["run_id"])
+        counts = keepset.applied_counts(applied)
+        record["removed"] = hosted_removed + counts["removed"]
+        record["bytes_reclaimed"] = counts["bytes"]
+        record["skipped_reasons"] = _merge_counts(record["skipped_reasons"], counts["skipped"])
+        record["skipped"] = sum(record["skipped_reasons"].values())
+        block["applied"] = {
+            "removed": counts["removed"], "unmeasured_removed": counts["unmeasured_removed"],
+            "stopped": applied.get("stopped"),
+            "probe_status": (applied.get("probe") or {}).get("status"),
+            "host_budget_exhausted": bool((applied.get("host") or {}).get("budget_exhausted")),
+        }
+        probe = applied.get("probe") or {}
+        if applied.get("stopped") == "host_reclaim_busy":
+            outcome, reason = "skipped_busy", "host_reclaim_busy"
+        elif applied.get("stopped"):
+            outcome = "reclaimed" if record["removed"] else "refused"
+            reason = "partial" if record["removed"] else "safety_evidence_lost"
+        elif (probe.get("data") or {}).get("budget_exhausted") or block["applied"]["host_budget_exhausted"]:
+            outcome, reason = "timed_out", "run_bound_exceeded"
+        elif record["removed"]:
+            outcome = "reclaimed"
+            reason = None if probe.get("status") in (None, "completed") else "partial"
+        else:
+            outcome, reason = "nothing_to_do", None
+    store.write_run(record)
+    try:
+        block["attribution"] = keepset.attribution(
+            env, result, capacity_before=capacity_before, capacity_after=env.capacity(),
+            removal_bytes=int(record.get("bytes_reclaimed") or 0),
+            budget_seconds=max(deadline - monotonic() - 10.0, 1.0),
+        )
+    except Exception as exc:  # reporting must never fail the run
+        block["attribution"] = {"error": type(exc).__name__}
+    return close(outcome, reason)
+
+
+def _hosted_pass(runtime: Path, run_id: str, remaining: float, *, allow_caddy: bool = False) -> dict[str, Any]:
     """Reap expired or merged temporary hosted targets; never raises."""
     try:
         from sandbox.hosting.lifetime import reaper
@@ -236,6 +337,7 @@ def _hosted_pass(runtime: Path, run_id: str, remaining: float) -> dict[str, Any]
             if not acquired:
                 return {"ok": True, "status": "skipped_busy", "outcomes": []}
             return reaper.reap(runtime.parent, run_id=run_id, trigger=TRIGGER, confirm=True,
+                               allow_caddy=allow_caddy,
                                budget_seconds=max(min(remaining / 2, 1500.0), 1.0))
     except Exception as exc:  # the workspace pass must still run
         return {"ok": False, "status": "failed", "error": type(exc).__name__, "outcomes": []}

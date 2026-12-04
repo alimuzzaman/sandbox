@@ -138,15 +138,6 @@ class ProgramTest(unittest.TestCase):
         self.assertIn("def job_workspace_references", source)
         compile(source, "<remote>", "exec")
 
-    def test_source_kept_when_teardown_fails(self):
-        source = remote._REMOTE_PROGRAM
-        start = source.index("teardown = teardown_workspace_stack(")
-        window = source[start:start + 2300]
-        self.assertIn('if teardown is not None and not teardown.get("ok"):\n'
-                      "                absent, elevated, failure = False, False, None", window)
-        self.assertIn("stack_teardown_incomplete", window)
-
-
 if __name__ == "__main__":
     unittest.main()
 
@@ -213,7 +204,8 @@ class ReclaimExecutionTest(unittest.TestCase):
             exec(source,scope)
             scope.update(HOME=home, DEPLOY=deploy, RUNTIME=runtime,
                          DELETION_DIR=runtime/'deletions', hosted_site_names=lambda: set(),
-                         reconcile_after_removal=lambda *a: {}, run=lambda *a: (0,'',''))
+                         reconcile_after_removal=lambda *a: {}, run=lambda *a: (0,'',''),
+                         read_mount_points=lambda: ['/'])
             teardown = mock.Mock(return_value={'ok':teardown_ok})
             scope['teardown_workspace_stack'] = teardown
             old = {'project_root':str(path),'lifecycle':'succeeded','cleanup_state':'retained',

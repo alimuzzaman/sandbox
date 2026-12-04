@@ -791,7 +791,17 @@ def _restore_checkout(artifact: Path, expected_digest: str,
             raise WorkspaceIndexError(
                 "workspace_materialization_unavailable",
                 "retained CI materialization artifact is invalid")
-        os.rename(restored, checkout)
+        from sandbox.workspaces.content import CheckoutAdmissionError, managed_checkout_publication
+
+        try:
+            with managed_checkout_publication(checkout):
+                if checkout.exists() or checkout.is_symlink():
+                    raise WorkspaceIndexError(
+                        "workspace_materialization_busy", "the checkout appeared before artifact publication")
+                os.rename(restored, checkout)
+        except CheckoutAdmissionError as exc:
+            raise WorkspaceIndexError(
+                "workspace_materialization_busy", "host cleanup holds the publication guard") from exc
     except WorkspaceIndexError:
         raise
     except (OSError, tarfile.TarError) as exc:

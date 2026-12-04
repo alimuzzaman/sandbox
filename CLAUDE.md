@@ -13,6 +13,7 @@
 - **About to mutate DB / migrate / touch licensing →** `./sb snapshot <name>` first.
 - **"Add" / "build" / "implement" →** follow the relevant local skill; use MCP workflow loading only when that integration is active.
 - **After required checks pass →** stage, commit, and push the active branch automatically. Never force-push, tag, release, deploy, or open/merge a PR without explicit approval.
+- **Done with a runtime → tear it down** unless the user asked to keep it running. Dev/test instances (`./sb up`, `./sb deploy`, remote workspaces): `./sb down`, `./sb instance delete <name>` or `./sb workspace release <name> --remote R`. Temporary hosted stacks (`./sb host stack up`, `./sb host apply`): `./sb host stack down --name <slug> --remote R --confirm` (or `./sb host destroy --confirm` for a non-stack target) once verification is done; left alone they expire after 3 days. Ad-hoc containers: always `docker run --rm`, `compose run --rm`, and `compose down -v`, so containers and anonymous volumes do not leak.
 
 ---
 

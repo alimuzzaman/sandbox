@@ -79,6 +79,13 @@ def _view(store: FollowStore, record: dict) -> dict:
 
 
 def _key_rows(store: FollowStore, repos: list[dict]) -> tuple[list[dict], list]:
+    """Create or reuse each repository's deploy key (the units lock must be held).
+
+    Key creation, reuse, publication in a follow record, rollback and the
+    removal of unused keys all run under ``store.units_lock()``, always taken
+    after a follow's own lock, so a ``remove`` never deletes a key an ``add``
+    is about to publish.
+    """
     rows, created = [], []
     seen: dict[str, dict] = {}
     for repo in repos:
@@ -104,20 +111,24 @@ def _add(args) -> dict:
     units.check_host()
     store.ensure()
     name = declaration["name"]
-    created: list = []
-    try:
-        rows, created = _key_rows(store, declaration["repos"])
-        with store.lock(name):
-            previous = store.read(name)
-            attempt = (previous or {}).get("state", {}).get("attempt") or {}
-            if attempt.get("status") in ("submitting", "running"):
-                raise FollowError("follow_attempt_running",
-                                  f"follow {name} has attempt {attempt.get('id')} running; replace it afterwards")
-            record = {**declaration, "declared_at": (previous or {}).get("declared_at") or utc_now(),
-                      "state": (previous or {}).get("state") or empty_state()}
-            # Under the units lock, a concurrent `remove` of the last other
-            # follow sees this record before it decides to drop the timer.
-            with store.units_lock():
+    # Lock order (every command): the follow's own lock, then the units lock.
+    # The units lock covers key creation or reuse, the record write, the timer
+    # and any rollback, so a concurrent `remove` cannot delete a key between
+    # this follow reusing it and its record naming it.
+    with store.lock(name):
+        previous = store.read(name)
+        attempt = (previous or {}).get("state", {}).get("attempt") or {}
+        if attempt.get("status") in ("submitting", "running"):
+            raise FollowError("follow_attempt_running",
+                              f"follow {name} has attempt {attempt.get('id')} running; replace it afterwards")
+        record = {**declaration, "declared_at": (previous or {}).get("declared_at") or utc_now(),
+                  "state": (previous or {}).get("state") or empty_state()}
+        with store.units_lock():
+            created: list = []
+            try:
+                rows, created = _key_rows(store, declaration["repos"])
+                # A concurrent `remove` of the last other follow sees this
+                # record before it decides to drop the timer.
                 store.write(record)
                 try:
                     timer = units.install(sb_path=context.owner.executable,
@@ -128,14 +139,14 @@ def _add(args) -> dict:
                     else:
                         store.write(previous)
                     raise
-            store.audit("replace" if previous else "add", name, actor=_actor(context),
-                        owner=declaration["owner"],
-                        repos=[f"{r['name']}={r['github']}@{r['branch']}" for r in declaration["repos"]])
-    except Exception:
-        for path in created:
-            path.unlink(missing_ok=True)
-            path.with_name(path.name + ".pub").unlink(missing_ok=True)
-        raise
+            except Exception:
+                for path in created:
+                    path.unlink(missing_ok=True)
+                    path.with_name(path.name + ".pub").unlink(missing_ok=True)
+                raise
+        store.audit("replace" if previous else "add", name, actor=_actor(context),
+                    owner=declaration["owner"],
+                    repos=[f"{r['name']}={r['github']}@{r['branch']}" for r in declaration["repos"]])
     return {"ok": True, "action": "follow-add", "name": name, "remote": declaration["remote"],
             "replaced": previous is not None, "repos": rows, "timer": timer, "next": GITHUB_STEP}
 
@@ -144,8 +155,10 @@ def _key(args) -> dict:
     context = _context(args)
     store = _store()
     name = _name(args)
-    record = _read(store, name)
-    rows, _created = _key_rows(store, record["repos"])
+    with store.lock(name):
+        record = _read(store, name)
+        with store.units_lock():
+            rows, _created = _key_rows(store, record["repos"])
     store.audit("key", name, actor=_actor(context))
     return {"ok": True, "action": "follow-key", "name": name, "repos": rows, "next": GITHUB_STEP}
 
@@ -199,19 +212,52 @@ def _remove(args) -> dict:
     context = _context(args)
     store = _store()
     name = _name(args)
+    # Same lock order as `add`: the follow's lock, then the units lock, held
+    # together from the record's removal to the unused-key deletion.
     with store.lock(name):
         record = _read(store, name)
         attempt = record["state"].get("attempt") or {}
         if attempt.get("status") in ("submitting", "running") or store.apply_running(name):
             raise FollowError("follow_attempt_running",
                               f"follow {name} has attempt {attempt.get('id')} running; remove it afterwards")
-        store.delete(name)
-        store.audit("remove", name, actor=_actor(context))
-    with store.units_lock():
-        timer = units.remove() if not store.names() else {"timer": units.TIMER, "removed": False}
+        with store.units_lock():
+            store.delete(name)
+            # The stack renders its own worktrees (runtime/stacks/<slug>), so the
+            # clones serve only this follow's polls and attempts.
+            work = store.remove_work(name)
+            store.audit("remove", name, actor=_actor(context), work_dir=work)
+            timer = units.remove() if not store.names() else {"timer": units.TIMER, "removed": False}
+            keys = _remove_unused_keys(store, [repo["github"] for repo in record["repos"]])
     return {"ok": True, "action": "follow-remove", "name": name, "timer": timer,
-            "kept": ["deploy keys", "the follow's clones (the stack's worktrees point into them)",
-                     "the stack itself"]}
+            "work_dir": work, "deploy_keys_removed": keys,
+            "kept": ["deploy keys another follow uses", "the stack itself"]}
+
+
+def _remove_unused_keys(store: FollowStore, githubs: list[str]) -> list[str]:
+    """Delete the deploy keys of ``githubs`` no remaining follow uses (units lock held).
+
+    An unreadable follow keeps every key. The key added in GitHub stays there.
+    """
+    used = set()
+    try:
+        for other in store.names():
+            record = store.read(other)
+            used.update(str(repo.get("github") or "").lower() for repo in (record or {}).get("repos") or ())
+    except FollowError:
+        return []
+    removed = []
+    for github in dict.fromkeys(githubs):
+        if github.lower() in used:
+            continue
+        private = git.key_path(store.keys, github)
+        public = private.with_name(private.name + ".pub")
+        if private.is_symlink() or public.is_symlink():
+            continue
+        if private.exists() or public.exists():
+            private.unlink(missing_ok=True)
+            public.unlink(missing_ok=True)
+            removed.append(github)
+    return removed
 
 
 def _tick(args) -> dict:

@@ -220,7 +220,9 @@ Capacity is published by the probe before any bounded work starts, and the
 transport keeps the richest record it received. A probe that is killed
 mid-measurement therefore still reports capacity as a `partial` result with
 `remote_probe: probe_incomplete_capacity_only`, instead of failing the whole
-command with `measurement_unavailable`. A probe that raises reports the phase
+command with `measurement_unavailable`. The probe re-publishes that record each time it
+starts a step, so the outcome also names the step that was running when it was
+killed (`phase`, for example `lifecycle_evidence`). A probe that raises reports the phase
 it failed in (`probe_failed_in_<phase>`) and still returns every resource and
 category outcome measured before the failure. A Docker storage or host
 filesystem step that raises is isolated: that category alone reports
@@ -557,10 +559,18 @@ Tiers are strictly nested and the nesting is asserted by tests.
   checkout and names the container. A plan made before this change names no
   strays, and the host refuses an unlabeled bound container as before. The
   remote probe applies this only after `sb remote service migrate`.
-- **Root-owned trees.** Removal escalates once through bounded
-  `sudo -n timeout -k 1 N rm -rf --` and then re-stats the path. If anything
-  remains, the outcome is `failed` with `partial_removal_detected` and its bytes
-  are excluded from the reclaimed total. A partial delete is never success.
+- **Mounts and root-owned trees.** Before the stack teardown the host reads
+  `/proc/self/mountinfo` and skips a path with a mount point at or below it
+  (`mount_inside_target`) or when the table cannot be read
+  (`mount_table_unreadable`). Removal then walks from the Sandbox home by
+  descriptor, opening every component with `O_NOFOLLOW`; it never crosses a
+  device or enters a mount point (or a same-filesystem bind mount root) and
+  removes the path only while its device and inode are the ones read before
+  the teardown (`candidate_replaced` otherwise). A permission failure is
+  retried once through `sudo -n python3 -I` running that same walk, never
+  `rm -rf`, and the path is stat'ed again. If anything remains, the outcome is
+  `failed` with `partial_removal_detected` and its bytes are excluded from the
+  reclaimed total. A partial delete is never success.
 - **Growth exclusion.** The plan records `(size, mtime)`; the apply refuses a
   candidate whose mtime advanced (`candidate_modified_since_plan`). A size
   difference with an unchanged mtime is a measurement race, not growth, and is
@@ -738,6 +748,203 @@ service (`POST /resources`); no SSH is opened.
   `0700`); the 31st record prunes the oldest. Status never returns SSH targets,
   tokens or file contents. A run that ends `skipped_busy`, `timed_out` or
   `refused` exits non-zero, so systemd shows the service as failed.
+
+### Keep-set cleanup routine (spec 090)
+
+A host can switch its routine from the safe-tier pass above to a keep-set
+pass: keep only what live work needs and remove every other item Sandbox
+owns. It is opt-in per host, in that host's own `sandbox.local.yml`:
+
+```yaml
+resources:
+  cleanup_policy:
+    mode: keep_set          # absent or legacy: the routine above, unchanged
+    idle_window: 24h        # default 24h
+    build_cache_cap: 10GB   # default 10GB
+    dedicated: true         # the host runs Sandbox plus the co-tenants below
+    cotenants:              # required for the dedicated-host rule
+      - name: miu
+        tmp_globs: ["miu-ci.*", "miu-ci-config.*", "miu-ci-mirror-*", "miu-check-*",
+                    "miu-gmail-check-*", "miu-test-*", "miu-clip-*", "miu-sandboxci-*"]
+        docker_labels: ["miu.ci-net=1"]
+        image_repos: ["catthehacker/ubuntu"]
+        container_globs: ["act-*"]
+        network_names: ["miu-ci"]
+        paths: ["/srv/miu-data", "/srv/miu-releases", "/opt/miu", "/home/miu"]
+      - name: infisical
+        compose_projects: ["sandbox-infisical-office"]
+```
+
+On Caddy hosts, the scheduled pass reaps expired temporary stacks only
+after keep-set mode is enabled. An explicit confirmed stack reap can still
+remove eligible Caddy stacks.
+
+Co-tenant entries take `tmp_globs`, `docker_labels` (`key` or `key=value`),
+`image_repos`, `container_globs`, `network_names`, `compose_projects`,
+`volume_globs`, `paths` and `build_cache: true`. A malformed or missing list
+turns the dedicated-host rule off everywhere (preview, timer, one-time), so
+anonymous volumes, dangling images, build cache and `/tmp` items are then kept
+as unknown ownership. Any other invalid value refuses the run
+(`cleanup_policy_invalid`).
+
+- **Ownership (deny by default)**: an item is removed only when Sandbox owns
+  it: a `deploy-src` entry or runtime artifact, a Docker object labelled with
+  a Sandbox Compose project, or, on a dedicated host with readable
+  declarations, an unlabelled anonymous volume, a dangling image, build cache
+  or a `/tmp` child of the Sandbox user that matches no co-tenant. Everything
+  else (an unlabelled named volume, a pulled image with no Sandbox label) is
+  reported under `unknown` with its size and kept.
+- **Keep-set**: kept regardless of age are items any container uses (running
+  or stopped), registered hosted sites with their sources, configured images
+  (read from their Compose files) and data volumes, active jobs, leases and
+  reservations, items a process has open or uses as its working directory
+  (every user's processes, read through `sudo -n find /proc/<pid>/{cwd,fd}`
+  when permitted, otherwise only the Sandbox user's),
+  items touched within the idle window, pinned items, co-tenant items, and
+  checkouts whose Git state is uncommitted, unpushed or unverifiable.
+- **Git state**: `deploy-src` checkouts have no Git remote. Sandbox pushes a
+  commit to a local branch (`master`, or the immutable
+  `sandbox-source-<sha>`) and resets a detached `HEAD` to it. A checkout is
+  clean when `HEAD` is that materialized commit (a branch tip written by a
+  push) and `git status --porcelain --untracked-files=normal` is empty; a
+  commit on top of it is `unpushed`, a modified tracked file or an untracked
+  (not ignored) file `uncommitted`, anything that cannot be read
+  `unverifiable`. Git runs only for planned candidates, with repository
+  hooks and fsmonitor disabled.
+- **Finished-job workspaces (FR-012)**: a workspace whose every job finished
+  longer ago than the finished-job threshold is retired with its own stack
+  even if its directory was modified within the idle window; uncommitted,
+  unpushed or unverifiable work, a pin, lease, a process using it, another
+  project's container or an unfinished job keeps it.
+- **Workspace stacks**: a workspace goes with every container, volume and
+  network of the Compose projects it owns. They are listed again right before
+  its removal, with every container bound to the checkout (the planned strays
+  included); a pinned or co-tenant member (container globs, network names,
+  Docker labels, Compose projects), a volume another container uses or a
+  network with an outside endpoint keeps the whole workspace, in the preview
+  and again before removal. The teardown is given exactly the members checked
+  and runs every check (stack members and planned strays) before its first
+  stop or remove: anything outside the set refuses the workspace
+  (`unapproved_stack_member`) with nothing touched, and a keep-set request
+  whose scope is missing or malformed refuses it (`invalid_teardown_scope`).
+- **Workspace package volumes**: a standalone `sandbox-<workspace>_*node-modules`
+  volume is removed only when its labels name it as its own Sandbox Compose
+  project's volume, no container uses it, and no pin (`volume:<name>` or the
+  name) or co-tenant declaration covers it, and it has been idle for the
+  window: its creation time (required) and, when `sudo -n` can read it, its
+  data directory's mtime. Under the host reclaim lock, the probe checks for
+  containers and matching checkouts again. It also checks the volume's creation
+  time, labels, mountpoint and any measured data mtime against the evidence
+  supplied for removal. A replacement volume is kept as `changed`. A package
+  volume whose workspace checkout is still on disk is never a standalone item
+  (`owned_by_present_workspace`): only that workspace's scoped teardown
+  removes it, once the workspace itself is approved and passes every check.
+- **What a run removes**: idle checkouts (orphan, expired registry-only,
+  released, finished-job and idle base checkouts) with their workspace volumes
+  and stacks through the probe executor, expired runtime scratch, then on the
+  host itself: idle orphan volumes, unused image tags (`docker image rm`, never
+  `-f`), build cache above the cap, idle `/tmp` children and orphan hosted
+  sources.
+- **Orphan hosted sources**: `deploy-src/hosts/<project>` is removed only when
+  nothing refers to the project: no `runtime/hosts/<project>`, no lifetime
+  record other than `reaped` (an invalid one keeps every project its name could
+  belong to), no stack record or host state entry on this host, no
+  `host-apply-<project>-*` lease, no lease on `hosts`, no container labelled
+  with the project or using a path inside it (working directory or bind
+  mount), no process holding it, no pin (`hosted_source:<path>`, the name or
+  the path) or co-tenant path, and nothing in it changed within the idle
+  window. Neither `deploy-src`, `hosts` nor the source may be a symlink, and
+  its resolved path must sit directly under the resolved `deploy-src/hosts`.
+  Under the project's source lock (`.sandbox/host-source-<project>.lock`, the
+  lock `host apply` takes) the path, the mount table (`findmnt`, as `host
+  destroy` reads it: nothing mounted at or below the source) and every
+  reference (records, leases, containers, processes, pins) are checked again,
+  and the source's device and inode are read; then it is removed by
+  descriptor from the Sandbox home through `deploy-src`, `hosts` and the
+  source, each opened with `O_NOFOLLOW` and nothing resolved again, so a
+  directory swapped for a symlink fails instead of being followed, and only
+  while the source is still that inode (`changed` otherwise). The walker checks
+  the device, the mount table and the Linux mount ID at every directory below
+  the Sandbox home. A mount anywhere along that path stops removal
+  (`mount_inside_source`). Container-written files
+  get one `sudo -n python3 -I` retry of that same walk (same components and
+  inode), never a recursive `rm`. An idle `/tmp` child is removed the same
+  way from its `/tmp` parent, only while it is the device and inode the plan
+  recorded, never into a mount; an unreadable mount table stops the run. An unreadable mount table under the lock stops the run (`partial`). The build cache
+  ignores the idle window: `docker buildx prune -f --max-used-space <cap>`
+  (falling back to `docker builder prune -f --keep-storage <cap>`) trims least
+  recently used cache; cache a running build holds stays and counts toward
+  the cap. An unmeasured size never blocks removal; it is recorded as
+  `unmeasured` and freed space comes from capacity before and after.
+- **Missing safety evidence**: if the container engine, hosted-site records,
+  job ledger, lease records, workspace ownership or index, the process table
+  or the pin file cannot be read, no general pass removes anything and the
+  record names what was missing (`refused`, `safety_evidence_missing`). The
+  expired-hosted-target pass still runs first under its own rules.
+- **Revalidation**: every item is checked again immediately before removal
+  (attachment, pins, open files, Git state, ownership, idle time, evidence
+  digest), with every safety source read again for that item: engine,
+  hosted-site and lease records, pins, the process table (its `sudo -n` scan
+  bounded by the time left in the run, at most 30 s) and, for an image tag,
+  the hosted sites' Compose files. Checkouts go to the probe one at a time,
+  each right after its own check. A changed or replaced item is skipped as
+  `changed`; losing or failing to complete any safety source mid-apply stops
+  the run (`partial`), never as a removal failure, and every later item is
+  recorded as `stopped_<evidence>`. A probe answer that does not account for
+  the submitted checkout (an error, no outcome, or an outcome row without the
+  same integer `seq` and locator, a known status and a reason) stops the run the same way
+  (`probe_indeterminate`): earlier outcomes are kept and no host-local item
+  is removed. Every outcome goes to the run's deletion manifest.
+- **Plans**: the probe plan a keep-set run makes is marked for the keep-set
+  path only, and saved only when no safety evidence is missing. `resources
+  cleanup --plan-id` refuses it (`plan_purpose_mismatch`), and a preview
+  saves none at all.
+- **Name globs**: `--exclude` and `resources.reclaim_exclude` protect nothing
+  in keep-set mode. Run records 1 to 7 list under `keep_set.legacy_globs` the
+  space each glob would have kept; pin what still matters.
+- **Run record**: an additive `keep_set` block: policy, missing evidence,
+  checkouts and host items kept by reason, unknown ownership (top 15), build
+  cache (total, protected by reason, planned trim, excess), stopped and running
+  container counts (reported, never removed), what was applied and a whole-disk
+  `attribution`: used = attributed by category + unknown + unexplained, with
+  net change shown apart from removal-attributed bytes. Image layers count
+  once (the engine total). With `sudo -n` permitted it also measures
+  `/var/lib/docker`, `/var/lib/containerd` (Docker 29's image and cache
+  store), container logs, declared co-tenant `paths` and other users' homes;
+  without it those are unexplained with "not readable without privilege".
+  Home-directory leftovers are reported, never removed.
+
+On the host, without the timer:
+
+```sh
+./sb resources routine --routine-preview [--json]
+./sb resources routine --routine-apply-preview PLAN_ID --select-file approved.json --confirm
+./sb resources pin NAME      # keep NAME out of every pass
+./sb resources unpin NAME
+./sb resources pins
+```
+
+`--routine-preview` plans and attributes exactly as a run would, removes
+nothing, and writes `cleanup-routine/previews/<plan_id>.json` with every
+removable item's identity (`worktree:<path>`, `container:<id>`,
+`stack_volume:<name>`, `network:<id>`, `volume:<name>`, `image:<repo:tag>`,
+`build_cache:trim`, `tmp:<path>`, `hosted_source:<path>`). A workspace row lists
+its whole stack under `stack`; a workspace whose stack cannot be read or has a
+pinned, co-tenant or shared member is not offered and is listed under
+`summary.workspaces_kept`. With a
+policy still in `legacy` mode it previews as `keep_set`; with no policy it
+refuses (`cleanup_policy_absent`). When safety evidence is missing, the
+preview reports what is missing with `plan_id: null` (status `incomplete`,
+`safety_evidence_missing`) and writes no preview file, so nothing can be
+approved from it. `--routine-apply-preview` removes only the
+identities listed in `--select-file` (a JSON list or one per line) from that
+preview within 24 hours: no other pass runs (not the hosted-target reaper),
+every rule is applied again, an item whose evidence changed is skipped as
+`changed`, and a workspace whose stack members (containers, volumes and
+networks, as listed then and again now) are not all approved is skipped as
+`incompletely_approved`; its teardown removes only the approved members. Pins live in
+`cleanup-routine/pins.json` (0600) and match item names, paths or identities;
+`build_cache` pins the whole cache.
 
 ### What needs a host runtime sync
 

@@ -433,6 +433,10 @@ class Tick:
                 state.update({"paused": True, "pause_reason": reason})
                 self.store.write(record)
                 self.store.audit("auto_pause", name, actor=ACTOR, reason=reason)
+                if gone is not None and not self.store.apply_running(name):
+                    # The stack is down or reaped: the clones only fed it. A
+                    # resume fetches them again.
+                    row["work_dir"] = self.store.remove_work(name)
             elif action == "start":
                 pending = self._record_attempt(record, heads)
                 if "argv" not in pending:

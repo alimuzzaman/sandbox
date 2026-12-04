@@ -16,6 +16,7 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Iterator
@@ -74,6 +75,21 @@ class FollowStore:
 
     def repo_dir(self, name: str, repo: str) -> Path:
         return self.work_dir(name) / "repos" / repo
+
+    def remove_work(self, name: str) -> str:
+        """Remove ``work/<name>`` (the follow's clones); ``removed``, ``absent`` or ``kept:<why>``.
+
+        Callers hold the follow's lock and have checked no attempt is running.
+        A symlinked path is never followed.
+        """
+        work, base = self.work_dir(name), self.root / "work"
+        if not work.exists() and not work.is_symlink():
+            return "absent"
+        if (work.is_symlink() or base.is_symlink() or self.root.is_symlink()
+                or work.resolve().parent != base.resolve()):
+            return "kept:unsafe_path"
+        shutil.rmtree(work, ignore_errors=True)
+        return "kept:partial" if work.exists() or work.is_symlink() else "removed"
 
     def ensure(self) -> None:
         old = os.umask(0o077)

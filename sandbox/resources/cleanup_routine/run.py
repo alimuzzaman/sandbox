@@ -164,7 +164,7 @@ def run_routine(
     # Spec 077: expired or merged temporary hosted targets go first, under the
     # guard; their removals count in this run, their record stays on the host.
     hosted = _hosted_pass(runtime, record["run_id"], bound - (monotonic() - started),
-                          allow_caddy=cleanup_policy.keep_set)
+                          allow_caddy=cleanup_policy.keep_set and cleanup_policy.valid)
     record["hosted_targets"] = hosted
     hosted_removed = sum(1 for item in hosted.get("outcomes") or () if item.get("status") == "reaped")
     # Targets the reaper left alone before trying (``skipped``: front door, recent

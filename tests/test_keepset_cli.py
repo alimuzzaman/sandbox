@@ -62,7 +62,7 @@ class RoutineFlags(unittest.TestCase):
         self.assertEqual(self.refusal("--routine-preview", "--remote", "r1"), "invalid_mode")
         self.assertEqual(self.refusal("--routine-apply-preview", "p", "--remote", "r1"), "invalid_mode")
         self.assertEqual(self.refusal("--routine-preview", "--routine-run"), "invalid_mode")
-        self.assertEqual(self.refusal("--status", "name"), "invalid_mode")
+        self.assertEqual(self.refusal("name", "--status"), "invalid_mode")
 
     def test_apply_needs_confirm_and_selection(self):
         env = HostEnv(sandbox_home=Path(tempfile.mkdtemp()))

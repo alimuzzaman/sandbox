@@ -1,7 +1,7 @@
 ---
 id: 0002
 title: Reserved server-exec fast-lane slots and a tolerant remote-WP revision reader
-status: proposed
+status: accepted
 updated: 2026-12-06
 paths:
   - sandbox/jobs/scheduler.py

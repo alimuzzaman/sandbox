@@ -1,7 +1,7 @@
 ---
 id: 0001
 title: Host apply reserves under a brief global lock and runs effects under the target lock only
-status: proposed
+status: accepted
 updated: 2026-12-06
 paths:
   - sandbox/hosting/recovery/**

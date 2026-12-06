@@ -274,11 +274,15 @@ owner is partial evidence, never success.
 Human output states early-history coverage and the counts of omitted events,
 links, and recoveries, plus whether the producer projection was omitted.
 
-Job evidence uses a private in-memory snapshot, with no SQLite connection to
-owner files. Stable WAL commits are checked against the published index head
-and frame checksums. Capture is limited to 32 MiB of database and WAL bytes,
-a 32 MiB image, and 65,536 frames within the shared query budget. Changed,
-unsafe, unsupported, or corrupt captures remain partial. Reads create no
+Job evidence copies only the requested rows into a private in-memory database,
+with no SQLite connection to owner files. The reader walks the owner's B-trees
+itself and reads only the pages on the path to those rows, so its cost does
+not grow with job history. Stable WAL commits are checked against the published
+index head and frame checksums. The WAL is read whole and is limited to
+256 MiB and 65,536 frames; one read visits at most 65,536 pages and one row is
+at most 16 MiB, all within the shared query budget. Every page used is read
+twice and must match. Changed, unsafe, unsupported, or corrupt captures remain
+partial. Reads create no
 sidecars and make no application writes to owner state; filesystem access-time
 accounting can still occur.
 

@@ -67,7 +67,9 @@ def read_delivery_job_evidence(path: str | Path, job_id: str) -> dict:
     process_fields = ("host_boot_id", "child_pid", "child_pgid", "child_start_identity", "recorded_at")
     connection = None
     try:
-        connection = read_connection(path, budget=budget)
+        connection = read_connection(path, budget=budget, rows=(
+            ("schema_meta", "key", "schema_version"), ("jobs", "job_id", job_id),
+            ("process_identities", "job_id", job_id)))
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only=ON")
         connection.execute("BEGIN")
@@ -136,7 +138,8 @@ def read_trace_job_evidence(path, job_id, *, role, request_id, control_root_dige
     budget.check()
     connection = None
     try:
-        connection = read_connection(path, budget=budget)
+        connection = read_connection(path, budget=budget, rows=(
+            ("schema_meta", "key", "schema_version"), ("jobs", "job_id", job_id)))
         connection.row_factory = sqlite3.Row
         connection.set_progress_handler(lambda: int(budget.expired), 1000)
         connection.execute("PRAGMA query_only=ON")

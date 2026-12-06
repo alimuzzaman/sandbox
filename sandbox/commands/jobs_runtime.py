@@ -557,7 +557,18 @@ def cmd_job_start(_cfg, args) -> None:
         _die('server_cli_capability_unavailable: use the fixed server CLI contract')
     if getattr(args, "remote", None) and not getattr(args, "local", False):
         _refuse_non_git_source(args)
-    if not server_cli and not getattr(args, "request_id", None):
+    # Never invent a request_id on the remote-transport receiver path: an older
+    # controller that omitted --request-id validates payload["request_id"] == None
+    # via require_retained_acceptance() and rejects an unexpected server-minted id.
+    remote_receiver = bool(
+        getattr(args, "exact_project_dir", False)
+        or getattr(args, "execution_policy_json", None)
+        or getattr(args, "materialization_source_root", None)
+        or getattr(args, "source_identity", None)
+        or getattr(args, "sync_relationship_id", None)
+    )
+    if (not server_cli and not remote_receiver
+            and not getattr(args, "request_id", None)):
         # Bind one request id before any transport call: a lost
         # acknowledgement can then be looked up (and replayed idempotently)
         # instead of risking a second submission.

@@ -525,6 +525,57 @@ class CliSurfaceTests(unittest.TestCase):
         for flag in ("--wait", "--max-seconds", "--follow-children"):
             self.assertIn(flag, status.stdout)
 
+    def test_remote_receiver_does_not_invent_request_id_for_older_controllers(self):
+        # Older controllers (e.g. 63a0dd4, 1de96c31) invoke remote `job-start --local`
+        # with transport flags (--execution-policy-json / --source-identity / etc.)
+        # and no --request-id, then validate payload["request_id"] == None via
+        # require_retained_acceptance(). The server receiver must never mint one.
+        from sandbox.commands import jobs_runtime
+        from sandbox.jobs.acceptance import require_retained_acceptance, CONTRACT
+        home = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, home, ignore_errors=True)
+        captured = {}
+
+        class FakeJobService:
+            def submit(self, request):
+                captured["request_id"] = request.request_id
+                return {
+                    "ok": True, "status": "accepted", "job_id": PARENT,
+                    "acceptance_contract": CONTRACT,
+                    "request_id": request.request_id,
+                    "request_digest": "c" * 64,
+                    "source": {"identity": "sha256:" + "a" * 64, "commit": "b" * 40,
+                               "dirty": False, "dirty_digest": None},
+                }
+
+        class FakeTargetService:
+            def resolve(self, _req):
+                return SimpleNamespace(
+                    kind="local", target_kind="local", project_root=home, project_identity="proj",
+                    workspace_label="default", remote_name=None,
+                )
+
+        args = SimpleNamespace(
+            local=True, remote=None, project_dir=home, workspace="default",
+            exact_project_dir=False, execution_policy_json=None,
+            materialization_source_root=None, source_identity="sha256:" + "a" * 64,
+            source_commit="b" * 40, source_dirty_digest=None, source_content_digest=None,
+            sync_relationship_id=None, sync_generation_id=None, source_access=None,
+            request_id=None, kind="exec", timeout=60, profile="exec",
+            output_profile=None, cwd_relative=".", command=["true"],
+            wait=False, wait_timeout=None, json=True, server_cli=False,
+            project_identity="proj",
+        )
+        with patch.object(jobs_runtime, "durable_job_dependencies",
+                          return_value={"job_service": FakeJobService(),
+                                        "target_service": FakeTargetService()}), \
+                patch("builtins.print") as printed:
+            jobs_runtime.cmd_job_start(None, args)
+        self.assertIsNone(captured["request_id"])
+        payload = json.loads(printed.call_args[0][0])
+        self.assertIsNone(payload["request_id"])
+        require_retained_acceptance(payload, request_id=None)
+
 
 if __name__ == "__main__":
     unittest.main()

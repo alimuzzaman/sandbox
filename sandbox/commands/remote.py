@@ -36,10 +36,9 @@ _PROVISION_LOG_DETAIL_LIMIT = 1_000
 _RUNTIME_SOURCE_PACKAGE_TIMEOUT = 300
 _RUNTIME_SOURCE_UPLOAD_TIMEOUT_DEFAULT = 300
 _RUNTIME_SOURCE_UPLOAD_TIMEOUT_MAX = 7200
-_RUNTIME_SOURCE_ARCHIVE_EXCLUDES = (
-    "skills/speckit-prd-refine/SKILL.md",
-    "skills/speckit-prd-validate/SKILL.md",
-)
+# Paths kept out of the runtime source archive (for example, symlinks that
+# point outside the repository). Empty since the Spec Kit skills were removed.
+_RUNTIME_SOURCE_ARCHIVE_EXCLUDES: tuple[str, ...] = ()
 
 
 _RUNTIME_SOURCE_EXTRACTION_PROGRAM = r'''import os,pathlib,posixpath,sys,tarfile

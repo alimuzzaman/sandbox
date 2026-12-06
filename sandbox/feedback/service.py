@@ -45,6 +45,102 @@ _CURSOR_NAME = re.compile(r"[A-Za-z0-9_.TZ:-]{1,240}\.json\Z")
 _TIMESTAMP = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\Z")
 
 
+# Digest clustering.  Severity order is lowest first so an index is a rank.
+_SEVERITY_ORDER = ("low", "medium", "high", "critical")
+_SEVERITY_RANK = {name: index for index, name in enumerate(_SEVERITY_ORDER)}
+DIGEST_OPEN_STATUSES = frozenset({"unreviewed", "open", "in_progress", "blocked"})
+_DIGEST_WINDOW = re.compile(r"\A(\d{1,5})([hdw])\Z")
+_DIGEST_DATE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+# An error code is a snake_case identifier with at least one underscore that is
+# not part of a path, file name, flag or call.
+_DIGEST_CODE = re.compile(r"(?<![\w./=-])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![\w./(-])")
+_DIGEST_ERROR_CODE = re.compile(
+    r"(?<![\w./=-])([a-z][a-z0-9]*(?:_[a-z0-9]+)*_(?:unavailable|invalid|error|busy|missing|"
+    r"timeout|failed|refused|mismatch|exhausted|ineligible|not_found|denied|conflict|"
+    r"exceeded|unsupported|unknown|stale|blocked|required|drift|not_owned))(?![\w./(-])"
+)
+_DIGEST_GROUPS = (
+    "host stack", "host", "remote service", "remote", "secrets", "workspace",
+    "resources", "feedback", "stack", "sync", "instance", "domains", "notes",
+    "server config", "license", "cache", "mockups",
+)
+_DIGEST_COMMAND = re.compile(
+    r"(?<![\w-])(job-[a-z]+|(?:" + "|".join(re.escape(g) for g in _DIGEST_GROUPS)
+    + r") [a-z][a-z-]*[a-z]|sb [a-z][a-z-]*[a-z])(?![\w-])"
+)
+_DIGEST_STOPWORDS = frozenset(
+    "the and for with when that this from into than then are was were has have not "
+    "can cannot does its it's but all any one only even still after before while "
+    "every each per via out off reports report fails failed".split()
+)
+
+
+def _digest_window(value: Any, now: datetime) -> datetime | None:
+    """Parse ``14d``/``24h``/``2w``, ``all``, an ISO date or a UTC timestamp."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    if not isinstance(value, str):
+        raise FeedbackError("since filter is invalid")
+    text = value.strip().lower()
+    if text == "all":
+        return None
+    rolling = _DIGEST_WINDOW.fullmatch(text)
+    if rolling:
+        amount = int(rolling.group(1))
+        unit = {"h": "hours", "d": "days", "w": "weeks"}[rolling.group(2)]
+        return now.astimezone(timezone.utc) - timedelta(**{unit: amount})
+    if _DIGEST_DATE.fullmatch(text):
+        try:
+            return datetime.fromisoformat(text).replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    parsed = _parse_timestamp(value.strip())
+    if parsed is None:
+        raise FeedbackError(
+            "since must be a window such as 14d, 24h or 2w, 'all', a date or a UTC timestamp"
+        )
+    return parsed.astimezone(timezone.utc)
+
+
+def _digest_key(record: dict[str, Any]) -> tuple[str, str]:
+    """Return a normalized (theme or error code, command or source) pair."""
+    summary = record.get("summary") if isinstance(record.get("summary"), str) else ""
+    details = record.get("details") if isinstance(record.get("details"), str) else ""
+    theme = ""
+    # Prefer an error-shaped code anywhere, then any code in the summary.  A
+    # bare identifier in details is usually a traceback frame, not a theme.
+    for text, pattern in ((summary, _DIGEST_ERROR_CODE), (details[:2000], _DIGEST_ERROR_CODE),
+                          (summary, _DIGEST_CODE)):
+        match = pattern.search(text)
+        if match:
+            theme = match.group(1)
+            break
+    if not theme:
+        words: list[str] = []
+        for word in re.findall(r"[a-z][a-z-]*[a-z]", summary.lower()):
+            if len(word) < 3 or word in _DIGEST_STOPWORDS or word in words:
+                continue
+            words.append(word)
+            if len(words) == 6:
+                break
+        theme = " ".join(words) or "unspecified"
+    command = ""
+    for text in (summary.lower(), details[:2000].lower()):
+        match = _DIGEST_COMMAND.search(text)
+        if match:
+            command = match.group(1)
+            if command.startswith("sb "):
+                command = command[3:]
+            break
+    if not command:
+        source = record.get("source")
+        command = f"source:{source.strip()}" if isinstance(source, str) and source.strip() else "unknown"
+    return theme, command
+
+
 class FeedbackError(RuntimeError):
     def __init__(self, message: str, code: str = "invalid_feedback") -> None:
         super().__init__(message)
@@ -981,6 +1077,116 @@ class FeedbackService:
             })
         except FeedbackError as exc:
             return self._result(False, "counts", "failed", error=exc)
+
+    def digest(
+        self,
+        *,
+        since: str | datetime | None = None,
+        category: str | None = None,
+        severity: str | None = None,
+        status: str | None = None,
+        source: str | None = None,
+        remote: str | None = None,
+        project: str | None = None,
+        project_dir: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Cluster recurring feedback by (theme or error code, command).
+
+        Read-only over the store.  ``total_count`` covers every matching
+        record; with a window, only clusters seen inside it are returned and
+        ``window_count`` counts those.  Without ``status`` the digest covers
+        the open set (unreviewed, open, in_progress, blocked).
+        """
+        try:
+            _validate_limit(limit)
+            window_start = _digest_window(since, self.clock())
+            filters = self._filters(
+                category=category, severity=severity, status=status, source=source,
+                remote=remote, project=project, project_dir=project_dir,
+            )
+            reviews, invalid_reviews = self.store.latest_reviews()
+            records, invalid_records = self.store.records()
+            clusters: dict[str, dict[str, Any]] = {}
+            matched = 0
+            for record in records:
+                review = reviews.get(record.get("feedback_id"))
+                if not _matches(record, filters, review):
+                    continue
+                if status is None:
+                    actual = review.get("status") if isinstance(review, dict) else "unreviewed"
+                    if actual not in DIGEST_OPEN_STATUSES:
+                        continue
+                created = _parse_timestamp(record.get("created_at"))
+                if created is None:
+                    continue
+                matched += 1
+                theme, command = _digest_key(record)
+                key = f"{theme}|{command}"
+                cluster = clusters.setdefault(key, {
+                    "cluster_key": key, "theme": theme, "command": command,
+                    "total_count": 0, "window_count": 0, "latest": None,
+                    "severity_rank": -1, "categories": set(), "samples": [],
+                })
+                cluster["total_count"] += 1
+                if window_start is not None and created >= window_start:
+                    cluster["window_count"] += 1
+                rank = _SEVERITY_RANK.get(record.get("severity"), -1)
+                cluster["severity_rank"] = max(cluster["severity_rank"], rank)
+                if record.get("category") in CATEGORIES:
+                    cluster["categories"].add(record["category"])
+                cluster["samples"].append((created, record))
+                if cluster["latest"] is None or created > cluster["latest"]:
+                    cluster["latest"] = created
+            selected = [
+                value for value in clusters.values()
+                if window_start is None or value["window_count"] > 0
+            ]
+            count_key = "window_count" if window_start is not None else "total_count"
+            selected.sort(key=lambda value: (
+                -value[count_key], -value["total_count"], -value["latest"].timestamp(),
+                value["cluster_key"],
+            ))
+            output = []
+            for value in selected[:limit]:
+                samples = sorted(value["samples"], key=lambda item: item[0], reverse=True)[:3]
+                summary = ""
+                raw_summary = samples[0][1].get("summary")
+                if isinstance(raw_summary, str):
+                    try:
+                        summary, _ = _sanitize_text(raw_summary, "summary", maximum=200)
+                    except FeedbackError:
+                        summary = ""
+                item = {
+                    "cluster_key": value["cluster_key"],
+                    "theme": value["theme"],
+                    "command": value["command"],
+                    "total_count": value["total_count"],
+                    "latest_at": _timestamp(value["latest"]),
+                    "highest_severity": _SEVERITY_ORDER[value["severity_rank"]]
+                    if value["severity_rank"] >= 0 else None,
+                    "categories": sorted(value["categories"]),
+                    "sample_ids": [record.get("feedback_id") for _, record in samples],
+                    "sample_summary": summary,
+                }
+                if window_start is not None:
+                    item["window_count"] = value["window_count"]
+                output.append(item)
+            public = self._public_filters(filters)
+            public["since"] = None if window_start is None else _timestamp(window_start)
+            public["status_scope"] = [status] if status else sorted(DIGEST_OPEN_STATUSES)
+            return self._result(True, "digest", "complete", data={
+                "clusters": output,
+                "cluster_count": len(selected),
+                "count": len(output),
+                "record_count": matched,
+                "invalid_record_count": invalid_records,
+                "invalid_review_count": invalid_reviews,
+                "filters": public,
+                "trust": "untrusted_data",
+            })
+        except FeedbackError as exc:
+            return self._result(False, "digest", "failed", error=exc)
 
     def export(
         self,

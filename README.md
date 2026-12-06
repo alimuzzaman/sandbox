@@ -351,25 +351,13 @@ verified by an `sb` CLI/MCP call; non-negotiables — auth, sanitize-in/escape-o
 prefixing — enforced per Edit). Final `STATUS: SHIPPED` block pairs every
 success criterion with live evidence + rollout notes.
 
-For material or ambiguous work, Spec Kit can begin one stage earlier:
-`speckit-refine` creates and repeatedly tightens a single `prd.md`, preferring
-Terra Medium for drafting and requiring an independent Sol High validation before
-readiness. It cannot create specifications, plans, tasks, or code. A validated PRD
-marked `READY FOR SPECKIT` is consumed in place by Sol Medium `speckit-specify`,
-preserving the numbered feature directory. The normal clarify, plan, tasks, and
-analyze stages remain required before implementation; implementation prefers Terra
-High, or Sol Medium for architecture-sensitive or cross-cutting work.
-
-The resulting handoff is deliberately phase-specific: Terra Medium drafts product
-intent, Sol High validates and strengthens the ready PRD, Sol Medium creates the
-formal specification, and Terra High implements the approved task plan. A named
-model preference is a task-launch default, not an implicit root-model switch; a
-fallback must be disclosed and cannot be represented as a completed Sol validation.
-
-```text
-speckit-refine → Sol High validation → speckit-specify → speckit-clarify
-→ speckit-plan → speckit-tasks → speckit-analyze → speckit-implement
-```
+Spec Kit is retired. Routine fixes ship directly on a feature branch with
+focused tests and repository gates. Significant architectural, protocol, lock,
+or scheduler changes add or update a 1-file decision record in
+`docs/decisions/NNNN-<topic>.md` (matched by `paths:` frontmatter; see
+`docs/decisions/README.md`) and receive an independent review before merge.
+Active multi-phase execution plans live in `docs/plans/`, and `specs/` is
+retained as a frozen historical and contract archive.
 
 ## Feature specifications index
 

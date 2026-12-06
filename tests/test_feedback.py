@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import importlib.util
 import json
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from unittest.mock import patch
 from sandbox.feedback.service import (
     MAX_RECORD_BYTES, FeedbackRecordError, FeedbackService, FeedbackStore,
 )
+from tests.subprocess_support import run_test_process
 
 
 ROOT = Path(__file__).parent.parent
@@ -695,6 +697,133 @@ class TestFeedbackMcpAdapter(unittest.TestCase):
                 self.assertNotIn("MCP-NESTED-SECRET", rendered)
                 self.assertNotIn('"legacy"', rendered)
                 self.assertNotIn('"extra"', rendered)
+
+
+class TestFeedbackDigest(unittest.TestCase):
+    NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.store = FeedbackStore(self.root / "runtime" / "feedback")
+        self.service = FeedbackService(self.store, clock=lambda: self.NOW)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _record(self, days_ago, summary, *, details="", category="bug",
+                severity="medium", remote=None, source="agent"):
+        clock = self.NOW - timedelta(days=days_ago)
+        service = FeedbackService(self.store, clock=lambda: clock)
+        payload = service.submit(
+            summary, details=details, category=category, severity=severity,
+            remote=remote, source=source,
+        )
+        self.assertTrue(payload["ok"], payload)
+        return payload["data"]["feedback"]["feedback_id"]
+
+    def test_digest_clusters_by_error_code_and_command_with_rolling_window(self):
+        old = self._record(30, "job-start fails with remote_job_transport_error", severity="low")
+        recent = [
+            self._record(3, "Busy workspace: job-start returns remote_job_transport_error",
+                         category="usability", severity="high"),
+            self._record(1, "job-start --remote reports remote_job_transport_error again",
+                         details="Traceback in cmd_job_start", severity="medium"),
+        ]
+        self._record(2, "host exec reports server_cli_exec_unavailable for key:value argv")
+        self._record(40, "host apply fails with hosting_delivery_failed", severity="critical")
+
+        payload = self.service.digest(since="14d")
+
+        self.assertTrue(payload["ok"], payload)
+        data = payload["data"]
+        self.assertEqual(data["filters"]["since"], "2026-11-22T12:00:00Z")
+        keys = [cluster["cluster_key"] for cluster in data["clusters"]]
+        # Clusters without activity inside the window are left out.
+        self.assertEqual(keys, [
+            "remote_job_transport_error|job-start",
+            "server_cli_exec_unavailable|host exec",
+        ])
+        top = data["clusters"][0]
+        self.assertEqual(top["total_count"], 3)
+        self.assertEqual(top["window_count"], 2)
+        self.assertEqual(top["highest_severity"], "high")
+        self.assertEqual(top["categories"], ["bug", "usability"])
+        self.assertEqual(top["sample_ids"], [recent[1], recent[0], old])
+        self.assertEqual(top["latest_at"], "2026-12-05T12:00:00Z")
+        self.assertIn("remote_job_transport_error again", top["sample_summary"])
+        self.assertEqual(data["cluster_count"], 2)
+
+    def test_digest_all_reports_total_counts_without_window_count(self):
+        self._record(40, "host apply fails with hosting_delivery_failed", severity="critical")
+        self._record(1, "Docs typo in the guide", category="idea", source="codex")
+
+        data = self.service.digest(since="all")["data"]
+
+        self.assertNotIn("window_count", data["clusters"][0])
+        self.assertEqual(
+            {cluster["cluster_key"] for cluster in data["clusters"]},
+            {"hosting_delivery_failed|host apply", "docs typo guide|source:codex"},
+        )
+        self.assertIsNone(data["filters"]["since"])
+
+    def test_digest_filters_and_default_open_status_scope(self):
+        closed = self._record(1, "job-status raises remote_home_resolution_timeout", remote="xspeed-dev")
+        self._record(1, "job-status raises remote_home_resolution_timeout", remote="other")
+        self._record(1, "Docs typo in the guide", category="idea", remote="xspeed-dev")
+        review = self.service.review(
+            closed, status="resolved", reviewer="codex", reason="fixed", evidence=["test"],
+        )
+        self.assertTrue(review["ok"], review)
+
+        filtered = self.service.digest(since="7d", remote="xspeed-dev", category="bug")["data"]
+        self.assertEqual(filtered["clusters"], [])
+        self.assertEqual(filtered["filters"]["status_scope"],
+                         ["blocked", "in_progress", "open", "unreviewed"])
+
+        resolved = self.service.digest(since="24h", status="resolved")["data"]
+        self.assertEqual([c["sample_ids"] for c in resolved["clusters"]], [[closed]])
+
+        by_severity = self.service.digest(severity="critical")["data"]
+        self.assertEqual(by_severity["clusters"], [])
+
+        limited = self.service.digest(since="2026-11-01", limit=1)["data"]
+        self.assertEqual(limited["count"], 1)
+        self.assertEqual(limited["cluster_count"], 2)
+
+    def test_digest_rejects_bad_window_and_limit(self):
+        for since in ("14x", "yesterday", "2026-13-40"):
+            payload = self.service.digest(since=since)
+            self.assertFalse(payload["ok"], since)
+            self.assertEqual(payload["action"], "digest")
+        self.assertFalse(self.service.digest(limit=0)["ok"])
+
+    def test_digest_cli_on_empty_ledger(self):
+        home = self.root / "home"
+        result = run_test_process(
+            [sys.executable, str(ROOT / "sb"), "feedback", "digest", "--since", "14d", "--json"],
+            env={"SANDBOX_HOME": str(home), "SANDBOX_AUTO_UPDATE": "0", "HOME": str(self.root)},
+            cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["action"], "digest")
+        self.assertEqual(payload["data"]["clusters"], [])
+        self.assertEqual(payload["data"]["record_count"], 0)
+        self.assertFalse((home / "runtime" / "feedback").exists() and any(
+            (home / "runtime" / "feedback").iterdir()
+        ))
+
+    def test_digest_text_output_is_bounded(self):
+        from sandbox.commands.feedback import _emit
+        self._record(1, "job-start fails with remote_job_transport_error")
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            _emit(self.service.digest(since="14d"), False)
+        text = buffer.getvalue()
+        self.assertIn("feedback digest: 1 of 1 cluster(s)", text)
+        self.assertIn("[job-start] remote_job_transport_error", text)
 
 
 if __name__ == "__main__":

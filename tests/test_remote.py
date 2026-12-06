@@ -2195,8 +2195,6 @@ class TestUploadRuntimeSource(unittest.TestCase):
         self.assertEqual(argv, (
             "git", "-C", str(ROOT), "archive", "--format=tar.gz", self.REVISION,
             "--", ".",
-            ":(exclude,top,literal)skills/speckit-prd-refine/SKILL.md",
-            ":(exclude,top,literal)skills/speckit-prd-validate/SKILL.md",
         ))
         self.assertEqual(clean.call_args_list,
                          [call(self.REVISION), call(self.REVISION)])

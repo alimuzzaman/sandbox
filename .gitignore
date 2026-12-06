@@ -27,6 +27,7 @@ plugins/
 
 # Venvs (CLI deps + MCP server deps)
 .cli-venv/
+/.cli-venv.lock
 mcp/wp-server/.venv/
 __pycache__/
 *.pyc

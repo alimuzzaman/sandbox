@@ -65,6 +65,49 @@ class RemoteJobTransportError(RuntimeError):
         }
 
 
+class RemoteSshTimeout(RemoteJobTransportError):
+    """An SSH control call outlived its bound; the remote may still have acted."""
+
+    code = "remote_ssh_timeout"
+    retryable = True
+
+
+class RemoteHomeTimeout(RemoteJobTransportError):
+    """The remote Sandbox home could not be resolved in time; nothing ran there."""
+
+    code = "remote_home_resolution_timeout"
+    retryable = True
+
+
+class RemoteJobAlreadyTerminal(RemoteJobTransportError):
+    """The controller answered that the job already finished: a final outcome."""
+
+    code = "already_terminal"
+    retryable = False
+
+
+class RemoteJobSourceNotGitCheckout(RemoteJobTransportError):
+    """The job source is not a git checkout; refused before any remote call."""
+
+    code = "source_not_git_checkout"
+    retryable = False
+
+
+def remote_timeout_error(exc: BaseException) -> RemoteJobTransportError | None:
+    """The typed transport error for a raw timeout raised below the transport.
+
+    The expired command line can name private paths, so it is never echoed.
+    """
+    from sandbox.core._remote import RemoteHomeResolutionTimeout
+    if isinstance(exc, RemoteHomeResolutionTimeout):
+        return RemoteHomeTimeout(str(exc))
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return RemoteSshTimeout(
+            f"a remote SSH call timed out after {int(exc.timeout or 0)} seconds; "
+            "inspect remote state before retrying")
+    return None
+
+
 class TailnetSshDenied(RemoteJobTransportError):
     """The joined remote's tailnet SSH policy refused the login; nothing ran there.
 
@@ -628,7 +671,18 @@ class RemoteJobTransport:
         )
 
     def _remote_command(self, remote: dict, argv: list[str]) -> str:
-        return shlex.join([self.remote_sb_path(remote), *argv])
+        mapped = None
+        try:
+            sb_path = self.remote_sb_path(remote)
+        except Exception as exc:
+            # Resolving the remote sb path resolves the remote home over SSH;
+            # its timeout is a typed, retryable outcome, not a traceback.
+            mapped = remote_timeout_error(exc)
+            if mapped is None:
+                raise
+        if mapped is not None:
+            raise mapped from None
+        return shlex.join([sb_path, *argv])
 
     def _run(self, remote: dict, command: str, *, timeout: int):
         """Sever arbitrary runner failures from the public transport error."""
@@ -644,8 +698,10 @@ class RemoteJobTransport:
             result = None
             if tailnet_ssh.joined(remote) and tailnet_ssh.symptom(exc) == tailnet_ssh.CHECK_REQUIRED:
                 refusal = tailnet_ssh.refusal_error(remote, tailnet_ssh.CHECK_REQUIRED)
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                refusal = remote_timeout_error(exc)
         if refusal is not None:
-            raise refusal
+            raise refusal from None
         if failed:
             raise RemoteJobTransportError("remote job transport runner failed") from None
         if getattr(result, "returncode", 0) != 0:
@@ -706,8 +762,11 @@ class RemoteJobTransport:
         # cycle in callers that only need the local transport contract.
         from sandbox.core._remote import (
             NetworkCapacityAdmissionError,
+            RemoteHomeResolutionTimeout,
             RemotePushTimeout,
+            SourceNotGitCheckout,
             remote_push_timeout_for_deadline,
+            require_git_checkout,
         )
 
         from sandbox.resources.storage_floor import StorageFloorAdmissionError
@@ -717,6 +776,19 @@ class RemoteJobTransport:
         timed_out = False
         timeout_seconds = None
         decision = None
+        source_refusal = None
+        home_timeout = None
+        if getattr(self.deploy, "requires_git_checkout", False) is True:
+            # Check the source locally before the deploy's first remote call
+            # (admission probe, deploy-repo creation): a non-git directory is
+            # a definite refusal, not a transport failure.
+            try:
+                require_git_checkout(project_root)
+            except SourceNotGitCheckout as exc:
+                source_refusal = exc
+        if source_refusal is not None:
+            raise RemoteJobSourceNotGitCheckout(
+                str(source_refusal), detail=source_refusal.detail()) from None
         deploy_kwargs = {}
         if deployment_timeout is not None and self._deploy_accepts_push_timeout:
             deploy_kwargs["push_timeout"] = remote_push_timeout_for_deadline(
@@ -739,6 +811,15 @@ class RemoteJobTransport:
         except RemotePushTimeout as exc:
             timed_out = True
             timeout_seconds = exc.timeout_seconds
+        except RemoteHomeResolutionTimeout as exc:
+            home_timeout = remote_timeout_error(exc)
+        except SourceNotGitCheckout as exc:
+            source_refusal = exc
+        if home_timeout is not None:
+            raise home_timeout from None
+        if source_refusal is not None:
+            raise RemoteJobSourceNotGitCheckout(
+                str(source_refusal), detail=source_refusal.detail()) from None
         if timed_out:
             # Raise after leaving the handler so the private subprocess
             # exception is not retained as the public exception context.
@@ -1302,7 +1383,16 @@ class RemoteJobTransport:
     def cancel(self, remote_name: str, job_id: str, *, force: bool = False) -> dict:
         args = ["job-cancel", job_id]
         if force: args.append("--force")
-        return self.control(remote_name, args)
+        terminal = None
+        try:
+            return self.control(remote_name, args)
+        except RemoteJobTransportError as exc:
+            # The remote answered with its typed refusal for a finished job;
+            # keep that outcome instead of a generic transport failure.
+            if exc.remote_code != "already_terminal":
+                raise
+            terminal = RemoteJobAlreadyTerminal("job already finished; nothing to cancel")
+        raise terminal
 
     def metrics(self, remote_name: str, job_id: str, *, limit: int = 500) -> dict:
         return self.control(remote_name, ["job-metrics", job_id, "--limit", str(limit)])

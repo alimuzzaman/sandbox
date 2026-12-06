@@ -71,12 +71,48 @@ def bootstrap_cli_dependencies() -> bool:
     if not _is_cli_process():
         return False
     cli_py = CLI_VENV / "bin" / "python"
-    if not cli_py.exists():
-        _create_cli_venv()
-    _ensure_cli_requirements(cli_py)
+    with _cli_venv_lock():
+        # Decide under the lock: a concurrent first call may have created the
+        # venv, or be halfway through creating it, since this process looked.
+        if not cli_py.exists():
+            _create_cli_venv()
+        _ensure_cli_requirements(cli_py)
+        if not cli_py.exists():
+            die("CLI venv interpreter is missing after bootstrap; remove .cli-venv/ and retry")
+    # The lock descriptor is closed before exec, so the replayed process and
+    # any waiting invocation never wait on this one.
     if Path(sys.prefix).resolve() != CLI_VENV.resolve():
         os.execv(str(cli_py), [str(cli_py), str(ENTRY), *sys.argv[1:]])
     return True
+
+
+@contextmanager
+def _cli_venv_lock():
+    """Hold the exclusive bootstrap lock for ``.cli-venv``.
+
+    Concurrent first ``sb`` calls otherwise race: one removes a venv another
+    is still creating, ``venv`` fails on an existing path, or two ``pip``
+    runs write the same site-packages. The lock is a sibling file so that
+    recreating the venv directory never replaces the locked inode.
+    """
+    import fcntl
+    lock_path = CLI_VENV.with_name(CLI_VENV.name + ".lock")
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
+                     | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    except OSError:
+        die("CLI venv bootstrap lock could not be opened; check that the "
+            "checkout directory is writable and retry")
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # stderr: a --json caller's stdout must stay one envelope.
+            print("• Another sb is preparing .cli-venv/; waiting…", file=sys.stderr)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _create_cli_venv() -> None:
@@ -130,7 +166,7 @@ def _ensure_cli_requirements(cli_py: Path) -> None:
         ])
     except (OSError, subprocess.CalledProcessError):
         die("CLI dependencies could not be installed from requirements-cli.txt")
-    temporary = stamp.with_name(stamp.name + ".tmp")
+    temporary = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
     temporary.write_text(digest + "\n", encoding="ascii")
     os.replace(temporary, stamp)
 

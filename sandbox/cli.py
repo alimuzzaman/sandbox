@@ -1686,6 +1686,12 @@ Per-project (each plugin carries its own sandbox.config.json):
     raw_argv = _consume_strict_runtime(normalized_argv)
     from sandbox.remote_runtime.verdict import strict_requested
     forwarded_argv = _forwarded_cli_argv(normalized_argv, strict=strict_requested())
+    from sandbox import cli_help
+    concise_help = cli_help.leaf_help(p, raw_argv)
+    if concise_help is not None:
+        sys.stdout.write(concise_help)
+        sys.exit(0)
+    raw_argv = cli_help.expand_help_all(raw_argv)
     head_argv, host_exec_argv = raw_argv, None
     if "host" in raw_argv and "--" in raw_argv:
         from sandbox.hosting.host_exec import split_passthrough

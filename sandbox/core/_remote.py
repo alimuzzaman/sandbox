@@ -122,6 +122,59 @@ class RemoteHomeResolutionTimeout(RuntimeError):
         )
 
 
+class SourceNotGitCheckout(RuntimeError):
+    """A remote deploy source that is not a git checkout with a commit.
+
+    Raised before any remote call when the caller checks first, so nothing was
+    transferred. A ``RuntimeError`` so older callers that match on the plain
+    message keep working.
+    """
+
+    error_code = "source_not_git_checkout"
+    hint = ("run `git init` and commit in that directory, pass --project-dir "
+            "for a git checkout, or use --local")
+
+    def __init__(self, project_dir) -> None:
+        self.project_dir = str(project_dir)
+        super().__init__(
+            f"{self.project_dir} is not a git checkout with a commit -- remote "
+            "deploys push committed source; run `git init` and commit, or use --local"
+        )
+
+    def detail(self) -> dict:
+        return {"project_dir": self.project_dir, "hint": self.hint,
+                "bytes_transferred": 0}
+
+    def payload(self, *, remote: str | None = None,
+                operation: str = "job-start") -> dict:
+        """The CLI ``--json`` refusal envelope: definite, nothing staged."""
+        return {
+            "ok": False, "status": "refused", "code": self.error_code,
+            "retryable": False, "operation": operation, "acceptance": None,
+            "target": {"kind": "remote", "remote": remote},
+            "error": str(self), **self.detail(),
+        }
+
+
+def require_git_checkout(project_dir) -> None:
+    """Raise ``SourceNotGitCheckout`` naming ``project_dir`` exactly as given.
+
+    A missing directory is left to the caller (deploy keeps its admission-first
+    order for it). Git may answer from an enclosing checkout; that is the
+    checkout a deploy of this directory would push.
+    """
+    path = Path(project_dir).expanduser()
+    if not path.is_dir():
+        return
+    res = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        cwd=str(path), env=git_environment(), capture_output=True, text=True,
+        check=False,
+    )
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        raise SourceNotGitCheckout(project_dir)
+
+
 class RemoteBranchDiverged(RuntimeError):
     """Safe, actionable failure when the managed remote branch moved ahead.
 
@@ -2339,6 +2392,12 @@ def _set_remote_instance_url_legacy(remote: dict, target_path: str,
         )
 
 
+# Transports check the source with require_git_checkout before calling a
+# deploy that carries this marker, so a non-git source fails before any
+# remote admission probe or deploy-repo creation.
+deploy_exact_working_tree.requires_git_checkout = True
+
+
 def current_branch(project_root, *, allow_detached: bool = False) -> str | None:
     """The local project's current git branch name. Raises on a detached
     HEAD -- deploy needs a named branch to push to."""
@@ -2348,10 +2407,7 @@ def current_branch(project_root, *, allow_detached: bool = False) -> str | None:
     )
     branch = (res.stdout or "").strip()
     if res.returncode != 0 or not branch:
-        raise RuntimeError(
-            f"{project_root} is not a git checkout with a commit -- remote "
-            "deploys push committed source; run `git init` and commit, or use --local"
-        )
+        raise SourceNotGitCheckout(project_root)
     if branch == "HEAD":
         if allow_detached:
             return None

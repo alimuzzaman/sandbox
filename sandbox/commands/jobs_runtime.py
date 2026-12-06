@@ -9,6 +9,8 @@ import json
 import os
 import shutil
 import re
+import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import replace
@@ -66,6 +68,35 @@ def _remote_job_transport_failure(exc, args, operation: str) -> None:
         f"{payload['error']} ({payload['code']}). "
         "No remote job receipt was established; inspect remote state before retrying."
     )
+
+
+def _refuse_non_git_source(args) -> None:
+    """Refuse a remote job whose ``--project-dir`` is not a git checkout.
+
+    Runs before target resolution and any remote call, and names the
+    directory exactly as supplied: project resolution can widen a non-git
+    directory to an unrelated ancestor such as the home directory.
+    """
+    from sandbox.core._remote import SourceNotGitCheckout, require_git_checkout
+    supplied = os.path.abspath(os.path.expanduser(getattr(args, "project_dir", None) or "."))
+    try:
+        require_git_checkout(supplied)
+        return
+    except SourceNotGitCheckout as exc:
+        refusal = exc
+    if getattr(args, "json", False):
+        _emit_json_line(refusal.payload(remote=getattr(args, "remote", None)))
+        raise SystemExit(1)
+    _die(f"{refusal.error_code}: {refusal}")
+
+
+def _remote_timeout_failure(exc, args, operation: str) -> None:
+    """Render a raw remote timeout as the typed transport envelope, or re-raise."""
+    from sandbox.transports.remote_jobs import remote_timeout_error
+    mapped = remote_timeout_error(exc)
+    if mapped is None:
+        raise exc
+    _remote_job_transport_failure(mapped, args, operation)
 
 
 def _local_job_not_found(job_id: str) -> dict:
@@ -484,6 +515,8 @@ def cmd_job_start(_cfg, args) -> None:
         command = list(fixed_argv(command))
     elif getattr(args, 'kind', None) == 'server-cli':
         _die('server_cli_capability_unavailable: use the fixed server CLI contract')
+    if getattr(args, "remote", None) and not getattr(args, "local", False):
+        _refuse_non_git_source(args)
     dependencies = durable_job_dependencies()
     try:
         target = dependencies["target_service"].resolve(TargetRequest(
@@ -548,13 +581,18 @@ def cmd_job_start(_cfg, args) -> None:
             args, "materialization_source_root", None),
     )
     if target.kind == "remote":
+        if not getattr(args, "remote", None):
+            _refuse_non_git_source(args)
         from sandbox.core import _remote
         from sandbox.transports.remote_jobs import RemoteJobTransport
         from sandbox.readiness.gate import require_ready
         transport = RemoteJobTransport(deploy=_remote.deploy_exact_working_tree,
             ssh_run=_remote.ssh_run, remote_lookup=_remote.get_remote,
             remote_sb_path=_remote.remote_sb_path, readiness=require_ready)
-        accepted = transport.submit(submission)
+        try:
+            accepted = transport.submit(submission)
+        except (_remote.RemoteHomeResolutionTimeout, subprocess.TimeoutExpired) as exc:
+            _remote_timeout_failure(exc, args, "exec")
         read_state = lambda job_id: transport.status(target.remote_name, job_id)
         interval = 2.0
     else:
@@ -645,7 +683,8 @@ def cmd_job_status(_cfg, args) -> None:
         from sandbox.transports.remote_jobs import RemoteJobTransport
         result = RemoteJobTransport(deploy=_remote.deploy_exact_working_tree, ssh_run=_remote.ssh_run,
             remote_lookup=_remote.get_remote, remote_sb_path=_remote.remote_sb_path).status(args.remote, args.job_id)
-        if result.get("code") in {"tailnet_ssh_denied", "tailnet_ssh_check_required"}:
+        if result.get("code") in {"tailnet_ssh_denied", "tailnet_ssh_check_required",
+                                  "remote_ssh_timeout", "remote_home_resolution_timeout"}:
             # The job's state is unobservable, not unknown-but-fine: say why and fail.
             if args.json:
                 print(json.dumps(result, sort_keys=True))
@@ -872,8 +911,11 @@ def cmd_job_cancel(_cfg, args) -> None:
             result = durable_job_dependencies()["job_service"].cancel(args.job_id, force=args.force)
     except RuntimeError as exc:
         # The controller answered: the job already finished. That is a final,
-        # non-retryable outcome, not an unknown transport failure.
-        if str(exc).endswith("already_terminal"):
+        # non-retryable outcome, not an unknown transport failure. A current
+        # remote says so with its typed code; an older one only in its text.
+        if (str(exc).endswith("already_terminal")
+                or getattr(exc, "code", None) == "already_terminal"
+                or getattr(exc, "remote_code", None) == "already_terminal"):
             if args.json:
                 _emit_json_line({"ok": False, "code": "already_terminal", "job_id": args.job_id,
                                  "operation": "job-cancel", "retryable": False,

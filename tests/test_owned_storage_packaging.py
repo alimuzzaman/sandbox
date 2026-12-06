@@ -38,8 +38,8 @@ class TestOwnedStoragePackaging(unittest.TestCase):
     def test_make_release_prunes_specs_and_includes_owned_storage(self):
         make_release = (ROOT / "scripts" / "make-release.sh").read_text(encoding="utf-8")
         self.assertIn('"$STAGE/sandbox/specs"', make_release)
-        self.assertIn('"$STAGE/sandbox/.specify"', make_release)
-        self.assertIn('skills/speckit-*', make_release)
+        self.assertNotIn('speckit', make_release)
+        self.assertNotIn('.specify', make_release)
         self.assertIn('sandbox/owned_storage', make_release)
         self.assertIn('tools/owned-storage-service.py', make_release)
         self.assertIn('config/systemd/sandbox-owned-storage.service', make_release)

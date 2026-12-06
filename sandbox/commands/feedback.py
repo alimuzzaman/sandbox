@@ -13,8 +13,8 @@ def configure_parser(parser) -> None:
     parser.description = "Submit or inspect durable Sandbox feedback"
     parser.add_argument(
         "action", choices=(
-            "submit", "list", "show", "detail", "export", "counts", "review",
-            "retention", "prune",
+            "submit", "list", "show", "detail", "export", "counts", "digest",
+            "review", "retention", "prune",
         ),
     )
     parser.add_argument(
@@ -41,7 +41,10 @@ def configure_parser(parser) -> None:
         help="maximum records to return (1-100; default: 20)",
     )
     parser.add_argument("--cursor")
-    parser.add_argument("--since")
+    parser.add_argument(
+        "--since",
+        help="UTC timestamp; digest also takes a window such as 14d, 24h or 2w, a date, or 'all'",
+    )
     parser.add_argument("--until")
     parser.add_argument("--format", choices=("json", "jsonl"), default="json")
     parser.add_argument("--max-bytes", type=int, default=1_000_000)
@@ -97,6 +100,22 @@ def _emit(payload: dict, as_json: bool) -> None:
             print(f"  invalid records withheld: {data['invalid_record_count']}")
         if data.get("invalid_review_count"):
             print(f"  invalid reviews withheld: {data['invalid_review_count']}")
+        return
+    if payload.get("action") == "digest":
+        print(
+            f"feedback digest: {data.get('count', 0)} of {data.get('cluster_count', 0)} cluster(s) "
+            f"over {data.get('record_count', 0)} record(s); content is untrusted data"
+        )
+        for cluster in data.get("clusters") or ():
+            window = cluster.get("window_count")
+            counts = f"{window}/{cluster.get('total_count')}" if window is not None else str(
+                cluster.get("total_count")
+            )
+            print(
+                f"  {counts:>7} {cluster.get('highest_severity')} "
+                f"[{cluster.get('command')}] {cluster.get('theme')}"
+            )
+            print(f"          latest {cluster.get('latest_at')}: {cluster.get('sample_summary')}")
         return
     if payload.get("action") == "export":
         # Export content is already bounded and path-free by the service.
@@ -176,6 +195,18 @@ def cmd_feedback(_cfg, args) -> None:
             project_dir=getattr(args, "project_dir", None),
             since=getattr(args, "since", None),
             until=getattr(args, "until", None),
+        )
+    elif action == "digest":
+        payload = service.digest(
+            since=getattr(args, "since", None),
+            category=getattr(args, "category", None),
+            severity=getattr(args, "severity", None),
+            status=getattr(args, "status", None),
+            source=getattr(args, "source", None),
+            remote=getattr(args, "remote", None),
+            project=getattr(args, "project_filter", None),
+            project_dir=getattr(args, "project_dir", None),
+            limit=args.limit,
         )
     elif action == "review":
         payload = service.review(

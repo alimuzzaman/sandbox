@@ -56,11 +56,8 @@ rm -rf \
   "$STAGE/sandbox/skills/sandbox-release" \
   "$STAGE/sandbox/deploy" \
   "$STAGE/sandbox/docs" \
-  "$STAGE/sandbox/.specify" \
   "$STAGE/sandbox/specs" \
   "$STAGE/sandbox/.github" 2>/dev/null || true
-# spec-kit dev tooling never ships (FR-009): the speckit-* skills + .specify/.
-rm -rf "$STAGE"/sandbox/skills/speckit-* 2>/dev/null || true
 
 # Sanity: the built web bundle MUST be present (it's what `./sb web` serves).
 if [ ! -f "$STAGE/sandbox/config/sandbox-web.js" ]; then
@@ -80,9 +77,9 @@ if [ ! -d "$STAGE/sandbox/sandbox/owned_storage" ] || \
   exit 1
 fi
 
-# Sanity: specs and .specify MUST remain pruned
-if [ -d "$STAGE/sandbox/specs" ] || [ -d "$STAGE/sandbox/.specify" ]; then
-  echo "✗ specs or .specify leaked into the release archive" >&2
+# Sanity: the frozen specs/ archive MUST remain pruned
+if [ -d "$STAGE/sandbox/specs" ]; then
+  echo "✗ specs leaked into the release archive" >&2
   exit 1
 fi
 

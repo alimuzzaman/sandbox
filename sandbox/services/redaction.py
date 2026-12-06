@@ -79,9 +79,9 @@ _SENSITIVE_FLAG = re.compile(
 )
 _PENDING_CREDENTIAL_CONTEXT = re.compile(
     rb"(?i)(?:(?<![A-Za-z0-9])(?:"
-    rb"authorization[ \t]*:[ \t]*(?:(?:bearer|basic)[ \t]+)?[^\r\n,;&\]\[}{]*|"
-    rb"bearer[ \t]+[^\r\n,;&\]\[}{]*)|" + _NAME.encode() +
-    rb"(?:[ \t]*[=:][ \t]*(?:(?:bearer|basic)[ \t]+)?[^\r\n,;&\]\[}{]*)?"
+    rb"authorization[ \t\r\n]*:[ \t\r\n]*(?:(?:bearer|basic)[ \t\r\n]+)?[^\r\n,;&\]\[}{]*|"
+    rb"bearer[ \t\r\n]+[^\r\n,;&\]\[}{]*)|" + _NAME.encode() +
+    rb"(?:[ \t\r\n]*[=:][ \t\r\n]*(?:(?:bearer|basic)[ \t\r\n]+)?[^\r\n,;&\]\[}{]*)?"
     rb")[ \t]*\Z"
 )
 # No byte of a pending credential context is one of these, so the context
@@ -106,6 +106,12 @@ _AWAITING_CREDENTIAL_VALUE = re.compile(
 _AWAITING_SCHEME_PREFIX = re.compile(
     rb"(?i)(?:(?<![A-Za-z0-9])authorization[ \t\r\n]*:|" + _NAME.encode() + rb"[ \t\r\n]*[=:])"
     rb"[ \t\r\n]*(?P<scheme>b|be|bea|bear|beare|bearer|ba|bas|basi|basic)\Z"
+)
+# A sensitive credential name at the very end of a chunk, possibly followed by
+# a newline: the next chunk may begin with ``=`` or ``:`` (``_ASSIGNMENT`` uses
+# ``\s*[=:]``). Withhold only the trailing name until the next byte arrives.
+_PENDING_CREDENTIAL_NAME = re.compile(
+    rb"(?i)(?:(?<![A-Za-z0-9])authorization|" + _NAME.encode() + rb")[ \t\r\n]*\Z"
 )
 # Whitespace and stripped control bytes before an awaited value (matches
 # ``\s*`` / ``\s+`` in ``_ASSIGNMENT``, ``_AUTH_HEADER``, and ``_BEARER``).
@@ -535,15 +541,38 @@ class StreamingRedactor:
         context_start = max(text.rfind(item) for item in _CONTEXT_BREAKS) + 1
         awaiting_end = len(text.rstrip(b" \t\r\n"))
         awaiting_start = max(text.rfind(item, 0, awaiting_end) for item in _CONTEXT_BREAKS) + 1
-        if (awaiting_start > 0
-                and text[awaiting_start:awaiting_end].strip(b" \t\r\n").lower()
-                in (b"=", b":", b"bearer", b"basic")):
+        span_end = awaiting_end
+        # If the current line holds only a single incomplete value token (no
+        # horizontal whitespace after it), step back one line so a preceding
+        # ``Bearer\n`` or ``password\n=\nBasic\n`` stays attached until complete.
+        tail_seg = text[awaiting_start:span_end].strip(b" \t\r\n")
+        if (awaiting_start > 0 and tail_seg
+                and b" " not in tail_seg and b"\t" not in tail_seg
+                and text[awaiting_end:] == b""):
             prev_end = len(text[:awaiting_start].rstrip(b" \t\r\n"))
-            awaiting_start = max(text.rfind(item, 0, prev_end) for item in _CONTEXT_BREAKS) + 1
+            prev_start = max(text.rfind(item, 0, prev_end) for item in _CONTEXT_BREAKS) + 1
+            prev_seg = text[prev_start:prev_end].strip(b" \t\r\n").lower()
+            if (prev_seg.endswith((b"=", b":", b"bearer", b"basic"))
+                    or prev_seg in (b"=", b":", b"bearer", b"basic")):
+                span_end = prev_end
+                awaiting_start = prev_start
+        for _ in range(3):
+            if awaiting_start <= 0:
+                break
+            segment = text[awaiting_start:span_end].strip(b" \t\r\n").lower()
+            if not (segment in (b"=", b":", b"bearer", b"basic")
+                    or segment.startswith((b"=", b":"))
+                    or (segment.isalpha() and (b"bearer".startswith(segment)
+                                               or b"basic".startswith(segment)))):
+                break
+            span_end = len(text[:awaiting_start].rstrip(b" \t\r\n"))
+            awaiting_start = max(text.rfind(item, 0, span_end) for item in _CONTEXT_BREAKS) + 1
         open_quote = _PENDING_OPEN_QUOTED_ASSIGNMENT.search(text)
         for context in (
-            _PENDING_CREDENTIAL_CONTEXT.search(text, context_start),
+            _PENDING_CREDENTIAL_CONTEXT.search(text, min(context_start, awaiting_start)),
             _AWAITING_CREDENTIAL_VALUE.search(text, awaiting_start),
+            _AWAITING_SCHEME_PREFIX.search(text, awaiting_start),
+            _PENDING_CREDENTIAL_NAME.search(text, awaiting_start),
             open_quote,
             _PENDING_PRIVATE_KEY.search(text),
         ):

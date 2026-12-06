@@ -527,7 +527,11 @@ class ArgvCredentialHints(unittest.TestCase):
             b"log line\nAuthorization: Bearer\n",
             b"log line\nAuthorization: Bearer\r\n",
             b"log line\nAuthorization:\nBearer\r\n",
+            b"log line\nAuthorization\n:\nBearer\r\n",
             b"log line\npassword = Basic\r\n",
+            b"log line\npassword\n=\nBasic\n",
+            b"log line\npassword\n= Basic\r\n",
+            b"log line\npassword\n\n=\n\nBearer\n",
             b"log line\npassword =\n",
         )
         for head in heads:
@@ -536,6 +540,13 @@ class ArgvCredentialHints(unittest.TestCase):
                 rendered = _stream(head + tail, (len(head),))
                 self.assertNotIn(secret.encode(), rendered)
                 self.assertEqual(rendered.decode(), redact_text((head + tail).decode()))
+        # Also verify split inside Basic/Bearer after multiline assignment.
+        raw = f"log line\npassword\n=\nBasic\n{secret} after\n".encode()
+        for cut in range(len(b"log line\n"), raw.index(secret.encode()) + 2):
+            with self.subTest(cut=cut):
+                rendered = _stream(raw, (cut,))
+                self.assertNotIn(secret.encode(), rendered)
+                self.assertEqual(rendered.decode(), redact_text(raw.decode()))
 
 
 if __name__ == "__main__":

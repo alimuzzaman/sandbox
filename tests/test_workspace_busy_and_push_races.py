@@ -1,0 +1,343 @@
+"""Busy-workspace causes and push ref-lock races (plan task 2.4)."""
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sandbox.application import workspace_service
+from sandbox.application.workspace_service import WorkspaceService
+from sandbox.core import _remote
+from sandbox.transports import remote_jobs
+from sandbox.transports.remote_jobs import (
+    RemoteJobTransport, RemoteJobTransportError, RemoteJobWorkspaceBusy,
+)
+from sandbox.workspaces import content
+from sandbox.workspaces.checkout import (
+    WorkspaceMaterializationError, materialization_lock_name, materialize,
+    plan_materialization,
+)
+from sandbox.workspaces.content import CheckoutAdmissionError, checkout_guard
+from sandbox.workspaces.repository import WorkspaceIndexError
+
+SHA = "a" * 40
+LOCK_STDERR = ("remote: error: cannot lock ref 'refs/heads/master': Unable to create "
+               "'/srv/deploy/refs/heads/master.lock': File exists.\n"
+               " ! [remote rejected] HEAD -> master (failed to update ref)\n")
+
+
+def _done(stdout="", stderr="", code=0):
+    return SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
+
+
+class PushRefLockTests(unittest.TestCase):
+    def setUp(self):
+        for name, value in (("git_ssh_url", "ssh://fixture/deploy"),
+                            ("git_ssh_command", "ssh"),
+                            ("_ensure_ssh_control_dir", None)):
+            patcher = patch.object(_remote, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def push(self, branch="master", **kwargs):
+        return _remote.push_commits({}, "/fixture", "/srv/deploy", branch,
+                                    resolved_sha=SHA, push_timeout=60, **kwargs)
+
+    def test_three_parallel_pushes_of_one_commit_all_succeed(self):
+        ref_lock = threading.Lock()
+        calls, lock_failures = [], []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv[-1])
+            if not ref_lock.acquire(blocking=False):
+                lock_failures.append(argv[-1])
+                return _done(stderr=LOCK_STDERR, code=1)
+            try:
+                threading.Event().wait(0.05)  # receive-pack holds the ref lock
+            finally:
+                ref_lock.release()
+            return _done(stderr="Everything up-to-date\n")
+
+        results, errors = [], []
+        barrier = threading.Barrier(3)
+
+        def worker():
+            barrier.wait()
+            try:
+                results.append(self.push())
+            except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+                errors.append(exc)
+
+        with patch.object(_remote.subprocess, "run", side_effect=fake_run):
+            threads = [threading.Thread(target=worker) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [SHA] * 3)
+        # Contention happened and every racer recovered on the same branch.
+        self.assertTrue(lock_failures)
+        self.assertEqual(set(calls), {f"{SHA}:refs/heads/master"})
+
+    def test_non_lock_failure_is_not_retried(self):
+        denied = _done(stderr="git@fixture: Permission denied (publickey).\n"
+                              "fatal: Could not read from remote repository.\n", code=128)
+        with patch.object(_remote.subprocess, "run", return_value=denied) as run, \
+                patch.object(_remote.time, "sleep") as sleep:
+            with self.assertRaises(RuntimeError) as raised:
+                self.push()
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+        self.assertIn("git push to remote failed", str(raised.exception))
+
+    def test_non_fast_forward_still_raises_diverged_without_retry(self):
+        rejected = _done(stderr=" ! [rejected] master -> master (non-fast-forward)\n", code=1)
+        with patch.object(_remote.subprocess, "run", return_value=rejected) as run:
+            with self.assertRaises(_remote.RemoteBranchDiverged):
+                self.push()
+        self.assertEqual(run.call_count, 1)
+
+    def test_persistent_branch_lock_falls_back_to_immutable_sha_ref(self):
+        def fake_run(argv, **kwargs):
+            if argv[-1].endswith(":refs/heads/master"):
+                return _done(stderr=LOCK_STDERR, code=1)
+            return _done()
+
+        with patch.object(_remote.subprocess, "run", side_effect=fake_run) as run, \
+                patch.object(_remote.time, "sleep"):
+            self.assertEqual(self.push(allow_detached=True), SHA)
+        specs = [call.args[0][-1] for call in run.call_args_list]
+        self.assertEqual(specs[:-1], [f"{SHA}:refs/heads/master"] * _remote._PUSH_REF_LOCK_ATTEMPTS)
+        self.assertEqual(specs[-1], f"{SHA}:refs/heads/sandbox-source-{SHA}")
+
+    def test_persistent_lock_without_detached_permission_fails_bounded(self):
+        with patch.object(_remote.subprocess, "run",
+                          return_value=_done(stderr=LOCK_STDERR, code=1)) as run, \
+                patch.object(_remote.time, "sleep"):
+            with self.assertRaises(RuntimeError) as raised:
+                self.push()
+        self.assertEqual(run.call_count, _remote._PUSH_REF_LOCK_ATTEMPTS)
+        self.assertNotIsInstance(raised.exception, _remote.RemoteBranchDiverged)
+
+    def test_immutable_ref_race_retries_on_reference_already_exists(self):
+        outcomes = iter([
+            _done(stderr="error: cannot lock ref 'refs/heads/sandbox-source-x': "
+                         "reference already exists\n", code=1),
+            _done(stderr="Everything up-to-date\n"),
+        ])
+        with patch.object(_remote.subprocess, "run", side_effect=lambda *a, **k: next(outcomes)) as run, \
+                patch.object(_remote.time, "sleep"):
+            self.assertEqual(self.push(branch=None, allow_detached=True), SHA)
+        self.assertEqual(run.call_count, 2)
+
+
+class CheckoutBusyCauseTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.source = self.root / "deployed"
+        self.source.mkdir()
+        (self.source / "version.txt").write_text("A")
+        self.workspace = self.root / "deployed-workspace"
+
+    def plan(self):
+        return plan_materialization(self.source, self.workspace, workspace_label="shared")
+
+    def refusal(self, *, rows=()):
+        with patch.object(content, "active_checkout_rows", return_value=list(rows)):
+            with self.assertRaises(WorkspaceMaterializationError) as raised:
+                materialize(self.plan())
+        self.assertEqual(raised.exception.code, "workspace_materialization_busy")
+        return raised.exception.detail
+
+    def test_held_admission_guard_reports_checkout_guard_held(self):
+        held, release = threading.Event(), threading.Event()
+
+        def holder():
+            with checkout_guard(self.workspace):
+                held.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=holder)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(5))
+        self.assertEqual(self.refusal(), {"busy_cause": "checkout_guard_held"})
+
+    def test_admitted_job_reports_its_registry_job_id(self):
+        row = {"job_id": "job-20261206-abc", "request_id": "other", "project_identity": "p",
+               "source_identity": "s", "submission_json": json.dumps({"source": {}})}
+        self.assertEqual(self.refusal(rows=[row]), {
+            "busy_cause": "active_job_owns_workspace", "holder_job_id": "job-20261206-abc"})
+
+    def test_admitted_job_without_a_valid_id_names_no_holder(self):
+        row = {"job_id": "../not an id", "request_id": "other", "project_identity": "p",
+               "source_identity": "s", "submission_json": "{}"}
+        self.assertEqual(self.refusal(rows=[row]), {"busy_cause": "active_job_owns_workspace"})
+
+    def test_held_materialization_lock_reports_materialization_lock_held(self):
+        (self.root / materialization_lock_name(self.source)).mkdir()
+        self.assertEqual(self.refusal(), {"busy_cause": "materialization_lock_held"})
+
+
+class RestoreBusyCauseTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        original = self.root / "original"
+        original.mkdir()
+        (original / "file.txt").write_text("x")
+        self.artifact = self.root / "artifact.tar.gz"
+        self.digest, self.size = workspace_service._archive_checkout(original, self.artifact)
+        self.checkout = self.root / "checkout"
+
+    def restore(self, publication):
+        with patch.object(content, "managed_checkout_publication", publication):
+            with self.assertRaises(WorkspaceIndexError) as raised:
+                workspace_service._restore_checkout(
+                    self.artifact, self.digest, self.size, self.checkout)
+        self.assertEqual(raised.exception.code, "workspace_materialization_busy")
+        return raised.exception.details
+
+    def test_checkout_appearing_during_publication_is_a_restore_race(self):
+        @contextmanager
+        def racing(root):
+            Path(root).mkdir()
+            yield
+
+        self.assertEqual(self.restore(racing), {"busy_cause": "restore_publication_race"})
+
+    def test_host_cleanup_guard_is_checkout_guard_held(self):
+        @contextmanager
+        def guarded(root):
+            raise CheckoutAdmissionError("checkout_admission_busy")
+            yield  # pragma: no cover
+
+        self.assertEqual(self.restore(guarded), {"busy_cause": "checkout_guard_held"})
+
+    def test_ci_restore_over_admitted_job_names_the_holder(self):
+        deploy = self.root / "deploy-src"
+        deploy.mkdir()
+        service = WorkspaceService(target_service=None, deployment_root=deploy)
+        submission = SimpleNamespace(kind="ci", materialization_source_root=str(deploy / "src"),
+                                     project_root=str(deploy / "src-ci"))
+        rows = [{"job_id": "job-holder-1"}]
+        with patch.object(content, "active_checkout_rows", return_value=rows):
+            with self.assertRaises(WorkspaceIndexError) as raised:
+                service._materialize_ci_checkout(submission, restore_authority={})
+        self.assertEqual(raised.exception.code, "workspace_materialization_busy")
+        self.assertEqual(raised.exception.details, {
+            "busy_cause": "active_job_owns_workspace", "holder_job_id": "job-holder-1"})
+
+
+def _busy_stdout(cause=None, holder=None):
+    detail = {}
+    if cause is not None:
+        detail["busy_cause"] = cause
+    if holder is not None:
+        detail["holder_job_id"] = holder
+    return json.dumps({"ok": False, "code": "workspace_materialization_busy",
+                       "error": "busy", **({"detail": detail} if detail else {})})
+
+
+class TransportWorkspaceBusyTests(unittest.TestCase):
+    def transport(self, outcomes, *, wait=30.0):
+        transport = RemoteJobTransport(
+            deploy=lambda *a, **k: {}, remote_lookup=lambda name: {},
+            ssh_run=lambda *a, **k: _done(), remote_sb_path=lambda record: "/fixed/sb")
+        transport.workspace_busy_wait_seconds = wait
+        results = iter(outcomes)
+        self.calls = 0
+
+        def run(remote, text, **kwargs):
+            self.calls += 1
+            return next(results)
+
+        transport._run = run
+        return transport
+
+    def prepare(self, transport):
+        return transport._prepare_workspace_waiting({}, "/srv/deploy/src", "shared")
+
+    def test_each_cause_is_a_typed_non_transport_refusal(self):
+        for cause in ("checkout_guard_held", "active_job_owns_workspace",
+                      "materialization_lock_held", "restore_publication_race"):
+            with self.subTest(cause=cause):
+                holder = "job-77" if cause == "active_job_owns_workspace" else None
+                transport = self.transport([_done(_busy_stdout(cause, holder), code=1)], wait=0)
+                with self.assertRaises(RemoteJobWorkspaceBusy) as raised:
+                    self.prepare(transport)
+                error = raised.exception
+                self.assertEqual(error.busy_cause, cause)
+                self.assertEqual(error.holder_job_id, holder)
+                payload = error.to_payload(remote="box", operation="exec")
+                self.assertEqual(payload["code"], "workspace_busy")
+                self.assertNotEqual(payload["code"], RemoteJobTransportError.code)
+                self.assertTrue(payload["retryable"])
+                self.assertEqual(payload["detail"]["busy_cause"], cause)
+                if holder:
+                    self.assertEqual(payload["detail"]["holder_job_id"], holder)
+                else:
+                    self.assertNotIn("holder_job_id", payload["detail"])
+
+    def test_transient_lock_conflict_is_waited_out_within_the_bound(self):
+        transport = self.transport([
+            _done(_busy_stdout("materialization_lock_held"), code=1),
+            _done(_busy_stdout("checkout_guard_held"), code=1),
+            _done("{}"),
+        ])
+        with patch.object(remote_jobs.time, "sleep") as sleep:
+            self.assertEqual(self.prepare(transport),
+                             "/srv/deploy/src-workspace-" + remote_jobs.hashlib.sha256(
+                                 b"shared").hexdigest()[:14])
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_active_job_owner_is_never_waited_on(self):
+        transport = self.transport([_done(_busy_stdout("active_job_owns_workspace", "job-9"), code=1)])
+        with patch.object(remote_jobs.time, "sleep") as sleep:
+            with self.assertRaises(RemoteJobWorkspaceBusy) as raised:
+                self.prepare(transport)
+        self.assertEqual(self.calls, 1)
+        sleep.assert_not_called()
+        self.assertEqual(raised.exception.holder_job_id, "job-9")
+
+    def test_bare_busy_code_from_an_older_runtime_is_not_waited_on(self):
+        transport = self.transport([_done(_busy_stdout(), code=1)])
+        with patch.object(remote_jobs.time, "sleep") as sleep:
+            with self.assertRaises(RemoteJobWorkspaceBusy) as raised:
+                self.prepare(transport)
+        self.assertEqual(self.calls, 1)
+        sleep.assert_not_called()
+        self.assertIsNone(raised.exception.busy_cause)
+
+    def test_unknown_cause_and_malformed_holder_are_dropped(self):
+        transport = self.transport([_done(_busy_stdout("made_up", "bad id!"), code=1)])
+        with self.assertRaises(RemoteJobWorkspaceBusy) as raised:
+            self.prepare(transport)
+        self.assertIsNone(raised.exception.busy_cause)
+        self.assertIsNone(raised.exception.holder_job_id)
+        self.assertEqual(raised.exception.detail, {"code": "workspace_materialization_busy"})
+
+    def test_transient_wait_stops_at_its_bound(self):
+        busy = _done(_busy_stdout("materialization_lock_held"), code=1)
+        transport = self.transport([busy] * 50, wait=0.3)
+        clock = iter(range(0, 1000))
+        with patch.object(remote_jobs.time, "monotonic", side_effect=lambda: next(clock) * 0.1), \
+                patch.object(remote_jobs.time, "sleep"):
+            with self.assertRaises(RemoteJobWorkspaceBusy):
+                self.prepare(transport)
+        self.assertLess(self.calls, 50)
+
+
+if __name__ == "__main__":
+    unittest.main()

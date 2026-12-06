@@ -91,11 +91,17 @@ def _read(descriptor, length, budget, *, offset=0):
     _require(0 <= length <= WAL_BYTES)
     result = bytearray(length)
     budget.check()
-    for start in range(0, length, READ_BYTES):
+    start = 0
+    while start < length:
         budget.check()
-        chunk = os.pread(descriptor, min(READ_BYTES, length - start), offset + start)
-        _require(len(chunk) == min(READ_BYTES, length - start))
+        try:
+            chunk = os.pread(descriptor, min(READ_BYTES, length - start), offset + start)
+        except InterruptedError:
+            continue
+        # POSIX may return fewer bytes than asked; only end of file is a refusal.
+        _require(0 < len(chunk) <= length - start)
         result[start:start + len(chunk)] = chunk
+        start += len(chunk)
         budget.check()
     return result
 
@@ -104,7 +110,7 @@ def _compare(descriptor, expected, budget):
     for start in range(0, len(expected), READ_BYTES):
         budget.check()
         end = min(start + READ_BYTES, len(expected))
-        _require(os.pread(descriptor, end - start, start) == expected[start:end])
+        _require(_read(descriptor, end - start, budget, offset=start) == expected[start:end])
         budget.check()
 
 
@@ -317,9 +323,13 @@ def _owner_pages(path, budget):
         pages = _Pages(descriptors[''], header, database_size, wal, head, budget)
         yield pages
         stable()
+        # Page 1 may have come from the WAL; the base header still chose the
+        # page size and format, so it must not have changed either.
+        _require(_read(descriptors[''], 100, budget) == header)
         for number, data in pages.fetched.items():
             budget.check()
-            _require(os.pread(descriptors[''], len(data), (number - 1) * pages.page_size) == data)
+            _require(_read(descriptors[''], len(data), budget,
+                           offset=(number - 1) * pages.page_size) == data)
         if wal_size:
             _compare(descriptors['-wal'], memoryview(wal)[:prefix], budget)
         stable()
@@ -358,6 +368,8 @@ def _node(pages, number):
     cells = [int.from_bytes(data[pointers + 2 * index:pointers + 2 * index + 2], 'big')
              for index in range(count)]
     _require(all(pointers + 2 * count <= cell < pages.usable for cell in cells))
+    # Interior cells start with a 4-byte child page number.
+    _require(not interior or all(cell + 4 <= pages.usable for cell in cells))
     right = int.from_bytes(data[start + 8:start + 12], 'big') if interior else None
     return data, kind, cells, right
 
@@ -376,11 +388,14 @@ def _payload(pages, data, offset, size, index):
     _require(offset + local + 4 <= usable)
     result = bytearray(data[offset:offset + local])
     following = int.from_bytes(data[offset + local:offset + local + 4], 'big')
+    seen_overflow = set()
     while len(result) < size:
-        _require(following != 0)
+        _require(following != 0 and following not in seen_overflow)
+        seen_overflow.add(following)
         page = pages.page(following)
         result += page[4:4 + min(usable - 4, size - len(result))]
         following = int.from_bytes(page[:4], 'big')
+    _require(following == 0)
     return bytes(result)
 
 
@@ -399,6 +414,7 @@ def _record(payload):
     for kind in kinds:
         if kind in _WIDTHS:
             width = _WIDTHS[kind]
+            _require(offset + width <= len(payload))
             value = int.from_bytes(payload[offset:offset + width], 'big', signed=True)
         elif kind == 7:
             width = 8
@@ -409,6 +425,7 @@ def _record(payload):
         else:
             _require(kind >= 12)
             width = (kind - 12) // 2
+            _require(offset + width <= len(payload))
             value = bytes(payload[offset:offset + width])
             if kind % 2:
                 try:
@@ -592,3 +609,29 @@ def read_connection(path, *, budget, rows):
         if connection is not None:
             connection.close()
         raise
+
+
+def registry_wal_diagnostics(db_path):
+    """Byte sizes of the registry database and its WAL against the read cap.
+
+    Read-only: it stats the files and never opens them. A missing file
+    counts as zero bytes. wal_warning is set once the WAL passes three
+    quarters of WAL_BYTES, before a stalled checkpoint blocks admission.
+    """
+    def size(path):
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            return 0
+        return info.st_size if stat.S_ISREG(info.st_mode) else 0
+
+    database = Path(db_path).expanduser()
+    wal_bytes = size(database.with_name(database.name + '-wal'))
+    ratio = round(wal_bytes / WAL_BYTES, 4)
+    return {
+        'db_bytes': size(database),
+        'wal_bytes': wal_bytes,
+        'wal_limit_bytes': WAL_BYTES,
+        'wal_ratio': ratio,
+        'wal_warning': wal_bytes >= WAL_BYTES * 3 // 4,
+    }

@@ -792,16 +792,21 @@ def _restore_checkout(artifact: Path, expected_digest: str,
                 "workspace_materialization_unavailable",
                 "retained CI materialization artifact is invalid")
         from sandbox.workspaces.content import CheckoutAdmissionError, managed_checkout_publication
+        from sandbox.workspaces.checkout import (
+            BUSY_CHECKOUT_GUARD_HELD, BUSY_RESTORE_PUBLICATION_RACE,
+        )
 
         try:
             with managed_checkout_publication(checkout):
                 if checkout.exists() or checkout.is_symlink():
                     raise WorkspaceIndexError(
-                        "workspace_materialization_busy", "the checkout appeared before artifact publication")
+                        "workspace_materialization_busy", "the checkout appeared before artifact publication",
+                        busy_cause=BUSY_RESTORE_PUBLICATION_RACE)
                 os.rename(restored, checkout)
         except CheckoutAdmissionError as exc:
             raise WorkspaceIndexError(
-                "workspace_materialization_busy", "host cleanup holds the publication guard") from exc
+                "workspace_materialization_busy", "host cleanup holds the publication guard",
+                busy_cause=BUSY_CHECKOUT_GUARD_HELD) from exc
     except WorkspaceIndexError:
         raise
     except (OSError, tarfile.TarError) as exc:
@@ -2215,8 +2220,17 @@ class WorkspaceService:
                 "CI source and disposable checkout must be distinct siblings")
         if restore_authority is not None:
             from sandbox.workspaces.content import active_checkout_rows
-            if active_checkout_rows(checkout):
-                raise WorkspaceIndexError('workspace_materialization_busy', 'an admitted job still owns the checkout')
+            from sandbox.workspaces.checkout import (
+                BUSY_ACTIVE_JOB_OWNS_WORKSPACE, verified_holder_job_id,
+            )
+            live = active_checkout_rows(checkout)
+            if live:
+                busy = dict(busy_cause=BUSY_ACTIVE_JOB_OWNS_WORKSPACE)
+                holder = verified_holder_job_id(live)
+                if holder is not None:
+                    busy.update(holder_job_id=holder)
+                raise WorkspaceIndexError(
+                    'workspace_materialization_busy', 'an admitted job still owns the checkout', **busy)
             artifact = Path(str(restore_authority.get("artifact_locator")))
             artifact_digest = restore_authority.get("artifact_digest")
             artifact_root = self._repo().index_path.parent / "ci-materializations"

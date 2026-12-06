@@ -140,3 +140,50 @@ class DurableAdmissionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class EvidenceUnavailableCliTests(unittest.TestCase):
+    """`host apply` names the unreadable job record instead of a prepare command."""
+
+    def _apply(self, *, json_output):
+        import contextlib
+        import io
+        import sandbox.commands.hosting as hosting_cmd
+        args = SimpleNamespace(remote='remote1', json=json_output, action='apply',
+                               project_dir='/tmp/proj', environment='production', confirm=True)
+        eligibility = {'eligible': False, 'code': 'recovery_job_evidence_unavailable',
+                       'prepare_argv': ['./sb', 'host', 'prepare']}
+        out = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hosting_cmd.hosting, 'validate_manifest',
+                return_value={'project_root': '/tmp/proj', 'project': 'proj',
+                              'environment': 'production'}))
+            stack.enter_context(patch.object(hosting_cmd, '_assert_login_service_applicable'))
+            stack.enter_context(patch.object(hosting_cmd, '_submit_existing_owner_apply',
+                                             return_value=False))
+            stack.enter_context(patch.object(hosting_cmd, '_validate_apply_source',
+                                             return_value='main'))
+            stack.enter_context(patch.object(hosting_cmd, '_host_recovery_eligibility',
+                                             return_value=eligibility))
+            die = stack.enter_context(patch.object(hosting_cmd, 'die', side_effect=SystemExit(1)))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            with self.assertRaises(SystemExit):
+                hosting_cmd.cmd_host({}, args)
+        return die, out.getvalue()
+
+    def test_text_output_explains_the_unreadable_record_and_next_step(self):
+        die, _ = self._apply(json_output=False)
+        message = die.call_args[0][0]
+        self.assertTrue(message.startswith('recovery_job_evidence_unavailable; '))
+        self.assertIn('nothing was applied', message)
+        self.assertIn('sb feedback', message)
+        self.assertNotIn('prepare with', message)
+        self.assertNotIn('./sb host prepare', message)
+
+    def test_json_output_keeps_the_stable_code(self):
+        import json
+        die, output = self._apply(json_output=True)
+        die.assert_not_called()
+        payload = json.loads(output)
+        self.assertFalse(payload['ok'])
+        self.assertEqual(payload['code'], 'recovery_job_evidence_unavailable')

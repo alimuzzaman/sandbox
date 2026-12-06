@@ -33,14 +33,89 @@ _REQUEST_REFUSALS = frozenset({"host_exec_argv_invalid", "host_exec_argv_too_lar
     "host_exec_argv_unsafe", "host_exec_stdin_too_large"})
 
 
+# Targeted hints for the bounded ``reason`` a newer server adds to a target
+# refusal. Fixed text; ``{file}`` is only ever a validated project-relative path.
+REASON_HINTS = {
+    "store_truncated": "the server's lifetime store could only be read in part (too many or unreadable "
+        "records); check sb host stack list --remote NAME and destroy stale targets, then retry",
+    "lifetime_record_ambiguous": "more than one lifetime record matches this selector; select the target "
+        "with --target PROJECT/ENVIRONMENT, then retry",
+    "lifetime_record_mismatch": "the lifetime record names a different Compose project than this target; "
+        "re-apply the target to rewrite it, then retry",
+    "lifetime_record_invalid": "the server's lifetime record for this target is unreadable or invalid and "
+        "stays protected; inspect it with sb host stack list --remote NAME before re-applying",
+    "lifetime_not_active": "the target is being reaped or is not active; check sb host status before retrying",
+    "summary_missing": "the server has no apply summary for this target; run a succeeded apply of its "
+        "current commit, then retry",
+    "summary_ambiguous": "the server holds more than one apply summary for this target; check "
+        "sb host status --remote NAME",
+    "summary_lifetime_mismatch": "the last apply summary and the lifetime record disagree on commit, slug "
+        "or ports; re-apply the current commit, then retry",
+    "last_apply_not_succeeded": "the last apply did not succeed; check sb host status, then re-apply",
+    "recovery_repo_unreadable": "the server's hosting recovery state has an unreadable partition; run "
+        "recovery diagnostics on the host before retrying",
+    "recovery_record_invalid": "a hosting recovery record for this target is malformed; run recovery "
+        "diagnostics on the host before retrying",
+    "recovery_operation_active": "a recovery or apply operation holds this target; wait for it to "
+        "finish, check sb host status, then retry",
+    "source_checkout_missing": "the deployed source checkout for this project is missing or not a plain "
+        "directory on the server; re-apply the target",
+    "source_checkout_unreadable": "git could not read the deployed source checkout on the server; "
+        "re-apply the target",
+    "source_revision_mismatch": "the deployed source checkout is at a different commit than the last "
+        "apply; re-apply the current commit",
+    "containers_missing": "no running container carries this target's Compose project; re-apply the "
+        "target, then check sb host status",
+    "containers_unsettled": "the target's containers kept changing during the read; wait for restarts "
+        "to settle, then retry",
+    "container_inspect_failed": "listing or inspecting the target's containers failed on the server; "
+        "check sb host status, then retry",
+    "container_label_mismatch": "a running container's Compose labels do not match this target; "
+        "re-apply so Compose recreates it",
+    "container_duplicate_service": "two running containers claim the same service and index; re-apply "
+        "so Compose recreates them",
+    "compose_files_mismatch": "the running containers were started from a different Compose file set "
+        "than this target's; re-apply the target",
+    "compose_override_missing": "the server's generated Compose override for this target is missing or "
+        "replaced; re-apply the target",
+    "compose_file_outside_source": "a Compose file of the running stack is outside the deployed source "
+        "or not .yml, .yaml or .json; re-apply the target",
+    "compose_file_missing": "{file} is missing from the deployed source or is a symlink; re-apply the target",
+    "compose_file_uncommitted": "{file} is not in the deployed commit; commit and push it, then re-apply",
+    "compose_file_drift": "{file} on the server differs from the deployed commit; re-apply to restore "
+        "it, or commit the change and re-apply",
+    "probe_failed": "a bounded read on the server failed or returned too much output; retry, and check "
+        "sb remote service status NAME if it repeats",
+    "observation_interrupted": "the server read ran out of time or its installed runtime changed; retry",
+    "selection_changed": "the target's server records changed after it was selected; retry",
+    "selector_changed": "the target changed since it was selected; retry",
+    "evidence_invalid": "the server's records for this target are inconsistent; check sb host status "
+        "--remote NAME",
+}
+
+
+def _reason_hint(args, reason, locator):
+    """The targeted hint for a validated ``reason``; ``lifetime_record_missing`` keeps the selector split."""
+    if reason == "lifetime_record_missing":
+        if getattr(args, "name", None):
+            return ("the server has no lifetime record for this stack; run sb host stack up for it, "
+                    "check sb host stack list --remote NAME, then retry")
+        return ("the server has no lifetime record for this target; classify it with sb host classify "
+                "--remote NAME --target PROJECT/ENVIRONMENT --lifetime <hosted|temporary> --confirm, "
+                "then retry")
+    return REASON_HINTS[reason].format(file=("Compose file " + locator) if locator else "A Compose file")
+
+
 def _limits():
     return {"argv_kib": host_exec.SERVER_ARGV_MAX_BYTES // 1024, "argv_items": host_exec.SERVER_ARGV_MAX_ITEMS,
             "stdin_mib": host_exec.SERVER_STDIN_MAX_BYTES >> 20,
             "intake": host_exec.SERVER_STDIN_INTAKE_SECONDS}
 
 
-def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1):
+def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1, reason=None, locator=None):
+    from sandbox.application.server_cli_exec import TARGET_REASON_CODES, target_reason
     limits = _limits()
+    reason, locator = target_reason(reason, locator) if code in TARGET_REASON_CODES else (None, None)
     messages = {
         "server_cli_exec_unavailable": "Server exec is unavailable; no controller fallback was attempted.",
         "server_cli_exec_refused": "The server refused before accepting a job; nothing ran. Its runtime "
@@ -113,11 +188,20 @@ def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1):
                "error": messages[code], **_handle(receipt, request_id)}
     if code in hints:
         payload["hint"] = hints[code]
+    if reason is not None:
+        # A newer server named the cause; older servers send none and keep
+        # the generic hint above. The outer code never changes.
+        payload["reason"] = reason
+        if locator is not None:
+            payload["locator"] = locator
+        payload["hint"] = _reason_hint(args, reason, locator)
     if getattr(args, "json", False):
         print(json.dumps(payload, sort_keys=True))
     else:
         print(f"{code}: {payload['error']} " + " ".join(
             f"{key}={value}" for key, value in _handle(receipt, request_id).items()), file=sys.stderr)
+        if reason is not None:
+            print(f"reason: {reason}" + (f" ({locator})" if locator else ""), file=sys.stderr)
         if "hint" in payload:
             print(f"hint: {payload['hint']}", file=sys.stderr)
     raise SystemExit(exit_code)
@@ -233,16 +317,18 @@ def dispatch_exec_if_selected(args) -> bool:
     except Exception as error:
         from sandbox.application.server_cli_targets import ServerTargetRefused, TARGET_REFUSAL_CODES
         from sandbox.application.server_cli_exec import ServerCLIExecRefused
+        from sandbox.application.server_cli_exec import refusal_reason
+        reason, locator = refusal_reason(error)
         if type(error) is ServerTargetRefused and error.code in TARGET_REFUSAL_CODES:
-            _fail(args, error.code, request_id, acceptance="not_accepted")
+            _fail(args, error.code, request_id, acceptance="not_accepted", reason=reason, locator=locator)
         if type(error) is ServerCLIExecRefused:
             _fail(args, error.code, request_id, acceptance="not_accepted",
-                  exit_code=2 if error.code in _REQUEST_REFUSALS else 1)
+                  exit_code=2 if error.code in _REQUEST_REFUSALS else 1, reason=reason, locator=locator)
         _fail(args, "server_cli_exec_unavailable", request_id, acceptance="not_accepted")
 
     from sandbox.application.server_cli_exec import (
         submit_server_cli_exec, read_server_cli_exec_result, recover_server_cli_exec_acceptance,
-        refusal_code, ServerCLIExecAcceptanceUnknown, ServerCLIExecObservationUnavailable)
+        refusal_code, refusal_reason, ServerCLIExecAcceptanceUnknown, ServerCLIExecObservationUnavailable)
     from sandbox.jobs.anonymous_input import AnonymousInputUnavailable
     receipt = None
 
@@ -258,8 +344,9 @@ def dispatch_exec_if_selected(args) -> bool:
                 output_mode="artifact", reobserve=reobserve)
     except (ServerCLIUnavailable, AnonymousInputUnavailable) as refused:
         code = refusal_code(refused)
+        reason, locator = refusal_reason(refused)
         _fail(args, code, request_id, acceptance="not_accepted",
-              exit_code=2 if code in _REQUEST_REFUSALS else 1)
+              exit_code=2 if code in _REQUEST_REFUSALS else 1, reason=reason, locator=locator)
     except ServerCLIExecAcceptanceUnknown as unknown:
         # The receipt was lost, which is not a refusal. Ask the server's ledger
         # once, read-only, for this exact request before reporting unknown.

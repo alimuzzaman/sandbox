@@ -29,8 +29,48 @@ UNVERIFIED_REVISION_MESSAGE = ("the last apply ran but its delivery was not veri
 _ISSUER = object()
 
 
-def _refuse(code=UNAVAILABLE):
-    raise TargetRefusal(code, "server target evidence is missing, changed or uncertain")
+# Closed, bounded cause of a refusal, carried beside the stable outer ``code``.
+# Every value names one class of refusal branch below; none carries a value read
+# from the server. Old controllers ignore it and keep handling ``code``.
+REASONS = frozenset({
+    "store_truncated", "lifetime_record_missing", "lifetime_record_ambiguous",
+    "lifetime_record_mismatch", "lifetime_record_invalid", "lifetime_not_active",
+    "summary_missing", "summary_ambiguous", "summary_lifetime_mismatch", "last_apply_not_succeeded",
+    "recovery_repo_unreadable", "recovery_record_invalid", "recovery_operation_active",
+    "source_checkout_missing", "source_checkout_unreadable", "source_revision_mismatch",
+    "containers_missing", "containers_unsettled", "container_inspect_failed",
+    "container_label_mismatch", "container_duplicate_service",
+    "compose_files_mismatch", "compose_override_missing", "compose_file_outside_source",
+    "compose_file_missing", "compose_file_uncommitted", "compose_file_drift",
+    "probe_failed", "observation_interrupted", "selection_changed", "selector_changed",
+    "evidence_invalid"})
+# Only these may name a file, and only by its path inside the deployed project.
+LOCATOR_REASONS = frozenset({"compose_file_missing", "compose_file_uncommitted", "compose_file_drift"})
+_LOCATOR = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){0,15}")
+
+
+def safe_locator(value):
+    """A project-relative POSIX path, or None. Never absolute, ``..``, or control text."""
+    if (not isinstance(value, str) or not 0 < len(value) <= 255
+            or _LOCATOR.fullmatch(value) is None
+            or any(part in (".", "..") for part in value.split("/"))):
+        return None
+    return value
+
+
+def target_reason(reason, locator=None):
+    """``(reason, locator)`` when both are inside the closed contract, else what survives."""
+    if not isinstance(reason, str) or reason not in REASONS:
+        return None, None
+    return reason, (safe_locator(locator) if reason in LOCATOR_REASONS else None)
+
+
+def _refuse(code=UNAVAILABLE, reason="evidence_invalid", locator=None):
+    refusal = TargetRefusal(code, "server target evidence is missing, changed or uncertain")
+    refusal.reason, refusal.locator = target_reason(reason, locator)
+    if refusal.reason is None:
+        refusal.reason = "evidence_invalid"
+    raise refusal
 
 
 @dataclass(frozen=True)
@@ -50,12 +90,12 @@ class OwnerExecSelection:
 
     def require_current(self):
         if type(self) is not OwnerExecSelection or self._seal is not _ISSUER:
-            _refuse()
+            _refuse(reason="evidence_invalid")
         current = read_owner_exec_selection(self._entry,
             target=self.target.label, name=None, environment=self.target.environment,
             expected_selector_digest=self.expected_selector_digest)
         if current != self:
-            _refuse()
+            _refuse(reason="selection_changed")
         return self
 
     def exec_prefix(self, service):
@@ -67,10 +107,10 @@ class OwnerExecSelection:
         return shlex.join(["docker", "exec", "-i", matches[0]])
 
 
-def _output(run, argv):
+def _output(run, argv, reason="probe_failed", locator=None):
     result = run(argv)
     if result.returncode or result.stderr or len(result.stdout or "") > 65536:
-        _refuse()
+        _refuse(reason=reason, locator=locator)
     return (result.stdout or "").strip()
 
 
@@ -101,21 +141,23 @@ def _compose_containers(run, compose_project, projection):
     listing = ["docker", "ps", "--filter", "label=com.docker.compose.project=" + compose_project,
                "--format", "{{.ID}}"]
     for _ in range(_SCANS):
-        ids = _output(run, listing).splitlines()
-        if not ids or len(ids) > 64 or any(re.fullmatch(r"[0-9a-f]{12,64}", item) is None for item in ids):
-            _refuse()
+        ids = _output(run, listing, reason="container_inspect_failed").splitlines()
+        if not ids:
+            _refuse(reason="containers_missing")
+        if len(ids) > 64 or any(re.fullmatch(r"[0-9a-f]{12,64}", item) is None for item in ids):
+            _refuse(reason="container_inspect_failed")
         result = run(["docker", "inspect", "--format", projection, *ids])
         if result.returncode or result.stderr:
             if _vanished(result, ids):
                 continue
-            _refuse()
+            _refuse(reason="container_inspect_failed")
         if len(result.stdout or "") > 65536:
-            _refuse()
+            _refuse(reason="container_inspect_failed")
         lines = (result.stdout or "").strip().splitlines()
-        if sorted(_output(run, listing).splitlines()) != sorted(ids):
+        if sorted(_output(run, listing, reason="container_inspect_failed").splitlines()) != sorted(ids):
             continue
         return ids, lines
-    _refuse()
+    _refuse(reason="containers_unsettled")
 
 
 def _git_metadata(source, *args):
@@ -135,7 +177,7 @@ def read_owner_exec_selection(entry, *, target=None, name=None, environment=None
         run=lambda argv: entry.process(shlex.join(argv), timeout=30), check=entry.require_current)
     entry.require_current()
     if expected_selector_digest is not None and expected_selector_digest != "sha256:" + snapshot["fingerprint"]:
-        _refuse("host_server_target_changed")
+        _refuse("host_server_target_changed", reason="selector_changed")
     return OwnerExecSelection(**snapshot, _entry=entry, _seal=_ISSUER,
         expected_selector_digest=expected_selector_digest)
 
@@ -161,7 +203,7 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
 
     def check():
         if time.monotonic() >= deadline or reader() != owner:
-            _refuse()
+            _refuse(reason="observation_interrupted")
 
     def run(argv):
         check()
@@ -174,7 +216,7 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
             tuple(argv), cwd=owner.home, env=env, timeout=max(0.001, deadline - time.monotonic()))
         check()
         if result.termination_reason is not None or result.stdout_truncated or result.stderr_truncated:
-            _refuse()
+            _refuse(reason="probe_failed")
         return result
 
     snapshot = _read_exec_snapshot(owner, origin_remote_name,
@@ -208,27 +250,27 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
     home = Path(owner.sandbox_home)
     inventory = Store(home).peek(int(time.time()))
     if inventory.get("truncated"):
-        _refuse()
+        _refuse(reason="store_truncated")
     matches = [item for item in inventory["records"] if
         ((item.get("project"), item.get("environment")) == pair if pair else item.get("slug") == name)]
     if len(matches) != 1:
-        _refuse()
+        _refuse(reason="lifetime_record_missing" if not matches else "lifetime_record_ambiguous")
     lifetime = matches[0]
     project, env = parse_target(f"{lifetime.get('project')}/{lifetime.get('environment')}")
     if environment and environment != env:
         raise TargetRefusal("host_target_invalid", "environment does not match server target")
     if lifetime.get("state") != "active" or lifetime.get("reap_run") is not None:
-        _refuse(BUSY)
+        _refuse(BUSY, reason="lifetime_not_active")
     compose_project = compose_project_for(project, env)
     if lifetime.get("compose_project") != compose_project:
-        _refuse()
+        _refuse(reason="lifetime_record_mismatch")
     if any(item.get("compose_project") == compose_project for item in inventory.get("invalid", ())):
-        _refuse()
+        _refuse(reason="lifetime_record_invalid")
     records = read_server_records(home / "runtime")
     summaries = [item for item in records["targets"] if
                  (item["project"], item["environment"]) == (project, env)]
     if len(summaries) != 1:
-        _refuse()
+        _refuse(reason="summary_missing" if not summaries else "summary_ambiguous")
     summary = summaries[0]
     commit = summary.get("commit")
     if (summary["last_apply"]["status"] == "unverified" and summary["compose_project"] == compose_project
@@ -239,34 +281,35 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
     if (summary["last_apply"]["status"] != "succeeded"
             or summary["compose_project"] != compose_project
             or not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None):
-        _refuse(BUSY)
+        _refuse(BUSY, reason="last_apply_not_succeeded")
     stack = summary.get("stack")
     if lifetime.get("kind") == "stack":
         if (not stack or stack.get("slug") != lifetime.get("slug")
                 or stack.get("commit") != lifetime.get("commit")
                 or stack.get("ports") != lifetime.get("ports")
                 or re.fullmatch(r"[0-9a-f]{8}", lifetime.get("copy_id") or "") is None):
-            _refuse()
+            _refuse(reason="summary_lifetime_mismatch")
     elif commit != lifetime.get("commit"):
-        _refuse()
+        _refuse(reason="summary_lifetime_mismatch")
     repository = RecoveryRepository()
     state = repository.load()
     if getattr(state, "unreadable", ()):
         # A damaged partition contains only an opaque key hash; it cannot be
         # proven unrelated to the selected physical target or alias set.
-        _refuse()
+        _refuse(reason="recovery_repo_unreadable")
     keys = sorted(key for key in state["hosts"] if
                   isinstance(key, str) and key.split("/")[1:] == [project, env])
     for key in keys:
         if not isinstance(state["hosts"][key], dict):
-            _refuse()
+            _refuse(reason="recovery_record_invalid")
         if busy_reason(state["hosts"][key], None):
-            _refuse(BUSY)
+            _refuse(BUSY, reason="recovery_operation_active")
     source = home / "deploy-src" / "hosts" / project
     if not source.is_dir() or source.is_symlink() or source.resolve() != source:
-        _refuse()
-    if _output(run, _git_metadata(source, 'rev-parse', '--verify', 'HEAD')) != commit:
-        _refuse()
+        _refuse(reason="source_checkout_missing")
+    if _output(run, _git_metadata(source, 'rev-parse', '--verify', 'HEAD'),
+               reason="source_checkout_unreadable") != commit:
+        _refuse(reason="source_revision_mismatch")
     # Only five known nonsecret labels are requested. No container environment,
     # full inspect/config output or runtime environment file is read or returned.
     projection = ('[{{json (index .Config.Labels "com.docker.compose.project")}},'
@@ -276,48 +319,55 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
                   '{{json (index .Config.Labels "com.docker.compose.container-number")}}]')
     ids, lines = _compose_containers(run, compose_project, projection)
     if len(lines) != len(ids):
-        _refuse()
+        _refuse(reason="container_label_mismatch")
     try:
         labels = [json.loads(line) for line in lines]
         if any(not isinstance(item, list) or len(item) != 5 or item[:3] != labels[0][:3] for item in labels):
-            _refuse()
+            _refuse(reason="container_label_mismatch")
         observed_project, config_files, working = labels[0][:3]
         if observed_project != compose_project:
-            _refuse()
+            _refuse(reason="container_label_mismatch")
         paths = tuple(config_files.split(","))
     except (ValueError, TypeError, AttributeError):
-        _refuse()
+        _refuse(reason="container_label_mismatch")
     services = []
     for identifier, row in zip(ids, labels):
         service, index = row[3:]
         if (not isinstance(service, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", service) is None
                 or not isinstance(index, str) or re.fullmatch(r"[1-9][0-9]{0,3}", index) is None):
-            _refuse()
+            _refuse(reason="container_label_mismatch")
         services.append((service, int(index), identifier))
     services = tuple(sorted(services))
     if len({(name, index) for name, index, _ in services}) != len(services):
-        _refuse()
+        _refuse(reason="container_duplicate_service")
     override = home / "runtime" / "hosts" / project / env / "compose.override.yml"
     if not 2 <= len(paths) <= 33 or paths[-1] != str(override):
-        _refuse()
+        _refuse(reason="compose_files_mismatch")
     if working != str(Path(paths[0]).parent):
-        _refuse()
+        _refuse(reason="compose_files_mismatch")
     for raw in paths:
         path = Path(raw)
         if path != override and (source not in path.parents or path.suffix not in {".yml", ".yaml", ".json"}):
-            _refuse()
+            _refuse(reason="compose_file_outside_source")
+        # Only a path proven inside the deployed source is named, relative to it.
+        locator = None if path == override else path.relative_to(source).as_posix()
         if not path.is_file() or path.is_symlink() or path.resolve() != path:
-            _refuse()
+            _refuse(reason="compose_override_missing" if path == override else "compose_file_missing",
+                    locator=locator)
         if path != override:
-            relative = path.relative_to(source).as_posix()
+            relative = locator
             # Compare the deployed bytes to the committed blob without index
             # refresh, diff/textconv or clean/smudge filters. Even read-only Git
             # index/diff commands can execute repository-configured helpers.
-            blob = _output(run, _git_metadata(source, 'rev-parse', '--verify', 'HEAD:' + relative))
+            blob = _output(run, _git_metadata(source, 'rev-parse', '--verify', 'HEAD:' + relative),
+                           reason="compose_file_uncommitted", locator=relative)
             if (re.fullmatch(r'[0-9a-f]{40}', blob) is None
-                    or _output(run, _git_metadata(source, 'cat-file', '-t', blob)) != 'blob'
-                    or _output(run, _git_metadata(source, 'hash-object', '--no-filters', '--', relative)) != blob):
-                _refuse()
+                    or _output(run, _git_metadata(source, 'cat-file', '-t', blob),
+                               reason="compose_file_uncommitted", locator=relative) != 'blob'):
+                _refuse(reason="compose_file_uncommitted", locator=relative)
+            if _output(run, _git_metadata(source, 'hash-object', '--no-filters', '--', relative),
+                       reason="compose_file_drift", locator=relative) != blob:
+                _refuse(reason="compose_file_drift", locator=relative)
     # Bind measured public source/manifest selection and runtime container set,
     # not provider bytes or opaque owner claims from the controller.
     digest = hashlib.sha256(json.dumps({"lifetime": lifetime, "summary": summary,

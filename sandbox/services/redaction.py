@@ -45,6 +45,8 @@ _PROVIDER_SECRET = re.compile(
     r"(?:xoxe\.)?xox[baprs]-[A-Za-z0-9-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
     r"FwoGZXIvYXdz[A-Za-z0-9+/=]{20,}|"
     r"AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z._-]{12,}|1//[0-9A-Za-z._-]{12,}|"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"
+    r"(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|[\s\S]*)|"
     r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|"
     r"BEGIN (?:RSA|OPENSSH|EC|DSA|PGP|PRIVATE) KEY"
     r")"
@@ -68,6 +70,30 @@ _PENDING_CREDENTIAL_CONTEXT = re.compile(
     rb"(?:[ \t]*[=:][ \t]*(?:(?:bearer|basic)[ \t]+)?[^\r\n,;&\]\[}{]*)?"
     rb")[ \t]*\Z"
 )
+# A quoted assignment value whose closing quote has not arrived yet. Its body
+# may hold delimiters (``,``, ``{``) that end the generic context above.
+_PENDING_OPEN_QUOTED_ASSIGNMENT = re.compile(
+    rb"(?i)(?<![A-Za-z0-9])[A-Za-z0-9_-]*(?:authorization|cookie|credential|password|"
+    rb"passphrase|secret|token|api[_-]?key|private[_-]?key|basic[_-]?auth|"
+    rb"access[_-]?key(?:[_-]?id)?)[A-Za-z0-9_-]*"
+    rb"\s*[=:]\s*(?:(?:bearer|basic)\s+)?[\"'](?:[^\"'\r\n\\]|\\.)*\\?\Z"
+)
+# A PEM private key header still being written, or a whole block whose END
+# line has not arrived: the body lines are whitespace-separated key material.
+_PENDING_PRIVATE_KEY = re.compile(
+    rb"(?i)-{0,5}BEGIN(?:[ \t]+[A-Z0-9]+)*-*[ \t]*\Z|"
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"
+    rb"(?:(?!-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----)[\s\S])*\Z"
+)
+_PRIVATE_KEY_OPEN = re.compile(rb"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----")
+_PRIVATE_KEY_END = re.compile(rb"(?i)-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----")
+# A cut in streamed output goes after an ASCII whitespace byte, or, inside an
+# overlong line, after one of these delimiters. Either way it is used only when
+# no full credential match in the withheld data crosses it (``_CutSafety``).
+_CUT_WHITESPACE = (b" ", b"\t", b"\n", b"\r")
+_FLUSH_DELIMITER = re.compile(rb"[,;{}\[\]]")
+_CUT_SPAN_PATTERNS = (_URL, _AUTH_HEADER, _ASSIGNMENT, _BEARER, _PROVIDER_SECRET)
+_MAX_FLUSH_CANDIDATES = 64
 
 
 def _redact_url_impl(value: str) -> str:
@@ -244,9 +270,118 @@ def _text_contains_credentials(value: str) -> bool:
     return False
 
 
+_PRIVATE_KEY_MARKER = re.compile(r"(?i)BEGIN [A-Z0-9 ]*(?:PRIVATE )?KEY")
+
+ARGV_CREDENTIAL_ALTERNATIVE = (
+    "pass the value on stdin (for example --token-stdin), from a project-relative "
+    "file, or through `sb secrets run`"
+)
+
+
+def _text_credential_classes(value: str) -> list[str]:
+    classes = []
+    if _AUTH_HEADER.search(value):
+        classes.append("auth_header")
+    if _ASSIGNMENT.search(value):
+        classes.append("assignment")
+    if _BEARER.search(value):
+        classes.append("bearer")
+    for match in _PROVIDER_SECRET.finditer(value):
+        classes.append("private_key" if _PRIVATE_KEY_MARKER.search(match.group(0))
+                       else "token_prefix")
+    for match in _URL.finditer(value):
+        parsed = urlsplit(match.group(0))
+        if parsed.username is not None or parsed.password is not None:
+            classes.append("url_userinfo")
+        if any(_SENSITIVE_QUERY_NAME.search(name) for name, _item in parse_qsl(
+                parsed.query, keep_blank_values=True, strict_parsing=False)):
+            classes.append("url_query")
+    return classes
+
+
+def argv_credential_classes(argv: object) -> tuple[str, ...]:
+    """Name the rule classes that make argv unsafe to persist.
+
+    Only fixed class names are returned, never argv text. The result is empty
+    exactly when ``argv_contains_credentials`` is false; when that check
+    refuses for a reason no class explains, ``unclassified`` is returned.
+    """
+    refused = argv_contains_credentials(argv)
+    if not refused:
+        return ()
+    classes: list[str] = []
+    try:
+        if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence):
+            classes.append("invalid_argv")
+        else:
+            items = list(argv)
+            if any(not isinstance(item, str) for item in items):
+                classes.append("invalid_argv")
+            else:
+                for index, item in enumerate(items):
+                    if _PUBLIC_TYPED_ASSIGNMENT.fullmatch(item):
+                        continue
+                    classes.extend(_text_credential_classes(item))
+                    if _SENSITIVE_FLAG.fullmatch(item) and index + 1 < len(items):
+                        classes.append("sensitive_flag")
+    except Exception:
+        classes.append("unclassified")
+    ordered = tuple(dict.fromkeys(classes))
+    return ordered or ("unclassified",)
+
+
+def argv_credential_hint(argv: object) -> str:
+    """Refusal text naming the matched rule classes and the safe alternative."""
+    classes = argv_credential_classes(argv) or ("unclassified",)
+    return (
+        "command arguments contain credential-like material and cannot be persisted "
+        f"(rule: {', '.join(classes)}); {ARGV_CREDENTIAL_ALTERNATIVE}"
+    )
+
+
 def require_safe_argv(argv: object) -> None:
     if argv_contains_credentials(argv):
-        raise ValueError("command arguments contain credential-like material and cannot be persisted")
+        raise ValueError(argv_credential_hint(argv))
+
+
+class _CutSafety:
+    """Decide whether ``data[:cut]`` can be redacted apart from the rest.
+
+    A cut is unsafe when it splits an exact secret, or when a full credential
+    match in ``data`` starts before it and continues past it (or runs to the
+    end of ``data``, where the next chunk may extend it). Matches are taken on
+    the same control-stripped text ``redact_text`` sees. Cuts sit on character
+    boundaries, so a prefix decodes to the characters it holds in that text.
+    """
+
+    def __init__(self, data: bytes, exact_bytes: tuple[bytes, ...]) -> None:
+        self._data = data
+        self._exact_bytes = exact_bytes
+        self._spans: list[tuple[int, int]] | None = None
+        self._end = 0
+        self._cut = len(data)
+        self._position = 0
+
+    def _text_position(self, cut: int) -> int:
+        if self._spans is None:
+            text = _CONTROL.sub("", self._data.decode("utf-8", errors="replace"))
+            self._spans = [match.span() for pattern in _CUT_SPAN_PATTERNS
+                           for match in pattern.finditer(text)]
+            self._end = self._position = len(text)
+        low, high = sorted((cut, self._cut))
+        delta = len(_CONTROL.sub("", self._data[low:high].decode("utf-8", errors="replace")))
+        self._position += delta if cut > self._cut else -delta
+        self._cut = cut
+        return self._position
+
+    def safe(self, cut: int) -> bool:
+        for raw in self._exact_bytes:
+            if len(raw) > 1 and self._data.find(
+                    raw, max(0, cut - len(raw) + 1), cut + len(raw) - 1) >= 0:
+                return False
+        position = self._text_position(cut)
+        return not any(start < position and (position < end or end == self._end)
+                       for start, end in self._spans or ())
 
 
 class StreamingRedactor:
@@ -258,6 +393,9 @@ class StreamingRedactor:
     """
 
     max_pending_bytes = 65_536
+    # Past this many withheld bytes, try a delimiter cut so a long line keeps
+    # streaming and each feed rescans only a short tail.
+    flush_lookback_bytes = 4_096
 
     def __init__(self, secrets: Iterable[bytes | str] = ()) -> None:
         normalized = []
@@ -269,12 +407,26 @@ class StreamingRedactor:
         self._exact_values = tuple(normalized)
         self._pending = bytearray()
         self._discarding = False
+        # After an overlong open private key block fails closed, discard
+        # through its END line rather than to the next whitespace.
+        self._discarding_key = False
+        self._discard_tail = b""
         self._fed = 0
 
     def feed(self, chunk: bytes, *, final: bool = False) -> bytes:
         if not isinstance(chunk, bytes):
             raise RedactionError("output chunk must be bytes")
         self._fed += len(chunk)
+        if self._discarding_key:
+            window = self._discard_tail + chunk
+            end = _PRIVATE_KEY_END.search(window)
+            if end is None:
+                self._discard_tail = b"" if final else window[-128:]
+                self._discarding_key = not final
+                return b""
+            self._discarding_key = False
+            self._discard_tail = b""
+            chunk = window[end.end():]
         if self._discarding:
             if final:
                 self._discarding = False
@@ -297,33 +449,38 @@ class StreamingRedactor:
         # a complete credential context through its trailing horizontal
         # whitespace and partial value. Otherwise a split immediately after
         # ``Authorization: Bearer `` or ``token = `` could emit the context
-        # before the next chunk makes the value recognizable.
-        boundary = max((index for index, item in enumerate(data) if chr(item).isspace()), default=-1)
-        keep_from = boundary + 1
-        context = _PENDING_CREDENTIAL_CONTEXT.search(data)
-        if context is not None:
-            keep_from = min(keep_from, context.start())
+        # before the next chunk makes the value recognizable. ``hard`` is the
+        # earliest byte that must stay withheld whatever the line length.
+        hard = len(data)
+        for pattern in (_PENDING_CREDENTIAL_CONTEXT, _PENDING_OPEN_QUOTED_ASSIGNMENT,
+                        _PENDING_PRIVATE_KEY):
+            context = pattern.search(data)
+            if context is not None:
+                hard = min(hard, context.start())
         exact_bytes = tuple(secret.encode() for secret in self._exact_values)
         for raw in exact_bytes:
             for size in range(1, min(len(raw) - 1, len(data)) + 1):
                 if data.endswith(raw[:size]):
-                    keep_from = min(keep_from, len(data) - size)
-        # A whitespace boundary can cut a complete exact value, even at EOF
-        # or with a non-whitespace suffix. Never emit either half separately.
-        # Moving the boundary may cut an overlapping earlier value, so repeat
-        # until it is safe for every exact value, regardless of their order.
-        while keep_from:
-            previous = keep_from
-            for raw in exact_bytes:
-                start = data.rfind(raw, max(0, keep_from - len(raw) + 1),
-                                   keep_from + len(raw) - 1)
-                if start >= 0 and start + len(raw) > keep_from:
-                    keep_from = start
-            if keep_from == previous:
-                break
+                    hard = min(hard, len(data) - size)
+        safety = _CutSafety(data, exact_bytes)
+        # Use the newest whitespace cut that no credential match or exact
+        # value crosses. A whitespace boundary can cut a complete exact value,
+        # or a header and its value, so step back until the cut is safe.
+        keep_from = min(max(data.rfind(item) for item in _CUT_WHITESPACE) + 1, hard)
+        while keep_from and not safety.safe(keep_from):
+            keep_from = max(data.rfind(item, 0, keep_from - 1) for item in _CUT_WHITESPACE) + 1
         complete, pending = data[:keep_from], data[keep_from:]
+        if len(pending) > self.flush_lookback_bytes:
+            cut = self._overflow_cut(data, keep_from, hard, safety)
+            if cut is not None:
+                complete, pending = data[:cut], data[cut:]
         if len(pending) > self.max_pending_bytes:
-            self._discarding = True
+            opened = _PRIVATE_KEY_OPEN.search(pending)
+            if opened is not None and _PRIVATE_KEY_END.search(pending, opened.end()) is None:
+                self._discarding_key = True
+                self._discard_tail = pending[-128:]
+            else:
+                self._discarding = True
             return redact_text(
                 complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
             ).encode() + REDACTION_FAILED.encode()
@@ -331,6 +488,28 @@ class StreamingRedactor:
         return redact_text(
             complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
         ).encode()
+
+    def _overflow_cut(self, data: bytes, keep_from: int, hard: int,
+                      safety: "_CutSafety") -> int | None:
+        """Find a safe flush point inside a long withheld line.
+
+        Long single-line output (minified JSON, test reporter summaries) has
+        no whitespace to flush at. A cut directly after a ``_FLUSH_DELIMITER``
+        byte is used only when it is past ``keep_from``, not past any hard
+        retention point, leaves at most ``max_pending_bytes`` withheld and is
+        safe for ``_CutSafety``. Only the newest candidates are tried; when
+        none qualifies, the caller keeps withholding and, past the limit,
+        emits the fail-closed ``[REDACTION_FAILED]`` marker.
+        """
+        lowest = max(keep_from + 1, len(data) - self.max_pending_bytes)
+        if hard < lowest:
+            return None
+        candidates = [match.end() for match in _FLUSH_DELIMITER.finditer(
+            data, lowest - 1, min(hard, len(data)))][-_MAX_FLUSH_CANDIDATES:]
+        for cut in reversed(candidates):
+            if safety.safe(cut):
+                return cut
+        return None
 
     def finish(self) -> bytes:
         return self.feed(b"", final=True)
@@ -348,6 +527,7 @@ class StreamingRedactor:
 
 __all__ = [
     "REDACTED", "REDACTION_FAILED", "RedactionError", "StreamingRedactor",
-    "argv_contains_credentials", "redact_structure", "redact_text", "redact_url",
+    "ARGV_CREDENTIAL_ALTERNATIVE", "argv_contains_credentials",
+    "argv_credential_classes", "argv_credential_hint", "redact_structure", "redact_text", "redact_url",
     "require_safe_argv",
 ]

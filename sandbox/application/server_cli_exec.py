@@ -23,11 +23,14 @@ CONTRACT = 'job.server-cli.exec-stdin.v1'
 class ServerCLIExecRefused(ServerCLIUnavailable):
     """A named refusal before acceptance: no job was accepted and nothing ran."""
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, *, reason=None, locator=None):
         if code not in REFUSAL_CODES:
             raise ValueError('unknown server exec refusal code')
         super().__init__(message)
         self.code = code
+        # Optional closed sub-cause of a target refusal; ``code`` never changes.
+        self.reason, self.locator = (target_reason(reason, locator) if code in TARGET_REASON_CODES
+                                     else (None, None))
 
 
 # Closed set: the server names one of these in its refusal (the receipt's
@@ -44,6 +47,25 @@ REFUSAL_CODES = frozenset({
     'host_server_target_evidence_unavailable', 'host_target_busy', 'host_target_invalid',
     'host_target_unverified'})
 TARGET_CHANGE_ATTEMPTS = 3
+# Outer codes that may carry a bounded ``reason`` (and, for a project file, a
+# project-relative ``locator``) from sandbox.hosting.server_target_selection.
+TARGET_REASON_CODES = frozenset({'host_server_target_evidence_unavailable',
+    'server_cli_exec_target_unavailable', 'host_target_busy'})
+
+
+def target_reason(reason, locator=None):
+    from sandbox.hosting.server_target_selection import target_reason as closed
+    return closed(reason, locator)
+
+
+def refusal_reason(error):
+    """``(reason, locator)`` a refusal carries inside the closed contract, else ``(None, None)``."""
+    if type(error) is ServerCLIExecRefused:
+        return error.reason, error.locator
+    from sandbox.application.server_cli_targets import ServerTargetRefused
+    if type(error) is ServerTargetRefused and error.code in TARGET_REASON_CODES:
+        return target_reason(getattr(error, 'reason', None), getattr(error, 'locator', None))
+    return None, None
 
 
 def refusal_code(error):
@@ -210,7 +232,8 @@ def receive_server_cli_exec(args, *, stdin_fd):
             raise ServerCLIExecRefused(code if code in {'host_server_target_evidence_unavailable',
                 'host_target_busy', 'host_target_invalid', 'host_target_unverified'}
                 else 'server_cli_exec_target_unavailable',
-                'server exec target evidence is unavailable or busy') from None
+                'server exec target evidence is unavailable or busy',
+                reason=getattr(refusal, 'reason', None), locator=getattr(refusal, 'locator', None)) from None
         if any(value[field] != getattr(owner, field) for field in
                ('target_identity', 'ownership_marker', 'runtime_revision')):
             raise ServerCLIExecRefused('server_cli_exec_identity_changed', 'server exec receiver identity changed')

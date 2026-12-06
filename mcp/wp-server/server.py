@@ -699,6 +699,7 @@ def _run_streamable_http(bind: str, port: int, token: str,
 
     def diagnostic_snapshot() -> dict:
         """Safe host evidence for control-plane outages; never returns secrets or logs."""
+        from sandbox.jobs._trace_snapshot import registry_wal_diagnostics
         home = Path(os.environ.get("SANDBOX_HOME", Path.home() / "sandbox"))
         jobs = _job_counts()
         return {
@@ -710,6 +711,7 @@ def _run_streamable_http(bind: str, port: int, token: str,
             "disk_free_mb": shutil.disk_usage(home).free // (1024 * 1024),
             "jobs": jobs,
             "job_slots": _job_slots(),
+            "job_registry": registry_wal_diagnostics(home / "runtime" / "jobs" / "registry.sqlite3"),
         }
 
     async def diagnostics(request):

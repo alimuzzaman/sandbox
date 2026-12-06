@@ -6,6 +6,8 @@ import json
 import base64
 import os
 import hashlib
+import random
+import time
 import inspect
 import re
 import shlex
@@ -17,6 +19,7 @@ from sandbox.jobs.models import (normalize_output_page_bytes,
                                  normalize_output_wait_seconds, validate_ack_job_id)
 from sandbox.services.redaction import redact_structure, redact_text, require_safe_argv
 from sandbox.transports.job_deploy import job_deploy_options
+from sandbox.workspaces.checkout import BUSY_CAUSES, TRANSIENT_BUSY_CAUSES
 from sandbox.jobs.acceptance import CONTRACT as ACCEPTANCE_CONTRACT, deployed_source, require_retained_acceptance
 
 
@@ -99,6 +102,29 @@ class RemoteJobSourceCommitConflict(RemoteJobTransportError):
 
     code = "dirty_tree_conflicts_with_source_commit"
     retryable = False
+
+
+class RemoteJobWorkspaceBusy(RemoteJobTransportError):
+    """The remote workspace was busy before the job was accepted; nothing ran.
+
+    ``busy_cause`` is the remote's finite cause when it reported one, and
+    ``holder_job_id`` the job the remote's registry names as owner. Both are
+    None for an older runtime that reports only the bare busy code.
+    """
+
+    code = "workspace_busy"
+    retryable = True
+
+    def __init__(self, message: str = "", *, busy_cause: str | None = None,
+                 holder_job_id: str | None = None, detail: dict | None = None) -> None:
+        super().__init__(message, retryable=True, detail=detail)
+        self.busy_cause = busy_cause if busy_cause in BUSY_CAUSES else None
+        self.holder_job_id = holder_job_id
+
+    @property
+    def transient(self) -> bool:
+        """Whether the refusal proves a short pre-acceptance lock conflict."""
+        return self.busy_cause in TRANSIENT_BUSY_CAUSES
 
 
 def require_source_commit_matches_tree(project_root: str, commit: str | None) -> None:
@@ -459,8 +485,13 @@ def _last_json(text: str) -> dict | None:
 
 _MATERIALIZATION_DETAIL_KEYS = (
     "stage", "error_type", "errno", "reason", "entry", "entry_count",
-    "owner_uid", "process_uid", "next_step",
+    "owner_uid", "process_uid", "next_step", "busy_cause", "holder_job_id",
 )
+_BUSY_CODE = "workspace_materialization_busy"
+_DETAIL_CODE = "code"
+_DETAIL_BUSY_CAUSE = "busy_cause"
+_DETAIL_HOLDER_JOB = "holder_job_id"
+_HOLDER_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
 
 
 def _materialization_failure(stdout: object) -> tuple[str, bool, dict] | None:
@@ -486,7 +517,18 @@ def _materialization_failure(stdout: object) -> tuple[str, bool, dict] | None:
             detail[key] = value
         elif isinstance(value, str) and value:
             detail[key] = _safe_remote_detail(value, limit=400)
+    # A busy cause outside the finite set, or a malformed holder id, is
+    # dropped rather than forwarded.
+    if detail.get(_DETAIL_BUSY_CAUSE) not in BUSY_CAUSES or code != _BUSY_CODE:
+        detail.pop(_DETAIL_BUSY_CAUSE, None)
+    holder = detail.get(_DETAIL_HOLDER_JOB)
+    if not (isinstance(holder, str) and _HOLDER_JOB_ID.fullmatch(holder)) or code != _BUSY_CODE:
+        detail.pop(_DETAIL_HOLDER_JOB, None)
     parts = [code]
+    if detail.get(_DETAIL_BUSY_CAUSE):
+        parts.append(f"({detail[_DETAIL_BUSY_CAUSE]}"
+                     + (f", held by job {detail[_DETAIL_HOLDER_JOB]}"
+                        if detail.get(_DETAIL_HOLDER_JOB) else "") + ")")
     if detail.get("stage"):
         parts.append(f"during {detail['stage']}")
     cause = " ".join(str(detail[key]) for key in ("errno", "reason") if detail.get(key))
@@ -498,8 +540,17 @@ def _materialization_failure(stdout: object) -> tuple[str, bool, dict] | None:
     message = " ".join(parts)
     if detail.get("next_step"):
         message += f"; next: {detail['next_step']}"
-    retryable = code == "workspace_materialization_busy"
+    retryable = code == _BUSY_CODE
     return message, retryable, detail
+
+
+def _workspace_busy_error(message: str, detail: dict) -> RemoteJobWorkspaceBusy | None:
+    """The typed busy refusal for a materializer failure detail, else None."""
+    if detail.get(_DETAIL_CODE) != _BUSY_CODE:
+        return None
+    return RemoteJobWorkspaceBusy(
+        message, busy_cause=detail.get(_DETAIL_BUSY_CAUSE),
+        holder_job_id=detail.get(_DETAIL_HOLDER_JOB), detail=detail)
 
 
 def _control_succeeded(payload: dict) -> bool:
@@ -1025,7 +1076,7 @@ class RemoteJobTransport:
         plan = []
         expected_source = deployed_source(deployed)
         for item in submissions:
-            workspace_path = self._prepare_workspace(remote, deployed["target_path"], item.workspace_label,
+            workspace_path = self._prepare_workspace_waiting(remote, deployed["target_path"], item.workspace_label,
                 source_proof=deployed, request_id=item.request_id, project_identity=item.project_identity)
             argv = list(item.argv)
             # Matrix coordinators execute their explicit child argv on the
@@ -1108,6 +1159,31 @@ class RemoteJobTransport:
                                         "workspace": first.workspace_label},
                 "workspace_path": deployed["target_path"]}
 
+    # Bounded pre-acceptance wait for a busy workspace. It applies only when
+    # the remote proves a transient lock conflict (TRANSIENT_BUSY_CAUSES);
+    # an admitted job owning the workspace, or a bare busy code from an older
+    # runtime, is returned at once.
+    workspace_busy_wait_seconds: float = 30.0
+    _busy_initial_delay = 0.5
+    _busy_max_delay = 5.0
+
+    def _prepare_workspace_waiting(self, remote: dict, source_path: str, label: str, *,
+                                   source_proof=None, request_id=None, project_identity=None) -> str:
+        budget = max(0.0, float(self.workspace_busy_wait_seconds or 0))
+        deadline = time.monotonic() + budget
+        delay = self._busy_initial_delay
+        while True:
+            try:
+                return self._prepare_workspace(
+                    remote, source_path, label, source_proof=source_proof,
+                    request_id=request_id, project_identity=project_identity)
+            except RemoteJobWorkspaceBusy as busy:
+                remaining = deadline - time.monotonic()
+                if not busy.transient or remaining <= 0:
+                    raise
+                time.sleep(min(remaining, delay * random.uniform(0.5, 1.0)))
+                delay = min(self._busy_max_delay, delay * 2)
+
     def _prepare_workspace(self, remote: dict, source_path: str, label: str, *,
                            source_proof=None, request_id=None, project_identity=None) -> str:
         suffix = hashlib.sha256(label.encode()).hexdigest()[:14]
@@ -1133,6 +1209,10 @@ class RemoteJobTransport:
                 if repaired:
                     message += " (an ownership repair was attempted and did not clear it)"
                     detail["ownership_repair_attempted"] = 1
+                busy = _workspace_busy_error(
+                    f"remote workspace preparation failed: {message}", detail)
+                if busy is not None:
+                    raise busy
                 raise RemoteJobTransportError(
                     f"remote workspace preparation failed: {message}",
                     retryable=retryable, detail=detail)
@@ -1168,7 +1248,7 @@ class RemoteJobTransport:
         # SSH submission safely after a control-plane timeout.
         expected_source = deployed_source(deployed)
         self._lap('workspace')
-        workspace_path = self._prepare_workspace(remote, deployed["target_path"], submission.workspace_label,
+        workspace_path = self._prepare_workspace_waiting(remote, deployed["target_path"], submission.workspace_label,
             source_proof=deployed, request_id=submission.request_id, project_identity=submission.project_identity)
         args = ["job-start", "--local", "--project-dir", workspace_path,
                 "--kind", submission.kind,

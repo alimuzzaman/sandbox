@@ -37,6 +37,7 @@ import re
 import secrets
 import shlex
 import posixpath
+import random
 import json
 import hashlib
 import ipaddress
@@ -207,6 +208,29 @@ def _is_remote_branch_diverged(result) -> bool:
         "fetch first",
         "remote contains work that you do not have locally",
     ))
+
+
+# Git's receive-pack reports these when another push holds or just moved the
+# same ref. They are contention, not refusal: a short retry either succeeds
+# or turns into an ordinary result (up to date, or non-fast-forward).
+_REF_LOCK_PATTERNS = ("cannot lock ref", "reference already exists", "failed to lock")
+_PUSH_REF_LOCK_ATTEMPTS = 5
+_PUSH_REF_LOCK_BASE_DELAY = 0.2
+_PUSH_REF_LOCK_MAX_DELAY = 3.0
+
+
+def _is_ref_lock_contention(result) -> bool:
+    """Recognize a ref-lock race in a failed push; other failures do not match."""
+    if getattr(result, "returncode", 0) == 0:
+        return False
+    parts = []
+    for name in ("stderr", "stdout"):
+        value = getattr(result, name, "") or ""
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
+        parts.append(str(value))
+    text = "\n".join(parts).lower()
+    return any(pattern in text for pattern in _REF_LOCK_PATTERNS)
 
 
 def normalize_remote_push_timeout(value: object) -> int:
@@ -2529,15 +2553,41 @@ def push_commits(
     else:
         git_ssh = git_ssh_command(remote)
     env = git_environment(overrides={"GIT_SSH_COMMAND": git_ssh})
-    try:
-        res = subprocess.run(
-            ["git", "push", "--receive-pack=git -c receive.denyCurrentBranch=ignore receive-pack",
-             push_url, source_spec],
-            cwd=str(push_cwd), env=env, capture_output=True, text=True,
-            timeout=push_timeout, check=False,
-        )
-    except subprocess.TimeoutExpired:
-        raise RemotePushTimeout(push_timeout) from None
+    deadline = time.monotonic() + push_timeout
+
+    def push(spec: str):
+        # Retry only a ref-lock race, with jittered exponential backoff, inside
+        # the one push budget. Auth, permission and transport errors return
+        # on the first attempt.
+        for attempt in range(_PUSH_REF_LOCK_ATTEMPTS):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RemotePushTimeout(push_timeout)
+            try:
+                result = subprocess.run(
+                    ["git", "push", "--receive-pack=git -c receive.denyCurrentBranch=ignore receive-pack",
+                     push_url, spec],
+                    cwd=str(push_cwd), env=env, capture_output=True, text=True,
+                    timeout=max(1, math.ceil(remaining)), check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise RemotePushTimeout(push_timeout) from None
+            if not _is_ref_lock_contention(result) or attempt + 1 >= _PUSH_REF_LOCK_ATTEMPTS:
+                return result
+            delay = min(_PUSH_REF_LOCK_MAX_DELAY, _PUSH_REF_LOCK_BASE_DELAY * (2 ** attempt))
+            delay *= random.uniform(0.5, 1.0)
+            if deadline - time.monotonic() <= delay:
+                return result
+            time.sleep(delay)
+        return result
+
+    res = push(source_spec)
+    if (_is_ref_lock_contention(res) and allow_detached and source_root is None
+            and source_ref is None and isinstance(branch, str) and branch.strip()):
+        # The named branch stayed locked by other pushes. A caller that
+        # accepts a detached source takes the immutable SHA ref instead, which
+        # every submission of this commit shares without moving the branch.
+        res = push(f"{source_commit}:refs/heads/sandbox-source-{source_commit}")
     if res.returncode != 0:
         if _is_remote_branch_diverged(res):
             raise RemoteBranchDiverged()

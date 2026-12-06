@@ -1,0 +1,322 @@
+"""StreamingRedactor boundary flushing and argv credential rule-class hints.
+
+Fixtures are synthetic. Assertions report case names, never fixture values.
+"""
+
+from __future__ import annotations
+
+import json
+import unittest
+from unittest import mock
+
+from sandbox.services import redaction
+from sandbox.services.redaction import (
+    REDACTION_FAILED,
+    StreamingRedactor,
+    argv_contains_credentials,
+    argv_credential_classes,
+    argv_credential_hint,
+    redact_text,
+    require_safe_argv,
+)
+
+
+MAX = StreamingRedactor.max_pending_bytes
+BEARER_TOKEN = "bearer-" + "H" * 24
+PASSWORD = "assignment-" + "G" * 24
+BASIC_USER = "fixture-user"
+BASIC_PASSWORD = "fixture-password"
+AWS = "AKIA" + "C" * 16
+GITHUB = "ghp_" + "a" * 30
+STRIPE = "sk_test_" + "E" * 20
+PEM_BODY = ("MIIEowIBAAKCAQEAsyntheticbodyline", "Zm9vYmFyc3ludGhldGljYm9keWxpbmUy")
+PEM = ("-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(PEM_BODY)
+       + "\n-----END RSA PRIVATE KEY-----")
+
+# Each case: (name, credential text, forbidden substrings).
+CREDENTIALS = (
+    ("bearer", f"Authorization: Bearer {BEARER_TOKEN}", (BEARER_TOKEN,)),
+    ("password_assignment", f"PASSWORD={PASSWORD}", (PASSWORD,)),
+    ("quoted_assignment", f'api_key="{PASSWORD},{PASSWORD}"', (PASSWORD,)),
+    ("url_userinfo", f"https://{BASIC_USER}:{BASIC_PASSWORD}@example.test/a,b",
+     (BASIC_USER, BASIC_PASSWORD)),
+    ("aws", AWS, (AWS,)),
+    ("github", GITHUB, (GITHUB,)),
+    ("stripe", STRIPE, (STRIPE,)),
+    ("pem", PEM, (*PEM_BODY, "PRIVATE KEY")),
+)
+
+
+def _json_filler(size: int) -> str:
+    """Whitespace-free minified JSON-like text of at least ``size`` bytes."""
+    item = '{"name":"suite/case","status":"passed","duration":12},'
+    return (item * (size // len(item) + 1))[:size]
+
+
+def _stream(source: bytes, cuts, *, secrets=()) -> bytes:
+    redactor = StreamingRedactor(secrets)
+    rendered = b""
+    previous = 0
+    for cut in (*cuts, len(source)):
+        rendered += redactor.feed(source[previous:cut])
+        previous = cut
+    rendered += redactor.finish()
+    return rendered
+
+
+def _chunked(source: bytes, size: int, *, secrets=()) -> bytes:
+    return _stream(source, range(size, len(source), size), secrets=secrets)
+
+
+def _leaks(rendered: bytes, forbidden) -> bool:
+    return any(value.encode() in rendered for value in forbidden)
+
+
+class CredentialsAcrossFlushBoundaries(unittest.TestCase):
+    def _sources(self, name, credential):
+        # The credential straddles the overflow point of a single long line,
+        # sits inside minified JSON, and sits in plain text after a long line.
+        separator = "," if name != "url_userinfo" else ' '
+        straddle = (_json_filler(MAX - len(credential) // 2) + separator
+                    + credential + separator + _json_filler(MAX))
+        embedded = json.dumps({"log": _json_filler(MAX + 10), "value": credential,
+                               "tail": _json_filler(MAX + 10)}, separators=(",", ":"))
+        plain = _json_filler(MAX + 100) + "\nline " + credential + "\nend\n"
+        return {"straddle": straddle, "embedded": embedded, "plain": plain}
+
+    def test_arbitrary_chunk_sizes_never_leak(self):
+        sizes = (2_053, MAX - 1, MAX + 1, 100_003)
+        outcomes = {}
+        for name, credential, forbidden in CREDENTIALS:
+            for shape, text in self._sources(name, credential).items():
+                if (name, shape) == ("quoted_assignment", "embedded"):
+                    # JSON escapes the quotes, and redact_text itself does not
+                    # read ``\"`` as a quote; streaming parity for this shape
+                    # is covered by the one-shot equality test.
+                    continue
+                source = text.encode()
+                for size in sizes:
+                    rendered = _chunked(source, size)
+                    outcomes[(name, shape, size)] = (
+                        not _leaks(rendered, forbidden)
+                        and REDACTION_FAILED.encode() not in rendered)
+        failed = sorted(key for key, ok in outcomes.items() if not ok)
+        self.assertEqual(failed, [])
+
+    def test_every_two_piece_split_through_the_credential_never_leaks(self):
+        # Long enough on both sides to force a delimiter flush past the
+        # lookback, short enough to try every cut through the credential.
+        filler = _json_filler(3 * StreamingRedactor.flush_lookback_bytes)
+        outcomes = {}
+        for name, credential, forbidden in CREDENTIALS:
+            separator = "," if name != "url_userinfo" else " "
+            source = (filler + separator + credential + separator + filler).encode()
+            start = source.index(credential.encode())
+            end = start + len(credential.encode())
+            for cut in range(start - 2, end + 3):
+                rendered = _stream(source, (cut,))
+                outcomes[(name, cut - start)] = not _leaks(rendered, forbidden)
+        failed = sorted(key for key, ok in outcomes.items() if not ok)
+        self.assertEqual(failed, [])
+
+    def test_splits_at_the_65536_byte_edge_never_leak(self):
+        outcomes = {}
+        for name, credential, forbidden in CREDENTIALS:
+            encoded = credential.encode()
+            for offset in sorted({-len(encoded) - 1, -len(encoded), -len(encoded) // 2,
+                                  -1, 0, 1}):
+                prefix = _json_filler(MAX + offset) + ","
+                source = (prefix + credential + "," + _json_filler(MAX)).encode()
+                for cuts in ((MAX,), (MAX - 1, MAX, MAX + 1)):
+                    rendered = _stream(source, cuts)
+                    outcomes[(name, offset, cuts)] = not _leaks(rendered, forbidden)
+        failed = sorted(key for key, ok in outcomes.items() if not ok)
+        self.assertEqual(failed, [])
+
+    def test_streamed_output_matches_one_shot_redaction(self):
+        for name, credential, _forbidden in CREDENTIALS:
+            for shape, text in self._sources(name, credential).items():
+                with self.subTest(case=name, shape=shape):
+                    source = text.encode()
+                    self.assertEqual(_chunked(source, 7_919).decode(), redact_text(text))
+
+    def test_header_value_is_not_cut_from_its_name_when_text_follows(self):
+        # The value and the text after it arrive together, so no pending
+        # context remains at the end of the chunk; the cut after ``Bearer ``
+        # must still be refused because the header match crosses it.
+        for tail in (',"next":"x"', '}', ',more'):
+            with self.subTest(tail=tail):
+                source = f'"h":"Authorization: Bearer {BEARER_TOKEN}{tail}'.encode()
+                rendered = _stream(source, ())
+                self.assertNotIn(BEARER_TOKEN.encode(), rendered)
+                redactor = StreamingRedactor()
+                first = redactor.feed(source)
+                self.assertNotIn(BEARER_TOKEN.encode(), first + redactor.feed(b"\n"))
+
+    def test_multibyte_characters_are_never_split(self):
+        source = ("caf\u00e9\u00a0" + "\u00e0," * 40_000 + "\n").encode()
+        self.assertEqual(_chunked(source, 4_097), source)
+
+    def test_exact_secret_is_never_cut_by_a_delimiter_flush(self):
+        secret = "exact,secret{value}"
+        source = (_json_filler(MAX + 3) + "," + secret + "," + _json_filler(MAX)).encode()
+        start = source.index(secret.encode())
+        for cut in (*range(start - 1, start + len(secret) + 2), MAX, MAX + 1):
+            with self.subTest(cut=cut):
+                rendered = _stream(source, (cut,), secrets=[secret])
+                self.assertNotIn(b"exact,secret", rendered)
+                self.assertNotIn(b"secret{value}", rendered)
+
+    def test_multiline_pem_block_is_withheld_until_its_end_line(self):
+        source = ("log start\n" + PEM + "\nlog end\n").encode()
+        for size in range(1, 24):
+            with self.subTest(size=size):
+                rendered = _chunked(source, size)
+                self.assertFalse(_leaks(rendered, (*PEM_BODY, "PRIVATE KEY")))
+                self.assertIn(b"log start", rendered)
+                self.assertIn(b"log end", rendered)
+
+    def test_unterminated_pem_block_is_redacted_to_the_end(self):
+        source = ("log\n" + PEM.split("-----END")[0]).encode()
+        for size in (1, 5, 64, len(source)):
+            with self.subTest(size=size):
+                rendered = _chunked(source, size)
+                self.assertFalse(_leaks(rendered, PEM_BODY))
+
+
+class LongNonSecretLinesPassThrough(unittest.TestCase):
+    def test_minified_vitest_json_summary_is_intact(self):
+        report = {
+            "numTotalTests": 4000, "success": True,
+            "testResults": [{
+                "name": f"/repo/tests/unit/case-{index}.test.ts", "status": "passed",
+                "assertionResults": [{"title": f"renders-{index}", "status": "passed",
+                                      "duration": index % 17}],
+            } for index in range(1200)],
+        }
+        line = json.dumps(report, separators=(",", ":")).encode() + b"\n"
+        self.assertGreater(len(line), 120 * 1024)
+        self.assertNotIn(b" ", line)
+        for size in (1_000, 4_096, MAX, MAX + 1, len(line)):
+            with self.subTest(size=size):
+                rendered = _chunked(line, size)
+                self.assertNotIn(REDACTION_FAILED.encode(), rendered)
+                self.assertEqual(rendered, line)
+
+    def test_long_reporter_line_without_trailing_newline_is_intact(self):
+        line = ("[" + ",".join(f'"suite{index}>case{index}:ok"' for index in range(9000))
+                + "]").encode()
+        self.assertGreater(len(line), 120 * 1024)
+        for size in (3_000, MAX, len(line)):
+            with self.subTest(size=size):
+                self.assertEqual(_chunked(line, size), line)
+
+    def test_withheld_tail_stays_bounded_during_a_long_line(self):
+        line = _json_filler(5 * MAX).encode()
+        redactor = StreamingRedactor()
+        emitted = b""
+        for index in range(0, len(line), 8_192):
+            emitted += redactor.feed(line[index:index + 8_192])
+            self.assertLessEqual(len(line[:index + 8_192]) - len(emitted), MAX + 8_192)
+        self.assertEqual(emitted + redactor.finish(), line)
+
+
+class GenuineFailuresStayFailClosed(unittest.TestCase):
+    def test_overlong_token_without_delimiters(self):
+        rendered = _chunked(b"x" * (MAX + 5_000) + b"\nafter\n", 4_096)
+        self.assertEqual(rendered, REDACTION_FAILED.encode() + b"after\n")
+
+    def test_overlong_url_with_commas_is_not_split(self):
+        source = ("https://example.test/?q=" + "a," * MAX).encode()
+        rendered = _chunked(source, 10_000)
+        self.assertIn(REDACTION_FAILED.encode(), rendered)
+        self.assertNotIn(b"a,a,", rendered)
+
+    def test_overlong_open_quoted_secret_is_not_split(self):
+        source = ('password="' + PASSWORD + "," * MAX).encode()
+        rendered = _chunked(source, 10_000)
+        self.assertEqual(rendered, REDACTION_FAILED.encode())
+
+    def test_overlong_open_pem_block_is_not_split(self):
+        source = ("-----BEGIN PRIVATE KEY-----\n" + (PEM_BODY[0] + ",\n") * 3000).encode()
+        rendered = _chunked(source, 10_000)
+        self.assertIn(REDACTION_FAILED.encode(), rendered)
+        self.assertFalse(_leaks(rendered, PEM_BODY))
+
+    def test_output_resumes_after_the_end_of_a_failed_key_block(self):
+        source = ("-----BEGIN PRIVATE KEY-----\n" + (PEM_BODY[0] + "\n") * 3000
+                  + "-----END PRIVATE KEY-----\nvisible after\n").encode()
+        for size in (4_096, 65_537):
+            with self.subTest(size=size):
+                rendered = _chunked(source, size)
+                self.assertEqual(rendered, REDACTION_FAILED.encode() + b"\nvisible after\n")
+
+    def test_internal_redaction_error_emits_marker(self):
+        with mock.patch.object(redaction, "_redact_text_impl", side_effect=RuntimeError("boom")):
+            rendered = _chunked(_json_filler(3 * MAX).encode() + b"\n", 50_000)
+        self.assertIn(REDACTION_FAILED.encode(), rendered)
+        self.assertNotIn(b"suite/case", rendered)
+
+
+class ArgvCredentialHints(unittest.TestCase):
+    CASES = {
+        "assignment": ["env", f"PASSWORD={PASSWORD}"],
+        "bearer": ["curl", f"Bearer {BEARER_TOKEN}"],
+        "auth_header": ["curl", f"Authorization: Bearer {BEARER_TOKEN}"],
+        "url_userinfo": ["git", f"https://{BASIC_USER}:{BASIC_PASSWORD}@example.test/r"],
+        "url_query": ["curl", f"https://example.test/p?sig={PASSWORD}"],
+        "private_key": ["tool", PEM],
+        "token_prefix": ["tool", GITHUB],
+        "sensitive_flag": ["tool", "--token", PASSWORD],
+        "invalid_argv": f"tool {PASSWORD}",
+    }
+    SECRETS = (PASSWORD, BEARER_TOKEN, BASIC_USER, BASIC_PASSWORD, GITHUB, *PEM_BODY)
+
+    def test_each_rule_class_is_named(self):
+        for name, argv in self.CASES.items():
+            with self.subTest(rule=name):
+                self.assertTrue(argv_contains_credentials(argv))
+                self.assertIn(name, argv_credential_classes(argv))
+
+    def test_hint_never_echoes_the_value_and_names_safe_alternatives(self):
+        for name, argv in self.CASES.items():
+            with self.subTest(rule=name):
+                hint = argv_credential_hint(argv)
+                self.assertFalse(any(value in hint for value in self.SECRETS))
+                self.assertIn(f"rule: ", hint)
+                self.assertIn(name, hint)
+                self.assertIn("stdin", hint)
+                self.assertIn("project-relative file", hint)
+                self.assertIn("sb secrets run", hint)
+                with self.assertRaises(ValueError) as raised:
+                    require_safe_argv(argv)
+                self.assertEqual(str(raised.exception), hint)
+                self.assertIn("credential-like material", hint)
+
+    def test_classes_agree_with_the_fail_closed_boolean(self):
+        safe = (["tool", "--mode", "safe"], ["tool", "https://example.test/p#x"],
+                ["env", "SANDBOX_SECRET_CANARY_UID=1000"], [])
+        for argv in safe:
+            with self.subTest(argv_len=len(argv)):
+                self.assertFalse(argv_contains_credentials(argv))
+                self.assertEqual(argv_credential_classes(argv), ())
+        for argv in (*self.CASES.values(), [b"bytes"], None, ["x", 1]):
+            self.assertTrue(argv_contains_credentials(argv))
+            self.assertTrue(argv_credential_classes(argv))
+
+    def test_unexplained_refusal_is_reported_as_unclassified(self):
+        with mock.patch.object(redaction, "argv_contains_credentials", return_value=True):
+            self.assertEqual(argv_credential_classes(["tool", "safe"]), ("unclassified",))
+
+    def test_server_cli_refusal_carries_rule_class_without_the_value(self):
+        from sandbox.application.server_cli import _command_argv
+        with self.assertRaises(ValueError) as raised:
+            _command_argv(("remote", "status", "--token", PASSWORD))
+        message = str(raised.exception)
+        self.assertIn("rule: sensitive_flag", message)
+        self.assertIn("sb secrets run", message)
+        self.assertNotIn(PASSWORD, message)
+
+
+if __name__ == "__main__":
+    unittest.main()

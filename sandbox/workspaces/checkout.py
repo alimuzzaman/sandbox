@@ -48,6 +48,51 @@ class WorkspaceMaterializationError(RuntimeError):
         super().__init__(message)
 
 
+# Finite causes of ``workspace_materialization_busy``. Only the first three
+# are transient pre-acceptance conflicts a caller may wait out; an admitted job
+# owning the checkout ends only when that job does.
+BUSY_CHECKOUT_GUARD_HELD = "checkout_guard_held"
+BUSY_ACTIVE_JOB_OWNS_WORKSPACE = "active_job_owns_workspace"
+BUSY_MATERIALIZATION_LOCK_HELD = "materialization_lock_held"
+BUSY_RESTORE_PUBLICATION_RACE = "restore_publication_race"
+BUSY_CAUSES = frozenset({
+    BUSY_CHECKOUT_GUARD_HELD, BUSY_ACTIVE_JOB_OWNS_WORKSPACE,
+    BUSY_MATERIALIZATION_LOCK_HELD, BUSY_RESTORE_PUBLICATION_RACE,
+})
+TRANSIENT_BUSY_CAUSES = frozenset({
+    BUSY_CHECKOUT_GUARD_HELD, BUSY_MATERIALIZATION_LOCK_HELD,
+    BUSY_RESTORE_PUBLICATION_RACE,
+})
+_HOLDER_JOB_FIELD = "job_id"
+_HOLDER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
+
+
+def verified_holder_job_id(rows) -> str | None:
+    """The first well-formed job id among registry admission rows, else None.
+
+    The id is read from the job registry rows that prove the checkout is
+    owned; nothing is synthesized when no row carries a valid id.
+    """
+    for row in rows or ():
+        try:
+            value = row[_HOLDER_JOB_FIELD]
+        except (KeyError, IndexError, TypeError):
+            continue
+        if isinstance(value, str) and _HOLDER_ID.fullmatch(value):
+            return value
+    return None
+
+
+def busy_detail(cause: str, *, holder_job_id: str | None = None) -> dict[str, object]:
+    """Structured detail for one busy refusal: its cause and verified holder."""
+    if cause not in BUSY_CAUSES:
+        raise ValueError("unknown busy cause")
+    detail = dict(busy_cause=cause)
+    if holder_job_id is not None:
+        detail.update(holder_job_id=holder_job_id)
+    return detail
+
+
 def _failure_detail(exc: BaseException, stage: str,
                     roots: tuple[Path, ...]) -> dict[str, object]:
     """Describe an OS-level failure without echoing file contents.
@@ -456,9 +501,12 @@ def _checkout_admission(root):
         with checkout_guard(root):
             yield
     except CheckoutAdmissionError as error:
-        code = ('workspace_materialization_busy' if error.code == 'checkout_admission_busy'
-                else 'workspace_lock_unavailable')
-        raise WorkspaceMaterializationError(code, 'workspace admission lock is unavailable') from None
+        if error.code == 'checkout_admission_busy':
+            raise WorkspaceMaterializationError(
+                'workspace_materialization_busy', 'workspace admission lock is unavailable',
+                busy_detail(BUSY_CHECKOUT_GUARD_HELD)) from None
+        raise WorkspaceMaterializationError(
+            'workspace_lock_unavailable', 'workspace admission lock is unavailable') from None
 
 
 def materialize(plan: MaterializationPlan, *,
@@ -472,7 +520,10 @@ def materialize(plan: MaterializationPlan, *,
                                     project_identity=plan.project_identity)
         if live:
             if len(live) > 128:
-                raise WorkspaceMaterializationError('workspace_materialization_busy', 'checkout admission inventory exceeds its bounded read')
+                raise WorkspaceMaterializationError(
+                    'workspace_materialization_busy', 'checkout admission inventory exceeds its bounded read',
+                    busy_detail(BUSY_ACTIVE_JOB_OWNS_WORKSPACE,
+                                holder_job_id=verified_holder_job_id(live)))
             for row in live:
                 snapshot = json.loads(row['submission_json'])
                 if (plan.request_id is not None and row['request_id'] == plan.request_id
@@ -485,8 +536,10 @@ def materialize(plan: MaterializationPlan, *,
                     return CheckoutMaterializationReceipt(1, str(plan.workspace_path), plan.source_identity,
                         'original-request-replay', 0, 0, None, 'original-request-replay-no-refresh',
                         {'key': plan.lock_key, 'acquired': False, 'released': True})
-            raise WorkspaceMaterializationError('workspace_materialization_busy',
-                                                'an admitted job still owns the checkout')
+            raise WorkspaceMaterializationError(
+                'workspace_materialization_busy', 'an admitted job still owns the checkout',
+                busy_detail(BUSY_ACTIVE_JOB_OWNS_WORKSPACE,
+                            holder_job_id=verified_holder_job_id(live)))
         with managed_checkout_publication(plan.workspace_path):
             return _materialize_locked(plan, link=link, publish_rename=publish_rename)
 
@@ -529,6 +582,7 @@ def _materialize_locked(plan: MaterializationPlan, *, link, publish_rename):
             raise WorkspaceMaterializationError(
                 "workspace_materialization_busy",
                 "source materialization lock is held",
+                busy_detail(BUSY_MATERIALIZATION_LOCK_HELD),
             ) from None
         except OSError:
             raise WorkspaceMaterializationError(

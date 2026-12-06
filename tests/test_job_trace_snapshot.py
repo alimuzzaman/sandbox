@@ -427,5 +427,188 @@ class JobTraceSnapshotTests(unittest.TestCase):
         self.assert_private_matches_owner(path, owner)
 
 
+    def short_preads(self, *, interrupt=False):
+        real = os.pread
+        calls = []
+
+        def pread(descriptor, length, offset):
+            calls.append(length)
+            if interrupt and len(calls) % 5 == 1:
+                raise InterruptedError()
+            return real(descriptor, min(length, 7), offset)
+
+        return patch.object(os, 'pread', side_effect=pread), calls
+
+    def test_short_and_interrupted_preads_still_serve_wal_and_base_rows(self):
+        for checkpoint in (False, True):
+            with self.subTest(checkpoint=checkpoint):
+                if checkpoint:
+                    self.repository.connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                    self.assertEqual(Path(str(self.path) + '-wal').stat().st_size, 0)
+                before = self.fingerprints()
+                patcher, calls = self.short_preads(interrupt=True)
+                with patcher:
+                    trace, legacy = self.readers()
+                self.assert_known(trace)
+                self.assert_known(legacy)
+                self.assertTrue(any(length > 7 for length in calls))
+                self.assertEqual(self.fingerprints(), before)
+
+    def test_end_of_file_during_a_read_is_unavailable(self):
+        with patch.object(os, 'pread', return_value=b''):
+            with self.assertRaises(_trace_snapshot.SnapshotUnavailable):
+                _trace_snapshot._read(0, 16, _trace_snapshot.SnapshotBudget())
+
+    def test_base_header_change_after_a_wal_page_one_read_is_refused(self):
+        # Page 1 comes from the WAL here, so only the post-read check sees the base header.
+        real = _trace_snapshot._read
+        reads = []
+
+        def read(descriptor, length, budget, *, offset=0):
+            data = real(descriptor, length, budget, offset=offset)
+            if length == 100 and offset == 0 and data[:16] == b'SQLite format 3\x00':
+                reads.append(1)
+                if len(reads) == 2:
+                    data[60] ^= 1
+            return data
+
+        with patch.object(_trace_snapshot, '_read', side_effect=read):
+            with self.assertRaises(_trace_snapshot.SnapshotUnavailable):
+                with _trace_snapshot._owner_pages(self.path, _trace_snapshot.SnapshotBudget()) as pages:
+                    self.assertIn(1, pages.frames)
+        self.assertEqual(len(reads), 2)
+
+
+class _FakePages:
+    def __init__(self, page_size=512, reserved=0):
+        self.page_size = page_size
+        self.usable = page_size - reserved
+        self.store = {}
+        self.visits = []
+
+    def page(self, number):
+        self.visits.append(number)
+        if number not in self.store:
+            raise _trace_snapshot.SnapshotUnavailable()
+        return memoryview(self.store[number])
+
+    def overflow(self, number, following, fill=b'o'):
+        page = bytearray(fill * self.page_size)
+        page[:4] = following.to_bytes(4, 'big')
+        self.store[number] = bytes(page)
+
+
+class BTreeBoundsTests(unittest.TestCase):
+    # usable 512 gives a table-leaf local size of 39 bytes and 508 per overflow page.
+    def leaf_cell(self, first_overflow):
+        return b'l' * 39 + first_overflow.to_bytes(4, 'big')
+
+    def test_valid_overflow_chain_is_read(self):
+        pages = _FakePages()
+        pages.overflow(2, 3)
+        pages.overflow(3, 0)
+        payload = _trace_snapshot._payload(pages, self.leaf_cell(2), 0, 39 + 2 * 508, False)
+        self.assertEqual(len(payload), 39 + 2 * 508)
+        self.assertEqual(pages.visits, [2, 3])
+
+    def test_self_referencing_overflow_page_is_refused(self):
+        pages = _FakePages()
+        pages.overflow(2, 2)
+        with self.assertRaises(_trace_snapshot.SnapshotUnavailable):
+            _trace_snapshot._payload(pages, self.leaf_cell(2), 0, 39 + 3 * 508, False)
+        self.assertEqual(pages.visits, [2])
+
+    def test_two_page_overflow_cycle_is_refused(self):
+        pages = _FakePages()
+        pages.overflow(2, 3)
+        pages.overflow(3, 2)
+        with self.assertRaises(_trace_snapshot.SnapshotUnavailable):
+            _trace_snapshot._payload(pages, self.leaf_cell(2), 0, 39 + 3 * 508, False)
+        self.assertEqual(pages.visits, [2, 3])
+
+    def test_cycle_that_fills_the_payload_is_refused_by_the_last_pointer(self):
+        pages = _FakePages()
+        pages.overflow(2, 3)
+        pages.overflow(3, 2)
+        with self.assertRaises(_trace_snapshot.SnapshotUnavailable):
+            _trace_snapshot._payload(pages, self.leaf_cell(2), 0, 39 + 2 * 508, False)
+
+    def interior(self, pages, kind, cell):
+        page = bytearray(pages.page_size)
+        page[0] = kind
+        page[3:5] = (1).to_bytes(2, 'big')
+        page[8:12] = (9).to_bytes(4, 'big')
+        page[12:14] = cell.to_bytes(2, 'big')
+        pages.store[2] = bytes(page)
+
+    def test_interior_cell_without_room_for_a_child_pointer_is_refused(self):
+        for kind in (2, 5):
+            for reserved in (0, 16):
+                pages = _FakePages(reserved=reserved)
+                with self.subTest(kind=kind, reserved=reserved):
+                    self.interior(pages, kind, pages.usable - 4)
+                    _trace_snapshot._node(pages, 2)
+                    for cell in (pages.usable - 3, pages.usable - 1):
+                        self.interior(pages, kind, cell)
+                        with self.assertRaises(_trace_snapshot.SnapshotUnavailable):
+                            _trace_snapshot._node(pages, 2)
+
+    def test_leaf_cell_near_the_end_is_still_accepted(self):
+        pages = _FakePages()
+        page = bytearray(pages.page_size)
+        page[0] = 13
+        page[3:5] = (1).to_bytes(2, 'big')
+        page[8:10] = (pages.usable - 1).to_bytes(2, 'big')
+        pages.store[2] = bytes(page)
+        self.assertEqual(_trace_snapshot._node(pages, 2)[2], [pages.usable - 1])
+
+    def test_record_value_past_the_payload_is_refused_before_decoding(self):
+        for kind, body in ((4, b'\x01\x02'), (6, b'\x00' * 7), (13 + 2 * 4, b'abc'),
+                           (12 + 2 * 3, b'\xff')):
+            header = bytes([2, kind])
+            with self.subTest(kind=kind):
+                with self.assertRaises(_trace_snapshot.SnapshotUnavailable):
+                    _trace_snapshot._record(header + body)
+        self.assertEqual(_trace_snapshot._record(bytes([2, 4]) + b'\x00\x00\x01\x00'), [256])
+
+
+class RegistryWalDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / 'jobs.sqlite3'
+
+    def test_missing_files_report_zero_without_creating_them(self):
+        result = _trace_snapshot.registry_wal_diagnostics(self.path)
+        self.assertEqual(result, {'db_bytes': 0, 'wal_bytes': 0,
+                                  'wal_limit_bytes': _trace_snapshot.WAL_BYTES,
+                                  'wal_ratio': 0.0, 'wal_warning': False})
+        self.assertEqual(list(Path(self.temp.name).iterdir()), [])
+
+    def test_sizes_and_warning_threshold(self):
+        wal = Path(str(self.path) + '-wal')
+        self.path.write_bytes(b'd' * 4096)
+        with patch.object(_trace_snapshot, 'WAL_BYTES', 1000):
+            for size, warning in ((0, False), (749, False), (750, True), (1200, True)):
+                with self.subTest(size=size):
+                    wal.write_bytes(b'w' * size)
+                    before = (self.path.read_bytes(), wal.read_bytes())
+                    result = _trace_snapshot.registry_wal_diagnostics(self.path)
+                    self.assertEqual(result['db_bytes'], 4096)
+                    self.assertEqual(result['wal_bytes'], size)
+                    self.assertEqual(result['wal_limit_bytes'], 1000)
+                    self.assertEqual(result['wal_ratio'], round(size / 1000, 4))
+                    self.assertIs(result['wal_warning'], warning)
+                    self.assertEqual((self.path.read_bytes(), wal.read_bytes()), before)
+
+    def test_the_real_cap_is_256_mib(self):
+        result = _trace_snapshot.registry_wal_diagnostics(self.path)
+        self.assertEqual(result['wal_limit_bytes'], 256 * 1024 * 1024)
+
+    def test_a_non_regular_wal_counts_as_zero(self):
+        Path(str(self.path) + '-wal').mkdir()
+        self.assertEqual(_trace_snapshot.registry_wal_diagnostics(self.path)['wal_bytes'], 0)
+
+
 if __name__ == '__main__':
     unittest.main()

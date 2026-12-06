@@ -489,17 +489,26 @@ class ArgvCredentialHints(unittest.TestCase):
     def test_overflow_before_bearer_or_basic_quoted_value_discards_whole_secret(self):
         limit = StreamingRedactor.max_pending_bytes
         marker = "SCHEME_QUOTED_SECRET_MARKER"
+        pad = b"x" * (limit + 64)
         cases = (
-            ("Bearer", '"', [b'Bearer "first ' + marker.encode() + b' end"\nafter\n']),
-            ("Basic", "'", [b"Basic 'user " + marker.encode() + b" pass'\nafter\n"]),
-            ("Bearer split", '"', [b"Be", b"arer", b'  "first ', marker.encode(), b' end"\nafter\n']),
-            ("Basic ctrl", '"', [b"Ba\x00sic\t\"user ", marker.encode(), b' pass"\nafter\n']),
+            ("after = Bearer", pad + b"password = ", [b'Bearer "first ' + marker.encode() + b' end"\nafter\n']),
+            ("after = Basic", pad + b"password = ", [b"Basic 'user " + marker.encode() + b" pass'\nafter\n"]),
+            ("after = Bearer split", pad + b"password = ", [b"Be", b"arer", b'  "first ', marker.encode(), b' end"\nafter\n']),
+            ("after = Basic ctrl", pad + b"password = ", [b"Ba\x00sic\t\"user ", marker.encode(), b' pass"\nafter\n']),
+            ("inside Bea", pad + b"password = Bea", [b'rer "first ' + marker.encode() + b' end"\nafter\n']),
+            ("inside B", pad + b"password = B", [b"a", b"sic 'user " + marker.encode() + b" pass'\nafter\n"]),
+            ("inside Bearer before space", pad + b"password = Bearer", [b' "first ' + marker.encode() + b' end"\nafter\n']),
+            ("inside auth Bear", pad + b"authorization: Bear", [b"er ", b'"first ' + marker.encode() + b' end"\nafter\n']),
+            ("unquoted ctrl \\x0b", pad + b"password = val", [b"\x0b" + marker.encode() + b" after\n"]),
+            ("unquoted ctrl \\x0c", pad + b"password = val", [b"\x0c" + marker.encode() + b" after\n"]),
+            ("unquoted ctrl \\x1f", pad + b"password = val", [b"\x1f" + marker.encode() + b" after\n"]),
         )
-        for label, _q, tail_chunks in cases:
+        for label, head, tail_chunks in cases:
             with self.subTest(label=label):
                 redactor = StreamingRedactor()
-                filler = b"x" * (limit + 64) + b" password = "
-                out = redactor.feed(filler)
+                first_out = redactor.feed(head)
+                self.assertIn(REDACTION_FAILED.encode(), first_out)
+                out = first_out
                 for chunk in tail_chunks:
                     out += redactor.feed(chunk)
                 out += redactor.feed(b"", final=True)

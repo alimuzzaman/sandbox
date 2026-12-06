@@ -100,6 +100,12 @@ _AWAITING_CREDENTIAL_VALUE = re.compile(
     rb"(?i)(?:(?:(?<![A-Za-z0-9])authorization[ \t]*:|" + _NAME.encode() + rb"[ \t]*[=:])"
     rb"[ \t]*(?:(?:bearer|basic)[ \t]+)?|(?<![A-Za-z0-9])bearer[ \t]+)\Z"
 )
+# A credential context whose overflow cut landed inside a leading ``Bearer``
+# or ``Basic`` scheme word before the space and value arrive.
+_AWAITING_SCHEME_PREFIX = re.compile(
+    rb"(?i)(?:(?<![A-Za-z0-9])authorization[ \t]*:|" + _NAME.encode() + rb"[ \t]*[=:])"
+    rb"[ \t]*(?P<scheme>b|be|bea|bear|beare|bearer|ba|bas|basi|basic)\Z"
+)
 # Horizontal whitespace and stripped control bytes before an awaited value.
 _AWAITED_VALUE_START = re.compile(rb"[^ \t\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # Where a discarded open quoted value can end: its closing quote or a line
@@ -563,6 +569,11 @@ class StreamingRedactor:
                 elif _AWAITING_CREDENTIAL_VALUE.search(pending_text) is not None:
                     # The withheld tail ends before the value starts.
                     self._discard_awaiting_value = True
+                else:
+                    scheme_match = _AWAITING_SCHEME_PREFIX.search(pending_text)
+                    if scheme_match is not None:
+                        self._discard_awaiting_value = True
+                        self._discard_scheme_buf = bytearray(scheme_match.group("scheme").lower())
             return redact_text(
                 complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
             ).encode() + REDACTION_FAILED.encode()
@@ -625,9 +636,12 @@ class StreamingRedactor:
             break
         quote = self._discard_quote
         if quote is None:
+            # Stop only at real ASCII whitespace that redact_text preserves;
+            # stripped control bytes such as \x0b/\x0c/\x1c-\x1f are part of
+            # the same unquoted value in whole-buffer redaction.
             boundary = next(
                 (index for index, item in enumerate(chunk[position:], position)
-                 if chr(item).isspace()), None,
+                 if item in (0x20, 0x09, 0x0a, 0x0d)), None,
             )
             return None if boundary is None else boundary + 1
         while True:

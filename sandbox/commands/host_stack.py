@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -39,6 +40,7 @@ PROBE_UNAVAILABLE = "stack_port_probe_unavailable"
 SECRETS_MISSING = "stack_secrets_missing"
 SOURCE_UNRELATED = "stack_source_unrelated"
 REMOTE_UNKNOWN = "stack_remote_unknown"
+QUERY_INVALID = "stack_list_query_invalid"
 
 ACTIVE_LIFECYCLES = frozenset({"accepted", "queued", "running", "cancelling"})
 _PORT_PROBE = (
@@ -872,8 +874,12 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
         argv = hosting_cmd._host_delivery_guidance(
             future, remote_name, request_id=request_id, source_commit=ref.commit,
             timeout=_submission_timeout(validated), json_output=True)
-        return result("plan", validated, ports, hostnames, source_root=None, submission=argv,
-                      stored=checked["record"], request_id=request_id, missing=missing)
+        clock.lap("edge")
+        edge = _plan_edge_preflight(entry, remote_name, validated, state)
+        payload = result("plan", validated, ports, hostnames, source_root=None, submission=argv,
+                         stored=checked["record"], request_id=request_id, missing=missing)
+        payload["edge_preflight"] = edge
+        return payload
 
     sweep = None
     with stack_registry.locked() as registry:
@@ -988,6 +994,30 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
     return payload
 
 
+def _plan_edge_preflight(entry, remote_name: str, validated: dict, state: dict) -> dict:
+    """The apply's read-only ``cloudflare.dns: wildcard`` checks, run at plan time.
+
+    Uses the same ``_wildcard_preflight`` the apply runs under its authority, so a
+    name the wildcard cannot answer (``wildcard_name_ineligible``) or a conflicting
+    ``*.<zone>`` record refuses the plan too. Only reads: zone and records. When no
+    provider credential is available here, the plan says it did not check.
+    """
+    if not hosting.wildcard_zone(validated):
+        return {"checked": False, "reason": "not_wildcard"}
+    import sandbox.core._cloudflare as cloudflare
+    from sandbox.commands import hosting as hosting_cmd
+    try:
+        client = cloudflare.Client()
+    except cloudflare.CloudflareError as exc:
+        return {"checked": False, "reason": getattr(exc, "code", None) or "provider_unavailable"}
+    state_entry = (state.get("hosts") or {}).get(hosting.state_key(remote_name, validated))
+    try:
+        hosting_cmd._wildcard_preflight(entry, validated, state_entry, client)
+    except cloudflare.CloudflareError as exc:
+        return {"checked": False, "reason": getattr(exc, "code", None) or "provider_failed"}
+    return {"checked": True, "zone": hosting.wildcard_zone(validated)}
+
+
 def dispatched_login_hint(args, ref_commit: str) -> str | None:
     """For a joined remote's `stack up`: how to get the autologin link, or None.
 
@@ -1081,7 +1111,112 @@ def _list_row(local: dict | None, remote_item: dict | None, remote_state: str) -
     return row
 
 
+MAX_QUERY_CHARS = 200
+_PANEL_BASE_RE = re.compile(r"https?://[A-Za-z0-9.-]+(?::\d{1,5})?/?")
+
+
+def _panel_base(entry) -> str | None:
+    """The remote's registered Sandbox web panel origin, when one is recorded."""
+    value = entry.get("panel_url") if isinstance(entry, dict) else None
+    if isinstance(value, str) and _PANEL_BASE_RE.fullmatch(value):
+        return value.rstrip("/")
+    return None
+
+
+def _row_urls(hostnames) -> dict:
+    """Site URLs by role, from the recorded route hostnames (role from the first label)."""
+    urls: dict = {}
+    for hostname in [name for name in hostnames or [] if isinstance(name, str) and name]:
+        label = hostname.split(".", 1)[0]
+        role = ("tailnet" if hostname.endswith(".ts.net") else
+                "hub" if label == "hub" or label.startswith("hub-") else
+                "admin" if label == "admin" or label.startswith("admin-") else
+                "mailpit" if label in {"mail", "mailpit"} or label.startswith(("mail-", "mailpit-")) else
+                "app")
+        urls.setdefault(role, f"https://{hostname}/")
+    return urls
+
+
+def _row_commands(remote_name: str, row: dict) -> dict:
+    """Copy-pasteable follow-up commands for one row; names only, never secrets."""
+    from sandbox.hosting.server_login_url import follow_up_command
+    slug = row.get("slug")
+    if row.get("kind") == "stack" and isinstance(slug, str) and slug:
+        select = ["--name", slug]
+        delete = ["sb", "host", "stack", "down", "--remote", remote_name, *select, "--confirm"]
+        login = follow_up_command(remote_name, slug)
+    elif row.get("project") and row.get("environment"):
+        select = ["--target", f"{row['project']}/{row['environment']}"]
+        delete = ["sb", "host", "destroy", "--remote", remote_name, *select, "--confirm"]
+        login = shlex.join(["sb", "host", "login-url", "--remote", remote_name, *select, "--confirm"])
+    else:
+        return {"delete_cmd": None, "login_cmd": None, "exec_cmd": None, "logs_cmd": None}
+    base = ["--remote", remote_name, *select]
+    return {"delete_cmd": shlex.join(delete), "login_cmd": login,
+            "exec_cmd": shlex.join(["sb", "host", "exec", *base]) + " --service <service> -- <command>",
+            "logs_cmd": shlex.join(["sb", "host", "logs", *base, "--lines", "200"])}
+
+
+def _enrich(remote_name: str, row: dict, panel_base: str | None) -> dict:
+    """Add urls, panel links and commands; existing keys keep their values."""
+    from sandbox.hosting.panel_view import stack_page_path, target_page_path
+    slug = row.get("slug")
+    if row.get("kind") == "stack" and isinstance(slug, str) and slug:
+        page = stack_page_path("controller", remote_name, slug)
+    elif row.get("project") and row.get("environment"):
+        page = target_page_path("controller", remote_name, str(row["project"]), str(row["environment"]))
+    else:
+        page = None
+    extra = {"urls": _row_urls(row.get("hostnames")), "panel_path": page,
+             "panel_url": f"{panel_base}{page}" if panel_base and page else None,
+             "commands": _row_commands(remote_name, row)}
+    if not row.get("compose_project") and row.get("project") and row.get("environment"):
+        extra["compose_project"] = hosting.compose_project_name(
+            {"project": row["project"], "environment": row["environment"]})
+    return {**row, **{key: value for key, value in extra.items() if key not in row or row[key] is None}}
+
+
+def _matches(row: dict, name: str | None, query: str | None) -> bool:
+    if name and name not in {row.get("slug"), row.get("project"), row.get("compose_project")}:
+        return False
+    if not query:
+        return True
+    haystack = [row.get(key) for key in ("slug", "project", "environment", "compose_project")]
+    haystack += list(row.get("hostnames") or []) + list((row.get("urls") or {}).values())
+    return any(query in str(value).lower() for value in haystack if value)
+
+
+def _list_filters(args) -> tuple[str | None, str | None]:
+    name = getattr(args, "name", None) or None
+    query = getattr(args, "query", None)
+    if query is not None:
+        query = " ".join(str(query).split()).lower()
+        if len(query) > MAX_QUERY_CHARS or any(ord(char) < 32 for char in query):
+            raise StackCommandError(QUERY_INVALID,
+                                    f"--query must be at most {MAX_QUERY_CHARS} printable characters")
+    return name, query or None
+
+
 def _list(args) -> dict:
+    name, query = _list_filters(args)
+    payload, entry = _list_unfiltered(args)
+    remote_name = payload["remote"]
+    panel_base = _panel_base(entry)
+    payload["stacks"] = [row for row in (_enrich(remote_name, row, panel_base)
+                                         for row in payload["stacks"]) if _matches(row, name, query)]
+    if "targets" in payload:
+        payload["targets"] = [row for row in (_enrich(remote_name, row, panel_base)
+                                              for row in payload["targets"]) if _matches(row, name, query)]
+        if query:
+            payload["unclassified"] = [item for item in payload["unclassified"] if query in str(item).lower()]
+            payload["invalid"] = [item for item in payload["invalid"]
+                                  if query in str(item.get("compose_project")).lower()]
+    if name or query:
+        payload["filters"] = {"name": name, "query": query}
+    return payload
+
+
+def _list_unfiltered(args) -> tuple[dict, dict]:
     entry_name = getattr(args, "remote", None)
     if not entry_name:
         raise StackCommandError(REMOTE_UNKNOWN, "--remote is required")
@@ -1115,7 +1250,10 @@ def _list(args) -> dict:
     if listing is not None:
         payload.update({"targets": targets, "unclassified": listing.get("unclassified") or [],
                         "invalid": listing.get("invalid") or [], "policy": listing.get("policy")})
-    return payload
+        if "truncated" in listing:
+            # A partial listing stays visibly partial after enrichment and filters.
+            payload["truncated"] = listing["truncated"]
+    return payload, entry
 
 
 def _destroy(entry, remote_name, project, environment, lock_wait, after_removal=None) -> dict:
@@ -1456,6 +1594,19 @@ def _when(value) -> str:
     return str(value) if value else "never"
 
 
+def _follow_up_lines(item: dict) -> list[str]:
+    lines = []
+    urls = item.get("urls") or {}
+    if urls:
+        lines.append("  urls: " + ", ".join(f"{role}={url}" for role, url in sorted(urls.items())))
+    if item.get("panel_url") or item.get("panel_path"):
+        lines.append(f"  panel: {item.get('panel_url') or item.get('panel_path')}")
+    delete = (item.get("commands") or {}).get("delete_cmd")
+    if delete:
+        lines.append(f"  delete: {delete}")
+    return lines
+
+
 def _render_text(payload: dict) -> str:
     action = payload["action"]
     if action == "stack-list":
@@ -1464,7 +1615,8 @@ def _render_text(payload: dict) -> str:
             lines.append(f"remote records unavailable ({payload['remote_error']['code']}); "
                          "showing this controller's stacks only")
         if not payload["stacks"]:
-            lines.append(f"no stacks on {payload['remote']}")
+            lines.append(f"no stacks on {payload['remote']}"
+                         + (" matching the filters" if payload.get("filters") else ""))
         for item in payload["stacks"]:
             last = item.get("last_apply") or {}
             ports = ", ".join(f"{name}={port}" for name, port in (item.get("ports") or {}).items()) or "none"
@@ -1481,6 +1633,7 @@ def _render_text(payload: dict) -> str:
             lines.append(f"  hosts: {', '.join(item.get('hostnames') or [])}")
             lines.append(f"  ports: {ports}")
             lines.append("  uses: " + (", ".join(item.get("uses") or []) or "none"))
+            lines.extend(_follow_up_lines(item))
             if last:
                 requested = f", commit {last['commit'][:12]}" if last.get("commit") else ""
                 lines.append(f"  last apply: {last.get('status', 'unknown')} at {last.get('at')} "
@@ -1488,6 +1641,7 @@ def _render_text(payload: dict) -> str:
         for item in payload.get("targets") or []:
             lines.append(f"target {item['project']}/{item['environment']}  lifetime: {item.get('lifetime')}  "
                          f"expires: {_when(item.get('expires_at'))}")
+            lines.extend(_follow_up_lines(item))
         for name in payload.get("unclassified") or []:
             lines.append(f"unclassified {name} (protected)")
         for item in payload.get("invalid") or []:

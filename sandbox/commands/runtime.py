@@ -51,6 +51,111 @@ _GUIDES = {
     ),
 }
 
+# `sb guide` intent groups.  Each recipe is (command, purpose, search keywords).
+# Project-kind commands from _GUIDES join the group named in _GUIDE_KIND_INTENT;
+# the rest land in Local Dev.  `sb guide --search` matches every field here.
+_GUIDE_INTENTS = (
+    ("discover", "Discover / Inventory", (
+        ("./sb guide --search <keyword>",
+         "Find the 1-line recipe for a task.",
+         "help find search how recipe"),
+        ("./sb remote list --json", "List registered remotes.", "remotes vps server inventory"),
+        ("./sb instances --json", "List local instances with status and ports.",
+         "instance inventory local"),
+        ("./sb instances --remote <R> --json", "List instances on a remote.",
+         "instance inventory"),
+        ("./sb host stack list --remote <R> --json", "List the hosted stacks recorded on a remote.",
+         "stacks hosted inventory"),
+        ("./sb workspace list --remote <R> --json", "List remote workspaces (read-only).",
+         "workspaces inventory"),
+        ("./sb job-list --remote <R> --active-only --json", "List running durable jobs on a remote.",
+         "jobs inventory running"),
+    )),
+    ("local-dev", "Local Dev", (
+        ("./sb snapshot <name>", "Save DB + uploads before a risky change.",
+         "snapshot backup save"),
+        ("./sb restore <name>", "Restore a saved snapshot (resets the DB first).",
+         "snapshot restore rollback"),
+        ("./sb apply --project-dir .", "Reconcile a live instance to its config in place.",
+         "reconcile config update"),
+    )),
+    ("remote-jobs", "Remote Jobs", (
+        ("./sb job-status <id> --remote <R> --wait --follow-children",
+         "Wait for a durable job and its children to finish.",
+         "wait poll follow children nested job"),
+        ("./sb job-status <id> --remote <R> --json", "Read one durable job's lifecycle.",
+         "job poll state"),
+        ("./sb job-output <id> --remote <R> --stream stderr --tail-bytes 8192 --wait-seconds 20 --json",
+         "Read bounded retained job output.", "job output logs tail wait"),
+        ("./sb ci run .github/workflows/<file>.yml --remote <R> --workspace ci-run --timeout 1200 --json",
+         "Run a GitHub Actions workflow as durable remote jobs.", "ci workflow actions github"),
+    )),
+    ("hosted-stacks", "Hosted Stacks", (
+        ("./sb host stack list --remote <R> --json", "List stacks on a remote.",
+         "stacks hosted inventory"),
+        ("./sb host stack up --remote <R> --template sandbox.hosting.yml --name <slug> --confirm --json",
+         "Deploy a per-slug stack from a committed template (--plan previews).",
+         "deploy create start hosted"),
+        ("./sb host stack down --remote <R> --name <slug> --confirm",
+         "Stop and remove one stack.", "stop teardown hosted"),
+        ("./sb host logs --remote <R> --name <slug>", "Read a stack's recent service logs.",
+         "logs debug hosted"),
+        ("./sb host share create --remote <R> --stack <slug> --json",
+         "Make a share link for a private stack.", "share link private hosted"),
+    )),
+    ("exec-debug", "Exec / Debug", (
+        ("./sb host exec --remote <R> --name <slug> -- <cmd>",
+         "Run one command in a hosted stack service (add --service <svc> to pick one).",
+         "run shell command hosted stack"),
+        ("./sb wp --remote <R> --project-dir . --timeout 60 -- <wp args>",
+         "Run WP-CLI on a deployed remote instance.", "wp wordpress cli"),
+        ("./sb doctor", "Diagnose one local instance and controller health.",
+         "debug diagnose health"),
+        ("./sb resources status --remote <R> --fast --json", "Show remote disk capacity and attribution.",
+         "disk storage space resources"),
+        ("./sb secrets inspect --source <alias> --mode keys --json",
+         "List secret key names without values.", "secret secrets credential key"),
+        ("./sb feedback submit --category bug --severity high --summary \"<finding>\" --details \"<evidence>\" --json",
+         "Record a Sandbox defect or workaround.", "feedback bug report"),
+    )),
+    ("teardown", "Teardown", (
+        ("./sb down", "Stop the local instance's containers.", "stop teardown"),
+        ("./sb instance delete <name>", "Permanently delete one instance.",
+         "delete remove destroy instance"),
+        ("./sb workspace release <name> --remote <R>",
+         "Release a remote workspace so the next reap reclaims it.", "release workspace cleanup"),
+        ("./sb host stack down --remote <R> --name <slug> --confirm",
+         "Stop and remove one hosted stack.", "stop teardown stack hosted"),
+        ("./sb job-cleanup <id> --remote <R> --logs --artifacts --metrics --json",
+         "Delete a terminal job's retained evidence.", "job cleanup logs artifacts"),
+    )),
+)
+
+_GUIDE_KIND_INTENT = {
+    "exec": "exec-debug",
+    "logs": "exec-debug",
+    "jobs": "remote-jobs",
+    "deploy": "remote-jobs",
+}
+
+# Query words that mean the same task.  A query word in a group matches every
+# word in that group.
+_GUIDE_SYNONYMS = (
+    frozenset({"delete", "rm", "remove", "destroy", "teardown", "down", "release",
+               "cleanup", "clean", "reap"}),
+    frozenset({"list", "ls", "inventory"}),
+    frozenset({"wait", "poll", "follow"}),
+    frozenset({"job", "jobs"}),
+    frozenset({"exec", "shell"}),
+    frozenset({"stack", "stacks", "hosted"}),
+    frozenset({"remote", "remotes", "vps"}),
+    frozenset({"secret", "secrets", "credential", "credentials"}),
+    frozenset({"snapshot", "snapshots", "restore", "backup"}),
+    frozenset({"wp", "wordpress"}),
+    frozenset({"feedback", "bug", "report"}),
+    frozenset({"logs", "log", "tail"}),
+)
+
 # The registry is the source of truth for the public command inventory.  Keep
 # this exclusion explicit even when it is empty: a future controller-only
 # command must opt out here rather than silently disappearing from `sb guide`.
@@ -81,7 +186,7 @@ def _guide_invocation() -> str:
 
 def _with_invocation(command: str, invocation: str) -> str:
     """Replace the checked-in wrapper prefix in a curated guide command."""
-    return command.replace("./sb", invocation, 1)
+    return command.replace("./sb", invocation)
 
 
 def _public_command_catalog(invocation: str) -> list[dict[str, str]]:
@@ -394,6 +499,8 @@ def configure_guide_parser(parser) -> None:
     parser.add_argument("--local", action="store_true",
                         help="explicitly select the host-local guide context")
     parser.add_argument("--json", action="store_true", help="emit a machine-readable command catalog")
+    parser.add_argument("--search", metavar="KEYWORD",
+                        help="print only the recipes matching KEYWORD (e.g. delete, stack, exec, wait)")
 
 
 def _require_matching_remote_instance(args, target) -> None:
@@ -1115,12 +1222,19 @@ def cmd_guide(_cfg, args) -> None:
         for name, command, purpose in _GUIDES[selected]
     ]
     command_catalog = _public_command_catalog(invocation)
+    intents = _guide_intents(commands, invocation)
+    search = getattr(args, "search", None)
+    if search is not None:
+        _emit_guide_search(search, intents, command_catalog, selected,
+                           as_json=bool(getattr(args, "json", False)))
+        return
     payload = {
         "mode": "cli-first",
         "project_kind": selected,
         "project_root": root,
         "skill": f"{invocation} skill show sandbox-cli",
         "commands": commands,
+        "intents": intents,
         "command_catalog": command_catalog,
         "command_catalog_exclusions": sorted(GUIDE_INTERNAL_ONLY_COMMANDS),
         "mcp": f"optional; use {invocation} mcp only when an MCP client needs live tools",
@@ -1132,14 +1246,109 @@ def cmd_guide(_cfg, args) -> None:
     if root:
         print(f"  project: {root}")
     print(f"  skill:   {invocation} skill show sandbox-cli")
+    print(f"  search:  {invocation} guide --search <keyword>   (delete, stack, exec, wait, secret, ...)")
     print("  Configured remote execution is the default; use --local deliberately.")
     print("  MCP is optional; for live remote jobs prefer the co-located remote MCP server.")
     print("  Tear down what you start when done (down, instance delete, workspace release,")
     print("  host stack down --confirm) unless asked to keep it; ad-hoc containers use --rm.")
-    for item in commands:
-        print(f"  {item['command']:<58} {item['purpose']}")
+    for group in intents:
+        print(f"  {group['title']}:")
+        for item in group["recipes"]:
+            print(f"    {item['command']}")
+            print(f"        {item['purpose']}")
     print("  public command catalog:")
     print("    " + ", ".join(item["name"] for item in command_catalog))
+
+
+def _guide_intents(commands, invocation: str) -> list[dict]:
+    """Group the project-kind commands and the static recipes by intent."""
+    groups = []
+    for intent, title, recipes in _GUIDE_INTENTS:
+        items = [
+            {"name": item["name"], "command": item["command"], "purpose": item["purpose"],
+             "keywords": item["name"]}
+            for item in commands
+            if _GUIDE_KIND_INTENT.get(item["name"], "local-dev") == intent
+        ]
+        items.extend(
+            {"command": _with_invocation(command, invocation), "purpose": purpose,
+             "keywords": keywords}
+            for command, purpose, keywords in recipes
+        )
+        groups.append({"intent": intent, "title": title, "recipes": items})
+    return groups
+
+
+def _guide_words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _guide_query_matches(query_words, text: str) -> bool:
+    """Every query word must match a word of text, through its synonym group."""
+    words = _guide_words(text)
+    for query in query_words:
+        wanted = {query}
+        for group in _GUIDE_SYNONYMS:
+            if query in group:
+                wanted |= group
+        if wanted & words:
+            continue
+        if len(query) >= 4 and any(word.startswith(query) for word in words):
+            continue
+        return False
+    return True
+
+
+def _guide_recipe_matches(query_words, intents, *, by_intent: bool) -> list[dict]:
+    matches, seen = [], set()
+    for group in intents:
+        if by_intent and not _guide_query_matches(query_words, f"{group['intent']} {group['title']}"):
+            continue
+        for item in group["recipes"]:
+            text = " ".join((item["command"], item["purpose"], item["keywords"]))
+            if item["command"] in seen or not (by_intent or _guide_query_matches(query_words, text)):
+                continue
+            seen.add(item["command"])
+            matches.append({"intent": group["intent"], "command": item["command"],
+                            "purpose": item["purpose"]})
+    return matches
+
+
+def _emit_guide_search(search: str, intents, command_catalog, selected: str, *, as_json: bool) -> None:
+    query_words = sorted(_guide_words(search))
+    if not query_words:
+        die("guide --search needs a keyword, for example: guide --search delete")
+    # Recipe text wins; an intent name (discover, teardown, ...) selects its
+    # whole group only when no single recipe matches.
+    matches = _guide_recipe_matches(query_words, intents, by_intent=False) \
+        or _guide_recipe_matches(query_words, intents, by_intent=True)
+    catalog = [
+        item for item in command_catalog
+        if _guide_query_matches(query_words, f"{item['name']} {item['aliases']}")
+    ]
+    found = bool(matches or catalog)
+    if as_json:
+        print(json.dumps({
+            "mode": "cli-first",
+            "project_kind": selected,
+            "query": search,
+            "matches": matches,
+            "command_catalog": catalog,
+        }))
+    else:
+        if matches:
+            print(f"Recipes matching {search!r}:")
+            for item in matches:
+                print(f"{item['command']}  # {item['purpose']}")
+        if catalog:
+            print("Commands (run <command> --help for flags):")
+            for item in catalog:
+                print(f"  {item['command']:<28} {item['purpose']}")
+        if not found:
+            print(f"No guide recipe matches {search!r}; run guide without --search for the full list.",
+                  file=sys.stderr)
+    if not found:
+        raise SystemExit(1)
 
 
 register_specs((

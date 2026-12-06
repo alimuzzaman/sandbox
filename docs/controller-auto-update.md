@@ -129,9 +129,17 @@ To stay quiet:
 
 - pinned, no-upstream and dirty notices print only when the newer revision is
   already known locally, so the claim is checked; they never fetch;
+- the `not on origin/<branch>` skip notice is suppressed on stderr by default
+  so agents and humans using feature-branch remotes do not get repeated noise
+  (set `SANDBOX_AUTO_UPDATE=1` to print it again; real failures such as dirty,
+  locked, fetch failure, fast-forward failure, rollback, and stranded checkouts
+  still print);
 - a revision refused after a fetch is remembered for 6 hours, a failed fetch
   for 15 minutes, and neither fetches nor prints again inside that window. A
-  remote migrated from an unpublished feature branch is refused once.
+  remote migrated from an unpublished feature branch is refused once;
+- callers that want structured visibility into the most recent check can read
+  `sandbox.controller_update.hook.last_outcome()` (a JSON-safe dict with
+  `status`, `reason`, and optional `notice` / `quiet`).
 
 ## Never updates
 

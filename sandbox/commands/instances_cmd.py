@@ -977,6 +977,72 @@ def _cleanup_native_owner(cfg, owner) -> bool:
     return True
 
 
+def _delete_confirm_command(args) -> str:
+    import shlex
+    argv = ["sb", "instance", "delete", args.name, "--yes"]
+    remote_name = getattr(args, "remote", None)
+    if remote_name and not getattr(args, "local", False):
+        argv += ["--remote", remote_name]
+    if getattr(args, "creation_context_json", None) is not None:
+        argv += ["--creation-context-json", args.creation_context_json]
+    if getattr(args, "expected_incarnation", None) is not None:
+        argv += ["--expected-incarnation", args.expected_incarnation]
+    return shlex.join(argv)
+
+
+def _emit_delete_preview(args, preview: dict) -> None:
+    """Print what `instance delete` would remove; the caller changes nothing."""
+    payload = {"ok": True, "action": "instance-delete", "dry_run": True, "name": args.name,
+               "mutations": 0, **preview, "confirm_cmd": _delete_confirm_command(args)}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, sort_keys=True))
+        return
+    where = f" on remote '{payload['remote']}'" if payload.get("remote") else ""
+    print(f"dry run: `instance delete {args.name}`{where} would remove ({payload.get('kind')}):")
+    removal = payload.get("would_remove") or {}
+    for key in sorted(removal):
+        value = removal[key]
+        if isinstance(value, list):
+            for item in value:
+                print(f"  {key}: {item}")
+        elif value not in (None, False, ""):
+            print(f"  {key}: {value}")
+    print(f"nothing was changed; to delete, run: {payload['confirm_cmd']}")
+
+
+def _local_delete_preview(cfg, name: str, owner) -> dict:
+    """Read-only: the artifacts a local `instance delete` of ``name`` removes."""
+    owner = owner if isinstance(owner, Mapping) else None
+    base = {"target": "local", "project_root": (owner or {}).get("root"),
+            "label": (owner or {}).get("label")}
+    registry = bool(owner and owner.get("root"))
+    if owner and owner.get("runtime_mode") == "managed_native":
+        return {**base, "kind": "managed_native",
+                "would_remove": {"native_runtime": name, "registry_entry": registry}}
+    if owner and owner.get("kind") == "compose":
+        return {**base, "kind": "compose",
+                "would_remove": {"compose_stack": name, "routes": True,
+                                 "project_volumes": "kept"}}
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,30}$", name or ""):
+        die("instance name must be lowercase, start with [a-z0-9], "
+            "and contain only [a-z0-9_-] (max 31 chars)")
+    instances = resolve_instances(cfg)
+    if name not in instances:
+        die(f"unknown instance '{name}'. Defined: {', '.join(instances.keys())}")
+    paths = [wp_dir(name), snapshots_dir(name), RUNTIME_DIR / "herd-shims" / name,
+             focus_file(name), active_project_file(name), compose_file(name)]
+    herd = instances[name].get("server") == "herd"
+    local = _local_yaml()
+    return {**base, "kind": "herd" if herd else "docker",
+            "would_remove": {
+                "runtime": ("herd databases, isolation and link" if herd
+                            else "containers and the DB volume (compose down -v)"),
+                "paths": [str(path) for path in paths if path.exists()],
+                "config_block": (f"instances.{name} in {CONFIG_LOCAL.name}"
+                                 if name in (local.get("instances") or {}) else None),
+                "registry_entry": registry, "routes": True}}
+
+
 def cmd_instance(cfg, args) -> None:
     """Run one instance action; local delete holds its owner's project lock.
 
@@ -1012,6 +1078,8 @@ def _cmd_instance(cfg, args) -> None:
     """
     action = args.action
     name = args.name
+    if getattr(args, "dry_run", False) and action != "delete":
+        die("--dry-run is only available with `instance delete`")
 
     if action == "list":
         # Keep the discoverable singular spelling as a compatibility alias for
@@ -1030,6 +1098,15 @@ def _cmd_instance(cfg, args) -> None:
         entry = remote_runtime.get_remote(remote_name)
         if not entry or not entry.get("provisioned"):
             die(f"remote '{remote_name}' is not registered and provisioned")
+        if getattr(args, "dry_run", False):
+            # Validates the conditional arguments as the real delete would,
+            # then stops: nothing is sent to the remote.
+            _creation_context_argument(args)
+            _emit_delete_preview(args, {
+                "target": "remote", "remote": remote_name, "kind": "remote",
+                "would_remove": {"remote_instance": name,
+                                 "note": "the remote resolves and checks the instance at delete time"}})
+            return
         if not args.yes:
             die("remote instance deletion requires --yes")
         try:
@@ -1084,6 +1161,9 @@ def _cmd_instance(cfg, args) -> None:
         if (context['project_identity'] != identity['identity']
                 or context['project_root_digest'] != creation_digest(str(Path(owner['root']).resolve()))):
             die('conditional_instance_delete_owner_mismatch')
+    if getattr(args, "dry_run", False):
+        _emit_delete_preview(args, _local_delete_preview(cfg, name, owner))
+        return
     if owner and owner.get("runtime_mode") == "managed_native":
         if not _cleanup_native_owner(cfg, owner):
             return

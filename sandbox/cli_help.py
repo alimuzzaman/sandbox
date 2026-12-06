@@ -21,6 +21,7 @@ import argparse
 from dataclasses import dataclass
 import re
 import shutil
+import textwrap
 
 HELP_ALL = "--help-all"
 _HELP_FLAGS = frozenset({"-h", "--help"})
@@ -33,6 +34,8 @@ class Leaf:
     flags: tuple[str, ...]
     example: str
     args: str = ""
+    # One line naming the top-level keys of the --json document.
+    json: str = ""
 
 
 _COMMON_HOST_TARGET = ("--remote", "--project-dir", "--environment", "--json")
@@ -52,9 +55,11 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "sb host stack down --remote my-remote --name pr-123 --confirm",
         ),
         ("stack", "list"): Leaf(
-            "List the stacks recorded on a remote.",
-            ("--remote", "--owner", "--here", "--json"),
-            "sb host stack list --remote my-remote --json",
+            "List the stacks recorded on a remote; runs from any directory.",
+            ("--remote", "--name", "--query", "--owner", "--here", "--json"),
+            "sb host stack list --remote my-remote --name pr-123 --json",
+            json="{ok, remote, stacks[], targets[], unclassified[], invalid[], policy, remote_error?, "
+                 "filters?}; each row adds urls, panel_url, compose_project, commands",
         ),
         ("stack", "ttl"): Leaf(
             "Change a recorded stack's lifetime or time limit.",
@@ -110,7 +115,8 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
         ),
         ("status",): Leaf(
             "Show a hosted target's recorded and observed status.",
-            ("--remote", "--name", "--target", "--project-dir", "--environment", "--json"),
+            ("--remote", "--name", "--target", "--project-dir", "--environment", "--all",
+             "--query", "--json"),
             "sb host status --remote my-remote --name pr-123 --json",
         ),
         ("diagnose",): Leaf(
@@ -171,6 +177,8 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "List registered remotes.",
             ("--project-dir", "--json"),
             "sb remote list --json",
+            json="{ok, error, remotes[{name, provider, provisioned, reachable, reachability, "
+                 "ssh_configured, storage_floor_gb}]}",
         ),
         ("ssh",): Leaf(
             "Run one exact operator command on a remote over SSH.",
@@ -247,6 +255,8 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             ("--project-dir", "--local", "--remote", "--limit", "--active-only",
              "--measure-sizes", "--json"),
             "sb workspace list --remote my-remote --json",
+            json="{ok, code, workspaces[{workspace_id, workspace_label, state, lifecycle, ...}], "
+                 "counts, generation, index, on_disk}",
         ),
         ("status",): Leaf(
             "Show one workspace's status.",
@@ -276,12 +286,14 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "List sandbox instances.",
             ("--project-dir", "--json"),
             "sb instance list --json",
+            json="{ok, instances[{name, project, label, running, url, admin_url, domain, server, "
+                 "wordpress_port, mailpit_port}]}",
         ),
         ("delete",): Leaf(
             "Permanently delete one instance.",
-            ("--yes", "--local", "--remote", "--creation-context-json",
-             "--expected-incarnation"),
-            "sb instance delete my-instance --yes",
+            ("--yes", "--dry-run", "--local", "--remote", "--creation-context-json",
+             "--expected-incarnation", "--json"),
+            "sb instance delete my-instance --dry-run --json",
             args="NAME",
         ),
         ("suspend",): Leaf(
@@ -484,8 +496,11 @@ def render(command: str, subparser: argparse.ArgumentParser, path: tuple[str, ..
     for flag in leaf.flags:
         action = subparser._option_string_actions[flag]
         lines.append(_flag_line(subparser, action, words))
-    lines += ["", "example:", f"  {leaf.example}", "",
-              f"Pass --help-all to see all {command} options."]
+    lines += ["", "example:", f"  {leaf.example}"]
+    if leaf.json:
+        lines += ["", "json:", *textwrap.wrap(leaf.json, _LINE_WIDTH - 2, initial_indent="  ",
+                                              subsequent_indent="    ")]
+    lines += ["", f"Pass --help-all to see all {command} options."]
     return "\n".join(lines) + "\n"
 
 

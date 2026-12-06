@@ -299,6 +299,9 @@ def cmd_remote(cfg, args) -> None:
         die(f"remote_registration_busy: {message}; {hint}")
 
 
+SSH_COMMAND_MAX_CHARS = 4096
+
+
 def _cmd_ssh(args, as_json: bool) -> None:
     """Explicit operator escape hatch. Internal workflows must never call it."""
     name = _require_name(args)
@@ -310,8 +313,21 @@ def _cmd_ssh(args, as_json: bool) -> None:
     reason = _arg_str(args, "reason")
     if not reason:
         die("direct SSH requires --reason <text>")
-    if len(command) > 4096 or "\x00" in command:
-        die("direct SSH command is invalid or too long")
+    if "\x00" in command:
+        die("direct SSH command is invalid: it contains a NUL byte")
+    if len(command) > SSH_COMMAND_MAX_CHARS:
+        size = len(command.encode("utf-8", errors="surrogatepass"))
+        message = (f"direct SSH command is too long: {len(command)} characters "
+                   f"({size} bytes); the limit is {SSH_COMMAND_MAX_CHARS} characters")
+        hint = ("put the commands in a script on the remote and run that script, "
+                "or submit the work as a durable job")
+        if as_json:
+            print(json.dumps({"ok": False, "error": {
+                "code": "ssh_command_too_long", "message": message, "hint": hint,
+                "limit_chars": SSH_COMMAND_MAX_CHARS, "length_chars": len(command),
+                "length_bytes": size}}))
+            raise SystemExit(1)
+        die(f"ssh_command_too_long: {message}; {hint}")
     if len(reason) > 256 or "\x00" in reason:
         die("direct SSH reason is invalid or too long")
     entry = sr.get_remote(name)

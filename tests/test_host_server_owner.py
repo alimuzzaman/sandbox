@@ -67,7 +67,7 @@ class DispatchTests(unittest.TestCase):
         self.lookup.assert_not_called()
 
     def test_joined_observations_use_owner_dispatch_without_confirmation(self):
-        for action, subaction in (("stack", "list"), ("status", None), ("plan", None)):
+        for action, subaction in (("status", None), ("plan", None)):
             with self.subTest(action=action):
                 self.submit.reset_mock()
                 self.args.action, self.args.image_action = action, subaction

@@ -9644,6 +9644,9 @@ def cmd_host(cfg, args) -> None:
                 _recovery_selector_refusal(args, missing)
             die("host recover requires explicit " + " and ".join(missing) +
                 "; no manifest, target, or writer was opened")
+    if getattr(args, "all", False) and args.action == "status":
+        _cmd_host_status_all(args)
+        return
     if getattr(args, "all", False):
         if args.action != "validate":
             die("--all is only valid with `host validate`; no command was executed")
@@ -9755,13 +9758,16 @@ def cmd_host(cfg, args) -> None:
         except (hosting.HostingError, RuntimeError, subprocess.SubprocessError, OSError) as exc:
             die(str(exc))
         eligibility = _host_recovery_eligibility(validated, args.remote, apply_args=args)
+        if eligibility.get("code") == "remote_runtime_revision_mismatch":
+            eligibility["remedies"] = _runtime_mismatch_remedies(args.remote)
         if not eligibility["eligible"]:
             if args.json:
                 print(json.dumps({"ok": False, **eligibility}, sort_keys=True))
                 raise SystemExit(1)
             if eligibility["code"] == "remote_runtime_revision_mismatch":
                 die(eligibility["code"] + "; controller runtime revision does not match remote; "
-                    f"run from a checkout matching the remote revision, or update the remote with: ./sb remote up --remote {args.remote}")
+                    "run from a checkout matching the remote revision (`./sb remote service status` "
+                    "shows it), or: " + "; then ".join(eligibility.get("remedies") or ()))
             if eligibility["code"] == "recovery_job_evidence_unavailable":
                 die(eligibility["code"] + "; this durable job's own record could not be read from "
                     "the host's job registry before the admission deadline, so nothing was applied. "
@@ -10221,7 +10227,51 @@ def cmd_host(cfg, args) -> None:
 
 def _host_predispatch_policy(args) -> bool:
     """Keep observation recovery ahead of compatibility state writers."""
-    return getattr(args, "action", None) in {"recover", "stage", "image", "plan", "apply", "stack", "follow"}
+    return (getattr(args, "action", None) in {"recover", "stage", "image", "plan", "apply", "stack", "follow"}
+            or (getattr(args, "action", None) == "status" and bool(getattr(args, "all", False))))
+
+
+def _runtime_mismatch_remedies(remote_name: str) -> list[str]:
+    """The shared spec 061 remedies for this remote's live verdict, never a blind
+    ``remote up``: that would overwrite a shared server's code line."""
+    from sandbox.remote_runtime.refusal import remedies_for, remote_name_or_none
+    from sandbox.remote_runtime.verdict import UNKNOWN, Verdict, admitted
+    name = remote_name_or_none(remote_name)
+    if name is None:
+        return []
+    try:
+        status = remote.remote_runtime_status_for_operation(remote.get_remote(name))
+    except Exception:  # noqa: BLE001 -- an unreadable state is the unknown verdict
+        status = None
+    _, state = admitted(status)
+    if status is None:
+        state = UNKNOWN
+    return remedies_for(Verdict(state, False, "host_apply_refused", None, None, None, None), name)
+
+
+def _cmd_host_status_all(args) -> None:
+    """``host status --remote R --all``: every recorded stack and target on R.
+
+    Source independent: it needs no ``sandbox.hosting.yml`` and reads the
+    same bounded owner projection as ``host stack list``.
+    """
+    from sandbox.commands import host_stack
+    if not getattr(args, "remote", None):
+        die("host status --all needs --remote; no command was executed")
+    if getattr(args, "environment", None) or getattr(args, "target", None):
+        die("host status --all cannot be combined with --environment or --target; "
+            "use --name or --query to filter")
+    try:
+        payload = host_stack._list(args)
+    except (hosting.HostingError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        host_stack._refuse(args, exc)
+        return
+    payload.update({"action": "status-all",
+                    "see": shlex.join(["sb", "host", "stack", "list", "--remote", args.remote, "--json"])})
+    if args.json:
+        print(json.dumps(payload, sort_keys=True))
+        return
+    print(host_stack._render_text({**payload, "action": "stack-list"}))
 
 
 register_specs((CommandSpec(

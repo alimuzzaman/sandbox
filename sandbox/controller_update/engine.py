@@ -218,6 +218,37 @@ def _mcp_requirements_changed(paths: tuple[str, ...]) -> bool:
 
 # ---- notices ------------------------------------------------------------------
 
+# Skips the CLI keeps off stderr unless auto-update was asked for explicitly
+# (``SANDBOX_AUTO_UPDATE=1``). A remote that runs a revision from another
+# branch is the normal state of a shared server: since spec 061 the command
+# itself checks the runtime's control protocol and refuses, with its own
+# remedy, when the two cannot work together. The refusal is still memoized and
+# still available through ``hook.last_outcome()``.
+QUIET_REASONS = frozenset({SkipReason.NOT_ON_UPSTREAM})
+
+
+def outcome_record(decision: Decision) -> dict:
+    """A JSON-safe summary of one decision, for callers that parse output."""
+    if isinstance(decision, NoAction):
+        return {"status": "no_action", "reason": decision.reason.code}
+    if isinstance(decision, Skip):
+        return {"status": "skipped", "reason": decision.reason.code,
+                "notice": decision.notice,
+                "quiet": decision.reason in QUIET_REASONS}
+    if isinstance(decision, Updated):
+        return {"status": "updated", "old": decision.old, "new": decision.new,
+                "upstream": decision.upstream, "notices": list(decision.notices)}
+    if isinstance(decision, AlreadyMoved):
+        return {"status": "already_moved", "old": decision.old, "new": decision.new}
+    if isinstance(decision, Recovered):
+        return {"status": "recovered", "head": decision.head, "notice": decision.notice}
+    if isinstance(decision, RolledBack):
+        return {"status": "rolled_back", "old": decision.old,
+                "attempted": decision.attempted, "notice": decision.notice}
+    if isinstance(decision, Stranded):
+        return {"status": "stranded", "head": decision.head, "notice": decision.notice}
+    return {"status": "unknown"}
+
 def _notice(reason: SkipReason, checkout: CheckoutState, hint: Hint | None,
             detail: str = "") -> str:
     remote = hint.remote if hint else "?"

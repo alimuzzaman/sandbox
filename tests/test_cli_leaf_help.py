@@ -77,7 +77,7 @@ class LeafHelpTableParityTest(unittest.TestCase):
             "--repo": {"follow"}, "--stack-template": {"follow"}, "--prepare": {"follow"},
             "--prepare-timeout": {"follow"}, "--stack": {"share"}, "--path": {"share"},
             "--entry": {"share"}, "--initializer": {"diagnose"}, "--local-images": {"apply"},
-            "--all": {"validate"}, "--upstream": {"tailnet-name"},
+            "--all": {"validate", "status"}, "--upstream": {"tailnet-name"},
         }
         for path, leaf in cli_help.LEAVES["host"].items():
             for flag in leaf.flags:

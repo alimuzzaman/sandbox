@@ -96,6 +96,30 @@ def config_enabled() -> bool:
     return value is not False
 
 
+_LAST_OUTCOME: dict | None = None
+
+
+def last_outcome() -> dict | None:
+    """What the last ``maybe_auto_update`` call in this process did, or ``None``.
+
+    A JSON-safe dict with ``status`` (``not_checked``, ``no_action``,
+    ``skipped``, ``updated``, ...) and ``reason`` where one applies. Machine
+    output never runs the check, so a ``--json`` command sees
+    ``{"status": "not_checked", "reason": "machine_output"}`` and nothing on
+    stderr; a quiet skip (``quiet: true``) is recorded here instead of printed.
+    """
+    return dict(_LAST_OUTCOME) if _LAST_OUTCOME is not None else None
+
+
+def _record(outcome: dict) -> None:
+    global _LAST_OUTCOME
+    _LAST_OUTCOME = outcome
+
+
+def _not_checked(reason: str) -> None:
+    _record({"status": "not_checked", "reason": reason})
+
+
 def _default_engine(root: Path, *, is_enabled: Callable[[], bool]) -> Decision:
     from sandbox.controller_update import engine
     return engine.run(root, is_enabled=is_enabled)
@@ -131,15 +155,19 @@ def maybe_auto_update(args, argv: Sequence[str] | None = None, *,
         entry = ENTRY if entry is None else entry
 
     # Gating order: first match wins, all silent (contracts/cli-behavior.md).
-    if environ.get(ENV_REEXEC_GUARD) or environ.get(ENV_JOB_CHILD):
-        return
+    if environ.get(ENV_REEXEC_GUARD):
+        return _not_checked("reexec_guard")
+    if environ.get(ENV_JOB_CHILD):
+        return _not_checked("job_child")
     if is_machine_output(args):
-        return
+        return _not_checked("machine_output")
     if not is_sb_entry(argv, entry, main_file):
-        return
+        return _not_checked("not_cli")
     decided = env_policy(environ)
-    if decided is False or not is_remote_capable(args):
-        return
+    if decided is False:
+        return _not_checked("disabled")
+    if not is_remote_capable(args):
+        return _not_checked("not_remote_command")
 
     def enabled() -> bool:
         if decided is not None:
@@ -152,9 +180,13 @@ def maybe_auto_update(args, argv: Sequence[str] | None = None, *,
     try:
         decision = engine_run(Path(root), is_enabled=enabled)
     except Exception:
-        return
+        return _not_checked("engine_error")
 
+    from sandbox.controller_update.engine import QUIET_REASONS, outcome_record
+    _record(outcome_record(decision))
     if isinstance(decision, NoAction):
+        return
+    if isinstance(decision, Skip) and decision.reason in QUIET_REASONS and decided is not True:
         return
     if isinstance(decision, Skip | RolledBack):
         _say(stderr, decision.notice)

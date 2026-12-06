@@ -1,0 +1,297 @@
+"""Bounded job waits, nested child follow-through and the --source-commit tree check."""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sandbox.application.job_wait import (
+    WAIT_MAX_SECONDS,
+    JobObserver,
+    ObservationReadError,
+    acceptance_unknown,
+    clamp_wait_seconds,
+)
+from sandbox.jobs.models import JobSubmission, SourceIdentity
+from sandbox.transports.remote_jobs import (
+    RemoteJobTransport,
+    RemoteJobTransportError,
+    require_source_commit_matches_tree,
+)
+from tests.subprocess_support import run_test_process
+
+ROOT = Path(__file__).resolve().parents[1]
+PARENT = "a" * 32
+CHILD = "b" * 32
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def scripted(reads):
+    """A status reader answering from per-job scripts; exceptions are raised."""
+    calls = []
+
+    def read(job_id):
+        calls.append(job_id)
+        script = reads[job_id]
+        item = script.pop(0) if len(script) > 1 else script[0]
+        if isinstance(item, BaseException):
+            raise item
+        return dict(item)
+    read.calls = calls
+    return read
+
+
+def observer(reads, clock, **kwargs):
+    return JobObserver(scripted(reads), remote="vps", interval=1.0, clock=clock,
+                       sleep=clock.sleep, **kwargs)
+
+
+def parent_state(lifecycle="succeeded", children=None, **extra):
+    state = {"job_id": PARENT, "lifecycle": lifecycle, "kind": "server-cli",
+             "request_id": "req-parent", "target_kind": "local", "remote_name": None,
+             "source_commit": "c" * 40, **extra}
+    if children is not None:
+        state["child_jobs"] = children
+    return state
+
+
+def child_state(lifecycle="succeeded", **extra):
+    return {"job_id": CHILD, "lifecycle": lifecycle, "parent_job_id": PARENT,
+            "request_id": "nested-1", "target_kind": "local", "remote_name": None,
+            "source_commit": "c" * 40, **extra}
+
+
+CHILD_ENTRY = [{"job_id": CHILD, "lifecycle": "running", "request_id": "nested-1"}]
+
+
+class BudgetTests(unittest.TestCase):
+    def test_wait_budget_defaults_and_clamps(self):
+        self.assertEqual(clamp_wait_seconds(None), 20)
+        self.assertEqual(clamp_wait_seconds(0), 1)
+        self.assertEqual(clamp_wait_seconds(10_000), WAIT_MAX_SECONDS)
+        self.assertLess(WAIT_MAX_SECONDS, 600)
+
+    def test_budget_expiry_returns_pending_with_exact_resume_command(self):
+        clock = FakeClock()
+        summary = observer({PARENT: [{"job_id": PARENT, "lifecycle": "running"}]}, clock).observe(
+            PARENT, budget_seconds=5, request_id="req-1")
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["status"], "pending")
+        self.assertEqual(summary["request_id"], "req-1")
+        self.assertEqual(summary["resume_cmd"],
+                         f"sb job-status {PARENT} --remote vps --wait --follow-children")
+        self.assertLessEqual(clock.now, 5)
+
+
+class AcceptanceUnknownTests(unittest.TestCase):
+    def test_lost_acknowledgement_never_claims_a_receipt(self):
+        transport = RemoteJobTransport(
+            deploy=lambda *_a, **_k: None,
+            ssh_run=lambda *_a, **_k: SimpleNamespace(returncode=255, stdout="", stderr="reset"),
+            remote_lookup=lambda _name: {"provisioned": True})
+        submission = JobSubmission(
+            "exec", "/project", "project:remote", "remote", "unit", ("true",), 60,
+            SourceIdentity("caller"), remote_name="vps", request_id="req-lost")
+        deployed = {"target_path": "/srv/p", "identity": "sha256:id", "commit": "a" * 40,
+                    "dirty": False, "dirty_digest": None, "content_digest": "sha256:" + "b" * 64}
+        with patch.object(transport, "_prepare_workspace", return_value="/srv/p-unit"):
+            with self.assertRaises(RemoteJobTransportError) as caught:
+                transport._submit_deployed({"provisioned": True}, deployed, submission)
+        self.assertEqual(caught.exception.detail, {"acceptance": "unknown", "request_id": "req-lost"})
+
+        from sandbox.application.job_wait import acceptance_unknown_from_error, is_acceptance_unknown
+        self.assertTrue(is_acceptance_unknown(caught.exception))
+        payload, message = acceptance_unknown_from_error(caught.exception, request_id="req-lost", remote="vps")
+        self.assertTrue(message.startswith("acceptance_unknown:"))
+        self.assertEqual(payload["status"], "acceptance_unknown")
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["job_id"])
+        self.assertIsNone(payload["resume_cmd"])
+        self.assertEqual(payload["request_id"], "req-lost")
+        self.assertIn("--request-id req-lost", payload["next_step"])
+        self.assertIn("req-lost", payload["lookup_cmd"])
+
+    def test_acceptance_unknown_without_request_id_still_refuses_to_claim(self):
+        payload = acceptance_unknown(request_id=None, remote="vps")
+        self.assertEqual(payload["status"], "acceptance_unknown")
+        self.assertIsNone(payload["lookup_cmd"])
+
+
+class ChildFollowTests(unittest.TestCase):
+    def test_parent_success_with_failed_child_is_not_ok(self):
+        clock = FakeClock()
+        reads = {PARENT: [parent_state(children=CHILD_ENTRY)],
+                 CHILD: [child_state("running"),
+                         child_state("failed", exit_code=2, termination_reason="exit_nonzero")]}
+        summary = observer(reads, clock, read_tail=lambda job_id: f"tail of {job_id}").observe(
+            PARENT, budget_seconds=20, follow_children=True)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["status"], "child_failed")
+        self.assertEqual(summary["child_job_id"], CHILD)
+        self.assertEqual(summary["child_status"], "failed")
+        self.assertEqual(summary["error_code"], "child_job_failed")
+        self.assertIn("exit=2", summary["error"])
+        self.assertEqual(summary["tail_output"], f"tail of {CHILD}")
+
+    def test_ok_only_after_validated_child_succeeds_and_delivery_is_reported(self):
+        clock = FakeClock()
+        result = json.dumps({"urls": ["https://site.example"], "panel_url": "https://panel.example",
+                             "login_cmd": "sb host login x"})
+        reads = {PARENT: [parent_state(children=CHILD_ENTRY)],
+                 CHILD: [child_state("succeeded", result_json=result)]}
+        summary = observer(reads, clock).observe(PARENT, budget_seconds=20, follow_children=True)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["child_status"], "succeeded")
+        self.assertEqual(summary["urls"], ["https://site.example"])
+        self.assertEqual(summary["panel_url"], "https://panel.example")
+        self.assertIsNone(summary["resume_cmd"])
+
+    def test_child_still_running_at_budget_is_pending_not_success(self):
+        clock = FakeClock()
+        reads = {PARENT: [parent_state(children=CHILD_ENTRY)], CHILD: [child_state("running")]}
+        summary = observer(reads, clock).observe(PARENT, budget_seconds=3, follow_children=True)
+        self.assertEqual(summary["status"], "pending")
+        self.assertEqual(summary["child_job_id"], CHILD)
+        self.assertIn("--follow-children", summary["resume_cmd"])
+
+    def test_wrong_or_stale_child_lineage_is_rejected(self):
+        cases = {
+            "parent": child_state(parent_job_id="f" * 32),
+            "request": child_state(request_id="nested-other"),
+            "target": child_state(target_kind="remote"),
+            "source": child_state(source_commit="d" * 40),
+        }
+        for name, child in cases.items():
+            with self.subTest(name):
+                clock = FakeClock()
+                reads = {PARENT: [parent_state(children=CHILD_ENTRY)], CHILD: [child]}
+                summary = observer(reads, clock).observe(PARENT, budget_seconds=5, follow_children=True)
+                self.assertFalse(summary["ok"])
+                self.assertEqual(summary["error_code"], "child_lineage_invalid")
+
+    def test_malformed_child_relation_is_rejected(self):
+        clock = FakeClock()
+        reads = {PARENT: [parent_state(children=[{"lifecycle": "running"}])]}
+        summary = observer(reads, clock).observe(PARENT, budget_seconds=5, follow_children=True)
+        self.assertEqual(summary["error_code"], "child_lineage_invalid")
+
+    def test_children_are_ignored_without_follow(self):
+        clock = FakeClock()
+        reads = {PARENT: [parent_state(children=CHILD_ENTRY)]}
+        summary = observer(reads, clock).observe(PARENT, budget_seconds=5)
+        self.assertTrue(summary["ok"])
+        self.assertIsNone(summary["child_job_id"])
+
+
+class ReadBlipTests(unittest.TestCase):
+    def test_transient_read_failures_are_retried_inside_the_budget(self):
+        clock = FakeClock()
+        reads = {PARENT: [ObservationReadError("ssh"), {"lifecycle": "unknown", "ok": False},
+                          {"job_id": PARENT, "lifecycle": "running"},
+                          ObservationReadError("ssh"), {"job_id": PARENT, "lifecycle": "succeeded"}]}
+        summary = observer(reads, clock).observe(PARENT, budget_seconds=30, request_id="req-1")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["status"], "succeeded")
+        self.assertEqual(summary["request_id"], "req-1")
+
+    def test_persistent_read_failure_is_observation_unavailable_not_a_resubmit(self):
+        clock = FakeClock()
+        reads = {PARENT: [ObservationReadError("ssh")]}
+        summary = observer(reads, clock).observe(PARENT, budget_seconds=60, request_id="req-1")
+        self.assertEqual(summary["status"], "observation_unavailable")
+        self.assertEqual(summary["job_id"], PARENT)
+        self.assertEqual(summary["request_id"], "req-1")
+        self.assertEqual(summary["resume_cmd"],
+                         f"sb job-status {PARENT} --remote vps --wait --follow-children")
+        self.assertIn("never resubmit", summary["next_step"])
+        self.assertLessEqual(clock.now, 60)
+
+
+class SourceCommitTreeTests(unittest.TestCase):
+    def git(self, root, *argv):
+        result = run_test_process(["git", *argv], cwd=root, capture_output=True, text=True,
+                                  env={"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                                       "GIT_COMMITTER_NAME": "t",
+                                       "GIT_COMMITTER_EMAIL": "t@example.invalid"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def checkout(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root, ignore_errors=True)
+        self.git(root, "init", "-q")
+        Path(root, "a.txt").write_text("one\n")
+        self.git(root, "add", "a.txt")
+        self.git(root, "-c", "commit.gpgsign=false", "commit", "-qm", "init")
+        return root, self.git(root, "rev-parse", "HEAD")
+
+    def submission(self, root, commit):
+        return JobSubmission("exec", root, "project:remote", "remote", "unit", ("true",), 60,
+                             SourceIdentity("caller", commit), remote_name="vps")
+
+    def unreachable_transport(self):
+        fail = lambda *_a, **_k: self.fail("the tree check must refuse before any remote call")
+        return RemoteJobTransport(deploy=fail, ssh_run=fail, remote_lookup=fail, readiness=fail)
+
+    def test_dirty_tree_with_source_commit_fails_before_any_remote_call(self):
+        for change in ("tracked", "untracked"):
+            with self.subTest(change):
+                root, head = self.checkout()
+                if change == "tracked":
+                    Path(root, "a.txt").write_text("two\n")
+                else:
+                    Path(root, "new.txt").write_text("new\n")
+                with self.assertRaises(RemoteJobTransportError) as caught:
+                    self.unreachable_transport().submit(self.submission(root, head))
+                self.assertEqual(caught.exception.code, "dirty_tree_conflicts_with_source_commit")
+                self.assertFalse(caught.exception.retryable)
+                payload = caught.exception.to_payload(remote="vps", operation="exec")
+                self.assertEqual(payload["code"], "dirty_tree_conflicts_with_source_commit")
+
+    def test_clean_tree_at_the_named_commit_passes(self):
+        root, head = self.checkout()
+        require_source_commit_matches_tree(root, head)
+        require_source_commit_matches_tree(root, None)
+
+    def test_clean_tree_at_another_commit_is_refused(self):
+        root, _head = self.checkout()
+        with self.assertRaises(RemoteJobTransportError) as caught:
+            require_source_commit_matches_tree(root, "0" * 40)
+        self.assertEqual(caught.exception.code, "source_commit_not_checked_out")
+
+
+class CliSurfaceTests(unittest.TestCase):
+    def run_sb(self, *argv, home):
+        return run_test_process([sys.executable, str(ROOT / "sb"), *argv], cwd=str(ROOT),
+                                capture_output=True, text=True, timeout=120,
+                                env={"SANDBOX_HOME": home, "SANDBOX_AUTO_UPDATE": "0"})
+
+    def test_help_lists_bounded_wait_flags(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, home, ignore_errors=True)
+        start = self.run_sb("job-start", "--help", home=home)
+        status = self.run_sb("job-status", "--help", home=home)
+        self.assertEqual(start.returncode, 0, start.stderr)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("--wait-timeout", start.stdout)
+        for flag in ("--wait", "--max-seconds", "--follow-children"):
+            self.assertIn(flag, status.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

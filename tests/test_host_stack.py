@@ -1523,7 +1523,7 @@ class StackCommandTests(unittest.TestCase):
         self.enterContext(patch.object(host_stack, "job_view", return_value={"lifecycle": "succeeded"}))
         with patch.object(host_stack, "_submit", return_value="job-1"):
             created = host_stack._up(self.args("up", confirm=True))
-        listed = host_stack._list(self.args("list"))
+        listed = host_stack._list(self.args("list", name=None))
         self.assertEqual([item["slug"] for item in listed["stacks"]], ["demo"])
         self.assertEqual(listed["stacks"][0]["ports"], created["ports"])
         with self.assertRaises(host_stack.StackCommandError) as caught:
@@ -1695,7 +1695,7 @@ class StackCommandTests(unittest.TestCase):
         self.second_controller()
         with patch.object(host_stack, "_submit", return_value="job-1"):
             host_stack._up(self.args("up", confirm=True, name="other"))
-        listed = host_stack._list(self.args("list"))
+        listed = host_stack._list(self.args("list", name=None))
         rows = {row["slug"]: row for row in listed["stacks"]}
         self.assertEqual(set(rows), {"demo", "other"})
         self.assertEqual(rows["demo"]["owner"]["label"], "alice")

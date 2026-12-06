@@ -44,6 +44,37 @@ _DISPLAY_SOURCE_FIELDS = (
 )
 
 
+class _SingleValue(argparse.Action):
+    """Store one value; remember a repeat instead of keeping only the last.
+
+    ``secrets run --key A --destination B --key C --destination D`` would
+    otherwise bind only C to D. The repeat is refused before any read by
+    :func:`_refuse_repeated_flags`.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = getattr(namespace, "_repeated_single_flags", None)
+        if seen is None:
+            seen = {}
+            setattr(namespace, "_repeated_single_flags", seen)
+        flag = self.option_strings[-1]
+        seen[flag] = seen.get(flag, 0) + 1
+        setattr(namespace, self.dest, values)
+
+
+def _refuse_repeated_flags(args) -> None:
+    seen = getattr(args, "_repeated_single_flags", None) or {}
+    repeated = [flag for flag, count in seen.items() if count > 1]
+    if not repeated:
+        return
+    counts = ", ".join(f"{flag} given {seen[flag]} times" for flag in repeated)
+    raise SecretBrokerError(
+        "selection_invalid",
+        f"{counts}; --key and --destination take one value each",
+        remedy="bind several secrets with a repeated --secret KEY=DEST",
+    )
+
+
 def _add_remote_metadata_options(parser) -> None:
     parser.add_argument("--remote", help="query metadata through the joined server owner")
     parser.add_argument("--request-id", help="stable retained request identity")
@@ -119,10 +150,11 @@ def configure_parser(parser) -> None:
     selection.add_argument("--ownership-profile")
     run.add_argument("--ownership-key", action="append", dest="ownership_keys")
     run.add_argument("--json", action="store_true")
-    run.add_argument("--key", help="one secret key (use --secret for paired bindings)")
+    run.add_argument("--key", action=_SingleValue,
+                     help="one secret key (use --secret for paired bindings)")
     run.add_argument("--secret", action="append", dest="secrets", metavar="KEY=DEST",
                      help="bind one key to one child environment name; repeatable")
-    run.add_argument("--destination", default=None,
+    run.add_argument("--destination", default=None, action=_SingleValue,
                      help="destination environment variable name (defaults to KEY)")
     run.add_argument("--timeout-seconds", type=int, default=None,
                      help="maximum child lifetime (1-1800 seconds; default 300); "
@@ -989,6 +1021,8 @@ def cmd_secrets(cfg, args, *, ownership_adapter: OwnershipAdapter | None = None)
             from sandbox.secrets.service import validate_secret_project_context
             _emit(validate_secret_project_context(args.project_dir), args.json)
             return 0
+        if args.action == "run":
+            _refuse_repeated_flags(args)
         session_lifetime = _session_preflight(args) if args.action == "run" else None
         service = _service(args.project_dir)
         if args.action == "source-info":

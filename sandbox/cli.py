@@ -1255,6 +1255,8 @@ Per-project (each plugin carries its own sandbox.config.json):
         help="acknowledge a zone-wide Cloudflare SSL mode change")
     host_p.add_argument("--allow-record-overwrite", action="store_true",
         help="allow overwriting drifted DNS records")
+    host_p.add_argument("--query", default=None, metavar="TEXT",
+        help="host stack list/status --all: keep rows whose slug, project, environment, compose project, hostname or URL contains TEXT")
     host_p.add_argument("--lock-wait", type=int, default=600, metavar="SECONDS",
         help="how long host apply waits for another apply's host lock (1-3600, default 600)")
     host_p.add_argument("--set", dest="set_secret", default=None, metavar="SECRET_KEY",
@@ -1497,6 +1499,8 @@ Per-project (each plugin carries its own sandbox.config.json):
         help='delete only the exact originally created incarnation')
     ins.add_argument("--yes", action="store_true",
         help="skip the confirmation prompt on delete")
+    ins.add_argument("--dry-run", action="store_true",
+        help="delete: preview what would be removed and change nothing")
     ins.add_argument("--project-dir", default=None,
         help="filter list to instances owned by this project root")
     ins.add_argument("--json", action="store_true",

@@ -240,16 +240,32 @@ def _source_bindings(args, root: Path) -> tuple[list[str], str]:
     return [], head
 
 
+OWNER_LABEL_MAX = 200
+
+
 def _owner_label(args, original: list[str], top: Path) -> list[str]:
     """``stack up`` labels its owner from the checkout's ``user.name``; the staged
-    copy has no repository config, so carry the live checkout's label."""
+    copy has no repository config, so carry the live checkout's label.
+
+    The label is display text only: anyone can set ``user.name``, so ownership
+    and reaper decisions use the lifetime caller's controller id, never this.
+    It is checked here, before anything is staged, with the rules the job's
+    ``naming.owner_label`` applies, so a bad label refuses at once.
+    """
     if getattr(args, "action", None) != "stack" or getattr(args, "owner", None) is not None:
         return []
     if any(token.partition("=")[0] == "--owner" for token in original[:_head(original)]):
         return []
     from sandbox.hosting import here_source
     label = " ".join(here_source._git(top, "config", "user.name", check=False).split())
-    return ["--owner=" + label] if label else []
+    if not label:
+        return []
+    if (len(label) > OWNER_LABEL_MAX or "@" in label
+            or any(ord(char) < 32 or ord(char) == 127 for char in label)):
+        raise HereRefusal("host_here_owner_label_invalid",
+                          f"the checkout's git user.name is not a display label (a name of at most "
+                          f"{OWNER_LABEL_MAX} characters, not an email); pass --owner NAME")
+    return ["--owner=" + label]
 
 
 def job_argv(args, original: list[str], *, owner, record: dict, capability: dict,

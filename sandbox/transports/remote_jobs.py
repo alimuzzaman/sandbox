@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import base64
+import os
 import hashlib
 import inspect
 import re
@@ -91,6 +92,53 @@ class RemoteJobSourceNotGitCheckout(RemoteJobTransportError):
 
     code = "source_not_git_checkout"
     retryable = False
+
+
+class RemoteJobSourceCommitConflict(RemoteJobTransportError):
+    """``--source-commit`` names a tree other than the one a deploy would upload."""
+
+    code = "dirty_tree_conflicts_with_source_commit"
+    retryable = False
+
+
+def require_source_commit_matches_tree(project_root: str, commit: str | None) -> None:
+    """Refuse an explicit source commit the working tree does not hold exactly.
+
+    A deploy uploads the working tree as it is. Uploading tracked or untracked
+    changes while the caller named one commit would run code that commit does
+    not contain, so refuse before any remote call. Ignored files are not part
+    of the deployed tree and do not count.
+    """
+    if not commit or not os.path.isdir(project_root):
+        return  # A missing directory is the deploy's refusal to make.
+    from sandbox.core._remote import git_environment
+
+    def git(*argv: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *argv], cwd=project_root, env=git_environment(),
+                              capture_output=True, text=True, check=False, timeout=30)
+
+    dirty = git("status", "--porcelain", "--untracked-files=normal")
+    if dirty.returncode != 0:
+        return  # Not a checkout: the non-git refusal owns this case.
+    if dirty.stdout.strip():
+        raise RemoteJobSourceCommitConflict(
+            "--source-commit was given but the working tree has uncommitted tracked or "
+            "untracked changes; commit or remove them, or drop --source-commit")
+    head = git("rev-parse", "--verify", "--quiet", "HEAD^{commit}").stdout.strip()
+    wanted = git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}").stdout.strip()
+    if not wanted or wanted != head:
+        error = RemoteJobSourceCommitConflict(
+            "--source-commit does not name the checked-out HEAD; check out that commit "
+            "or drop --source-commit")
+        error.code = "source_commit_not_checked_out"
+        raise error
+
+
+def _require_explicit_source_commit(submission) -> None:
+    """Deploy-based submissions upload the tree; an explicit commit must match it."""
+    if submission.sync_relationship_id is not None or submission.kind == "server-cli":
+        return
+    require_source_commit_matches_tree(submission.project_root, submission.source.commit)
 
 
 def remote_timeout_error(exc: BaseException) -> RemoteJobTransportError | None:
@@ -851,6 +899,7 @@ class RemoteJobTransport:
             raise RemoteJobTransportError(
                 "synchronized job execution is unavailable without an enforced source authority"
             )
+        _require_explicit_source_commit(submission)
         remote = self._execution_remote(submission.remote_name)
         if self.readiness is not None:
             self.readiness_proof = self.readiness(

@@ -270,7 +270,11 @@ def configure_start_parser(parser) -> None:
     parser.add_argument('--source-content-digest', help=argparse.SUPPRESS)
     parser.add_argument("--source-commit")
     parser.add_argument("--source-dirty-digest")
-    parser.add_argument("--wait", action="store_true")
+    parser.add_argument("--wait", action="store_true",
+                        help="wait for the outcome inside a bounded budget (see --wait-timeout)")
+    parser.add_argument("--wait-timeout", type=int, default=None, metavar="SECONDS",
+                        help="--wait budget in whole seconds (default 20, clamped to 1-480); "
+                             "a job still running returns status=pending with a resume_cmd")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("command", nargs="...", help="argv after --")
 
@@ -280,6 +284,13 @@ def configure_status_parser(parser) -> None:
     parser.add_argument("--job-id", dest="job_id_option",
                         help="accepted job identifier (alias for the positional argument)")
     _add_job_target_selectors(parser)
+    parser.add_argument("--wait", action="store_true",
+                        help="poll until the job ends or --max-seconds passes; returns a resumable summary")
+    parser.add_argument("--max-seconds", type=int, default=None, metavar="SECONDS",
+                        help="--wait budget in whole seconds (default 20, clamped to 1-480)")
+    parser.add_argument("--follow-children", action="store_true",
+                        help="also wait for the retained child_jobs of a server-cli parent; "
+                             "ok only when every child succeeded (implies --wait)")
     parser.add_argument("--json", action="store_true")
 
 
@@ -478,6 +489,31 @@ def _require_local_executable(command, project_root: str, cwd_relative: str,
         raise SystemExit(1)
     _die(f"{payload['code']}: {payload['error']}")
 
+def _remote_status_reader(transport, remote_name: str):
+    """One remote status read; a transport blip becomes a retryable read failure."""
+    from sandbox.application.job_wait import ObservationReadError
+    from sandbox.core._remote import RemoteHomeResolutionTimeout
+    from sandbox.transports.remote_jobs import RemoteJobTransportError
+
+    def read(job_id: str) -> dict:
+        try:
+            return transport.status(remote_name, job_id)
+        except (RemoteJobTransportError, RemoteHomeResolutionTimeout,
+                subprocess.TimeoutExpired, OSError) as exc:
+            raise ObservationReadError(type(exc).__name__) from None
+    return read
+
+
+def _job_observer(read_state, owner, *, remote: str | None, interval: float):
+    """``owner`` is the remote transport or the local job service (tail reads)."""
+    from sandbox.application.job_wait import TAIL_BYTES, JobObserver
+    if remote:
+        read_tail = lambda job_id: owner.read_output(remote, job_id, tail_bytes=TAIL_BYTES)
+    else:
+        read_tail = lambda job_id: owner.read_output(job_id, OutputQuery(tail_bytes=TAIL_BYTES))
+    return JobObserver(read_state, remote=remote, read_tail=read_tail, interval=interval)
+
+
 def cmd_job_start(_cfg, args) -> None:
     if getattr(args, 'server_cli_exec_selector', None) is not None:
         from sandbox.application.server_cli_exec import receive_server_cli_exec
@@ -517,6 +553,12 @@ def cmd_job_start(_cfg, args) -> None:
         _die('server_cli_capability_unavailable: use the fixed server CLI contract')
     if getattr(args, "remote", None) and not getattr(args, "local", False):
         _refuse_non_git_source(args)
+    if not server_cli and not getattr(args, "request_id", None):
+        # Bind one request id before any transport call: a lost
+        # acknowledgement can then be looked up (and replayed idempotently)
+        # instead of risking a second submission.
+        from sandbox.application.job_wait import new_request_id
+        args.request_id = new_request_id()
     dependencies = durable_job_dependencies()
     try:
         target = dependencies["target_service"].resolve(TargetRequest(
@@ -589,11 +631,23 @@ def cmd_job_start(_cfg, args) -> None:
         transport = RemoteJobTransport(deploy=_remote.deploy_exact_working_tree,
             ssh_run=_remote.ssh_run, remote_lookup=_remote.get_remote,
             remote_sb_path=_remote.remote_sb_path, readiness=require_ready)
+        from sandbox.transports.remote_jobs import RemoteJobTransportError
         try:
             accepted = transport.submit(submission)
         except (_remote.RemoteHomeResolutionTimeout, subprocess.TimeoutExpired) as exc:
             _remote_timeout_failure(exc, args, "exec")
-        read_state = lambda job_id: transport.status(target.remote_name, job_id)
+        except RemoteJobTransportError as exc:
+            from sandbox.application.job_wait import acceptance_unknown_from_error, is_acceptance_unknown
+            if not getattr(args, "wait", False) or not is_acceptance_unknown(exc):
+                raise
+            payload, message = acceptance_unknown_from_error(
+                exc, request_id=getattr(args, "request_id", None), remote=target.remote_name)
+            if getattr(args, "json", False):
+                _emit_json_line(payload)
+                raise SystemExit(1)
+            _die(message)
+        read_state = _remote_status_reader(transport, target.remote_name)
+        owner = transport
         interval = 2.0
     else:
         _require_local_executable(command, target.project_root,
@@ -614,15 +668,19 @@ def cmd_job_start(_cfg, args) -> None:
                 raise SystemExit(1)
             _die(f"{exc.code}: {exc}")
         read_state = lambda job_id: dependencies["job_service"].get(job_id)
+        owner = dependencies["job_service"]
         interval = .2
     waited = bool(getattr(args, "wait", False))
     if waited:
-        while True:
-            state = read_state(accepted["job_id"])
-            if state.get("lifecycle") in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}:
-                accepted["result"] = state
-                break
-            time.sleep(interval)
+        # Bounded (default 20 s, at most 480 s): a job still running comes
+        # back as status=pending with a resume_cmd, never as an open wait.
+        from sandbox.application.job_wait import wait_for_receipt
+        observer = _job_observer(read_state, owner, interval=interval,
+                                 remote=target.remote_name if target.kind == "remote" else None)
+        accepted["result"] = wait_for_receipt(
+            accepted, observer, budget_seconds=getattr(args, "wait_timeout", None),
+            request_id=getattr(args, "request_id", None),
+            announce=not getattr(args, "json", False))
     if getattr(args, "json", False):
         _emit_json_line(accepted)
     else:
@@ -635,9 +693,16 @@ def cmd_job_start(_cfg, args) -> None:
             result = accepted["result"]
             print(f"{accepted['job_id']} {result.get('lifecycle')} exit={result.get('exit_code')} "
                   f"reason={result.get('termination_reason')}")
-    # --wait reports the job's outcome: exit 0 only when the job succeeded.
-    if waited and accepted["result"].get("lifecycle") != "succeeded":
-        raise SystemExit(1)
+            from sandbox.application.job_wait import wait_details_text
+            details = wait_details_text(accepted)
+            if details:
+                print(details)
+    # --wait reports the job's outcome: exit 0 only when the job (and every
+    # followed child) succeeded inside the budget.
+    if waited:
+        from sandbox.application.job_wait import wait_succeeded
+        if accepted["result"].get("lifecycle") != "succeeded" or not wait_succeeded(accepted):
+            raise SystemExit(1)
 
 
 def _normalize_observation_job_id(args) -> str:
@@ -678,12 +743,19 @@ def _job_id_argument(value: str) -> str:
 
 def cmd_job_status(_cfg, args) -> None:
     _normalize_observation_job_id(args)
+    # --follow-children implies a bounded wait; a failed first read is then
+    # retried inside the budget rather than reported at once.
+    waiting = bool(getattr(args, "wait", False) or getattr(args, "follow_children", False))
     if args.remote:
         from sandbox.core import _remote
         from sandbox.transports.remote_jobs import RemoteJobTransport
-        result = RemoteJobTransport(deploy=_remote.deploy_exact_working_tree, ssh_run=_remote.ssh_run,
-            remote_lookup=_remote.get_remote, remote_sb_path=_remote.remote_sb_path).status(args.remote, args.job_id)
-        if result.get("code") in {"tailnet_ssh_denied", "tailnet_ssh_check_required",
+        transport = RemoteJobTransport(deploy=_remote.deploy_exact_working_tree, ssh_run=_remote.ssh_run,
+            remote_lookup=_remote.get_remote, remote_sb_path=_remote.remote_sb_path)
+        read_state = _remote_status_reader(transport, args.remote)
+        owner, interval = transport, 2.0
+        # Waiting reads go through the retrying reader inside the budget.
+        result = None if waiting else transport.status(args.remote, args.job_id)
+        if not waiting and result.get("code") in {"tailnet_ssh_denied", "tailnet_ssh_check_required",
                                   "remote_ssh_timeout", "remote_home_resolution_timeout"}:
             # The job's state is unobservable, not unknown-but-fine: say why and fail.
             if args.json:
@@ -691,14 +763,27 @@ def cmd_job_status(_cfg, args) -> None:
                 raise SystemExit(1)
             _die(f"{result['code']}: {result['error']} Job {args.job_id} was not observed.")
     else:
+        service = durable_job_dependencies()["job_service"]
+        owner, interval = service, .2
+        read_state = lambda job_id: service.get(job_id)
         try:
-            result = durable_job_dependencies()["job_service"].get(args.job_id)
+            result = read_state(args.job_id)
         except JobNotFound:
             missing = _local_job_not_found(args.job_id)
             if args.json:
                 print(json.dumps(missing, sort_keys=True))
                 raise SystemExit(1)
             _die(f"{missing['code']}: {missing['error']}. {missing['hint']}")
+    if waiting:
+        from sandbox.application.job_wait import status_wait_text, wait_succeeded
+        observer = _job_observer(read_state, owner, remote=args.remote, interval=interval)
+        summary = observer.observe(args.job_id, budget_seconds=getattr(args, "max_seconds", None),
+                                   follow_children=bool(getattr(args, "follow_children", False)),
+                                   first=result)
+        print(json.dumps(summary, sort_keys=True) if args.json else status_wait_text(summary))
+        if not wait_succeeded(summary):
+            raise SystemExit(1)
+        return
     if args.json:
         print(json.dumps({"ok": True, **result}, sort_keys=True))
         return

@@ -275,6 +275,14 @@ def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail
     raise SystemExit(1)
 
 
+def source_independent_read(args) -> bool:
+    """``host stack list`` and ``host status --all``: owner inventory reads that
+    never need a checkout, so they never stage one into a server CLI job."""
+    action = getattr(args, "action", None)
+    return ((action == "stack" and getattr(args, "image_action", None) == "list")
+            or (action == "status" and bool(getattr(args, "all", False))))
+
+
 def _dispatch_host_if_selected(args) -> bool:
     original = getattr(args, "_server_cli_argv", None)
     remote_name = getattr(args, "remote", None)
@@ -287,6 +295,11 @@ def _dispatch_host_if_selected(args) -> bool:
         from sandbox.hosting.server_cli_exec_client import dispatch_exec_if_selected
         return dispatch_exec_if_selected(args)
     stack_action = getattr(args, "image_action", None)
+    if source_independent_read(args):
+        # A bounded read of the remote's lifetime store over the registered
+        # transport (host_stack._list); no source is staged and no job runs,
+        # so it works from any directory.
+        return False
     # Tailnet names retain controller-owned DNS records, ACME state and broker
     # authority; their fixed remote runner already uses the registered transport.
     # Only an explicit --server-held reaches the names a server published for

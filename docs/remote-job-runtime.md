@@ -718,10 +718,14 @@ Cleanup failure (such as workspace release errors or release exceptions) reports
 metrics, declared artifacts, and retained CI rematerialization archives, then records
 `cleanup_state` in the registry. Removing a job's output also deletes its per-chunk
 `output` rows from the registry's `job_events` (they index only the removed files);
-the newest event of the job stays, and every other event kind is kept. Without this
-the registry only grows: job evidence reads copy the whole database and its WAL into
-memory and refuse above 256 MiB (it was 32 MiB until a busy server's registry crossed
-it and every nested apply refused with `recovery_context_invalid`). The host also runs
+the newest event of the job stays, and every other event kind is kept. Job rows
+themselves are never deleted, so the registry still grows with history (about
+7.5 KB a job). Job evidence reads, including nested-apply admission, read only the
+pages of the rows they need, so that growth does not make them refuse. Until
+2026-12 they copied the whole database into memory and refused above a cap (32 MiB,
+then 256 MiB); every nested apply then failed admission. If admission still cannot
+read its own job's record before its deadline, it refuses with
+`recovery_job_evidence_unavailable`, not `recovery_context_invalid`. The host also runs
 this sweep by default: each job that releases its slot on the host's own registry then
 looks at no more than 10 candidates and cleans those finished more than 7 days ago
 (the same rules and full cleanup as `job-retention`, the same bookmark; policy-retained

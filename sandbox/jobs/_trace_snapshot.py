@@ -1,12 +1,19 @@
-"""Bounded private snapshots for the two local job diagnostic projections.
+"""Bounded private reads of named rows for the local job evidence projections.
 
 SQLite never opens the owner path: even a read-only WAL connection can write
 shared-memory read marks. Unsupported or changing owner state is unavailable,
 not an invitation to recover it or to fall back to a source connection.
+
+The reader walks the owner's B-trees itself and reads only the pages on the
+path to the requested rows (WAL frames up to the published head, else the
+database file). It copies those rows into a private in-memory database built
+from the owner's own table definitions, so callers keep plain SQL. Memory and
+I/O follow the rows read, not the size of the job history.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sqlite3
@@ -16,11 +23,16 @@ import sys
 import time
 
 
-# A busy server's registry passed 32 MiB (database plus WAL) on 2026-11-16 and
-# every nested apply's admission read refused as recovery_context_invalid. The
-# cap bounds memory, not correctness; retention keeps the file from creeping.
-SOURCE_BYTES = 256 * 1024 * 1024
-IMAGE_BYTES = 256 * 1024 * 1024
+# The registry itself has no size cap. Reads that copied the whole database
+# refused every nested apply's admission (recovery_context_invalid) once a busy
+# server's job history passed the cap: 32 MiB on 2026-11-16, 256 MiB on
+# 2026-12-06. Only the WAL, which the published head replays, is read whole.
+WAL_BYTES = 256 * 1024 * 1024
+ROW_BYTES = 16 * 1024 * 1024
+PAGE_VISITS = 65_536
+SCHEMA_ROWS = 4_096
+TREE_DEPTH = 64
+MAX_PAGE = 0xFFFF_FFFE
 FRAME_LIMIT = 65_536
 READ_BYTES = 65_536
 _WAL_VERSION = 3_007_000
@@ -76,7 +88,7 @@ def _stat_at(directory, name):
 
 def _read(descriptor, length, budget, *, offset=0):
     budget.check()
-    _require(0 <= length <= SOURCE_BYTES)
+    _require(0 <= length <= WAL_BYTES)
     result = bytearray(length)
     budget.check()
     for start in range(0, length, READ_BYTES):
@@ -96,17 +108,6 @@ def _compare(descriptor, expected, budget):
         budget.check()
 
 
-def _resize(image, size, budget):
-    while len(image) < size:
-        budget.check()
-        image.extend(bytes(min(READ_BYTES, size - len(image))))
-        budget.check()
-    while len(image) > size:
-        budget.check()
-        del image[max(size, len(image) - READ_BYTES):]
-        budget.check()
-
-
 def _checksum(data, endian, state, budget):
     budget.check()
     _require(len(data) <= READ_BYTES and len(data) % 8 == 0)
@@ -123,13 +124,17 @@ def _page_size(value):
     return value
 
 
-def _database_header(data):
+def _database_header(data, size, *, committed=False):
     _require(len(data) >= 100 and data[:16] == b'SQLite format 3\x00')
     value = int.from_bytes(data[16:18], 'big')
     page_size = _page_size(65_536 if value == 1 else value)
-    _require(len(data) % page_size == 0 and len(data) <= IMAGE_BYTES)
+    _require(size % page_size == 0 and size >= page_size)
     _require(data[18:20] in (b'\x01\x01', b'\x02\x02'))
     _require(data[20] <= page_size - 480)
+    # Records are decoded here, so text must be the UTF-8 SQLite stores by default.
+    # A new WAL database's base header may still say 0 (unset); the committed
+    # page 1 is what counts.
+    _require(int.from_bytes(data[56:60], 'big') in ((1,) if committed else (0, 1)))
     return page_size
 
 
@@ -144,7 +149,7 @@ def _index_header(descriptor, budget):
     _require(_checksum(header[:40], _NATIVE, (0, 0), budget) ==
              struct.unpack('=II', header[40:48]))
     page_size = _page_size(65_536 if page_size == 1 else page_size)
-    _require(frames <= FRAME_LIMIT and pages <= IMAGE_BYTES // page_size)
+    _require(frames <= FRAME_LIMIT and pages <= MAX_PAGE)
     return {'raw': bytes(first), 'page_size': page_size, 'frames': frames,
             'pages': pages, 'big_endian': big_endian, 'salt': bytes(header[32:40]),
             'checksum': (checksum_a, checksum_b)}
@@ -162,8 +167,92 @@ def _wal_header(data, head, budget):
     return endian, checksum
 
 
-def _capture(path, budget):
-    """One optimistic capture; no lock, SQLite connection, or retry on source."""
+
+
+class _Pages:
+    """The owner's committed pages: WAL frames up to the published head, else the base."""
+
+    def __init__(self, descriptor, header, database_size, wal, head, budget):
+        self.descriptor = descriptor
+        self.budget = budget
+        self.page_size = _database_header(header, database_size)
+        self.usable = self.page_size - header[20]
+        self.wal = wal
+        self.frames = {}
+        self.fetched = {}
+        self.visits = 0
+        base_pages = database_size // self.page_size
+        # Base pages above the lowest committed size were dropped by a
+        # truncating commit; only a later frame may supply them again.
+        self.base_limit = base_pages
+        if head is not None:
+            _require(head['page_size'] == self.page_size)
+        if head is None or head['frames'] == 0:
+            _require(head is None or head['pages'] in (0, base_pages))
+            self.total = base_pages
+        else:
+            _require(header[18:20] == b'\x02\x02' and bool(wal))
+            self.total = self._replay(head)
+        page = self.page(1)
+        _require(_database_header(page, self.total * self.page_size, committed=True) == self.page_size)
+        declared = int.from_bytes(page[28:32], 'big')
+        if declared and page[24:28] == page[92:96]:
+            _require(declared == self.total)
+
+    def _replay(self, head):
+        budget, wal, page_size = self.budget, self.wal, self.page_size
+        endian, checksum = _wal_header(wal, head, budget)
+        frame_size = 24 + page_size
+        committed = 0
+        highest = 0
+        for number in range(head['frames']):
+            budget.check()
+            start = 32 + number * frame_size
+            frame = memoryview(wal)[start:start + frame_size]
+            _require(len(frame) == frame_size)
+            page, committed = struct.unpack('>II', frame[:8])
+            _require(0 < page <= MAX_PAGE and committed <= MAX_PAGE)
+            _require(frame[8:16] == head['salt'])
+            checksum = _checksum(frame[:8], endian, checksum, budget)
+            checksum = _checksum(frame[24:], endian, checksum, budget)
+            _require(checksum == struct.unpack('>II', frame[16:24]))
+            self.frames[page] = start + 24
+            highest = max(highest, page)
+            if committed:
+                # Discard pages each commit removed before their numbers are reused.
+                self.base_limit = min(self.base_limit, committed)
+                if highest > committed:
+                    for index, dropped in enumerate([item for item in self.frames if item > committed]):
+                        if index % 512 == 0:
+                            budget.check()
+                        del self.frames[dropped]
+                    highest = committed
+        _require(committed > 0 and committed == head['pages'] and checksum == head['checksum'])
+        return committed
+
+    def page(self, number):
+        self.budget.check()
+        self.visits += 1
+        _require(self.visits <= PAGE_VISITS and 0 < number <= self.total)
+        offset = self.frames.get(number)
+        if offset is not None:
+            return memoryview(self.wal)[offset:offset + self.page_size]
+        _require(number <= self.base_limit)
+        data = self.fetched.get(number)
+        if data is None:
+            data = bytes(_read(self.descriptor, self.page_size, self.budget,
+                               offset=(number - 1) * self.page_size))
+            self.fetched[number] = data
+        return memoryview(data)
+
+
+@contextmanager
+def _owner_pages(path, budget):
+    """One optimistic capture; no lock, SQLite connection, or retry on source.
+
+    The body runs inside the capture. Afterwards every file identity, the
+    published WAL head and each page that was read must still be unchanged.
+    """
     budget.check()
     _require(hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY') and
              hasattr(os, 'pread') and hasattr(os, 'geteuid'))
@@ -196,7 +285,7 @@ def _capture(path, budget):
         _require(sources['-journal'][1] is None or sources['-journal'][1].st_size == 0)
         database_size = sources[''][1].st_size
         wal_size = sources['-wal'][1].st_size if sources['-wal'][1] is not None else 0
-        _require(0 <= database_size <= IMAGE_BYTES and database_size + wal_size <= SOURCE_BYTES)
+        _require(database_size >= 512 and 0 <= wal_size <= WAL_BYTES)
         head = _index_header(descriptors['-shm'], budget) if '-shm' in descriptors else None
         _require(wal_size == 0 or head is not None)
         _require(wal_size != 0 or head is None or head['frames'] == 0)
@@ -219,17 +308,21 @@ def _capture(path, budget):
                 _require(_read(descriptors['-wal'], min(32, wal_size), budget) == before_wal_header)
             budget.check()
 
-        base = _read(descriptors[''], database_size, budget)
+        header = _read(descriptors[''], 100, budget)
         wal = _read(descriptors['-wal'], wal_size, budget) if wal_size else bytearray()
         stable()
         prefix = 0 if head is None else 32 + head['frames'] * (24 + head['page_size'])
         if wal_size:
             _require(prefix <= wal_size)
-        _compare(descriptors[''], base, budget)
+        pages = _Pages(descriptors[''], header, database_size, wal, head, budget)
+        yield pages
+        stable()
+        for number, data in pages.fetched.items():
+            budget.check()
+            _require(os.pread(descriptors[''], len(data), (number - 1) * pages.page_size) == data)
         if wal_size:
             _compare(descriptors['-wal'], memoryview(wal)[:prefix], budget)
         stable()
-        return base, wal, head
     finally:
         for descriptor in descriptors.values():
             os.close(descriptor)
@@ -237,88 +330,255 @@ def _capture(path, budget):
             os.close(directory)
 
 
-def _image(base, wal, head, budget):
-    budget.check()
-    page_size = _database_header(base)
-    budget.check()
-    if head is not None:
-        _require(head['page_size'] == page_size)
-    endian, checksum = _wal_header(wal, head, budget) if wal else (None, None)
-    if head is None or head['frames'] == 0:
-        _require(head is None or head['pages'] in (0, len(base) // page_size))
-        image = base
-    else:
-        _require(base[18:20] == b'\x02\x02' and bool(wal))
-        image = base
-        covered = len(base) // page_size
-        beyond = set()
-        frame_size = 24 + page_size
-        committed_pages = 0
-        for number in range(head['frames']):
-            budget.check()
-            start = 32 + number * frame_size
-            frame = memoryview(wal)[start:start + frame_size]
-            _require(len(frame) == frame_size)
-            page, committed_pages = struct.unpack('>II', frame[:8])
-            _require(0 < page <= IMAGE_BYTES // page_size and
-                     committed_pages <= IMAGE_BYTES // page_size)
-            _require(frame[8:16] == head['salt'])
-            checksum = _checksum(frame[:8], endian, checksum, budget)
-            checksum = _checksum(frame[24:], endian, checksum, budget)
-            _require(checksum == struct.unpack('>II', frame[16:24]))
-            end = page * page_size
-            if end > len(image):
-                _resize(image, end, budget)
-            budget.check()
-            image[end - page_size:end] = frame[24:]
-            budget.check()
-            if page > covered:
-                beyond.add(page)
-                while covered + 1 in beyond:
-                    covered += 1
-                    beyond.remove(covered)
-                    if covered % 512 == 0:
-                        budget.check()
-            if committed_pages:
-                # The base may already include a later checkpoint truncation,
-                # so only the final view must have every page. Still discard
-                # pages removed by each commit before their numbers are reused.
-                if len(image) > committed_pages * page_size:
-                    _resize(image, committed_pages * page_size, budget)
-                covered = min(covered, committed_pages)
-                # The tuple is capped by FRAME_LIMIT; checks bound the walk.
-                budget.check()
-                for index, pending_page in enumerate(tuple(beyond)):
-                    if index % 512 == 0:
-                        budget.check()
-                    if pending_page > committed_pages:
-                        beyond.remove(pending_page)
-            budget.check()
-        _require(committed_pages > 0 and committed_pages == head['pages'] and
-                 committed_pages <= covered and checksum == head['checksum'])
-    _require(_database_header(image) == page_size)
-    budget.check()
-    declared_pages = int.from_bytes(image[28:32], 'big')
-    if declared_pages and image[24:28] == image[92:96]:
-        _require(declared_pages * page_size == len(image))
-    image[18:20] = b'\x01\x01'
-    budget.check()
-    return image
+def _varint(data, offset):
+    value = 0
+    for index in range(8):
+        _require(offset + index < len(data))
+        byte = data[offset + index]
+        value = (value << 7) | (byte & 0x7f)
+        if byte < 0x80:
+            return value, offset + index + 1
+    _require(offset + 8 < len(data))
+    return (value << 8) | data[offset + 8], offset + 9
 
 
-def read_connection(path, *, budget):
-    """Return a private query-only connection, or a closed unavailable result."""
+def _signed(value):
+    return value - (1 << 64) if value >= 1 << 63 else value
+
+
+def _node(pages, number):
+    data = pages.page(number)
+    start = 100 if number == 1 else 0
+    kind = data[start]
+    _require(kind in (2, 5, 10, 13))
+    count = int.from_bytes(data[start + 3:start + 5], 'big')
+    interior = kind in (2, 5)
+    pointers = start + (12 if interior else 8)
+    _require(pointers + 2 * count <= pages.usable)
+    cells = [int.from_bytes(data[pointers + 2 * index:pointers + 2 * index + 2], 'big')
+             for index in range(count)]
+    _require(all(pointers + 2 * count <= cell < pages.usable for cell in cells))
+    right = int.from_bytes(data[start + 8:start + 12], 'big') if interior else None
+    return data, kind, cells, right
+
+
+def _payload(pages, data, offset, size, index):
+    usable = pages.usable
+    _require(size <= ROW_BYTES)
+    largest = (usable - 12) * 64 // 255 - 23 if index else usable - 35
+    if size <= largest:
+        _require(offset + size <= usable)
+        return bytes(data[offset:offset + size])
+    smallest = (usable - 12) * 32 // 255 - 23
+    local = smallest + (size - smallest) % (usable - 4)
+    if local > largest:
+        local = smallest
+    _require(offset + local + 4 <= usable)
+    result = bytearray(data[offset:offset + local])
+    following = int.from_bytes(data[offset + local:offset + local + 4], 'big')
+    while len(result) < size:
+        _require(following != 0)
+        page = pages.page(following)
+        result += page[4:4 + min(usable - 4, size - len(result))]
+        following = int.from_bytes(page[:4], 'big')
+    return bytes(result)
+
+
+_WIDTHS = {1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 8}
+
+
+def _record(payload):
+    size, offset = _varint(payload, 0)
+    _require(offset <= size <= len(payload))
+    kinds = []
+    while offset < size:
+        kind, offset = _varint(payload, offset)
+        kinds.append(kind)
+    _require(offset == size)
+    values = []
+    for kind in kinds:
+        if kind in _WIDTHS:
+            width = _WIDTHS[kind]
+            value = int.from_bytes(payload[offset:offset + width], 'big', signed=True)
+        elif kind == 7:
+            width = 8
+            _require(offset + width <= len(payload))
+            value = struct.unpack('>d', payload[offset:offset + width])[0]
+        elif kind in (0, 8, 9):
+            width, value = 0, {0: None, 8: 0, 9: 1}[kind]
+        else:
+            _require(kind >= 12)
+            width = (kind - 12) // 2
+            value = bytes(payload[offset:offset + width])
+            if kind % 2:
+                try:
+                    value = value.decode('utf-8')
+                except UnicodeDecodeError:
+                    raise SnapshotUnavailable() from None
+        _require(offset + width <= len(payload))
+        values.append(value)
+        offset += width
+    _require(offset == len(payload))
+    return values
+
+
+def _order(value):
+    """SQLite's BINARY ordering across storage classes."""
+    if value is None:
+        return (0, 0)
+    if isinstance(value, (int, float)):
+        return (1, value)
+    if isinstance(value, str):
+        return (2, value.encode())
+    return (3, value)
+
+
+def _table_scan(pages, root, limit):
+    rows = []
+    pending = [root]
+    seen = set()
+    while pending:
+        number = pending.pop()
+        _require(number not in seen)
+        seen.add(number)
+        data, kind, cells, right = _node(pages, number)
+        if kind == 5:
+            pending.append(right)
+            pending.extend(int.from_bytes(data[cell:cell + 4], 'big') for cell in cells)
+            continue
+        _require(kind == 13)
+        for cell in cells:
+            size, offset = _varint(data, cell)
+            rowid, offset = _varint(data, offset)
+            rows.append((_signed(rowid), _record(_payload(pages, data, offset, size, False))))
+            _require(len(rows) <= limit)
+    return rows
+
+
+def _table_find(pages, root, rowid):
+    number = root
+    for _ in range(TREE_DEPTH):
+        data, kind, cells, right = _node(pages, number)
+        if kind == 5:
+            number = right
+            for cell in cells:
+                if rowid <= _signed(_varint(data, cell + 4)[0]):
+                    number = int.from_bytes(data[cell:cell + 4], 'big')
+                    break
+            continue
+        _require(kind == 13)
+        for cell in cells:
+            size, offset = _varint(data, cell)
+            key, offset = _varint(data, offset)
+            if _signed(key) == rowid:
+                return _record(_payload(pages, data, offset, size, False))
+        return None
+    raise SnapshotUnavailable()
+
+
+def _index_find(pages, root, key):
+    """Rowid of the one entry whose first column equals key in a unique index."""
+    target = _order(key)
+    number = root
+    for _ in range(TREE_DEPTH):
+        data, kind, cells, right = _node(pages, number)
+        _require(kind in (2, 10))
+        following = right
+        for cell in cells:
+            offset = cell
+            child = None
+            if kind == 2:
+                child = int.from_bytes(data[offset:offset + 4], 'big')
+                offset += 4
+            size, offset = _varint(data, offset)
+            values = _record(_payload(pages, data, offset, size, True))
+            _require(len(values) >= 2 and type(values[-1]) is int)
+            here = _order(values[0])
+            if here == target:
+                return values[-1]
+            if target < here:
+                following = child
+                break
+        if kind == 10:
+            return None
+        number = following
+    raise SnapshotUnavailable()
+
+
+def _quote(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _copy_row(pages, connection, schema, table, column, key):
+    """Copy the row whose unique column equals key, if the owner has that table."""
+    entry = schema.get(('table', table))
+    if entry is None:
+        return
+    root, sql = entry
+    _require(type(root) is int and root > 0 and isinstance(sql, str) and
+             sql[:13].upper() == 'CREATE TABLE ')
+    connection.execute(sql)
+    columns = connection.execute(f'PRAGMA table_xinfo({_quote(table)})').fetchall()
+    _require(columns and all(item[6] == 0 for item in columns))
+    names = [item[1] for item in columns]
+    primary = [item for item in columns if item[5]]
+    alias = (names.index(primary[0][1]) if len(primary) == 1 and
+             str(primary[0][2]).upper() == 'INTEGER' else None)
+    index_name = None
+    for item in connection.execute(f'PRAGMA index_list({_quote(table)})').fetchall():
+        if item[2] != 1 or item[4]:
+            continue
+        keys = [part for part in connection.execute(
+            f'PRAGMA index_xinfo({_quote(item[1])})').fetchall() if part[5]]
+        if len(keys) == 1 and keys[0][2] == column and keys[0][4] == 'BINARY' and keys[0][3] == 0:
+            index_name = item[1]
+            break
+    _require(index_name is not None)
+    index = schema.get(('index', index_name))
+    _require(index is not None and type(index[0]) is int and index[0] > 0)
+    rowid = _index_find(pages, index[0], key)
+    if rowid is None:
+        return
+    values = _table_find(pages, root, rowid)
+    _require(values is not None and 0 < len(values) <= len(names))
+    if alias is not None and alias < len(values):
+        _require(values[alias] is None)
+        values[alias] = rowid
+    position = names.index(column)
+    _require(position < len(values) and values[position] == key)
+    # Columns added later by ALTER TABLE are absent from older records; the
+    # private table applies the same declared defaults SQLite would read.
+    selected = names[:len(values)]
+    if alias is None or alias >= len(values):
+        selected, values = ['rowid', *selected], [rowid, *values]
+    connection.execute(
+        f'INSERT INTO {_quote(table)}({",".join(map(_quote, selected))}) '
+        f'VALUES ({",".join("?" * len(selected))})', values)
+
+
+def read_connection(path, *, budget, rows):
+    """Return a private query-only connection holding only the requested rows.
+
+    rows holds (table, unique column, value) lookups, one per table. A table
+    the owner lacks is left out, so queries against it fail like they would
+    on the owner.
+    """
     connection = None
     try:
         budget.check()
-        _require(hasattr(sqlite3.Connection, 'deserialize'))
-        base, wal, head = _capture(path, budget)
-        image = _image(base, wal, head, budget)
-        connection = sqlite3.connect(':memory:', timeout=min(2, budget.remaining_seconds()))
-        connection.set_progress_handler(lambda: int(budget.expired), 1000)
-        connection.execute('PRAGMA temp_store=MEMORY')
-        budget.check()
-        connection.deserialize(image)
+        with _owner_pages(path, budget) as pages:
+            schema = {}
+            for _, values in _table_scan(pages, 1, SCHEMA_ROWS):
+                _require(len(values) == 5)
+                kind, name, _, root, sql = values
+                if isinstance(kind, str) and isinstance(name, str):
+                    schema[(kind, name)] = (root, sql)
+            connection = sqlite3.connect(':memory:', timeout=min(2, budget.remaining_seconds()))
+            connection.set_progress_handler(lambda: int(budget.expired), 1000)
+            connection.execute('PRAGMA temp_store=MEMORY')
+            for table, column, key in rows:
+                _copy_row(pages, connection, schema, table, column, key)
+            connection.commit()
         budget.check()
         connection.execute('PRAGMA query_only=ON')
         connection.row_factory = sqlite3.Row

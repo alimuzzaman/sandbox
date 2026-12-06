@@ -98,7 +98,8 @@ class DurableAdmissionTests(unittest.TestCase):
         self.reader.return_value = unavailable
         with patch.object(admission.time, 'monotonic', side_effect=[0.0, 0.0, 1.01]):
             with patch.object(admission.time, 'sleep') as sleep:
-                self.refused('recovery_context_invalid', wait_seconds=1)
+                # Names the unreadable registry, not a wrong context to re-prepare.
+                self.refused('recovery_job_evidence_unavailable', wait_seconds=1)
         self.assertEqual(self.reader.call_count, 1)
         sleep.assert_called_once_with(0.05)
         self.capture.assert_not_called()

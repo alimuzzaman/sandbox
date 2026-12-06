@@ -7,6 +7,7 @@ import sqlite3
 import struct
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -233,20 +234,111 @@ class JobTraceSnapshotTests(unittest.TestCase):
         self.assertEqual((result['state'], result['reason']), ('known', None))
         self.assertEqual(result['job']['lifecycle'], 'running')
 
-    def test_oversized_source_is_partial_without_reading_its_body(self):
-        directory = self.root / 'oversized'
-        directory.mkdir()
-        path = directory / 'registry.sqlite3'
-        with path.open('wb') as handle:
-            handle.truncate(_trace_snapshot.SOURCE_BYTES + 1)
-        before = path.stat()
+    def test_oversized_wal_is_partial_without_reading_its_body(self):
+        path = self.copied_owner('oversized')
+        wal = Path(str(path) + '-wal')
+        with wal.open('r+b') as handle:
+            handle.truncate(_trace_snapshot.WAL_BYTES + 1)
+        before = {item.name: (item.stat().st_size, item.stat().st_mtime_ns)
+                  for item in path.parent.iterdir()}
         with patch.object(_trace_snapshot.os, 'pread', side_effect=AssertionError('oversized body read')):
             for result in self.readers(path):
                 self.assertEqual(result['state'], 'partial')
                 self.assertIsNone(result['job'])
-        after = path.stat()
-        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
-        self.assertEqual({item.name for item in directory.iterdir()}, {'registry.sqlite3'})
+        self.assertEqual({item.name: (item.stat().st_size, item.stat().st_mtime_ns)
+                          for item in path.parent.iterdir()}, before)
+
+    def test_a_registry_past_the_old_256_mib_cap_admits_a_new_job_and_serves_an_old_one(self):
+        # xspeed-dev 2026-12-06: 273.6 MB database + 3.7 MB WAL of job history
+        # refused every nested apply's admission as recovery_context_invalid.
+        from sandbox.delivery import admission
+        directory = self.root / 'history'
+        directory.mkdir()
+        path = directory / 'registry.sqlite3'
+        with sqlite3.connect(path) as padding:
+            padding.execute('CREATE TABLE fixture_padding(value BLOB)')
+            padding.executemany('INSERT INTO fixture_padding VALUES (zeroblob(?))',
+                                ((1024 * 1024,) for _ in range(270)))
+        padding.close()
+        owner = JobRepository(path)
+        self.addCleanup(owner.close)
+        owner.connection.execute('PRAGMA wal_autocheckpoint=0')
+        root = self.control.resolve()
+        digest = 'sha256:' + hashlib.sha256(str(root).encode()).hexdigest()
+
+        def submit(request_id):
+            row, _ = owner.accept(JobSubmission(
+                kind='exec', project_root=str(root), project_identity='project-fixture',
+                target_kind='local', workspace_label='default', deadline_seconds=60,
+                request_id=request_id, argv=('/usr/bin/true',),
+                source=SourceIdentity(digest, 'b' * 40)))
+            owner.transition(row['job_id'], 'running')
+            return row['job_id']
+
+        old = submit('history-old')
+        owner.transition(old, 'succeeded', exit_code=0)
+        owner.connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+        new = submit('history-nested-apply')
+        owner.put_process_identity(
+            new, host_boot_id='11111111-2222-3333-4444-555555555555', supervisor_pid=100,
+            supervisor_start_identity='fixture-supervisor', supervisor_nonce_hash='c' * 64,
+            child_pid=101, child_pgid=101, child_start_identity='fixture-child')
+        self.assertGreater(path.stat().st_size, 256 * 1024 * 1024)
+        self.assertGreater(Path(str(path) + '-wal').stat().st_size, 0)
+        before = {item.name: (item.stat().st_size, item.stat().st_mtime_ns)
+                  for item in directory.iterdir()}
+        real_page = _trace_snapshot._Pages.page
+        visited = []
+
+        def page(pages, number):
+            visited.append(number)
+            return real_page(pages, number)
+
+        environment = {'SANDBOX_DURABLE_JOB_ID': new, 'SANDBOX_DURABLE_REQUEST_ID': 'history-nested-apply',
+                       'SANDBOX_DURABLE_PROJECT_IDENTITY': 'project-fixture',
+                       'SANDBOX_DURABLE_PROJECT_ROOT_DIGEST': digest,
+                       'SANDBOX_DURABLE_SOURCE_IDENTITY': digest, 'SANDBOX_DURABLE_SOURCE_COMMIT': 'b' * 40}
+        child = SimpleNamespace(host_boot_id='11111111-2222-3333-4444-555555555555',
+                                start_identity='fixture-child')
+        git = [SimpleNamespace(stdout='b' * 40 + '\n'), SimpleNamespace(stdout='')]
+        with patch.object(_trace_snapshot._Pages, 'page', page), \
+                patch.dict(os.environ, environment), \
+                patch.object(admission, 'capture_process_identity', return_value=child), \
+                patch.object(admission.os, 'getpgid', return_value=101), \
+                patch.object(admission.os, 'getpgrp', return_value=101), \
+                patch.object(admission.subprocess, 'run', side_effect=git):
+            fields = admission.validate_durable_context(
+                root, database_path=path, project_identity='project-fixture', wait_seconds=1)
+            receipt = read_delivery_job_evidence(path, old)
+        self.assertEqual(fields['job_id'], new)
+        self.assertEqual(receipt['job']['job_id'], old)
+        self.assertEqual(receipt['job']['request_id'], 'history-old')
+        self.assertEqual((receipt['job']['lifecycle'], receipt['job']['finished_at'] is not None),
+                         ('succeeded', True))
+        # Each read follows its rows' B-tree paths, never the 270 MiB of history.
+        self.assertLess(len(visited), 100)
+        self.assertEqual({item.name: (item.stat().st_size, item.stat().st_mtime_ns)
+                          for item in directory.iterdir()}, before)
+
+    def test_rows_written_before_a_later_column_read_with_its_declared_default(self):
+        path = self.root / 'altered.sqlite3'
+        owner = sqlite3.connect(path, isolation_level=None)
+        self.addCleanup(owner.close)
+        owner.execute('PRAGMA journal_mode=WAL')
+        owner.execute('CREATE TABLE items(key TEXT PRIMARY KEY, value TEXT)')
+        owner.execute("INSERT INTO items VALUES ('early', 'one')")
+        owner.execute("ALTER TABLE items ADD COLUMN state TEXT NOT NULL DEFAULT 'kept'")
+        owner.execute("INSERT INTO items VALUES ('late', 'two', 'changed')")
+        before = self.fingerprints()
+        for key, expected in (('early', ('one', 'kept')), ('late', ('two', 'changed'))):
+            private = _trace_snapshot.read_connection(
+                path, budget=TraceQueryBudget(time.monotonic() + 5), rows=(('items', 'key', key),))
+            try:
+                self.assertEqual(tuple(private.execute('SELECT value, state FROM items').fetchall()[0]),
+                                 expected)
+            finally:
+                private.close()
+        self.assertEqual(self.fingerprints(), before)
 
     def test_expired_shared_budget_stops_before_opening_owner_state(self):
         budget = TraceQueryBudget(time.monotonic() - 1)
@@ -262,6 +354,22 @@ class JobTraceSnapshotTests(unittest.TestCase):
             self.assertEqual((result['state'], result['reason']), ('missing', 'job_missing'))
         self.assertEqual(list(directory.iterdir()), [])
 
+    def test_integer_primary_key_is_restored_from_the_rowid(self):
+        path = self.root / 'numbered.sqlite3'
+        owner = sqlite3.connect(path, isolation_level=None)
+        self.addCleanup(owner.close)
+        owner.execute('PRAGMA journal_mode=WAL')
+        owner.execute('CREATE TABLE numbered(id INTEGER PRIMARY KEY, key TEXT UNIQUE, value TEXT)')
+        owner.executemany('INSERT INTO numbered VALUES (?, ?, ?)',
+                          [(index * 7, 'key-%d' % index, 'v%d' % index) for index in range(1, 300)])
+        private = _trace_snapshot.read_connection(
+            path, budget=TraceQueryBudget(time.monotonic() + 5), rows=(('numbered', 'key', 'key-123'),))
+        try:
+            self.assertEqual([tuple(row) for row in private.execute('SELECT id, key, value FROM numbered')],
+                             [(861, 'key-123', 'v123')])
+        finally:
+            private.close()
+
     def autovacuum_owner(self, name):
         path = self.root / name
         owner = sqlite3.connect(path, isolation_level=None)
@@ -271,25 +379,28 @@ class JobTraceSnapshotTests(unittest.TestCase):
         owner.execute('VACUUM')
         owner.execute('PRAGMA journal_mode=WAL')
         owner.execute('PRAGMA wal_autocheckpoint=0')
-        owner.execute('CREATE TABLE payloads(value BLOB)')
+        owner.execute('CREATE TABLE payloads(key TEXT PRIMARY KEY, value BLOB)')
         owner.execute('BEGIN IMMEDIATE')
-        owner.executemany('INSERT INTO payloads VALUES (?)', [(b'a' * 400,) for _ in range(64)])
+        owner.executemany('INSERT INTO payloads VALUES (?, ?)',
+                          [('key-%03d' % index, b'a' * 400) for index in range(64)])
         owner.commit()
         owner.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
         return path, owner
 
     def assert_private_matches_owner(self, path, owner):
-        expected = owner.execute('SELECT count(*),sum(length(value)),min(value),max(value) FROM payloads').fetchone()
-        expected_pages = owner.execute('PRAGMA page_count').fetchone()[0]
+        # 400-byte values on 512-byte pages: every row spills to an overflow page.
+        expected = dict(owner.execute('SELECT key, value FROM payloads').fetchall())
         before = self.fingerprints()
-        private = _trace_snapshot.read_connection(path, budget=TraceQueryBudget(time.monotonic() + 5))
-        try:
-            actual = private.execute('SELECT count(*),sum(length(value)),min(value),max(value) FROM payloads').fetchone()
-            self.assertEqual(tuple(actual), expected)
-            self.assertEqual(private.execute('PRAGMA page_count').fetchone()[0], expected_pages)
-            self.assertEqual(private.execute('PRAGMA query_only').fetchone()[0], 1)
-        finally:
-            private.close()
+        for key in sorted(expected) + ['key-063', 'absent']:
+            private = _trace_snapshot.read_connection(
+                path, budget=TraceQueryBudget(time.monotonic() + 5), rows=(('payloads', 'key', key),))
+            try:
+                actual = private.execute('SELECT key, value FROM payloads').fetchall()
+                self.assertEqual([tuple(row) for row in actual],
+                                 [(key, expected[key])] if key in expected else [])
+                self.assertEqual(private.execute('PRAGMA query_only').fetchone()[0], 1)
+            finally:
+                private.close()
         self.assertEqual(self.fingerprints(), before)
 
     def test_committed_truncation_then_extension_preserves_current_page_contents(self):
@@ -299,7 +410,8 @@ class JobTraceSnapshotTests(unittest.TestCase):
         shrunk_pages = owner.execute('PRAGMA page_count').fetchone()[0]
         self.assertLess(shrunk_pages, grown_pages)
         owner.execute('BEGIN IMMEDIATE')
-        owner.executemany('INSERT INTO payloads VALUES (?)', [(b'z' * 400,) for _ in range(12)])
+        owner.executemany('INSERT INTO payloads VALUES (?, ?)',
+                          [('new-%02d' % index, b'z' * 400) for index in range(12)])
         owner.commit()
         self.assertGreater(owner.execute('PRAGMA page_count').fetchone()[0], shrunk_pages)
         self.assert_private_matches_owner(path, owner)
@@ -307,7 +419,7 @@ class JobTraceSnapshotTests(unittest.TestCase):
     def test_checkpointed_truncation_does_not_require_deleted_historical_base_pages(self):
         path, owner = self.autovacuum_owner('checkpointed-truncate.sqlite3')
         original_bytes = path.stat().st_size
-        owner.execute("UPDATE payloads SET value=? WHERE rowid=1", (b'b' * 400,))
+        owner.execute("UPDATE payloads SET value=? WHERE key='key-000'", (b'b' * 400,))
         owner.execute('DELETE FROM payloads WHERE rowid>4')
         owner.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
         self.assertLess(path.stat().st_size, original_bytes)

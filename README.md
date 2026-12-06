@@ -679,9 +679,10 @@ limit, or cursor selectors. Trace start/record and the owner-status/owner-record
 ports are diagnostic writers and readback ports, not job or deployment
 authority. Lost acknowledgements use the original selector and ID; an
 ambiguous read stops, and no new trace, job, workload request, or initializer
-is created. Job evidence reads a bounded private snapshot, including validated
+is created. Job evidence reads only the requested rows' pages, including validated
 committed WAL pages, without opening SQLite on owner files or changing shared
-memory. Changed, unsupported, or oversized captures remain partial. The
+memory, so a large job history does not make it refuse. Changed, unsupported,
+or oversized captures remain partial. The
 capability and producer wiring passed isolated supported CLI/MCP exercises.
 Installed-controller and production verification remain separate gates.
 

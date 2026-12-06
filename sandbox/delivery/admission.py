@@ -55,22 +55,31 @@ def validate_durable_context(project_dir: str | Path, *, database_path=None,
         database_path = RUNTIME_DIR / 'jobs' / 'registry.sqlite3'
     deadline = time.monotonic() + min(5.0, max(0.0, float(wait_seconds)))
     first_read = True
+    unreadable = False
+
+    def expired():
+        # A registry that could not be read is not a wrong context: say so,
+        # rather than send the caller to prepare a context it already has.
+        return AdmissionError('recovery_job_evidence_unavailable' if unreadable
+                              else 'recovery_context_invalid')
+
     while True:
         if not first_read and time.monotonic() >= deadline:
-            raise AdmissionError('recovery_context_invalid')
+            raise expired()
         evidence = read_delivery_job_evidence(database_path, fields['job_id'])
+        unreadable = evidence.get('reason') == 'job_evidence_unavailable'
         if first_read:
             first_read = False
         elif time.monotonic() >= deadline:
-            raise AdmissionError('recovery_context_invalid')
+            raise expired()
         # The owner projection uses an optimistic bounded snapshot. A concurrent
         # registry write can make one read unavailable without invalidating the
         # still-running child; retry only that transient result inside this same
         # finite admission window.
-        if evidence.get('reason') == 'job_evidence_unavailable':
+        if unreadable:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise AdmissionError('recovery_context_invalid')
+                raise expired()
             time.sleep(min(0.05, remaining))
             continue
         job, submitted = evidence['job'], evidence['submitted']

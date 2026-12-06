@@ -9762,6 +9762,10 @@ def cmd_host(cfg, args) -> None:
             if eligibility["code"] == "remote_runtime_revision_mismatch":
                 die(eligibility["code"] + "; controller runtime revision does not match remote; "
                     f"run from a checkout matching the remote revision, or update the remote with: ./sb remote up --remote {args.remote}")
+            if eligibility["code"] == "recovery_job_evidence_unavailable":
+                die(eligibility["code"] + "; this durable job's own record could not be read from "
+                    "the host's job registry before the admission deadline, so nothing was applied. "
+                    "Retry the job; if it repeats, file `sb feedback` with the job id")
             die(eligibility["code"] + "; prepare with: " + shlex.join(eligibility["prepare_argv"]))
     entry = host_target(args.remote)
     if not entry:

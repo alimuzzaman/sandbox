@@ -106,8 +106,9 @@ _AWAITING_SCHEME_PREFIX = re.compile(
     rb"(?i)(?:(?<![A-Za-z0-9])authorization[ \t]*:|" + _NAME.encode() + rb"[ \t]*[=:])"
     rb"[ \t]*(?P<scheme>b|be|bea|bear|beare|bearer|ba|bas|basi|basic)\Z"
 )
-# Horizontal whitespace and stripped control bytes before an awaited value.
-_AWAITED_VALUE_START = re.compile(rb"[^ \t\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Whitespace and stripped control bytes before an awaited value (matches
+# ``\s*`` / ``\s+`` in ``_ASSIGNMENT``, ``_AUTH_HEADER``, and ``_BEARER``).
+_AWAITED_VALUE_START = re.compile(rb"[^ \t\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # Where a discarded open quoted value can end: its closing quote or a line
 # break, as in ``_ASSIGNMENT``; a backslash escapes the byte after it.
 _QUOTED_VALUE_STOPS = {
@@ -597,18 +598,14 @@ class StreamingRedactor:
                     return None
                 position = start.start()
                 first = chunk[position]
-                if first in (0x0a, 0x0d):
-                    # The line ended before any value: nothing more to discard.
-                    self._discard_awaiting_value = False
-                    return position + 1
                 if first in _QUOTED_VALUE_STOPS:
                     self._discard_awaiting_value = False
                     self._discard_quote = first
                     position += 1
                     break
             # Support a ``Bearer`` or ``Basic`` scheme word before a quoted or
-            # unquoted credential value, even when split across chunks or
-            # interleaved with stripped control bytes.
+            # unquoted credential value, even when split across chunks,
+            # followed by a newline, or interleaved with stripped control bytes.
             matched_scheme = False
             while position < len(chunk):
                 byte = chunk[position]
@@ -622,7 +619,7 @@ class StreamingRedactor:
                         self._discard_scheme_buf.extend(lower)
                         position += 1
                         continue
-                if bytes(self._discard_scheme_buf) in (b"bearer", b"basic") and byte in (0x20, 0x09):
+                if bytes(self._discard_scheme_buf) in (b"bearer", b"basic") and byte in (0x20, 0x09, 0x0a, 0x0d):
                     self._discard_scheme_buf.clear()
                     position += 1
                     matched_scheme = True

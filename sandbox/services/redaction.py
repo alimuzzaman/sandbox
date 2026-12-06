@@ -94,17 +94,18 @@ _PENDING_OPEN_QUOTED_ASSIGNMENT = re.compile(
     rb"\s*[=:]\s*(?:(?:bearer|basic)\s+)?(?P<quote>[\"'])(?:[^\"'\r\n\\]|\\.)*"
     rb"(?P<escape>\\?)\Z"
 )
-# A credential context that has its separator but no value byte yet: the
-# value (quoted or not) starts in a later chunk.
+# A credential context that has its separator (or scheme) but no value byte
+# yet: the value (quoted or not) starts in a later chunk, possibly after a
+# newline (matching ``\s*`` / ``\s+`` in ``_ASSIGNMENT`` / ``_AUTH_HEADER`` / ``_BEARER``).
 _AWAITING_CREDENTIAL_VALUE = re.compile(
-    rb"(?i)(?:(?:(?<![A-Za-z0-9])authorization[ \t]*:|" + _NAME.encode() + rb"[ \t]*[=:])"
-    rb"[ \t]*(?:(?:bearer|basic)[ \t]+)?|(?<![A-Za-z0-9])bearer[ \t]+)\Z"
+    rb"(?i)(?:(?:(?<![A-Za-z0-9])authorization[ \t\r\n]*:|" + _NAME.encode() + rb"[ \t\r\n]*[=:])"
+    rb"[ \t\r\n]*(?:(?:bearer|basic)[ \t\r\n]+)?|(?<![A-Za-z0-9])bearer[ \t\r\n]+)\Z"
 )
 # A credential context whose overflow cut landed inside a leading ``Bearer``
 # or ``Basic`` scheme word before the space and value arrive.
 _AWAITING_SCHEME_PREFIX = re.compile(
-    rb"(?i)(?:(?<![A-Za-z0-9])authorization[ \t]*:|" + _NAME.encode() + rb"[ \t]*[=:])"
-    rb"[ \t]*(?P<scheme>b|be|bea|bear|beare|bearer|ba|bas|basi|basic)\Z"
+    rb"(?i)(?:(?<![A-Za-z0-9])authorization[ \t\r\n]*:|" + _NAME.encode() + rb"[ \t\r\n]*[=:])"
+    rb"[ \t\r\n]*(?P<scheme>b|be|bea|bear|beare|bearer|ba|bas|basi|basic)\Z"
 )
 # Whitespace and stripped control bytes before an awaited value (matches
 # ``\s*`` / ``\s+`` in ``_ASSIGNMENT``, ``_AUTH_HEADER``, and ``_BEARER``).
@@ -532,9 +533,20 @@ class StreamingRedactor:
         text = clean.text
         hard = len(text)
         context_start = max(text.rfind(item) for item in _CONTEXT_BREAKS) + 1
+        awaiting_end = len(text.rstrip(b" \t\r\n"))
+        awaiting_start = max(text.rfind(item, 0, awaiting_end) for item in _CONTEXT_BREAKS) + 1
+        if (awaiting_start > 0
+                and text[awaiting_start:awaiting_end].strip(b" \t\r\n").lower()
+                in (b"=", b":", b"bearer", b"basic")):
+            prev_end = len(text[:awaiting_start].rstrip(b" \t\r\n"))
+            awaiting_start = max(text.rfind(item, 0, prev_end) for item in _CONTEXT_BREAKS) + 1
         open_quote = _PENDING_OPEN_QUOTED_ASSIGNMENT.search(text)
-        for context in (_PENDING_CREDENTIAL_CONTEXT.search(text, context_start), open_quote,
-                        _PENDING_PRIVATE_KEY.search(text)):
+        for context in (
+            _PENDING_CREDENTIAL_CONTEXT.search(text, context_start),
+            _AWAITING_CREDENTIAL_VALUE.search(text, awaiting_start),
+            open_quote,
+            _PENDING_PRIVATE_KEY.search(text),
+        ):
             if context is not None:
                 hard = min(hard, context.start())
         exact_bytes = tuple(secret.encode() for secret in self._exact_values)

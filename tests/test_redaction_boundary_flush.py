@@ -519,6 +519,24 @@ class ArgvCredentialHints(unittest.TestCase):
                 self.assertNotIn(marker, text)
                 self.assertTrue(text.endswith("after\n"), text[-80:])
 
+    def test_chunk_ending_after_bearer_or_assignment_newline_never_leaks(self):
+        secret = "MULTILINE_BEARER_SECRET_999"
+        heads = (
+            b"log line\nBearer\n",
+            b"log line\nBearer\r\n",
+            b"log line\nAuthorization: Bearer\n",
+            b"log line\nAuthorization: Bearer\r\n",
+            b"log line\nAuthorization:\nBearer\r\n",
+            b"log line\npassword = Basic\r\n",
+            b"log line\npassword =\n",
+        )
+        for head in heads:
+            with self.subTest(head=head):
+                tail = f"{secret} after\n".encode()
+                rendered = _stream(head + tail, (len(head),))
+                self.assertNotIn(secret.encode(), rendered)
+                self.assertEqual(rendered.decode(), redact_text((head + tail).decode()))
+
 
 if __name__ == "__main__":
     unittest.main()

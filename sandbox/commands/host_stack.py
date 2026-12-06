@@ -924,9 +924,12 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
         # The remote claim is the last refusal and the first remote change.
         clock.lap("claim")
         claim_request = lifetime_request(previous, ports, hostnames)
-        restore_request = _restore_claim_request(
-            claim_request, _remote_stack(listing, slug), previous)
         claimed = store.call("claim", **claim_request)
+        prior_for_restore = (
+            claimed.get("previous_record") if "previous_record" in claimed
+            else _remote_stack(listing, slug)
+        )
+        restore_request = _restore_claim_request(claim_request, prior_for_restore, previous)
         stored = claimed["record"]
         clock.lap("worktree")
         try:

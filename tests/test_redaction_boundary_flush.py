@@ -486,5 +486,27 @@ class ArgvCredentialHints(unittest.TestCase):
         self.assertNotIn(PASSWORD, message)
 
 
+    def test_overflow_before_bearer_or_basic_quoted_value_discards_whole_secret(self):
+        limit = StreamingRedactor.max_pending_bytes
+        marker = "SCHEME_QUOTED_SECRET_MARKER"
+        cases = (
+            ("Bearer", '"', [b'Bearer "first ' + marker.encode() + b' end"\nafter\n']),
+            ("Basic", "'", [b"Basic 'user " + marker.encode() + b" pass'\nafter\n"]),
+            ("Bearer split", '"', [b"Be", b"arer", b'  "first ', marker.encode(), b' end"\nafter\n']),
+            ("Basic ctrl", '"', [b"Ba\x00sic\t\"user ", marker.encode(), b' pass"\nafter\n']),
+        )
+        for label, _q, tail_chunks in cases:
+            with self.subTest(label=label):
+                redactor = StreamingRedactor()
+                filler = b"x" * (limit + 64) + b" password = "
+                out = redactor.feed(filler)
+                for chunk in tail_chunks:
+                    out += redactor.feed(chunk)
+                out += redactor.feed(b"", final=True)
+                text = out.decode("utf-8", errors="replace")
+                self.assertNotIn(marker, text)
+                self.assertTrue(text.endswith("after\n"), text[-80:])
+
+
 if __name__ == "__main__":
     unittest.main()

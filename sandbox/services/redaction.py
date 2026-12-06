@@ -476,6 +476,7 @@ class StreamingRedactor:
         # open with a quote in the next chunk; skip leading horizontal
         # whitespace and, on a quote, discard through its closing quote.
         self._discard_awaiting_value = False
+        self._discard_scheme_buf = bytearray()
         # After an overlong open private key block fails closed, discard
         # through its END line rather than to the next whitespace.
         self._discarding_key = False
@@ -573,23 +574,55 @@ class StreamingRedactor:
     def _reset_discard(self) -> None:
         self._discard_quote, self._discard_escaped = None, False
         self._discard_awaiting_value = False
+        self._discard_scheme_buf.clear()
 
     def _discard_end(self, chunk: bytes) -> int | None:
         """Offset just past the byte that ends the discarded value, if any."""
         position = 0
-        if self._discard_awaiting_value:
-            start = _AWAITED_VALUE_START.search(chunk)
-            if start is None:
+        while self._discard_awaiting_value:
+            if not self._discard_scheme_buf:
+                start = _AWAITED_VALUE_START.search(chunk, position)
+                if start is None:
+                    return None
+                position = start.start()
+                first = chunk[position]
+                if first in (0x0a, 0x0d):
+                    # The line ended before any value: nothing more to discard.
+                    self._discard_awaiting_value = False
+                    return position + 1
+                if first in _QUOTED_VALUE_STOPS:
+                    self._discard_awaiting_value = False
+                    self._discard_quote = first
+                    position += 1
+                    break
+            # Support a ``Bearer`` or ``Basic`` scheme word before a quoted or
+            # unquoted credential value, even when split across chunks or
+            # interleaved with stripped control bytes.
+            matched_scheme = False
+            while position < len(chunk):
+                byte = chunk[position]
+                if byte < 0x20 and byte not in (0x09, 0x0a, 0x0d) or byte == 0x7f:
+                    position += 1
+                    continue
+                lower = bytes([byte]).lower()
+                if lower.isalpha():
+                    candidate = bytes(self._discard_scheme_buf) + lower
+                    if b"bearer".startswith(candidate) or b"basic".startswith(candidate):
+                        self._discard_scheme_buf.extend(lower)
+                        position += 1
+                        continue
+                if bytes(self._discard_scheme_buf) in (b"bearer", b"basic") and byte in (0x20, 0x09):
+                    self._discard_scheme_buf.clear()
+                    position += 1
+                    matched_scheme = True
+                break
+            else:
                 return None
+            if matched_scheme:
+                continue
             self._discard_awaiting_value = False
-            position = start.start()
-            first = chunk[position]
-            if first in (0x0a, 0x0d):
-                # The line ended before any value: nothing more to discard.
-                return position + 1
-            if first in _QUOTED_VALUE_STOPS:
-                self._discard_quote = first
-                position += 1
+            self._discard_scheme_buf.clear()
+            break
         quote = self._discard_quote
         if quote is None:
             boundary = next(

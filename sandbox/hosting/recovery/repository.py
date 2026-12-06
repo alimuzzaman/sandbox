@@ -186,6 +186,34 @@ def reservation_view(state: dict, target_key: str) -> dict:
             if isinstance(machine, str):
                 synthetic["hosting_operation"] = {"evidence": {"machine_identity": machine}}
             hosts[f"{key}#reserved" + (f".{index}" if index else "")] = synthetic
+    try:
+        from sandbox.hosting import stack_registry
+        stacks = stack_registry.read().get("stacks") or {}
+    except Exception:
+        stacks = {}
+    if isinstance(stacks, dict):
+        for stack_id, stack in stacks.items():
+            if not isinstance(stack, dict):
+                continue
+            s_remote = stack.get("remote")
+            s_project = stack.get("project")
+            s_env = stack.get("environment")
+            stack_key = (f"{s_remote}/{s_project}/{s_env}"
+                         if all(isinstance(v, str) and v for v in (s_remote, s_project, s_env))
+                         else None)
+            if stack_key == target_key:
+                continue
+            existing = hosts.get(stack_key) if stack_key else None
+            existing_port = existing.get("loopback_port") if isinstance(existing, dict) else None
+            for port in (stack.get("ports") or {}).values():
+                if type(port) is not int or not 1 <= port <= 65535 or port == existing_port:
+                    continue
+                synthetic = {"loopback_port": port}
+                if isinstance(existing, dict):
+                    machine = ((existing.get("hosting_operation") or {}).get("evidence") or {}).get("machine_identity")
+                    if isinstance(machine, str):
+                        synthetic["hosting_operation"] = {"evidence": {"machine_identity": machine}}
+                hosts[f"{stack_key or stack_id}#stack-port.{port}"] = synthetic
     view["hosts"] = hosts
     return view
 

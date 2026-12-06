@@ -319,15 +319,17 @@ def persist(state: dict, store: PartitionStore, write_legacy) -> None:
                 store.write(key, record)
             if tracked:
                 snapshot[key] = text
+    # Persist top-level legacy state (including coverage_release_pending and
+    # dns_cleanup_pending) BEFORE deleting removed per-target partition files so
+    # a crash or failed write between the two never loses pending cleanup state.
+    legacy_text = _canonical(legacy)
+    if getattr(state, "legacy_snapshot", None) != legacy_text:
+        write_legacy(legacy)
+        if tracked:
+            state.legacy_snapshot = legacy_text
     for key in list(snapshot):
         if key not in hosts:
             with store.target_write_lock(key):
                 store.delete(key)
             if tracked:
                 snapshot.pop(key, None)
-    legacy_text = _canonical(legacy)
-    if getattr(state, "legacy_snapshot", None) == legacy_text:
-        return
-    write_legacy(legacy)
-    if tracked:
-        state.legacy_snapshot = legacy_text

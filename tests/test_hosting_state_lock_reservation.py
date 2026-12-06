@@ -895,6 +895,54 @@ class DestroyReservationRecheckTests(unittest.TestCase):
                                                  "record_id": "rec1"}])
         self.assertNotIn(destroy.DNS_CLEANUP_FIELD, self.repository.load())
 
+    def test_converted_persist_writes_legacy_cleanup_pending_before_deleting_partition(self):
+        from sandbox.hosting.state_partition import layout
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy_path = root / "hosts.json"
+            part_store = layout.PartitionStore(root / "targets")
+            part_store.mark("r1", "converted")
+            part_store.write("r1/alpha/production", {"compose_project": "p1", "records": [dict(self.ROW)]})
+            legacy_path.write_text(json.dumps({"version": 1, "hosts": {}}))
+            state = layout.compose({"version": 1, "hosts": {}}, part_store)
+            state["hosts"].pop("r1/alpha/production", None)
+            state[destroy.DNS_CLEANUP_FIELD] = {"r1/alpha/production": [dict(self.ROW)]}
+            order = []
+
+            def write_legacy(doc):
+                order.append(("write_legacy", destroy.DNS_CLEANUP_FIELD in doc))
+                legacy_path.write_text(json.dumps(doc))
+
+            orig_delete = part_store.delete
+
+            def tracked_delete(k):
+                order.append(("delete_partition", k))
+                return orig_delete(k)
+
+            with mock.patch.object(part_store, "delete", side_effect=tracked_delete):
+                layout.persist(state, part_store, write_legacy)
+            self.assertEqual(order, [
+                ("write_legacy", True),
+                ("delete_partition", "r1/alpha/production"),
+            ])
+
+    def test_reservation_view_includes_pinned_stack_ports(self):
+        from sandbox.hosting.recovery.repository import reservation_view
+        fake_stacks = {
+            "stacks": {
+                "r1/demo": {
+                    "remote": "r1",
+                    "project": "demo",
+                    "environment": "sandbox",
+                    "ports": {"app": 18421, "mailpit": 18422},
+                }
+            }
+        }
+        with mock.patch("sandbox.hosting.stack_registry.read", return_value=fake_stacks):
+            view = reservation_view({"version": 1, "hosts": {}}, target_key("other"))
+        ports = {rec.get("loopback_port") for rec in view["hosts"].values() if isinstance(rec, dict)}
+        self.assertTrue({18421, 18422}.issubset(ports))
+
 
 if __name__ == "__main__":
     unittest.main()

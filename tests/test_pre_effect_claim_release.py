@@ -499,5 +499,43 @@ class StackPortAndSubmitTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertEqual(self.submit_code(payload), host_stack.SUBMISSION_UNKNOWN)
 
+    def test_hoststore_claim_returns_atomic_previous_record_for_rollback(self):
+        import tempfile
+        from sandbox.hosting.lifetime import hoststore
+        with tempfile.TemporaryDirectory() as directory:
+            store = hoststore.Store(Path(directory))
+            store.root.mkdir(parents=True, exist_ok=True)
+            store.free_bytes = lambda: 100 * 1024 ** 3
+            now = 1_750_000_000
+            ts0 = "2026-12-06T00:00:00Z"
+            ts_exp = "2026-12-07T00:00:00Z"
+            owner = {"controller": "a" * 32, "label": "alice"}
+            first = {
+                "schema_version": 1, "compose_project": "sandbox-host-demo-sandbox",
+                "project": "demo", "environment": "sandbox",
+                "kind": "stack", "slug": "demo", "copy_id": "01234567",
+                "owner": owner, "lifetime": "temporary",
+                "lifetime_source": "default", "state": "active",
+                "ttl_seconds": 86400, "expires_at": ts_exp, "created_at": ts0,
+                "updated_at": ts0, "ports": {"app": 18100}, "hostnames": ["a.test"],
+                "ref": "main", "ref_branch": "main", "commit": "a" * 40,
+                "template": "sandbox.hosting.yml",
+                "repo": "demo", "dev_branch": "main", "canonical": False,
+            }
+            req1 = {"caller": owner, "record": first}
+            res1 = hoststore._claim(store, req1, now, write=True)
+            self.assertNotIn("previous_record", res1)
+            # Another controller updates copy-1 to port 18101 before our re-apply claims 18102.
+            intervening = dict(first, ports={"app": 18101}, hostnames=["b.test"],
+                               commit="b" * 40, updated_at="2026-12-06T00:00:05Z")
+            hoststore._claim(store, {"caller": owner, "record": intervening}, now + 5, write=True)
+            second = dict(first, ports={"app": 18102}, hostnames=["c.test"],
+                          commit="c" * 40, updated_at="2026-12-06T00:00:10Z")
+            res2 = hoststore._claim(store, {"caller": owner, "record": second}, now + 10, write=True)
+            self.assertEqual(res2["previous_record"]["ports"], {"app": 18101})
+            self.assertEqual(res2["previous_record"]["hostnames"], ["b.test"])
+            self.assertEqual(res2["previous_record"]["commit"], "b" * 40)
+
+
 if __name__ == "__main__":
     unittest.main()

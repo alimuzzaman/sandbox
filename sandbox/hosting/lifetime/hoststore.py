@@ -964,8 +964,9 @@ def _claim(store, request, now, *, write):
     if isinstance(draft, Invalid):
         raise StoreRefusal(LIFETIME_INVALID, "the stack's record is not valid: " + draft.reason)
     records, invalid = store.load()
+    prior = records.get(draft.compose_project)
     if request.get("expect_record") is not None and not _is_expected(
-            records.get(draft.compose_project), request["expect_record"]):
+            prior, request["expect_record"]):
         raise StoreRefusal(COPY_CHANGED, "the record for %s changed since it was claimed; nothing "
                            "was written" % draft.compose_project)
     decision = decide_claim(
@@ -978,7 +979,10 @@ def _claim(store, request, now, *, write):
         store.audit("claim", decision.stored.compose_project, caller, now,
                     slug=decision.stored.stack.slug, copy_id=decision.stored.stack.copy_id,
                     commit=decision.stored.stack.commit, new=decision.is_new)
-    return {"record": view(decision.stored, now), "new": decision.is_new}
+    response = {"record": view(decision.stored, now), "new": decision.is_new}
+    if prior is not None:
+        response["previous_record"] = record_to_dict(prior)
+    return response
 
 
 def _existing(store, compose_project):

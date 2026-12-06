@@ -1397,6 +1397,9 @@ class Execution(unittest.TestCase):
         self.assertEqual(self.events[-1], "unlock")
 
     def test_row_dropped_before_teardown_is_not_added_back(self):
+        # Under decision 0001 / concurrent destroy safety, shared-row ownership is
+        # decided under the final state lock so two destroys sharing a DNS row cannot
+        # both skip it and orphan the record when the sibling disappears mid-teardown.
         record = _record(records=[{
             "zone_id": "z1", "created_id": "x", "previous": None,
         }], certificate=None)
@@ -1412,14 +1415,13 @@ class Execution(unittest.TestCase):
             repo._write(st)
             return "removed\n"
 
-        def raising_factory():
-            raise AssertionError("client factory must not be called")
-
+        client = FakeClient()
         result, _, state = self._run(
-            record, [self.PROBE, "", teardown_reply], None,
-            extra_hosts=extra_hosts, client_factory=raising_factory)
+            record, [self.PROBE, "", teardown_reply], client,
+            extra_hosts=extra_hosts)
         self.assertEqual(result["state"], "destroyed")
         self.assertNotIn(KEY, state["hosts"])
+        self.assertIn(("dns", "z1", "x"), client.calls)
 
     def test_lock_timeout_after_teardown_keeps_state_and_retry_works(self):
         from sandbox.hosting.recovery.repository import RecoveryRepository
@@ -1480,8 +1482,8 @@ class Execution(unittest.TestCase):
 
         def held(state, key):
             calls.append(key)
-            # plan and the first read in execute are 1 and 2; 3 is under the final lock.
-            if len(calls) == 3:
+            # plan is call 1; call 2 is under the final state lock.
+            if len(calls) == 2:
                 raise TimeoutError("local")
             return real(state, key)
 

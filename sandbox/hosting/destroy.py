@@ -208,6 +208,78 @@ def _reserved_row(item, names: set) -> bool:
     return isinstance(name, str) and name.strip().rstrip(".").lower() in names
 
 
+DNS_CLEANUP_FIELD = "dns_cleanup_pending"
+
+
+def _dns_cleanup_rows(state: dict, key: str) -> list[dict]:
+    """Rows an earlier destroy of ``key`` kept only for another target's pending apply."""
+    rows = (state.get(DNS_CLEANUP_FIELD) or {}).get(key)
+    return [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
+
+
+def _set_dns_cleanup(state: dict, key: str, rows: list[dict]) -> None:
+    """Save (or clear) ``key``'s retained cleanup rows as a top-level marker."""
+    markers = state.get(DNS_CLEANUP_FIELD)
+    if rows:
+        if not isinstance(markers, dict):
+            markers = state[DNS_CLEANUP_FIELD] = {}
+        markers[key] = json.loads(json.dumps(rows))
+    elif isinstance(markers, dict) and key in markers:
+        markers.pop(key)
+        if not markers:
+            state.pop(DNS_CLEANUP_FIELD)
+
+
+def _destroy_candidates(record, state: dict, key: str) -> list[dict]:
+    """Every DNS row this destroy may act on: the record's, plus retained cleanup rows.
+
+    Nothing is filtered here. Whether another target holds a row is decided
+    only under the final state lock: a row another destroy is removing right
+    now must still be a candidate, or the last owner never cleans it up.
+    """
+    rows, seen = [], set()
+    for item in [*_target_dns_records(record), *_dns_cleanup_rows(state, key)]:
+        marker = json.dumps(item, sort_keys=True)
+        if marker not in seen:
+            seen.add(marker)
+            rows.append(item)
+    return rows
+
+
+def _decide_rows(state: dict, key: str, rows: list[dict]) -> tuple[list, list, list]:
+    """Split ``rows`` under the state lock: (remove, kept report, retain as cleanup evidence).
+
+    A row another target saved stays with that target. A row only another
+    target's pending reservation names is kept too, and retained here: if that
+    apply is refused and drops its reservation, nothing else records the row.
+    """
+    from sandbox.hosting.recovery.repository import reserved_hostnames
+    held = _records_held_elsewhere(state, key)
+    reserved = reserved_hostnames(state, key)
+    shared = [item for item in rows
+              if _record_identities(item) & held or _reserved_row(item, reserved)]
+    report = [_kept_row_evidence(item, held, reserved) for item in shared]
+    retain = [item for item in shared if not (_record_identities(item) & held)]
+    remove = [item for item in rows if not any(item is kept for kept in shared)]
+    return remove, report, retain
+
+
+def _retry_dns_cleanup(repository, key: str, client_factory, lock_wait: float) -> list[dict]:
+    """Settle retained cleanup rows of an already destroyed target (state lock held briefly)."""
+    with repository.state_lock(timeout_seconds=lock_wait):
+        state = hosting.load_host_state()
+        rows = _dns_cleanup_rows(state, key)
+        if not rows:
+            return []
+        remove, cloud, retain = _decide_rows(state, key, rows)
+        if remove:
+            client = (client_factory or cloudflare.Client)()
+            cloud += _remove_cloudflare({"_records": remove}, client)
+        _set_dns_cleanup(state, key, retain)
+        repository._write(state)
+    return cloud
+
+
 def _fence_only(record) -> bool:
     """A placeholder an interrupted destroy left on a colliding name."""
     return isinstance(record, dict) and set(record) <= {"compose_project", "active_operation"} \
@@ -770,13 +842,15 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
             zone = item if isinstance(item, str) else item.get("zone") if isinstance(item, dict) else None
             if isinstance(zone, str) and zone and not any(claim["zone"] == zone for claim in claims):
                 claims.append({"mode": "shared", "zone": zone})
-        held = _records_held_elsewhere(state, key)
-        # Rows a pending reservation names stay candidates: that apply may be
-        # refused and release its claim before the final locked read below,
-        # which alone decides whether they are removed or kept.
-        found["_records"] = [item for item in _target_dns_records(record)
-                             if not (_record_identities(item) & held)]
+        # Every row stays a candidate here, held elsewhere or reserved: the
+        # holder may be destroyed or refused before the final locked read
+        # below, which alone decides whether each row is removed or kept.
+        found["_records"] = _destroy_candidates(record, state, key)
         if not found["found"]:
+            cleanup = None
+            if _dns_cleanup_rows(state, key):
+                cleanup = _retry_dns_cleanup(repository, key, client_factory, lock_wait)
+            cleanup_fields = {} if cleanup is None else {"cloudflare": cleanup}
             # Older releases persisted failed releases outside the host record,
             # so this is the only path that can retry them after state removal.
             pending = state.get("coverage_release_pending", {}).get(key, [])
@@ -804,9 +878,9 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                     repository._write(latest)
                 return _after(after_removal, {
                     "state": "absent", "target": key, "remote": _retained(found["remote"]),
-                    "coverage_release": "unknown" if remaining else "released"})
+                    "coverage_release": "unknown" if remaining else "released", **cleanup_fields})
             return _after(after_removal, {"state": "absent", "target": key,
-                                          "remote": _retained(found["remote"])})
+                                          "remote": _retained(found["remote"]), **cleanup_fields})
         if found["fences"] and not clear_fenced:
             raise DestroyError(
                 "target is fenced by " + ", ".join(found["fences"]) +
@@ -847,9 +921,13 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
             }),
             "unknown",
         )
-        client = None
+        client, client_error = None, None
         if found["_records"] or found["origin_certificate"]:
-            client = (client_factory or cloudflare.Client)()
+            try:
+                client = (client_factory or cloudflare.Client)()
+            except cloudflare.CloudflareError as exc:
+                # Raised below only when a row is still this target's to remove.
+                client_error = exc
         kept = "state and fence kept, re-run with --clear-fenced"
         # A write that timed out may have saved part of the state, so promise nothing there.
         local_step = ("reading or saving local state timed out",
@@ -864,23 +942,21 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                 # writes (decision 0001), so under it that target has either saved its row,
                 # holds its name in a pending reservation, or has not started.
                 state = hosting.load_host_state()
-                held = _records_held_elsewhere(state, key)
-                # The full candidate list is checked here: a reservation released
-                # since the first read no longer protects its rows, and a row a
-                # still-pending reservation names is kept with who holds it.
-                from sandbox.hosting.recovery.repository import reserved_hostnames
-                reserved = reserved_hostnames(state, key)
-                shared = [item for item in found["_records"]
-                          if _record_identities(item) & held or _reserved_row(item, reserved)]
-                cloud = [_kept_row_evidence(item, held, reserved) for item in shared]
-                found["_records"] = [item for item in found["_records"]
-                                     if not any(item is kept for kept in shared)]
+                # The full candidate list is checked here: a row another target
+                # saved is kept with it, a reservation released since the first
+                # read no longer protects its rows, and a row a still-pending
+                # reservation names is kept with who holds it and retained.
+                found["_records"], cloud, retain = _decide_rows(state, key, found["_records"])
+                if client is None and client_error is not None and (
+                        found["_records"] or found["origin_certificate"]):
+                    raise client_error
                 if client is not None:
                     step = ("a Cloudflare request timed out", kept, "provider_timeout")
                     cloud += _remove_cloudflare(found, client)
                     step = local_step
                 for owned_key in namesakes(remote_name, project, environment):
                     state.get("hosts", {}).pop(owned_key, None)
+                _set_dns_cleanup(state, key, retain)
                 repository._write(state)
         except TimeoutError:
             cause, advice, code = step

@@ -387,6 +387,38 @@ class GenuineFailuresStayFailClosed(unittest.TestCase):
                 self.assertEqual(rendered, REDACTION_FAILED.encode() + marker.encode() + b"\n")
                 self.assertNotIn(b"hidden", rendered)
 
+    def test_overflow_before_the_opening_quote_discards_the_whole_value(self):
+        # The withheld tail overflows right after ``password =`` and the value
+        # (quoted or not, after optional spaces) arrives in the next chunk.
+        # Discarding must skip the leading whitespace and, on a quote, run
+        # through the closing quote rather than stop at the first space.
+        marker = "SECOND_SECRET_MARKER"
+        heads = (b"x" * (MAX + 10) + b"password =   ",
+                 b"y " * 10 + b"z" * (MAX + 5) + b"_token:\t",
+                 b"x" * (MAX + 10) + b"secret=")
+        for quote in ('"', "'"):
+            for lead in ("", "   ", " \t"):
+                for inside in (f"first_word {marker} third",
+                               f"a \\{quote} {marker} b", f"a\\\\ {marker} c"):
+                    tail = f"{lead}{quote}{inside}{quote}\nafter\n".encode()
+                    for head in heads:
+                        with self.subTest(quote=quote, lead=lead, inside=inside,
+                                          head=head[-12:]):
+                            rendered = _stream(head + tail, (len(head),))
+                            self.assertNotIn(marker.encode(), rendered)
+                            self.assertIn(REDACTION_FAILED.encode(), rendered)
+                            self.assertTrue(rendered.endswith(
+                                REDACTION_FAILED.encode() + b"\nafter\n"), rendered[-60:])
+        # Whitespace alone in one chunk, the quoted value in the next.
+        head = heads[0]
+        tail = f'"one {marker} two"\nafter\n'.encode()
+        rendered = _stream(head + b"  " + tail, (len(head), len(head) + 2))
+        self.assertEqual(rendered, REDACTION_FAILED.encode() + b"\nafter\n")
+        # An unquoted value after leading spaces is discarded too.
+        rendered = _stream(head + f"  {marker} rest\n".encode(), (len(head),))
+        self.assertNotIn(marker.encode(), rendered)
+        self.assertEqual(rendered, REDACTION_FAILED.encode() + b"rest\n")
+
     def test_internal_redaction_error_emits_marker(self):
         with mock.patch.object(redaction, "_redact_text_impl", side_effect=RuntimeError("boom")):
             rendered = _chunked(_json_filler(3 * MAX).encode() + b"\n", 50_000)

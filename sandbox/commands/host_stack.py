@@ -985,7 +985,24 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
             **({"source_branch": lineage["branch"], "source_commit": lineage["commit"]} if lineage else {}),
         }
         # Ports are held from here on, even if the submission below fails.
-        registry.put(record)
+        # Decision 0001: the last name and port check and the record that
+        # holds them are one step under the recovery state lock, the same
+        # lock `host apply` Phase A reads this registry under. Lock order:
+        # stack registry lock, then state.lock (`host apply` never takes the
+        # registry lock), so neither can claim a name the other just took.
+        try:
+            with _recovery_repository().state_lock(
+                    timeout_seconds=hosting_cmd._host_apply_lock_wait(args)):
+                _recheck_claims(ownership, registry.data, validated, ports, remote_name)
+                registry.put(record)
+        except BaseException:
+            _remove_worktree(str(checkout), str(worktree))
+            if previous_text is None:
+                manifest_path.unlink(missing_ok=True)
+            else:
+                manifest_path.write_text(previous_text)
+            _rollback_remote_claim(store, claimed, compose_project, restore_request)
+            raise
         argv = hosting_cmd._host_delivery_guidance(
             validated, remote_name, request_id=request_id, source_commit=ref.commit,
             timeout=_submission_timeout(validated), json_output=True)
@@ -1035,6 +1052,24 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
     if sweep is not None:
         payload["sweep"] = sweep
     return payload
+
+
+def _recovery_repository():
+    """The controller's recovery repository, under the current runtime dir."""
+    from sandbox.core import _paths
+    from sandbox.hosting.recovery.repository import RecoveryRepository
+    return RecoveryRepository(_paths.RUNTIME_DIR / "hosts.json",
+                              _paths.RUNTIME_DIR / "hosting" / "locks")
+
+
+def _recheck_claims(ownership, data: dict, validated: dict, ports: dict, remote_name: str) -> None:
+    """Repeat the hostname and port checks on fresh host state (state lock held)."""
+    state = hosting.load_host_state()
+    ownership(state, data, validated)
+    taken = sorted(set(ports.values()) & _reserved_loopback_ports(state, remote_name))
+    if taken:
+        raise StackCommandError(stack_registry.PORT_UNAVAILABLE,
+                                f"port {taken[0]} is now held by another target's apply")
 
 
 def _plan_edge_preflight(entry, remote_name: str, validated: dict, state: dict) -> dict:
@@ -1173,15 +1208,27 @@ def _restore_claim_request(claim_request: dict, prior_remote: dict | None,
             "legacy": claim_request.get("legacy"), "lifetime_explicit": False, "new_ttl": False}
 
 
+def _claim_guard(claimed: dict) -> dict:
+    """Store fields that make a rollback act only on the exact claim this run wrote.
+
+    The store compares them under its lock, so a newer claim of the same
+    project (a replacement copy, or a later run of this copy) is never
+    released or overwritten by this run's rollback.
+    """
+    record = claimed.get("record") or {}
+    return {"expect_copy_id": record.get("copy_id") or "", "expect_record": record}
+
+
 def _rollback_remote_claim(store, claimed: dict, compose_project: str,
                            restore_request: dict | None) -> bool:
     """Release a fresh claim or restore a re-apply's; False when that is not proven."""
     try:
         if claimed.get("new"):
             store.call("release", compose_project=compose_project,
-                       copy_id=(claimed.get("record") or {}).get("copy_id"))
+                       copy_id=(claimed.get("record") or {}).get("copy_id"), **_claim_guard(claimed))
         elif restore_request is not None:
-            store.call("claim", **restore_request)
+            store.call("claim", **restore_request,
+                       expect_record=(claimed.get("record") or {}))
         else:
             return False
     except (hosting.HostingError, RuntimeError, OSError, subprocess.SubprocessError):
@@ -1195,7 +1242,7 @@ def _release_fresh_claim(store, claimed: dict, compose_project: str) -> None:
         return
     try:
         store.call("release", compose_project=compose_project,
-                   copy_id=(claimed.get("record") or {}).get("copy_id"))
+                   copy_id=(claimed.get("record") or {}).get("copy_id"), **_claim_guard(claimed))
     except hosting.HostingError:
         pass
 

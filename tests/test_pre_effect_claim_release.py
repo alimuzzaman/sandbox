@@ -8,6 +8,7 @@ the submission before acceptance.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import unittest
@@ -15,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sandbox.commands import host_stack
+from sandbox.commands import hosting as hosting_cmd
 from sandbox.hosting import stack_registry
 from sandbox.hosting.lifetime import client as lifetime_client
 from sandbox.hosting.recovery.repository import (
@@ -23,7 +25,7 @@ from sandbox.hosting.recovery.repository import (
 )
 from tests import test_host_stack as _stack_tests
 from tests.test_hosting_state_lock_reservation import (
-    ApplyHarness, FakeAttempt, checkpoint, first_choice_port,
+    ApplyHarness, FakeAttempt, checkpoint, first_choice_port, state_lock_is_free,
 )
 
 
@@ -335,6 +337,126 @@ class StackSubmissionReleaseTests(unittest.TestCase):
                         self.assertRaises(host_stack.hosting.HostingRefusal) as caught:
                     host_stack._up(self.args("up", plan=True))
                 self.assertIn(caught.exception.code, codes)
+
+    # -- Sol P1: stack up and host apply share one hostname claim step ---------
+
+    def _shared_state(self):
+        """One recovery repository both commands use, under the test runtime."""
+        repository = host_stack._recovery_repository()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(host_stack.hosting, "load_host_state",
+                                         side_effect=lambda *_a: repository.load()))
+        return repository
+
+    def test_apply_reserving_a_name_mid_stack_up_refuses_and_rolls_back(self):
+        hostnames = host_stack._up(self.args("up", plan=True))["hostnames"]
+        repository = self._shared_state()
+        real_add = host_stack._add_worktree
+
+        def add_then_rival_apply(*args, **kwargs):
+            path = real_add(*args, **kwargs)
+            # An ordinary `host apply` Phase A lands after stack up's first check.
+            with repository.state_lock(timeout_seconds=5):
+                state = repository.load()
+                state["hosts"]["r/other-project/production"] = {RESERVATION_FIELD: new_reservation(
+                    None, operation_id="apply-rival", loopback_port=18650,
+                    hostnames=hostnames[:1], machine_identity="a" * 24)}
+                repository._write(state)
+            return path
+
+        with patch.object(host_stack, "_add_worktree", side_effect=add_then_rival_apply), \
+                patch.object(host_stack, "_submit") as submit, \
+                self.assertRaises(host_stack.hosting.HostingRefusal) as caught:
+            host_stack._up(self.args("up", confirm=True))
+        self.assertIn(caught.exception.code, {"hostname_owned_by_other_project", "hostname_reserved"})
+        submit.assert_not_called()
+        self.assertNotIn("r/demo", stack_registry.read()["stacks"])
+        self.assertEqual(self._remote_stack(), [])
+        self.assertFalse((stack_registry.stack_dir("demo") / "sandbox.hosting.yml").exists())
+        source = stack_registry.stack_dir("demo") / "source"
+        self.assertEqual(list(source.iterdir()) if source.exists() else [], [])
+
+    def test_stack_record_is_saved_under_the_state_lock_apply_checks_under(self):
+        repository = self._shared_state()
+        real_put = stack_registry.Registry.put
+        lock_free = []
+
+        def put(registry, record):
+            lock_free.append(state_lock_is_free(repository))
+            return real_put(registry, record)
+
+        with patch.object(stack_registry.Registry, "put", put), \
+                patch.object(host_stack, "_submit", return_value="job-1"):
+            result = host_stack._up(self.args("up", confirm=True))
+        # The first put (the one that makes the names visible) runs with the lock held.
+        self.assertFalse(lock_free[0])
+        # From then on `host apply` Phase A refuses the stack's names.
+        validated = {"project": "other-project", "environment": "production",
+                     "routes": [{"hostname": result["hostnames"][0]}]}
+        with self.assertRaises(host_stack.hosting.HostingRefusal) as caught:
+            hosting_cmd._assert_host_apply_names(
+                repository.load(), "r/other-project/production", "r", validated, {})
+        self.assertEqual(caught.exception.code, "hostname_owned_by_other_project")
+
+    # -- Sol P1: remote claim rollback is compare-and-swap -------------------
+
+    def _capture_claims(self):
+        captured = []
+        real_call = lifetime_client.StoreClient.call
+
+        def call(store, op, **fields):
+            result = real_call(store, op, **fields)
+            if op == "claim":
+                captured.append((store, result))
+            return result
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(lifetime_client.StoreClient, "call", call))
+        return captured
+
+    def test_fresh_rollback_never_releases_a_replacement_copy(self):
+        captured = self._capture_claims()
+        with patch.object(host_stack, "_submit", return_value="job-1"):
+            host_stack._up(self.args("up", confirm=True))
+        store, claimed = captured[0]
+        self.assertTrue(claimed["new"])
+        compose = claimed["record"]["compose_project"]
+        # The same owner replaces this copy with another before the rollback runs.
+        store.call("release", compose_project=compose, copy_id=claimed["record"]["copy_id"])
+        replacement = dict(claimed["record"], copy_id="0badc0de")
+        store.call("claim", record=replacement, explicit_copy=True)
+        self.assertFalse(host_stack._rollback_remote_claim(store, claimed, compose, None))
+        host_stack._release_fresh_claim(store, claimed, compose)
+        self.assertEqual(self.remote_records()[compose].stack.copy_id, "0badc0de")
+        # A later run of the same copy (newer ports) is not released either.
+        store.call("release", compose_project=compose, copy_id="0badc0de")
+        store.call("claim", record=dict(claimed["record"], ports={"mailpit": 18999}))
+        self.assertFalse(host_stack._rollback_remote_claim(store, claimed, compose, None))
+        self.assertEqual(self.remote_records()[compose].stack.ports, {"mailpit": 18999})
+
+    def test_reapply_rollback_never_overwrites_a_newer_claim(self):
+        captured = self._capture_claims()
+        with patch.object(host_stack, "_submit", return_value="job-1"):
+            host_stack._up(self.args("up", confirm=True))
+        with patch.object(host_stack, "job_view", return_value={"lifecycle": "succeeded"}), \
+                patch.object(host_stack, "_submit", return_value="job-2"):
+            host_stack._up(self.args("up", confirm=True, port=["mailpit=18998"]))
+        first, (store, second) = captured[0][1], captured[1]
+        self.assertFalse(second["new"])
+        compose = second["record"]["compose_project"]
+        restore = {"record": first["record"], "explicit_copy": False, "legacy": False,
+                   "lifetime_explicit": False, "new_ttl": False}
+        # A third run claims newer ports before the second run's rollback.
+        with patch.object(host_stack, "job_view", return_value={"lifecycle": "succeeded"}), \
+                patch.object(host_stack, "_submit", return_value="job-3"):
+            host_stack._up(self.args("up", confirm=True, port=["mailpit=18997"]))
+        self.assertFalse(host_stack._rollback_remote_claim(store, second, compose, restore))
+        self.assertEqual(self.remote_records()[compose].stack.ports["mailpit"], 18997)
+        # Against the exact claim it wrote, the same rollback restores.
+        third = captured[2][1]
+        self.assertTrue(host_stack._rollback_remote_claim(store, third, compose, restore))
+        self.assertEqual(self.remote_records()[compose].stack.ports, first["record"]["ports"])
 
     def test_joined_list_rows_name_claim_time_provenance(self):
         with patch.object(host_stack, "_submit", return_value="job-1"):

@@ -943,12 +943,31 @@ def record_to_policy(policy):
     return {"per_owner": policy.per_owner, "total": policy.total, "min_free_bytes": policy.min_free_bytes}
 
 
+def _is_expected(record, expected):
+    """Whether ``record`` is exactly the record a caller read or wrote (``reap`` aside).
+
+    ``expect_record`` makes a rollback compare-and-swap: it acts only on the
+    claim this attempt wrote, never on a newer claim of the same project.
+    """
+    if record is None or not isinstance(expected, dict):
+        return False
+    current = record_to_dict(record)
+    wanted = dict(expected)
+    current.pop("reap", None)
+    wanted.pop("reap", None)
+    return current == wanted
+
+
 def _claim(store, request, now, *, write):
     caller = _caller(request)
     draft = parse_record(request.get("record"))
     if isinstance(draft, Invalid):
         raise StoreRefusal(LIFETIME_INVALID, "the stack's record is not valid: " + draft.reason)
     records, invalid = store.load()
+    if request.get("expect_record") is not None and not _is_expected(
+            records.get(draft.compose_project), request["expect_record"]):
+        raise StoreRefusal(COPY_CHANGED, "the record for %s changed since it was claimed; nothing "
+                           "was written" % draft.compose_project)
     decision = decide_claim(
         records, set(invalid), store.deployed(), draft, caller=caller,
         explicit_copy=bool(request.get("explicit_copy")), legacy=bool(request.get("legacy")),
@@ -1029,7 +1048,8 @@ def _release(store, request, now):
     records, invalid = store.load()
     record = records.get(compose_project)
     if record is None:
-        if compose_project in invalid and request.get("expect_copy_id") is not None:
+        if compose_project in invalid and (request.get("expect_copy_id") is not None
+                                           or request.get("expect_record") is not None):
             # A conditional release names the copy it read; an invalid record
             # cannot show which copy it is, so it is neither set aside nor
             # reported released.
@@ -1050,6 +1070,9 @@ def _release(store, request, now):
     if expected is not None and (record.stack.copy_id if record.stack is not None else "") != expected:
         raise StoreRefusal(COPY_CHANGED, "the record for %s now names another copy; nothing was "
                            "released" % compose_project)
+    if request.get("expect_record") is not None and not _is_expected(record, request["expect_record"]):
+        raise StoreRefusal(COPY_CHANGED, "the record for %s changed since it was claimed; nothing "
+                           "was released" % compose_project)
     copy_id = request.get("copy_id")
     if (record.stack is not None and copy_id and record.stack.copy_id == copy_id
             and record.owner.same_person(caller)):

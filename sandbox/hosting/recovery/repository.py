@@ -39,6 +39,8 @@ RESERVATION_PENDING = "pending"
 # here; only a successful apply or the target's removal drops it.
 SUPERSEDED_FIELD = "superseded"
 MAX_SUPERSEDED = 16
+# Zone dependent that stands for a target partition nobody could read.
+UNREADABLE_DEPENDENT = "<unreadable_target_partition>"
 _UNCHECKED = object()
 
 
@@ -217,13 +219,18 @@ def zone_dependents(state: dict, zone_name: str | None, target_key: str) -> list
 
     A zone's SSL mode is shared by every target in it, so an apply that
     switched the zone to ``strict`` may restore the old mode only when none of
-    these exist. Unknown zone names count as dependents.
+    these exist. Unknown zone names count as dependents, and so does any
+    target partition that could not be read: its hostnames are unknown, so it
+    may need the zone strict.
     """
     zone = _normal_hostname(zone_name)
     hosts = state.get("hosts") or {}
-    if zone is None:
-        return sorted(key for key in hosts if key != target_key)
     found = []
+    unreadable = getattr(state, "unreadable", None) or frozenset()
+    if any(digest != layout.digest16(target_key) for digest in unreadable):
+        found.append(UNREADABLE_DEPENDENT)
+    if zone is None:
+        return found + sorted(key for key in hosts if key != target_key)
     for key, record in sorted(hosts.items()):
         if key == target_key or not isinstance(record, dict):
             continue

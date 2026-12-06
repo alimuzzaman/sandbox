@@ -633,6 +633,31 @@ class ZoneSslLockTests(unittest.TestCase):
             client, self.repository, target_key("alpha"), changed_a, names_a), [])
         self.assertEqual(client.mode, "full")
 
+    def test_rollback_keeps_strict_while_a_sibling_partition_is_unreadable(self):
+        """An unreadable target file may hold a name in the zone: never restore ``full``."""
+        store = self.repository.partition
+        store.mark(REMOTE, layout.CONVERTED)
+        store.write(target_key("alpha"), self.reserve("alpha", "a.example.com"))
+        store.path_for(target_key("beta")).write_text("{not json")
+        client = FakeZoneClient("full")
+        changed, names = {}, {}
+        hosting_cmd._ensure_zone_strict(client, self.repository, self.ZONE, True, changed, names)
+        self.assertEqual(changed, {"zone-1": "full"})
+        self.assertEqual(self.repository.zone_strict_dependents("example.com", target_key("alpha")),
+                         [repository_module.UNREADABLE_DEPENDENT])
+        notes = []
+        self.assertEqual(hosting_cmd._restore_zone_ssl_modes(
+            client, self.repository, target_key("alpha"), changed, names, notes.append), [])
+        self.assertEqual(client.mode, "strict")
+        self.assertIn("kept zone example.com strict", notes[0])
+        # The target's own unreadable file is not another dependent; once the
+        # sibling is readable again (and outside the zone) the mode is restored.
+        store.write(target_key("beta"), {"hostnames": ["b.example.org"]})
+        self.assertEqual(self.repository.zone_strict_dependents("example.com", target_key("alpha")), [])
+        self.assertEqual(hosting_cmd._restore_zone_ssl_modes(
+            client, self.repository, target_key("alpha"), changed, names), [])
+        self.assertEqual(client.mode, "full")
+
     def test_zone_ssl_read_and_change_wait_for_the_zone_lock(self):
         client = FakeZoneClient("full")
         held, release = threading.Event(), threading.Event()
@@ -790,6 +815,85 @@ class DestroyReservationRecheckTests(unittest.TestCase):
         self.assertEqual(result["cloudflare"], [{"zone_id": "z1", "state": "kept_shared",
                                                  "record_id": "rec1",
                                                  "reserved_by": target_key("beta")}])
+
+    def run_destroy(self, project, *, found=True, during_teardown=None):
+        """``host destroy`` of ``project`` with the remote and edge replaced."""
+        def plan(_state, _entry, _remote, name, _environment, **_kwargs):
+            return {"found": found, "fences": [], "front_door": "nginx",
+                    "compose_project": f"sandbox-host-{name}-production",
+                    "remote": {"route": 0}, "other_environments": [],
+                    "origin_certificate": None, "state_entry": found}
+
+        def teardown(*_args, **_kwargs):
+            if during_teardown is not None:
+                during_teardown()
+            return subprocess.CompletedProcess([], 0, "removed\nsource=removed\n", "")
+
+        with mock.patch.object(destroy, "plan", side_effect=plan), \
+                mock.patch.object(destroy, "_remove_edge"), \
+                mock.patch.object(destroy, "_target_lease",
+                                  side_effect=lambda *_a, **_k: contextlib.nullcontext()), \
+                mock.patch.object(destroy, "_other_lifetime_source_owner", return_value=False), \
+                mock.patch.object(destroy.remote, "resolve_sandbox_home", return_value="/home/u/sandbox"), \
+                mock.patch.object(destroy.remote, "ssh_run", side_effect=teardown):
+            return destroy.execute(ENTRY, REMOTE, project, ENVIRONMENT, lock_wait=5,
+                                   client_factory=lambda: self.client)
+
+    def test_concurrent_destroys_of_a_shared_row_leave_one_cleanup(self):
+        """Sol P1 (a): the first read keeps a row another target saved as a candidate."""
+        state = self.repository.load()
+        state["hosts"][target_key("beta")] = {
+            "compose_project": "sandbox-host-beta-production", "loopback_port": 18600,
+            "hostnames": ["shared.example.test"], "records": [dict(self.ROW)], "generation": 1}
+        self.repository._write(state)
+        nested = {}
+
+        def beta_destroyed_meanwhile():
+            # B's whole destroy runs while A tears down: A still holds the row.
+            nested["beta"] = self.run_destroy("beta")
+
+        result = self.run_destroy("alpha", during_teardown=beta_destroyed_meanwhile)
+        self.assertEqual(nested["beta"]["cloudflare"], [{"zone_id": "z1", "state": "kept_shared",
+                                                        "record_id": "rec1"}])
+        # A's final locked read no longer sees B: the last owner removes the row.
+        self.client.restore_record.assert_called_once_with("z1", None, "rec1")
+        self.assertEqual(result["cloudflare"], [{"zone_id": "z1", "state": "removed"}])
+        final = self.repository.load()
+        self.assertEqual(final["hosts"], {})
+        self.assertNotIn(destroy.DNS_CLEANUP_FIELD, final)
+
+    def test_row_kept_only_for_a_reservation_keeps_durable_cleanup_evidence(self):
+        """Sol P1 (b): a row kept for another target's pending apply is never lost."""
+        result = self.run_destroy("alpha")
+        self.assertEqual(result["cloudflare"][0]["reserved_by"], target_key("beta"))
+        state = self.repository.load()
+        self.assertNotIn(target_key("alpha"), state["hosts"])
+        self.assertEqual(state[destroy.DNS_CLEANUP_FIELD], {target_key("alpha"): [self.ROW]})
+        # A re-run while the reservation still holds the name keeps the evidence.
+        again = self.run_destroy("alpha", found=False)
+        self.assertEqual(again["state"], "absent")
+        self.assertEqual(again["cloudflare"][0]["reserved_by"], target_key("beta"))
+        self.client.restore_record.assert_not_called()
+        self.assertIn(target_key("alpha"), self.repository.load()[destroy.DNS_CLEANUP_FIELD])
+        # The competing apply is refused and drops its reservation: the evidence
+        # lets the next destroy run remove the row.
+        reservation = pending_reservation(self.repository.load()["hosts"][target_key("beta")])
+        self.assertEqual(self.repository.finish_reservation(
+            target_key("beta"), reservation, succeeded=False,
+            proof={"admission": "refused", "effects_started": False}), "released")
+        settled = self.run_destroy("alpha", found=False)
+        self.client.restore_record.assert_called_once_with("z1", None, "rec1")
+        self.assertEqual(settled["cloudflare"], [{"zone_id": "z1", "state": "removed"}])
+        self.assertNotIn(destroy.DNS_CLEANUP_FIELD, self.repository.load())
+
+    def test_a_row_saved_by_another_target_is_not_retained_as_evidence(self):
+        state = self.repository.load()
+        state["hosts"][target_key("beta")] = {"records": [dict(self.ROW)], "generation": 1}
+        self.repository._write(state)
+        result = self.run_destroy("alpha")
+        self.assertEqual(result["cloudflare"], [{"zone_id": "z1", "state": "kept_shared",
+                                                 "record_id": "rec1"}])
+        self.assertNotIn(destroy.DNS_CLEANUP_FIELD, self.repository.load())
 
 
 if __name__ == "__main__":

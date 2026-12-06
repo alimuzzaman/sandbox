@@ -711,18 +711,32 @@ def _foreign_owner_refusal(stdout: object) -> bool:
 
 
 def refresh_with_self_heal(run: Callable[[str], object], refresh: str, sb: str,
-                           workspace_path: str) -> tuple[object, bool]:
+                           workspace_path: str, *,
+                           deadline_monotonic: float | None = None) -> tuple[object, bool]:
     """Refresh a workspace; on a root-owned-entry refusal repair once and retry.
 
     A workspace polluted before post-run repair existed (or by a run that was
     killed before it) heals on its next refresh instead of failing forever.
     Returns the final result and whether a repair was attempted.
+
+    With ``deadline_monotonic`` the refresh, repair and second refresh share
+    that one deadline: a step that would start with less than a second left
+    (the smallest SSH timeout) is skipped and the last result is returned, so
+    the steps together never outlast it.
     """
+    def expired() -> bool:
+        return (deadline_monotonic is not None
+                and deadline_monotonic - time.monotonic() < 1)
+
     result = run(refresh)
     if getattr(result, "returncode", 1) == 0 or not _foreign_owner_refusal(
             getattr(result, "stdout", "")):
         return result, False
+    if expired():
+        return result, False
     run(ownership_repair_command(sb, workspace_path))
+    if expired():
+        return result, True
     return run(refresh), True
 
 
@@ -870,8 +884,14 @@ class RemoteJobTransport:
             self.phase(phase)
 
     def _deploy(self, remote: dict, project_root: str,
-                *, deployment_timeout: int | None = None) -> dict:
-        """Deploy once, translating only the policy admission refusal."""
+                *, deployment_timeout: int | None = None,
+                pinned_commit: str | None = None) -> dict:
+        """Deploy once, translating only the policy admission refusal.
+
+        ``pinned_commit`` (a ``--source-commit`` checked against the tree)
+        is handed to the deploy, which then publishes that exact commit
+        object rather than whatever ``HEAD`` names when it pushes.
+        """
         # Keep this import lazy: the core remote adapter imports this transport
         # for workspace helpers, so importing it at module load would create a
         # cycle in callers that only need the local transport contract.
@@ -910,8 +930,11 @@ class RemoteJobTransport:
                 deployment_timeout
             )
         deploy_kwargs.update(job_deploy_options(self.deploy))
+        # A local keyword of the deploy call, not a remote payload key.
+        pin = (dict(pinned_commit=pinned_commit) if pinned_commit is not None
+               and self._accepts_keyword(self.deploy, "pinned_commit") else {})
         try:
-            deployed = self.deploy(remote, project_root, **deploy_kwargs)
+            deployed = self.deploy(remote, project_root, **deploy_kwargs, **pin)
         except NetworkCapacityAdmissionError as exc:
             caught = True
             decision = getattr(exc, "decision", None)
@@ -1014,8 +1037,11 @@ class RemoteJobTransport:
         deployed = self._deploy(
             remote, submission.project_root,
             deployment_timeout=submission.deadline_seconds,
+            pinned_commit=pinned_commit,
         )
         self._validate_deployment(deployed)
+        # Defense in depth: the staged receipt must still name the pinned
+        # commit with a clean tree before any workspace or job write.
         return self._submit_deployed(remote, deployed, submission, pinned_commit=pinned_commit)
 
     def submit_server_cli(self, submission, remote: dict, capability: dict) -> dict:
@@ -1191,15 +1217,16 @@ class RemoteJobTransport:
         deadline = time.monotonic() + budget
         delay = self._busy_initial_delay
         # The first attempt keeps its normal SSH timeout; every retry must fit
-        # inside the remaining budget, so it is skipped below one second and
-        # its SSH timeout is capped to what is left.
-        timeout_cap = None
+        # inside the remaining budget, so it is skipped below one second, and
+        # each of its steps (refresh, ownership repair, refresh) takes its SSH
+        # timeout from what is left of this one deadline.
+        retry_deadline = None
         while True:
             try:
                 return self._prepare_workspace(
                     remote, source_path, label, source_proof=source_proof,
                     request_id=request_id, project_identity=project_identity,
-                    timeout_cap=timeout_cap)
+                    deadline_monotonic=retry_deadline)
             except RemoteJobWorkspaceBusy as busy:
                 remaining = deadline - time.monotonic()
                 if not busy.transient or remaining <= self._busy_min_retry_seconds:
@@ -1211,11 +1238,11 @@ class RemoteJobTransport:
                 remaining = deadline - time.monotonic()
                 if remaining < self._busy_min_retry_seconds:
                     raise
-                timeout_cap = max(1, int(remaining))
+                retry_deadline = deadline
 
     def _prepare_workspace(self, remote: dict, source_path: str, label: str, *,
                            source_proof=None, request_id=None, project_identity=None,
-                           timeout_cap: int | None = None) -> str:
+                           deadline_monotonic: float | None = None) -> str:
         suffix = hashlib.sha256(label.encode()).hexdigest()[:14]
         # Project resolution derives a slug from the deployed workspace name;
         # use hyphens so the copied path remains a valid project root.
@@ -1229,11 +1256,15 @@ class RemoteJobTransport:
         )
         def timeout_for(text: str) -> int:
             base = OWNERSHIP_REPAIR_TIMEOUT + 60 if "repair-workspace-ownership" in text else 120
-            return base if timeout_cap is None else max(1, min(base, int(timeout_cap)))
+            if deadline_monotonic is None:
+                return base
+            remaining = max(1, int(deadline_monotonic - time.monotonic()))
+            return min(base, remaining)
 
         result, repaired = refresh_with_self_heal(
             lambda text: self._run(remote, text, timeout=timeout_for(text)),
-            command, self.remote_sb_path(remote), workspace_path)
+            command, self.remote_sb_path(remote), workspace_path,
+            deadline_monotonic=deadline_monotonic)
         if getattr(result, "returncode", 1) != 0:
             failure = _materialization_failure(getattr(result, "stdout", ""))
             if failure is not None:

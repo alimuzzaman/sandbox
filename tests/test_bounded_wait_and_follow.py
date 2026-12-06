@@ -328,6 +328,31 @@ class SourceCommitStagingRaceTests(SourceCommitTreeTests):
             transport.submit(self.submission(root, head))
 
 
+    def test_the_pinned_commit_reaches_the_deploy_so_a_moved_head_is_never_pushed(self):
+        root, head = self.checkout()
+        received = []
+
+        def deploy(_remote_record, _root, *, pinned_commit=None, push_timeout=None,
+                   diverged_fallback=False):
+            received.append(pinned_commit)
+            # HEAD moves while the deploy runs; the deploy stages the pin.
+            Path(root, "a.txt").write_text("moved\n")
+            self.git(root, "-c", "commit.gpgsign=false", "commit", "-qam", "moved")
+            return self.staged(pinned_commit)
+
+        transport = RemoteJobTransport(
+            deploy=deploy, remote_lookup=lambda _name: {},
+            ssh_run=lambda *_a, **_k: self.fail("no SSH call in this test"),
+            remote_sb_path=lambda _record: "/fixed/sb")
+        transport._execution_remote = lambda _name: {}
+        transport._prepare_workspace_waiting = lambda *_a, **_k: (_ for _ in ()).throw(
+            RuntimeError("reached workspace preparation"))
+        with self.assertRaisesRegex(RuntimeError, "reached workspace preparation"):
+            transport.submit(self.submission(root, head))
+        self.assertEqual(received, [head])
+        self.assertNotEqual(self.git(root, "rev-parse", "HEAD"), head)
+
+
 class WorkspaceBusyRetryDeadlineTests(unittest.TestCase):
     """A busy retry never outlives the pre-acceptance budget."""
 
@@ -367,6 +392,63 @@ class WorkspaceBusyRetryDeadlineTests(unittest.TestCase):
         self.assertEqual(timeouts[0], 120)
         self.assertTrue(all(1 <= value <= 10 for value in timeouts[1:]), timeouts)
         self.assertLessEqual(clock.now, 30 + 0.1 * len(timeouts))
+
+
+    FOREIGN = json.dumps({"ok": False, "code": "workspace_materialization_failed",
+                          "error": "root-owned entry",
+                          "detail": {"errno": "EACCES", "owner_uid": 0, "process_uid": 1000}})
+
+    def run_self_heal_retry(self, *, budget, first_call_seconds, step_seconds):
+        """First attempt busy; the retry hits a root-owned entry and self-heals."""
+        from sandbox.transports import remote_jobs
+        clock = FakeClock()
+        steps = []
+
+        def run(_remote, text, *, timeout):
+            started = clock.now
+            steps.append(("repair" if "repair-workspace-ownership" in text else "refresh",
+                          timeout, started))
+            if len(steps) == 1:
+                clock.now += first_call_seconds
+                return SimpleNamespace(returncode=1, stdout=self.BUSY, stderr="")
+            # Each step may run to its full SSH timeout, never past it.
+            clock.now += min(timeout, step_seconds)
+            if steps[-1][0] == "repair":
+                return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+            return SimpleNamespace(returncode=1, stdout=self.FOREIGN, stderr="")
+
+        transport = RemoteJobTransport(deploy=lambda *_a, **_k: {}, remote_lookup=lambda _n: {},
+                                       ssh_run=lambda *_a, **_k: None,
+                                       remote_sb_path=lambda _r: "/fixed/sb")
+        transport.workspace_busy_wait_seconds = budget
+        transport._run = run
+        with patch.object(remote_jobs.time, "monotonic", clock), \
+                patch.object(remote_jobs.time, "sleep", clock.sleep), \
+                patch.object(remote_jobs.random, "uniform", lambda _a, b: b):
+            with self.assertRaises(remote_jobs.RemoteJobTransportError):
+                transport._prepare_workspace_waiting({}, "/srv/deploy/src", "shared")
+        return clock, steps
+
+    def test_refresh_repair_and_refresh_share_one_retry_deadline(self):
+        clock, steps = self.run_self_heal_retry(budget=30, first_call_seconds=10,
+                                                step_seconds=4)
+        retry = steps[1:]
+        self.assertEqual([name for name, _t, _s in retry], ["refresh", "repair", "refresh"])
+        # Every step's timeout is what is left of the one deadline, so the
+        # timeouts shrink and each step ends by the deadline.
+        for _name, timeout, started in retry:
+            self.assertLessEqual(started + timeout, 30 + 1, steps)
+        self.assertGreater(retry[0][1], retry[1][1])
+        self.assertGreater(retry[1][1], retry[2][1])
+        self.assertLessEqual(clock.now, 30)
+
+    def test_self_heal_steps_stop_once_the_shared_deadline_passes(self):
+        # Each step runs to its full timeout: with a per-step cap the retry
+        # would take three caps; with one shared deadline it stops at it.
+        clock, steps = self.run_self_heal_retry(budget=30, first_call_seconds=20,
+                                                step_seconds=1_000)
+        self.assertEqual([name for name, _t, _s in steps[1:]], ["refresh"])
+        self.assertLessEqual(clock.now, 30)
 
 
 class WaitExitCodeTests(unittest.TestCase):

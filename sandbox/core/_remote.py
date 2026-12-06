@@ -656,8 +656,14 @@ def deploy_exact_working_tree(
     push_timeout: int | None = None,
     committed_only: bool = False,
     diverged_fallback: bool = False,
+    pinned_commit: str | None = None,
 ) -> dict:
     """Deploy committed, modified, and untracked project state once.
+
+    ``pinned_commit`` deploys that exact local commit object instead: it is
+    pushed by SHA to its immutable ``sandbox-source-<sha>`` ref and no dirty
+    working-tree overlay is applied, so a ``HEAD`` that moves (or a tree
+    that goes dirty) while the deploy runs cannot change what is staged.
 
     ``diverged_fallback`` lets a caller that only needs the exact tree (a
     remote job) publish to the immutable ``sandbox-source-<sha>`` ref when the
@@ -671,6 +677,8 @@ def deploy_exact_working_tree(
     root = Path(project_root).resolve()
     if type(committed_only) is not bool or (committed_only and source_ref is None):
         raise ValueError('committed-only publication requires an explicit source ref')
+    if pinned_commit is not None and source_ref is not None:
+        raise ValueError('a pinned commit and a source ref cannot be combined')
     push_timeout = normalize_remote_push_timeout(
         REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS if push_timeout is None else push_timeout
     )
@@ -694,7 +702,8 @@ def deploy_exact_working_tree(
             raise NetworkCapacityAdmissionError(network_capacity)
     resolved_source = (resolve_source_ref(root, source_ref,
         **({'require_clean': False} if committed_only else {})) if source_ref is not None else None)
-    diff_text, untracked = (capture_uncommitted(root) if resolved_source is None else ("", []))
+    diff_text, untracked = (capture_uncommitted(root)
+                            if resolved_source is None and pinned_commit is None else ("", []))
     overlay = snapshot_dirty_overlay(root, diff_text, untracked)
     # Source and artifact limits are validated locally before admission. The
     # capacity probe remains the first remote operation and must precede
@@ -725,13 +734,15 @@ def deploy_exact_working_tree(
     target = ensure_deploy_repo(remote, root, home_timeout=push_timeout)
     # A detached HEAD (the normal PR-review checkout) is pushed to an
     # immutable sandbox-source-<sha> ref; only a named branch is pushed by name.
-    branch = current_branch(root, allow_detached=True) if resolved_source is None else None
+    branch = (current_branch(root, allow_detached=True)
+              if resolved_source is None and pinned_commit is None else None)
     # Only a caller that accepts the exact tree instead of the named branch (a
     # remote job, ``diverged_fallback``) may publish to the SHA ref when the
     # branch stays locked; everyone else keeps the named-branch push.
     push_options = dict(source_ref=source_ref, resolved_sha=resolved_source,
                         source_root=source_root, push_timeout=push_timeout,
-                        allow_detached=True, fallback_to_sha_ref=diverged_fallback is True)
+                        allow_detached=True, fallback_to_sha_ref=diverged_fallback is True,
+                        pinned_commit=pinned_commit)
     try:
         pushed_sha = push_commits(remote, root, target, branch, **push_options)
     except RemoteBranchDiverged:
@@ -745,7 +756,7 @@ def deploy_exact_working_tree(
     content_receipt = {}
     applied = update_target_to(
         remote, target, pushed_sha,
-        project_root=root if resolved_source is None else None,
+        project_root=root if resolved_source is None and pinned_commit is None else None,
         diff_text=diff_text, untracked=untracked, overlay_snapshot=overlay,
         content_receipt=content_receipt,
     )
@@ -2511,8 +2522,14 @@ def push_commits(
     push_timeout: int | None = None,
     allow_detached: bool = False,
     fallback_to_sha_ref: bool = False,
+    pinned_commit: str | None = None,
 ) -> str:
     """Push the committed source artifact to the deploy-target repo.
+
+    ``pinned_commit`` names the exact local commit object to push. It must
+    exist locally; it is pushed as ``<sha>:refs/heads/sandbox-source-<sha>``
+    and ``HEAD`` and ``branch`` are never read, so a checkout that moves
+    during the push cannot change what is published.
 
     ``allow_detached`` lets a call without a branch push the immutable
     ``sandbox-source-<sha>`` ref. ``fallback_to_sha_ref`` is separate: it lets
@@ -2534,7 +2551,24 @@ def push_commits(
     push_url = git_ssh_url(remote, target_path)
     source_commit = resolved_sha
     push_cwd = Path(project_root)
-    if source_ref is not None:
+    if pinned_commit is not None:
+        if source_ref is not None or (resolved_sha is not None and resolved_sha != pinned_commit):
+            raise ValueError("a pinned commit cannot be combined with another source")
+        if not isinstance(pinned_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", pinned_commit):
+            raise ValueError("pinned commit must be a full lowercase commit id")
+        present = subprocess.run(
+            ["git", "cat-file", "-e", f"{pinned_commit}^{{commit}}"],
+            cwd=str(project_root), env=git_environment(), capture_output=True, text=True,
+            check=False, timeout=30,
+        )
+        if present.returncode != 0:
+            raise RuntimeError("the pinned source commit is not present in the local repository")
+        source_commit = pinned_commit
+        # The immutable SHA ref, never the mutable branch HEAD points at.
+        branch = None
+        allow_detached = True
+        fallback_to_sha_ref = False
+    elif source_ref is not None:
         source_commit = resolved_sha or resolve_source_ref(project_root, source_ref)
     elif source_commit is None:
         head_res = subprocess.run(

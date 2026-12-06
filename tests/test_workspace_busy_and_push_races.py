@@ -24,6 +24,7 @@ from sandbox.workspaces.checkout import (
 )
 from sandbox.workspaces.content import CheckoutAdmissionError, checkout_guard
 from sandbox.workspaces.repository import WorkspaceIndexError
+from tests.subprocess_support import run_test_process
 
 SHA = "a" * 40
 LOCK_STDERR = ("remote: error: cannot lock ref 'refs/heads/master': Unable to create "
@@ -213,6 +214,111 @@ class DeploySourceFallbackTests(unittest.TestCase):
         self.assertIs(options["fallback_to_sha_ref"], True)
 
 
+class PinnedCommitPushTests(unittest.TestCase):
+    """``--source-commit`` publishes the pinned commit object, never a moved HEAD."""
+
+    def setUp(self):
+        for name, value in (("git_ssh_url", "ssh://fixture/deploy"),
+                            ("git_ssh_command", "ssh"),
+                            ("_ensure_ssh_control_dir", None)):
+            patcher = patch.object(_remote, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def git(self, root, *argv):
+        result = run_test_process(["git", *argv], cwd=root, capture_output=True, text=True,
+                                  env={"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                                       "GIT_COMMITTER_NAME": "t",
+                                       "GIT_COMMITTER_EMAIL": "t@example.invalid"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def moved_checkout(self):
+        """A checkout whose HEAD moved past the pinned commit."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, root, ignore_errors=True)
+        self.git(root, "init", "-q")
+        Path(root, "a.txt").write_text("one\n")
+        self.git(root, "add", "a.txt")
+        self.git(root, "-c", "commit.gpgsign=false", "commit", "-qm", "pinned")
+        pinned = self.git(root, "rev-parse", "HEAD")
+        Path(root, "a.txt").write_text("moved\n")
+        self.git(root, "-c", "commit.gpgsign=false", "commit", "-qam", "moved")
+        moved = self.git(root, "rev-parse", "HEAD")
+        self.assertNotEqual(pinned, moved)
+        return root, pinned, moved
+
+    def push_recording(self, root, branch, **kwargs):
+        real_run = _remote.subprocess.run
+        calls = []
+
+        def fake_run(argv, **options):
+            calls.append(list(argv))
+            if argv[:2] == ["git", "push"]:
+                return _done()
+            return real_run(argv, **options)
+
+        with patch.object(_remote.subprocess, "run", side_effect=fake_run):
+            result = _remote.push_commits({}, root, "/srv/deploy", branch,
+                                          push_timeout=60, allow_detached=True, **kwargs)
+        return result, calls
+
+    def test_pinned_commit_is_pushed_by_sha_even_after_head_moved(self):
+        root, pinned, moved = self.moved_checkout()
+        for branch in ("master", None):
+            with self.subTest(branch=branch):
+                result, calls = self.push_recording(
+                    root, branch, pinned_commit=pinned, fallback_to_sha_ref=True)
+                self.assertEqual(result, pinned)
+                pushes = [argv[-1] for argv in calls if argv[:2] == ["git", "push"]]
+                self.assertEqual(pushes, [f"{pinned}:refs/heads/sandbox-source-{pinned}"])
+                self.assertFalse(any(moved in " ".join(argv) for argv in calls))
+                self.assertFalse(any(argv[:3] == ["git", "rev-parse", "HEAD"] for argv in calls))
+
+    def test_pinned_commit_missing_locally_is_refused_before_any_push(self):
+        root, _pinned, _moved = self.moved_checkout()
+        with self.assertRaisesRegex(RuntimeError, "not present"):
+            self.push_recording(root, "master", pinned_commit="0" * 40)
+
+    def test_deploy_hands_the_pin_to_the_push_and_skips_the_dirty_overlay(self):
+        root, pinned, _moved = self.moved_checkout()
+        Path(root, "a.txt").write_text("dirty after the check\n")
+        pushes, updates = [], []
+
+        def fake_push(_remote_record, _root, _target, branch, **options):
+            pushes.append((branch, options))
+            return options["pinned_commit"]
+
+        def fake_update(_remote_record, _target, sha, **options):
+            updates.append((sha, options))
+            options["content_receipt"]["content_digest"] = "sha256:" + "2" * 64
+            return 0
+
+        with patch.object(_remote, "remote_network_capacity_admission",
+                          return_value={"ok": True}), \
+                patch.object(_remote, "ensure_deploy_repo", return_value="/srv/deploy"), \
+                patch.object(_remote, "capture_uncommitted",
+                             side_effect=AssertionError("a pinned deploy uploads no overlay")), \
+                patch.object(_remote, "push_commits", side_effect=fake_push), \
+                patch.object(_remote, "update_target_to", side_effect=fake_update):
+            deployed = _remote.deploy_exact_working_tree(
+                {}, root, diverged_fallback=True, pinned_commit=pinned)
+        self.assertEqual(pushes[0][0], None)
+        self.assertEqual(pushes[0][1]["pinned_commit"], pinned)
+        self.assertEqual(updates[0][0], pinned)
+        self.assertIsNone(updates[0][1]["project_root"])
+        self.assertEqual(deployed["commit"], pinned)
+        self.assertIs(deployed["dirty"], False)
+        # The transport's post-staging check accepts this receipt as clean.
+        from sandbox.services.source_fingerprint import source_has_changes
+        self.assertFalse(source_has_changes(deployed["dirty_digest"]))
+
+    def test_pinned_commit_and_source_ref_cannot_be_combined(self):
+        with self.assertRaises(ValueError):
+            _remote.deploy_exact_working_tree({}, "/fixture", source_ref="HEAD",
+                                              pinned_commit=SHA)
+
+
 class CheckoutBusyCauseTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -273,6 +379,10 @@ class RestoreBusyCauseTests(unittest.TestCase):
         original.mkdir()
         (original / "file.txt").write_text("x")
         self.artifact = self.root / "artifact.tar.gz"
+        fake_usage = SimpleNamespace(total=100 * 1024**3, used=10 * 1024**3, free=90 * 1024**3)
+        disk_patch = patch.object(workspace_service.shutil, "disk_usage", return_value=fake_usage)
+        disk_patch.start()
+        self.addCleanup(disk_patch.stop)
         self.digest, self.size = workspace_service._archive_checkout(original, self.artifact)
         self.checkout = self.root / "checkout"
 

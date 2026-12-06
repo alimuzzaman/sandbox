@@ -94,6 +94,14 @@ _PENDING_OPEN_QUOTED_ASSIGNMENT = re.compile(
     rb"\s*[=:]\s*(?:(?:bearer|basic)\s+)?(?P<quote>[\"'])(?:[^\"'\r\n\\]|\\.)*"
     rb"(?P<escape>\\?)\Z"
 )
+# A credential context that has its separator but no value byte yet: the
+# value (quoted or not) starts in a later chunk.
+_AWAITING_CREDENTIAL_VALUE = re.compile(
+    rb"(?i)(?:(?:(?<![A-Za-z0-9])authorization[ \t]*:|" + _NAME.encode() + rb"[ \t]*[=:])"
+    rb"[ \t]*(?:(?:bearer|basic)[ \t]+)?|(?<![A-Za-z0-9])bearer[ \t]+)\Z"
+)
+# Horizontal whitespace and stripped control bytes before an awaited value.
+_AWAITED_VALUE_START = re.compile(rb"[^ \t\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # Where a discarded open quoted value can end: its closing quote or a line
 # break, as in ``_ASSIGNMENT``; a backslash escapes the byte after it.
 _QUOTED_VALUE_STOPS = {
@@ -463,6 +471,11 @@ class StreamingRedactor:
         # whitespace inside the quoted value.
         self._discard_quote: int | None = None
         self._discard_escaped = False
+        # After an overlong credential context whose value has not started
+        # (``password = `` at the end of the withheld tail), the value may
+        # open with a quote in the next chunk; skip leading horizontal
+        # whitespace and, on a quote, discard through its closing quote.
+        self._discard_awaiting_value = False
         # After an overlong open private key block fails closed, discard
         # through its END line rather than to the next whitespace.
         self._discarding_key = False
@@ -488,10 +501,10 @@ class StreamingRedactor:
             if boundary is None:
                 self._discarding = not final
                 if final:
-                    self._discard_quote, self._discard_escaped = None, False
+                    self._reset_discard()
                 return b""
             self._discarding = False
-            self._discard_quote, self._discard_escaped = None, False
+            self._reset_discard()
             chunk = chunk[boundary:]
         data = bytes(self._pending) + chunk
         self._pending.clear()
@@ -546,6 +559,9 @@ class StreamingRedactor:
                     # The withheld tail ends inside this quoted value.
                     self._discard_quote = open_quote.group("quote")[0]
                     self._discard_escaped = bool(open_quote.group("escape"))
+                elif _AWAITING_CREDENTIAL_VALUE.search(pending_text) is not None:
+                    # The withheld tail ends before the value starts.
+                    self._discard_awaiting_value = True
             return redact_text(
                 complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
             ).encode() + REDACTION_FAILED.encode()
@@ -554,15 +570,33 @@ class StreamingRedactor:
             complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
         ).encode()
 
+    def _reset_discard(self) -> None:
+        self._discard_quote, self._discard_escaped = None, False
+        self._discard_awaiting_value = False
+
     def _discard_end(self, chunk: bytes) -> int | None:
         """Offset just past the byte that ends the discarded value, if any."""
+        position = 0
+        if self._discard_awaiting_value:
+            start = _AWAITED_VALUE_START.search(chunk)
+            if start is None:
+                return None
+            self._discard_awaiting_value = False
+            position = start.start()
+            first = chunk[position]
+            if first in (0x0a, 0x0d):
+                # The line ended before any value: nothing more to discard.
+                return position + 1
+            if first in _QUOTED_VALUE_STOPS:
+                self._discard_quote = first
+                position += 1
         quote = self._discard_quote
         if quote is None:
             boundary = next(
-                (index for index, item in enumerate(chunk) if chr(item).isspace()), None,
+                (index for index, item in enumerate(chunk[position:], position)
+                 if chr(item).isspace()), None,
             )
             return None if boundary is None else boundary + 1
-        position = 0
         while True:
             if self._discard_escaped:
                 # Control bytes are stripped before matching, so the escaped

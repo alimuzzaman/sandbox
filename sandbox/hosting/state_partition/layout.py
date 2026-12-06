@@ -229,20 +229,28 @@ class HostState(dict):
     ``partition_snapshot`` maps each converted target loaded from its own file
     to its canonical JSON at load time; ``unreadable`` holds the digests of
     target files that could not be read, which ``persist`` will never
-    overwrite from a view that could not see them.
+    overwrite from a view that could not see them. ``legacy_snapshot`` is the
+    canonical legacy document as loaded, so ``persist`` leaves ``hosts.json``
+    alone when nothing it holds changed (decision 0001).
     """
 
     partition_snapshot: dict
     unreadable: frozenset
+    legacy_snapshot: str | None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.partition_snapshot = {}
         self.unreadable = frozenset()
+        self.legacy_snapshot = None
 
 
-def _canonical(record) -> str:
+def canonical(record) -> str:
+    """Canonical JSON of a record; equal text means an unchanged record."""
     return json.dumps(record, sort_keys=True, separators=(",", ":"))
+
+
+_canonical = canonical
 
 
 def _converted(store: PartitionStore) -> set[str]:
@@ -250,11 +258,15 @@ def _converted(store: PartitionStore) -> set[str]:
             if isinstance(entry, dict) and entry.get("state") == CONVERTED}
 
 
-def compose(legacy: dict, store: PartitionStore) -> HostState:
+def compose(legacy: dict, store: PartitionStore, *, legacy_loaded: bool = True) -> HostState:
     """The legacy document with every converted remote's targets read from
-    their own files. With no converted remote this is ``legacy`` unchanged."""
+    their own files. With no converted remote this is ``legacy`` unchanged.
+
+    ``legacy_loaded`` is False when ``legacy`` is a default for a missing
+    document; ``persist`` then writes it even when unchanged."""
     converted = _converted(store)
     state = HostState(legacy)
+    state.legacy_snapshot = _canonical(legacy) if legacy_loaded else None
     if not converted:
         return state
     hosts = {key: record for key, record in (legacy.get("hosts") or {}).items()
@@ -279,12 +291,21 @@ def target_unreadable(state: dict, state_key: str) -> bool:
 def persist(state: dict, store: PartitionStore, write_legacy) -> None:
     """Write ``state`` back: unconverted remotes to the legacy document through
     ``write_legacy``, converted targets to their own files (changed ones only
-    when ``state`` came from ``compose``), removed converted targets deleted."""
+    when ``state`` came from ``compose``), removed converted targets deleted.
+
+    The legacy document is rewritten only when its content differs from what
+    ``compose`` loaded, so a per-target commit of a converted target never
+    rewrites ``hosts.json`` and cannot replace a newer top-level key
+    (``coverage_release_pending``, ``version``) from a stale view. A plain dict
+    (no load snapshot) is always written, as before. After a write the
+    snapshots move forward, so repeated saves of one view stay incremental.
+    """
     converted = _converted(store)
     hosts = state.get("hosts") or {}
     legacy = dict(state)
     legacy["hosts"] = {key: record for key, record in hosts.items()
                        if remote_of(key) not in converted}
+    tracked = isinstance(state, HostState)
     snapshot = getattr(state, "partition_snapshot", {})
     for key, record in hosts.items():
         if remote_of(key) not in converted:
@@ -292,11 +313,21 @@ def persist(state: dict, store: PartitionStore, write_legacy) -> None:
         if target_unreadable(state, key):
             raise TargetStateError("per-target state is unreadable; refusing to replace it",
                                    state_key=key)
-        if snapshot.get(key) != _canonical(record):
+        text = _canonical(record)
+        if snapshot.get(key) != text:
             with store.target_write_lock(key):
                 store.write(key, record)
-    for key in snapshot:
+            if tracked:
+                snapshot[key] = text
+    for key in list(snapshot):
         if key not in hosts:
             with store.target_write_lock(key):
                 store.delete(key)
+            if tracked:
+                snapshot.pop(key, None)
+    legacy_text = _canonical(legacy)
+    if getattr(state, "legacy_snapshot", None) == legacy_text:
+        return
     write_legacy(legacy)
+    if tracked:
+        state.legacy_snapshot = legacy_text

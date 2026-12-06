@@ -29,6 +29,133 @@ from .models import (
 MAX_ATTEMPTS = 64
 MAX_TOMBSTONES = 4096
 
+# Decision 0001: a host apply reserves its loopback port and hostnames under a
+# brief global state lock, runs its effects under the target lock only, and
+# then commits or drops the reservation under a second brief global lock.
+RESERVATION_FIELD = "apply_reservation"
+RESERVATION_SCHEMA = 1
+RESERVATION_PENDING = "pending"
+_UNCHECKED = object()
+
+
+def _digest(value) -> str:
+    return "sha256:" + hashlib.sha256(layout.canonical(value).encode()).hexdigest()
+
+
+def _normal_hostname(value) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip().rstrip(".").lower()
+
+
+def pending_reservation(record) -> dict | None:
+    """The target's pending apply reservation, or None."""
+    if not isinstance(record, dict):
+        return None
+    value = record.get(RESERVATION_FIELD)
+    if (isinstance(value, dict) and value.get("schema_version") == RESERVATION_SCHEMA
+            and value.get("state") == RESERVATION_PENDING):
+        return value
+    return None
+
+
+def new_reservation(record, *, operation_id: str, loopback_port: int, hostnames,
+                    machine_identity: str | None) -> dict:
+    """A pending reservation bound to the target record as it is right now.
+
+    ``generation`` and ``operation_digest`` pin the record's ownership at
+    reservation time; ``created_record`` says the reservation made the record.
+    """
+    if not isinstance(operation_id, str) or not operation_id:
+        raise ValueError("reservation needs an operation id")
+    if loopback_port is not None and (type(loopback_port) is not int
+                                      or not 1 <= loopback_port <= 65535):
+        raise ValueError("reservation needs a valid loopback port")
+    current = record if isinstance(record, dict) else {}
+    return {
+        "schema_version": RESERVATION_SCHEMA,
+        "state": RESERVATION_PENDING,
+        "operation_id": operation_id,
+        "loopback_port": loopback_port,
+        "hostnames": sorted({name for name in map(_normal_hostname, hostnames or ()) if name}),
+        "machine_identity": machine_identity if isinstance(machine_identity, str) else None,
+        "reserved_at": int(time.time()),
+        "generation": current.get("generation"),
+        "operation_digest": _digest(current.get("hosting_operation")),
+        "created_record": not isinstance(record, dict),
+    }
+
+
+def reservation_view(state: dict, target_key: str) -> dict:
+    """``state`` plus every other target's pending reservation as a holder.
+
+    The port allocator and hostname ownership read records only, so another
+    target's reserved port is added as a synthetic ``<key>#reserved`` record
+    (carrying its machine identity, so proven-distinct hosts still do not
+    block each other) and its reserved hostnames join its ``hostnames``. The
+    view is for checks and allocation only; it is never written.
+    """
+    view = layout.HostState(state)
+    view.unreadable = getattr(state, "unreadable", frozenset())
+    hosts = dict(state.get("hosts") or {})
+    for key, record in list(hosts.items()):
+        if key == target_key:
+            continue
+        reservation = pending_reservation(record)
+        if reservation is None:
+            continue
+        merged = dict(record)
+        merged["hostnames"] = sorted(
+            {name for name in map(_normal_hostname, record.get("hostnames") or []) if name}
+            | set(reservation.get("hostnames") or []))
+        hosts[key] = merged
+        port = reservation.get("loopback_port")
+        if type(port) is int and port != record.get("loopback_port"):
+            synthetic = {"loopback_port": port}
+            machine = reservation.get("machine_identity")
+            if isinstance(machine, str):
+                synthetic["hosting_operation"] = {"evidence": {"machine_identity": machine}}
+            hosts[f"{key}#reserved"] = synthetic
+    view["hosts"] = hosts
+    return view
+
+
+def in_flight_hostname_owner(state: dict, target_key: str, hostnames) -> str | None:
+    """Another target whose pending reservation holds one of ``hostnames``."""
+    wanted = {name for name in map(_normal_hostname, hostnames or ()) if name}
+    for key, record in sorted((state.get("hosts") or {}).items()):
+        if key == target_key:
+            continue
+        reservation = pending_reservation(record)
+        if reservation is not None and wanted & set(reservation.get("hostnames") or []):
+            return key
+    return None
+
+
+def reservation_release_allowed(reservation, fresh_record, proof) -> bool:
+    """Whether a failed apply may drop its reservation (decision 0001, spec 054).
+
+    Only authoritative pre-effect proof frees a claim: admission refused
+    before acceptance, or a delivery record that proves ``effects_started`` is
+    False. Both also need the reservation to still be this exact one and the
+    record's generation and hosting operation to be unchanged since it was
+    made. An unknown acceptance, a lost reply, missing evidence or a fenced
+    record keeps the reservation in place until recovery settles it.
+    """
+    if not isinstance(reservation, dict) or not isinstance(proof, dict):
+        return False
+    if not isinstance(fresh_record, dict) or pending_reservation(fresh_record) != reservation:
+        return False
+    if fresh_record.get("recovery_uncertainty") or fresh_record.get("active_operation"):
+        return False
+    if (fresh_record.get("generation") != reservation.get("generation")
+            or _digest(fresh_record.get("hosting_operation")) != reservation.get("operation_digest")):
+        return False
+    admission = proof.get("admission")
+    if admission == "refused":
+        return True
+    return admission == "not_accepted" and proof.get("effects_started") is False
+
 
 class RecoveryRepository:
     def __init__(self, state_path: str | Path | None = None,
@@ -45,7 +172,8 @@ class RecoveryRepository:
 
     def load(self) -> dict:
         try:
-            return layout.compose(self._load_legacy(), self.partition)
+            loaded = self.state_path.exists() or self.state_path.is_symlink()
+            return layout.compose(self._load_legacy(), self.partition, legacy_loaded=loaded)
         except layout.TargetStateError:
             raise ValueError("invalid managed-host state format") from None
 
@@ -925,6 +1053,66 @@ class RecoveryRepository:
         self._write(state)
         return self._public_terminal(safe)
 
+    def commit_target(self, target_key: str, record, *, expected=_UNCHECKED,
+                      timeout_seconds: float = 30) -> str:
+        """Fresh read-and-patch of one target under a brief state lock.
+
+        Only ``target_key``'s record changes; sibling targets and top-level
+        keys come from the fresh read, so a stale view cannot replace them.
+        ``expected`` is the canonical record this writer last saw; a different
+        record on disk is ``generation_conflict``. ``record=None`` removes it.
+        Returns the canonical text of what was committed.
+        """
+        with self.state_lock(timeout_seconds=timeout_seconds):
+            fresh = self.load()
+            if layout.target_unreadable(fresh, target_key):
+                raise ValueError("invalid managed-host state format")
+            hosts = fresh.setdefault("hosts", {})
+            if expected is not _UNCHECKED and layout.canonical(hosts.get(target_key)) != expected:
+                raise ValueError("generation_conflict")
+            if record is None:
+                hosts.pop(target_key, None)
+            else:
+                hosts[target_key] = json.loads(json.dumps(record))
+            self._write(fresh)
+        return layout.canonical(record)
+
+    def target_scoped(self, target_key: str, record, *, timeout_seconds: float = 30):
+        """A view of this repository whose ``_write`` commits one target only.
+
+        ``record`` is the target's record as this writer last committed it.
+        """
+        return _TargetScopedRepository(self, target_key, record,
+                                       timeout_seconds=timeout_seconds)
+
+    def finish_reservation(self, target_key: str, reservation: dict, *,
+                           succeeded: bool, proof=None, timeout_seconds: float = 30) -> str:
+        """Commit or drop an apply reservation under a brief state lock.
+
+        Returns ``committed`` (apply succeeded; the record holds the port and
+        names now), ``released`` (authoritative pre-effect proof), ``kept``
+        (fenced for recovery) or ``absent`` (no longer this reservation).
+        """
+        with self.state_lock(timeout_seconds=timeout_seconds):
+            fresh = self.load()
+            if layout.target_unreadable(fresh, target_key):
+                return "kept"
+            hosts = fresh.setdefault("hosts", {})
+            record = hosts.get(target_key)
+            current = pending_reservation(record)
+            if current is None or current.get("operation_id") != reservation.get("operation_id"):
+                return "absent"
+            if not succeeded:
+                if not reservation_release_allowed(reservation, record, proof):
+                    return "kept"
+                if reservation.get("created_record") and set(record) <= {RESERVATION_FIELD}:
+                    hosts.pop(target_key)
+                    self._write(fresh)
+                    return "released"
+            record.pop(RESERVATION_FIELD, None)
+            self._write(fresh)
+            return "committed" if succeeded else "released"
+
     def target_mutation_port(self, capability: str, *, timeout_seconds: float = 30):
         """Return the shared target owner for one registered capability."""
         return _TargetMutationPort(self, capability, timeout_seconds=timeout_seconds)
@@ -999,6 +1187,36 @@ class _TargetMutationPort:
             finally:
                 self._ownership_depth = 0
                 self._owned_target = None
+
+
+class _TargetScopedRepository:
+    """The repository as one target's apply sees it between its brief locks.
+
+    Every attribute is the underlying repository's except ``_write``, which
+    commits only this target's record from the given state through
+    ``commit_target`` with a generation check against the last commit. It
+    never writes another target or a top-level key back from a stale view.
+    """
+
+    def __init__(self, repository: RecoveryRepository, target_key: str, record,
+                 *, timeout_seconds: float = 30) -> None:
+        self._repository = repository
+        self._target_key = target_key
+        self._baseline = layout.canonical(record)
+        self._timeout_seconds = timeout_seconds
+
+    def __getattr__(self, name):
+        return getattr(self._repository, name)
+
+    @property
+    def target_key(self) -> str:
+        return self._target_key
+
+    def _write(self, state: dict) -> None:
+        record = (state.get("hosts") or {}).get(self._target_key)
+        self._baseline = self._repository.commit_target(
+            self._target_key, record, expected=self._baseline,
+            timeout_seconds=self._timeout_seconds)
 
 
 class _ActivationHostStatePort:

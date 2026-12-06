@@ -440,9 +440,18 @@ def _entry(remote_name: str | None) -> dict:
 
 
 def _reserved_loopback_ports(state: dict, remote_name: str) -> set[int]:
-    return {record["loopback_port"] for key, record in (state.get("hosts") or {}).items()
-            if isinstance(key, str) and key.startswith(f"{remote_name}/")
-            and isinstance(record, dict) and isinstance(record.get("loopback_port"), int)}
+    """Saved target ports on this remote, plus ports an unfinished apply reserved."""
+    from sandbox.hosting.recovery.repository import pending_reservation
+    ports = set()
+    for key, record in (state.get("hosts") or {}).items():
+        if not (isinstance(key, str) and key.startswith(f"{remote_name}/") and isinstance(record, dict)):
+            continue
+        if isinstance(record.get("loopback_port"), int):
+            ports.add(record["loopback_port"])
+        reservation = pending_reservation(record)
+        if reservation is not None and isinstance(reservation.get("loopback_port"), int):
+            ports.add(reservation["loopback_port"])
+    return ports
 
 
 def _rendered_manifest(template, *, slug, ref, ports, source_root, template_path) -> dict:
@@ -965,6 +974,15 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
         try:
             job_id = _submit(argv)
         except StackCommandError as exc:
+            # Spec 054: only an authoritative refusal before acceptance (job-start
+            # refused, or never launched) frees this run's claims. An unknown
+            # acceptance keeps the ports and the record fenced until settled.
+            if exc.code == SUBMISSION_FAILED and _release_refused_submission(
+                    registry, store, claimed, compose_project, record=record,
+                    previous=previous, worktree=worktree, checkout=checkout,
+                    manifest_path=manifest_path, previous_text=previous_text,
+                    error=exc.detail[:500]):
+                raise
             record["last_apply"].update({"status": "acceptance_unknown" if exc.code == SUBMISSION_UNKNOWN
                 else "refused", "error": exc.detail[:500]})
             registry.put(record)
@@ -1058,6 +1076,41 @@ def _site_fields(validated: dict, remote_name: str, slug: str) -> dict:
         from sandbox.hosting.server_login_url import follow_up_command
         fields["login_url_command"] = follow_up_command(remote_name, slug)
     return fields
+
+
+def _release_refused_submission(registry, store, claimed: dict, compose_project: str, *,
+                                record: dict, previous: dict | None, worktree: Path,
+                                checkout: Path, manifest_path: Path,
+                                previous_text: str | None, error: str) -> bool:
+    """Undo exactly what this run claimed after job-start refused it before acceptance.
+
+    The new worktree and manifest go and a brand-new remote claim is released.
+    A first apply leaves no record. A re-apply keeps its record (status
+    ``refused``) with the ports, hostnames and worktrees it held before, so
+    only claims this run added are freed. When the local cleanup cannot
+    finish, nothing is released and the caller keeps the record as before.
+    Returns whether the claims were released.
+    """
+    earlier = list((previous or {}).get("worktrees") or [])
+    try:
+        if str(worktree) not in earlier:
+            _remove_worktree(str(checkout), str(worktree))
+        if previous_text is None:
+            manifest_path.unlink(missing_ok=True)
+        else:
+            manifest_path.write_text(previous_text)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+    if previous is None:
+        registry.delete(record["remote"], record["slug"])
+    else:
+        record["ports"] = dict(previous.get("ports") or {})
+        record["hostnames"] = list(previous.get("hostnames") or [])
+        record["worktrees"] = earlier
+        record["last_apply"].update({"status": "refused", "error": error})
+        registry.put(record)
+    _release_fresh_claim(store, claimed, compose_project)
+    return True
 
 
 def _release_fresh_claim(store, claimed: dict, compose_project: str) -> None:

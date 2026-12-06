@@ -191,6 +191,29 @@ def _records_held_elsewhere(state: dict, key: str) -> set:
     return held
 
 
+def _names_reserved_elsewhere(state: dict, key: str) -> set:
+    """Hostnames another target's unfinished apply has reserved (decision 0001).
+
+    That apply writes its DNS rows without the shared state lock, so a row it
+    is adopting may not be saved yet; destroy leaves rows with these names.
+    """
+    from sandbox.hosting.recovery.repository import pending_reservation
+    names = set()
+    for other_key, other in (state.get("hosts") or {}).items():
+        if other_key == key:
+            continue
+        reservation = pending_reservation(other)
+        if reservation is not None:
+            names |= {name for name in reservation.get("hostnames") or [] if isinstance(name, str)}
+    return names
+
+
+def _reserved_row(item, names: set) -> bool:
+    applied = item.get("applied") if isinstance(item, dict) else None
+    name = applied.get("name") if isinstance(applied, dict) else None
+    return isinstance(name, str) and name.strip().rstrip(".").lower() in names
+
+
 def _fence_only(record) -> bool:
     """A placeholder an interrupted destroy left on a colliding name."""
     return isinstance(record, dict) and set(record) <= {"compose_project", "active_operation"} \
@@ -625,7 +648,7 @@ def _retained(remote: dict) -> dict:
 def _kept_shared_row(item: dict) -> dict:
     previous = item.get("previous")
     record_id = item.get("created_id") or (previous.get("id") if isinstance(previous, dict) else None)
-    return {"zone_id": item["zone_id"], "state": "kept_shared", "record_id": record_id}
+    return {"zone_id": item.get("zone_id"), "state": "kept_shared", "record_id": record_id}
 
 
 @contextlib.contextmanager
@@ -662,7 +685,7 @@ def _target_lease(entry: dict, project: str, environment: str):
 
 
 _FIRST_TRY_SECONDS = 0.05
-STATE_LOCK_LABEL = "the host state lock (another stack's apply holds it while it runs)"
+STATE_LOCK_LABEL = "the host state lock (another target's short state write holds it)"
 
 
 @contextlib.contextmanager
@@ -742,8 +765,10 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
             if isinstance(zone, str) and zone and not any(claim["zone"] == zone for claim in claims):
                 claims.append({"mode": "shared", "zone": zone})
         held = _records_held_elsewhere(state, key)
+        reserved = _names_reserved_elsewhere(state, key)
         found["_records"] = [item for item in _target_dns_records(record)
-                             if not (_record_identities(item) & held)]
+                             if not (_record_identities(item) & held)
+                             and not _reserved_row(item, reserved)]
         if not found["found"]:
             # Older releases persisted failed releases outside the host record,
             # so this is the only path that can retry them after state removal.
@@ -828,14 +853,17 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                                STATE_LOCK_LABEL, time.monotonic() + lock_wait, after_effects=True):
                 step = local_step
                 # Read again: another target can apply onto one of these records during the
-                # teardown. Apply holds this lock across its provider writes and its save, so
-                # under it that target has either saved its row or has not started.
+                # teardown. Apply reserves its hostnames under this lock before its provider
+                # writes (decision 0001), so under it that target has either saved its row,
+                # holds its name in a pending reservation, or has not started.
                 state = hosting.load_host_state()
                 held = _records_held_elsewhere(state, key)
-                cloud = [_kept_shared_row(item) for item in found["_records"]
-                         if _record_identities(item) & held]
+                reserved = _names_reserved_elsewhere(state, key)
+                shared = [item for item in found["_records"]
+                          if _record_identities(item) & held or _reserved_row(item, reserved)]
+                cloud = [_kept_shared_row(item) for item in shared]
                 found["_records"] = [item for item in found["_records"]
-                                     if not (_record_identities(item) & held)]
+                                     if not any(item is kept for kept in shared)]
                 if client is not None:
                     step = ("a Cloudflare request timed out", kept, "provider_timeout")
                     cloud += _remove_cloudflare(found, client)

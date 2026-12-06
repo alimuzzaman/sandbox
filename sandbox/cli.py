@@ -595,6 +595,12 @@ Per-project (each plugin carries its own sandbox.config.json):
                    help="project directory whose registered instance should run wp-cli")
     w.add_argument("--allow-missing", action="store_true",
                    help="for `option get KEY` or explicit `plugin deactivate`, report absent targets without masking them")
+    w.add_argument("--stack", default=None, metavar="SLUG",
+                   help="with --remote: run wp in this hosted stack through `host exec` (one call)")
+    w.add_argument("--service", default=None, metavar="SERVICE",
+                   help="with --stack: the stack's Compose service that has wp (default: wordpress)")
+    w.add_argument("--json", action="store_true",
+                   help="with --stack: print the host exec JSON result")
     wp_options = w.add_mutually_exclusive_group()
     wp_options.add_argument("--async", dest="run_async", action="store_true",
                             help="run as a background job (spec 004) — prints a job id")
@@ -1936,7 +1942,7 @@ Per-project (each plugin carries its own sandbox.config.json):
         args.cmd == "plugin-check" and bool(getattr(args, "archive", None))
     )
     predispatch_skip = covered_creation or archive_plugin_check or (
-        args.cmd == "wp" and bool(getattr(args, "remote", None))
+        args.cmd == "wp" and (bool(getattr(args, "remote", None)) or bool(getattr(args, "stack", None)))
     ) or bool(
         command_spec is not None
         and command_spec.predispatch_policy is not None
@@ -2080,6 +2086,8 @@ Per-project (each plugin carries its own sandbox.config.json):
         PROJECT_ROUTED = PROJECT_ROUTED | {args.cmd}
     if args.cmd in {"wp", "exec"} and getattr(args, "project_dir", None):
         PROJECT_ROUTED = PROJECT_ROUTED | {args.cmd}
+    if args.cmd == "wp" and (getattr(args, "remote", None) or getattr(args, "stack", None)):
+        PROJECT_ROUTED = PROJECT_ROUTED | {"wp"}
 
     # Instance-scoped commands operate on ONE instance and require resolution.
     # Everything else is registry-wide/global (instances, dashboard, web, setup,
@@ -2130,7 +2138,7 @@ Per-project (each plugin carries its own sandbox.config.json):
     durable_exec = args.cmd == "exec" and bool(
         getattr(args, "local", False) or getattr(args, "remote", None) or getattr(args, "detach", False)
     )
-    remote_wp = args.cmd == "wp" and bool(getattr(args, "remote", None))
+    remote_wp = args.cmd == "wp" and (bool(getattr(args, "remote", None)) or bool(getattr(args, "stack", None)))
     # Spec 082: a remote-only controller may have no local instance at all;
     # its doctor reports the mode and the remote targets instead.
     remote_only_doctor = (args.cmd == "doctor"

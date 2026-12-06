@@ -1160,12 +1160,21 @@ class StackCommandTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "stack_apply_in_progress")
 
     def test_failed_submission_keeps_ports(self):
+        # Task 4.3 / Spec 054: a pre-effect admission refusal on a fresh stack
+        # releases its new record and ports so an immediate retry can reuse them;
+        # an ambiguous submission (SUBMISSION_UNKNOWN) still keeps its ports locked.
         failure = host_stack.StackCommandError("stack_submission_failed", "refused")
         with patch.object(host_stack, "_submit", side_effect=failure), \
                 self.assertRaises(host_stack.StackCommandError):
             host_stack._up(self.args("up", confirm=True))
+        self.assertNotIn("r/demo", stack_registry.read()["stacks"])
+
+        unknown = host_stack.StackCommandError(host_stack.SUBMISSION_UNKNOWN, "lost reply")
+        with patch.object(host_stack, "_submit", side_effect=unknown), \
+                self.assertRaises(host_stack.StackCommandError):
+            host_stack._up(self.args("up", confirm=True))
         record = stack_registry.read()["stacks"]["r/demo"]
-        self.assertEqual(record["last_apply"]["status"], "refused")
+        self.assertEqual(record["last_apply"]["status"], "acceptance_unknown")
         self.assertIn("mailpit", record["ports"])
 
     def _accept_job(self, argv, lifecycle):

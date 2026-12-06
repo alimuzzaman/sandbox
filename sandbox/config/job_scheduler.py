@@ -21,6 +21,9 @@ MIN_FREE_DISK_FLOOR_MB = 2048
 # above any host this runs on.
 MAX_FREE_MEMORY_MB = 1024 * 1024
 MAX_FREE_DISK_MB = 64 * 1024 * 1024
+# Reserved short server-exec slots beyond ``max_parallel`` (decision 0002).
+DEFAULT_FAST_LANE_SLOTS = 2
+MAX_FAST_LANE_SLOTS = 4
 
 
 class JobSchedulerConfigError(ValueError):
@@ -36,13 +39,21 @@ class JobSchedulerPolicy:
     max_parallel: int = 2
     min_free_memory_mb: int = MIN_FREE_MEMORY_FLOOR_MB
     min_free_disk_mb: int = MIN_FREE_DISK_FLOOR_MB
+    fast_lane_slots: int = DEFAULT_FAST_LANE_SLOTS
 
     def as_mapping(self) -> dict[str, int]:
-        return asdict(self)
+        # A runtime from before decision 0002 refuses unknown keys, both in its
+        # own config and in a policy payload a newer remote returns. Emit
+        # ``fast_lane_slots`` only when an operator chose a non-default value,
+        # so default policies keep the original three-key shape.
+        mapping = asdict(self)
+        if self.fast_lane_slots == DEFAULT_FAST_LANE_SLOTS:
+            del mapping["fast_lane_slots"]
+        return mapping
 
 
 DEFAULT_POLICY = JobSchedulerPolicy()
-_KEYS = frozenset(DEFAULT_POLICY.as_mapping())
+_KEYS = frozenset(asdict(DEFAULT_POLICY))
 
 
 def _integer(raw: Mapping[str, Any], name: str, low: int, high: int, code: str) -> int:
@@ -71,6 +82,8 @@ def normalize_job_scheduler(raw: Any) -> JobSchedulerPolicy:
                                     MAX_FREE_MEMORY_MB, "job_policy_invalid_floor"),
         min_free_disk_mb=_integer(raw, "min_free_disk_mb", MIN_FREE_DISK_FLOOR_MB,
                                   MAX_FREE_DISK_MB, "job_policy_invalid_floor"),
+        fast_lane_slots=_integer(raw, "fast_lane_slots", 0, MAX_FAST_LANE_SLOTS,
+                                 "job_policy_invalid_fast_lane_slots"),
     )
 
 
@@ -90,7 +103,7 @@ def machine_job_scheduler_provider(result: Mapping) -> JobSchedulerPolicy:
 
 
 __all__ = (
-    "DEFAULT_POLICY", "JobSchedulerConfigError", "JobSchedulerPolicy",
-    "MAX_PARALLEL_LIMIT", "machine_job_scheduler_provider",
+    "DEFAULT_FAST_LANE_SLOTS", "DEFAULT_POLICY", "JobSchedulerConfigError", "JobSchedulerPolicy",
+    "MAX_FAST_LANE_SLOTS", "MAX_PARALLEL_LIMIT", "machine_job_scheduler_provider",
     "normalize_job_scheduler", "raw_job_scheduler",
 )

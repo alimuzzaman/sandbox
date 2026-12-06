@@ -338,20 +338,42 @@ def _remote_wp_contract(payload: dict) -> dict:
         )
     if "allow_missing" in payload and not isinstance(payload.get("allow_missing"), bool):
         raise ValueError("remote WP-CLI allow_missing must be boolean")
+    if "strict_runtime" in payload and not isinstance(payload.get("strict_runtime"), bool):
+        raise ValueError("remote WP-CLI strict_runtime must be boolean")
+    strict = payload.get("strict_runtime") is True
     installed_revision = os.environ.get("SANDBOX_REMOTE_MCP_RUNTIME_REVISION", "")
     installed_marker = os.environ.get("SANDBOX_REMOTE_MCP_MARKER", "")
     try:
         live_revision = _live_runtime_revision()
     except OSError:
         live_revision = ""
+    # The service receipt must always match the live runtime; only the
+    # controller's revision may differ, and only when its declared control
+    # protocol is served here and strict mode was not requested.
     if (not isinstance(expected_revision, str)
             or not _re.fullmatch(r"[0-9a-f]{24}", expected_revision)
             or not _re.fullmatch(r"[0-9a-f]{24}", installed_revision)
             or not _re.fullmatch(r"[0-9a-f]{24}", live_revision)
-            or not hmac.compare_digest(installed_revision, expected_revision)
-            or not hmac.compare_digest(live_revision, expected_revision)):
+            or not hmac.compare_digest(installed_revision, live_revision)):
         return _remote_wp_error("runtime_revision_mismatch",
             "the request, service receipt, and live remote runtime do not match")
+    revision_check = "exact"
+    if not hmac.compare_digest(live_revision, expected_revision):
+        controller_protocol = payload.get("control_protocol")
+        if strict or controller_protocol is None:
+            return _remote_wp_error("runtime_revision_mismatch",
+                "the request, service receipt, and live remote runtime do not match")
+        from sandbox.remote_runtime.protocol import local_protocol, parse_protocol
+        from sandbox.remote_runtime.verdict import compatibility
+        verdict = compatibility(
+            local_revision=expected_revision, installed_revision=live_revision,
+            installed_protocol=local_protocol(), local=parse_protocol(controller_protocol),
+            strict=False,
+        ) if parse_protocol(controller_protocol) is not None else None
+        if verdict is None or not verdict.ok:
+            return _remote_wp_error("runtime_protocol_incompatible",
+                "the controller's control protocol is not served by this remote runtime")
+        revision_check = "protocol"
     if (not isinstance(expected_marker, str)
             or not _re.fullmatch(r"[0-9a-f]{24}", expected_marker)
             or not hmac.compare_digest(installed_marker, expected_marker)):
@@ -396,7 +418,7 @@ def _remote_wp_contract(payload: dict) -> dict:
         command.append("--allow-missing")
     command.extend(["--", *argv])
     try:
-        if not hmac.compare_digest(_live_runtime_revision(), expected_revision):
+        if not hmac.compare_digest(_live_runtime_revision(), live_revision):
             return _remote_wp_error("runtime_revision_mismatch",
                                     "the live remote runtime changed before dispatch")
         _revalidate_deploy_identity(deploy_identity)
@@ -413,7 +435,7 @@ def _remote_wp_contract(payload: dict) -> dict:
     return {
         "ok": True, "wp_cli_schema": 1, "transport": "control", "status": status,
         "ownership": "proven", "runtime_revision": live_revision,
-        "instance": instance, "stdout": stdout, "stderr": stderr,
+        "revision_check": revision_check, "instance": instance, "stdout": stdout, "stderr": stderr,
         "exit_code": exit_code, "retried": False, "workspace_created": False,
         "stdout_truncated": process_result["stdout_truncated"],
         "stderr_truncated": process_result["stderr_truncated"],

@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 import urllib.parse
+import uuid
 from contextlib import contextmanager, nullcontext
 from getpass import getpass
 from pathlib import Path
@@ -46,7 +47,10 @@ from sandbox.hosting.recovery.models import (
     MAX_RECEIPT_BYTES, RecoveryAction, RecoveryRequest, TargetIdentity,
     canonical_digest, validate_edge_intent,
 )
-from sandbox.hosting.recovery.repository import RecoveryRepository
+from sandbox.hosting.recovery.repository import (
+    RESERVATION_FIELD, RecoveryRepository, in_flight_hostname_owner, new_reservation,
+    reservation_view,
+)
 from sandbox.hosting.recovery.service import RecoveryAuthorityError, RecoveryService
 from sandbox.resources.host_memory.remote import RemoteProtocolError
 from sandbox.hosting.server_cli_target import host_target, is_owner_target, can_operate_host, push_host_commits
@@ -7432,6 +7436,59 @@ def _cmd_host_image_verify(args) -> None:
         raise SystemExit(1)
 
 
+def _assert_host_apply_names(state: dict, target_key: str, remote_name: str,
+                             validated: dict, decision: dict) -> None:
+    """Refuse a hostname another target holds, saved or reserved (decision 0001)."""
+    owner = _coverage_owner_conflict(state, target_key, validated, decision)
+    if owner:
+        raise CoverageError(COVERAGE_NAME_INELIGIBLE, f"hostname is already managed by target {owner}")
+    # Spec 071: refuse a hostname another project holds on this remote before
+    # any effect (shared-coverage owners above keep their existing refusal).
+    # Another target's unfinished apply holds its names through its reservation.
+    from sandbox.hosting import hostname_ownership, stack_registry
+    hostnames = [route["hostname"] for route in validated.get("routes") or []]
+    hostname_ownership.assert_available(
+        reservation_view(state, target_key), remote_name, validated["project"], hostnames,
+        stack_registry.records_for_remote(stack_registry.read(), remote_name))
+    in_flight = in_flight_hostname_owner(state, target_key, hostnames)
+    if in_flight:
+        raise hosting.HostingRefusal(
+            "hostname_reserved",
+            f"hostname is reserved by an unfinished apply of target {in_flight}")
+
+
+def _host_apply_release_proof(exc: BaseException, delivery_holder: dict) -> dict | None:
+    """What a failed apply proves about acceptance and effects (spec 054).
+
+    ``refused``: no delivery attempt was admitted (nothing reached the
+    target). ``not_accepted`` with ``effects_started`` False: an attempt
+    exists, holds no reservation and recorded no effect. Anything else, and
+    any interruption, is unknown and keeps the reservation.
+    """
+    if not isinstance(exc, Exception) or not isinstance(delivery_holder, dict):
+        return None
+    if delivery_holder.get("admission_committed"):
+        return {"admission": "accepted", "effects_started": None}
+    attempt = delivery_holder.get("attempt")
+    if attempt is None:
+        return {"admission": "refused", "effects_started": False}
+    operation = getattr(attempt, "operation", None)
+    if (getattr(attempt, "reserved", None) is False and isinstance(operation, dict)
+            and not operation.get("effects")):
+        return {"admission": "not_accepted", "effects_started": False}
+    return {"admission": "acceptance_unknown", "effects_started": None}
+
+
+def _finish_host_apply_reservation(repository, target_key: str, reservation: dict,
+                                   proof: dict | None, lock_wait: float) -> str:
+    """Drop a failed apply's reservation when proof allows; never mask the failure."""
+    try:
+        return repository.finish_reservation(target_key, reservation, succeeded=False,
+                                             proof=proof, timeout_seconds=lock_wait)
+    except Exception:  # noqa: BLE001 -- an unreadable outcome keeps the claim
+        return "kept"
+
+
 def _coverage_owner_conflict(state: dict, target_key: str, validated: dict, decision: dict) -> str | None:
     """Identify an exact record already held by a different target in this zone."""
     if not decision.get("zone"):
@@ -9964,9 +10021,11 @@ def cmd_host(cfg, args) -> None:
     try:
         recovery_repository = RecoveryRepository()
         target_key = hosting.state_key(args.remote, validated)
+        # Decision 0001: the target lock is held for the whole apply, the
+        # global state lock only briefly: Phase A reserves the port and names,
+        # Phase B runs the effects, Phase C commits or drops the reservation.
         with recovery_repository.target_mutation_port(
-                "apply").target_mutation_transaction(target_key), \
-                recovery_repository.state_lock(timeout_seconds=lock_wait):
+                "apply").target_mutation_transaction(target_key):
             with remote.registered_remote_lock(remote.registration_lock_name(args.remote)):
                 # Resolve registration only after target ownership. Supported
                 # re-registration cannot repoint it before durable authority
@@ -9974,22 +10033,15 @@ def cmd_host(cfg, args) -> None:
                 current_entry = host_target(args.remote)
                 if not isinstance(current_entry, dict) and not is_owner_target(current_entry):
                     raise hosting.HostingError("registered remote changed before host apply")
-                state = hosting.load_host_state()
+                # A snapshot for the remote probes below; Phase A repeats every
+                # check under the state lock before anything is claimed.
+                with recovery_repository.state_lock(timeout_seconds=lock_wait):
+                    state = hosting.load_host_state()
                 target_rec = state.get("hosts", {}).get(target_key) or {}
                 from sandbox.hosting.zone_coverage.claims import shared_claims, set_pending
                 claims = shared_claims(target_rec)
                 decision = _coverage_decision(validated, current_entry, target_rec, report=False)
-                owner = _coverage_owner_conflict(state, target_key, validated, decision)
-                if owner:
-                    raise CoverageError(COVERAGE_NAME_INELIGIBLE, f"hostname is already managed by target {owner}")
-                # Spec 071: refuse a hostname another project holds on this
-                # remote before any effect (shared-coverage owners above keep
-                # their existing refusal).
-                from sandbox.hosting import hostname_ownership, stack_registry
-                hostname_ownership.assert_available(
-                    state, args.remote, validated["project"],
-                    [route["hostname"] for route in validated.get("routes") or []],
-                    stack_registry.records_for_remote(stack_registry.read(), args.remote))
+                _assert_host_apply_names(state, target_key, args.remote, validated, decision)
                 if decision.get("mode") == "shared" or decision.get("zone"):
                     validated["dns_coverage"] = decision
 
@@ -9998,40 +10050,62 @@ def cmd_host(cfg, args) -> None:
                     allow_zone_ssl_change=bool(getattr(
                         args, "allow_zone_ssl_change", False)))
                 _host_edge_preflight(validated, current_entry)
-                # Apply and recovery share one owner. Reload after acquisition so
-                # the generation/receipt view cannot be stale at the first effect.
                 current_zone = decision.get("zone") if decision.get("mode") == "shared" else None
                 if current_zone and not any(claim["zone"] == current_zone for claim in claims):
                     claims.append({"mode": "shared", "zone": current_zone})
                 observation = _host_port_observation(
                     current_entry, args.remote, hosting.compose_project_name(validated))
-                allocation_state, reallocation = _port_reallocation(
-                    args, validated, current_entry, state, observation)
-                replay = bool(reallocation and "new_port" in reallocation)
-                runtime = hosting.desired_runtime(
-                    validated, args.remote, allocation_state, observation=observation,
-                    require_observation=True,
-                    same_target_keys=_port_alias_keys(state, target_key,
-                        hosting.compose_project_name(validated), observation["identity"]),
-                    allow_reallocate=bool(reallocation and not replay),
-                    expected_old=reallocation["old_port"] if reallocation and not replay else None)
-                if reallocation:
-                    reallocation["new_port"] = runtime["loopback_port"]
-                    runtime["port_allocation"] = reallocation
-                else:
-                    retained_allocation = ((target_rec.get("hosting_operation") or {}).get("evidence") or {}).get("port_allocation")
-                    if retained_allocation and retained_allocation.get("new_port") == runtime["loopback_port"]:
-                        runtime["port_allocation"] = retained_allocation
-                runtime["port_identity"] = observation["identity"]
-                runtime["port_engine_id"] = observation["engine_id"]
-                runtime["records"] = current_plan["records"]
 
+                # Phase A (reserve): reload, re-check names and allocate the
+                # port against every other target's record and reservation,
+                # then persist this target's pending reservation.
+                with recovery_repository.state_lock(timeout_seconds=lock_wait):
+                    state = hosting.load_host_state()
+                    target_rec = state.get("hosts", {}).get(target_key) or {}
+                    _assert_host_apply_names(state, target_key, args.remote, validated, decision)
+                    allocation_state, reallocation = _port_reallocation(
+                        args, validated, current_entry, state, observation)
+                    replay = bool(reallocation and "new_port" in reallocation)
+                    runtime = hosting.desired_runtime(
+                        validated, args.remote,
+                        reservation_view(allocation_state, target_key),
+                        observation=observation, require_observation=True,
+                        same_target_keys=_port_alias_keys(state, target_key,
+                            hosting.compose_project_name(validated), observation["identity"]),
+                        allow_reallocate=bool(reallocation and not replay),
+                        expected_old=reallocation["old_port"] if reallocation and not replay else None)
+                    if reallocation:
+                        reallocation["new_port"] = runtime["loopback_port"]
+                        runtime["port_allocation"] = reallocation
+                    else:
+                        retained_allocation = ((target_rec.get("hosting_operation") or {}).get("evidence") or {}).get("port_allocation")
+                        if retained_allocation and retained_allocation.get("new_port") == runtime["loopback_port"]:
+                            runtime["port_allocation"] = retained_allocation
+                    runtime["port_identity"] = observation["identity"]
+                    runtime["port_engine_id"] = observation["engine_id"]
+                    runtime["records"] = current_plan["records"]
+                    reservation = new_reservation(
+                        state.get("hosts", {}).get(target_key),
+                        operation_id="apply-" + uuid.uuid4().hex,
+                        loopback_port=runtime.get("loopback_port"),
+                        hostnames=[route["hostname"] for route in validated.get("routes") or []],
+                        machine_identity=(observation.get("identity") or {}).get("target"))
+                    state.setdefault("hosts", {}).setdefault(target_key, {})[
+                        RESERVATION_FIELD] = reservation
+                    recovery_repository._write(state)
+                delivery_holder["reservation"] = reservation
+
+                # Phase B (effects): the state lock is free. Every checkpoint
+                # commits only this target's record, read fresh and checked
+                # against the last commit.
+                scoped_repository = recovery_repository.target_scoped(
+                    target_key, state["hosts"][target_key], timeout_seconds=lock_wait)
                 store_client = ZoneCoverageClient(current_entry) if current_zone else None
                 def prepare_coverage():
                     if claims:
                         set_pending(state.setdefault("hosts", {}).setdefault(target_key, {}), claims)
                         # Persist every claim before a new bind or target effects.
-                        recovery_repository._write(state)
+                        scoped_repository._write(state)
                     if current_zone:
                         targets.bind_pending(
                             store_client, current_zone, target_key,
@@ -10039,71 +10113,88 @@ def cmd_host(cfg, args) -> None:
                             generation=decision.get("generation"),
                         )
 
-                with _hold_controller_awake(), _local_image_apply_lease(
-                        validated, args.remote,
-                        getattr(args, "local_images", None),
-                        entry=current_entry) as active_image_lease:
-                    from sandbox.hosting.panel_records import SummaryRecorder, stack_record_for
-                    summary_recorder = SummaryRecorder(
-                        validated, args.remote, runtime,
-                        run_remote=lambda command: _remote_checked(current_entry, command, timeout=30),
-                        stack_record=stack_record_for(validated, args.remote))
-                    result = summary_recorder.run(lambda: _apply_host(
-                        validated, current_entry, args.remote, runtime, state,
-                        bool(getattr(args, "allow_zone_ssl_change", False)), branch, progress,
-                        recovery_repository=recovery_repository,
-                        purge_edge_cache=bool(getattr(args, "purge_edge_cache", False)),
-                        delivery_holder=delivery_holder,
-                        local_images_digest=getattr(args, "local_images", None),
-                        active_image_lease=active_image_lease,
-                        allow_record_overwrite=bool(getattr(args, "allow_record_overwrite", False)),
-                        before_effects=prepare_coverage,
-                        summary_recorder=summary_recorder,
-                    ))
-                    # The deferred summary write has run; its succeeded commit is now on the host.
-                    _record_target_apply(current_entry, validated, result)
+                try:
+                    with _hold_controller_awake(), _local_image_apply_lease(
+                            validated, args.remote,
+                            getattr(args, "local_images", None),
+                            entry=current_entry) as active_image_lease:
+                        from sandbox.hosting.panel_records import SummaryRecorder, stack_record_for
+                        summary_recorder = SummaryRecorder(
+                            validated, args.remote, runtime,
+                            run_remote=lambda command: _remote_checked(current_entry, command, timeout=30),
+                            stack_record=stack_record_for(validated, args.remote))
+                        result = summary_recorder.run(lambda: _apply_host(
+                            validated, current_entry, args.remote, runtime, state,
+                            bool(getattr(args, "allow_zone_ssl_change", False)), branch, progress,
+                            recovery_repository=scoped_repository,
+                            purge_edge_cache=bool(getattr(args, "purge_edge_cache", False)),
+                            delivery_holder=delivery_holder,
+                            local_images_digest=getattr(args, "local_images", None),
+                            active_image_lease=active_image_lease,
+                            allow_record_overwrite=bool(getattr(args, "allow_record_overwrite", False)),
+                            before_effects=prepare_coverage,
+                            summary_recorder=summary_recorder,
+                        ))
+                        # The deferred summary write has run; its succeeded commit is now on the host.
+                        _record_target_apply(current_entry, validated, result)
 
-                binding_known = True
-                if current_zone:
-                    try:
-                        targets.bind_bound(
-                            store_client,
-                            current_zone,
-                            target_key,
-                            validated["routes"][0]["hostname"],
-                            generation=decision.get("generation"),
-                        )
-                    except Exception:
-                        binding_known = False
-                        result["coverage_binding"] = "unknown"
-                if binding_known and claims:
-                    # The current shared zone stays bound; all other claims are
-                    # independently retryable until their release is persisted.
-                    pending = [claim for claim in claims if claim["zone"] != current_zone]
-                    if pending and result.get("delivery", {}).get("delivery_succeeded") is not True:
-                        # Runtime readiness does not prove delivery when the public
-                        # edge was unobserved. Keep all claims for a later retry.
-                        binding_known = False
-                        result["coverage_binding"] = "unknown"
-                    else:
+                    binding_known = True
+                    if current_zone:
                         try:
-                            set_pending(state["hosts"][target_key], pending)
-                            recovery_repository._write(state)
+                            targets.bind_bound(
+                                store_client,
+                                current_zone,
+                                target_key,
+                                validated["routes"][0]["hostname"],
+                                generation=decision.get("generation"),
+                            )
                         except Exception:
                             binding_known = False
                             result["coverage_binding"] = "unknown"
-                    if binding_known:
-                        for claim in list(pending):
+                    if binding_known and claims:
+                        # The current shared zone stays bound; all other claims are
+                        # independently retryable until their release is persisted.
+                        pending = [claim for claim in claims if claim["zone"] != current_zone]
+                        if pending and result.get("delivery", {}).get("delivery_succeeded") is not True:
+                            # Runtime readiness does not prove delivery when the public
+                            # edge was unobserved. Keep all claims for a later retry.
+                            binding_known = False
+                            result["coverage_binding"] = "unknown"
+                        else:
                             try:
-                                store_client = store_client or ZoneCoverageClient(current_entry)
-                                targets.release(store_client, claim["zone"], target_key)
-                                remaining = [item for item in pending if item["zone"] != claim["zone"]]
-                                set_pending(state["hosts"][target_key], remaining)
-                                recovery_repository._write(state)
-                                pending = remaining
-                            except Exception:
                                 set_pending(state["hosts"][target_key], pending)
+                                scoped_repository._write(state)
+                            except Exception:
+                                binding_known = False
                                 result["coverage_binding"] = "unknown"
+                        if binding_known:
+                            for claim in list(pending):
+                                try:
+                                    store_client = store_client or ZoneCoverageClient(current_entry)
+                                    targets.release(store_client, claim["zone"], target_key)
+                                    remaining = [item for item in pending if item["zone"] != claim["zone"]]
+                                    set_pending(state["hosts"][target_key], remaining)
+                                    scoped_repository._write(state)
+                                    pending = remaining
+                                except Exception:
+                                    set_pending(state["hosts"][target_key], pending)
+                                    result["coverage_binding"] = "unknown"
+                except BaseException as exc:
+                    # Phase C (drop): only authoritative pre-effect proof frees
+                    # the claim; anything else stays fenced for recovery.
+                    _finish_host_apply_reservation(
+                        recovery_repository, target_key, reservation,
+                        _host_apply_release_proof(exc, delivery_holder), lock_wait)
+                    raise
+                # Phase C (commit): the record now holds the port and names.
+                try:
+                    recovery_repository.finish_reservation(
+                        target_key, reservation, succeeded=True, timeout_seconds=lock_wait)
+                except (OSError, ValueError):
+                    # The delivery succeeded; a pending reservation left here
+                    # only holds what the record already holds, and the next
+                    # apply of this target replaces it.
+                    pass
     except RetainedDelivery as exc:
         retained = operation_summary(exc.operation) if exc.operation else None
         payload = {'ok': bool(exc.status == 'existing' and retained and retained['delivery_succeeded']),

@@ -361,7 +361,65 @@ def _cmd_remote_wp(cfg, args, pt: list[str], *, allow_missing: bool) -> None:
         raise SystemExit(max(1, min(exit_code, 255)))
 
 
+_STACK_SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+STACK_WP_DEFAULT_SERVICE = "wordpress"
+
+
+def stack_wp_host_exec_argv(*, remote: str, stack: str, service: str | None,
+                            timeout: int, as_json: bool, wp_args: list[str],
+                            strict: bool = False) -> list[str]:
+    """The ``sb host exec`` argv that runs ``wp WP_ARGS`` in a hosted stack.
+
+    A timeout of at most 95 seconds keeps the server job's deadline (timeout
+    plus kill grace and lease release) within the 120-second reserved
+    ``server-exec`` fast lane of decision 0002.
+    """
+    service = service or STACK_WP_DEFAULT_SERVICE
+    if not _STACK_SLUG.fullmatch(stack):
+        die(f"--stack must be a recorded stack slug, not {stack!r}", code=2)
+    if not _STACK_SLUG.fullmatch(service):
+        die(f"--service must be a Compose service name, not {service!r}", code=2)
+    return ((["--strict-runtime"] if strict else []) + [
+        "host", "exec", "--remote", remote, "--name", stack, "--service", service,
+        "--timeout", str(int(timeout))] + (["--json"] if as_json else [])
+        + ["--", "wp", *wp_args])
+
+
+def _cmd_stack_wp(args, pt: list[str]) -> None:
+    """Hand ``sb wp --remote R --stack S`` to ``sb host exec`` in this process slot."""
+    if getattr(args, "run_async", False):
+        die("wp --stack does not support --async; use a finite --timeout", code=2)
+    if getattr(args, "allow_missing", False):
+        die("wp --stack does not support --allow-missing; no command was executed.", code=2)
+    if getattr(args, "project_dir", None):
+        die("wp --stack targets a hosted stack, not a project; drop --project-dir", code=2)
+    from sandbox.remote_runtime.verdict import strict_requested
+    argv = stack_wp_host_exec_argv(
+        remote=args.remote, stack=args.stack, service=getattr(args, "service", None),
+        timeout=getattr(args, "timeout", None) or 60, as_json=bool(getattr(args, "json", False)),
+        wp_args=pt, strict=strict_requested())
+    entry = Path(__file__).resolve().parents[2] / "sb"
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Replace this process: host exec owns its dispatch, stdin, result and exit code.
+    os.execv(sys.executable, [sys.executable, str(entry), *argv])
+
+
 def cmd_wp(cfg, args) -> None:
+    stack = getattr(args, "stack", None)
+    if stack is not None and not getattr(args, "remote", None):
+        die("--stack requires --remote R; no command was executed.", code=2)
+    if stack is None and (getattr(args, "service", None) is not None or getattr(args, "json", False)):
+        die("--service and --json are only valid with --remote R --stack SLUG", code=2)
+    if stack is not None:
+        pt = list(getattr(args, "passthrough", None) or [])
+        if pt and pt[0] == "--":
+            pt = pt[1:]
+        if not pt:
+            die("usage: ./sb wp --remote R --stack SLUG [--service S] -- <wp-cli args>", code=2)
+        _reject_redundant_wp_token(pt)
+        _cmd_stack_wp(args, pt)
+        return
     if not getattr(args, "remote", None):
         error = preflight_instance_capability(
             cfg, args.resolved_instance, "wordpress.cli",

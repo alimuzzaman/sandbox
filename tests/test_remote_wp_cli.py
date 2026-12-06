@@ -43,6 +43,8 @@ class TestRemoteWpCliTransport(unittest.TestCase):
             argv=["option", "get", "siteurl"], timeout=17,
         )
 
+        from sandbox.remote_runtime.protocol import local_protocol
+
         self.assertEqual(result["stdout"], "https://example.test\n")
         request.assert_called_once_with(
             remote, "/wp-cli", timeout=27,
@@ -55,6 +57,7 @@ class TestRemoteWpCliTransport(unittest.TestCase):
                 "timeout_seconds": 17,
                 "expected_runtime_revision": "a" * 24,
                 "expected_ownership_marker": "b" * 24,
+                "control_protocol": local_protocol().encode(),
             },
         )
 

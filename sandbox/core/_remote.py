@@ -3573,8 +3573,18 @@ def remote_wp_cli(
     argv: list[str],
     timeout: int,
     allow_missing: bool = False,
+    strict_runtime: bool = False,
 ) -> dict:
-    """Run bounded WP-CLI against an existing deploy over authenticated control."""
+    """Run bounded WP-CLI against an existing deploy over authenticated control.
+
+    Unless strict mode is requested (``strict_runtime`` or
+    ``SANDBOX_STRICT_RUNTIME=1``), the request also declares this controller's
+    control protocol, so a migrated runtime on another revision serves it when
+    that protocol is compatible. Older runtimes ignore the extra field and keep
+    requiring the exact revision.
+    """
+    from sandbox.remote_runtime.protocol import local_protocol
+    from sandbox.remote_runtime.verdict import strict_requested
     from sandbox.jobs.models import validate_argv
     from sandbox.services.redaction import require_safe_argv
 
@@ -3611,6 +3621,11 @@ def remote_wp_cli(
         "expected_runtime_revision": revision,
         "expected_ownership_marker": marker,
     }
+    strict = strict_requested(strict_runtime)
+    if strict:
+        payload["strict_runtime"] = True
+    else:
+        payload["control_protocol"] = local_protocol().encode()
     if allow_missing:
         payload["allow_missing"] = True
     try:
@@ -3632,6 +3647,9 @@ def remote_wp_cli(
         code = error.get("code")
         if code == "runtime_revision_mismatch":
             raise RemoteWpRefusalError(code, "remote runtime revision does not match this Sandbox build")
+        if code == "runtime_protocol_incompatible":
+            raise RemoteWpRefusalError(
+                code, "remote runtime does not serve this Sandbox build's control protocol")
         if code == "remote_service_ownership_unknown":
             raise RemoteWpRefusalError(code, "remote service ownership could not be proven")
         if code == "output_too_large":
@@ -3658,7 +3676,12 @@ def remote_wp_cli(
             str(code or "remote_wp_refused"),
             messages.get(code, "remote WP-CLI control request was refused"),
         )
-    if result.get("ownership") != "proven" or result.get("runtime_revision") != revision:
+    attested = result.get("runtime_revision")
+    revision_ok = attested == revision or (
+        not strict and result.get("revision_check") == "protocol"
+        and isinstance(attested, str) and _REMOTE_MCP_REVISION_RE.fullmatch(attested) is not None
+    )
+    if result.get("ownership") != "proven" or not revision_ok:
         raise RemoteWpCompletionUnknown(
             "remote_wp_attestation_unknown",
             "remote WP-CLI response lacks exact ownership and revision evidence; completion is unknown",

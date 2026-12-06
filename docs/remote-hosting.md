@@ -740,9 +740,12 @@ it never prunes unrelated DNS records. Before `apply` contacts the remote, Sandb
 checks the local Git branch and clean-tree policy declared for the target environment.
 `apply` is confirmation-gated: it then transfers the approved checkout, runs
 Compose/init health checks, converges Caddy, and updates only declared DNS records.
-Applies to one host share a host state lock, so an apply for another project
-can be holding it. `apply` waits up to `--lock-wait` seconds (default 600, max
-3600) for that lock before it fails with `operation_busy`. Give the wrapping
+Applies to one host serialize port allocation, hostname ownership, and final
+commit/drop under a brief shared host state lock (reserve-then-release; see
+`docs/decisions/0001-hosting-state-lock-reservation.md`), while long-running
+build, Compose, health, edge, and DNS effects run under the per-target lock.
+`apply` waits up to `--lock-wait` seconds (default 600, max
+3600) for its locks before it fails with `operation_busy`. Give the wrapping
 `job-start --timeout` room for the wait plus the apply itself.
 Storage reclamation on the same host yields to an apply: while the Caddy
 fragment, nginx edge or Docker pool lock is held, every reclaim (`resources
@@ -1676,8 +1679,9 @@ shell may still be working) keeps apply, recovery and a second destroy out; re-r
 with `--clear-fenced` once the earlier run has ended. `host retire-delivery` refuses
 while a destroy owns the target. Certificate cleanup also
 reloads nginx, so a retry after an interrupted route removal cannot leave the old
-route loaded. Before the teardown, destroy waits for the target lock and then the shared
-host state lock, which another stack's apply holds for its whole run. Both waits share one
+route loaded. Before the teardown, destroy waits for the target lock and then takes the
+shared host state lock briefly (another stack's apply only holds the global state lock during
+its brief reserve and commit/drop phases, not across its effects). Both waits share one
 `--lock-wait` budget (default 600 s), a busy lock is named on stderr while it waits, and
 running out fails `host_lock_busy` with nothing removed. Destroy never holds the state lock
 across an SSH call.
@@ -1693,8 +1697,9 @@ Records saved before this check have no snapshot, so destroy still acts on them 
 them first**, and can overwrite or delete a later change; their saved previous value may even be
 Sandbox's own record. The dry run marks these `check it by hand`: check them before confirming.
 
-Destroy makes its Cloudflare calls and removes its state under the state lock that apply and
-edge-continue hold across their own provider writes, with a fresh read of local state. So on one
+Destroy makes its Cloudflare calls and removes its state under the state lock (while
+respecting any hostname reserved by another target's unfinished apply), with a fresh read of
+local state. So on one
 controller, a target that applies onto a record during the teardown keeps it, and destroy reports
 `kept_shared`. The cost: a stalled Cloudflare request holds that lock for as long as it stalls (each socket
 operation has a 30-second timeout, which is not a total deadline), and other targets' short operations

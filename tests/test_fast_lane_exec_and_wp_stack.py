@@ -7,7 +7,8 @@ from unittest import mock
 
 from sandbox.application.job_service import JobService
 from sandbox.config.job_scheduler import (
-    JobSchedulerConfigError, JobSchedulerPolicy, normalize_job_scheduler,
+    FAST_LANE_SLOTS_ENV, JobSchedulerConfigError, JobSchedulerPolicy, fast_lane_slots_from_env,
+    normalize_job_scheduler,
 )
 from sandbox.jobs.models import JobSubmission, Lifecycle, SourceIdentity
 from sandbox.jobs.registry import JobRepository
@@ -63,7 +64,8 @@ class FastLaneTests(unittest.TestCase):
         view = self.scheduler.capacity()
         self.assertEqual((view["in_use"], view["available"], view["max_parallel"]), (1, 0, 1))
         self.assertNotIn("fast_lane_in_use", view)  # capacity keys are a fixed wire shape
-        self.assertEqual(self.scheduler.fast_lane(), {"fast_lane_slots": 2, "fast_lane_in_use": 1})
+        self.assertEqual(self.scheduler.fast_lane(), {
+            "fast_lane_slots": 2, "fast_lane_in_use": 1, "fast_lane_error": None})
         self.assertEqual(self.repo.get(waiting["job_id"])["lifecycle"], "queued")
 
     def test_server_exec_over_120_seconds_gets_no_reserved_slot(self):
@@ -124,6 +126,31 @@ class FastLaneTests(unittest.TestCase):
         with self.assertRaises(WorkspaceBusy):
             self.scheduler.acquire(self.exec_job())
 
+    def test_unpinned_scheduler_reads_the_slot_count_from_the_environment(self):
+        self.scheduler.fast_lane_slots = None
+        self.saturate_with_older_waiter()
+        with mock.patch.dict("os.environ", {FAST_LANE_SLOTS_ENV: "0"}):
+            self.assertEqual(self.scheduler.fast_lane()["fast_lane_slots"], 0)
+            with self.assertRaises(WorkspaceBusy):
+                self.scheduler.acquire(self.exec_job(project="a"))
+        with mock.patch.dict("os.environ", {FAST_LANE_SLOTS_ENV: "1"}):
+            fast = self.exec_job(project="b")
+            self.scheduler.acquire(fast)
+            self.assertTrue(self.scheduler.holds_slot(fast["job_id"]))
+
+    def test_invalid_environment_value_reserves_no_slot_and_says_why(self):
+        self.scheduler.fast_lane_slots = None
+        self.saturate_with_older_waiter()
+        with mock.patch.dict("os.environ", {FAST_LANE_SLOTS_ENV: "9"}):
+            with self.assertRaises(WorkspaceBusy) as caught:
+                self.scheduler.acquire(self.exec_job())
+            self.assertEqual(caught.exception.kind, "order")
+            self.assertEqual(self.scheduler.fast_lane(), {
+                "fast_lane_slots": 0, "fast_lane_in_use": 0,
+                "fast_lane_error": "job_policy_invalid_fast_lane_slots"})
+            # Normal admission and the v28 capacity view are untouched.
+            self.assertIsNone(self.scheduler.capacity()["policy_error"])
+
     def test_nested_job_cannot_borrow_a_reserved_slot(self):
         fast = self.exec_job(deadline=10)
         self.scheduler.acquire(fast)
@@ -139,20 +166,62 @@ class FastLaneTests(unittest.TestCase):
         self.assertFalse(self.scheduler.is_admitted(child["job_id"]))
 
 
-class FastLanePolicyTests(unittest.TestCase):
-    def test_default_policy_keeps_the_three_key_wire_shape(self):
-        self.assertEqual(set(JobSchedulerPolicy().as_mapping()),
-                         {"max_parallel", "min_free_memory_mb", "min_free_disk_mb"})
-        self.assertEqual(normalize_job_scheduler(None).fast_lane_slots, 2)
+V28_POLICY_KEYS = {"max_parallel", "min_free_memory_mb", "min_free_disk_mb"}
+V28_CAPACITY_KEYS = V28_POLICY_KEYS | {"in_use", "available", "queued", "policy_error"}
 
-    def test_fast_lane_slots_is_bounded_and_round_trips(self):
-        policy = normalize_job_scheduler({"fast_lane_slots": 4})
-        self.assertEqual(policy.as_mapping()["fast_lane_slots"], 4)
-        self.assertEqual(normalize_job_scheduler(policy.as_mapping()), policy)
-        for bad in (-1, 5, True, "2"):
+
+class FastLanePolicyTests(unittest.TestCase):
+    """The slot count lives in the environment, never in the v28 policy shape."""
+
+    def test_policy_mapping_always_keeps_the_three_key_v28_shape(self):
+        self.assertEqual(set(JobSchedulerPolicy().as_mapping()), V28_POLICY_KEYS)
+        self.assertEqual(set(normalize_job_scheduler({"max_parallel": 4}).as_mapping()),
+                         V28_POLICY_KEYS)
+        for value in ("0", "4"):
+            with mock.patch.dict("os.environ", {FAST_LANE_SLOTS_ENV: value}):
+                self.assertEqual(set(JobSchedulerPolicy().as_mapping()), V28_POLICY_KEYS)
+
+    def test_policy_block_refuses_fast_lane_slots_like_a_v28_runtime(self):
+        # A v28 runtime refuses the key; so does this one, so nothing ever
+        # writes a block that a rolled-back binary cannot parse.
+        with self.assertRaises(JobSchedulerConfigError) as caught:
+            normalize_job_scheduler({"fast_lane_slots": 2})
+        self.assertEqual(caught.exception.code, "job_policy_unknown_key")
+
+    def test_capacity_view_keeps_the_v28_key_set_for_any_slot_count(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        repo = JobRepository(Path(temp.name) / "jobs.sqlite")
+        self.addCleanup(repo.close)
+        for value in ("0", "4"):
+            with mock.patch.dict("os.environ", {FAST_LANE_SLOTS_ENV: value}):
+                self.assertEqual(set(JobScheduler(repo).capacity()), V28_CAPACITY_KEYS)
+
+    def test_environment_slot_count_is_bounded(self):
+        self.assertEqual(fast_lane_slots_from_env({}), 2)
+        self.assertEqual(fast_lane_slots_from_env({FAST_LANE_SLOTS_ENV: " "}), 2)
+        self.assertEqual(fast_lane_slots_from_env({FAST_LANE_SLOTS_ENV: "0"}), 0)
+        self.assertEqual(fast_lane_slots_from_env({FAST_LANE_SLOTS_ENV: " 4 "}), 4)
+        for bad in ("-1", "5", "two", "1.5", "+1", "\u0663"):
             with self.assertRaises(JobSchedulerConfigError) as caught:
-                normalize_job_scheduler({"fast_lane_slots": bad})
+                fast_lane_slots_from_env({FAST_LANE_SLOTS_ENV: bad})
             self.assertEqual(caught.exception.code, "job_policy_invalid_fast_lane_slots")
+
+    def test_job_policy_command_never_writes_or_returns_fast_lane_slots(self):
+        from sandbox.commands import job_policy
+        written = {}
+        with mock.patch.dict("os.environ", {FAST_LANE_SLOTS_ENV: "4"}), \
+                mock.patch("sandbox.jobs.scheduler.host_scheduler_policy",
+                           side_effect=[JobSchedulerPolicy(), JobSchedulerPolicy(3, 512, 2048)]), \
+                mock.patch("sandbox.jobs.scheduler.check_host_policy_write"), \
+                mock.patch("sandbox.core._config._local_yaml", return_value={}), \
+                mock.patch("sandbox.core._config._write_local_yaml", side_effect=written.update), \
+                mock.patch("sandbox.application.context.durable_job_dependencies",
+                           return_value={"job_service": None}):
+            payload = job_policy._local({"max_parallel": 3}, True)
+        self.assertEqual(payload["status"], "updated")
+        self.assertEqual(set(payload["policy"]), V28_POLICY_KEYS)
+        self.assertEqual(set(written["jobs"]["scheduler"]), V28_POLICY_KEYS)
 
 
 class StackWpTests(unittest.TestCase):

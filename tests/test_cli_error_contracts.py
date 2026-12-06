@@ -384,5 +384,96 @@ class CliVenvBootstrapLockTests(unittest.TestCase):
         self.assertTrue((base / ".cli-venv.lock").is_file())
 
 
+class CliVenvLockFastPathTests(unittest.TestCase):
+    """A converged venv never touches the lock; a root-owned lock is not fatal."""
+
+    def venv(self, *, ready: bool) -> Path:
+        import hashlib
+        base = _tempdir(self)
+        manifest = base / "requirements-cli.txt"
+        manifest.write_text("pyyaml\n", encoding="ascii")
+        python = base / ".cli-venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_text("#!/bin/sh\n")
+        python.chmod(0o755)
+        stamp = hashlib.sha256(manifest.read_bytes()).hexdigest() if ready else "stale"
+        (base / ".cli-venv" / ".requirements-cli.sha256").write_text(stamp + "\n")
+        return base
+
+    def patched(self, base: Path):
+        import sandbox.core._config as config
+        return [patch.object(config, "CLI_VENV", base / ".cli-venv"),
+                patch.object(config, "ROOT", base),
+                patch.object(config, "_is_cli_process", lambda: True)]
+
+    def enter(self, patches):
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def test_converged_venv_never_opens_the_lock_file(self):
+        import sandbox.core._config as config
+        base = self.venv(ready=True)
+        self.enter(self.patched(base))
+        real_open = config.os.open
+
+        def guarded_open(path, *args, **kwargs):
+            if str(path).endswith(".cli-venv.lock"):
+                raise AssertionError("the fast path opened the lock file")
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(config.os, "open", guarded_open), \
+                patch.object(config.os, "execv", side_effect=SystemExit(0)) as execv:
+            with self.assertRaises(SystemExit):
+                config.bootstrap_cli_dependencies()
+        execv.assert_called_once()
+        self.assertFalse((base / ".cli-venv.lock").exists())
+
+    def test_unwritable_lock_falls_back_to_a_read_only_flock(self):
+        import os
+        import sandbox.core._config as config
+        if os.geteuid() == 0:
+            self.skipTest("root can write any lock file")
+        base = self.venv(ready=False)
+        self.enter(self.patched(base))
+        lock = base / ".cli-venv.lock"
+        lock.write_text("")
+        lock.chmod(0o444)  # what a root-owned 0644 file looks like to this user
+        self.addCleanup(lock.chmod, 0o644)
+        entered = []
+        with config._cli_venv_lock(base / ".cli-venv" / "bin" / "python"):
+            entered.append(True)
+        self.assertEqual(entered, [True])
+
+    def test_unopenable_lock_proceeds_only_when_the_venv_is_converged(self):
+        import os
+        import sandbox.core._config as config
+        if os.geteuid() == 0:
+            self.skipTest("root can open any lock file")
+        for ready in (True, False):
+            with self.subTest(ready=ready):
+                base = self.venv(ready=ready)
+                patches = self.patched(base)
+                for item in patches:
+                    item.start()
+                try:
+                    lock = base / ".cli-venv.lock"
+                    lock.write_text("")
+                    lock.chmod(0o000)
+                    cli_py = base / ".cli-venv" / "bin" / "python"
+                    if ready:
+                        with config._cli_venv_lock(cli_py):
+                            pass
+                    else:
+                        with redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit):
+                            with config._cli_venv_lock(cli_py):
+                                self.fail("an unconverged venv must not bootstrap unlocked")
+                        self.assertIn("root-owned", err.getvalue())
+                finally:
+                    (base / ".cli-venv.lock").chmod(0o644)
+                    for item in patches:
+                        item.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

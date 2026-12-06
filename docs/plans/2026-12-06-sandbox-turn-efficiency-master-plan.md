@@ -270,6 +270,11 @@ Phase 4 (Server first -> Client — gated by Task 0.3 telemetry + docs/decisions
   - Parallel 3-way `job-start` test submitting the same commit to 3 distinct workspaces succeeds 3/3 with zero `cannot lock ref` failures.
   - Busy-workspace refusal test verifies exact cause + holder ID + non-transport error code.
 
+### Protocol 28 Rollout Notes
+- **Task 2.2:** the server-side `reason` classes and the client hint rendering ship at protocol 28, but the `reason` key is not serialized on the wire yet. Wire serialization ships in a dedicated protocol 29 release with its own `CONTROL_PROTOCOL_SPOKEN` bump and shape-manifest update.
+- **Task 2.4:** `busy_cause` and `holder_job_id` are additive, optional keys inside the busy refusal's `detail`. Protocol 28 accepts them: an older controller's allowlist drops them and still sees the unchanged `workspace_materialization_busy` code. Registering them in the protocol shape manifest is tracked for protocol 29.
+- Neither item changes a payload shape that `tests/test_remote_runtime_protocol_shapes.py` records, so `CONTROL_PROTOCOL_SPOKEN` stays at 28.
+
 ---
 
 ## 6. Phase 3 — Eliminate Apply/Teardown Global `state.lock` Stalls (Server Migrate · L)

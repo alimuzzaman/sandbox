@@ -31,6 +31,22 @@ LOCK_STDERR = ("remote: error: cannot lock ref 'refs/heads/master': Unable to cr
                " ! [remote rejected] HEAD -> master (failed to update ref)\n")
 
 
+# Git words a permanent branch namespace collision as "cannot lock ref" too.
+COLLISION_STDERR = (
+    "remote: error: cannot lock ref 'refs/heads/topic': 'refs/heads/topic/sub' exists; "
+    "cannot create 'refs/heads/topic'\n"
+    " ! [remote rejected] HEAD -> topic (failed to update ref)\n",
+    "remote: error: cannot lock ref 'refs/heads/topic/sub': 'refs/heads/topic' exists; "
+    "cannot create 'refs/heads/topic/sub'\n",
+    "error: cannot lock ref 'refs/heads/topic': there is a non-empty directory "
+    "'/srv/deploy/refs/heads/topic' blocking reference 'refs/heads/topic'\n",
+    "error: cannot lock ref 'refs/heads/topic/sub': unable to resolve reference "
+    "'refs/heads/topic/sub': Not a directory\n",
+    "error: cannot lock ref 'refs/heads/topic': unable to create directory: Is a directory\n",
+    "error: cannot lock ref 'refs/heads/topic': Directory not empty\n",
+)
+
+
 def _done(stdout="", stderr="", code=0):
     return SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
 
@@ -111,10 +127,40 @@ class PushRefLockTests(unittest.TestCase):
 
         with patch.object(_remote.subprocess, "run", side_effect=fake_run) as run, \
                 patch.object(_remote.time, "sleep"):
-            self.assertEqual(self.push(allow_detached=True), SHA)
+            self.assertEqual(self.push(allow_detached=True, fallback_to_sha_ref=True), SHA)
         specs = [call.args[0][-1] for call in run.call_args_list]
         self.assertEqual(specs[:-1], [f"{SHA}:refs/heads/master"] * _remote._PUSH_REF_LOCK_ATTEMPTS)
         self.assertEqual(specs[-1], f"{SHA}:refs/heads/sandbox-source-{SHA}")
+
+    def test_allow_detached_alone_never_turns_a_branch_push_into_a_sha_ref(self):
+        with patch.object(_remote.subprocess, "run",
+                          return_value=_done(stderr=LOCK_STDERR, code=1)) as run, \
+                patch.object(_remote.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                self.push(allow_detached=True)
+        specs = {call.args[0][-1] for call in run.call_args_list}
+        self.assertEqual(specs, {f"{SHA}:refs/heads/master"})
+        self.assertEqual(run.call_count, _remote._PUSH_REF_LOCK_ATTEMPTS)
+
+    def test_namespace_collision_is_not_contention(self):
+        for stderr in COLLISION_STDERR:
+            with self.subTest(stderr=stderr):
+                self.assertFalse(_remote._is_ref_lock_contention(_done(stderr=stderr, code=1)))
+        self.assertTrue(_remote._is_ref_lock_contention(_done(stderr=LOCK_STDERR, code=1)))
+
+    def test_namespace_collision_fails_at_once_without_retry_or_fallback(self):
+        for stderr in COLLISION_STDERR:
+            with self.subTest(stderr=stderr), \
+                    patch.object(_remote.subprocess, "run",
+                                 return_value=_done(stderr=stderr, code=1)) as run, \
+                    patch.object(_remote.time, "sleep") as sleep:
+                with self.assertRaises(RuntimeError) as raised:
+                    self.push(branch="topic", allow_detached=True, fallback_to_sha_ref=True)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[0][-1], f"{SHA}:refs/heads/topic")
+                sleep.assert_not_called()
+                self.assertNotIsInstance(raised.exception, _remote.RemoteBranchDiverged)
+                self.assertIn("git push to remote failed", str(raised.exception))
 
     def test_persistent_lock_without_detached_permission_fails_bounded(self):
         with patch.object(_remote.subprocess, "run",
@@ -135,6 +181,36 @@ class PushRefLockTests(unittest.TestCase):
                 patch.object(_remote.time, "sleep"):
             self.assertEqual(self.push(branch=None, allow_detached=True), SHA)
         self.assertEqual(run.call_count, 2)
+
+
+class DeploySourceFallbackTests(unittest.TestCase):
+    """``deploy_exact_working_tree`` grants the SHA-ref fallback only with ``diverged_fallback``."""
+
+    def _deploy(self, **kwargs):
+        calls = []
+
+        def fake_push(*args, **options):
+            calls.append((args, options))
+            raise RuntimeError("stop after the push")
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(_remote, "resolve_source_ref", return_value=SHA), \
+                patch.object(_remote, "snapshot_dirty_overlay", return_value={}), \
+                patch.object(_remote, "remote_network_capacity_admission",
+                             return_value={"ok": True}), \
+                patch.object(_remote, "ensure_deploy_repo", return_value="/srv/deploy"), \
+                patch.object(_remote, "push_commits", side_effect=fake_push):
+            with self.assertRaisesRegex(RuntimeError, "stop after the push"):
+                _remote.deploy_exact_working_tree({}, root, source_ref="HEAD", **kwargs)
+        return calls[0][1]
+
+    def test_default_deploy_keeps_the_strict_branch_push(self):
+        options = self._deploy()
+        self.assertIs(options["fallback_to_sha_ref"], False)
+
+    def test_job_deploy_opts_into_the_sha_ref_fallback(self):
+        options = self._deploy(diverged_fallback=True)
+        self.assertIs(options["fallback_to_sha_ref"], True)
 
 
 class CheckoutBusyCauseTests(unittest.TestCase):

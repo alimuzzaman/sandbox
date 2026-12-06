@@ -5,7 +5,10 @@ Fixtures are synthetic. Assertions report case names, never fixture values.
 
 from __future__ import annotations
 
+import base64
 import json
+import random
+import time
 import unittest
 from unittest import mock
 
@@ -184,6 +187,104 @@ class CredentialsAcrossFlushBoundaries(unittest.TestCase):
                 self.assertFalse(_leaks(rendered, PEM_BODY))
 
 
+class ControlBytesCannotHideAPendingCredential(unittest.TestCase):
+    """``redact_text`` strips control bytes first; pending checks must too."""
+
+    def test_obfuscated_pem_header_split_before_private_key_never_leaks(self):
+        for control in ("\x00", "\x7f", "\x1b", "\x08\x01"):
+            pem = PEM.replace("BEGIN", "BE" + control + "GIN", 1)
+            source = ("log start\n" + pem + "\nlog end\n").encode()
+            header = source.index(b"PRIVATE KEY")
+            for cut in range(len(b"log start\n"), header + 2):
+                with self.subTest(control=repr(control), cut=cut):
+                    rendered = _stream(source, (cut,))
+                    self.assertFalse(_leaks(rendered, PEM_BODY))
+                    self.assertEqual(rendered.decode(), redact_text(source.decode()))
+            for size in (1, 3, 7, 13):
+                with self.subTest(control=repr(control), size=size):
+                    self.assertFalse(_leaks(_chunked(source, size), PEM_BODY))
+
+    def test_obfuscated_overlong_pem_block_discards_to_its_end_line(self):
+        source = ("-----BEGIN PRI\x00VATE KEY-----\n" + (PEM_BODY[0] + "\n") * 3000
+                  + "-----END PRIVATE KEY-----\nvisible after\n").encode()
+        for size in (4_096, 65_537):
+            with self.subTest(size=size):
+                rendered = _chunked(source, size)
+                self.assertFalse(_leaks(rendered, PEM_BODY))
+                self.assertEqual(rendered, REDACTION_FAILED.encode() + b"\nvisible after\n")
+
+    def test_obfuscated_assignment_name_split_before_its_value_never_leaks(self):
+        for control in ("\x00", "\x7f"):
+            source = f"log\npass{control}word = {PASSWORD}\nend\n".encode()
+            start = source.index(PASSWORD.encode())
+            for cut in range(4, start + 2):
+                with self.subTest(control=repr(control), cut=cut):
+                    rendered = _stream(source, (cut,))
+                    self.assertNotIn(PASSWORD.encode(), rendered)
+                    self.assertEqual(rendered.decode(), redact_text(source.decode()))
+
+    def test_exact_value_split_by_a_control_byte_is_not_cut_apart(self):
+        secret = "two part"
+        source = b"log two\x00 part"
+        expected = redact_text(source.decode(), exact_values=[secret]).encode()
+        self.assertEqual(expected, b"log [REDACTED]")
+        for cuts in ((), (8,), (9,)):
+            with self.subTest(cuts=cuts):
+                self.assertEqual(_stream(source, cuts, secrets=[secret]), expected)
+
+
+_BASE64URL = base64.urlsafe_b64encode(random.Random(0).randbytes(96 * 1024)).decode()
+
+
+class LongNameRunsStayLinear(unittest.TestCase):
+    """Long name-character runs once backtracked quadratically."""
+
+    CASES = {
+        "base64url_128k": _BASE64URL,
+        "a_a_32k": "a_" * (16 * 1024),
+        "token_run_32k": "token" * 6554,
+        "keyword_words": "secret_value " * 2600,
+        "base64url_lines": "\n".join(_BASE64URL[index:index + 76]
+                                     for index in range(0, len(_BASE64URL), 76)),
+    }
+
+    def _timed(self, function, *args):
+        started = time.perf_counter()
+        result = function(*args)
+        return result, time.perf_counter() - started
+
+    def test_long_runs_redact_in_well_under_a_second(self):
+        self.assertEqual(len(self.CASES["base64url_128k"]), 128 * 1024)
+        self.assertEqual(len(self.CASES["a_a_32k"]), 32 * 1024)
+        for name, text in self.CASES.items():
+            with self.subTest(case=name):
+                one_shot, elapsed = self._timed(redact_text, text)
+                self.assertLess(elapsed, 1.0)
+                streamed, elapsed = self._timed(_chunked, text.encode(), 4_096)
+                self.assertLess(elapsed, 1.0)
+                _, elapsed = self._timed(argv_contains_credentials, ["tool", text])
+                self.assertLess(elapsed, 1.0)
+                if len(text.split()[0]) > MAX:
+                    # One token past the withheld limit fails closed.
+                    self.assertEqual(streamed, REDACTION_FAILED.encode())
+                else:
+                    self.assertEqual(streamed.decode(), one_shot)
+
+    def test_credentials_around_long_runs_are_still_redacted(self):
+        for name, run in self.CASES.items():
+            text = (f"PASSWORD={PASSWORD} " + run + f" api_key=\"{PASSWORD}\"\n"
+                    + run[:4_000] + f"x_token: {PASSWORD}\n")
+            with self.subTest(case=name):
+                rendered, elapsed = self._timed(_chunked, text.encode(), 4_096)
+                self.assertLess(elapsed, 1.0)
+                self.assertNotIn(PASSWORD.encode(), rendered)
+                one_shot, elapsed = self._timed(redact_text, text)
+                self.assertLess(elapsed, 1.0)
+                self.assertNotIn(PASSWORD, one_shot)
+                if len(max(text.split(), key=len)) <= MAX:
+                    self.assertEqual(rendered.decode(), one_shot)
+
+
 class LongNonSecretLinesPassThrough(unittest.TestCase):
     def test_minified_vitest_json_summary_is_intact(self):
         report = {
@@ -250,6 +351,41 @@ class GenuineFailuresStayFailClosed(unittest.TestCase):
             with self.subTest(size=size):
                 rendered = _chunked(source, size)
                 self.assertEqual(rendered, REDACTION_FAILED.encode() + b"\nvisible after\n")
+
+    def test_overlong_quoted_value_is_discarded_through_its_closing_quote(self):
+        # The quoted value outgrows the withheld limit and holds whitespace.
+        # Discarding must not resume at that whitespace: everything up to the
+        # closing quote is still the secret.
+        marker = "quoted-tail-marker"
+        for quote in ('"', "'"):
+            # Plain whitespace, an escaped quote, and an escaped backslash
+            # followed by whitespace, each before the marker.
+            for inside in (f" {marker} more", f"\\{quote} {marker}", f"\\\\ {marker} x"):
+                source = (f"password={quote}" + "x" * (2 * MAX) + " " + PASSWORD + inside
+                          + f"{quote} after\nvisible\n").encode()
+                for size in (997, 4_096, 10_000, MAX, MAX + 1, 2 * MAX + 7):
+                    with self.subTest(quote=quote, inside=len(inside), size=size):
+                        rendered = _chunked(source, size)
+                        self.assertNotIn(marker.encode(), rendered)
+                        self.assertNotIn(PASSWORD.encode(), rendered)
+                        self.assertEqual(rendered, REDACTION_FAILED.encode()
+                                         + b" after\nvisible\n")
+        # An escaping backslash that arrives at the very end of a chunk.
+        source = ('password="' + "x" * (2 * MAX) + '\\" ' + marker + '" after\n').encode()
+        backslash = source.index(b"\\")
+        for cuts in ((MAX + 20, backslash + 1), (MAX + 20, backslash, backslash + 1)):
+            with self.subTest(cuts=cuts):
+                rendered = _stream(source, cuts)
+                self.assertEqual(rendered, REDACTION_FAILED.encode() + b" after\n")
+
+    def test_overlong_quoted_value_discard_stops_at_a_line_break(self):
+        marker = "after-the-line"
+        source = ('token="' + "x" * (2 * MAX) + " hidden\n" + marker + "\n").encode()
+        for size in (4_096, MAX + 1):
+            with self.subTest(size=size):
+                rendered = _chunked(source, size)
+                self.assertEqual(rendered, REDACTION_FAILED.encode() + marker.encode() + b"\n")
+                self.assertNotIn(b"hidden", rendered)
 
     def test_internal_redaction_error_emits_marker(self):
         with mock.patch.object(redaction, "_redact_text_impl", side_effect=RuntimeError("boom")):

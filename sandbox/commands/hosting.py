@@ -4676,7 +4676,10 @@ def _wildcard_preflight(entry: dict, validated: dict, state_entry, client) -> di
                                    "needs the nginx front door")
     try:
         zone_row = client.zone(zone)
-    except cloudflare.CloudflareError:
+    except cloudflare.CloudflareError as exc:
+        if getattr(exc, "code", None) != "zone_not_found":
+            # A transport, auth or rate-limit failure says nothing about the zone.
+            raise
         raise hosting.HostingError(
             f"cloudflare.dns: wildcard: {zone} is not a Cloudflare zone this token can "
             "manage; every host name must sit directly under the zone") from None
@@ -6703,6 +6706,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             progress(safe)
     changes: list[dict] = []
     ssl_previous: dict[str, str | None] = {}
+    ssl_zone_names: dict[str, str | None] = {}
     edge_cache_receipt = None
     # Set once this apply's own route is live, so a private rollback can keep it.
     edge_live = {"new": False}
@@ -6730,12 +6734,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                 client.restore_record(change["zone_id"], change["previous"], change["created_id"])
             except Exception as exc:
                 failures.append(f"DNS restore for {change['zone_id']}: {exc}")
-        for zone_id, mode in ssl_previous.items():
-            try:
-                if mode and mode != "strict":
-                    client.ssl_mode(zone_id, mode)
-            except Exception as exc:
-                failures.append(f"SSL mode restore for {zone_id}: {exc}")
+        failures.extend(_restore_zone_ssl_modes(
+            client, recovery_repository, key, ssl_previous, ssl_zone_names, stream_progress))
         # A serving side is the healthy new revision: keep the route on it.
         baseline = (side_load.route if side_load is not None and side_load.serving
                     else previous_caddy)
@@ -6924,12 +6924,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                 zone = _zone_for_hostname(zone_lookup, hostname)
                 zones[hostname] = zone
             if proxied:
-                current = client.current_ssl_mode(zone["id"])
-                if current != "strict":
-                    if not allow_zone_ssl_change:
-                        raise RuntimeError(f"zone {zone['name']} is {current or 'unset'}; pass --allow-zone-ssl-change")
-                    ssl_previous[zone["id"]] = current
-                    client.ssl_mode(zone["id"], "strict")
+                _ensure_zone_strict(client, recovery_repository, zone, allow_zone_ssl_change,
+                                    ssl_previous, ssl_zone_names)
             kind = "AAAA" if ":" in wanted["address"] else "A"
             all_records = client.records(zone["id"], hostname)
             _refuse_proxied_now(validated, hostname, all_records)
@@ -7457,6 +7453,22 @@ def _assert_host_apply_names(state: dict, target_key: str, remote_name: str,
             f"hostname is reserved by an unfinished apply of target {in_flight}")
 
 
+def _apply_reservation_view(record) -> dict | None:
+    """A pending apply reservation as ``host status`` shows it (decision 0001)."""
+    from sandbox.hosting.recovery.repository import pending_reservation, superseded_reservations
+    reservation = pending_reservation(record)
+    if reservation is None:
+        return None
+    chain = superseded_reservations(reservation)
+    ports = sorted({item.get("loopback_port") for item in [reservation, *chain]
+                    if type(item.get("loopback_port")) is int})
+    return {"state": reservation.get("state"), "operation_id": reservation.get("operation_id"),
+            "loopback_port": reservation.get("loopback_port"),
+            "hostnames": list(reservation.get("hostnames") or []),
+            "reserved_at": reservation.get("reserved_at"),
+            "superseded": len(chain), "held_ports": ports}
+
+
 def _host_apply_release_proof(exc: BaseException, delivery_holder: dict) -> dict | None:
     """What a failed apply proves about acceptance and effects (spec 054).
 
@@ -7477,6 +7489,72 @@ def _host_apply_release_proof(exc: BaseException, delivery_holder: dict) -> dict
             and not operation.get("effects")):
         return {"admission": "not_accepted", "effects_started": False}
     return {"admission": "acceptance_unknown", "effects_started": None}
+
+
+_ZONE_SSL_LOCK_WAIT_SECONDS = 120
+
+
+def _zone_ssl_guard(repository, zone_id: str):
+    """The per-zone SSL mode lock (decision 0001); taken outside ``state.lock``."""
+    lock = getattr(repository, "zone_ssl_lock", None)
+    if lock is None:
+        raise hosting.HostingError("zone SSL lock is unavailable")
+    return lock(zone_id, timeout_seconds=_ZONE_SSL_LOCK_WAIT_SECONDS)
+
+
+def _ensure_zone_strict(client, repository, zone: dict, allow_change: bool,
+                        ssl_previous: dict, ssl_zone_names: dict) -> None:
+    """Switch a proxied target's zone to ``strict`` under its zone SSL lock.
+
+    The zone's SSL mode is shared by every target in it, so the read, the
+    decision and the change run under one lock; ``ssl_previous`` records what
+    this apply changed for its rollback.
+    """
+    with _zone_ssl_guard(repository, zone["id"]):
+        current = client.current_ssl_mode(zone["id"])
+        if current != "strict":
+            if not allow_change:
+                raise RuntimeError(f"zone {zone['name']} is {current or 'unset'}; pass --allow-zone-ssl-change")
+            ssl_previous[zone["id"]] = current
+            ssl_zone_names[zone["id"]] = zone.get("name")
+            client.ssl_mode(zone["id"], "strict")
+
+
+def _restore_zone_ssl_modes(client, repository, target_key: str, ssl_previous: dict,
+                            ssl_zone_names: dict, progress=None) -> list[str]:
+    """Put back the SSL modes this apply changed, unless another target needs strict.
+
+    Under the zone SSL lock, another target with a saved or reserved name in
+    the zone (it may have seen the zone strict and skipped the switch) keeps
+    the zone strict. Returns failure messages; never raises.
+    """
+    failures = []
+    for zone_id, mode in ssl_previous.items():
+        try:
+            if not mode or mode == "strict":
+                continue
+            with _zone_ssl_guard(repository, zone_id):
+                holders = _zone_strict_holders(repository, ssl_zone_names.get(zone_id), target_key)
+                if holders:
+                    if progress is not None:
+                        progress(f"rollback kept zone {ssl_zone_names.get(zone_id) or zone_id} "
+                                 f"strict: {len(holders)} other target(s) use it")
+                    continue
+                client.ssl_mode(zone_id, mode)
+        except Exception as exc:
+            failures.append(f"SSL mode restore for {zone_id}: {exc}")
+    return failures
+
+
+def _zone_strict_holders(repository, zone_name: str | None, target_key: str) -> list[str]:
+    """Other targets that need the zone strict; unreadable state counts as one."""
+    try:
+        holders = repository.zone_strict_dependents(zone_name, target_key)
+    except Exception:  # noqa: BLE001 -- unknown keeps the zone strict
+        return ["<unreadable state>"]
+    if not isinstance(holders, (list, tuple)):
+        return ["<unreadable state>"]
+    return list(holders)
 
 
 def _finish_host_apply_reservation(repository, target_key: str, reservation: dict,
@@ -9855,6 +9933,10 @@ def cmd_host(cfg, args) -> None:
         return
     if args.action == "status":
         result = _host_runtime_status(validated, entry, args.remote, state)
+        pending = _apply_reservation_view(
+            (state.get("hosts") or {}).get(hosting.state_key(args.remote, validated)))
+        if pending is not None:
+            result["apply_reservation"] = pending
         if args.json:
             print(json.dumps({"ok": True, **result}, sort_keys=True))
         else:
@@ -9883,6 +9965,9 @@ def cmd_host(cfg, args) -> None:
                 print(f"  edge cache purge: {cache.get('status', 'unknown')}")
             if result.get("latest_recovery"):
                 print(f"  latest recovery: {result['latest_recovery']['result_class']}")
+            if pending is not None:
+                print(f"  apply reservation: {pending['state']} ({pending['operation_id']}, "
+                      f"port {pending['loopback_port']}, {pending['superseded']} unresolved predecessor(s))")
             for service in result["services"]:
                 print(f"  {service['service']}: {service['state']} ({service['health']})")
             if result["health"].get("reason"):
@@ -10024,6 +10109,9 @@ def cmd_host(cfg, args) -> None:
         # Decision 0001: the target lock is held for the whole apply, the
         # global state lock only briefly: Phase A reserves the port and names,
         # Phase B runs the effects, Phase C commits or drops the reservation.
+        # Lock order everywhere: target lock, registration lock, broker lock,
+        # zone SSL lock, then state.lock innermost and never held while
+        # taking any of the others.
         with recovery_repository.target_mutation_port(
                 "apply").target_mutation_transaction(target_key):
             with remote.registered_remote_lock(remote.registration_lock_name(args.remote)):

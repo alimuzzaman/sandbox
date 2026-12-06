@@ -402,7 +402,10 @@ def _submit(argv: list[str], *, environment: dict | None = None) -> str:
         # job-start --json refuses with {"status": "refused"} and no job id (a
         # workspace ownership refusal). The server-cli ancestor refusal asks
         # for a receipt lookup instead; _refuse_if_active settles that one.
+        # Only a consistent refusal counts: "refused" next to anything but
+        # ok: false is contradictory, so its acceptance stays unknown.
         if (isinstance(payload, dict) and payload.get("status") == "refused"
+                and payload.get("ok") is False
                 and payload.get("job_id") is None
                 and payload.get("acceptance") in {None, "not_accepted"}):
             raise StackCommandError(SUBMISSION_FAILED, "job-start explicitly refused before acceptance"
@@ -440,17 +443,23 @@ def _entry(remote_name: str | None) -> dict:
 
 
 def _reserved_loopback_ports(state: dict, remote_name: str) -> set[int]:
-    """Saved target ports on this remote, plus ports an unfinished apply reserved."""
-    from sandbox.hosting.recovery.repository import pending_reservation
+    """Saved target ports, plus ports an unfinished apply reserved (decision 0001).
+
+    Loopback ports are a per physical machine namespace and two remote names
+    can point at one machine, so this reads every remote's targets, as
+    ``host apply``'s allocator does without proof that a host is distinct.
+    ``remote_name`` is kept for callers; it no longer narrows the read.
+    """
+    from sandbox.hosting.recovery.repository import held_reservations
     ports = set()
-    for key, record in (state.get("hosts") or {}).items():
-        if not (isinstance(key, str) and key.startswith(f"{remote_name}/") and isinstance(record, dict)):
+    for _key, record in (state.get("hosts") or {}).items():
+        if not isinstance(record, dict):
             continue
-        if isinstance(record.get("loopback_port"), int):
+        if type(record.get("loopback_port")) is int:
             ports.add(record["loopback_port"])
-        reservation = pending_reservation(record)
-        if reservation is not None and isinstance(reservation.get("loopback_port"), int):
-            ports.add(reservation["loopback_port"])
+        for reservation in held_reservations(record):
+            if type(reservation.get("loopback_port")) is int:
+                ports.add(reservation["loopback_port"])
     return ports
 
 
@@ -815,7 +824,21 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
         others = [item for item in stack_registry.records_for_remote(data, remote_name)
                   if item.get("slug") != slug]
         others += _remote_holdings(remote_records, remote_name)
-        hostname_ownership.assert_available(state, remote_name, project, hostnames, others)
+        # Decision 0001: another target's unfinished apply holds its names
+        # through its reservation, exactly as `host apply` checks them.
+        from sandbox.hosting.recovery.repository import in_flight_hostname_owner, reservation_view
+        own_key = hosting.state_key(remote_name, {"project": project, "environment": environment})
+        view = reservation_view(state, own_key)
+
+        def available(names: list[str]) -> None:
+            hostname_ownership.assert_available(view, remote_name, project, names, others)
+            in_flight = in_flight_hostname_owner(state, own_key, names)
+            if in_flight:
+                raise hosting.HostingRefusal(
+                    "hostname_reserved",
+                    f"hostname is reserved by an unfinished apply of target {in_flight}")
+
+        available(hostnames)
         mail = (validated.get("stack") or {}).get("mail_hostname")
         if mail:
             # The inbox name gets an exact tailnet DNS record: on a route's
@@ -823,7 +846,7 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
             if mail in hostnames:
                 raise StackCommandError(stack_template.TEMPLATE_INVALID,
                                         f"stack.mail_hostname {mail} is also a route of this stack")
-            hostname_ownership.assert_available(state, remote_name, project, [mail], others)
+            available([mail])
         return hostnames
 
     def lifetime_request(previous: dict | None, ports: dict, hostnames: list[str]) -> dict:
@@ -901,6 +924,8 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
         # The remote claim is the last refusal and the first remote change.
         clock.lap("claim")
         claim_request = lifetime_request(previous, ports, hostnames)
+        restore_request = _restore_claim_request(
+            claim_request, _remote_stack(listing, slug), previous)
         claimed = store.call("claim", **claim_request)
         stored = claimed["record"]
         clock.lap("worktree")
@@ -981,7 +1006,7 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
                     registry, store, claimed, compose_project, record=record,
                     previous=previous, worktree=worktree, checkout=checkout,
                     manifest_path=manifest_path, previous_text=previous_text,
-                    error=exc.detail[:500]):
+                    error=exc.detail[:500], restore_request=restore_request):
                 raise
             record["last_apply"].update({"status": "acceptance_unknown" if exc.code == SUBMISSION_UNKNOWN
                 else "refused", "error": exc.detail[:500]})
@@ -1081,17 +1106,28 @@ def _site_fields(validated: dict, remote_name: str, slug: str) -> dict:
 def _release_refused_submission(registry, store, claimed: dict, compose_project: str, *,
                                 record: dict, previous: dict | None, worktree: Path,
                                 checkout: Path, manifest_path: Path,
-                                previous_text: str | None, error: str) -> bool:
+                                previous_text: str | None, error: str,
+                                restore_request: dict | None = None) -> bool:
     """Undo exactly what this run claimed after job-start refused it before acceptance.
 
-    The new worktree and manifest go and a brand-new remote claim is released.
-    A first apply leaves no record. A re-apply keeps its record (status
-    ``refused``) with the ports, hostnames and worktrees it held before, so
-    only claims this run added are freed. When the local cleanup cannot
-    finish, nothing is released and the caller keeps the record as before.
-    Returns whether the claims were released.
+    The remote owner-store claim goes first: a brand-new claim is released,
+    a re-apply's claim is put back to the ports, hostnames and ref it held
+    before (``restore_request``). Only then do the new worktree and manifest
+    go: a first apply leaves no record, a re-apply keeps its record (status
+    ``refused``) with what it held before. When the remote rollback fails,
+    nothing local is removed: the record keeps this run's ports, hostnames
+    and worktree with ``claim_rollback: failed``, matching the remote claim,
+    and the caller saves it as refused. Returns whether everything was undone.
     """
     earlier = list((previous or {}).get("worktrees") or [])
+    if not _rollback_remote_claim(store, claimed, compose_project, restore_request):
+        record["last_apply"]["claim_rollback"] = "failed"
+        return False
+    if previous is not None:
+        # The remote claim holds the earlier ports and names again.
+        record["ports"] = dict(previous.get("ports") or {})
+        record["hostnames"] = list(previous.get("hostnames") or [])
+    record["last_apply"]["claim_rollback"] = "released" if claimed.get("new") else "restored"
     try:
         if str(worktree) not in earlier:
             _remove_worktree(str(checkout), str(worktree))
@@ -1100,16 +1136,56 @@ def _release_refused_submission(registry, store, claimed: dict, compose_project:
         else:
             manifest_path.write_text(previous_text)
     except (OSError, RuntimeError, subprocess.SubprocessError):
+        # The remote side is settled; the leftover worktree stays recorded.
         return False
     if previous is None:
         registry.delete(record["remote"], record["slug"])
     else:
-        record["ports"] = dict(previous.get("ports") or {})
-        record["hostnames"] = list(previous.get("hostnames") or [])
         record["worktrees"] = earlier
         record["last_apply"].update({"status": "refused", "error": error})
         registry.put(record)
-    _release_fresh_claim(store, claimed, compose_project)
+    return True
+
+
+def _restore_claim_request(claim_request: dict, prior_remote: dict | None,
+                           previous: dict | None) -> dict | None:
+    """The claim that puts a re-apply's remote record back as it was, or None.
+
+    Built from the remote record read before this run's claim (same copy),
+    else from this controller's earlier record. A first apply has nothing to
+    restore; its fresh claim is released instead.
+    """
+    if previous is None and prior_remote is None:
+        return None
+    draft = json.loads(json.dumps(claim_request["record"]))
+    if isinstance(prior_remote, dict) and prior_remote.get("copy_id") == draft.get("copy_id"):
+        for field in ("ref", "ref_branch", "commit"):
+            if prior_remote.get(field) is not None:
+                draft[field] = prior_remote[field]
+        draft["ports"] = dict(prior_remote.get("ports") or {})
+        draft["hostnames"] = sorted(prior_remote.get("hostnames") or [])
+    elif previous is not None:
+        draft["ports"] = dict(previous.get("ports") or {})
+        draft["hostnames"] = sorted(previous.get("hostnames") or [])
+    else:
+        return None
+    return {"record": draft, "explicit_copy": claim_request.get("explicit_copy"),
+            "legacy": claim_request.get("legacy"), "lifetime_explicit": False, "new_ttl": False}
+
+
+def _rollback_remote_claim(store, claimed: dict, compose_project: str,
+                           restore_request: dict | None) -> bool:
+    """Release a fresh claim or restore a re-apply's; False when that is not proven."""
+    try:
+        if claimed.get("new"):
+            store.call("release", compose_project=compose_project,
+                       copy_id=(claimed.get("record") or {}).get("copy_id"))
+        elif restore_request is not None:
+            store.call("claim", **restore_request)
+        else:
+            return False
+    except (hosting.HostingError, RuntimeError, OSError, subprocess.SubprocessError):
+        return False
     return True
 
 
@@ -1269,6 +1345,17 @@ def _list(args) -> dict:
     return payload
 
 
+def _joined_remote(name: str, entry) -> bool:
+    """Whether ``name`` is a joined registration (the server records its applies)."""
+    registered = entry if isinstance(entry, dict) else None
+    if registered is None:
+        try:
+            registered = remote.get_remote(name)
+        except Exception:  # noqa: BLE001 -- provenance only; never fails the list
+            return False
+    return isinstance(registered, dict) and registered.get("joined") is True
+
+
 def _list_unfiltered(args) -> tuple[dict, dict]:
     entry_name = getattr(args, "remote", None)
     if not entry_name:
@@ -1278,6 +1365,7 @@ def _list_unfiltered(args) -> tuple[dict, dict]:
     local = {(record.get("project"), record.get("environment")): record
              for record in stack_registry.records_for_remote(data, entry_name)}
     payload: dict = {"ok": True, "action": "stack-list", "remote": entry_name}
+    joined = _joined_remote(entry_name, entry)
     try:
         listing = _store(entry, None).list()
     except lifetime_client.LifetimeRefusal as exc:
@@ -1289,7 +1377,13 @@ def _list_unfiltered(args) -> tuple[dict, dict]:
         key = (item.get("project"), item.get("environment"))
         if item.get("kind") == "stack":
             seen.add(key)
-            stacks.append(_list_row(local.get(key), item, "present"))
+            row = _list_row(local.get(key), item, "present")
+            if joined and not row["mine"]:
+                # The server records a joined remote's applies; this direct store
+                # read has only the claim, so `commit` is the claim-time commit.
+                row["commit_source"] = "claim"
+                row["last_apply_source"] = "unavailable_joined"
+            stacks.append(row)
         else:
             targets.append({key: item.get(key) for key in RECORD_FIELDS})
     invalid = {row.get("compose_project") for row in (listing or {}).get("invalid") or []}

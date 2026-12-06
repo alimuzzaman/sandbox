@@ -237,11 +237,9 @@ be separately reviewed against its source of work and reconciled only with the
 required explicit confirmation. Spark remains orchestration only; Luna remains
 read-only.
 
-For the Lenzora TODO worker only, reconciliation makes Sandbox's committed
-Spec-Kit templates, scripts, and Codex skill workflows available in the isolated
-worktree when Lenzora's legacy `.Codex` command bundle is absent. These local
-tooling files are excluded from Git status and never alter Lenzora's tracked
-source merely to bootstrap the workflow.
+Spec Kit is retired, so reconciliation no longer bootstraps Spec Kit templates
+or scripts into the Lenzora worktree. Significant design changes are recorded as
+decision records instead; see [`docs/decisions/README.md`](decisions/README.md).
 
 ## Authorization requests
 
@@ -599,7 +597,7 @@ Inspect an interactive review session without revealing its prompt or arguments:
 
 Hermes keeps its own bundled skills. Register the committed Sandbox skill directory
 as an external source instead of copying or replacing those upstream skills. This makes
-the safe operational, WordPress, and Spec-Kit workflows discoverable in new Hermes
+the safe operational and WordPress workflows discoverable in new Hermes
 sessions; it does not install third-party plugins:
 
 ```bash

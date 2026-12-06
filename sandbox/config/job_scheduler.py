@@ -9,6 +9,7 @@ validated :class:`JobSchedulerPolicy` or refuses it with a stable code.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -22,6 +23,11 @@ MIN_FREE_DISK_FLOOR_MB = 2048
 MAX_FREE_MEMORY_MB = 1024 * 1024
 MAX_FREE_DISK_MB = 64 * 1024 * 1024
 # Reserved short server-exec slots beyond ``max_parallel`` (decision 0002).
+# They are set by an environment variable on the host, never in
+# ``jobs.scheduler``: a runtime from before decision 0002 refuses an unknown
+# key there, both in its own config after a rollback and in a remote's
+# ``job-policy`` payload, so the policy keeps its three keys on every wire.
+FAST_LANE_SLOTS_ENV = "SANDBOX_JOB_FAST_LANE_SLOTS"
 DEFAULT_FAST_LANE_SLOTS = 2
 MAX_FAST_LANE_SLOTS = 4
 
@@ -39,17 +45,11 @@ class JobSchedulerPolicy:
     max_parallel: int = 2
     min_free_memory_mb: int = MIN_FREE_MEMORY_FLOOR_MB
     min_free_disk_mb: int = MIN_FREE_DISK_FLOOR_MB
-    fast_lane_slots: int = DEFAULT_FAST_LANE_SLOTS
 
     def as_mapping(self) -> dict[str, int]:
-        # A runtime from before decision 0002 refuses unknown keys, both in its
-        # own config and in a policy payload a newer remote returns. Emit
-        # ``fast_lane_slots`` only when an operator chose a non-default value,
-        # so default policies keep the original three-key shape.
-        mapping = asdict(self)
-        if self.fast_lane_slots == DEFAULT_FAST_LANE_SLOTS:
-            del mapping["fast_lane_slots"]
-        return mapping
+        # This is the persisted ``jobs.scheduler`` block and the v28 policy
+        # payload; older runtimes refuse any other key in either place.
+        return asdict(self)
 
 
 DEFAULT_POLICY = JobSchedulerPolicy()
@@ -82,9 +82,26 @@ def normalize_job_scheduler(raw: Any) -> JobSchedulerPolicy:
                                     MAX_FREE_MEMORY_MB, "job_policy_invalid_floor"),
         min_free_disk_mb=_integer(raw, "min_free_disk_mb", MIN_FREE_DISK_FLOOR_MB,
                                   MAX_FREE_DISK_MB, "job_policy_invalid_floor"),
-        fast_lane_slots=_integer(raw, "fast_lane_slots", 0, MAX_FAST_LANE_SLOTS,
-                                 "job_policy_invalid_fast_lane_slots"),
     )
+
+
+def fast_lane_slots_from_env(environ: Mapping[str, str] | None = None) -> int:
+    """Reserved fast-lane slots from :data:`FAST_LANE_SLOTS_ENV` (decision 0002).
+
+    Unset or empty means :data:`DEFAULT_FAST_LANE_SLOTS`. Anything other than
+    a whole number from 0 to :data:`MAX_FAST_LANE_SLOTS` is refused with
+    ``job_policy_invalid_fast_lane_slots``; the scheduler then runs with no
+    reserved slots rather than guess.
+    """
+    raw = (os.environ if environ is None else environ).get(FAST_LANE_SLOTS_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_FAST_LANE_SLOTS
+    text = raw.strip()
+    if text.isascii() and text.isdigit() and 0 <= int(text) <= MAX_FAST_LANE_SLOTS:
+        return int(text)
+    raise JobSchedulerConfigError(
+        f"{FAST_LANE_SLOTS_ENV} must be an integer from 0 to {MAX_FAST_LANE_SLOTS}",
+        "job_policy_invalid_fast_lane_slots")
 
 
 def raw_job_scheduler(result: Mapping) -> Any:
@@ -103,7 +120,7 @@ def machine_job_scheduler_provider(result: Mapping) -> JobSchedulerPolicy:
 
 
 __all__ = (
-    "DEFAULT_FAST_LANE_SLOTS", "DEFAULT_POLICY", "JobSchedulerConfigError", "JobSchedulerPolicy",
-    "MAX_FAST_LANE_SLOTS", "MAX_PARALLEL_LIMIT", "machine_job_scheduler_provider",
-    "normalize_job_scheduler", "raw_job_scheduler",
+    "DEFAULT_FAST_LANE_SLOTS", "DEFAULT_POLICY", "FAST_LANE_SLOTS_ENV", "JobSchedulerConfigError",
+    "JobSchedulerPolicy", "MAX_FAST_LANE_SLOTS", "MAX_PARALLEL_LIMIT", "fast_lane_slots_from_env",
+    "machine_job_scheduler_provider", "normalize_job_scheduler", "raw_job_scheduler",
 )

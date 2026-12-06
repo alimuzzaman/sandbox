@@ -349,7 +349,9 @@ def _remote_wp_contract(payload: dict) -> dict:
         live_revision = ""
     # The service receipt must always match the live runtime; only the
     # controller's revision may differ, and only when its declared control
-    # protocol is served here and strict mode was not requested.
+    # protocol is served here and strict mode was not requested. A controller
+    # from before decision 0002 sends no ``control_protocol``, so it keeps the
+    # exact-revision rule and the exact v28 response.
     if (not isinstance(expected_revision, str)
             or not _re.fullmatch(r"[0-9a-f]{24}", expected_revision)
             or not _re.fullmatch(r"[0-9a-f]{24}", installed_revision)
@@ -357,7 +359,7 @@ def _remote_wp_contract(payload: dict) -> dict:
             or not hmac.compare_digest(installed_revision, live_revision)):
         return _remote_wp_error("runtime_revision_mismatch",
             "the request, service receipt, and live remote runtime do not match")
-    revision_check = "exact"
+    revision_check = None
     if not hmac.compare_digest(live_revision, expected_revision):
         controller_protocol = payload.get("control_protocol")
         if strict or controller_protocol is None:
@@ -432,16 +434,21 @@ def _remote_wp_contract(payload: dict) -> dict:
     stderr = process_result["stderr"]
     exit_code = process_result["exit_code"]
     status = process_result["status"]
-    return {
+    response = {
         "ok": True, "wp_cli_schema": 1, "transport": "control", "status": status,
         "ownership": "proven", "runtime_revision": live_revision,
-        "revision_check": revision_check, "instance": instance, "stdout": stdout, "stderr": stderr,
+        "instance": instance, "stdout": stdout, "stderr": stderr,
         "exit_code": exit_code, "retried": False, "workspace_created": False,
         "stdout_truncated": process_result["stdout_truncated"],
         "stderr_truncated": process_result["stderr_truncated"],
         "error": ({"code": process_result["error_code"]}
                   if process_result["error_code"] else None),
     }
+    # An exact match keeps the v28 shape key for key; the marker appears only
+    # when a compatible control protocol bridged a revision skew.
+    if revision_check is not None:
+        response["revision_check"] = revision_check
+    return response
 
 
 

@@ -281,10 +281,15 @@ remain identical. A recovery plan is bound to the current installed revision.
 Historical timeout records are preserved. New parent-deadline cancellation can
 transition to `timed_out`, with cessation evidence recorded after owned work stops.
 
-On a joined Tailscale registration, `host plan`, `host status`, `host stack list`,
-`host stack up --plan|--confirm`, the other remote `host stack` actions,
+On a joined Tailscale registration, `host plan`, `host status`,
+`host stack up --plan|--confirm`, the other mutating remote `host stack` actions,
 `host recover`, `host retire-delivery`, `host refresh-front-door` and `host destroy`
 use the installed retained server CLI.
+`host stack list` and `host status --all` are the exception: they read the
+remote lifetime store directly and read-only, start no durable job and return
+no job receipt. Their rows report `commit_source: "claim"` (the commit recorded
+in the lifetime claim) and `last_apply_source: "unavailable_joined"` (no
+controller-local apply record exists for a joined remote).
 Their existing plan/confirmation requirements still apply in the receiver.
 `host plan --name STACK` resolves the server's recorded rendered manifest.
 `host status --target PROJECT/ENVIRONMENT` reads the selected server's record;

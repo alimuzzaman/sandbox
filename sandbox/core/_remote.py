@@ -214,13 +214,24 @@ def _is_remote_branch_diverged(result) -> bool:
 # same ref. They are contention, not refusal: a short retry either succeeds
 # or turns into an ordinary result (up to date, or non-fast-forward).
 _REF_LOCK_PATTERNS = ("cannot lock ref", "reference already exists", "failed to lock")
+# Git prints "cannot lock ref" for a branch namespace collision too ('topic'
+# against an existing 'topic/sub', or the reverse). That refusal is
+# permanent: no retry can succeed and no other ref may stand in for it.
+_REF_NAMESPACE_COLLISION_PATTERNS = (
+    "exists; cannot create", "cannot create 'refs/", "directory not empty",
+    "is a directory", "not a directory", "non-empty directory", "blocking reference",
+)
 _PUSH_REF_LOCK_ATTEMPTS = 5
 _PUSH_REF_LOCK_BASE_DELAY = 0.2
 _PUSH_REF_LOCK_MAX_DELAY = 3.0
 
 
 def _is_ref_lock_contention(result) -> bool:
-    """Recognize a ref-lock race in a failed push; other failures do not match."""
+    """Recognize a ref-lock race in a failed push; other failures do not match.
+
+    A branch namespace collision is a permanent refusal, not a race, even
+    though Git words it as "cannot lock ref".
+    """
     if getattr(result, "returncode", 0) == 0:
         return False
     parts = []
@@ -230,6 +241,8 @@ def _is_ref_lock_contention(result) -> bool:
             value = value.decode("utf-8", errors="replace")
         parts.append(str(value))
     text = "\n".join(parts).lower()
+    if any(pattern in text for pattern in _REF_NAMESPACE_COLLISION_PATTERNS):
+        return False
     return any(pattern in text for pattern in _REF_LOCK_PATTERNS)
 
 
@@ -713,9 +726,12 @@ def deploy_exact_working_tree(
     # A detached HEAD (the normal PR-review checkout) is pushed to an
     # immutable sandbox-source-<sha> ref; only a named branch is pushed by name.
     branch = current_branch(root, allow_detached=True) if resolved_source is None else None
+    # Only a caller that accepts the exact tree instead of the named branch (a
+    # remote job, ``diverged_fallback``) may publish to the SHA ref when the
+    # branch stays locked; everyone else keeps the named-branch push.
     push_options = dict(source_ref=source_ref, resolved_sha=resolved_source,
                         source_root=source_root, push_timeout=push_timeout,
-                        allow_detached=True)
+                        allow_detached=True, fallback_to_sha_ref=diverged_fallback is True)
     try:
         pushed_sha = push_commits(remote, root, target, branch, **push_options)
     except RemoteBranchDiverged:
@@ -2494,8 +2510,16 @@ def push_commits(
     source_root: str | Path | None = None,
     push_timeout: int | None = None,
     allow_detached: bool = False,
+    fallback_to_sha_ref: bool = False,
 ) -> str:
     """Push the committed source artifact to the deploy-target repo.
+
+    ``allow_detached`` lets a call without a branch push the immutable
+    ``sandbox-source-<sha>`` ref. ``fallback_to_sha_ref`` is separate: it lets
+    a named-branch push that stays locked by concurrent pushes publish that
+    ref instead. Only a caller that needs the exact tree, not the branch,
+    passes it; a strict named-branch deploy never becomes a SHA-ref push, and
+    a permanent refusal such as a branch namespace collision never falls back.
 
     A normal project resolves ``HEAD`` once and pushes that literal commit.
     When ``source_root`` is a
@@ -2582,10 +2606,11 @@ def push_commits(
         return result
 
     res = push(source_spec)
-    if (_is_ref_lock_contention(res) and allow_detached and source_root is None
-            and source_ref is None and isinstance(branch, str) and branch.strip()):
+    if (_is_ref_lock_contention(res) and fallback_to_sha_ref is True
+            and source_root is None and source_ref is None
+            and isinstance(branch, str) and branch.strip()):
         # The named branch stayed locked by other pushes. A caller that
-        # accepts a detached source takes the immutable SHA ref instead, which
+        # accepts the exact tree instead takes the immutable SHA ref, which
         # every submission of this commit shares without moving the branch.
         res = push(f"{source_commit}:refs/heads/sandbox-source-{source_commit}")
     if res.returncode != 0:

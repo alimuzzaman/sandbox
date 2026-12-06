@@ -371,7 +371,9 @@ def _node(pages, number):
     # Interior cells start with a 4-byte child page number.
     _require(not interior or all(cell + 4 <= pages.usable for cell in cells))
     right = int.from_bytes(data[start + 8:start + 12], 'big') if interior else None
-    return data, kind, cells, right
+    # Callers parse cells from this view, so a varint or payload that runs on
+    # can never read the reserved bytes at the end of the page.
+    return data[:pages.usable], kind, cells, right
 
 
 def _payload(pages, data, offset, size, index):
@@ -615,7 +617,9 @@ def registry_wal_diagnostics(db_path):
     """Byte sizes of the registry database and its WAL against the read cap.
 
     Read-only: it stats the files and never opens them. A missing file
-    counts as zero bytes. wal_warning is set once the WAL passes three
+    counts as zero bytes; a file that cannot be stated for another reason
+    (permissions, I/O) reports None, as do the WAL ratio and warning when the
+    WAL size is unknown. wal_warning is set once the WAL passes three
     quarters of WAL_BYTES, before a stalled checkpoint blocks admission.
     """
     def size(path):
@@ -623,15 +627,17 @@ def registry_wal_diagnostics(db_path):
             info = os.stat(path, follow_symlinks=False)
         except (FileNotFoundError, NotADirectoryError):
             return 0
+        except OSError:
+            return None
         return info.st_size if stat.S_ISREG(info.st_mode) else 0
 
     database = Path(db_path).expanduser()
     wal_bytes = size(database.with_name(database.name + '-wal'))
-    ratio = round(wal_bytes / WAL_BYTES, 4)
+    known = wal_bytes is not None
     return {
         'db_bytes': size(database),
         'wal_bytes': wal_bytes,
         'wal_limit_bytes': WAL_BYTES,
-        'wal_ratio': ratio,
-        'wal_warning': wal_bytes >= WAL_BYTES * 3 // 4,
+        'wal_ratio': round(wal_bytes / WAL_BYTES, 4) if known else None,
+        'wal_warning': wal_bytes >= WAL_BYTES * 3 // 4 if known else None,
     }

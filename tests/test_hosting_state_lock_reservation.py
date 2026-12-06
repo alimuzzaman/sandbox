@@ -23,9 +23,11 @@ from sandbox.commands import hosting as hosting_cmd
 from sandbox.hosting import destroy, panel_records, stack_registry
 from sandbox.hosting.recovery import repository as repository_module
 from sandbox.hosting.recovery.repository import (
-    RESERVATION_FIELD, RecoveryRepository, pending_reservation,
+    RESERVATION_FIELD, RecoveryRepository, new_reservation, pending_reservation,
+    superseded_reservations,
 )
 from sandbox.hosting.state_partition import layout
+from tests import test_host_recovery_service as _recovery_tests
 
 REMOTE = "r1"
 ENVIRONMENT = "production"
@@ -497,6 +499,297 @@ class ApplyReservationTests(unittest.TestCase):
         row = {"zone_id": "z1", "created_id": "rec1", "applied": {"name": "Shared.Example.Test."}}
         self.assertTrue(destroy._reserved_row(row, {"shared.example.test"}))
         self.assertFalse(destroy._reserved_row(row, set()))
+
+
+def crash_after_source_publish(validated, runtime, state, kwargs):
+    """Apply A dies after admission and source publish, before its runtime record."""
+    checkpoint(state, runtime, kwargs, hosting_operation={
+        "request_id": "req-" + validated["project"], "phase": "source_publish"})
+    kwargs["delivery_holder"]["admission_committed"] = True
+    raise KeyboardInterrupt("controller killed after source_publish")
+
+
+class PredecessorReservationTests(unittest.TestCase):
+    """Sol P0 #1: a refused retry never frees an unresolved predecessor's claim."""
+
+    def setUp(self):
+        self.harness = ApplyHarness(self)
+        self.directory = self.harness.target("alpha", "alpha.example.test")
+
+    def test_refused_retry_restores_the_crashed_predecessors_reservation(self):
+        self.harness.effects["alpha"] = crash_after_source_publish
+        with self.assertRaises(KeyboardInterrupt):
+            self.harness.apply(self.directory)
+        crashed = pending_reservation(self.harness.record("alpha"))
+        self.assertIsNotNone(crashed)
+        self.assertNotIn("loopback_port", self.harness.record("alpha"))
+        seen = {}
+
+        def predecessor_unresolved(validated, runtime, state, kwargs):
+            # Retry B: its Phase A replaced the field; the predecessor check refuses
+            # before admission, with an attempt that holds nothing.
+            seen["during"] = pending_reservation(self.harness.record("alpha"))
+            kwargs["delivery_holder"]["attempt"] = FakeAttempt()
+            raise hosting.HostingError("predecessor_unresolved")
+
+        self.harness.effects["alpha"] = predecessor_unresolved
+        refused = self.harness.apply(self.directory)
+        self.assertFalse(refused.get("ok"), refused)
+        self.assertNotEqual(seen["during"]["operation_id"], crashed["operation_id"])
+        self.assertEqual([item["operation_id"] for item in superseded_reservations(seen["during"])],
+                         [crashed["operation_id"]])
+        # B's pre-admission release put A's reservation back; A's port stays held.
+        self.assertEqual(pending_reservation(self.harness.record("alpha")), crashed)
+        rival = colliding_project("alpha")
+        payload = self.harness.apply(self.harness.target(rival, f"{rival}.example.test"))
+        self.assertTrue(payload.get("ok"), payload)
+        self.assertNotEqual(self.harness.record(rival)["loopback_port"], crashed["loopback_port"])
+        taken = self.harness.apply(self.harness.target("gamma", "alpha.example.test"))
+        self.assertFalse(taken.get("ok"), taken)
+        # A successful apply of the target settles the predecessor and drops the chain.
+        del self.harness.effects["alpha"]
+        settled = self.harness.apply(self.directory)
+        self.assertTrue(settled.get("ok"), settled)
+        self.assertNotIn(RESERVATION_FIELD, self.harness.record("alpha"))
+
+    def test_reservation_view_and_hostnames_count_superseded_claims(self):
+        older = new_reservation(None, operation_id="apply-a", loopback_port=18700,
+                                hostnames=["a.example.test"], machine_identity=MACHINE)
+        newer = new_reservation({RESERVATION_FIELD: older}, operation_id="apply-b",
+                                loopback_port=18701, hostnames=["b.example.test"],
+                                machine_identity=MACHINE)
+        state = {"version": 1, "hosts": {target_key("alpha"): {RESERVATION_FIELD: newer}}}
+        view = repository_module.reservation_view(state, target_key("beta"))
+        ports = {record.get("loopback_port") for record in view["hosts"].values()}
+        self.assertTrue({18700, 18701} <= ports)
+        self.assertEqual(repository_module.in_flight_hostname_owner(
+            state, target_key("beta"), ["A.Example.Test."]), target_key("alpha"))
+        self.assertEqual(destroy._names_reserved_elsewhere(state, target_key("beta")),
+                         {"a.example.test", "b.example.test"})
+
+
+class FakeZoneClient:
+    def __init__(self, mode):
+        self.mode = mode
+        self.changes = []
+
+    def current_ssl_mode(self, _zone_id):
+        return self.mode
+
+    def ssl_mode(self, _zone_id, mode):
+        self.changes.append(mode)
+        self.mode = mode
+
+
+class ZoneSslLockTests(unittest.TestCase):
+    """Sol P0 #2: a rollback never downgrades a zone another target now needs."""
+
+    ZONE = {"id": "zone-1", "name": "example.com"}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.repository = RecoveryRepository(root / "hosts.json", root / "locks")
+
+    def reserve(self, project, hostname):
+        return {RESERVATION_FIELD: new_reservation(
+            None, operation_id="apply-" + project, loopback_port=first_choice_port(project),
+            hostnames=[hostname], machine_identity=MACHINE)}
+
+    def test_rollback_keeps_strict_while_another_target_in_the_zone_applies(self):
+        self.repository._write({"version": 1, "hosts": {
+            target_key("alpha"): self.reserve("alpha", "a.example.com"),
+            target_key("beta"): self.reserve("beta", "b.example.com"),
+            target_key("other"): self.reserve("other", "c.example.org")}})
+        client = FakeZoneClient("full")
+        changed_a, names_a = {}, {}
+        hosting_cmd._ensure_zone_strict(client, self.repository, self.ZONE, True, changed_a, names_a)
+        self.assertEqual(changed_a, {"zone-1": "full"})
+        # B (another target, same zone) sees strict and changes nothing.
+        changed_b = {}
+        hosting_cmd._ensure_zone_strict(client, self.repository, self.ZONE, True, changed_b, {})
+        self.assertEqual(changed_b, {})
+        # A fails: B's reservation in the zone keeps it strict.
+        notes = []
+        failures = hosting_cmd._restore_zone_ssl_modes(
+            client, self.repository, target_key("alpha"), changed_a, names_a, notes.append)
+        self.assertEqual(failures, [])
+        self.assertEqual(client.mode, "strict")
+        self.assertEqual(client.changes, ["strict"])
+        self.assertIn("kept zone example.com strict", notes[0])
+        # With B delivered (saved hostnames, no reservation) it still stays strict.
+        state = self.repository.load()
+        state["hosts"][target_key("beta")] = {"hostnames": ["b.example.com"], "loopback_port": 18800}
+        self.repository._write(state)
+        hosting_cmd._restore_zone_ssl_modes(
+            client, self.repository, target_key("alpha"), changed_a, names_a)
+        self.assertEqual(client.mode, "strict")
+        # Nobody else in the zone (a target in another zone does not count): restored.
+        state = self.repository.load()
+        del state["hosts"][target_key("beta")]
+        self.repository._write(state)
+        self.assertEqual(hosting_cmd._restore_zone_ssl_modes(
+            client, self.repository, target_key("alpha"), changed_a, names_a), [])
+        self.assertEqual(client.mode, "full")
+
+    def test_zone_ssl_read_and_change_wait_for_the_zone_lock(self):
+        client = FakeZoneClient("full")
+        held, release = threading.Event(), threading.Event()
+
+        def rollback_in_progress():
+            with self.repository.zone_ssl_lock("zone-1"):
+                held.set()
+                release.wait(10)
+
+        thread = threading.Thread(target=rollback_in_progress, daemon=True)
+        thread.start()
+        self.assertTrue(held.wait(5))
+        try:
+            with mock.patch.object(hosting_cmd, "_ZONE_SSL_LOCK_WAIT_SECONDS", 0.2):
+                with self.assertRaisesRegex(TimeoutError, "operation_busy"):
+                    hosting_cmd._ensure_zone_strict(client, self.repository, self.ZONE, True, {}, {})
+                self.assertEqual(client.changes, [])
+                # Another zone is not serialized behind it.
+                hosting_cmd._ensure_zone_strict(
+                    client, self.repository, {"id": "zone-2", "name": "example.org"}, True, {}, {})
+                self.assertEqual(client.changes, ["strict"])
+        finally:
+            release.set()
+            thread.join(5)
+        # The zone lock is free again, and it is never taken under state.lock.
+        with self.repository.zone_ssl_lock("zone-1", timeout_seconds=1):
+            with self.repository.state_lock(timeout_seconds=1):
+                pass
+
+
+def state_lock_is_free(repository) -> bool:
+    """True when no other holder has the state lock (flock is per open file)."""
+    try:
+        with repository.state_lock(timeout_seconds=0.1):
+            return True
+    except TimeoutError:
+        return False
+
+
+class LockOrderTests(unittest.TestCase):
+    """Sol P1: state.lock is innermost; never held while taking registration or broker locks."""
+
+    def test_apply_takes_the_registration_lock_without_the_state_lock(self):
+        harness = ApplyHarness(self)
+        directory = harness.target("alpha", "alpha.example.test")
+        observed = []
+
+        @contextlib.contextmanager
+        def registration(*_args, **_kwargs):
+            observed.append(state_lock_is_free(harness.repository))
+            yield
+
+        with mock.patch.object(hosting_cmd.remote, "registered_remote_lock", side_effect=registration):
+            payload = harness.apply(directory)
+        self.assertTrue(payload.get("ok"), payload)
+        self.assertEqual(observed, [True])
+
+    def test_recovery_takes_authority_and_broker_without_the_state_lock(self):
+        fixture = _recovery_tests.HostRecoveryServiceTests("test_exact_reconcile_advances_once_and_replay_observes_nothing")
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        observed = []
+
+        @contextlib.contextmanager
+        def guard(name):
+            observed.append((name, state_lock_is_free(fixture.repository)))
+            yield
+
+        service = _recovery_tests.RecoveryService(
+            repository=fixture.repository, job_lookup=lambda _job: fixture.job(),
+            source_check=lambda _operation: True, observer=fixture.observation,
+            authority_guard=lambda _request, _operation: guard("authority"),
+            broker_guard=lambda _request: guard("broker"))
+        result = service.recover(fixture.request)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(observed, [("authority", True), ("broker", True)])
+        self.assertEqual(fixture.repository.load()["hosts"][fixture.target.key]["generation"], 1)
+
+    def test_recovery_rechecks_an_operation_changed_while_unlocked(self):
+        fixture = _recovery_tests.HostRecoveryServiceTests("test_exact_reconcile_advances_once_and_replay_observes_nothing")
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+
+        @contextlib.contextmanager
+        def authority(_request, _operation):
+            # A state-lock-only writer lands between the pre-check and the commit.
+            state = fixture.repository.load()
+            state["hosts"][fixture.target.key]["hosting_operation"]["request_id"] = "apply-2"
+            fixture.repository._write(state)
+            yield
+
+        service = _recovery_tests.RecoveryService(
+            repository=fixture.repository, job_lookup=lambda _job: fixture.job(),
+            source_check=lambda _operation: True, observer=fixture.observation,
+            authority_guard=authority)
+        result = service.recover(fixture.request)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(fixture.calls, [])
+
+
+class DestroyReservationRecheckTests(unittest.TestCase):
+    """Sol P1: destroy decides reserved DNS rows only under its final locked read."""
+
+    ROW = {"zone_id": "z1", "created_id": "rec1", "previous": None,
+           "applied": {"name": "shared.example.test", "type": "A", "content": "192.0.2.10"}}
+
+    def setUp(self):
+        self.harness = ApplyHarness(self)
+        self.repository = self.harness.repository
+        self.repository._write({"version": 1, "hosts": {
+            target_key("alpha"): {"compose_project": "sandbox-host-alpha-production",
+                                  "loopback_port": 18500, "hostnames": ["shared.example.test"],
+                                  "records": [dict(self.ROW)], "generation": 1},
+            target_key("beta"): {RESERVATION_FIELD: new_reservation(
+                None, operation_id="apply-beta", loopback_port=18600,
+                hostnames=["shared.example.test"], machine_identity=MACHINE)}}})
+        self.client = mock.Mock()
+        self.client.record.return_value = dict(self.ROW["applied"])
+
+    def destroy_alpha(self, during_teardown):
+        found = {"found": True, "fences": [], "compose_project": "sandbox-host-alpha-production",
+                 "front_door": "nginx", "remote": {"route": 0}, "other_environments": [],
+                 "origin_certificate": None, "state_entry": True}
+
+        def teardown(*_args, **_kwargs):
+            during_teardown()
+            return subprocess.CompletedProcess([], 0, "removed\nsource=removed\n", "")
+
+        with mock.patch.object(destroy, "plan", side_effect=lambda *_a, **_k: dict(found)), \
+                mock.patch.object(destroy, "_remove_edge"), \
+                mock.patch.object(destroy, "_target_lease",
+                                  side_effect=lambda *_a, **_k: contextlib.nullcontext()), \
+                mock.patch.object(destroy, "_other_lifetime_source_owner", return_value=False), \
+                mock.patch.object(destroy.remote, "resolve_sandbox_home", return_value="/home/u/sandbox"), \
+                mock.patch.object(destroy.remote, "ssh_run", side_effect=teardown):
+            return destroy.execute(ENTRY, REMOTE, "alpha", ENVIRONMENT, lock_wait=5,
+                                   client_factory=lambda: self.client)
+
+    def test_row_released_by_a_refused_apply_is_cleaned_up(self):
+        def beta_refused_before_admission():
+            reservation = pending_reservation(self.repository.load()["hosts"][target_key("beta")])
+            self.assertEqual(self.repository.finish_reservation(
+                target_key("beta"), reservation, succeeded=False,
+                proof={"admission": "refused", "effects_started": False}), "released")
+
+        result = self.destroy_alpha(beta_refused_before_admission)
+        self.assertEqual(result["state"], "destroyed")
+        self.client.restore_record.assert_called_once_with("z1", None, "rec1")
+        self.assertEqual(result["cloudflare"], [{"zone_id": "z1", "state": "removed"}])
+        self.assertNotIn(target_key("alpha"), self.repository.load()["hosts"])
+
+    def test_row_still_reserved_is_kept_with_its_holder(self):
+        result = self.destroy_alpha(lambda: None)
+        self.client.restore_record.assert_not_called()
+        self.assertEqual(result["cloudflare"], [{"zone_id": "z1", "state": "kept_shared",
+                                                 "record_id": "rec1",
+                                                 "reserved_by": target_key("beta")}])
 
 
 if __name__ == "__main__":

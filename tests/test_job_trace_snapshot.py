@@ -562,6 +562,36 @@ class BTreeBoundsTests(unittest.TestCase):
         pages.store[2] = bytes(page)
         self.assertEqual(_trace_snapshot._node(pages, 2)[2], [pages.usable - 1])
 
+    def test_interior_separator_never_reads_the_reserved_page_tail(self):
+        # The child pointer ends exactly at the usable boundary, so the rowid
+        # varint after it would start in the reserved bytes. Those bytes say
+        # rowid 5, which would route a lookup for rowid 1 to the leaf below.
+        pages = _FakePages(reserved=16)
+        page = bytearray(pages.page_size)
+        page[0] = 5
+        page[3:5] = (1).to_bytes(2, 'big')
+        page[8:12] = (9).to_bytes(4, 'big')
+        cell = pages.usable - 4
+        page[12:14] = cell.to_bytes(2, 'big')
+        page[cell:cell + 4] = (3).to_bytes(4, 'big')
+        page[pages.usable:] = b'\x05' * 16
+        pages.store[2] = bytes(page)
+        leaf = bytearray(pages.page_size)
+        leaf[0] = 13
+        leaf[3:5] = (1).to_bytes(2, 'big')
+        leaf[8:10] = (100).to_bytes(2, 'big')
+        leaf[100:105] = b'\x03\x01\x02\x01\x07'
+        pages.store[3] = bytes(leaf)
+        self.assertEqual(_trace_snapshot._table_find(pages, 3, 1), [7])
+        with self.assertRaises(_trace_snapshot.SnapshotUnavailable):
+            _trace_snapshot._table_find(pages, 2, 1)
+        index = bytearray(page)
+        index[0] = 2
+        pages.store[2] = bytes(index)
+        with self.assertRaises(_trace_snapshot.SnapshotUnavailable):
+            _trace_snapshot._index_find(pages, 2, 1)
+        self.assertEqual(len(_trace_snapshot._node(pages, 2)[0]), pages.usable)
+
     def test_record_value_past_the_payload_is_refused_before_decoding(self):
         for kind, body in ((4, b'\x01\x02'), (6, b'\x00' * 7), (13 + 2 * 4, b'abc'),
                            (12 + 2 * 3, b'\xff')):
@@ -604,6 +634,25 @@ class RegistryWalDiagnosticsTests(unittest.TestCase):
     def test_the_real_cap_is_256_mib(self):
         result = _trace_snapshot.registry_wal_diagnostics(self.path)
         self.assertEqual(result['wal_limit_bytes'], 256 * 1024 * 1024)
+
+    def test_unreadable_files_report_unknown_sizes_instead_of_raising(self):
+        self.path.write_bytes(b'd' * 4096)
+        real_stat = os.stat
+
+        def denied(path, *args, **kwargs):
+            if str(path).endswith('-wal'):
+                raise PermissionError(13, 'denied')
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(_trace_snapshot.os, 'stat', side_effect=denied):
+            result = _trace_snapshot.registry_wal_diagnostics(self.path)
+        self.assertEqual(result, {'db_bytes': 4096, 'wal_bytes': None,
+                                  'wal_limit_bytes': _trace_snapshot.WAL_BYTES,
+                                  'wal_ratio': None, 'wal_warning': None})
+        with patch.object(_trace_snapshot.os, 'stat', side_effect=PermissionError(13, 'denied')):
+            result = _trace_snapshot.registry_wal_diagnostics(self.path)
+        self.assertIsNone(result['db_bytes'])
+        self.assertIsNone(result['wal_bytes'])
 
     def test_a_non_regular_wal_counts_as_zero(self):
         Path(str(self.path) + '-wal').mkdir()

@@ -71,14 +71,17 @@ def bootstrap_cli_dependencies() -> bool:
     if not _is_cli_process():
         return False
     cli_py = CLI_VENV / "bin" / "python"
-    with _cli_venv_lock():
-        # Decide under the lock: a concurrent first call may have created the
-        # venv, or be halfway through creating it, since this process looked.
-        if not cli_py.exists():
-            _create_cli_venv()
-        _ensure_cli_requirements(cli_py)
-        if not cli_py.exists():
-            die("CLI venv interpreter is missing after bootstrap; remove .cli-venv/ and retry")
+    # Fast path: a converged venv needs no lock, so a normal call never opens
+    # (or creates) .cli-venv.lock at all.
+    if not _cli_venv_ready(cli_py):
+        with _cli_venv_lock(cli_py):
+            # Decide under the lock: a concurrent first call may have created the
+            # venv, or be halfway through creating it, since this process looked.
+            if not cli_py.exists():
+                _create_cli_venv()
+            _ensure_cli_requirements(cli_py)
+            if not cli_py.exists():
+                die("CLI venv interpreter is missing after bootstrap; remove .cli-venv/ and retry")
     # The lock descriptor is closed before exec, so the replayed process and
     # any waiting invocation never wait on this one.
     if Path(sys.prefix).resolve() != CLI_VENV.resolve():
@@ -86,23 +89,58 @@ def bootstrap_cli_dependencies() -> bool:
     return True
 
 
+def _requirements_digest() -> str | None:
+    try:
+        return hashlib.sha256((ROOT / "requirements-cli.txt").read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _cli_venv_ready(cli_py: Path) -> bool:
+    """True when the venv interpreter exists and its stamp matches the manifest."""
+    try:
+        if not cli_py.exists():
+            return False
+        installed = (CLI_VENV / ".requirements-cli.sha256").read_text(encoding="ascii").strip()
+    except OSError:
+        return False
+    digest = _requirements_digest()
+    return digest is not None and installed == digest
+
+
 @contextmanager
-def _cli_venv_lock():
+def _cli_venv_lock(cli_py: Path | None = None):
     """Hold the exclusive bootstrap lock for ``.cli-venv``.
 
     Concurrent first ``sb`` calls otherwise race: one removes a venv another
     is still creating, ``venv`` fails on an existing path, or two ``pip``
     runs write the same site-packages. The lock is a sibling file so that
     recreating the venv directory never replaces the locked inode.
+
+    A lock file left root-owned by an earlier ``sudo ./sb`` cannot be opened
+    for writing; flock works on a read-only descriptor, so that is the
+    fallback. When even that fails, a venv that is already converged needs no
+    lock and the call proceeds.
     """
     import fcntl
     lock_path = CLI_VENV.with_name(CLI_VENV.name + ".lock")
+    flags = os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
-                     | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | flags, 0o644)
+    except PermissionError:
+        try:
+            fd = os.open(lock_path, os.O_RDONLY | flags)
+        except OSError:
+            fd = None
     except OSError:
+        fd = None
+    if fd is None:
+        if cli_py is not None and _cli_venv_ready(cli_py):
+            yield
+            return
         die("CLI venv bootstrap lock could not be opened; check that the "
-            "checkout directory is writable and retry")
+            f"checkout directory and {lock_path.name} are writable by this user "
+            "(an earlier sudo ./sb may have left it root-owned) and retry")
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

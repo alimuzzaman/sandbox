@@ -13,6 +13,11 @@ Three non-terminal outcomes stay distinct:
 * ``acceptance_unknown``: admission itself was not proven. Nothing is claimed
   accepted; the caller looks the request up by its ``request_id``.
 
+Exit codes: 0 when the job (and every followed child) succeeded, 75
+(``EX_TEMPFAIL``) for ``pending`` and ``observation_unavailable`` (run
+``resume_cmd``; never resubmit), 1 for a terminal failure or a refusal. The
+summary carries the same value as ``wait_exit_code``.
+
 With ``follow_children`` a ``server-cli`` parent that succeeded proves
 acceptance only. The observer follows the retained ``child_jobs`` relation
 (never job ids printed in output), checks each child's lineage against the
@@ -29,7 +34,14 @@ import uuid
 from typing import Any, Callable
 
 WAIT_DEFAULT_SECONDS = 20
+# job-start --wait without --wait-timeout: long enough for most deploys, still
+# under a 10-minute agent shell limit.
+JOB_START_WAIT_DEFAULT_SECONDS = 300
 WAIT_MAX_SECONDS = 480
+# EX_TEMPFAIL: the job was accepted and is not finished (or not observable
+# yet). Resume with resume_cmd; a new submission would start a second job.
+PENDING_EXIT_CODE = 75
+RESUMABLE = frozenset({"pending", "observation_unavailable"})
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "interrupted"})
 # Consecutive failed status reads tolerated before the observer stops early.
 MAX_READ_FAILURES = 4
@@ -90,6 +102,13 @@ def acceptance_unknown(*, request_id: str | None, remote: str | None,
     )
 
 
+def wait_exit_code(summary: dict) -> int:
+    """0 on success, PENDING_EXIT_CODE while resumable, 1 for anything else."""
+    if summary.get("ok") is True:
+        return 0
+    return PENDING_EXIT_CODE if summary.get("status") in RESUMABLE else 1
+
+
 def _summary(**fields: Any) -> dict:
     base = {
         "ok": False, "status": None, "job_id": None, "request_id": None,
@@ -98,6 +117,7 @@ def _summary(**fields: Any) -> dict:
         "error_code": None, "error": None, "next_step": None, "resume_cmd": None,
     }
     base.update(fields)
+    base["wait_exit_code"] = wait_exit_code(base)
     return base
 
 
@@ -345,7 +365,8 @@ def wait_for_receipt(accepted: dict, observer: JobObserver, *, budget_seconds: o
         # the wait so an interrupted wait can still be resumed.
         print(f"accepted job_id={accepted['job_id']} request_id={request_id}",
               file=sys.stderr, flush=True)
-    summary = observer.observe(accepted["job_id"], budget_seconds=clamp_wait_seconds(budget_seconds),
+    budget = clamp_wait_seconds(budget_seconds, default=JOB_START_WAIT_DEFAULT_SECONDS)
+    summary = observer.observe(accepted["job_id"], budget_seconds=budget,
                                request_id=request_id, follow_children=True)
     accepted.update(summary)
     accepted["acceptance"] = "accepted"
@@ -354,6 +375,11 @@ def wait_for_receipt(accepted: dict, observer: JobObserver, *, budget_seconds: o
 
 def wait_succeeded(summary: dict) -> bool:
     return summary.get("ok") is True
+
+
+def wait_failure_exit_code(summary: dict) -> int:
+    """The non-zero exit for a wait that did not succeed (75 resumable, else 1)."""
+    return wait_exit_code(summary) or 1
 
 
 def wait_details_text(summary: dict) -> str:

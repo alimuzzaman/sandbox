@@ -86,70 +86,48 @@ class RecoveryService:
         try:
             capability = ("edge-continue" if request.action is RecoveryAction.CONTINUE_EDGE
                           else "failed-apply-recover")
+            # Decision 0001 lock order: target lock, registration lock (the
+            # authority guard), broker lock, then state.lock innermost. The
+            # first brief state read only decides whether authority is needed;
+            # everything is checked again under state.lock once it is held.
             with self.repository.target_mutation_port(
-                    capability).target_mutation_transaction(request.target.key), \
-                    self.repository.state_lock():
-                state = self.repository.load()
-                record = self.repository.target(state, request.target.key)
-                replay = self.repository.replay(record, request)
-                if replay is not None:
-                    return self._replay_result(replay)
-                active = record.get("active_operation")
-                resuming_provisional = False
-                if active is not None:
-                    same_safe_observation = (
-                        isinstance(active, dict) and
-                        request.action is RecoveryAction.OBSERVE_RECONCILE and
-                        active.get("request_id") == request.request_id and
-                        active.get("request_digest") == request.digest and
-                        active.get("action") == request.action.value and
-                        active.get("phase") in {
-                            "observation_pending", "reconciliation_provisional"} and
-                        active.get("effect_entered") is False)
-                    if not same_safe_observation:
-                        if isinstance(active, dict) and active.get("effect_entered") is True:
-                            return self._uncommitted(
-                                request, "uncertain", "effect_unknown")
-                        # A different crashed owner remains the first fence.
-                        return self._uncommitted(request, "refused", "operation_busy")
-                    resuming_provisional = (
-                        active.get("phase") == "reconciliation_provisional")
-                if (request.action is RecoveryAction.CONTINUE_EDGE and
-                        isinstance(record.get("recovery_uncertainty"), dict)):
-                    return self._uncommitted(request, "uncertain", "effect_unknown")
-                consumed = record.get("consumed_observation_authority")
-                if (request.action is RecoveryAction.OBSERVE_RECONCILE and
-                        isinstance(consumed, dict)):
-                    # Exact replay returned above. A distinct identity cannot
-                    # consume the same failed apply observation authority twice.
-                    return self._commit_refusal(
-                        state, record, request, "mutation_required")
-                if record["generation"] != request.expected_generation:
-                    return self._commit_refusal(state, record, request, "generation_conflict")
-                operation = record.get("hosting_operation")
-                refusal = validate_job_binding(request, job, operation)
-                if refusal:
-                    return self._commit_refusal(state, record, request, refusal)
-                try:
-                    source_exact = self.source_check(operation) is True
-                except Exception:
-                    source_exact = False
-                if not source_exact:
-                    return self._commit_refusal(state, record, request, "dirty_source")
+                    capability).target_mutation_transaction(request.target.key):
+                with self.repository.state_lock():
+                    state = self.repository.load()
+                    record = self.repository.target(state, request.target.key)
+                    early, _resuming = self._admit(state, record, request, job,
+                                                   check_source=True)
+                    if early is not None:
+                        return early
+                    operation = record.get("hosting_operation")
                 try:
                     with self.authority_guard(request, operation):
                         with self.broker_guard(request):
-                            if resuming_provisional:
-                                return self._resume_provisional(
-                                    state, record, request, operation)
-                            self.repository.begin(state, request.target.key, request)
-                            if request.action is RecoveryAction.CONTINUE_EDGE:
-                                return self._continue_edge(
-                                    state, record, request, operation)
-                            return self._observe(state, record, request, operation)
+                            with self.repository.state_lock():
+                                state = self.repository.load()
+                                record = self.repository.target(state, request.target.key)
+                                early, resuming_provisional = self._admit(
+                                    state, record, request, job, check_source=False)
+                                if early is not None:
+                                    return early
+                                if record.get("hosting_operation") != operation:
+                                    # Changed while no lock was held: re-run recovery.
+                                    return self._commit_refusal(
+                                        state, record, request, "generation_conflict")
+                                if resuming_provisional:
+                                    return self._resume_provisional(
+                                        state, record, request, operation)
+                                self.repository.begin(state, request.target.key, request)
+                                if request.action is RecoveryAction.CONTINUE_EDGE:
+                                    return self._continue_edge(
+                                        state, record, request, operation)
+                                return self._observe(state, record, request, operation)
                 except RecoveryAuthorityError:
-                    return self._commit_refusal(
-                        state, record, request, "changed_target")
+                    with self.repository.state_lock():
+                        state = self.repository.load()
+                        record = self.repository.target(state, request.target.key)
+                        return self._commit_refusal(
+                            state, record, request, "changed_target")
         except TimeoutError:
             return self._uncommitted(request, "refused", "operation_busy")
         except (OSError, ValueError) as exc:
@@ -158,6 +136,58 @@ class RecoveryService:
                 code = "persistence_failed"
             family = "refused" if code != "persistence_failed" else "failed"
             return self._uncommitted(request, family, code)
+
+    def _admit(self, state, record, request, job, *, check_source):
+        """Pre-authority checks; ``(result, resuming_provisional)``.
+
+        A non-None result is the final answer. Runs under ``state.lock``.
+        """
+        replay = self.repository.replay(record, request)
+        if replay is not None:
+            return self._replay_result(replay), False
+        active = record.get("active_operation")
+        resuming_provisional = False
+        if active is not None:
+            same_safe_observation = (
+                isinstance(active, dict) and
+                request.action is RecoveryAction.OBSERVE_RECONCILE and
+                active.get("request_id") == request.request_id and
+                active.get("request_digest") == request.digest and
+                active.get("action") == request.action.value and
+                active.get("phase") in {
+                    "observation_pending", "reconciliation_provisional"} and
+                active.get("effect_entered") is False)
+            if not same_safe_observation:
+                if isinstance(active, dict) and active.get("effect_entered") is True:
+                    return self._uncommitted(request, "uncertain", "effect_unknown"), False
+                # A different crashed owner remains the first fence.
+                return self._uncommitted(request, "refused", "operation_busy"), False
+            resuming_provisional = (
+                active.get("phase") == "reconciliation_provisional")
+        if (request.action is RecoveryAction.CONTINUE_EDGE and
+                isinstance(record.get("recovery_uncertainty"), dict)):
+            return self._uncommitted(request, "uncertain", "effect_unknown"), False
+        consumed = record.get("consumed_observation_authority")
+        if (request.action is RecoveryAction.OBSERVE_RECONCILE and
+                isinstance(consumed, dict)):
+            # Exact replay returned above. A distinct identity cannot
+            # consume the same failed apply observation authority twice.
+            return self._commit_refusal(
+                state, record, request, "mutation_required"), False
+        if record["generation"] != request.expected_generation:
+            return self._commit_refusal(state, record, request, "generation_conflict"), False
+        operation = record.get("hosting_operation")
+        refusal = validate_job_binding(request, job, operation)
+        if refusal:
+            return self._commit_refusal(state, record, request, refusal), False
+        if check_source:
+            try:
+                source_exact = self.source_check(operation) is True
+            except Exception:
+                source_exact = False
+            if not source_exact:
+                return self._commit_refusal(state, record, request, "dirty_source"), False
+        return None, resuming_provisional
 
     def _observe(self, state, record, request, operation):
         try:

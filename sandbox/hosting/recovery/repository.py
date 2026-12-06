@@ -35,6 +35,10 @@ MAX_TOMBSTONES = 4096
 RESERVATION_FIELD = "apply_reservation"
 RESERVATION_SCHEMA = 1
 RESERVATION_PENDING = "pending"
+# A retry that replaces an unresolved predecessor's reservation carries it
+# here; only a successful apply or the target's removal drops it.
+SUPERSEDED_FIELD = "superseded"
+MAX_SUPERSEDED = 16
 _UNCHECKED = object()
 
 
@@ -59,12 +63,50 @@ def pending_reservation(record) -> dict | None:
     return None
 
 
+def superseded_reservations(reservation) -> list[dict]:
+    """The unresolved predecessor reservations ``reservation`` carries, oldest first."""
+    if not isinstance(reservation, dict):
+        return []
+    return [item for item in reservation.get(SUPERSEDED_FIELD) or [] if isinstance(item, dict)]
+
+
+def held_reservations(record) -> list[dict]:
+    """Every reservation that still holds a port or name on ``record``.
+
+    The pending one first, then each unresolved predecessor it superseded.
+    """
+    current = pending_reservation(record)
+    if current is None:
+        return []
+    return [current, *superseded_reservations(current)]
+
+
+def _carried(prior: dict | None) -> list[dict]:
+    """The predecessor chain a new reservation must keep holding."""
+    if prior is None:
+        return []
+    chain, seen = [], set()
+    for item in [*superseded_reservations(prior),
+                 {key: value for key, value in prior.items() if key != SUPERSEDED_FIELD}]:
+        identity = item.get("operation_id")
+        if identity in seen:
+            continue
+        seen.add(identity)
+        chain.append(json.loads(json.dumps(item)))
+    if len(chain) > MAX_SUPERSEDED:
+        raise ValueError("reservation_chain_full: recover or destroy the target first")
+    return chain
+
+
 def new_reservation(record, *, operation_id: str, loopback_port: int, hostnames,
                     machine_identity: str | None) -> dict:
     """A pending reservation bound to the target record as it is right now.
 
     ``generation`` and ``operation_digest`` pin the record's ownership at
     reservation time; ``created_record`` says the reservation made the record.
+    A pending reservation already on the record belongs to an apply whose
+    outcome is unknown (it crashed, or was killed); it is carried in
+    ``superseded`` so its port and names stay held until this apply succeeds.
     """
     if not isinstance(operation_id, str) or not operation_id:
         raise ValueError("reservation needs an operation id")
@@ -72,7 +114,8 @@ def new_reservation(record, *, operation_id: str, loopback_port: int, hostnames,
                                       or not 1 <= loopback_port <= 65535):
         raise ValueError("reservation needs a valid loopback port")
     current = record if isinstance(record, dict) else {}
-    return {
+    carried = _carried(pending_reservation(record))
+    reservation = {
         "schema_version": RESERVATION_SCHEMA,
         "state": RESERVATION_PENDING,
         "operation_id": operation_id,
@@ -84,6 +127,26 @@ def new_reservation(record, *, operation_id: str, loopback_port: int, hostnames,
         "operation_digest": _digest(current.get("hosting_operation")),
         "created_record": not isinstance(record, dict),
     }
+    if carried:
+        reservation[SUPERSEDED_FIELD] = carried
+    return reservation
+
+
+def released_reservation(reservation) -> dict | None:
+    """What stays on the record when ``reservation`` itself is released.
+
+    A released reservation that superseded an unresolved predecessor puts that
+    predecessor back (with the rest of the chain), so a refused retry never
+    frees a port or name whose earlier apply has no known outcome.
+    """
+    chain = superseded_reservations(reservation)
+    if not chain:
+        return None
+    restored = json.loads(json.dumps(chain[-1]))
+    restored.pop(SUPERSEDED_FIELD, None)
+    if chain[:-1]:
+        restored[SUPERSEDED_FIELD] = json.loads(json.dumps(chain[:-1]))
+    return restored
 
 
 def reservation_view(state: dict, target_key: str) -> dict:
@@ -101,35 +164,80 @@ def reservation_view(state: dict, target_key: str) -> dict:
     for key, record in list(hosts.items()):
         if key == target_key:
             continue
-        reservation = pending_reservation(record)
-        if reservation is None:
+        held = held_reservations(record)
+        if not held:
             continue
         merged = dict(record)
-        merged["hostnames"] = sorted(
-            {name for name in map(_normal_hostname, record.get("hostnames") or []) if name}
-            | set(reservation.get("hostnames") or []))
+        names = {name for name in map(_normal_hostname, record.get("hostnames") or []) if name}
+        for reservation in held:
+            names |= {name for name in reservation.get("hostnames") or [] if isinstance(name, str)}
+        merged["hostnames"] = sorted(names)
         hosts[key] = merged
-        port = reservation.get("loopback_port")
-        if type(port) is int and port != record.get("loopback_port"):
+        ports = set()
+        for index, reservation in enumerate(held):
+            port = reservation.get("loopback_port")
+            if type(port) is not int or port == record.get("loopback_port") or port in ports:
+                continue
+            ports.add(port)
             synthetic = {"loopback_port": port}
             machine = reservation.get("machine_identity")
             if isinstance(machine, str):
                 synthetic["hosting_operation"] = {"evidence": {"machine_identity": machine}}
-            hosts[f"{key}#reserved"] = synthetic
+            hosts[f"{key}#reserved" + (f".{index}" if index else "")] = synthetic
     view["hosts"] = hosts
     return view
+
+
+def reserved_hostnames(state: dict, target_key: str | None = None) -> dict[str, str]:
+    """Each hostname a pending (or superseded) reservation holds, and its target.
+
+    ``target_key``'s own reservations are left out.
+    """
+    names: dict[str, str] = {}
+    for key, record in sorted((state.get("hosts") or {}).items()):
+        if key == target_key:
+            continue
+        for reservation in held_reservations(record):
+            for name in map(_normal_hostname, reservation.get("hostnames") or ()):
+                if name:
+                    names.setdefault(name, key)
+    return names
 
 
 def in_flight_hostname_owner(state: dict, target_key: str, hostnames) -> str | None:
     """Another target whose pending reservation holds one of ``hostnames``."""
     wanted = {name for name in map(_normal_hostname, hostnames or ()) if name}
-    for key, record in sorted((state.get("hosts") or {}).items()):
-        if key == target_key:
+    held = reserved_hostnames(state, target_key)
+    owners = sorted({held[name] for name in wanted if name in held})
+    return owners[0] if owners else None
+
+
+def zone_dependents(state: dict, zone_name: str | None, target_key: str) -> list[str]:
+    """Other targets with a saved or reserved hostname in ``zone_name``.
+
+    A zone's SSL mode is shared by every target in it, so an apply that
+    switched the zone to ``strict`` may restore the old mode only when none of
+    these exist. Unknown zone names count as dependents.
+    """
+    zone = _normal_hostname(zone_name)
+    hosts = state.get("hosts") or {}
+    if zone is None:
+        return sorted(key for key in hosts if key != target_key)
+    found = []
+    for key, record in sorted(hosts.items()):
+        if key == target_key or not isinstance(record, dict):
             continue
-        reservation = pending_reservation(record)
-        if reservation is not None and wanted & set(reservation.get("hostnames") or []):
-            return key
-    return None
+        names = {name for name in map(_normal_hostname, record.get("hostnames") or ()) if name}
+        for row in record.get("records") or []:
+            if isinstance(row, dict):
+                names |= {name for name in map(_normal_hostname, (
+                    row.get("hostname"), row.get("name"))) if name}
+        for reservation in held_reservations(record):
+            names |= {name for name in map(_normal_hostname, reservation.get("hostnames") or ())
+                      if name}
+        if any(name == zone or name.endswith("." + zone) for name in names):
+            found.append(key)
+    return found
 
 
 def reservation_release_allowed(reservation, fresh_record, proof) -> bool:
@@ -497,6 +605,36 @@ class RecoveryRepository:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
             finally:
                 os.close(descriptor)
+
+    @contextmanager
+    def zone_ssl_lock(self, zone_id: str, *, timeout_seconds: float = 120):
+        """Serialize one Cloudflare zone's SSL mode read, change and restore.
+
+        Lock order (decision 0001): target lock, registration lock, broker
+        lock, zone SSL lock, then ``state.lock`` innermost. Never take it
+        while ``state.lock`` is held.
+        """
+        if not isinstance(zone_id, str) or not zone_id:
+            raise ValueError("zone SSL lock needs a zone id")
+        digest = hashlib.sha256(zone_id.encode()).hexdigest()
+        self._ensure_owned_directory(self.lock_dir)
+        path = self.lock_dir / f"zone-ssl-{digest}.lock"
+        descriptor = self._open_owned_file(path, create=True, label="zone SSL lock")
+        deadline = time.monotonic() + timeout_seconds
+        try:
+            self._acquire(descriptor, deadline)
+            yield
+        finally:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
+
+    def zone_strict_dependents(self, zone_name: str | None, target_key: str, *,
+                               timeout_seconds: float = 30) -> list[str]:
+        """Fresh ``zone_dependents`` read under a brief state lock."""
+        with self.state_lock(timeout_seconds=timeout_seconds):
+            return zone_dependents(self.load(), zone_name, target_key)
 
     @contextmanager
     def state_lock(self, *, timeout_seconds: float = 30):
@@ -1090,8 +1228,11 @@ class RecoveryRepository:
         """Commit or drop an apply reservation under a brief state lock.
 
         Returns ``committed`` (apply succeeded; the record holds the port and
-        names now), ``released`` (authoritative pre-effect proof), ``kept``
-        (fenced for recovery) or ``absent`` (no longer this reservation).
+        names now; any superseded predecessor is settled by that success),
+        ``released`` (authoritative pre-effect proof), ``restored`` (released,
+        and the unresolved predecessor it superseded holds its claim again),
+        ``kept`` (fenced for recovery) or ``absent`` (no longer this
+        reservation).
         """
         with self.state_lock(timeout_seconds=timeout_seconds):
             fresh = self.load()
@@ -1105,6 +1246,12 @@ class RecoveryRepository:
             if not succeeded:
                 if not reservation_release_allowed(reservation, record, proof):
                     return "kept"
+                restored = released_reservation(reservation)
+                if restored is not None:
+                    # Never free a predecessor whose outcome is still unknown.
+                    record[RESERVATION_FIELD] = restored
+                    self._write(fresh)
+                    return "restored"
                 if reservation.get("created_record") and set(record) <= {RESERVATION_FIELD}:
                     hosts.pop(target_key)
                     self._write(fresh)

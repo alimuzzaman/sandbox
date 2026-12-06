@@ -21,6 +21,7 @@ from sandbox.services.redaction import redact_structure, redact_text, require_sa
 from sandbox.transports.job_deploy import job_deploy_options
 from sandbox.workspaces.checkout import BUSY_CAUSES, TRANSIENT_BUSY_CAUSES
 from sandbox.jobs.acceptance import CONTRACT as ACCEPTANCE_CONTRACT, deployed_source, require_retained_acceptance
+from sandbox.services.source_fingerprint import source_has_changes
 
 
 _CREDENTIAL_ARGV_REFUSAL = (
@@ -127,16 +128,20 @@ class RemoteJobWorkspaceBusy(RemoteJobTransportError):
         return self.busy_cause in TRANSIENT_BUSY_CAUSES
 
 
-def require_source_commit_matches_tree(project_root: str, commit: str | None) -> None:
+def require_source_commit_matches_tree(project_root: str, commit: str | None) -> str | None:
     """Refuse an explicit source commit the working tree does not hold exactly.
 
     A deploy uploads the working tree as it is. Uploading tracked or untracked
     changes while the caller named one commit would run code that commit does
     not contain, so refuse before any remote call. Ignored files are not part
     of the deployed tree and do not count.
+
+    Returns the full commit id the tree was checked against, or None when no
+    check applied. The tree can still change before the deploy stages it, so
+    the caller compares this id with the staged commit afterwards.
     """
     if not commit or not os.path.isdir(project_root):
-        return  # A missing directory is the deploy's refusal to make.
+        return None  # A missing directory is the deploy's refusal to make.
     from sandbox.core._remote import git_environment
 
     def git(*argv: str) -> subprocess.CompletedProcess:
@@ -145,7 +150,7 @@ def require_source_commit_matches_tree(project_root: str, commit: str | None) ->
 
     dirty = git("status", "--porcelain", "--untracked-files=normal")
     if dirty.returncode != 0:
-        return  # Not a checkout: the non-git refusal owns this case.
+        return None  # Not a checkout: the non-git refusal owns this case.
     if dirty.stdout.strip():
         raise RemoteJobSourceCommitConflict(
             "--source-commit was given but the working tree has uncommitted tracked or "
@@ -158,13 +163,24 @@ def require_source_commit_matches_tree(project_root: str, commit: str | None) ->
             "or drop --source-commit")
         error.code = "source_commit_not_checked_out"
         raise error
+    return head
 
 
-def _require_explicit_source_commit(submission) -> None:
+def _require_explicit_source_commit(submission) -> str | None:
     """Deploy-based submissions upload the tree; an explicit commit must match it."""
     if submission.sync_relationship_id is not None or submission.kind == "server-cli":
-        return
-    require_source_commit_matches_tree(submission.project_root, submission.source.commit)
+        return None
+    return require_source_commit_matches_tree(submission.project_root, submission.source.commit)
+
+
+def source_commit_changed_during_staging(pinned: str, staged: object) -> RemoteJobTransportError:
+    """The refusal when the staged tree is not the commit checked before staging."""
+    error = RemoteJobSourceCommitConflict(
+        f"--source-commit {pinned[:12]} was checked out when the job was requested, but the "
+        f"tree staged for upload is {str(staged or 'a dirty tree')[:12]}; HEAD moved or the "
+        "tree changed during staging. Nothing was submitted; retry once the checkout is stable")
+    error.code = "source_commit_changed_during_staging"
+    return error
 
 
 def remote_timeout_error(exc: BaseException) -> RemoteJobTransportError | None:
@@ -950,7 +966,7 @@ class RemoteJobTransport:
             raise RemoteJobTransportError(
                 "synchronized job execution is unavailable without an enforced source authority"
             )
-        _require_explicit_source_commit(submission)
+        pinned_commit = _require_explicit_source_commit(submission)
         remote = self._execution_remote(submission.remote_name)
         if self.readiness is not None:
             self.readiness_proof = self.readiness(
@@ -1000,7 +1016,7 @@ class RemoteJobTransport:
             deployment_timeout=submission.deadline_seconds,
         )
         self._validate_deployment(deployed)
-        return self._submit_deployed(remote, deployed, submission)
+        return self._submit_deployed(remote, deployed, submission, pinned_commit=pinned_commit)
 
     def submit_server_cli(self, submission, remote: dict, capability: dict) -> dict:
         """Use the installed fixed CLI contract, without project instance ensure."""
@@ -1166,26 +1182,40 @@ class RemoteJobTransport:
     workspace_busy_wait_seconds: float = 30.0
     _busy_initial_delay = 0.5
     _busy_max_delay = 5.0
+    # A retry is never started with less than this much budget left.
+    _busy_min_retry_seconds = 1.0
 
     def _prepare_workspace_waiting(self, remote: dict, source_path: str, label: str, *,
                                    source_proof=None, request_id=None, project_identity=None) -> str:
         budget = max(0.0, float(self.workspace_busy_wait_seconds or 0))
         deadline = time.monotonic() + budget
         delay = self._busy_initial_delay
+        # The first attempt keeps its normal SSH timeout; every retry must fit
+        # inside the remaining budget, so it is skipped below one second and
+        # its SSH timeout is capped to what is left.
+        timeout_cap = None
         while True:
             try:
                 return self._prepare_workspace(
                     remote, source_path, label, source_proof=source_proof,
-                    request_id=request_id, project_identity=project_identity)
+                    request_id=request_id, project_identity=project_identity,
+                    timeout_cap=timeout_cap)
             except RemoteJobWorkspaceBusy as busy:
                 remaining = deadline - time.monotonic()
-                if not busy.transient or remaining <= 0:
+                if not busy.transient or remaining <= self._busy_min_retry_seconds:
                     raise
-                time.sleep(min(remaining, delay * random.uniform(0.5, 1.0)))
+                pause = min(remaining - self._busy_min_retry_seconds,
+                            delay * random.uniform(0.5, 1.0))
+                time.sleep(max(0.0, pause))
                 delay = min(self._busy_max_delay, delay * 2)
+                remaining = deadline - time.monotonic()
+                if remaining < self._busy_min_retry_seconds:
+                    raise
+                timeout_cap = max(1, int(remaining))
 
     def _prepare_workspace(self, remote: dict, source_path: str, label: str, *,
-                           source_proof=None, request_id=None, project_identity=None) -> str:
+                           source_proof=None, request_id=None, project_identity=None,
+                           timeout_cap: int | None = None) -> str:
         suffix = hashlib.sha256(label.encode()).hexdigest()[:14]
         # Project resolution derives a slug from the deployed workspace name;
         # use hyphens so the copied path remains a valid project root.
@@ -1197,10 +1227,12 @@ class RemoteJobTransport:
             source_path, workspace_path, sandbox_root=sandbox_root,
             source_proof=source_proof, request_id=request_id, project_identity=project_identity,
         )
+        def timeout_for(text: str) -> int:
+            base = OWNERSHIP_REPAIR_TIMEOUT + 60 if "repair-workspace-ownership" in text else 120
+            return base if timeout_cap is None else max(1, min(base, int(timeout_cap)))
+
         result, repaired = refresh_with_self_heal(
-            lambda text: self._run(
-                remote, text, timeout=OWNERSHIP_REPAIR_TIMEOUT + 60
-                if "repair-workspace-ownership" in text else 120),
+            lambda text: self._run(remote, text, timeout=timeout_for(text)),
             command, self.remote_sb_path(remote), workspace_path)
         if getattr(result, "returncode", 1) != 0:
             failure = _materialization_failure(getattr(result, "stdout", ""))
@@ -1243,10 +1275,18 @@ class RemoteJobTransport:
                 or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', deployed['commit']) is None):
             raise RemoteJobTransportError('remote deployment lacks an exact source commit', retryable=False)
 
-    def _submit_deployed(self, remote: dict, deployed: dict, submission) -> dict:
+    def _submit_deployed(self, remote: dict, deployed: dict, submission, *,
+                         pinned_commit: str | None = None) -> dict:
         # Stable request ID lets the remote durable repository replay an uncertain
         # SSH submission safely after a control-plane timeout.
         expected_source = deployed_source(deployed)
+        if pinned_commit is not None and (expected_source['commit'] != pinned_commit
+                                          or source_has_changes(expected_source['dirty_digest'])):
+            # The tree was checked before staging; HEAD may have moved or the
+            # tree gone dirty since. Refuse before any workspace or job write.
+            staged = expected_source['commit']
+            raise source_commit_changed_during_staging(
+                pinned_commit, staged if staged != pinned_commit else None)
         self._lap('workspace')
         workspace_path = self._prepare_workspace_waiting(remote, deployed["target_path"], submission.workspace_label,
             source_proof=deployed, request_id=submission.request_id, project_identity=submission.project_identity)

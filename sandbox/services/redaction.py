@@ -7,6 +7,7 @@ output remains outside the guarantee and must not be described as safe.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from typing import Any, Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -21,15 +22,31 @@ class RedactionError(RuntimeError):
 
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# The same characters as bytes. They are ASCII, so they never occur inside a
+# multibyte UTF-8 sequence and stripping them from bytes matches ``_CONTROL``
+# on the decoded text.
+_CONTROL_BYTES = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_NOT_CONTROL_BYTE = re.compile(rb"[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_KEYWORDS = (
+    r"authorization|cookie|credential|password|passphrase|secret|token|"
+    r"api[_-]?key|private[_-]?key|basic[_-]?auth|access[_-]?key(?:[_-]?id)?"
+)
+# A credential name is a whole run of name characters holding a keyword. The
+# run starts where no name character precedes it, the lookahead proves the
+# keyword, and the captured run is consumed as a unit (an atomic group), so a
+# long run without a separator costs one linear scan instead of a retry at
+# every position and every split. The name is always the whole run because
+# the separator that must follow is not a name character.
+_NAME = (
+    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?:" + _KEYWORDS + r"))"
+    r"(?=(?P<name>[A-Za-z0-9_-]+))(?P=name)"
+)
 _SENSITIVE_NAME = re.compile(
     r"(?i)(?:authorization|cookie|credential|password|passphrase|secret|token|"
     r"api[_-]?key|private[_-]?key|basic[_-]?auth|access[_-]?key(?:[_-]?id)?)s?$"
 )
 _ASSIGNMENT = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
-    r"(?P<name>[A-Za-z0-9_-]*(?:authorization|cookie|credential|password|passphrase|"
-    r"secret|token|api[_-]?key|private[_-]?key|basic[_-]?auth|"
-    r"access[_-]?key(?:[_-]?id)?)[A-Za-z0-9_-]*)"
+    r"(?i)" + _NAME +
     r"(?P<separator>\s*[=:]\s*)(?:bearer\s+|basic\s+)?"
     r"(?:(?P<quote>[\"'])(?P<quoted_value>(?:[^\"'\r\n\\]|\\.)*)(?P=quote)|(?P<value>[^\s,;&\]\[\}\{\"\']+))"
 )
@@ -61,23 +78,28 @@ _SENSITIVE_FLAG = re.compile(
     r"api[-_]?key|private[-_]?key|basic[-_]?auth|access[-_]?key(?:[-_]?id)?)$"
 )
 _PENDING_CREDENTIAL_CONTEXT = re.compile(
-    rb"(?i)(?<![A-Za-z0-9])(?:"
+    rb"(?i)(?:(?<![A-Za-z0-9])(?:"
     rb"authorization[ \t]*:[ \t]*(?:(?:bearer|basic)[ \t]+)?[^\r\n,;&\]\[}{]*|"
-    rb"bearer[ \t]+[^\r\n,;&\]\[}{]*|"
-    rb"[A-Za-z0-9_-]*(?:authorization|cookie|credential|password|passphrase|"
-    rb"secret|token|api[_-]?key|private[_-]?key|basic[_-]?auth|"
-    rb"access[_-]?key(?:[_-]?id)?)[A-Za-z0-9_-]*"
+    rb"bearer[ \t]+[^\r\n,;&\]\[}{]*)|" + _NAME.encode() +
     rb"(?:[ \t]*[=:][ \t]*(?:(?:bearer|basic)[ \t]+)?[^\r\n,;&\]\[}{]*)?"
     rb")[ \t]*\Z"
 )
+# No byte of a pending credential context is one of these, so the context
+# starts after the last of them and the search can begin there.
+_CONTEXT_BREAKS = tuple(bytes([item]) for item in b"\r\n,;&][}{")
 # A quoted assignment value whose closing quote has not arrived yet. Its body
 # may hold delimiters (``,``, ``{``) that end the generic context above.
 _PENDING_OPEN_QUOTED_ASSIGNMENT = re.compile(
-    rb"(?i)(?<![A-Za-z0-9])[A-Za-z0-9_-]*(?:authorization|cookie|credential|password|"
-    rb"passphrase|secret|token|api[_-]?key|private[_-]?key|basic[_-]?auth|"
-    rb"access[_-]?key(?:[_-]?id)?)[A-Za-z0-9_-]*"
-    rb"\s*[=:]\s*(?:(?:bearer|basic)\s+)?[\"'](?:[^\"'\r\n\\]|\\.)*\\?\Z"
+    rb"(?i)" + _NAME.encode() +
+    rb"\s*[=:]\s*(?:(?:bearer|basic)\s+)?(?P<quote>[\"'])(?:[^\"'\r\n\\]|\\.)*"
+    rb"(?P<escape>\\?)\Z"
 )
+# Where a discarded open quoted value can end: its closing quote or a line
+# break, as in ``_ASSIGNMENT``; a backslash escapes the byte after it.
+_QUOTED_VALUE_STOPS = {
+    ord('"'): re.compile(rb'[\\"\r\n]'),
+    ord("'"): re.compile(rb"[\\'\r\n]"),
+}
 # A PEM private key header still being written, or a whole block whose END
 # line has not arrived: the body lines are whitespace-separated key material.
 _PENDING_PRIVATE_KEY = re.compile(
@@ -344,6 +366,25 @@ def require_safe_argv(argv: object) -> None:
         raise ValueError(argv_credential_hint(argv))
 
 
+class _Clean:
+    """``data`` without the control bytes ``redact_text`` strips first.
+
+    Pending credentials are detected on ``text``, the representation the
+    redaction patterns see, so a control byte inside a keyword or a PEM
+    header cannot hide it. ``raw_offset`` maps a position in ``text`` back to
+    the byte in ``data`` that holds that character.
+    """
+
+    def __init__(self, data: bytes) -> None:
+        removed = [match.start() for match in _CONTROL_BYTES.finditer(data)]
+        self.text = _CONTROL_BYTES.sub(b"", data) if removed else data
+        # Position in ``text`` of the character after each removed byte.
+        self._shifts = [offset - index for index, offset in enumerate(removed)]
+
+    def raw_offset(self, position: int) -> int:
+        return position + bisect_right(self._shifts, position)
+
+
 class _CutSafety:
     """Decide whether ``data[:cut]`` can be redacted apart from the rest.
 
@@ -367,6 +408,16 @@ class _CutSafety:
             text = _CONTROL.sub("", self._data.decode("utf-8", errors="replace"))
             self._spans = [match.span() for pattern in _CUT_SPAN_PATTERNS
                            for match in pattern.finditer(text)]
+            # An exact value whose bytes are split by a stripped control byte
+            # appears whole only in the text ``redact_text`` sees. Without
+            # control bytes the raw check in ``safe`` already covers it.
+            stripped = _CONTROL_BYTES.search(self._data) is not None
+            for raw in self._exact_bytes if stripped else ():
+                value = raw.decode("utf-8", errors="replace")
+                start = text.find(value)
+                while len(value) > 1 and start >= 0:
+                    self._spans.append((start, start + len(value)))
+                    start = text.find(value, start + 1)
             self._end = self._position = len(text)
         low, high = sorted((cut, self._cut))
         delta = len(_CONTROL.sub("", self._data[low:high].decode("utf-8", errors="replace")))
@@ -407,6 +458,11 @@ class StreamingRedactor:
         self._exact_values = tuple(normalized)
         self._pending = bytearray()
         self._discarding = False
+        # After an overlong open quoted assignment fails closed, discard
+        # through its closing quote (or line break), never to the next
+        # whitespace inside the quoted value.
+        self._discard_quote: int | None = None
+        self._discard_escaped = False
         # After an overlong open private key block fails closed, discard
         # through its END line rather than to the next whitespace.
         self._discarding_key = False
@@ -428,16 +484,15 @@ class StreamingRedactor:
             self._discard_tail = b""
             chunk = window[end.end():]
         if self._discarding:
-            if final:
-                self._discarding = False
-                return b""
-            boundary = next(
-                (index for index, item in enumerate(chunk) if chr(item).isspace()), None,
-            )
+            boundary = None if final else self._discard_end(chunk)
             if boundary is None:
+                self._discarding = not final
+                if final:
+                    self._discard_quote, self._discard_escaped = None, False
                 return b""
             self._discarding = False
-            chunk = chunk[boundary + 1:]
+            self._discard_quote, self._discard_escaped = None, False
+            chunk = chunk[boundary:]
         data = bytes(self._pending) + chunk
         self._pending.clear()
         if final:
@@ -451,17 +506,22 @@ class StreamingRedactor:
         # ``Authorization: Bearer `` or ``token = `` could emit the context
         # before the next chunk makes the value recognizable. ``hard`` is the
         # earliest byte that must stay withheld whatever the line length.
-        hard = len(data)
-        for pattern in (_PENDING_CREDENTIAL_CONTEXT, _PENDING_OPEN_QUOTED_ASSIGNMENT,
-                        _PENDING_PRIVATE_KEY):
-            context = pattern.search(data)
+        # Every check runs on the control-stripped text ``redact_text`` sees.
+        clean = _Clean(data)
+        text = clean.text
+        hard = len(text)
+        context_start = max(text.rfind(item) for item in _CONTEXT_BREAKS) + 1
+        open_quote = _PENDING_OPEN_QUOTED_ASSIGNMENT.search(text)
+        for context in (_PENDING_CREDENTIAL_CONTEXT.search(text, context_start), open_quote,
+                        _PENDING_PRIVATE_KEY.search(text)):
             if context is not None:
                 hard = min(hard, context.start())
         exact_bytes = tuple(secret.encode() for secret in self._exact_values)
         for raw in exact_bytes:
-            for size in range(1, min(len(raw) - 1, len(data)) + 1):
-                if data.endswith(raw[:size]):
-                    hard = min(hard, len(data) - size)
+            for size in range(1, min(len(raw) - 1, len(text)) + 1):
+                if text.endswith(raw[:size]):
+                    hard = min(hard, len(text) - size)
+        hard = clean.raw_offset(hard)
         safety = _CutSafety(data, exact_bytes)
         # Use the newest whitespace cut that no credential match or exact
         # value crosses. A whitespace boundary can cut a complete exact value,
@@ -475,12 +535,17 @@ class StreamingRedactor:
             if cut is not None:
                 complete, pending = data[:cut], data[cut:]
         if len(pending) > self.max_pending_bytes:
-            opened = _PRIVATE_KEY_OPEN.search(pending)
-            if opened is not None and _PRIVATE_KEY_END.search(pending, opened.end()) is None:
+            pending_text = _Clean(pending).text
+            opened = _PRIVATE_KEY_OPEN.search(pending_text)
+            if opened is not None and _PRIVATE_KEY_END.search(pending_text, opened.end()) is None:
                 self._discarding_key = True
                 self._discard_tail = pending[-128:]
             else:
                 self._discarding = True
+                if open_quote is not None:
+                    # The withheld tail ends inside this quoted value.
+                    self._discard_quote = open_quote.group("quote")[0]
+                    self._discard_escaped = bool(open_quote.group("escape"))
             return redact_text(
                 complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
             ).encode() + REDACTION_FAILED.encode()
@@ -488,6 +553,36 @@ class StreamingRedactor:
         return redact_text(
             complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
         ).encode()
+
+    def _discard_end(self, chunk: bytes) -> int | None:
+        """Offset just past the byte that ends the discarded value, if any."""
+        quote = self._discard_quote
+        if quote is None:
+            boundary = next(
+                (index for index, item in enumerate(chunk) if chr(item).isspace()), None,
+            )
+            return None if boundary is None else boundary + 1
+        position = 0
+        while True:
+            if self._discard_escaped:
+                # Control bytes are stripped before matching, so the escaped
+                # byte is the next one that is not a control byte.
+                escaped = _NOT_CONTROL_BYTE.search(chunk, position)
+                if escaped is None:
+                    return None
+                self._discard_escaped = False
+                position = escaped.end()
+                if chunk[escaped.start()] == 0x0a:
+                    # A backslash cannot escape a line feed; the value ends.
+                    return position
+                continue
+            stop = _QUOTED_VALUE_STOPS[quote].search(chunk, position)
+            if stop is None:
+                return None
+            position = stop.end()
+            if chunk[stop.start()] != 0x5c:
+                return position
+            self._discard_escaped = True
 
     def _overflow_cut(self, data: bytes, keep_from: int, hard: int,
                       safety: "_CutSafety") -> int | None:

@@ -25,13 +25,15 @@ per-target files under `runtime/host-targets/`):
 - which facts are per target and guarded by the target effect lock
   (`target_mutation_port(...)`, `runtime/hosting/locks/<sha256>.lock`);
 - the three-phase reserve, effects, commit/drop shape of `host apply`;
-- when a failed apply or a refused stack submission may free its claims.
+- when a failed apply or a refused stack submission may free its claims;
+- the one lock order that apply and `RecoveryService` share, and the
+  per-zone Cloudflare SSL mode lock.
 
-Not covered: the per-remote registration lock (`registered_remote_lock`),
-which still spans the whole apply so a re-registration cannot repoint a
-remote mid-delivery; recovery (`RecoveryService`) and image activation lock
-shapes, which are unchanged; converting remaining remotes to spec 060
-per-target files (`sb host convert-state` stays the operator step).
+Not covered: the per-remote registration lock (`registered_remote_lock`)
+itself, which still spans the whole apply so a re-registration cannot
+repoint a remote mid-delivery; image activation lock shapes, which are
+unchanged; converting remaining remotes to spec 060 per-target files
+(`sb host convert-state` stays the operator step).
 
 ## Hard Constraints
 
@@ -49,6 +51,15 @@ per-target files (`sb host convert-state` stays the operator step).
 - Existing remotes run older controllers. The new `apply_reservation` field
   lives inside one target record; older readers ignore it and older writers
   keep it (records are carried as opaque mappings).
+- Mixed-revision controllers on one `$SANDBOX_HOME` are not safe together.
+  A pre-0001 controller allocates ports and checks hostnames without reading
+  `apply_reservation`, so it can take a port or name a new controller holds
+  only in Phase B. It also restores a zone's SSL mode without the zone lock,
+  and its recovery takes `state.lock` before the registration lock (the
+  inverted order, which ends in `operation_busy` timeouts, not a hang). Run
+  one controller revision per controller home while any apply is in flight.
+- A Cloudflare zone's SSL mode is one setting shared by every target in the
+  zone. One target's rollback can break another target that saw `strict`.
 
 ## Decisions & Rejected Alternatives
 
@@ -72,6 +83,36 @@ per-target files (`sb host convert-state` stays the operator step).
   record generation and hosting-operation digest), release. Phase B (target
   lock only): builds, Compose, health, edge, DNS. Phase C (global lock):
   drop the reservation on success, or on failure only with pre-effect proof.
+- **Chosen: one lock order.** Target lock (`effect_lock`), then the
+  registration lock (`registered_remote_lock`, recovery's authority guard),
+  then the binding broker lock, then the zone SSL lock, then `state.lock`.
+  `state.lock` is always innermost and brief: no code holds it while taking
+  any of the others. `RecoveryService.recover` reads under a brief state lock
+  to decide whether authority is needed, releases it, takes the authority and
+  broker guards, and then re-reads and re-checks under `state.lock` (a
+  hosting operation that changed in between is `generation_conflict`).
+- **Chosen: a per-zone SSL mode lock.** `RecoveryRepository.zone_ssl_lock`
+  (`runtime/hosting/locks/zone-ssl-<sha256 of zone id>.lock`) covers an
+  apply's read, decision and switch to `strict`
+  (`hosting._ensure_zone_strict`), and its rollback's restore
+  (`hosting._restore_zone_ssl_modes`). Under that lock the rollback reads
+  `zone_dependents`: any other target with a saved hostname, saved DNS row
+  or held reservation in the zone keeps it `strict`. Unreadable state also
+  keeps it `strict`.
+- **Chosen: a retry carries an unresolved predecessor's reservation.**
+  A pending reservation already on the record belongs to an apply with an
+  unknown outcome (killed, crashed). Phase A copies it into the new
+  reservation's `superseded` list (oldest first, at most 16, else
+  `reservation_chain_full`). Ports and names in that list stay held in
+  `reservation_view`, `in_flight_hostname_owner`, `reserved_hostnames`
+  (destroy) and `host stack up`. Releasing the retry's reservation on
+  pre-effect proof puts the latest predecessor back (`finish_reservation`
+  returns `restored`); only a successful apply of the target, or its
+  destroy, drops the chain.
+- **Chosen: `host stack up` uses the same views as `host apply`.** Ports
+  come from every remote name's saved and held reservations (aliases may be
+  one machine; no machine proof is read here). Hostnames are checked against
+  `reservation_view` and `in_flight_hostname_owner` before the remote claim.
 - **Chosen: release only on authoritative pre-effect proof.** A failed apply
   frees its reservation when admission never started (`refused`), or when a
   delivery attempt exists that holds no reservation and recorded no effect
@@ -80,8 +121,13 @@ per-target files (`sb host convert-state` stays the operator step).
   operation must be unchanged since Phase A. A first-apply record that only
   held the reservation is removed; otherwise only the field goes, so saved
   ports stay claimed. `host stack up` frees a fresh claim only on
-  `stack_submission_failed` (job-start refused before acceptance, or never
-  launched); a re-apply keeps its earlier ports, hostnames and worktrees.
+  `stack_submission_failed`: job-start refused before acceptance (a payload
+  with `status: refused` and `ok: false`; any other mix is unknown), or never
+  launched. The remote owner-store claim is rolled back first (a fresh claim
+  released, a re-apply's claim restored to its earlier ports, names and
+  ref); local worktree, manifest and record go only after that succeeds.
+  If the remote rollback fails, the record keeps this run's ports, names and
+  worktree with `last_apply.claim_rollback: failed`, matching the remote.
 - **Chosen: `persist()` writes `hosts.json` only when it changed.** `compose`
   records the loaded legacy document; `persist` skips `write_legacy` when the
   document it would write is identical, and moves its snapshots forward
@@ -113,7 +159,20 @@ per-target files (`sb host convert-state` stays the operator step).
   from other targets until the same target applies again or is destroyed.
 - `host destroy` keeps a DNS row whose name another target's pending
   reservation holds: that apply may be adopting the row without the global
-  lock.
+  lock. Only the final locked read decides this, over the full candidate
+  list: a row whose reservation was released since the first read is
+  removed, and a kept row reports `reserved_by`.
+- Never take the registration, broker or zone SSL lock while `state.lock`
+  is held; take `state.lock` last and release it before any remote or
+  provider call that waits on another lock.
+- A failed apply that switched a zone to `strict` may leave it `strict`
+  (`rollback kept zone ... strict`). That is the intended safe side.
+- `host status --json` reports a pending reservation as `apply_reservation`
+  (operation id, port, hostnames, `superseded` count, `held_ports`); text
+  output prints one `apply reservation:` line. Absent means none is held.
+- Joined remotes: `host stack list` rows read straight from the lifetime
+  store carry `commit_source: "claim"` and `last_apply_source:
+  "unavailable_joined"`; their `commit` is claim-time, not delivered.
 - A `reservation_view` is for checks and allocation only; its synthetic
   `<key>#reserved` rows must never be written.
 - Tests: `tests/test_hosting_state_lock_reservation.py`,
@@ -124,12 +183,19 @@ per-target files (`sb host convert-state` stays the operator step).
 - Code: `sandbox/commands/hosting.py:cmd_host` (apply block),
   `sandbox/commands/hosting.py:_assert_host_apply_names`,
   `sandbox/commands/hosting.py:_host_apply_release_proof`,
+  `sandbox/commands/hosting.py:_ensure_zone_strict`,
+  `sandbox/commands/hosting.py:_restore_zone_ssl_modes`,
+  `sandbox/hosting/recovery/repository.py:RecoveryRepository.zone_ssl_lock`,
+  `sandbox/hosting/recovery/repository.py:new_reservation`,
+  `sandbox/hosting/recovery/repository.py:released_reservation`,
+  `sandbox/hosting/recovery/service.py:RecoveryService.recover`,
   `sandbox/hosting/recovery/repository.py:RecoveryRepository.commit_target`,
   `sandbox/hosting/recovery/repository.py:RecoveryRepository.finish_reservation`,
   `sandbox/hosting/recovery/repository.py:reservation_release_allowed`,
   `sandbox/hosting/state_partition/layout.py:persist`,
   `sandbox/hosting/destroy.py:execute`,
-  `sandbox/commands/host_stack.py:_release_refused_submission`
+  `sandbox/commands/host_stack.py:_release_refused_submission`,
+  `sandbox/commands/host_stack.py:_reserved_loopback_ports`
 - Tests: `tests/test_hosting_state_lock_reservation.py`,
   `tests/test_pre_effect_claim_release.py`, `tests/test_host_stack.py`
 - Related: `docs/plans/2026-12-06-sandbox-turn-efficiency-master-plan.md`
@@ -141,3 +207,10 @@ per-target files (`sb host convert-state` stays the operator step).
 
 - 2026-12-06: Proposed. Reserve-then-release for `host apply`, target-scoped
   checkpoints, change-only `hosts.json` writes, pre-effect-only claim release.
+- 2026-12-06: Review fixes. A retry carries an unresolved predecessor's
+  reservation; one lock order with `state.lock` innermost (recovery
+  restructured); per-zone SSL mode lock with dependents check on rollback;
+  stack up checks ports across remote names and reserved hostnames, rolls
+  the remote claim back first and trusts only `ok: false` refusals; destroy
+  decides reserved DNS rows under its final lock; mixed-revision hazard,
+  `host status` reservation view and joined list provenance documented.

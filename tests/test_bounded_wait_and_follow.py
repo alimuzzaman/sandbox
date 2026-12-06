@@ -9,11 +9,16 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sandbox.application.job_wait import (
+    JOB_START_WAIT_DEFAULT_SECONDS,
+    PENDING_EXIT_CODE,
     WAIT_MAX_SECONDS,
     JobObserver,
     ObservationReadError,
     acceptance_unknown,
     clamp_wait_seconds,
+    wait_exit_code,
+    wait_failure_exit_code,
+    wait_for_receipt,
 )
 from sandbox.jobs.models import JobSubmission, SourceIdentity
 from sandbox.transports.remote_jobs import (
@@ -275,6 +280,150 @@ class SourceCommitTreeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "source_commit_not_checked_out")
 
 
+class SourceCommitStagingRaceTests(SourceCommitTreeTests):
+    """HEAD can move between the tree check and the staged upload."""
+
+    def staged(self, commit, dirty_digest=None):
+        return {"target_path": "/srv/deploy/src", "identity": "sha256:" + "1" * 64,
+                "content_digest": "sha256:" + "2" * 64, "commit": commit,
+                "dirty_digest": dirty_digest}
+
+    def racing_transport(self, deployed):
+        transport = RemoteJobTransport(
+            deploy=lambda *_a, **_k: deployed(), remote_lookup=lambda _name: {},
+            ssh_run=lambda *_a, **_k: self.fail("no SSH call may follow a staging race"),
+            remote_sb_path=lambda _record: "/fixed/sb")
+        transport._execution_remote = lambda _name: {}
+        transport._deploy = lambda *_a, **_k: deployed()
+        transport._prepare_workspace_waiting = lambda *_a, **_k: self.fail(
+            "the workspace must not be prepared for a raced commit")
+        return transport
+
+    def test_head_moving_during_staging_is_refused_before_submission(self):
+        root, head = self.checkout()
+
+        def deploy_after_head_moved():
+            Path(root, "a.txt").write_text("moved\n")
+            self.git(root, "-c", "commit.gpgsign=false", "commit", "-qam", "moved")
+            return self.staged(self.git(root, "rev-parse", "HEAD"))
+
+        with self.assertRaises(RemoteJobTransportError) as caught:
+            self.racing_transport(deploy_after_head_moved).submit(self.submission(root, head))
+        self.assertEqual(caught.exception.code, "source_commit_changed_during_staging")
+        self.assertFalse(caught.exception.retryable)
+
+    def test_tree_going_dirty_during_staging_is_refused(self):
+        root, head = self.checkout()
+        transport = self.racing_transport(lambda: self.staged(head, "sha256:" + "3" * 64))
+        with self.assertRaises(RemoteJobTransportError) as caught:
+            transport.submit(self.submission(root, head))
+        self.assertEqual(caught.exception.code, "source_commit_changed_during_staging")
+
+    def test_staged_commit_matching_the_check_proceeds(self):
+        root, head = self.checkout()
+        transport = self.racing_transport(lambda: self.staged(head))
+        transport._prepare_workspace_waiting = lambda *_a, **_k: (_ for _ in ()).throw(
+            RuntimeError("reached workspace preparation"))
+        with self.assertRaisesRegex(RuntimeError, "reached workspace preparation"):
+            transport.submit(self.submission(root, head))
+
+
+class WorkspaceBusyRetryDeadlineTests(unittest.TestCase):
+    """A busy retry never outlives the pre-acceptance budget."""
+
+    BUSY = json.dumps({"ok": False, "code": "workspace_materialization_busy", "error": "busy",
+                       "detail": {"busy_cause": "materialization_lock_held"}})
+
+    def run_with(self, *, budget, first_call_seconds):
+        from sandbox.transports import remote_jobs
+        clock = FakeClock()
+        timeouts = []
+
+        def run(_remote, _text, *, timeout):
+            timeouts.append(timeout)
+            clock.now += first_call_seconds if len(timeouts) == 1 else 0.1
+            return SimpleNamespace(returncode=1, stdout=self.BUSY, stderr="")
+
+        transport = RemoteJobTransport(deploy=lambda *_a, **_k: {}, remote_lookup=lambda _n: {},
+                                       ssh_run=lambda *_a, **_k: None,
+                                       remote_sb_path=lambda _r: "/fixed/sb")
+        transport.workspace_busy_wait_seconds = budget
+        transport._run = run
+        with patch.object(remote_jobs.time, "monotonic", clock), \
+                patch.object(remote_jobs.time, "sleep", clock.sleep), \
+                patch.object(remote_jobs.random, "uniform", lambda _a, b: b):
+            with self.assertRaises(remote_jobs.RemoteJobWorkspaceBusy):
+                transport._prepare_workspace_waiting({}, "/srv/deploy/src", "shared")
+        return clock, timeouts
+
+    def test_no_retry_starts_when_the_budget_is_spent(self):
+        clock, timeouts = self.run_with(budget=30, first_call_seconds=29.5)
+        self.assertEqual(timeouts, [120])
+        self.assertLessEqual(clock.now, 30)
+
+    def test_every_retry_timeout_fits_the_remaining_budget(self):
+        clock, timeouts = self.run_with(budget=30, first_call_seconds=20)
+        self.assertGreater(len(timeouts), 1)
+        self.assertEqual(timeouts[0], 120)
+        self.assertTrue(all(1 <= value <= 10 for value in timeouts[1:]), timeouts)
+        self.assertLessEqual(clock.now, 30 + 0.1 * len(timeouts))
+
+
+class WaitExitCodeTests(unittest.TestCase):
+    def test_pending_is_75_failure_is_1_success_is_0(self):
+        cases = {
+            "pending": ([{"job_id": PARENT, "lifecycle": "running"}], PENDING_EXIT_CODE),
+            "failed": ([{"job_id": PARENT, "lifecycle": "failed", "exit_code": 2}], 1),
+            "unavailable": ([ObservationReadError("ssh")], PENDING_EXIT_CODE),
+            "succeeded": ([{"job_id": PARENT, "lifecycle": "succeeded"}], 0),
+        }
+        for name, (script, expected) in cases.items():
+            with self.subTest(name):
+                summary = observer({PARENT: script}, FakeClock()).observe(PARENT, budget_seconds=3)
+                self.assertEqual(wait_exit_code(summary), expected)
+                self.assertEqual(summary["wait_exit_code"], expected)
+                if expected:
+                    self.assertEqual(wait_failure_exit_code(summary), expected)
+        self.assertEqual(PENDING_EXIT_CODE, 75)
+
+    def test_job_start_wait_defaults_to_300_seconds_and_honours_an_explicit_timeout(self):
+        seen = []
+
+        class Recorder:
+            last_state = None
+
+            def observe(self, job_id, *, budget_seconds, **_kwargs):
+                seen.append(budget_seconds)
+                return {"ok": False, "status": "pending"}
+
+        for value in (None, 45, 9999):
+            wait_for_receipt({"job_id": PARENT}, Recorder(), budget_seconds=value,
+                             request_id="req-1", announce=False)
+        self.assertEqual(seen, [JOB_START_WAIT_DEFAULT_SECONDS, 45, WAIT_MAX_SECONDS])
+        self.assertEqual(JOB_START_WAIT_DEFAULT_SECONDS, 300)
+        self.assertEqual(clamp_wait_seconds(None), 20)
+
+    def test_job_status_wait_exits_75_while_pending_and_1_on_failure(self):
+        from sandbox.commands import jobs_runtime
+
+        for lifecycle, expected in (("running", PENDING_EXIT_CODE), ("failed", 1)):
+            with self.subTest(lifecycle):
+                service = SimpleNamespace(
+                    get=lambda _job_id, lc=lifecycle: {"job_id": PARENT, "lifecycle": lc},
+                    read_output=lambda *_a, **_k: "")
+                args = SimpleNamespace(job_id=PARENT, job_id_option=None, remote=None,
+                                       local=True, wait=True, max_seconds=1,
+                                       follow_children=False, json=True)
+                with patch.object(jobs_runtime, "durable_job_dependencies",
+                                  return_value={"job_service": service}), \
+                        patch("builtins.print") as printed:
+                    with self.assertRaises(SystemExit) as exited:
+                        jobs_runtime.cmd_job_status(None, args)
+                self.assertEqual(exited.exception.code, expected)
+                payload = json.loads(printed.call_args[0][0])
+                self.assertEqual(payload["wait_exit_code"], expected)
+
+
 class CliSurfaceTests(unittest.TestCase):
     def run_sb(self, *argv, home):
         return run_test_process([sys.executable, str(ROOT / "sb"), *argv], cwd=str(ROOT),
@@ -289,6 +438,8 @@ class CliSurfaceTests(unittest.TestCase):
         self.assertEqual(start.returncode, 0, start.stderr)
         self.assertEqual(status.returncode, 0, status.stderr)
         self.assertIn("--wait-timeout", start.stdout)
+        self.assertIn("75", start.stdout)
+        self.assertIn("75", status.stdout)
         for flag in ("--wait", "--max-seconds", "--follow-children"):
             self.assertIn(flag, status.stdout)
 

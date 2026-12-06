@@ -273,8 +273,10 @@ def configure_start_parser(parser) -> None:
     parser.add_argument("--wait", action="store_true",
                         help="wait for the outcome inside a bounded budget (see --wait-timeout)")
     parser.add_argument("--wait-timeout", type=int, default=None, metavar="SECONDS",
-                        help="--wait budget in whole seconds (default 20, clamped to 1-480); "
-                             "a job still running returns status=pending with a resume_cmd")
+                        help="--wait budget in whole seconds (default 300, clamped to 1-480); "
+                             "a job still running returns status=pending with a resume_cmd and "
+                             "exits 75 (EX_TEMPFAIL): resume it, never resubmit. Exit 0 = "
+                             "succeeded, 1 = failed or refused")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("command", nargs="...", help="argv after --")
 
@@ -287,7 +289,9 @@ def configure_status_parser(parser) -> None:
     parser.add_argument("--wait", action="store_true",
                         help="poll until the job ends or --max-seconds passes; returns a resumable summary")
     parser.add_argument("--max-seconds", type=int, default=None, metavar="SECONDS",
-                        help="--wait budget in whole seconds (default 20, clamped to 1-480)")
+                        help="--wait budget in whole seconds (default 20, clamped to 1-480); "
+                             "exits 75 (EX_TEMPFAIL) while pending or unobservable, "
+                             "1 on a failed job, 0 on success")
     parser.add_argument("--follow-children", action="store_true",
                         help="also wait for the retained child_jobs of a server-cli parent; "
                              "ok only when every child succeeded (implies --wait)")
@@ -672,8 +676,9 @@ def cmd_job_start(_cfg, args) -> None:
         interval = .2
     waited = bool(getattr(args, "wait", False))
     if waited:
-        # Bounded (default 20 s, at most 480 s): a job still running comes
-        # back as status=pending with a resume_cmd, never as an open wait.
+        # Bounded (default 300 s, at most 480 s): a job still running comes
+        # back as status=pending with a resume_cmd and exit 75, never as an
+        # open wait.
         from sandbox.application.job_wait import wait_for_receipt
         observer = _job_observer(read_state, owner, interval=interval,
                                  remote=target.remote_name if target.kind == "remote" else None)
@@ -698,11 +703,11 @@ def cmd_job_start(_cfg, args) -> None:
             if details:
                 print(details)
     # --wait reports the job's outcome: exit 0 only when the job (and every
-    # followed child) succeeded inside the budget.
+    # followed child) succeeded inside the budget; 75 while it is resumable.
     if waited:
-        from sandbox.application.job_wait import wait_succeeded
+        from sandbox.application.job_wait import wait_failure_exit_code, wait_succeeded
         if accepted["result"].get("lifecycle") != "succeeded" or not wait_succeeded(accepted):
-            raise SystemExit(1)
+            raise SystemExit(wait_failure_exit_code(accepted))
 
 
 def _normalize_observation_job_id(args) -> str:
@@ -775,14 +780,15 @@ def cmd_job_status(_cfg, args) -> None:
                 raise SystemExit(1)
             _die(f"{missing['code']}: {missing['error']}. {missing['hint']}")
     if waiting:
-        from sandbox.application.job_wait import status_wait_text, wait_succeeded
+        from sandbox.application.job_wait import (status_wait_text, wait_failure_exit_code,
+                                                  wait_succeeded)
         observer = _job_observer(read_state, owner, remote=args.remote, interval=interval)
         summary = observer.observe(args.job_id, budget_seconds=getattr(args, "max_seconds", None),
                                    follow_children=bool(getattr(args, "follow_children", False)),
                                    first=result)
         print(json.dumps(summary, sort_keys=True) if args.json else status_wait_text(summary))
         if not wait_succeeded(summary):
-            raise SystemExit(1)
+            raise SystemExit(wait_failure_exit_code(summary))
         return
     if args.json:
         print(json.dumps({"ok": True, **result}, sort_keys=True))

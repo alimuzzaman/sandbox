@@ -196,16 +196,10 @@ def _names_reserved_elsewhere(state: dict, key: str) -> set:
 
     That apply writes its DNS rows without the shared state lock, so a row it
     is adopting may not be saved yet; destroy leaves rows with these names.
+    An unresolved predecessor reservation a retry superseded counts too.
     """
-    from sandbox.hosting.recovery.repository import pending_reservation
-    names = set()
-    for other_key, other in (state.get("hosts") or {}).items():
-        if other_key == key:
-            continue
-        reservation = pending_reservation(other)
-        if reservation is not None:
-            names |= {name for name in reservation.get("hostnames") or [] if isinstance(name, str)}
-    return names
+    from sandbox.hosting.recovery.repository import reserved_hostnames
+    return set(reserved_hostnames(state, key))
 
 
 def _reserved_row(item, names: set) -> bool:
@@ -651,6 +645,18 @@ def _kept_shared_row(item: dict) -> dict:
     return {"zone_id": item.get("zone_id"), "state": "kept_shared", "record_id": record_id}
 
 
+def _kept_row_evidence(item: dict, held: set, reserved: dict) -> dict:
+    """A kept row's report; one kept for another target's pending apply names it."""
+    row = _kept_shared_row(item)
+    if not (_record_identities(item) & held):
+        applied = item.get("applied") if isinstance(item, dict) else None
+        name = applied.get("name") if isinstance(applied, dict) else None
+        owner = reserved.get(name.strip().rstrip(".").lower()) if isinstance(name, str) else None
+        if owner:
+            row["reserved_by"] = owner
+    return row
+
+
 @contextlib.contextmanager
 def _target_lease(entry: dict, project: str, environment: str):
     from sandbox.core._paths import RUNTIME_DIR
@@ -765,10 +771,11 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
             if isinstance(zone, str) and zone and not any(claim["zone"] == zone for claim in claims):
                 claims.append({"mode": "shared", "zone": zone})
         held = _records_held_elsewhere(state, key)
-        reserved = _names_reserved_elsewhere(state, key)
+        # Rows a pending reservation names stay candidates: that apply may be
+        # refused and release its claim before the final locked read below,
+        # which alone decides whether they are removed or kept.
         found["_records"] = [item for item in _target_dns_records(record)
-                             if not (_record_identities(item) & held)
-                             and not _reserved_row(item, reserved)]
+                             if not (_record_identities(item) & held)]
         if not found["found"]:
             # Older releases persisted failed releases outside the host record,
             # so this is the only path that can retry them after state removal.
@@ -858,10 +865,14 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                 # holds its name in a pending reservation, or has not started.
                 state = hosting.load_host_state()
                 held = _records_held_elsewhere(state, key)
-                reserved = _names_reserved_elsewhere(state, key)
+                # The full candidate list is checked here: a reservation released
+                # since the first read no longer protects its rows, and a row a
+                # still-pending reservation names is kept with who holds it.
+                from sandbox.hosting.recovery.repository import reserved_hostnames
+                reserved = reserved_hostnames(state, key)
                 shared = [item for item in found["_records"]
                           if _record_identities(item) & held or _reserved_row(item, reserved)]
-                cloud = [_kept_shared_row(item) for item in shared]
+                cloud = [_kept_row_evidence(item, held, reserved) for item in shared]
                 found["_records"] = [item for item in found["_records"]
                                      if not any(item is kept for kept in shared)]
                 if client is not None:

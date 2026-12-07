@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import json
 import re
 import shlex
+import subprocess
 from typing import Any, Callable, Mapping
 
 from sandbox.services.redaction import redact_structure, redact_text
@@ -23,18 +24,47 @@ _MAX_REMOTE_JSON_BYTES = 1_048_576
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _SAFE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SAFE_ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
+_SAFE_REMOTE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 
 class RemoteWorkspaceError(RuntimeError):
     """Stable failure raised by the workspace control-plane boundary."""
 
-    def __init__(self, code: str, message: str, *, detail: str | None = None) -> None:
+    def __init__(self, code: str, message: str, *, detail: str | None = None,
+                 retryable: bool | None = None, timeout_seconds: int | None = None,
+                 hint: str | None = None) -> None:
         if not isinstance(code, str) or not _SAFE_ERROR_CODE.fullmatch(code):
             code = "workspace_remote_failed"
         self.code = code
         self.detail = _safe_detail(detail or message)
         self.message = self.detail or _safe_detail(message) or "remote workspace operation failed"
+        self.retryable = retryable if isinstance(retryable, bool) else None
+        self.timeout_seconds = (
+            timeout_seconds if isinstance(timeout_seconds, int)
+            and not isinstance(timeout_seconds, bool) and timeout_seconds > 0 else None)
+        self.hint = (_safe_detail(hint, limit=256) or None) if hint else None
         super().__init__(f"{code}: {self.message}")
+
+
+def _timeout_error(remote_name: str, timeout: int, action: str) -> RemoteWorkspaceError:
+    """Name a local SSH timeout without echoing the SSH argv.
+
+    The remote command may still be running, so the operation is never
+    replayed here; the caller decides whether to retry.
+    """
+    name = remote_name if isinstance(remote_name, str) and _SAFE_REMOTE_NAME.fullmatch(remote_name) else None
+    check = f"./sb remote service status {name}" if name else "./sb remote service status <name>"
+    hint = (f"retry the same command; if it keeps timing out, check the remote with {check}")
+    return RemoteWorkspaceError(
+        "workspace_remote_timeout",
+        f"remote workspace {action} did not answer within {timeout}s; "
+        f"the remote may still be running it; {hint}",
+        retryable=True, timeout_seconds=timeout, hint=hint,
+    )
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    return isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
 
 
 @dataclass(frozen=True)
@@ -225,11 +255,14 @@ class RemoteWorkspaceTransport:
     def _control(self, remote_name: str, argv: list[str], *, timeout: int | None = None) -> dict[str, Any]:
         remote = self._remote(remote_name)
         command = self._command(remote, argv)
+        budget = timeout or self.timeout_seconds
         try:
-            result = self.ssh_run(remote, command, timeout=timeout or self.timeout_seconds)
+            result = self.ssh_run(remote, command, timeout=budget)
         except RemoteWorkspaceError:
             raise
         except Exception as exc:  # injected runner failures have one stable code
+            if _is_timeout(exc):
+                raise _timeout_error(remote_name, budget, argv[1] if len(argv) > 1 else "operation") from None
             detail = _safe_detail(str(exc))
             raise RemoteWorkspaceError(
                 "workspace_remote_failed", detail or "remote runner failed"
@@ -348,12 +381,14 @@ class RemoteWorkspaceTransport:
                 "workspace_remote_unavailable", "controller archive transport is unavailable")
         remote = self._remote(remote_name)
         command = self._command(remote, args)
+        budget = max(self.timeout_seconds, 120)
         try:
             result = self.ssh_process(
-                remote, command, input_data=archive_bytes,
-                timeout=max(self.timeout_seconds, 120),
+                remote, command, input_data=archive_bytes, timeout=budget,
             )
-        except Exception:
+        except Exception as exc:
+            if _is_timeout(exc):
+                raise _timeout_error(remote_name, budget, "publish-sync") from None
             raise RemoteWorkspaceError(
                 "workspace_remote_failed", "remote controller upload failed") from None
         payload = _parse_envelope(_last_result_field(result, "stdout"))

@@ -769,7 +769,31 @@ def _owner_sign_in_refusal(exc: BaseException) -> BaseException:
     return exc
 
 
+PANEL_RELEASE_MISSING = {
+    'ok': False, 'code': 'sign_in_unavailable', 'reason': 'panel_release_missing',
+    'message': ("This panel is running from a Sandbox release that is no longer installed. "
+                "Restart it on the server with `systemctl --user restart sandbox-web.service`, "
+                "then sign in again."),
+}
+
+
+def _panel_release_missing() -> bool:
+    """True when the tree this panel process was started from is gone.
+
+    A runtime migrate can prune the release an old panel process still runs
+    from; every lazy import and config read then fails, so name that instead
+    of the generic refusal.
+    """
+    from sandbox.core import _paths
+    try:
+        return not (_paths.ROOT.is_dir() and _paths.CONFIG.is_file())
+    except OSError:
+        return True
+
+
 def _web_sign_in(payload, *, owner_request=None) -> tuple[int, dict]:
+    if _panel_release_missing():
+        return 409, dict(PANEL_RELEASE_MISSING)
     from sandbox.hosting import panel_access
     from sandbox.hosting.share import append_audit, audit_record
 
@@ -812,6 +836,9 @@ def _web_sign_in(payload, *, owner_request=None) -> tuple[int, dict]:
             audit('failed')
         except Exception:
             pass
+        if _panel_release_missing():
+            # Pruned while this request ran.
+            return 409, dict(PANEL_RELEASE_MISSING)
         return 409, {'ok': False, 'code': 'sign_in_unavailable',
                      'message': 'Sign-in unavailable. Check the recorded WordPress autologin declaration and remote.'}
 
@@ -989,6 +1016,9 @@ def cmd_web(cfg, args) -> None:
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             except (ValueError, RecursionError):  # deep nesting fits in 4 KiB
                 payload = None
+            if self.path == _SIGN_IN_PATH and _panel_release_missing():
+                # Before any lazy import: those fail too from a pruned release.
+                return self._send(409, json.dumps(PANEL_RELEASE_MISSING), no_store=True)
             owner_request = None
             if self.path in (_SHARE_PATH, _SIGN_IN_PATH) and _hosts_control_service():
                 from sandbox.hosting import owner_panel_gate

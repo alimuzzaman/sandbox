@@ -276,6 +276,34 @@ _LEGACY_ID = re.compile(r"ws_[0-9a-f]{32}")
 _MAX_RETIRE_RECORDS = 200
 
 
+def _correlate_indexed(records: Iterable[LegacyWorkspace],
+                       evidence: Iterable[Any] | Mapping[str, Any] | None,
+                       *, project_identity: str | None = None,
+                       ) -> tuple[LegacyWorkspace, ...]:
+    """Run :func:`correlate` with evidence indexed by namespace and label.
+
+    ``correlate`` compares every legacy leaf with every evidence row. A
+    controller with thousands of legacy leaves and tens of thousands of job
+    rows made that hundreds of millions of comparisons, which is how a remote
+    ``workspace list`` outlived its 60 second SSH budget. A leaf only ever
+    matches rows with its own label and either the same namespace or the
+    dash-separated form of the row's namespace, and only the distinct project
+    identities of those rows decide the outcome. So each leaf is correlated
+    alone against one row per matching identity: same result, O(leaves + rows).
+    """
+    by_key: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    for row in normalize_evidence(evidence):
+        namespace, label = row["namespace"], row["label"]
+        for key_namespace in {namespace, namespace.replace(":", "-")}:
+            by_key.setdefault((key_namespace, label), {}).setdefault(
+                row["project_identity"], row)
+    result: list[LegacyWorkspace] = []
+    for record in records:
+        matched = tuple(by_key.get((record.namespace, record.label), {}).values())
+        result.extend(correlate((record,), matched, project_identity=project_identity))
+    return tuple(result)
+
+
 def _legacy_workspace_id(path: str) -> str:
     """The opaque id a migration plan shows for one legacy metadata leaf."""
     return "ws_" + hashlib.sha256(path.encode()).hexdigest()[:32]
@@ -1051,12 +1079,16 @@ class WorkspaceRepository:
         return alias, added
 
     # ---- Row conversion and lookups --------------------------------------
-    def _record(self, connection: sqlite3.Connection, row: sqlite3.Row) -> WorkspaceRecord:
-        aliases = [item[0] for item in connection.execute(
-            "SELECT alias FROM workspace_aliases WHERE workspace_id=? ORDER BY alias", (row["workspace_id"],))]
-        bindings = [dict(item) for item in connection.execute(
-            "SELECT resource_type,resource_id,status,metadata_json FROM workspace_bindings "
-            "WHERE workspace_id=? ORDER BY resource_type,resource_id", (row["workspace_id"],))]
+    def _record(self, connection: sqlite3.Connection, row: sqlite3.Row, *,
+                aliases: list[str] | None = None,
+                bindings: list[dict[str, Any]] | None = None) -> WorkspaceRecord:
+        if aliases is None:
+            aliases = [item[0] for item in connection.execute(
+                "SELECT alias FROM workspace_aliases WHERE workspace_id=? ORDER BY alias", (row["workspace_id"],))]
+        if bindings is None:
+            bindings = [dict(item) for item in connection.execute(
+                "SELECT resource_type,resource_id,status,metadata_json FROM workspace_bindings "
+                "WHERE workspace_id=? ORDER BY resource_type,resource_id", (row["workspace_id"],))]
         for binding in bindings:
             try:
                 metadata = json.loads(binding.pop("metadata_json") or "{}")
@@ -1434,21 +1466,39 @@ class WorkspaceRepository:
             return []
         try:
             rows = connection.execute("SELECT * FROM workspaces ORDER BY label,workspace_id").fetchall()
-            return [self._record(connection, row) for row in rows]
+            # Two set reads instead of two queries per row: the index holds
+            # every workspace ever registered, so per-row lookups grew with
+            # history on every listing.
+            aliases: dict[str, list[str]] = {}
+            for item in connection.execute(
+                    "SELECT workspace_id,alias FROM workspace_aliases ORDER BY workspace_id,alias"):
+                aliases.setdefault(item[0], []).append(item[1])
+            bindings: dict[str, list[dict[str, Any]]] = {}
+            for item in connection.execute(
+                    "SELECT workspace_id,resource_type,resource_id,status,metadata_json "
+                    "FROM workspace_bindings ORDER BY workspace_id,resource_type,resource_id"):
+                binding = dict(item)
+                bindings.setdefault(binding.pop("workspace_id"), []).append(binding)
+            return [self._record(
+                connection, row,
+                aliases=aliases.get(row["workspace_id"], []),
+                bindings=bindings.get(row["workspace_id"], []),
+            ) for row in rows]
         finally:
             connection.close()
 
     def list(self, project_identity: str | None = None, *, include_legacy: bool = True) -> list[WorkspaceRecord]:
-        indexed = self._indexed()
+        all_indexed = self._indexed()
+        indexed = all_indexed
         if project_identity is not None:
             indexed = [item for item in indexed if item.project_identity == project_identity or item.status in {"unresolved", "conflict", "incomplete", "invalid"}]
         if not include_legacy:
             return indexed
         evidence = self._read_evidence()
         scan = scan_legacy(self.legacy_root)
-        correlated = self._settle(correlate(self._records_with_findings(scan), evidence,
-                                            project_identity=project_identity),
-                                  self._settled())
+        correlated = self._settle(_correlate_indexed(self._records_with_findings(scan), evidence,
+                                                     project_identity=project_identity),
+                                  self._settled(indexed_records=all_indexed))
         known_keys = {(item.namespace, item.label) for item in indexed}
         synthetic = []
         observed_at = _timestamp(self.clock)
@@ -1483,10 +1533,14 @@ class WorkspaceRepository:
             ))
         return tuple(records)
 
-    def _settled(self, *, read_only: bool = False) -> tuple[dict[str, tuple], frozenset[str]]:
+    def _settled(self, *, read_only: bool = False,
+                 indexed_records: Iterable[WorkspaceRecord] | None = None,
+                 ) -> tuple[dict[str, tuple], frozenset[str]]:
         """Index rows by id and the source keys of retired legacy leaves."""
+        if indexed_records is None:
+            indexed_records = self._indexed(read_only=read_only)
         indexed = {item.workspace_id: (item.project_identity, item.label, item.path)
-                   for item in self._indexed(read_only=read_only)}
+                   for item in indexed_records}
         connection = self._connect_read_only() if read_only else self._connect()
         if connection is None:
             return indexed, frozenset()
@@ -1544,7 +1598,7 @@ class WorkspaceRepository:
         ``excluded`` result, on the other hand, is outside the requested
         project scope and must be omitted from both the plan and apply rescan.
         """
-        correlated = WorkspaceRepository._settle(correlate(
+        correlated = WorkspaceRepository._settle(_correlate_indexed(
             WorkspaceRepository._records_with_findings(scan),
             evidence,
             project_identity=project_identity,
@@ -1563,8 +1617,8 @@ class WorkspaceRepository:
         _name(namespace, "legacy namespace")
         _name(label, "workspace label")
         scan = scan_legacy(self.legacy_root, expected_namespace=namespace)
-        correlated = correlate(
-            self._records_with_findings(scan), normalize_evidence(evidence),
+        correlated = _correlate_indexed(
+            self._records_with_findings(scan), evidence,
             project_identity=project_identity,
         )
         return tuple(item for item in correlated if item.label == label)
@@ -1578,8 +1632,8 @@ class WorkspaceRepository:
         evidence = self._read_evidence(raw_jobs)
         projection_jobs = self._extract_projection_jobs(raw_jobs)
         scan = scan_legacy(self.legacy_root)
-        correlated = self._settle(correlate(self._records_with_findings(scan), evidence),
-                                  self._settled(read_only=True))
+        correlated = self._settle(_correlate_indexed(self._records_with_findings(scan), evidence),
+                                  self._settled(read_only=True, indexed_records=indexed))
         known_keys = {(item.namespace, item.label) for item in indexed}
         synthetic = []
         observed_at = _timestamp(self.clock)
@@ -2150,7 +2204,7 @@ class WorkspaceRepository:
     def _legacy_by_id(self) -> dict[str, LegacyWorkspace]:
         scan = scan_legacy(self.legacy_root)
         correlated = self._settle(
-            correlate(self._records_with_findings(scan), self._read_evidence()),
+            _correlate_indexed(self._records_with_findings(scan), self._read_evidence()),
             self._settled())
         return {_legacy_workspace_id(item.path): item for item in correlated}
 

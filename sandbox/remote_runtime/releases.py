@@ -35,9 +35,20 @@ imports it. Actions:
     Print the release ``previous`` points at, when it is complete.
 ``restore HOME RUNTIME_REV UNIT_PATH SOURCE_RECEIPT ORIGIN_PATH``
     Put a release's recorded unit, source receipt and owner origin back.
+``panels HOME``
+    Restart each active Sandbox panel user unit (``PANEL_UNITS``) so it
+    leaves the release ``current`` pointed at when it started. An inactive or
+    absent unit is skipped. A failed restart holds the releases its old
+    process ran from (``.panel-hold.json``) until a later restart succeeds or
+    the unit is removed. Prints one ``sandbox-panels:`` JSON line; never fails.
 ``gc HOME``
-    Keep ``current``, ``previous`` and the last ``KEEP`` activated releases;
-    remove older ones that no live process references. Also remove upload
+    Keep ``current``, ``previous``, the last ``KEEP`` activated releases and
+    any release a failed panel restart holds; remove older ones that no live
+    process references. A process started through ``current`` or ``sb-src``
+    (its argv names the alias, not the release) is matched to the release
+    that was active when it started, from the activation log
+    (``.activations.json``) and marker stamps; when that cannot be told,
+    every release is kept. Also remove upload
     staging directories (``.sb-src-stage-*``) older than three hours that no
     live process uses: prepare renames a stage it builds, so these are left
     by interrupted or pre-release installs.
@@ -66,6 +77,13 @@ KEEP = 3
 NAME = re.compile(r"[0-9a-f]{24}|legacy-[0-9]{10,12}")
 STAGE = re.compile(r"\.sb-src-stage-(?:[0-9a-f]{12}-[0-9a-f]{32}|tmp\.[A-Za-z0-9]{6,})")
 STAGE_AGE = 3 * 3600  # above the longest upload (remote._RUNTIME_SOURCE_UPLOAD_TIMEOUT_MAX)
+PROC = "/proc"
+ACTIVATIONS = ".activations.json"
+ACTIVATIONS_KEPT = 64
+PANEL_HOLD = ".panel-hold.json"
+PANEL_UNITS = ("sandbox-web.service",)
+PANEL_PREFIX = "sandbox-panels: "
+SKEW = 2.0  # seconds: process start time (tick and btime rounding) against activation stamps
 uid = os.geteuid()
 
 def fail(code, message):
@@ -317,6 +335,7 @@ def activate(rev, unit_path, origin_path):
                 os.symlink("current", LEGACY); steps.append("legacy_link")
         os.utime(os.path.join(REL, rev, MARKER))
         fsync_dir(home)
+        note_activation(rev)
         _heal_routine_unit()
     except Exception as exc:
         try:
@@ -353,6 +372,9 @@ def revert(state):
     if "current" in steps:
         restore_link(CURRENT, state.get("had_current"), state.get("current"))
     fsync_dir(home)
+    restored = target_name(CURRENT)
+    if restored is not None:
+        note_activation(restored)
 
 def copy_private(source, target):
     if os.path.isfile(source) and not os.path.islink(source):
@@ -375,35 +397,186 @@ def restore(rev, unit_path, receipt_path, origin_path):
                          (origin_path, ".owner-origin.json")):
         copy_private(os.path.join(REL, rev, kept), target)
 
+def read_json(path, default):
+    try:
+        with open(path) as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return default
+
+def note_activation(name):
+    """Append ``[time, name]`` to the bounded activation log (best effort)."""
+    log = read_json(os.path.join(REL, ACTIVATIONS), [])
+    log = [item for item in log if isinstance(item, list) and len(item) == 2
+           and isinstance(item[0], (int, float)) and isinstance(item[1], str)] \
+        if isinstance(log, list) else []
+    log.append([time.time(), name])
+    try:
+        put(os.path.join(REL, ACTIVATIONS), json.dumps(log[-ACTIVATIONS_KEPT:]))
+    except (OSError, SystemExit):
+        pass
+
+def activation_stamps():
+    """``(time, name)`` for every known activation: the log, then marker mtimes."""
+    stamps = set()
+    for item in read_json(os.path.join(REL, ACTIVATIONS), []) or ():
+        if isinstance(item, list) and len(item) == 2 and isinstance(item[0], (int, float)) \
+                and isinstance(item[1], str) and NAME.fullmatch(item[1]):
+            stamps.add((float(item[0]), item[1]))
+    for stamp, name, ok, _rev in listing():
+        if ok:
+            stamps.add((stamp, name))
+    return sorted(stamps)
+
+def boot_time():
+    try:
+        with open(os.path.join(PROC, "stat")) as handle:
+            for line in handle:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+def started(pid, boot):
+    """Wall-clock start time of ``pid``, else None."""
+    if boot is None:
+        return None
+    try:
+        with open(os.path.join(PROC, pid, "stat")) as handle:
+            text = handle.read()
+        ticks = float(text[text.rindex(")") + 2:].split()[19])
+        return boot + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+
+def ran_from(start, stamps):
+    """Releases active when a process started at ``start``; None when unknown."""
+    if start is None:
+        return None
+    before = [name for stamp, name in stamps if stamp <= start + SKEW]
+    if not before:
+        return None
+    # Within the stamp rounding window either neighbour may be the one.
+    near = {name for stamp, name in stamps if abs(stamp - start) <= SKEW}
+    return {before[-1]} | near
+
+def pid_texts(pid):
+    """Paths a process names: cwd, exe, argv (resolved) and mapped files."""
+    texts, aliased = [], False
+    aliases = tuple(os.path.abspath(path) for path in (CURRENT, LEGACY))
+    for link_name in ("cwd", "exe"):
+        try:
+            texts.append(os.readlink(os.path.join(PROC, pid, link_name)))
+        except OSError:
+            pass
+    try:
+        with open(os.path.join(PROC, pid, "cmdline"), "rb") as handle:
+            for part in handle.read().decode("utf-8", "replace").split("\0"):
+                if not part.startswith("/"):
+                    texts.append(part)
+                    continue
+                # Through current or sb-src, argv names whichever release the
+                # alias pointed at when the process started, not now.
+                # Resolving it now would name the new release instead.
+                normal = os.path.normpath(part)
+                if any(normal == alias or normal.startswith(alias + "/") for alias in aliases):
+                    aliased = True
+                    continue
+                texts.append(os.path.realpath(part))
+    except OSError:
+        pass
+    try:
+        # Mapped files (a venv's extension modules) name the release a
+        # process imports from even when its cwd and argv do not.
+        with open(os.path.join(PROC, pid, "maps")) as handle:
+            texts.extend(line.split(None, 5)[5].strip() for line in handle
+                         if len(line.split(None, 5)) == 6)
+    except OSError:
+        pass
+    return texts, aliased
+
+def pid_releases(pid, prefix, alias_context=None):
+    """Entries under ``prefix`` that ``pid`` runs from; ``alias_context`` is
+    ``(boot, stamps, every)`` to resolve an argv that goes through an alias."""
+    texts, aliased = pid_texts(pid)
+    found = {text[len(prefix):].split("/", 1)[0] for text in texts if text.startswith(prefix)}
+    if aliased and alias_context is not None:
+        boot, stamps, every = alias_context
+        names = ran_from(started(pid, boot), stamps)
+        found |= every if names is None else names
+    return found
+
 def referenced(base=None):
     """Entries of ``base`` (default: releases) a live process runs from or maps."""
     prefix = os.path.realpath(base or REL) + "/"; found = set()
-    for pid in os.listdir("/proc") if os.path.isdir("/proc") else ():
-        if not pid.isdigit():
-            continue
-        texts = []
-        try:
-            texts.append(os.readlink("/proc/%s/cwd" % pid))
-        except OSError:
-            pass
-        try:
-            with open("/proc/%s/cmdline" % pid, "rb") as handle:
-                texts.extend(os.path.realpath(part) if part.startswith("/") else part
-                             for part in handle.read().decode("utf-8", "replace").split("\0"))
-        except OSError:
-            pass
-        try:
-            # Mapped files (a venv's extension modules) name the release a
-            # process imports from even when its cwd and argv do not.
-            with open("/proc/%s/maps" % pid) as handle:
-                texts.extend(line.split(None, 5)[5].strip() for line in handle
-                             if len(line.split(None, 5)) == 6)
-        except OSError:
-            pass
-        for text in texts:
-            if text.startswith(prefix):
-                found.add(text[len(prefix):].split("/", 1)[0])
+    if not os.path.isdir(PROC):
+        return found
+    context = None
+    if base is None:
+        stamps = activation_stamps()
+        context = (boot_time(), stamps, {name for _stamp, name in stamps})
+    for pid in os.listdir(PROC):
+        if pid.isdigit():
+            found |= pid_releases(pid, prefix, context)
     return found
+
+def panel_holds():
+    value = read_json(os.path.join(REL, PANEL_HOLD), {})
+    if not isinstance(value, dict):
+        return {}
+    return {unit: [n for n in names if isinstance(n, str) and NAME.fullmatch(n)]
+            for unit, names in value.items() if unit in PANEL_UNITS and isinstance(names, list)}
+
+def systemctl(*args, timeout=15):
+    try:
+        return subprocess.run(["systemctl", "--user", *args], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=timeout, check=False, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+def panels():
+    releases_dir()
+    holds = panel_holds(); report = []
+    for unit in PANEL_UNITS:
+        load = systemctl("show", "-p", "LoadState", "--value", unit)
+        if load is None or load.returncode != 0:
+            report.append({"unit": unit, "state": "unavailable"})
+            continue
+        if load.stdout.strip() == "not-found":
+            holds.pop(unit, None)
+            report.append({"unit": unit, "state": "absent"})
+            continue
+        active = systemctl("is-active", "--quiet", unit)
+        if active is None or active.returncode != 0:
+            report.append({"unit": unit, "state": "inactive"})
+            continue
+        before = set()
+        main = systemctl("show", "-p", "MainPID", "--value", unit)
+        pid = (main.stdout or "").strip() if main is not None else ""
+        if pid.isdigit() and pid != "0" and os.path.isdir(PROC):
+            stamps = activation_stamps()
+            before = pid_releases(pid, os.path.realpath(REL) + "/",
+                                  (boot_time(), stamps, {n for _s, n in stamps}))
+        restart = systemctl("restart", unit, timeout=60)
+        check = systemctl("is-active", "--quiet", unit) if restart is not None \
+            and restart.returncode == 0 else None
+        if check is not None and check.returncode == 0:
+            holds.pop(unit, None)
+            report.append({"unit": unit, "state": "restarted"})
+            continue
+        held = sorted(set(holds.get(unit, [])) | {n for n in before if NAME.fullmatch(n)})
+        holds[unit] = held
+        report.append({"unit": unit, "state": "restart_failed", "held": held})
+    try:
+        if holds:
+            put(os.path.join(REL, PANEL_HOLD), json.dumps(holds, sort_keys=True))
+        elif os.path.lexists(os.path.join(REL, PANEL_HOLD)):
+            os.unlink(os.path.join(REL, PANEL_HOLD))
+    except (OSError, SystemExit):
+        pass
+    print(PANEL_PREFIX + json.dumps({"panels": report}, sort_keys=True), flush=True)
 
 TERMINAL = ("succeeded", "failed", "timed_out", "cancelled", "interrupted")
 
@@ -464,6 +637,8 @@ def gc():
     keep = {target_name(CURRENT), target_name(PREVIOUS)}
     complete = [name for _stamp, name, ok, _rev in listing() if ok]
     keep.update(complete[:KEEP])
+    for names in panel_holds().values():
+        keep.update(names)
     live = referenced() | admitted()
     for name in os.listdir(REL):
         if name.startswith(".gc-"):
@@ -543,6 +718,8 @@ elif action == "rollback-target":
     print(name, flush=True)
 elif action == "gc":
     gc()
+elif action == "panels":
+    panels()
 elif action == "list":
     print(json.dumps({"layout": "releases" if os.path.islink(LEGACY) else
                       ("legacy" if os.path.isdir(LEGACY) else "absent"),
@@ -556,6 +733,40 @@ else:
 
 
 FUNCTION = "sb_releases"
+PANEL_PREFIX = "sandbox-panels: "
+PANEL_STATES = frozenset({"restarted", "inactive", "absent", "unavailable", "restart_failed"})
+
+
+def parse_panels(stdout) -> list[dict]:
+    """The ``panels`` report from a command's stdout; [] when there is none."""
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", "replace")
+    report: list[dict] = []
+    for line in (stdout or "").splitlines():
+        if not line.startswith(PANEL_PREFIX):
+            continue
+        try:
+            value = json.loads(line[len(PANEL_PREFIX):])
+        except ValueError:
+            continue
+        rows = value.get("panels") if isinstance(value, dict) else None
+        report = []
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict) or not isinstance(row.get("unit"), str) \
+                    or row.get("state") not in PANEL_STATES:
+                continue
+            item = {"unit": row["unit"][:64], "state": row["state"]}
+            if row["state"] == "restart_failed":
+                item["held"] = [n for n in row.get("held") or () if isinstance(n, str)][:8]
+            report.append(item)
+    return report
+
+
+def panel_warnings(report: list[dict]) -> list[str]:
+    """Operator guidance for each panel unit that did not restart."""
+    return [f"{row['unit']} did not restart onto the new release; its old release is kept. "
+            f"Run `systemctl --user restart {row['unit']}` on the remote."
+            for row in report if row.get("state") == "restart_failed"]
 
 
 def define() -> str:

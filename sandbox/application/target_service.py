@@ -170,7 +170,12 @@ class TargetService:
                     try:
                         remote = self._capability_discovery(remote_name, remote)
                     except ExecutionCapabilityUnavailable as exc:
-                        raise TargetResolutionError(exc.code, str(exc), remote_name=remote_name) from None
+                        # ``reason`` says whether a plain retry is safe: only
+                        # a transient pre-acceptance probe failure is.
+                        raise TargetResolutionError(
+                            exc.code, str(exc), remote_name=remote_name,
+                            data={"reason": exc.reason, "retryable": exc.retryable},
+                        ) from None
                     capabilities = remote.get('capabilities')
                 if not isinstance(capabilities, (list, tuple, set)) \
                         or request.required_capability not in capabilities:

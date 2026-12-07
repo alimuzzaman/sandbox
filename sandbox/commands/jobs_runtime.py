@@ -64,10 +64,12 @@ def _remote_job_transport_failure(exc, args, operation: str) -> None:
     readiness_message = human_refusal(payload)
     if readiness_message is not None:
         _die(readiness_message)
-    _die(
-        f"{payload['error']} ({payload['code']}). "
-        "No remote job receipt was established; inspect remote state before retrying."
+    suffix = (
+        "No remote job receipt was established; retrying the same command is safe."
+        if bool(getattr(exc, "retryable", False))
+        else "No remote job receipt was established; inspect remote state before retrying."
     )
+    _die(f"{payload['error']} ({payload['code']}). {suffix}")
 
 
 def _refuse_non_git_source(args) -> None:

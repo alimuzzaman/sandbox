@@ -178,9 +178,13 @@ def _dispatch_remote_transport_error(exc: RemoteJobTransportError, args) -> None
     if bool(getattr(args, "json", False)):
         print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
     else:
+        suffix = (
+            "No remote job receipt was established; retrying the same command is safe."
+            if payload.get("retryable")
+            else "No remote job receipt was established; inspect remote state before retrying."
+        )
         print(
-            f"error: {payload['error']} ({payload['code']}). "
-            "No remote job receipt was established; inspect remote state before retrying.",
+            f"error: {payload['error']} ({payload['code']}). {suffix}",
             file=sys.stderr,
         )
     raise SystemExit(1)
@@ -211,11 +215,12 @@ def _transient_remote_error(exc: BaseException, args) -> RemoteJobTransportError
         # Names an unsettled operation to inspect; a plain retry does not clear it.
         code, message, retryable = "remote_materialization_busy", str(exc), False
     elif isinstance(exc, ExecutionCapabilityUnavailable):
-        # Only discovery can be transient; malformed or changed identities
-        # need `remote service refresh`.
-        message = str(exc)
-        code = exc.code
-        retryable = message.startswith("installed job capability discovery is unavailable")
+        # Only a transient pre-acceptance probe failure is retryable; a
+        # changed identity, a refusal or a missing contract is not.
+        mapped = RemoteJobTransportError(str(exc), retryable=exc.retryable,
+                                         detail={"reason": exc.reason})
+        mapped.code = exc.code
+        return mapped
     elif (isinstance(exc, subprocess.TimeoutExpired) and getattr(args, "remote", None)
           and getattr(args, "cmd", None) in _READ_ONLY_JOB_COMMANDS):
         # The expired command line can name private paths: never echo it.

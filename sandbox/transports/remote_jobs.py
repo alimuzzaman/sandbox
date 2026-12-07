@@ -41,6 +41,9 @@ class RemoteJobTransportError(RuntimeError):
     # The failed command's own typed ``code`` when its JSON carried a safe one.
     # Callers match it against a closed set; it is never shown verbatim.
     remote_code: str | None = None
+    # True when the call got no answer from the remote CLI at all (the runner
+    # raised, or ssh itself exited 255): a read-only probe may retry it.
+    connection_failed: bool = False
 
     def __init__(self, message: str = "", *, retryable: bool | None = None,
                  detail: dict | None = None) -> None:
@@ -832,7 +835,9 @@ class RemoteJobTransport:
         if refusal is not None:
             raise refusal from None
         if failed:
-            raise RemoteJobTransportError("remote job transport runner failed") from None
+            error = RemoteJobTransportError("remote job transport runner failed")
+            error.connection_failed = True
+            raise error from None
         if getattr(result, "returncode", 0) != 0:
             refusal = tailnet_ssh.refusal_error(remote, tailnet_ssh.classify(
                 remote, result, lambda: self.ssh_run(
@@ -1502,6 +1507,8 @@ class RemoteJobTransport:
             code = (payload or {}).get("code")
             if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
                 error.remote_code = code
+            elif getattr(result, "returncode", None) == 255 and not payload:
+                error.connection_failed = True
             raise error
         return payload
 

@@ -5808,6 +5808,7 @@ def migrate_remote_mcp_service(remote: dict, bind: str, port: int, token: str | 
             ("preserve existing owner-only remote credential file" if preserve_credentials else
              "write owner-only remote credential file"), "install Sandbox-owned user unit",
             "reload user manager and enable linger", "enable and verify selected unit",
+            "restart an active sandbox-web.service onto the new release (skipped when inactive)",
         ],
         "legacy_pidfile_detected": legacy_pidfile,
     }
@@ -5938,10 +5939,12 @@ def migrate_remote_mcp_service(remote: dict, bind: str, port: int, token: str | 
         + _source_receipt_command(source_revision)
         + _owner_origin_command(remote, record) +
         # Best effort: the service is live. Keep what this release ran with
-        # for a later rollback, then drop old releases no job references.
+        # for a later rollback, move an active panel unit (sandbox-web)
+        # onto the new release, then drop old releases nothing references.
         "{ " + releases.call("record", record["runtime_revision"], "$unit_path",
                              "$HOME/sandbox/runtime/source-revision.json", "$origin_path")
-        + " </dev/null; " + releases.call("gc") + " </dev/null >/dev/null; } || true; "
+        + " </dev/null; " + releases.call("panels") + " </dev/null || true; "
+        + releases.call("gc") + " </dev/null >/dev/null; } || true; "
         "rm -rf -- \"$stage_root\" \"$backup\"; "
         "test ! -e \"$backup\""
     )
@@ -5973,7 +5976,18 @@ def migrate_remote_mcp_service(remote: dict, bind: str, port: int, token: str | 
             raise RuntimeError(f"could not install the remote MCP service: {detail}")
         raise RuntimeError("could not install the remote MCP service")
     _record_controller_hint(remote, source_revision, "install")
-    return {**plan, "status": "applied", "service": record}
+    return _with_panels({**plan, "status": "applied", "service": record}, res.stdout)
+
+
+def _with_panels(result: dict, stdout) -> dict:
+    """Add the panel unit restart report (releases ``panels``) to a result."""
+    from sandbox.remote_runtime import releases
+    report = releases.parse_panels(stdout)
+    result["panels"] = report
+    warnings = releases.panel_warnings(report)
+    if warnings:
+        result["warnings"] = [*(result.get("warnings") or ()), *warnings]
+    return result
 
 
 def remote_runtime_releases(remote: dict) -> dict:
@@ -6052,7 +6066,10 @@ def rollback_remote_mcp_service(remote: dict, *, confirm: bool = False,
         "|| { activated_rc=$?; if test \"$activated_rc\" = 3; then activation_attempted=0; fi; exit 1; }; "
         "test -n \"$activation\"; systemctl --user daemon-reload; "
         f"systemctl --user stop {service}; release_jobs_gate; "
-        f"systemctl --user start {service}; systemctl --user is-active --quiet {service}"
+        f"systemctl --user start {service}; systemctl --user is-active --quiet {service}; "
+        # Best effort, after the service is live: move an active panel unit
+        # (sandbox-web) onto the restored release.
+        + releases.call("panels") + " </dev/null || true"
     )
     try:
         gated = install_gate_command(target, acknowledged_pins, command, ignored_jobs=ignored_jobs)
@@ -6075,7 +6092,7 @@ def rollback_remote_mcp_service(remote: dict, *, confirm: bool = False,
     # The restored unit carries this release's revision. Bind, port and
     # marker are this remote's registration, which a rollback never changes.
     service_record = {**(remote.get("mcp_service") or {}), "runtime_revision": target}
-    return {**plan, "status": "rolled_back", "service": service_record}
+    return _with_panels({**plan, "status": "rolled_back", "service": service_record}, res.stdout)
 
 
 def resolve_tailscale_ip(remote: dict) -> str:

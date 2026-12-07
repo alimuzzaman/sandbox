@@ -1839,7 +1839,10 @@ class WorkspaceService:
         """Map every indexed deployment locator to its owning workspace ID."""
         locators: dict[str, str] = {}
         try:
-            records = self._repo().list(None)
+            # Locators live only in index rows: a legacy workspace.json never
+            # records one. Skipping the legacy scan keeps this a SQLite read
+            # instead of a second walk and correlation of every legacy leaf.
+            records = self._repo().list(None, include_legacy=False)
         except Exception:
             return locators
         for record in records:

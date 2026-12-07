@@ -9,6 +9,7 @@ from .domains import normalize_domain_policy
 from .instance_lifecycle import normalize_instance_lifecycle
 from .job_scheduler import JobSchedulerConfigError, machine_job_scheduler_provider
 from .local_runtime import machine_local_runtime
+from .object_cache import normalize_object_cache
 from .hosting_images import (
     HostingImageConfigError,
     machine_image_policy_provider,
@@ -17,7 +18,9 @@ from .hosting_images import (
 from .php_extensions import normalize_php_extensions
 from .runtime import normalize_runtime_policy
 from .secrets import normalize_secret_config
-from .server_config import ServerConfigPolicyError, machine_cache_status_header
+from .server_config import (
+    ServerConfigPolicyError, machine_cache_status_header, machine_enabled_authorities,
+)
 from .storage_monitor import StorageMonitorConfigError, normalize_storage_monitor
 from .wordpress_runtime import normalize_wordpress_runtime
 
@@ -37,6 +40,8 @@ COMMON_CONFIG_PROVIDERS = (
     ("hostingImages", project_image_intent_provider,
      "sandbox.config.hosting_images", 50),
     ("delivery", delivery_config_provider, "sandbox.config.delivery", 55),
+    ("objectCache", lambda result: normalize_object_cache(result.get("objectCache")),
+     "sandbox.config.object_cache", 60),
 )
 
 
@@ -75,6 +80,8 @@ MACHINE_CONFIG_PROVIDERS = (
      "sandbox.config.local_runtime", 40),
     ("server_config.cache_status_header", machine_cache_status_header,
      "sandbox.config.server_config", 50),
+    ("server_config.authorities", machine_enabled_authorities,
+     "sandbox.config.server_config", 60),
 )
 
 
@@ -87,7 +94,7 @@ def apply_common_config(result: dict) -> dict:
         # default must be materialized into every newly resolved descriptor so
         # normal ensure/apply is the explicit adoption point. Persisted legacy
         # registry rows are not rewritten merely by loading the catalog.
-        if key in {"phpExtensions", "delivery"} and key not in resolved:
+        if key in {"phpExtensions", "delivery", "objectCache"} and key not in resolved:
             continue
         if key == "hostingImages":
             raw_images = resolved.get("_hosting_images_raw")
@@ -177,6 +184,15 @@ def apply_machine_config(result: dict) -> dict:
                 # Server config commands report this without blocking other consumers.
                 continue
             resolved["server_config"] = {**resolved["server_config"], "cache_status_header": header}
+        elif key == "server_config.authorities":
+            block = resolved.get("server_config")
+            if not isinstance(block, dict) or "authorities" not in block:
+                continue
+            try:
+                granted = provider(resolved)
+            except ServerConfigPolicyError:
+                continue
+            resolved["server_config"] = {**block, "authorities": sorted(granted)}
         else:
             resolved[key] = provider(resolved)
     return resolved

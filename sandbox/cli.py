@@ -204,7 +204,7 @@ def _transient_remote_error(exc: BaseException, args) -> RemoteJobTransportError
     parse. ``retryable`` is true only for failures that a retry can clear.
     """
     try:
-        from sandbox.core._remote import RemoteHomeResolutionTimeout
+        from sandbox.core._remote import RemoteHomeResolutionTimeout, SourceNotGitCheckout
         from sandbox.core.remote_materialization import RemoteMaterializationBusy
         from sandbox.remote_runtime.execution_capabilities import ExecutionCapabilityUnavailable
     except ImportError:
@@ -212,6 +212,11 @@ def _transient_remote_error(exc: BaseException, args) -> RemoteJobTransportError
     detail = None
     if isinstance(exc, RemoteHomeResolutionTimeout):
         code, message, retryable = "remote_home_resolution_timeout", str(exc), True
+    elif isinstance(exc, SourceNotGitCheckout) and (
+        getattr(args, "cmd", None) == "job-start" or getattr(args, "remote", None)
+    ):
+        # The message names the local path; the fixed text does not.
+        code, message, retryable = exc.error_code, exc.public_message, False
     elif isinstance(exc, RemoteMaterializationBusy):
         # Names an unsettled operation to inspect; a plain retry does not clear it.
         code, message, retryable = "remote_materialization_busy", str(exc), False

@@ -552,7 +552,7 @@ def cmd_up(cfg: dict, args) -> None:
     # removes stale sidecars left behind after switching web-server modes
     # (for example an old nginx service), so repeated setup cannot accumulate
     # orphan containers.
-    services = _web_services(inst_cfg.get("server", "nginx"))
+    services = _web_services(inst_cfg.get("server", "nginx"), inst_cfg.get("object_cache"))
     if inst_cfg.get("php_extensions", inst_cfg.get("phpExtensions")) is not None:
         # The generated child images are local Sandbox build artifacts, not
         # registry images. Restore them from the persisted immutable plan

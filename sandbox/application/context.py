@@ -145,7 +145,7 @@ def server_config_dependencies(
 def get_server_config_service(cfg: Any = None, instance_name: str | None = None, **overrides) -> Any:
     """Compose ServerConfigService for an instance without exposing OCI or host authority."""
     import sandbox_core as sc
-    from sandbox.config.server_config import machine_cache_status_header
+    from sandbox.config.server_config import machine_cache_status_header, machine_enabled_authorities
     from sandbox.server_config.context import SystemClock, project_instance_context
     from sandbox.server_config.gateway import LocalDockerServerConfigGateway
     from sandbox.server_config.models import ServerType
@@ -201,6 +201,7 @@ def get_server_config_service(cfg: Any = None, instance_name: str | None = None,
         return None
     adapter = overrides.get("adapter") or adapter_types[server_type](
         gateway=gateway, cache_status_header=machine_cache_status_header(cfg),
+        enabled_authorities=machine_enabled_authorities(cfg),
     )
 
     return ServerConfigService(

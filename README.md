@@ -677,8 +677,10 @@ authority. Lost acknowledgements use the original selector and ID; an
 ambiguous read stops, and no new trace, job, workload request, or initializer
 is created. Job evidence reads only the requested rows' pages, including validated
 committed WAL pages, without opening SQLite on owner files or changing shared
-memory, so a large job history does not make it refuse. Changed, unsupported,
-or oversized captures remain partial. The
+memory, so a large job history does not make it refuse. The database header is
+read before sampling the WAL, so an append meanwhile can enter the captured
+head. A checkpoint after that sample, unsupported formats, and oversized
+captures remain partial. The
 capability and producer wiring passed isolated supported CLI/MCP exercises.
 Installed-controller and production verification remain separate gates.
 
@@ -1035,8 +1037,13 @@ revert web server configuration fragments without manual container or SSH edits:
 ./sb server config show page-cache
 ./sb server config show page-cache --content   # deliberate exact stdout; incompatible with --json
 ./sb server config show page-cache --output ./exported.conf
-./sb server config revert page-cache
+./sb server config revert --name page-cache
 ```
+
+For generated nginx plugin rules, the operator can grant
+`wordpress-plugin-rules-v1` in the machine's `server_config.authorities`.
+Pass `--authority wordpress-plugin-rules-v1` when applying the fragment.
+See [plugin rules authority](docs/sandbox-config-reference.md#plugin-rules-authority-nginx).
 
 - **Scope & boundary**: Strictly instance-scoped. Modifies only the instance-specific
   container configuration mount; host Caddy, host DNS, and global server settings are

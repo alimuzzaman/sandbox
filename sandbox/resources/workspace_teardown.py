@@ -525,7 +525,7 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
                 continue
             record("container", container)
             run(["docker", "stop", "-t", "5", container], 30)
-            code, _out, err = run(["docker", "rm", "-f", container], 30)
+            code, _out, err = run(["docker", "rm", "-f", "-v", container], 30)
             if code == 0 or "no such container" in str(err).lower():
                 result["containers_removed"] += 1
             else:

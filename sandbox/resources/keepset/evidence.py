@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1097,6 +1099,453 @@ def write_pins(root: str | Path, pins: Mapping[str, Any]) -> None:
 
 
 # --------------------------------------------------------------------------
+# host-local orphans: admission locks, runtime/wp-*, follow work, plan files
+# --------------------------------------------------------------------------
+
+ADMISSION_LOCK = re.compile(r"^\.sandbox-admission-(?P<digest>[0-9a-f]{32})\.lock$")
+WP_DIR = re.compile(r"^wp-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# sandbox.hosting.follow.spec.NAME_RE; a work directory under any other name
+# is never listed, so never removed.
+FOLLOW_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+ORPHAN_WALK_LIMIT = 200000
+PLAN_READ_LIMIT = 16 * 1024 * 1024
+REGISTRY_READ_LIMIT = 64 * 1024 * 1024
+FOLLOW_LOCK_SUFFIXES = (".state", ".apply")
+
+
+def contained_dir(sandbox_home: Path, *parts: str) -> Path | None:
+    """``<home>/<parts>`` when no part below the home is a symlink or a non-directory.
+
+    None when a part is a symlink, is not a directory, cannot be read, or
+    the resolved path is not the resolved home joined with ``parts``. A
+    missing part is fine: the path is returned and listing it finds nothing.
+    """
+    home = Path(sandbox_home)
+    current = home
+    for part in parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return home.joinpath(*parts)
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return None
+    try:
+        if Path(os.path.realpath(current)) != Path(os.path.realpath(home)).joinpath(*parts):
+            return None
+    except OSError:
+        return None
+    return current
+
+
+def _read_regular(path: Path, limit: int) -> bytes | None:
+    """A regular file's bytes, never through a symlink; None when unsafe or too large.
+
+    FileNotFoundError propagates so a caller can tell "absent" from "unreadable".
+    """
+    descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
+def _canonical(path: Path) -> str:
+    try:
+        return os.path.realpath(str(path))
+    except OSError:
+        return os.path.normpath(str(path))
+
+
+def _dir_entry(path: Path, *, deadline: float) -> dict | None:
+    """Identity, newest activity and size of one directory child; None when gone."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"path": str(path), "canonical": str(path), "uid": None, "device": None,
+                "inode": None, "symlink": False, "is_dir": False, "newest_mtime": None,
+                "size_bytes": None, "walk_complete": False}
+    link = stat.S_ISLNK(info.st_mode)
+    directory = stat.S_ISDIR(info.st_mode)
+    newest, size, complete = ((info.st_mtime, None, True) if link or not directory
+                              else _walk_newest(path, limit=ORPHAN_WALK_LIMIT, deadline=deadline))
+    return {"path": str(path), "canonical": _canonical(path), "uid": info.st_uid,
+            "device": info.st_dev, "inode": info.st_ino, "symlink": link, "is_dir": directory,
+            "newest_mtime": newest, "size_bytes": size, "walk_complete": complete}
+
+
+def admission_key(deploy_src: Path, name: str) -> str:
+    """The digest :func:`sandbox.workspaces.content.checkout_guard` names its lock by."""
+    path = (Path(deploy_src) / name).resolve(strict=False)
+    return hashlib.sha256(str(path).encode()).hexdigest()[:32]
+
+
+def _admission_present(deploy_src: Path, names: Iterable[str]) -> frozenset:
+    # Every entry but a lock (hidden staging directories too): a lock whose
+    # checkout may exist under any name is never an orphan.
+    return frozenset(admission_key(deploy_src, name) for name in names
+                     if not ADMISSION_LOCK.fullmatch(name))
+
+
+def _admission_entry(path: Path, digest: str, present: frozenset) -> dict | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"name": path.name, "path": str(path), "canonical": str(path), "digest": digest,
+                "uid": None, "device": None, "inode": None, "symlink": False, "regular": False,
+                "mtime": None, "size_bytes": None, "has_matching_entry": True}
+    return {"name": path.name, "path": str(path), "canonical": _canonical(path), "digest": digest,
+            "uid": info.st_uid, "device": info.st_dev, "inode": info.st_ino,
+            "symlink": stat.S_ISLNK(info.st_mode), "regular": stat.S_ISREG(info.st_mode),
+            "mtime": info.st_mtime, "size_bytes": getattr(info, "st_blocks", 0) * 512,
+            "has_matching_entry": digest in present}
+
+
+def admission_locks(sandbox_home: Path, *, uid: int | None = None) -> dict:
+    """``deploy-src/.sandbox-admission-<digest>.lock`` files and whether a checkout matches.
+
+    Incomplete when ``deploy-src`` is a symlink, escapes the home or cannot
+    be listed: then no lock is selected.
+    """
+    owner = os.geteuid() if uid is None else uid
+    root = contained_dir(sandbox_home, "deploy-src")
+    if root is None:
+        return {"complete": False, "reason": "deployment_root_unsafe_path", "items": [],
+                "owner_uid": owner}
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return {"complete": True, "items": [], "owner_uid": owner}
+    except OSError:
+        return {"complete": False, "reason": "deployment_root_unreadable", "items": [],
+                "owner_uid": owner}
+    present = _admission_present(root, names)
+    items = []
+    for name in names:
+        match = ADMISSION_LOCK.fullmatch(name)
+        if match is None:
+            continue
+        entry = _admission_entry(root / name, match.group("digest"), present)
+        if entry is not None:
+            items.append(entry)
+    return {"complete": True, "items": items, "owner_uid": owner}
+
+
+def admission_lock_has_checkout(deploy_src: Path, digest: str, names: Iterable[str] | None = None) -> bool:
+    """Whether a ``deploy-src`` entry now hashes to ``digest``; raises OSError when unlistable.
+
+    ``names`` is a listing already read (by descriptor) from ``deploy_src``.
+    """
+    listed = os.listdir(deploy_src) if names is None else list(names)
+    return digest in _admission_present(deploy_src, listed)
+
+
+def admission_lock_state(sandbox_home: Path, path: str | Path) -> dict | None:
+    """Fresh state of one lock; None when absent. Raises OSError when ``deploy-src`` is unreadable."""
+    target = Path(path)
+    match = ADMISSION_LOCK.fullmatch(target.name)
+    root = contained_dir(sandbox_home, "deploy-src")
+    if match is None or root is None:
+        raise OSError("unsafe_path")
+    present = _admission_present(root, os.listdir(root))
+    return _admission_entry(target, match.group("digest"), present)
+
+
+def registered_instances(sandbox_home: Path) -> tuple[frozenset, bool, str | None]:
+    """Instance names in ``runtime/registry.json``: ``(names, readable, reason)``.
+
+    A missing file is an empty, readable registry. A symlinked, oversized or
+    corrupt file, or an entry without an instance name, is unreadable.
+    """
+    root = contained_dir(sandbox_home, "runtime")
+    if root is None:
+        return frozenset(), False, "runtime_unsafe_path"
+    try:
+        raw = _read_regular(root / "registry.json", REGISTRY_READ_LIMIT)
+    except FileNotFoundError:
+        return frozenset(), True, None
+    except OSError:
+        return frozenset(), False, "registry_unreadable"
+    if raw is None:
+        return frozenset(), False, "registry_unreadable"
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return frozenset(), False, "registry_corrupt"
+    instances = value.get("instances", {}) if isinstance(value, dict) else None
+    if not isinstance(instances, dict):
+        return frozenset(), False, "registry_corrupt"
+    names: set[str] = set()
+    for entry in instances.values():
+        name = entry.get("instance") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name:
+            return frozenset(), False, "registry_entry_without_instance"
+        names.add(name)
+    return frozenset(names), True, None
+
+
+def lease_names(sandbox_home: Path) -> tuple[frozenset, bool]:
+    """Names held by ``runtime/resources/leases/*.json``; unreadable is ``(empty, False)``."""
+    root = contained_dir(sandbox_home, "runtime", "resources", "leases")
+    if root is None:
+        return frozenset(), False
+    try:
+        children = os.listdir(root)
+    except FileNotFoundError:
+        return frozenset(), True
+    except OSError:
+        return frozenset(), False
+    names = set()
+    for child in children:
+        if not child.endswith(".json"):
+            continue
+        try:
+            raw = _read_regular(root / child, 1024 * 1024)
+            payload = json.loads((raw or b"").decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return frozenset(), False
+        if not isinstance(payload, dict) or not isinstance(payload.get("name"), str):
+            return frozenset(), False
+        names.add(payload["name"])
+    return frozenset(names), True
+
+
+def _wp_dir_entry(path: Path, *, deadline: float, registered: frozenset, registry_ok: bool) -> dict | None:
+    entry = _dir_entry(path, deadline=deadline)
+    if entry is None:
+        return None
+    instance = path.name[3:]
+    entry.update(name=path.name, instance=instance,
+                 registered=(instance in registered) if registry_ok else None)
+    return entry
+
+
+def orphan_wp_dirs(sandbox_home: Path, *, budget_seconds: float = 60.0,
+                   uid: int | None = None) -> dict:
+    """``runtime/wp-<instance>`` directories with their registry, lease and activity state.
+
+    ``registry_readable`` false keeps every one (the policy never selects
+    them); an unsafe or unlistable ``runtime`` makes the answer incomplete.
+    """
+    owner = os.geteuid() if uid is None else uid
+    root = contained_dir(sandbox_home, "runtime")
+    out: dict[str, Any] = {"complete": True, "items": [], "owner_uid": owner}
+    if root is None:
+        return {**out, "complete": False, "reason": "runtime_unsafe_path"}
+    deadline = time.monotonic() + budget_seconds
+    try:
+        names = sorted(name for name in os.listdir(root) if WP_DIR.fullmatch(name))
+    except FileNotFoundError:
+        return out
+    except OSError:
+        return {**out, "complete": False, "reason": "runtime_unreadable"}
+    registered, registry_ok, registry_reason = registered_instances(sandbox_home)
+    leases, leases_ok = lease_names(sandbox_home)
+    out.update(registry_readable=registry_ok, registry_reason=registry_reason,
+               leases_readable=leases_ok, leases=sorted(leases))
+    for name in names:
+        entry = _wp_dir_entry(root / name, deadline=deadline, registered=registered,
+                              registry_ok=registry_ok)
+        if entry is not None:
+            out["items"].append(entry)
+    return out
+
+
+def orphan_wp_dir_state(sandbox_home: Path, path: str | Path, *, deadline: float) -> dict | None:
+    """Fresh state of one ``runtime/wp-*`` directory with a fresh registry and lease read."""
+    registered, registry_ok, registry_reason = registered_instances(sandbox_home)
+    leases, leases_ok = lease_names(sandbox_home)
+    entry = _wp_dir_entry(Path(path), deadline=deadline, registered=registered,
+                          registry_ok=registry_ok)
+    if entry is None:
+        return None
+    entry.update(registry_readable=registry_ok, registry_reason=registry_reason,
+                 leases_readable=leases_ok, leases=sorted(leases))
+    return entry
+
+
+def _lock_held(path: Path) -> bool | None:
+    """Whether another holder has ``path`` flocked; False when absent, None when unreadable.
+
+    The probe takes a shared lock for an instant and releases it.
+    """
+    try:
+        descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return None
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(descriptor)
+
+
+def follow_declared(sandbox_home: Path) -> tuple[frozenset, bool]:
+    """Follow names with a ``follows/<name>.json``; unreadable ``follows/`` is ``(empty, False)``."""
+    root = contained_dir(sandbox_home, "runtime", "hosting", "follow", "follows")
+    if root is None:
+        return frozenset(), False
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return frozenset(), True
+    except OSError:
+        return frozenset(), False
+    return frozenset(name[:-5] for name in names if name.endswith(".json")), True
+
+
+def _follow_lock_held(sandbox_home: Path, name: str) -> bool | None:
+    locks = contained_dir(sandbox_home, "runtime", "hosting", "follow", "locks")
+    if locks is None:
+        return None
+    held = False
+    for suffix in FOLLOW_LOCK_SUFFIXES:
+        state = _lock_held(locks / f"{name}{suffix}")
+        if state is None:
+            return None
+        held = held or state
+    return held
+
+
+def _follow_entry(sandbox_home: Path, path: Path, *, deadline: float, declared: frozenset,
+                  declared_ok: bool) -> dict | None:
+    entry = _dir_entry(path, deadline=deadline)
+    if entry is None:
+        return None
+    name = path.name
+    is_declared = (name in declared) if declared_ok else None
+    entry.update(name=name, declared=is_declared,
+                 lock_held=_follow_lock_held(sandbox_home, name) if is_declared is False else None)
+    return entry
+
+
+def orphan_follow_work(sandbox_home: Path, *, budget_seconds: float = 60.0,
+                       uid: int | None = None) -> dict:
+    """``runtime/hosting/follow/work/<name>`` with whether ``follows/<name>.json`` exists."""
+    owner = os.geteuid() if uid is None else uid
+    out: dict[str, Any] = {"complete": True, "items": [], "owner_uid": owner}
+    root = contained_dir(sandbox_home, "runtime", "hosting", "follow", "work")
+    if root is None:
+        return {**out, "complete": False, "reason": "follow_store_unsafe_path"}
+    deadline = time.monotonic() + budget_seconds
+    try:
+        names = sorted(name for name in os.listdir(root) if FOLLOW_NAME.fullmatch(name))
+    except FileNotFoundError:
+        return out
+    except OSError:
+        return {**out, "complete": False, "reason": "follow_work_unreadable"}
+    declared, declared_ok = follow_declared(sandbox_home)
+    out["follows_readable"] = declared_ok
+    for name in names:
+        entry = _follow_entry(sandbox_home, root / name, deadline=deadline, declared=declared,
+                              declared_ok=declared_ok)
+        if entry is not None:
+            out["items"].append(entry)
+    return out
+
+
+def orphan_follow_work_state(sandbox_home: Path, path: str | Path, *, deadline: float) -> dict | None:
+    declared, declared_ok = follow_declared(sandbox_home)
+    entry = _follow_entry(sandbox_home, Path(path), deadline=deadline, declared=declared,
+                          declared_ok=declared_ok)
+    if entry is not None:
+        entry["follows_readable"] = declared_ok
+    return entry
+
+
+def resource_plan_state(path: str | Path) -> dict | None:
+    """One ``runtime/resource-plans/*.json`` file: identity, ``expires_at`` and ``state``."""
+    target = Path(path)
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"name": target.name, "path": str(target), "canonical": str(target), "uid": None,
+                "device": None, "inode": None, "symlink": False, "regular": False, "mtime": None,
+                "size_bytes": None, "expires_at": None, "state": None}
+    entry = {"name": target.name, "path": str(target), "canonical": _canonical(target),
+             "uid": info.st_uid, "device": info.st_dev, "inode": info.st_ino,
+             "symlink": stat.S_ISLNK(info.st_mode), "regular": stat.S_ISREG(info.st_mode),
+             "mtime": info.st_mtime, "size_bytes": getattr(info, "st_blocks", 0) * 512,
+             "expires_at": None, "state": None}
+    if entry["regular"] and info.st_size <= PLAN_READ_LIMIT:
+        try:
+            raw = _read_regular(target, PLAN_READ_LIMIT)
+            value = json.loads((raw or b"").decode("utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError, ValueError):
+            value = None
+        if isinstance(value, dict):
+            entry["expires_at"] = _epoch(value.get("expires_at"))
+            entry["state"] = value.get("state") if isinstance(value.get("state"), str) else None
+    return entry
+
+
+def resource_plans(sandbox_home: Path, *, uid: int | None = None) -> dict:
+    owner = os.geteuid() if uid is None else uid
+    out: dict[str, Any] = {"complete": True, "items": [], "owner_uid": owner}
+    root = contained_dir(sandbox_home, "runtime", "resource-plans")
+    if root is None:
+        return {**out, "complete": False, "reason": "resource_plans_unsafe_path"}
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return out
+    except OSError:
+        return {**out, "complete": False, "reason": "resource_plans_unreadable"}
+    for name in names:
+        if name.startswith(".") or not name.endswith(".json"):
+            continue
+        entry = resource_plan_state(root / name)
+        if entry is not None:
+            out["items"].append(entry)
+    return out
+
+
+def host_orphans(sandbox_home: Path, *, uid: int | None = None,
+                 budget_seconds: float = 120.0) -> dict:
+    """The four host-local orphan collectors, each bounded and complete or not on its own."""
+    share = max(budget_seconds / 2, 1.0)
+    return {
+        "admission_locks": admission_locks(sandbox_home, uid=uid),
+        "orphan_wp_dirs": orphan_wp_dirs(sandbox_home, budget_seconds=share, uid=uid),
+        "orphan_follow_work": orphan_follow_work(sandbox_home, budget_seconds=share, uid=uid),
+        "resource_plans": resource_plans(sandbox_home, uid=uid),
+    }
+
+
+# --------------------------------------------------------------------------
 # safety evidence the probe does not report as complete/incomplete
 # --------------------------------------------------------------------------
 
@@ -1316,4 +1765,8 @@ __all__ = [
     "privileged_process_scan", "privileged_process_targets",
     "hosted_sources_root", "hosted_source_path_safe", "mount_targets", "mounted_within", "workspace_stack",
     "tmp_item_state", "tmp_items", "valid_pin_name", "volume_state", "write_pins",
+    "admission_key", "admission_lock_has_checkout", "admission_lock_state", "admission_locks",
+    "contained_dir", "follow_declared", "host_orphans", "lease_names", "orphan_follow_work", "orphan_follow_work_state",
+    "orphan_wp_dir_state", "orphan_wp_dirs", "registered_instances", "resource_plan_state",
+    "resource_plans",
 ]

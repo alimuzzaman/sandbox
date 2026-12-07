@@ -843,8 +843,8 @@ as unknown ownership. Any other invalid value refuses the run
   released, finished-job and idle base checkouts) with their workspace volumes
   and stacks through the probe executor, expired runtime scratch, then on the
   host itself: idle orphan volumes, unused image tags (`docker image rm`, never
-  `-f`), build cache above the cap, idle `/tmp` children and orphan hosted
-  sources.
+  `-f`), build cache above the cap, idle `/tmp` children, orphan hosted
+  sources and the host-local orphans below.
 - **Orphan hosted sources**: `deploy-src/hosts/<project>` is removed only when
   nothing refers to the project: no `runtime/hosts/<project>`, no lifetime
   record other than `reaped` (an invalid one keeps every project its name could
@@ -876,6 +876,40 @@ as unknown ownership. Any other invalid value refuses the run
   recently used cache; cache a running build holds stays and counts toward
   the cap. An unmeasured size never blocks removal; it is recorded as
   `unmeasured` and freed space comes from capacity before and after.
+- **Host-local orphans**: four more kinds, each kept unless every rule
+  below holds, idle for the window (newest mtime of the whole tree for a
+  directory), unpinned (name, path or identity), outside every co-tenant
+  `paths` and not open or used as a working directory by any process. A
+  collector that cannot read its directory selects nothing.
+  - `admission_lock:<path>`: a `deploy-src/.sandbox-admission-<digest>.lock`
+    that is this user's regular file and whose digest no `deploy-src` entry
+    hashes to. It is opened `O_NOFOLLOW` from `deploy-src` (itself opened
+    `O_NOFOLLOW`) at the planned inode and locked with `flock(LOCK_EX |
+    LOCK_NB)`; a lock someone holds is skipped as `active_lock`, never
+    unlinked. Holding it, the name must still be that inode and no checkout
+    may match; then it is unlinked from the parent descriptor.
+  - `orphan_wp_dir:<path>`: a `runtime/wp-<instance>` directory whose
+    instance `runtime/registry.json` does not list. An unreadable or corrupt
+    registry, or an entry without an instance name, keeps every `wp-*`
+    (`registry_unreadable`); a lease on the instance or a container (running
+    or stopped) mounting or working in it keeps it. It is removed holding
+    `runtime/registry.lock` without waiting (`registry_busy`), after every
+    check is repeated under it.
+  - `orphan_follow_work:<path>`: a `runtime/hosting/follow/work/<name>`
+    without `follows/<name>.json`. An unreadable `follows/` keeps every work
+    directory; a held `locks/<name>.state` or `.apply` keeps it, and so does a
+    container reference. It is removed holding both of those locks, with the
+    declaration checked absent again under them.
+  - `expired_plan:<path>`: a `runtime/resource-plans/*.json` that is this
+    user's regular file, not `in_progress`, and whose `expires_at` has passed
+    (without a readable expiry: untouched for the longer of the idle window
+    and 7 days). It is unlinked under the plan store's `.lock`, at the planned
+    inode, never through a symlink.
+
+  Directories go through the same descriptor walk as orphan hosted sources
+  (mount table checked, planned inode only, one `sudo -n python3 -I` retry,
+  never `rm`). Every removal is revalidated against fresh evidence first and
+  logged as intent and outcome in the run's deletion manifest.
 - **Missing safety evidence**: if the container engine, hosted-site records,
   job ledger, lease records, workspace ownership or index, the process table
   or the pin file cannot be read, no general pass removes anything and the
@@ -928,7 +962,8 @@ On the host, without the timer:
 nothing, and writes `cleanup-routine/previews/<plan_id>.json` with every
 removable item's identity (`worktree:<path>`, `container:<id>`,
 `stack_volume:<name>`, `network:<id>`, `volume:<name>`, `image:<repo:tag>`,
-`build_cache:trim`, `tmp:<path>`, `hosted_source:<path>`). A workspace row lists
+`build_cache:trim`, `tmp:<path>`, `hosted_source:<path>`, `admission_lock:<path>`,
+`orphan_wp_dir:<path>`, `orphan_follow_work:<path>`, `expired_plan:<path>`). A workspace row lists
 its whole stack under `stack`; a workspace whose stack cannot be read or has a
 pinned, co-tenant or shared member is not offered and is listed under
 `summary.workspaces_kept`. With a

@@ -1044,15 +1044,17 @@ def exec_owned_containers(nonce: str, *, deadline: float | None = None,
 
 
 def exec_remove_containers(container_ids, *, target: dict | None = None) -> dict:
-    """``docker rm -f`` each ID: ``{"removed": [...], "failed": [{"id", "error"}]}``.
+    """``docker rm -f -v`` each ID: ``{"removed": [...], "failed": [{"id", "error"}]}``.
 
+    ``-v`` drops the anonymous volumes an image ``VOLUME`` gave the one-shot
+    container; named volumes and bind mounts stay.
     ``removed`` holds the IDs now gone (removed, or already absent);
     ``failed`` each other one, with Docker's error (bounded).
     """
     ids = [item for item in container_ids if _EXEC_CONTAINER_ID.fullmatch(str(item))]
     outcome = {"removed": [], "failed": []}
     for container in ids:
-        result = exec_docker("rm", "-f", container, timeout=30, target=target)
+        result = exec_docker("rm", "-f", "-v", container, timeout=30, target=target)
         if _exec_ok(result) or (result is not None and result.termination_reason is None
                                 and "no such" in (result.stderr or "").lower()):
             outcome["removed"].append(container)

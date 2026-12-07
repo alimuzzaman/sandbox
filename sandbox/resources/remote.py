@@ -3116,7 +3116,7 @@ def reclaim_run():
                             "path": container, "kind": "container", "at": now,
                         })
                         run(["docker", "stop", "-t", "5", container], 30)
-                        run(["docker", "rm", "-f", container], 30)
+                        run(["docker", "rm", "-f", "-v", container], 30)
                         stopped.add(container)
             verdict = None
             if teardown is not None and not teardown.get("ok"):

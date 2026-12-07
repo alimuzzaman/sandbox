@@ -279,6 +279,7 @@ def evidence_digest(*parts: Any) -> str:
 @dataclass(frozen=True)
 class KeepSetItem:
     kind: str                 # volume | image | build_cache | tmp | hosted_source | worktree | container
+    #                           | admission_lock | orphan_wp_dir | orphan_follow_work | expired_plan
     locator: str
     owner: str                # sandbox | cotenant | unknown
     basis: str                # ownership basis or unknown reason
@@ -715,6 +716,231 @@ def select_hosted_sources(sources: Mapping[str, Any] | None, references: Mapping
     return items
 
 
+# --------------------------------------------------------------------------
+# host-local orphans: admission locks, runtime/wp-*, follow work, plan files
+# --------------------------------------------------------------------------
+
+ORPHAN_KINDS = ("admission_lock", "orphan_wp_dir", "orphan_follow_work", "expired_plan")
+# A plan file without a readable expiry is kept at least this long.
+PLAN_MIN_AGE_SECONDS = 7 * 86400
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _paths(item: Mapping[str, Any]) -> tuple[str, ...]:
+    path = str(item.get("path") or "")
+    canonical = str(item.get("canonical") or "")
+    return tuple(dict.fromkeys(value for value in (path, canonical) if value))
+
+
+def _cotenant_path(paths: Sequence[str], policy: HostCleanupPolicy) -> bool:
+    return any(_inside(path, root) or _inside(root, path)
+               for path in paths for c in policy.cotenants for root in c.paths)
+
+
+def _container_path_use(paths: Sequence[str], containers: Sequence[Mapping[str, Any]]) -> bool:
+    """A container (running or stopped) works in, or mounts, the path or a parent of it."""
+    for container in containers:
+        labels = container.get("labels") or {}
+        working = str(labels.get("com.docker.compose.project.working_dir") or "")
+        for path in paths:
+            if working and _inside(working, path):
+                return True
+            for mount in container.get("mounts") or ():
+                source = str((mount or {}).get("source") or "")
+                if source and (_inside(source, path) or _inside(path, source)):
+                    return True
+    return False
+
+
+def orphan_digest(kind: str, item: Mapping[str, Any]) -> str:
+    """What binds an approval or a removal to the object the plan saw."""
+    if kind in ("admission_lock", "expired_plan"):
+        extra = (item.get("expires_at"), item.get("state")) if kind == "expired_plan" else ()
+        return evidence_digest(item.get("device"), item.get("inode"), item.get("mtime"),
+                               item.get("uid"), *extra)
+    return evidence_digest(item.get("device"), item.get("inode"), item.get("newest_mtime"),
+                           item.get("uid"))
+
+
+def _common_keep(kind: str, item: Mapping[str, Any], policy: HostCleanupPolicy, *,
+                 pins: Mapping[str, Any], in_use: Iterable[str], names: Iterable[str] = ()) -> str | None:
+    paths = _paths(item)
+    if not paths or not item.get("name"):
+        return "invalid_entry"
+    if item.get("symlink"):
+        return "symlink"
+    if _cotenant_path(paths, policy):
+        return "cotenant"
+    if _pinned(pins, str(item["name"]), *paths, f"{kind}:{paths[0]}", *names):
+        return "pinned"
+    busy = set(in_use)
+    if any(path in busy for path in paths):
+        return "in_use"
+    return None
+
+
+def admission_lock_keep(item: Mapping[str, Any], policy: HostCleanupPolicy, *, now: float,
+                        pins: Mapping[str, Any], in_use: Iterable[str], uid: Any) -> str | None:
+    """Why a ``deploy-src/.sandbox-admission-<digest>.lock`` stays.
+
+    Removable only as this user's regular file whose digest no ``deploy-src``
+    entry hashes to, idle for the window, unpinned and not open. A lock some
+    process holds is caught at removal (``active_lock``).
+    """
+    keep = _common_keep("admission_lock", item, policy, pins=pins, in_use=in_use)
+    if keep:
+        return keep
+    if not item.get("regular"):
+        return "not_a_regular_file"
+    if not _number(uid) or item.get("uid") != uid:
+        return "not_owned"
+    if item.get("has_matching_entry") is not False:
+        return "checkout_present"
+    return _recent(item.get("mtime"), now, policy.idle_window_seconds)
+
+
+def orphan_wp_dir_keep(item: Mapping[str, Any], containers: Sequence[Mapping[str, Any]],
+                       policy: HostCleanupPolicy, *, now: float, pins: Mapping[str, Any],
+                       in_use: Iterable[str], registry_readable: bool, leases_readable: bool,
+                       leases: Iterable[str]) -> str | None:
+    """Why ``runtime/wp-<instance>`` stays: removable only when no record, container,
+    process, lease, pin or co-tenant path refers to it and it has been idle."""
+    instance = str(item.get("instance") or "")
+    keep = _common_keep("orphan_wp_dir", item, policy, pins=pins, in_use=in_use,
+                        names=(instance,) if instance else ())
+    if keep:
+        return keep
+    if not item.get("is_dir"):
+        return "not_a_directory"
+    if not registry_readable or item.get("registered") is None:
+        return "registry_unreadable"
+    if item.get("registered"):
+        return "registered_instance"
+    if not leases_readable:
+        return "lease_records_unreadable"
+    if instance in set(leases) or str(item.get("name")) in set(leases):
+        return "leased"
+    if _container_path_use(_paths(item), containers):
+        return "container_use"
+    if item.get("walk_complete") is False:
+        return "activity_unknown"
+    return _recent(item.get("newest_mtime"), now, policy.idle_window_seconds)
+
+
+def orphan_follow_work_keep(item: Mapping[str, Any], containers: Sequence[Mapping[str, Any]],
+                            policy: HostCleanupPolicy, *, now: float, pins: Mapping[str, Any],
+                            in_use: Iterable[str], follows_readable: bool) -> str | None:
+    """Why ``runtime/hosting/follow/work/<name>`` stays: a declared follow, a held
+    follow lock, a container or process, a pin, a co-tenant path or recent activity."""
+    keep = _common_keep("orphan_follow_work", item, policy, pins=pins, in_use=in_use,
+                        names=(f"follow:{item.get('name')}",))
+    if keep:
+        return keep
+    if not item.get("is_dir"):
+        return "not_a_directory"
+    if not follows_readable or item.get("declared") is None:
+        return "follows_unreadable"
+    if item.get("declared"):
+        return "follow_declared"
+    if item.get("lock_held") is None:
+        return "follow_lock_unreadable"
+    if item.get("lock_held"):
+        return "follow_lock_held"
+    if _container_path_use(_paths(item), containers):
+        return "container_use"
+    if item.get("walk_complete") is False:
+        return "activity_unknown"
+    return _recent(item.get("newest_mtime"), now, policy.idle_window_seconds)
+
+
+def expired_plan_keep(item: Mapping[str, Any], policy: HostCleanupPolicy, *, now: float,
+                      pins: Mapping[str, Any], in_use: Iterable[str], uid: Any) -> str | None:
+    """Why ``runtime/resource-plans/<file>.json`` stays.
+
+    Removable as this user's regular file once its ``expires_at`` has
+    passed, or, without a readable expiry, once it has been untouched for
+    the longer of the idle window and seven days. A plan a cleanup is
+    running (``in_progress``) stays.
+    """
+    keep = _common_keep("expired_plan", item, policy, pins=pins, in_use=in_use)
+    if keep:
+        return keep
+    if not item.get("regular"):
+        return "not_a_regular_file"
+    if not _number(uid) or item.get("uid") != uid:
+        return "not_owned"
+    if item.get("state") == "in_progress":
+        return "plan_in_progress"
+    expires = item.get("expires_at")
+    if _number(expires):
+        return "unexpired" if expires > now else None
+    return _recent(item.get("mtime"), now, max(policy.idle_window_seconds, PLAN_MIN_AGE_SECONDS))
+
+
+_ORPHAN_REMOVAL_REASON = {
+    "admission_lock": ("admission_lock_orphan", "deployment_sources"),
+    "orphan_wp_dir": ("wp_dir_unregistered", "runtime"),
+    "orphan_follow_work": ("follow_work_orphan", "runtime"),
+    "expired_plan": ("plan_expired", "runtime"),
+}
+
+
+def orphan_item(kind: str, item: Mapping[str, Any], keep: str | None) -> KeepSetItem:
+    reason, category = _ORPHAN_REMOVAL_REASON[kind]
+    size = item.get("size_bytes")
+    size = size if isinstance(size, int) and not isinstance(size, bool) else None
+    extra: dict[str, Any] = {}
+    if all(isinstance(item.get(key), int) and not isinstance(item.get(key), bool)
+           for key in ("device", "inode")):
+        extra.update(device=item["device"], inode=item["inode"])
+    return KeepSetItem(kind, str(item.get("path") or ""), "sandbox", "sandbox_root",
+                       "keep" if keep else "remove", keep or reason, size,
+                       orphan_digest(kind, item), category, extra)
+
+
+def select_orphans(evidence: Mapping[str, Any], containers: Sequence[Mapping[str, Any]],
+                   policy: HostCleanupPolicy, *, now: float, pins: Mapping[str, Any],
+                   in_use: Iterable[str], containers_complete: bool) -> list[KeepSetItem]:
+    """Admission locks, unregistered ``wp-*`` dirs, orphan follow work and expired plans.
+
+    An incomplete collector selects nothing; directories that containers
+    could hold are selected only with complete engine evidence.
+    """
+    busy = frozenset(in_use)
+    items: list[KeepSetItem] = []
+    locks = evidence.get("admission_locks") or {}
+    if locks.get("complete"):
+        for row in locks.get("items") or ():
+            if row.get("path"):
+                items.append(orphan_item("admission_lock", row, admission_lock_keep(
+                    row, policy, now=now, pins=pins, in_use=busy, uid=locks.get("owner_uid"))))
+    wp = evidence.get("orphan_wp_dirs") or {}
+    if wp.get("complete") and containers_complete:
+        for row in wp.get("items") or ():
+            if row.get("path"):
+                items.append(orphan_item("orphan_wp_dir", row, orphan_wp_dir_keep(
+                    row, containers, policy, now=now, pins=pins, in_use=busy,
+                    registry_readable=bool(wp.get("registry_readable")),
+                    leases_readable=bool(wp.get("leases_readable")), leases=wp.get("leases") or ())))
+    follow = evidence.get("orphan_follow_work") or {}
+    if follow.get("complete") and containers_complete:
+        for row in follow.get("items") or ():
+            if row.get("path"):
+                items.append(orphan_item("orphan_follow_work", row, orphan_follow_work_keep(
+                    row, containers, policy, now=now, pins=pins, in_use=busy,
+                    follows_readable=bool(follow.get("follows_readable")))))
+    plans = evidence.get("resource_plans") or {}
+    if plans.get("complete"):
+        for row in plans.get("items") or ():
+            if row.get("path"):
+                items.append(orphan_item("expired_plan", row, expired_plan_keep(
+                    row, policy, now=now, pins=pins, in_use=busy, uid=plans.get("owner_uid"))))
+    return items
+
+
 @dataclass(frozen=True)
 class CachePlan:
     total_bytes: int | None
@@ -836,7 +1062,8 @@ def select(evidence: Mapping[str, Any], policy: HostCleanupPolicy, *, now: float
            present_entries: Iterable[str] = (), hosted_image_refs: Iterable[str] = (),
            hosted_config_complete: bool = True) -> KeepSetPlan:
     """Decide every host-local item (volumes, image tags, ``/tmp``, orphan hosted
-    sources, build cache)."""
+    sources, admission locks, ``wp-*`` and follow work directories, expired
+    plan files, build cache)."""
     docker = evidence.get("docker") or {}
     containers = list(docker.get("containers") or ())
     items: list[KeepSetItem] = []
@@ -857,6 +1084,8 @@ def select(evidence: Mapping[str, Any], policy: HostCleanupPolicy, *, now: float
     if docker.get("complete"):
         items += select_hosted_sources(evidence.get("hosted_sources"), evidence.get("hosted_references"),
                                        containers, policy, now=now, pins=pins, in_use=in_use_paths)
+    items += select_orphans(evidence, containers, policy, now=now, pins=pins, in_use=in_use_paths,
+                            containers_complete=bool(docker.get("complete")))
     items.append(cache.item())
     return KeepSetPlan(tuple(items), cache)
 
@@ -960,4 +1189,6 @@ __all__ = [
     "parse_policy", "parse_size", "plan_build_cache", "reconcile_attribution",
     "sandbox_project", "select", "select_images", "select_tmp", "select_volumes",
     "tmp_ownership", "unknown_report", "volume_ownership",
+    "ORPHAN_KINDS", "admission_lock_keep", "expired_plan_keep", "orphan_digest", "orphan_item",
+    "orphan_follow_work_keep", "orphan_wp_dir_keep", "select_orphans",
 ]

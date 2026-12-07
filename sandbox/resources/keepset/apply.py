@@ -1,7 +1,10 @@
 """Host-local executor for the keep-set item kinds the probe does not remove.
 
-Anonymous volumes, image tags, build cache above the cap, ``/tmp`` items
-and orphan ``deploy-src/hosts/<project>`` sources (spec 090). Checkouts and workspace package volumes stay on the shipped
+Anonymous volumes, image tags, build cache above the cap, ``/tmp`` items,
+orphan ``deploy-src/hosts/<project>`` sources, stale ``deploy-src`` admission
+locks, unregistered ``runtime/wp-*`` directories, orphan follow work
+directories and expired ``runtime/resource-plans`` files (spec 090).
+Checkouts and workspace package volumes stay on the shipped
 probe executor. Every item is revalidated against fresh evidence right before
 its removal, appended to the run's deletion manifest as an intent and then an
 outcome, and removed without force: ``docker volume rm`` and ``docker image
@@ -17,6 +20,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import time
 from typing import Any
 
@@ -24,11 +28,20 @@ from ..reclaim_service import EvidenceLost
 from ..workspace_teardown import (PRIVILEGED_REMOVER_EXIT, privileged_remover_source,
                                   remove_tree_nofollow)
 from . import evidence as ev
-from .policy import (HostCleanupPolicy, KeepSetItem, evidence_digest, hosted_image_keep,
-                     hosted_source_keep)
+from .policy import (HostCleanupPolicy, KeepSetItem, admission_lock_keep, evidence_digest,
+                     expired_plan_keep, hosted_image_keep, hosted_source_keep, orphan_digest,
+                     orphan_follow_work_keep, orphan_wp_dir_keep)
 
 SEQ_BASE = 100000
-APPLY_KINDS = ("volume", "image", "build_cache", "tmp", "hosted_source")
+APPLY_KINDS = ("volume", "image", "build_cache", "tmp", "hosted_source", "admission_lock",
+               "orphan_wp_dir", "orphan_follow_work", "expired_plan")
+# Parent directories, relative to the Sandbox home, of each orphan kind.
+ORPHAN_PARENTS = {
+    "admission_lock": ("deploy-src",),
+    "orphan_wp_dir": ("runtime",),
+    "orphan_follow_work": ("runtime", "hosting", "follow", "work"),
+    "expired_plan": ("runtime", "resource-plans"),
+}
 
 
 def _now_iso() -> str:
@@ -96,6 +109,8 @@ class Revalidator:
                 return self._tmp(item)
             if item.kind == "hosted_source":
                 return self._hosted_source(item)
+            if item.kind in ORPHAN_PARENTS:
+                return self._orphan(item)
         except (OSError, ValueError) as exc:
             if str(exc) == "container_engine_unavailable":
                 raise EvidenceLost("container_engine") from None
@@ -218,6 +233,59 @@ class Revalidator:
         if keep:
             return keep
         if evidence_digest(state["inode"], state["newest_mtime"], state["uid"]) != item.digest:
+            return "changed"
+        return None
+
+
+    def _orphan(self, item: KeepSetItem) -> str | None:
+        """Fresh evidence for one orphan: its parent, identity, references and idleness."""
+        if self.sandbox_home is None:
+            return "unsupported_resource_kind"
+        path = Path(item.locator)
+        parent = ev.contained_dir(self.sandbox_home, *ORPHAN_PARENTS[item.kind])
+        if parent is None:
+            return "unsafe_path"
+        if os.path.normpath(str(path.parent)) != os.path.normpath(str(parent)):
+            return "not_direct_child"
+        deadline = time.monotonic() + 60
+        if item.kind == "admission_lock":
+            state = ev.admission_lock_state(self.sandbox_home, path)
+        elif item.kind == "expired_plan":
+            state = ev.resource_plan_state(path)
+        else:
+            mounted = ev.mounted_within(self.run, path)
+            if mounted is None:
+                raise EvidenceLost("mount_table")
+            if mounted:
+                return "mount"
+            state = (ev.orphan_wp_dir_state(self.sandbox_home, path, deadline=deadline)
+                     if item.kind == "orphan_wp_dir"
+                     else ev.orphan_follow_work_state(self.sandbox_home, path, deadline=deadline))
+        if state is None:
+            return "already_absent"
+        pins, busy, now = self.pins(), self.busy_paths(), self.now()
+        if item.kind == "admission_lock":
+            keep = admission_lock_keep(state, self.policy, now=now, pins=pins, in_use=busy, uid=self.uid)
+        elif item.kind == "expired_plan":
+            keep = expired_plan_keep(state, self.policy, now=now, pins=pins, in_use=busy, uid=self.uid)
+        else:
+            containers = ev.container_rows(self.run)
+            if containers is None:
+                raise EvidenceLost("container_engine")
+            if item.kind == "orphan_wp_dir":
+                keep = orphan_wp_dir_keep(
+                    state, containers, self.policy, now=now, pins=pins, in_use=busy,
+                    registry_readable=bool(state.get("registry_readable")),
+                    leases_readable=bool(state.get("leases_readable")), leases=state.get("leases") or ())
+            else:
+                keep = orphan_follow_work_keep(state, containers, self.policy, now=now, pins=pins,
+                                               in_use=busy,
+                                               follows_readable=bool(state.get("follows_readable")))
+        if keep:
+            return keep
+        if orphan_digest(item.kind, state) != item.digest:
+            return "changed"
+        if _planned_identity(item) != (state.get("device"), state.get("inode")):
             return "changed"
         return None
 
@@ -377,6 +445,298 @@ def _remove_tmp(item: KeepSetItem, *, run: ev.Runner) -> tuple[str, str]:
     return "failed", "partial_removal_detected"
 
 
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+_LOCK_FLAGS = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_parent(sandbox_home: Path, parts: tuple[str, ...]) -> int:
+    """``<home>/<parts>`` by descriptor: the trusted home as given, then each part ``O_NOFOLLOW``."""
+    descriptor = os.open(str(sandbox_home), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        for part in parts:
+            child = os.open(part, _DIR_FLAGS, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _try_locks(sandbox_home: Path, parts: tuple[str, ...], names: tuple[str, ...]) -> list[int] | None:
+    """Take each lock file under ``<home>/<parts>`` exclusively without waiting.
+
+    The files are the ones their owners lock (created the same way, 0600).
+    Returns the held descriptors, ``[]`` when the lock directory does not
+    exist (nothing ever locked there), and None when one is held elsewhere.
+    Raises OSError when a lock cannot be opened safely.
+    """
+    try:
+        parent = _open_parent(sandbox_home, parts)
+    except FileNotFoundError:
+        return []
+    held: list[int] = []
+    try:
+        for name in names:
+            descriptor = os.open(name, _LOCK_FLAGS, 0o600, dir_fd=parent)
+            held.append(descriptor)
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError("lock is not a regular file")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                for fd in held:
+                    os.close(fd)
+                return None
+    except BaseException:
+        for fd in held:
+            os.close(fd)
+        raise
+    finally:
+        os.close(parent)
+    return held
+
+
+def _remove_admission_lock(item: KeepSetItem, *, sandbox_home: Path | None) -> tuple[str, str]:
+    """Unlink one stale ``deploy-src`` admission lock while holding it.
+
+    ``deploy-src`` is opened ``O_NOFOLLOW`` and the lock ``O_RDWR | O_NOFOLLOW``
+    from it; the file must be this user's regular file at the planned inode.
+    A lock someone holds is never unlinked (``active_lock``). Under the lock
+    the name must still point at that inode and no ``deploy-src`` entry may
+    hash to its digest; only then is it unlinked from the parent descriptor.
+    A guard that opened the old inode fails its own same-inode check after.
+    """
+    if sandbox_home is None:
+        return "skipped", "unsupported_resource_kind"
+    expected = _planned_identity(item)
+    name = Path(item.locator).name
+    match = ev.ADMISSION_LOCK.fullmatch(name)
+    deploy = ev.contained_dir(sandbox_home, "deploy-src")
+    if expected is None:
+        return "skipped", "changed"
+    if match is None or deploy is None:
+        return "skipped", "unsafe_path"
+    try:
+        parent = _open_parent(sandbox_home, ("deploy-src",))
+    except FileNotFoundError:
+        return "already_absent", "already_absent"
+    except OSError:
+        return "skipped", "unsafe_path"
+    try:
+        try:
+            descriptor = os.open(name, os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+                                 | getattr(os, "O_CLOEXEC", 0), dir_fd=parent)
+        except FileNotFoundError:
+            return "already_absent", "already_absent"
+        except OSError:
+            return "skipped", "unsafe_path"
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                return "skipped", "not_a_regular_file"
+            if info.st_uid != os.geteuid():
+                return "skipped", "not_owned"
+            if (info.st_dev, info.st_ino) != expected:
+                return "skipped", "changed"
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "skipped", "active_lock"
+            except OSError:
+                return "skipped", "lock_unavailable"
+            try:
+                named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return "already_absent", "already_absent"
+            if (named.st_dev, named.st_ino) != expected:
+                return "skipped", "changed"
+            try:
+                present = ev.admission_lock_has_checkout(deploy, match.group("digest"),
+                                                         names=os.listdir(parent))
+            except OSError:
+                return "skipped", "deployment_root_unreadable"
+            if present:
+                return "skipped", "checkout_present"
+            try:
+                os.unlink(name, dir_fd=parent)
+            except FileNotFoundError:
+                return "already_absent", "already_absent"
+            except OSError:
+                return "failed", "cleanup_failed"
+        finally:
+            os.close(descriptor)
+        try:
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return "removed", "removed"
+        return "failed", "partial_removal_detected"
+    finally:
+        os.close(parent)
+
+
+def _remove_expired_plan(item: KeepSetItem, *, sandbox_home: Path | None,
+                         recheck: Callable[[KeepSetItem], str | None] | None) -> tuple[str, str]:
+    """Unlink one expired plan file under the plan store's lock, at the planned inode."""
+    if sandbox_home is None:
+        return "skipped", "unsupported_resource_kind"
+    expected = _planned_identity(item)
+    if expected is None:
+        return "skipped", "changed"
+    name = Path(item.locator).name
+    parts = ORPHAN_PARENTS["expired_plan"]
+    try:
+        held = _try_locks(sandbox_home, parts, (".lock",))
+    except OSError:
+        return "skipped", "plan_store_lock_unavailable"
+    if held is None:
+        return "skipped", "plan_store_busy"
+    try:
+        try:
+            parent = _open_parent(sandbox_home, parts)
+        except FileNotFoundError:
+            return "already_absent", "already_absent"
+        except OSError:
+            return "skipped", "unsafe_path"
+        try:
+            # Under the store lock no cleanup can begin this plan: check again.
+            if recheck is not None:
+                reason = recheck(item)
+                if reason:
+                    return ("already_absent", "already_absent") if reason == "already_absent" \
+                        else ("skipped", reason)
+            try:
+                descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+                                     dir_fd=parent)
+            except FileNotFoundError:
+                return "already_absent", "already_absent"
+            except OSError:
+                return "skipped", "unsafe_path"
+            try:
+                info = os.fstat(descriptor)
+            finally:
+                os.close(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                return "skipped", "not_a_regular_file"
+            if info.st_uid != os.geteuid():
+                return "skipped", "not_owned"
+            try:
+                named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return "already_absent", "already_absent"
+            if {(info.st_dev, info.st_ino), (named.st_dev, named.st_ino)} != {expected}:
+                return "skipped", "changed"
+            try:
+                os.unlink(name, dir_fd=parent)
+            except FileNotFoundError:
+                return "already_absent", "already_absent"
+            except OSError:
+                return "failed", "cleanup_failed"
+            try:
+                os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return "removed", "removed"
+            return "failed", "partial_removal_detected"
+        finally:
+            os.close(parent)
+    finally:
+        for descriptor in held:
+            os.close(descriptor)
+
+
+def _remove_orphan_dir(item: KeepSetItem, *, run: ev.Runner, sandbox_home: Path | None,
+                       recheck: Callable[[KeepSetItem], str | None] | None) -> tuple[str, str]:
+    """Remove an unregistered ``runtime/wp-*`` or an orphan follow work directory.
+
+    A ``wp-*`` directory is removed holding the instance registry lock
+    (``runtime/registry.lock``, without waiting), so no instance can be
+    registered under its name meanwhile, and ``recheck`` repeats every check
+    (registry, leases, containers, processes, pins) under it. A follow work
+    directory is removed holding that follow's ``.state`` and ``.apply``
+    locks, so no follow add or attempt runs meanwhile, and its declaration
+    must still be absent. Then, as for an orphan hosted source: the path,
+    the mount table and the planned ``(st_dev, st_ino)`` are checked and the
+    directory is removed by descriptor from the Sandbox home with
+    ``O_NOFOLLOW`` (:func:`remove_tree_nofollow`), with one ``sudo -n python3
+    -I`` retry of the same walk for container-written files, never ``rm``.
+    """
+    if sandbox_home is None:
+        return "skipped", "unsupported_resource_kind"
+    expected = _planned_identity(item)
+    if expected is None:
+        return "skipped", "changed"
+    parts = ORPHAN_PARENTS[item.kind]
+    path = Path(item.locator)
+    name = path.name
+    follow = item.kind == "orphan_follow_work"
+    if (not (ev.FOLLOW_NAME if follow else ev.WP_DIR).fullmatch(name)
+            or os.path.normpath(str(path.parent)) != os.path.normpath(str(Path(sandbox_home).joinpath(*parts)))):
+        return "skipped", "unsafe_path"
+    try:
+        if follow:
+            held = _try_locks(sandbox_home, ("runtime", "hosting", "follow", "locks"),
+                              tuple(name + suffix for suffix in ev.FOLLOW_LOCK_SUFFIXES))
+        else:
+            held = _try_locks(sandbox_home, ("runtime",), ("registry.lock",))
+    except OSError:
+        return "skipped", "lock_unavailable"
+    if held is None:
+        return "skipped", "follow_lock_held" if follow else "registry_busy"
+    try:
+        if not path.exists() and not path.is_symlink():
+            return "already_absent", "already_absent"
+        if ev.contained_dir(sandbox_home, *parts, name) is None:
+            return "skipped", "unsafe_path"
+        mounts = ev.mount_targets(run)
+        if mounts is None:
+            raise EvidenceLost("mount_table")
+        if ev.mounted_within(run, path, mounts=mounts):
+            return "skipped", "mount"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return "already_absent", "already_absent"
+        except OSError:
+            return "skipped", "unsafe_path"
+        if (info.st_dev, info.st_ino) != expected:
+            return "skipped", "changed"
+        if follow:
+            # This follow's locks are ours now (every other holder is
+            # excluded); its declaration must still be absent.
+            declared, readable = ev.follow_declared(sandbox_home)
+            if not readable:
+                return "skipped", "follows_unreadable"
+            if name in declared:
+                return "skipped", "follow_declared"
+        elif recheck is not None:
+            reason = recheck(item)
+            if reason:
+                return ("already_absent", "already_absent") if reason == "already_absent" \
+                    else ("skipped", reason)
+        root = str(sandbox_home)
+        components = [*parts, name]
+        try:
+            verdict = remove_tree_nofollow(root, components, expected, mounts)
+        except PermissionError:
+            verdict = _privileged_retry(run, root, components, expected)
+        except OSError:
+            verdict = "failed"
+        if verdict == "changed":
+            return "skipped", "changed"
+        if verdict == "mount":
+            return "failed", "mount_inside_directory"
+        gone = not (path.exists() or path.is_symlink())
+        if verdict == "absent":
+            return ("already_absent", "already_absent") if gone else ("skipped", "changed")
+        if verdict == "mount_table":
+            raise _StopAfterItem("mount_table", "removed" if gone else "failed",
+                                 "removed" if gone else "partial_removal_detected")
+        return ("removed", "removed") if gone else ("failed", "partial_removal_detected")
+    finally:
+        for descriptor in held:
+            os.close(descriptor)
+
+
 def _remove(item: KeepSetItem, *, run: ev.Runner, policy: HostCleanupPolicy,
             sandbox_home: Path | None = None,
             recheck: Callable[[KeepSetItem], str | None] | None = None) -> tuple[str, str]:
@@ -393,6 +753,12 @@ def _remove(item: KeepSetItem, *, run: ev.Runner, policy: HostCleanupPolicy,
         return _remove_hosted_source(item, run=run, sandbox_home=sandbox_home, recheck=recheck)
     elif item.kind == "tmp":
         return _remove_tmp(item, run=run)
+    elif item.kind == "admission_lock":
+        return _remove_admission_lock(item, sandbox_home=sandbox_home)
+    elif item.kind == "expired_plan":
+        return _remove_expired_plan(item, sandbox_home=sandbox_home, recheck=recheck)
+    elif item.kind in ("orphan_wp_dir", "orphan_follow_work"):
+        return _remove_orphan_dir(item, run=run, sandbox_home=sandbox_home, recheck=recheck)
     else:
         return "skipped", "unsupported_resource_kind"
     if code == 0:
@@ -484,5 +850,5 @@ def apply_items(items: Iterable[KeepSetItem], *, run_id: str, manifest: Path,
     return {"outcomes": outcomes, "stopped": stopped, "budget_exhausted": budget_exhausted}
 
 
-__all__ = ["APPLY_KINDS", "EvidenceLost", "Revalidator", "apply_items", "manifest_append",
+__all__ = ["APPLY_KINDS", "ORPHAN_PARENTS", "EvidenceLost", "Revalidator", "apply_items", "manifest_append",
            "remove_tree_nofollow"]

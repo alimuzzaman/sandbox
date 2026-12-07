@@ -13,7 +13,13 @@ is left of the recorded timeout, and the probe stops removing at its deadline.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import timedelta
+import os
+import re
 import secrets
+import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -32,6 +38,24 @@ _PLAN_BUDGET_CAP = 900.0
 _PLAN_SHARE = 0.6
 _MIN_REMOVAL_BUDGET = 5.0
 _RENEWAL_MIN_BUDGET = 1200.0
+
+# Job retention after each run: the `sb job-retention` default age, at most
+# this many jobs and seconds per run, so a large backlog drains over several
+# nights. Legacy workspace metadata leaves follow the same age.
+JOB_RETENTION_DAYS = 7
+JOB_RETENTION_LIMIT = 2000
+LEGACY_WORKSPACE_LIMIT = 500
+_JOB_RETENTION_BATCH = 200
+_JOB_RETENTION_MAX_CALLS = 50
+_JOB_RETENTION_BUDGET = 60.0
+_LEGACY_BUDGET = 15.0
+_LEGACY_SCAN_LIMIT = 20000
+# Left for writing the run record before the init-system backstop.
+_RETENTION_RESERVE = 30.0
+_TERMINAL = ("succeeded", "failed", "timed_out", "cancelled", "interrupted")
+_SAFE_NAMESPACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_SAFE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
 def _inventory_actionable(data: Mapping) -> bool:
@@ -108,12 +132,14 @@ def run_routine(
     clock: Callable = utc_now,
     monotonic: Callable[[], float] = time.monotonic,
     keepset_env: Any = None,
+    job_service_factory: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Run once and return ``{"ok", "run"}`` (or a typed refusal).
 
     With ``resources.cleanup_policy.mode: keep_set`` in the host config the
     general passes follow spec 090 (:func:`_keepset_pass`); otherwise the run
-    is the spec 057 safe-tier pass, unchanged.
+    is the spec 057 safe-tier pass, unchanged. Either way, a run that was not
+    skipped as busy ends with :func:`_job_retention_pass`.
     """
     runtime = Path(runtime or host_runtime())
     store = store or RoutineStore(runtime / "resources" / "cleanup-routine")
@@ -142,6 +168,11 @@ def run_routine(
     }
 
     def close(outcome: str, reason: str | None = None) -> dict[str, Any]:
+        if outcome != "skipped_busy" and "job_retention" not in record:
+            store.write_run(record)  # keep the main result if retention overruns
+            record["job_retention"] = _job_retention_pass(
+                runtime, remaining=bound - (monotonic() - started) - _RETENTION_RESERVE,
+                monotonic=monotonic, clock=clock, job_service_factory=job_service_factory)
         record.update({"outcome": outcome, "reason": reason,
                        "ended_at": utc_iso(clock())})
         store.write_run(record)
@@ -326,6 +357,283 @@ def _keepset_pass(record: dict[str, Any], close: Callable, cleanup_policy, *,
     except Exception as exc:  # reporting must never fail the run
         block["attribution"] = {"error": type(exc).__name__}
     return close(outcome, reason)
+
+
+@contextmanager
+def _host_job_service(runtime: Path):
+    """This host's durable job service, or None for any other runtime root.
+
+    Only the host's own registry is swept, so a run against a temporary root
+    (tests, tools) never touches host job state.
+    """
+    from sandbox.core._paths import RUNTIME_DIR
+
+    if Path(runtime).resolve() != Path(RUNTIME_DIR).resolve():
+        yield None
+        return
+    from sandbox.application.context import durable_job_dependencies
+
+    dependencies = durable_job_dependencies(exec_startup_sweep=False)
+    try:
+        yield dependencies["job_service"]
+    finally:
+        for name in ("job_service", "workspace_service"):
+            closer = getattr(getattr(dependencies.get(name), "repository", None), "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
+
+def _sweep_jobs(service, *, deadline: float, monotonic: Callable[[], float]) -> dict[str, Any]:
+    """Bounded ``retention_sweep`` calls; the sweep's own bookmark carries on."""
+    cleaned = failed = calls = 0
+    truncated = True
+    while (cleaned + failed < JOB_RETENTION_LIMIT and calls < _JOB_RETENTION_MAX_CALLS
+           and monotonic() < deadline):
+        calls += 1
+        result = service.retention_sweep(
+            retention_days=JOB_RETENTION_DAYS,
+            limit=min(_JOB_RETENTION_BATCH, JOB_RETENTION_LIMIT - cleaned - failed))
+        for item in result.get("cleaned") or ():
+            if isinstance(item, Mapping) and item.get("ok") is False:
+                failed += 1
+            else:
+                cleaned += 1
+        if not result.get("truncated"):
+            truncated = False
+            break
+    return {"cleaned_jobs": cleaned, "failed_jobs": failed, "sweeps": calls,
+            "jobs_truncated": truncated}
+
+
+def _legacy_protection(runtime: Path, cutoff_iso: str):
+    """Labels, (namespace, label) pairs and paths that keep a legacy leaf.
+
+    Returns None when the job registry or an existing workspace index cannot
+    be read: without that evidence nothing is removed.
+    """
+    registry = runtime / "jobs" / "registry.sqlite3"
+    if not registry.is_file():
+        return None
+    marks = ",".join("?" * len(_TERMINAL))
+    try:
+        connection = sqlite3.connect(f"{registry.resolve().as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            labels = {row[0] for row in connection.execute(
+                f"SELECT DISTINCT workspace_label FROM jobs WHERE lifecycle NOT IN ({marks}) "
+                "OR finished_at IS NULL OR finished_at = '' OR finished_at > ? "
+                "OR cleanup_state IS NULL OR cleanup_state != 'completed'",
+                (*_TERMINAL, cutoff_iso))}
+            labels |= {row[0] for row in connection.execute(
+                "SELECT DISTINCT workspace_label FROM workspace_leases")}
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return None
+    pairs: set[tuple[str, str]] = set()
+    paths: set[str] = set()
+    index = runtime / "workspaces" / "index.sqlite3"
+    if index.exists():
+        try:
+            connection = sqlite3.connect(f"{index.resolve().as_uri()}?mode=ro", uri=True, timeout=1)
+            try:
+                rows = connection.execute("SELECT namespace, label, path FROM workspaces").fetchall()
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            return None
+        for namespace, label, path in rows:
+            if isinstance(namespace, str) and isinstance(label, str):
+                pairs.add((namespace.replace(":", "-"), label))
+            if isinstance(path, str) and path:
+                path = os.path.normpath(path)
+                paths.add(os.path.dirname(path) if path.endswith("/workspace.json") else path)
+    return frozenset(item for item in labels if isinstance(item, str)), pairs, paths
+
+
+def _old_owned(info: os.stat_result, cutoff: float) -> bool:
+    return info.st_uid == os.geteuid() and info.st_mtime < cutoff
+
+
+def _prune_legacy_workspaces(runtime: Path, *, cutoff: float, cutoff_iso: str,
+                             deadline: float, monotonic: Callable[[], float]) -> dict[str, Any]:
+    """Remove stale, unreferenced ``runtime/jobs/workspaces/<ns>/<label>`` leaves.
+
+    A leaf goes only when it holds nothing but its ``workspace.json`` (or is
+    empty), both are older than the cutoff, no workspace index row names it,
+    and no job that is active, recent, leased or awaiting cleanup uses its
+    label. Every step opens directories by descriptor without following links.
+    A namespace emptied by the pass (or already empty and old) goes too.
+    """
+    summary: dict[str, Any] = {"status": "complete", "removed": 0, "removed_namespaces": 0,
+                               "kept": {}, "truncated": False}
+    root = runtime / "jobs" / "workspaces"
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            summary["status"] = "unsafe_root"
+            return summary
+    except FileNotFoundError:
+        return summary
+    protection = _legacy_protection(runtime, cutoff_iso)
+    if protection is None:
+        summary["status"] = "evidence_unavailable"
+        return summary
+    labels, pairs, paths = protection
+    indexed_namespaces = {item[0] for item in pairs}
+    kept: dict[str, int] = summary["kept"]
+    root_path = os.path.normpath(str(root.resolve()))
+
+    def keep(reason: str) -> None:
+        kept[reason] = kept.get(reason, 0) + 1
+
+    def removed_total() -> int:
+        return summary["removed"] + summary["removed_namespaces"]
+
+    from sandbox.workspaces.maintenance import BaseMaintenanceBusy, base_maintenance_lock
+
+    def exhausted(scanned: int) -> bool:
+        return (removed_total() >= LEGACY_WORKSPACE_LIMIT or scanned >= _LEGACY_SCAN_LIMIT
+                or monotonic() >= deadline)
+
+    def leaf_outcome(ns_fd: int, namespace: str, label: str) -> str:
+        info = os.stat(label, dir_fd=ns_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or not _SAFE_LABEL.fullmatch(label):
+            return "unmanaged_entry"
+        if label in labels:
+            return "job_reference"
+        if (namespace, label) in pairs or os.path.join(root_path, namespace, label) in paths:
+            return "indexed"
+        if not _old_owned(info, cutoff):
+            return "recent"
+        return "removed" if _remove_leaf(ns_fd, label, cutoff) else "not_metadata_leaf"
+
+    # Shared, like every workspace repository access: only a home relocation
+    # (exclusive) is held off, never a job or workspace operation.
+    scanned = 0
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(base_maintenance_lock(runtime.parent, exclusive=False))
+        except BaseMaintenanceBusy:
+            summary["status"] = "skipped_busy"
+            return summary
+        root_fd = os.open(str(root), _DIR_FLAGS)
+        stack.callback(os.close, root_fd)
+        for namespace in sorted(os.listdir(root_fd)):
+            if exhausted(scanned):
+                summary["truncated"] = True
+                break
+            scanned += 1
+            try:
+                ns_info = os.stat(namespace, dir_fd=root_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(ns_info.st_mode) or not _SAFE_NAMESPACE.fullmatch(namespace):
+                    keep("unmanaged_entry")
+                    continue
+                ns_fd = os.open(namespace, _DIR_FLAGS, dir_fd=root_fd)
+            except OSError:
+                keep("error")
+                continue
+            left = 0
+            try:
+                for label in sorted(os.listdir(ns_fd)):
+                    if exhausted(scanned):
+                        summary["truncated"] = True
+                        left += 1
+                        break
+                    scanned += 1
+                    try:
+                        outcome = leaf_outcome(ns_fd, namespace, label)
+                    except OSError:
+                        outcome = "error"
+                    if outcome == "removed":
+                        summary["removed"] += 1
+                    else:
+                        left += 1
+                        keep(outcome)
+            finally:
+                os.close(ns_fd)
+            if (left == 0 and _old_owned(ns_info, cutoff)
+                    and namespace not in indexed_namespaces):
+                try:
+                    os.rmdir(namespace, dir_fd=root_fd)
+                    summary["removed_namespaces"] += 1
+                except OSError:
+                    pass
+    return summary
+
+
+def _remove_leaf(ns_fd: int, label: str, cutoff: float) -> bool:
+    """Unlink an old owned ``workspace.json`` and remove its leaf, by descriptor."""
+    leaf_fd = os.open(label, _DIR_FLAGS, dir_fd=ns_fd)
+    try:
+        if not _old_owned(os.fstat(leaf_fd), cutoff):
+            return False
+        names = os.listdir(leaf_fd)
+        if names == ["workspace.json"]:
+            info = os.stat("workspace.json", dir_fd=leaf_fd, follow_symlinks=False)
+            if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _old_owned(info, cutoff)):
+                return False
+            os.unlink("workspace.json", dir_fd=leaf_fd)
+        elif names:
+            return False
+    finally:
+        os.close(leaf_fd)
+    os.rmdir(label, dir_fd=ns_fd)
+    return True
+
+
+def _job_retention_pass(runtime: Path, *, remaining: float, monotonic: Callable[[], float],
+                        clock: Callable = utc_now,
+                        job_service_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
+    """Expire old terminal job data and stale legacy workspace leaves; never raises.
+
+    Each part is bounded by count and time and isolated, so a failure is
+    recorded here and never changes the run's outcome.
+    """
+    block: dict[str, Any] = {
+        "ok": True, "retention_days": JOB_RETENTION_DAYS, "cleaned_jobs": 0,
+        "failed_jobs": 0, "jobs_status": "complete", "jobs_truncated": False,
+        "cleaned_legacy_workspaces": 0, "removed_legacy_namespaces": 0,
+        "legacy_status": "complete", "legacy_kept": {}, "truncated": False,
+    }
+    if remaining < _MIN_REMOVAL_BUDGET:
+        block.update(jobs_status="skipped", legacy_status="skipped",
+                     reason="run_bound_exceeded")
+        return block
+    begin = monotonic()
+    try:
+        context = (nullcontext(job_service_factory()) if job_service_factory is not None
+                   else _host_job_service(runtime))
+        with context as service:
+            if service is None:
+                block["jobs_status"] = "skipped_foreign_runtime"
+            else:
+                swept = _sweep_jobs(service, monotonic=monotonic,
+                                    deadline=begin + min(_JOB_RETENTION_BUDGET, remaining * 0.8))
+                block.update(cleaned_jobs=swept["cleaned_jobs"], failed_jobs=swept["failed_jobs"],
+                             jobs_truncated=swept["jobs_truncated"])
+                if swept["failed_jobs"]:
+                    block["jobs_status"] = "partial"
+    except Exception as exc:
+        block.update(ok=False, jobs_status="failed", error=type(exc).__name__[:64])
+    try:
+        now = clock()
+        cutoff = now - timedelta(days=JOB_RETENTION_DAYS)
+        left = remaining - (monotonic() - begin)
+        legacy = _prune_legacy_workspaces(
+            Path(runtime), cutoff=cutoff.timestamp(),
+            cutoff_iso=cutoff.isoformat().replace("+00:00", "Z"),
+            deadline=monotonic() + max(min(_LEGACY_BUDGET, left), 0.0), monotonic=monotonic)
+        block.update(cleaned_legacy_workspaces=legacy["removed"],
+                     removed_legacy_namespaces=legacy["removed_namespaces"],
+                     legacy_status=legacy["status"], legacy_kept=legacy["kept"],
+                     legacy_truncated=legacy["truncated"])
+    except Exception as exc:
+        block.update(ok=False, legacy_status="failed")
+        block.setdefault("error", type(exc).__name__[:64])
+    block["truncated"] = bool(block["jobs_truncated"] or block.get("legacy_truncated"))
+    return block
 
 
 def _hosted_pass(runtime: Path, run_id: str, remaining: float, *, allow_caddy: bool = False) -> dict[str, Any]:

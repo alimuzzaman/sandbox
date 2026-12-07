@@ -316,6 +316,7 @@ class Tick:
         with self.store.lock(name):
             record = self.store.read(name)
             if record is None:
+                self.store.remove_work(name)
                 return {"name": name, "action": "skip", "reason": "removed"}
             attempt = record["state"].get("attempt")
             if not attempt or attempt.get("status") not in IN_FLIGHT:
@@ -413,6 +414,7 @@ class Tick:
         with self.store.lock(name):
             record = self.store.read(name)
             if record is None:
+                self.store.remove_work(name)
                 return {"name": name, "action": "skip", "reason": "removed"}
             state = record["state"]
             attempt = state.get("attempt")

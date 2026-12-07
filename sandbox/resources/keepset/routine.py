@@ -8,7 +8,9 @@ One plan per invocation (spec 090):
 2. the probe plan (safe tier) with a :class:`KeepSetContext` built from the
    probe's own inventory, so pins, processes and git state keep checkouts;
 3. host-local selection of anonymous volumes, image tags, build cache,
-   ``/tmp`` items and orphan hosted sources (:func:`policy.select`);
+   ``/tmp`` items, orphan hosted sources, stale ``deploy-src`` admission
+   locks, unregistered ``runtime/wp-*`` and orphan follow work directories
+   and expired plan files (:func:`policy.select`);
 4. apply, unless safety evidence is missing: the probe executor for
    checkouts, workspace volumes and runtime artifacts (one item per host
    run, each revalidated against freshly read evidence just before it is
@@ -249,6 +251,8 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
     pins, pins_ok = ev.read_pins(env.store_root)
     sources = ev.hosted_sources(env.sandbox_home, budget_seconds=min(120.0, budget_seconds / 10))
     references = ev.hosted_references(env.sandbox_home)
+    orphans = ev.host_orphans(env.sandbox_home, uid=env.uid,
+                              budget_seconds=min(120.0, budget_seconds / 10))
     missing: list[str] = []
     if not docker.get("complete"):
         missing.append("container_engine")
@@ -326,7 +330,8 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
     present = [str(entry.get("name")) for entry in block.get("entries") or ()
                if isinstance(entry, Mapping) and entry.get("name")]
     host_plan = kp.select(
-        {"docker": docker, "tmp": tmp, "hosted_sources": sources, "hosted_references": references}, policy, now=now, pins=pins, in_use_paths=busy,
+        {"docker": docker, "tmp": tmp, "hosted_sources": sources, "hosted_references": references,
+         **orphans}, policy, now=now, pins=pins, in_use_paths=busy,
         present_entries=present, hosted_image_refs=hosted_refs,
         hosted_config_complete=hosted_config_ok,
     )

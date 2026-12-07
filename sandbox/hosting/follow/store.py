@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Iterator
@@ -79,8 +80,10 @@ class FollowStore:
     def remove_work(self, name: str) -> str:
         """Remove ``work/<name>`` (the follow's clones); ``removed``, ``absent`` or ``kept:<why>``.
 
-        Callers hold the follow's lock and have checked no attempt is running.
-        A symlinked path is never followed.
+        Callers hold the follow's lock and have checked no attempt is running;
+        a running attempt (its apply lock held) still keeps the clones. A
+        symlinked path is never followed. ``kept:partial`` means something
+        under it could not be removed (a file another user owns, say).
         """
         work, base = self.work_dir(name), self.root / "work"
         if not work.exists() and not work.is_symlink():
@@ -88,7 +91,23 @@ class FollowStore:
         if (work.is_symlink() or base.is_symlink() or self.root.is_symlink()
                 or work.resolve().parent != base.resolve()):
             return "kept:unsafe_path"
+        if not work.is_dir():
+            return "kept:not_a_directory"
+        if self.apply_running(name):
+            return "kept:attempt_running"
         shutil.rmtree(work, ignore_errors=True)
+        if work.exists() and not work.is_symlink():
+            # A prepare step can leave read-only directories (a Go module
+            # cache, say): make the ones this user owns writable, then retry.
+            for directory, subdirectories, _files in os.walk(work):
+                for path in [directory, *(os.path.join(directory, item) for item in subdirectories)]:
+                    try:
+                        info = os.lstat(path)
+                        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
+                            os.chmod(path, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
+                    except OSError:
+                        pass
+            shutil.rmtree(work, ignore_errors=True)
         return "kept:partial" if work.exists() or work.is_symlink() else "removed"
 
     def ensure(self) -> None:

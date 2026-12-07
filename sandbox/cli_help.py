@@ -136,10 +136,10 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "sb host logs --remote my-remote --name pr-123 --lines 200",
         ),
         ("login-url",): Leaf(
-            "Issue a one-time login URL for a hosted site.",
+            "Issue a one-time (or opt-in --permanent) login URL for a hosted site.",
             ("--remote", "--project-dir", "--environment", "--service", "--email",
-             "--save-email", "--ttl-seconds", "--uses", "--list", "--revoke", "--here",
-             "--json"),
+             "--save-email", "--ttl-seconds", "--permanent", "--uses", "--list",
+             "--revoke", "--here", "--json"),
             "sb host login-url --project-dir . --environment production --remote my-remote",
         ),
         ("heal",): Leaf(

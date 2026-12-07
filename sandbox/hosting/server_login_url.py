@@ -69,7 +69,8 @@ def _unsupported_options(args) -> list[str]:
         ("--service", getattr(args, "service", None)), ("--email", getattr(args, "email", None)),
         ("--save-email", getattr(args, "save_email", False)),
         ("--list", getattr(args, "list_links", False)),
-        ("--revoke", getattr(args, "revoke", None)), ("--uses", getattr(args, "uses", None)))
+        ("--revoke", getattr(args, "revoke", None)), ("--uses", getattr(args, "uses", None)),
+        ("--permanent", getattr(args, "permanent", False)))
         if value not in (None, False)]
 
 

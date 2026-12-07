@@ -743,25 +743,31 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
             out["stopped"] = str((payload.get("error") or {}).get("code") or "plan_refused")[:64]
             return out
         if payload.get("status") == "skipped":
-            out["stopped"] = "host_reclaim_busy"
-            return out
-        data_out = payload.get("data")
-        if not isinstance(data_out, Mapping) or not isinstance(data_out.get("outcomes"), list):
-            # No account of what the probe did: never go on to host-local
-            # removals, and never report the run as a success.
-            out["stopped"] = "probe_indeterminate"
-            return out
-        if data_out.get("budget_exhausted"):
-            # The run bound is spent; the record reports it as timed out.
-            return out
-        if payload.get("ok") is not True or payload.get("status") not in {"completed", "partial"}:
-            out["stopped"] = "probe_indeterminate"
-            return out
+            # A live job briefly held the checkout reclaim guard; skip the
+            # remaining checkout submissions but continue to independent
+            # host-local items (volumes, images, build cache, /tmp, orphans),
+            # each of which revalidates its own fresh evidence and locks.
+            out["probe_busy"] = True
+        else:
+            data_out = payload.get("data")
+            if not isinstance(data_out, Mapping) or not isinstance(data_out.get("outcomes"), list):
+                # No account of what the probe did: never go on to host-local
+                # removals, and never report the run as a success.
+                out["stopped"] = "probe_indeterminate"
+                return out
+            if data_out.get("budget_exhausted"):
+                # The run bound is spent; the record reports it as timed out.
+                return out
+            if payload.get("ok") is not True or payload.get("status") not in {"completed", "partial"}:
+                out["stopped"] = "probe_indeterminate"
+                return out
     host_items = [item for item in (result.host_plan.items if result.host_plan else ())
                   if item.decision == "remove"]
     if host_filter is not None:
         host_items = [item for item in host_items if host_filter(item) != "not_approved"]
     if not host_items:
+        if out.get("probe_busy") and not out.get("stopped"):
+            out["stopped"] = "host_reclaim_busy"
         return out
     def image_refs() -> tuple[frozenset, bool]:
         return ev.hosted_image_refs(env.sandbox_home)

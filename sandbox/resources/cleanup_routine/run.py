@@ -331,12 +331,15 @@ def _keepset_pass(record: dict[str, Any], close: Callable, cleanup_policy, *,
         block["applied"] = {
             "removed": counts["removed"], "unmeasured_removed": counts["unmeasured_removed"],
             "stopped": applied.get("stopped"),
+            "probe_busy": bool(applied.get("probe_busy")),
             "probe_status": (applied.get("probe") or {}).get("status"),
             "host_budget_exhausted": bool((applied.get("host") or {}).get("budget_exhausted")),
         }
         probe = applied.get("probe") or {}
-        if applied.get("stopped") == "host_reclaim_busy":
+        if applied.get("stopped") == "host_reclaim_busy" and not record["removed"]:
             outcome, reason = "skipped_busy", "host_reclaim_busy"
+        elif applied.get("stopped") == "host_reclaim_busy":
+            outcome, reason = "reclaimed", "partial"
         elif applied.get("stopped"):
             outcome = "reclaimed" if record["removed"] else "refused"
             reason = "partial" if record["removed"] else "safety_evidence_lost"
@@ -344,7 +347,13 @@ def _keepset_pass(record: dict[str, Any], close: Callable, cleanup_policy, *,
             outcome, reason = "timed_out", "run_bound_exceeded"
         elif record["removed"]:
             outcome = "reclaimed"
-            reason = None if probe.get("status") in (None, "completed") else "partial"
+            reason = (
+                "partial"
+                if applied.get("probe_busy") or probe.get("status") not in (None, "completed")
+                else None
+            )
+        elif applied.get("probe_busy"):
+            outcome, reason = "skipped_busy", "host_reclaim_busy"
         else:
             outcome, reason = "nothing_to_do", None
     store.write_run(record)

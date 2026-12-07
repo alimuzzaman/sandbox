@@ -730,7 +730,24 @@ def load_project_config(project_dir, label: str | None = None,
         legacy_loader=_load_project_config_legacy,
         root_finder=find_project_root,
         config_file=config_file,
+        persisted_runtime=_persisted_wordpress_runtime,
     )
+
+
+def _persisted_wordpress_runtime(root, label) -> dict | None:
+    """The WordPress runtime an existing instance was created with.
+
+    A registry entry records ``wordpress_runtime`` when its runtime was chosen
+    by selection; an entry without it predates that and runs on Compose. No
+    entry means no instance yet.
+    """
+    entry = registry_get(root, label=label)
+    if not isinstance(entry, dict):
+        return None
+    value = entry.get("wordpress_runtime")
+    if isinstance(value, dict) and value.get("mode"):
+        return {"mode": value["mode"], "adapter": value.get("adapter")}
+    return {"mode": "compose", "adapter": "compose"}
 
 
 # --------------------------------------------------------------------------- #

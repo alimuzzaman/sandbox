@@ -141,12 +141,14 @@ class RuntimeSelection:
     capabilities: frozenset[str] = frozenset()
 
     def __post_init__(self):
-        if self.mode not in {"compose", "incumbent_native", "managed_native"}:
+        if self.mode not in {"compose", "incumbent_native", "managed_native", "owned_native"}:
             raise ValueError("runtime selection mode is invalid")
-        if self.source not in {"default", "project_requirement", "machine_override", "persisted"}:
+        if self.source not in {"default", "project_requirement", "machine_override",
+                               "machine_default", "persisted"}:
             raise ValueError("runtime selection source is invalid")
         expected = {"compose": "compose", "incumbent_native": "trusted_shared_host",
-                    "managed_native": "managed_container"}[self.mode]
+                    "managed_native": "managed_container",
+                    "owned_native": "dedicated_host_user"}[self.mode]
         if self.isolation_level != expected:
             raise ValueError("runtime selection isolation level is invalid")
         object.__setattr__(self, "versions", MappingProxyType(dict(self.versions)))

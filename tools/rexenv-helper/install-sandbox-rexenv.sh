@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# Install Sandbox's own RexEnv instance (docs/research/rexenv-runtime.md, section 5).
+#
+#   sudo tools/rexenv-helper/install-sandbox-rexenv.sh \
+#     --deb /path/rexenv_<version>_amd64.deb --deb-sha256 <hex> \
+#     --controller-user <sandbox user> --allowed-root <SANDBOX_HOME> [--set-default] [--apply]
+#
+# Without --apply it prints what it would do and changes nothing. Every step is
+# safe to rerun. It never touches another RexEnv instance: no host-wide
+# rexenv-headless/rexenv-edge units, no /etc/sudoers.d/rexenv-headless, no
+# other user's data. Rollback: --uninstall --apply (keeps the data root unless
+# --purge is also given).
+set -euo pipefail
+
+USER_NAME=sandbox-rex
+DATA_ROOT=/var/lib/sandbox-rexenv
+OPT_ROOT=/opt/sandbox-rexenv
+ETC_ROOT=/etc/sandbox-rexenv
+NETNS=sandbox-rexenv
+SLICE=sandbox-rexenv.slice
+HELPER_DEST=/usr/local/libexec/sandbox-rexenv-helper
+SUDOERS=/etc/sudoers.d/sandbox-rexenv
+UNIT_DIR=/etc/systemd/system
+HTTP_FORWARD=28088   # host 127.0.0.1 -> namespace nginx 18088
+MAIL_FORWARD=28025   # host 127.0.0.1 -> namespace Mailpit API 18025
+EDGE_HTTP=28180
+EDGE_HTTPS=28543
+MEMORY_HIGH=3G
+MEMORY_MAX=4G
+TASKS_MAX=4096
+NS_DNS=169.254.1.1   # pasta answers DNS here with the host's resolver
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+DEB= DEB_SHA= CONTROLLER= SET_DEFAULT=0 APPLY=0 UNINSTALL=0 PURGE=0
+ALLOWED_ROOTS=()
+
+die() { echo "install-sandbox-rexenv: $*" >&2; exit 1; }
+say() { echo "-- $*"; }
+run() {
+  if [[ $APPLY == 1 ]]; then "$@"; else printf 'would run:'; printf ' %q' "$@"; echo; fi
+}
+write_file() {  # write_file PATH MODE CONTENT
+  local path=$1 mode=$2 content=$3
+  if [[ $APPLY != 1 ]]; then echo "would write $path ($mode)"; return; fi
+  local tmp; tmp=$(mktemp "$path.XXXXXX")
+  printf '%s\n' "$content" >"$tmp"
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$path"
+}
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --deb) DEB=$2; shift 2 ;;
+    --deb-sha256) DEB_SHA=$2; shift 2 ;;
+    --controller-user) CONTROLLER=$2; shift 2 ;;
+    --allowed-root) ALLOWED_ROOTS+=("$2"); shift 2 ;;
+    --set-default) SET_DEFAULT=1; shift ;;
+    --apply) APPLY=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --purge) PURGE=1; shift ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+
+[[ $(uname -s) == Linux ]] || die "Linux only"
+[[ $APPLY != 1 || $EUID == 0 ]] || die "--apply must run as root"
+command -v systemctl >/dev/null || die "systemd is required"
+
+uninstall() {
+  for unit in sandbox-rexenv.service sandbox-rexenv-pasta.service sandbox-rexenv-netns.service; do
+    run systemctl disable --now "$unit" || true
+  done
+  run rm -f "$UNIT_DIR/sandbox-rexenv.service" "$UNIT_DIR/sandbox-rexenv-pasta.service" \
+    "$UNIT_DIR/sandbox-rexenv-netns.service" "$UNIT_DIR/$SLICE" "$SUDOERS" "$HELPER_DEST"
+  run systemctl daemon-reload
+  run rm -rf "$OPT_ROOT" "$ETC_ROOT"
+  if [[ $PURGE == 1 ]]; then
+    run rm -rf "$DATA_ROOT"
+    if id "$USER_NAME" >/dev/null 2>&1; then run userdel "$USER_NAME"; fi
+  else
+    say "kept $DATA_ROOT and user $USER_NAME (add --purge to remove them)"
+  fi
+  say "the defaults.wordpressRuntime line in the controller's sandbox.local.yml is left for its owner"
+}
+
+if [[ $UNINSTALL == 1 ]]; then uninstall; exit 0; fi
+
+[[ -n $DEB && -f $DEB ]] || die "--deb must name the RexEnv .deb"
+[[ $DEB_SHA =~ ^[0-9a-f]{64}$ ]] || die "--deb-sha256 must be the package's SHA-256"
+[[ -n $CONTROLLER ]] && id "$CONTROLLER" >/dev/null 2>&1 || die "--controller-user must be an existing user"
+[[ ${#ALLOWED_ROOTS[@]} -gt 0 ]] || die "--allowed-root is required (the controller's SANDBOX_HOME)"
+for root in "${ALLOWED_ROOTS[@]}"; do [[ $root == /* && -d $root ]] || die "allowed root $root must be an existing absolute directory"; done
+actual=$(sha256sum "$DEB" | cut -d' ' -f1)
+[[ $actual == "$DEB_SHA" ]] || die "package hash $actual does not match --deb-sha256"
+# pasta (passt package) for the namespace; Xvfb and xauth for `rexenv --headless`.
+for tool in pasta:passt Xvfb:xvfb xauth:xauth nsenter:util-linux; do
+  if ! command -v "${tool%%:*}" >/dev/null; then
+    [[ $APPLY != 1 ]] || die "${tool%%:*} is required (package ${tool#*:})"
+    say "${tool%%:*} is missing: install package ${tool#*:} before --apply"
+  fi
+done
+[[ $APPLY != 1 ]] || command -v setfacl >/dev/null || die "setfacl (acl package) is required"
+for port in "$HTTP_FORWARD" "$MAIL_FORWARD"; do
+  if ss -Hltn "sport = :$port" 2>/dev/null | grep -q .; then
+    systemctl is-active --quiet sandbox-rexenv-pasta.service || die "port $port is already in use"
+  fi
+done
+
+BUILD=${DEB_SHA:0:16}
+INSTALL_DIR=$OPT_ROOT/$BUILD
+REX=$OPT_ROOT/current/usr/bin/rex
+REXENV=$OPT_ROOT/current/usr/bin/rexenv
+CLI_SOCKET=$DATA_ROOT/.local/share/rexenv/config/rexenv-cli.sock
+PASTA=$(command -v pasta || echo /usr/bin/pasta)
+CONTROLLER_HOME=$(getent passwd "$CONTROLLER" | cut -d: -f6)
+
+say "user and group $USER_NAME"
+if ! id "$USER_NAME" >/dev/null 2>&1; then
+  run useradd --system --user-group --home-dir "$DATA_ROOT" --shell /usr/sbin/nologin "$USER_NAME"
+fi
+run usermod -aG "$USER_NAME" "$CONTROLLER"
+
+say "data root $DATA_ROOT"
+run install -d -o "$USER_NAME" -g "$USER_NAME" -m 2770 "$DATA_ROOT"
+run install -d -o root -g root -m 0755 "$ETC_ROOT" "$OPT_ROOT"
+
+say "RexEnv build $BUILD into $INSTALL_DIR"
+if [[ ! -x $INSTALL_DIR/usr/bin/rex ]]; then
+  run install -d -o root -g root -m 0755 "$INSTALL_DIR"
+  # Extract only: the package's postinst (host-wide units, /usr/local/bin/rex) never runs.
+  run dpkg-deb -x "$DEB" "$INSTALL_DIR"
+fi
+if [[ $APPLY == 1 ]]; then
+  for binary in rexenv rex; do
+    [[ -x $INSTALL_DIR/usr/bin/$binary ]] || die "package has no usr/bin/$binary"
+  done
+fi
+run ln -sfn "$BUILD" "$OPT_ROOT/current"
+
+# Sandbox itself gives each site's wp_dir and deploy trees group $USER_NAME,
+# setgid and a default ACL when it creates the site (the controller owns them
+# and is in the group, so no root is needed). Here only traversal is granted.
+say "traversal (x) for $USER_NAME on the allowed roots and their parents"
+for root in "${ALLOWED_ROOTS[@]}"; do
+  path=$root
+  while [[ $path != / ]]; do run setfacl -m "g:$USER_NAME:x" "$path"; path=$(dirname "$path"); done
+done
+
+say "slice $SLICE"
+write_file "$UNIT_DIR/$SLICE" 0644 "[Unit]
+Description=Sandbox RexEnv instance
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=$MEMORY_HIGH
+MemoryMax=$MEMORY_MAX
+TasksMax=$TASKS_MAX"
+
+say "network namespace $NETNS and pasta forwards"
+write_file "$UNIT_DIR/sandbox-rexenv-netns.service" 0644 "[Unit]
+Description=Sandbox RexEnv network namespace
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/ip netns add $NETNS
+ExecStart=/usr/sbin/ip -n $NETNS link set lo up
+ExecStop=/usr/sbin/ip netns delete $NETNS
+[Install]
+WantedBy=multi-user.target"
+# -T/-U none: nothing in the namespace reaches the host's loopback, where
+# 127.0.0.1:13306/13307 belong to other RexEnv instances. --no-map-gw keeps the
+# gateway address from mapping to the host either.
+write_file "$UNIT_DIR/sandbox-rexenv-pasta.service" 0644 "[Unit]
+Description=Sandbox RexEnv namespace networking (pasta)
+Requires=sandbox-rexenv-netns.service
+After=sandbox-rexenv-netns.service network-online.target
+[Service]
+Type=simple
+ExecStart=$PASTA --foreground --config-net --quiet --no-map-gw --dns-forward $NS_DNS -T none -U none -u none -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target"
+# The service sees this directory as /etc/rexenv, not the host's. RexEnv
+# installs a host-wide resolver (/etc/rexenv/dns.d/<tld>, rexenv-dns-route)
+# when that file is absent, which needs root and fails headless; Sandbox
+# reaches its sites through the forwards, not .rex names. Slice 0 checks this
+# is enough; if not, the fork gets a "caller owns ingress" switch.
+run install -d -o root -g root -m 0755 "$ETC_ROOT/etc-rexenv/dns.d"
+write_file "$ETC_ROOT/etc-rexenv/dns.d/rex" 0644 "# Sandbox RexEnv: resolver owned by the caller, not installed"
+write_file "$ETC_ROOT/resolv.conf" 0644 "# pasta forwards DNS from the namespace's gateway to the host resolver
+nameserver $NS_DNS"
+
+say "service sandbox-rexenv.service (edge ports $EDGE_HTTP/$EDGE_HTTPS)"
+write_file "$UNIT_DIR/sandbox-rexenv.service" 0644 "[Unit]
+Description=Sandbox RexEnv instance
+Requires=sandbox-rexenv-pasta.service
+After=sandbox-rexenv-pasta.service
+[Service]
+User=$USER_NAME
+Group=$USER_NAME
+Slice=$SLICE
+NetworkNamespacePath=/run/netns/$NETNS
+BindReadOnlyPaths=$ETC_ROOT/resolv.conf:/etc/resolv.conf $ETC_ROOT/etc-rexenv:/etc/rexenv
+# Hides the host-wide rexenv-edge.service, which RexEnv would treat as its own edge.
+TemporaryFileSystem=/etc/systemd/system:ro
+RuntimeDirectory=sandbox-rexenv
+RuntimeDirectoryMode=0750
+Environment=HOME=$DATA_ROOT XDG_RUNTIME_DIR=/run/sandbox-rexenv
+UMask=0002
+KillMode=process
+ExecStart=$REXENV --headless
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target"
+
+say "helper $HELPER_DEST and sudoers $SUDOERS"
+run install -o root -g root -m 0755 "$HERE/sandbox-rexenv-helper.py" "$HELPER_DEST"
+roots_json=$(printf '"%s",' "${ALLOWED_ROOTS[@]}"); roots_json=[${roots_json%,}]
+write_file "$ETC_ROOT/helper.json" 0644 "{\"user\": \"$USER_NAME\", \"group\": \"$USER_NAME\",
+ \"home\": \"$DATA_ROOT\", \"rex\": \"$REX\", \"netns\": \"$NETNS\", \"slice\": \"$SLICE\",
+ \"resolv_conf\": \"$ETC_ROOT/resolv.conf\", \"runtime_dir\": \"/run/sandbox-rexenv\",
+ \"controller_user\": \"$CONTROLLER\", \"allowed_roots\": $roots_json,
+ \"tool_roots\": [\"$OPT_ROOT\"], \"build\": \"$BUILD\",
+ \"edge_ports\": {\"http\": $EDGE_HTTP, \"https\": $EDGE_HTTPS},
+ \"forwards\": {\"http\": $HTTP_FORWARD, \"mail_api\": $MAIL_FORWARD}}"
+line="$CONTROLLER ALL=(root) NOPASSWD: $HELPER_DEST"
+if [[ $APPLY == 1 ]]; then
+  tmp=$(mktemp)
+  echo "$line" >"$tmp"
+  visudo -cf "$tmp" >/dev/null || { rm -f "$tmp"; die "sudoers line failed visudo"; }
+  install -o root -g root -m 0440 "$tmp" "$SUDOERS"
+  rm -f "$tmp"
+else
+  echo "would write $SUDOERS: $line"
+fi
+
+run systemctl daemon-reload
+run systemctl enable --now sandbox-rexenv-netns.service sandbox-rexenv-pasta.service
+run systemctl enable --now sandbox-rexenv.service
+
+as_rex() {  # rex as the instance user, in the namespace (never through the helper:
+            # it accepts only the controller user, and refuses config set and start)
+  run nsenter "--net=/run/netns/$NETNS" -- runuser -u "$USER_NAME" -- \
+    env -i "HOME=$DATA_ROOT" "USER=$USER_NAME" PATH=/usr/bin:/bin \
+    XDG_RUNTIME_DIR=/run/sandbox-rexenv "$REX" --json "$@"
+}
+if [[ $APPLY == 1 ]]; then
+  for _ in $(seq 1 60); do [[ -S $CLI_SOCKET ]] && break; sleep 1; done
+  [[ -S $CLI_SOCKET ]] || die "RexEnv did not open $CLI_SOCKET in 60s (journalctl -u sandbox-rexenv)"
+fi
+# Edge ports are read at Start all and can change only while no site exists;
+# the first headless launch skips the edge because the default 443 needs root.
+say "edge ports $EDGE_HTTP/$EDGE_HTTPS, update check off, then Start all"
+as_rex config set edge_http_port "$EDGE_HTTP" || say "edge_http_port unchanged (sites exist?)"
+as_rex config set edge_https_port "$EDGE_HTTPS" || say "edge_https_port unchanged (sites exist?)"
+as_rex config set app_update_auto_check false
+as_rex start
+
+if [[ $SET_DEFAULT == 1 ]]; then
+  say "machine default for $CONTROLLER"
+  local_yml="${SANDBOX_HOME_OVERRIDE:-$CONTROLLER_HOME/sandbox}/sandbox.local.yml"
+  if [[ -f $local_yml ]] && grep -q 'wordpressRuntime' "$local_yml"; then
+    say "$local_yml already sets wordpressRuntime; left as is"
+  else
+    say "add to $local_yml under defaults: wordpressRuntime: {mode: owned-native, adapter: rexenv}"
+    echo "   (edit it by hand or with ./sb; the installer does not rewrite YAML it does not own)"
+  fi
+fi
+
+say "done$([[ $APPLY == 1 ]] || echo ' (dry run: nothing changed)')"

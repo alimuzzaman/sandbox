@@ -73,6 +73,10 @@ _SAFE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 class WordPressSchemaProvider:
     """Compatibility provider around the proven WordPress normalizer."""
 
+    # The facade adds the machine default and persisted runtime layers
+    # (owned-native RexEnv) only for providers that declare this.
+    machine_runtime_layers = True
+
     def __init__(self, legacy_loader: Callable) -> None:
         self._legacy_loader = legacy_loader
 

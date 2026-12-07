@@ -5385,7 +5385,8 @@ REGISTER_MEMORY_LIMIT = "1024M"
 def _issue_host_autologin(validated: dict, entry: dict | None, remote_name: str,
                           state: dict, ttl_seconds: int | None,
                           save_state=None, *, run=None, home: str | None = None,
-                          token_hash: str | None = None) -> dict:
+                          token_hash: str | None = None,
+                          permanent: bool = False) -> dict:
     """Install one hashed token and return its link; the token goes nowhere else.
 
     ``run(command, timeout)`` and ``home`` default to the remote over SSH. The
@@ -5400,6 +5401,12 @@ def _issue_host_autologin(validated: dict, entry: dict | None, remote_name: str,
     config = validated.get("autologin")
     if not config:
         raise hosting.HostingError("this hosting environment does not declare autologin")
+    if type(permanent) is not bool:
+        raise hosting.HostingError("permanent must be an explicit boolean")
+    if permanent and ttl_seconds is not None:
+        raise hosting.HostingError("--permanent cannot be combined with --ttl-seconds")
+    if permanent and token_hash is not None:
+        raise hosting.HostingError("permanent autologin cannot accept an external token hash")
     ttl = config["ttl_seconds"] if ttl_seconds is None else ttl_seconds
     if isinstance(ttl, bool) or not isinstance(ttl, int) or not 60 <= ttl <= 3600:
         raise hosting.HostingError("--ttl-seconds must be between 60 and 3600")
@@ -5407,18 +5414,27 @@ def _issue_host_autologin(validated: dict, entry: dict | None, remote_name: str,
     host_state = state.get("hosts", {}).get(key)
     if not isinstance(host_state, dict):
         raise hosting.HostingError("host is not deployed; run `./sb host apply` before issuing a login URL")
-    if token_hash is None:
+    if permanent:
+        hostname = next(route["hostname"] for route in validated["routes"] if route.get("primary"))
         token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(token.encode()).hexdigest()
+        expires_at = 0
+        plugin = hosting.render_permanent_autologin_mu_plugin(
+            token_hash, config["user"], f"https://{hostname}"
+        )
     else:
-        token = None
-        if not isinstance(token_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", token_hash):
-            raise hosting.HostingError("autologin hash must be SHA-256 hex")
-    # Built before any effect, so a manifest without a primary route installs nothing.
-    login_base = hosting.autologin_base(validated)
-    issued_at = int(time.time())
-    expires_at = issued_at + ttl
-    plugin = hosting.render_autologin_mu_plugin(token_hash, config["user"], expires_at)
+        if token_hash is None:
+            token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(token.encode()).hexdigest()
+        else:
+            token = None
+            if not isinstance(token_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", token_hash):
+                raise hosting.HostingError("autologin hash must be SHA-256 hex")
+        # Built before any effect, so a manifest without a primary route installs nothing.
+        login_base = hosting.autologin_base(validated)
+        issued_at = int(time.time())
+        expires_at = issued_at + ttl
+        plugin = hosting.render_autologin_mu_plugin(token_hash, config["user"], expires_at)
     home = remote.resolve_sandbox_home(entry) if home is None else home
     source_dir = f"{home}/deploy-src/hosts/{validated['project']}"
     runtime_dir = f"{home}/runtime/hosts/{validated['project']}/{validated['environment']}"
@@ -5438,15 +5454,21 @@ def _issue_host_autologin(validated: dict, entry: dict | None, remote_name: str,
         f"sh -c {shlex.quote(install)}"
     ), 60)
     run(f"{prefix} exec -T {service} test -s {shlex.quote(target)}", 30)
-    from sandbox.hosting.autologin import register_script
-    registration = register_script(target, token_hash, config["user"], issued_at, expires_at)
-    # The image's CLI memory_limit (256M in the official WordPress image) is too
-    # small to boot a site with many heavy plugins; registration then dies in
-    # wp-load.php before it runs.
-    run(f"{prefix} exec -T {service} php -d memory_limit={REGISTER_MEMORY_LIMIT} "
-        f"-r {shlex.quote(registration)}", 60)
+    if not permanent:
+        from sandbox.hosting.autologin import register_script
+        registration = register_script(target, token_hash, config["user"], issued_at, expires_at)
+        # The image's CLI memory_limit (256M in the official WordPress image) is too
+        # small to boot a site with many heavy plugins; registration then dies in
+        # wp-load.php before it runs.
+        run(f"{prefix} exec -T {service} php -d memory_limit={REGISTER_MEMORY_LIMIT} "
+            f"-r {shlex.quote(registration)}", 60)
     host_state["autologin"] = {"user": config["user"], "expires_at": expires_at}
+    if permanent:
+        host_state["autologin"]["one_time"] = False
     (save_state or hosting.save_host_state)(state)
+    if permanent:
+        return {"url": hosting.autologin_url(validated, token, expires_at, permanent=True),
+                "expires_at": expires_at, "one_time": False, "user": config["user"]}
     link = {"url": f"{login_base}#{token}"} if token is not None else {"login_base": login_base}
     return {**link, "expires_at": expires_at, "one_time": True, "user": config["user"]}
 
@@ -9682,6 +9704,11 @@ def _cmd_host_heal(args) -> None:
 
 
 def cmd_host(cfg, args) -> None:
+    if getattr(args, "permanent", False):
+        if args.action != "login-url":
+            die("--permanent is only available with host login-url")
+        if os.environ.get("SANDBOX_DURABLE_JOB_ID"):
+            die("a durable job stores its output, and a permanent login link must not land there")
     if getattr(args, "reallocate_loopback_port", None) is not None:
         if (args.action != "apply" or getattr(args, "plan", False)
                 or not getattr(args, "original_request_id", None)
@@ -10067,6 +10094,17 @@ def cmd_host(cfg, args) -> None:
             print(output, end="" if output.endswith("\n") or not output else "\n")
         return
     if args.action == "login-url":
+        permanent = getattr(args, "permanent", False)
+        if permanent:
+            if not args.confirm:
+                die("host login-url is protected; pass --confirm to issue a permanent login link")
+            if getattr(args, "ttl_seconds", None) is not None:
+                die("--permanent cannot be combined with --ttl-seconds")
+            if (validated.get("login_service")
+                    or any(getattr(args, name, None) for name in (
+                        "service", "email", "save_email", "list_links", "revoke"))
+                    or getattr(args, "uses", None) is not None):
+                die("--permanent is only supported by native hosted WordPress autologin")
         # Listing share links is read-only; minting and revoking stay protected.
         if not args.confirm and not getattr(args, "list_links", False):
             die("host login-url is protected; pass --confirm to issue a one-time admin link")
@@ -10082,7 +10120,8 @@ def cmd_host(cfg, args) -> None:
                 lambda current, durable_save: _issue_host_autologin(
                     validated, entry, args.remote, current,
                     getattr(args, "ttl_seconds", None),
-                    save_state=durable_save))
+                    save_state=durable_save,
+                    **({"permanent": True} if permanent else {})))
         except TimeoutError:
             die("another host apply or recovery owns this target")
         except (hosting.HostingError, RuntimeError, subprocess.SubprocessError, OSError) as exc:

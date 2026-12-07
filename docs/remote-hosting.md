@@ -1481,7 +1481,7 @@ while the surrounding site remains behind Basic Auth. The application remains
 responsible for authentication, authorization, rate limiting, and tenant
 isolation on every bypassed route.
 
-### One-time hosted WordPress login URLs
+### Hosted WordPress login URLs
 
 A WordPress hosting environment can opt in to a short-lived admin login link by
 declaring its target MU-plugin path and login user in `sandbox.hosting.yml`:
@@ -1543,12 +1543,46 @@ retried: the retry sends the same hash, which installs the same entry, so it can
 issue a second link. An exit 255 after the session opened is not retried. If the
 server fails after it installed the hash it answers
 `login_url_failed_after_install`; no link is shown, and the installed entry expires
-unused. This path issues the WordPress `autologin` link only: `--service`,
-`--email`, `--list`, `--revoke` and `--uses` refuse with
+unused. This path issues the one-time WordPress `autologin` link only: `--service`,
+`--email`, `--list`, `--revoke`, `--uses` and `--permanent` refuse with
 `login_url_server_unsupported`, and a target without WordPress autologin refuses
 with `autologin_not_declared` (use `sb host share create` for a share gate link).
 `--project-dir` with `--name` or `--target` on a joined remote refuses with
 `host_target_invalid`; `--project-dir` alone still takes the controller path.
+
+For development access that must work repeatedly without expiring, add
+`--permanent` explicitly:
+
+```bash
+./sb host login-url --project-dir /path/to/wordpress --environment development \
+  --remote myvps --confirm --permanent
+```
+
+This mode is available only for native hosted WordPress `autologin` via the
+controller manifest path. It cannot be combined with `--ttl-seconds`,
+login-service selectors, email delivery, share-link management, durable jobs, or
+joined-server `--here` / `--name` / `--target` delegation. Without this flag,
+existing one-time links and their lifetime remain unchanged. Local development
+auto-login is also unchanged.
+
+The permanent link carries its key in a URL fragment. The browser removes the
+fragment, then submits the key in a same-origin POST over HTTPS. GET and HEAD
+requests cannot authenticate. JavaScript is required. WordPress must recognize
+its public HTTPS connection (`is_ssl()` must be true). When TLS terminates at a
+reverse proxy, configure WordPress to trust only that proxy; the helper
+deliberately does not trust arbitrary forwarded headers or weaken this check.
+The installed helper stores only the key's hash and configured user. JSON output
+retains `url`, `expires_at`, `one_time` and `user`; permanent links report
+`expires_at: 0` and `one_time: false`. Host state contains no bearer key.
+
+Anyone holding the complete permanent link can sign in as that user until the
+helper is replaced or removed. Keep it private; avoid accounts with more
+privileges than needed. Issuing another native login link, permanent or
+one-time, replaces the helper and revokes the previous link. Removing the
+installed MU-plugin also revokes it. Removing the declaration from the manifest
+alone does not revoke an installed helper. These actions do not log out sessions
+already established, and a permanent link does not extend a WordPress session's
+lifetime.
 
 For a project that is not WordPress, `autologin` can instead declare a Sandbox login
 service with named entries. See [login-service.md](login-service.md).

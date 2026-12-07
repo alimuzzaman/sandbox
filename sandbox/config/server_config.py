@@ -26,3 +26,27 @@ def machine_cache_status_header(config: Mapping | None) -> str | None:
     if not isinstance(block, Mapping):
         raise ServerConfigPolicyError("server_config must be an object")
     return normalize_cache_status_header(block.get("cache_status_header"))
+
+
+CACHE_AUTHORITY = "wordpress-cache-v1"
+PLUGIN_RULES_AUTHORITY = "wordpress-plugin-rules-v1"
+# Authorities an operator may grant. The cache authority is always granted.
+GRANTABLE_AUTHORITIES = frozenset({PLUGIN_RULES_AUTHORITY})
+
+
+def machine_enabled_authorities(config: Mapping | None) -> frozenset[str]:
+    """Return the fragment authorities this machine accepts for new fragments."""
+    block = (config or {}).get("server_config", {})
+    if not isinstance(block, Mapping):
+        raise ServerConfigPolicyError("server_config must be an object")
+    raw = block.get("authorities")
+    if raw is None:
+        return frozenset({CACHE_AUTHORITY})
+    if not isinstance(raw, (list, tuple)) or any(not isinstance(item, str) for item in raw):
+        raise ServerConfigPolicyError("server_config.authorities must be a list of authority names")
+    unknown = sorted(set(raw) - GRANTABLE_AUTHORITIES - {CACHE_AUTHORITY})
+    if unknown:
+        raise ServerConfigPolicyError(
+            "server_config.authorities names an unknown authority: " + ", ".join(unknown)
+        )
+    return frozenset({CACHE_AUTHORITY, *raw})

@@ -113,7 +113,7 @@ sb doctor [--instance NAME] [--json]       # one local instance + controller hea
 sb resources status --remote <R> --fast --json
 sb remote service diagnostics <R> --json
 sb secrets inspect --source <alias> --mode keys --json   # names only, never values
-sb server config list --json               # web-tier fragments; never raw vhost edits
+sb server config list --json               # web-tier fragments, never raw vhost edits; nginx plugin rules: apply --authority wordpress-plugin-rules-v1 (granted in server_config.authorities)
 ```
 
 - A timed-out `sb wp` reports completion as unknown: inspect state before any retry.

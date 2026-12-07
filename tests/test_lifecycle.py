@@ -669,15 +669,19 @@ class TestDoctorJson(unittest.TestCase):
         inst_cfg = {"php_extensions": {"profile": "wordpress@1"}, "server": "nginx"}
         cfg = {"instances": {"fixture": inst_cfg}}
         args = SimpleNamespace(resolved_instance="fixture", quiet=True, json=True)
+        stderr = io.StringIO()
 
         with patch.object(lifecycle, "resolve_instances", return_value={"fixture": inst_cfg}), \
                 patch.object(lifecycle, "_web_services", return_value=["wp"]), \
                 patch.object(lifecycle, "_compose_up"), \
+                patch.object(lifecycle, "prepare_php_extension_runtime"), \
                 patch.object(lifecycle, "wp_is_installed", return_value=True), \
                 patch.object(lifecycle, "php_extension_status", return_value={"drift": {"state": "drift", "issues": []}}), \
+                contextlib.redirect_stderr(stderr), \
                 self.assertRaises(SystemExit) as raised:
             lifecycle.cmd_up(cfg, args)
         self.assertEqual(raised.exception.code, 1)
+        self.assertIn("PHP extension verification blocked", stderr.getvalue())
 
     def test_cmd_up_php_extension_drift_ignored_when_wp_not_installed(self):
         inst_cfg = {

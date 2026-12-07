@@ -427,7 +427,7 @@ class ServerConfigService:
                 content_locator=locator,
                 instance_incarnation_id=self.repository.incarnation,
                 created_at=self.clock.now(),
-                policy_revision="wordpress-cache-v1/1",
+                policy_revision=f"{authority}/1",
             )
 
         op_deadline = self._operation_deadline()
@@ -496,7 +496,11 @@ class ServerConfigService:
 
         existing = self._read_fragments_from_state(state)
         for ex in existing:
-            if ex.name == frag.name and ex.content_id == frag.content_id:
+            if (
+                ex.name == frag.name
+                and ex.content_id == frag.content_id
+                and ex.authority == frag.authority
+            ):
                 return OperationResult(
                     outcome=TerminalOutcome.NO_OP,
                     code="ok",
@@ -524,6 +528,7 @@ class ServerConfigService:
                     "authority_forbidden", "authority_scope_forbidden", "authority_path_forbidden",
                     "authority_directive_unknown", "authority_syntax_invalid", "policy_rejected",
                     "authority_header_forbidden", "server_unsupported",
+                    "authority_not_enabled", "authority_unsupported",
                 ):
                     err_code = "policy_rejected"
                 return OperationResult(

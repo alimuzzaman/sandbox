@@ -27,7 +27,7 @@ from sandbox.server_config.models import (
     ServerConfigFragment,
     ServerType,
 )
-from sandbox.server_config.policy import validate_common_authority
+from sandbox.server_config.policy import validate_authority, validate_common_authority
 
 
 _DESCRIPTOR = AdapterDescriptor(
@@ -72,9 +72,11 @@ class OpenLiteSpeedAdapter:
 
     def __init__(
         self, gateway: Any = None, *, cache_status_header: str | None = None,
+        enabled_authorities: frozenset[str] | None = None,
     ) -> None:
         self.gateway = gateway
         self.cache_status_header = cache_status_header
+        self.enabled_authorities = enabled_authorities
 
     @property
     def descriptor(self) -> AdapterDescriptor:
@@ -242,8 +244,10 @@ class OpenLiteSpeedAdapter:
         except UnicodeDecodeError:
             raise ValueError("policy_rejected")
         # Authority refusals carry a closed code the service passes through.
-        validate_common_authority(
-            text, server_type="litespeed", cache_status_header=self.cache_status_header,
+        validate_authority(
+            text, authority=getattr(fragment, "authority", "wordpress-cache-v1"),
+            server_type="litespeed", cache_status_header=self.cache_status_header,
+            enabled_authorities=self.enabled_authorities,
         )
         try:
             self.validate(content_bytes)

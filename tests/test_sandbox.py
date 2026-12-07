@@ -190,6 +190,14 @@ class TestImageResolution(unittest.TestCase):
         self.assertEqual(core._web_image("litespeed", "8.1"),
                          "litespeedtech/openlitespeed:1.8.2-lsphp81")
 
+    def test_litespeed_selects_releases_that_publish_the_php_pin(self):
+        for php, release in (("7.4", "1.8.1"), ("8.3", "1.8.2"), ("8.5", "1.8.4")):
+            with self.subTest(php=php):
+                self.assertEqual(
+                    core._web_image("litespeed", php),
+                    f"litespeedtech/openlitespeed:{release}-lsphp{php.replace('.', '')}",
+                )
+
     def test_web_image_explicit_wins_but_not_default_sentinel(self):
         self.assertEqual(core._web_image("apache", explicit="my/img:1"), "my/img:1")
         self.assertEqual(core._web_image("apache", explicit="wordpress:latest"),

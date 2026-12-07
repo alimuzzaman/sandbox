@@ -288,6 +288,16 @@ def _owner_pages(path, budget):
             descriptors[suffix] = descriptor
             _require(_identity(info) == _identity(os.fstat(descriptor)))
             sources[suffix] = (name, info)
+            if not suffix:
+                # Read the base before sampling the WAL and its index, so a
+                # commit appended meanwhile is included in that later head.
+                # The header and every base page used are read again after
+                # the body and must still match. An oversized WAL is refused
+                # first, without reading anything.
+                early_wal = _stat_at(directory, database.name + '-wal')
+                _require(info.st_size >= 512 and
+                         (early_wal is None or early_wal.st_size <= WAL_BYTES))
+                header = _read(descriptor, 100, budget)
         _require(sources['-journal'][1] is None or sources['-journal'][1].st_size == 0)
         database_size = sources[''][1].st_size
         wal_size = sources['-wal'][1].st_size if sources['-wal'][1] is not None else 0
@@ -314,7 +324,6 @@ def _owner_pages(path, budget):
                 _require(_read(descriptors['-wal'], min(32, wal_size), budget) == before_wal_header)
             budget.check()
 
-        header = _read(descriptors[''], 100, budget)
         wal = _read(descriptors['-wal'], wal_size, budget) if wal_size else bytearray()
         stable()
         prefix = 0 if head is None else 32 + head['frames'] * (24 + head['page_size'])

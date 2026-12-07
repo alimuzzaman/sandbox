@@ -141,6 +141,11 @@ class SourceNotGitCheckout(RuntimeError):
     error_code = "source_not_git_checkout"
     hint = ("run `git init` and commit in that directory, pass --project-dir "
             "for a git checkout, or use --local")
+    # Fixed text for envelopes that must not name the local path.
+    public_message = (
+        "the project directory is not a Git checkout with a commit; remote jobs "
+        "push committed source. Run `git init` and commit, or use --local"
+    )
 
     def __init__(self, project_dir) -> None:
         self.project_dir = str(project_dir)
@@ -712,6 +717,12 @@ def deploy_exact_working_tree(
     diff_text, untracked = (capture_uncommitted(root)
                             if resolved_source is None and pinned_commit is None else ("", []))
     overlay = snapshot_dirty_overlay(root, diff_text, untracked)
+    # A detached HEAD (the normal PR-review checkout) is pushed to an
+    # immutable sandbox-source-<sha> ref; only a named branch is pushed by name.
+    # Resolved here, before the first remote operation, so a project without a
+    # commit is refused without touching the remote.
+    branch = (current_branch(root, allow_detached=True)
+              if resolved_source is None and pinned_commit is None else None)
     # Source and artifact limits are validated locally before admission. The
     # capacity probe remains the first remote operation and must precede
     # ensure_deploy_repo(), push, reset, upload, and workspace staging.
@@ -739,10 +750,6 @@ def deploy_exact_working_tree(
         if storage_floor is not None and storage_floor.get("ok") is not True:
             raise StorageFloorAdmissionError(storage_floor)
     target = ensure_deploy_repo(remote, root, home_timeout=push_timeout)
-    # A detached HEAD (the normal PR-review checkout) is pushed to an
-    # immutable sandbox-source-<sha> ref; only a named branch is pushed by name.
-    branch = (current_branch(root, allow_detached=True)
-              if resolved_source is None and pinned_commit is None else None)
     # Only a caller that accepts the exact tree instead of the named branch (a
     # remote job, ``diverged_fallback``) may publish to the SHA ref when the
     # branch stays locked; everyone else keeps the named-branch push.
@@ -2510,12 +2517,15 @@ deploy_exact_working_tree.requires_git_checkout = True
 def current_branch(project_root, *, allow_detached: bool = False) -> str | None:
     """The local project's current git branch name. Raises on a detached
     HEAD -- deploy needs a named branch to push to."""
-    res = subprocess.run(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-        cwd=str(project_root), env=git_environment(), capture_output=True, text=True, check=False,
-    )
-    branch = (res.stdout or "").strip()
-    if res.returncode != 0 or not branch:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(project_root), env=git_environment(), capture_output=True, text=True, check=False,
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        res = None
+    branch = (res.stdout or "").strip() if res is not None else ""
+    if res is None or res.returncode != 0 or not branch:
         raise SourceNotGitCheckout(project_root)
     if branch == "HEAD":
         if allow_detached:

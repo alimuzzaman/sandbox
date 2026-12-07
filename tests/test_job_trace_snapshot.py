@@ -126,6 +126,88 @@ class JobTraceSnapshotTests(unittest.TestCase):
             self.assert_known(result, 'succeeded')
         self.assertEqual(self.fingerprints(), before)
 
+    def test_wal_commit_during_base_copy_is_included_without_owner_writes(self):
+        # A large base used to keep the WAL frozen for its entire copy and
+        # comparison, rejecting an ordinary append before WAL bytes were read.
+        self.repository.connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        self.repository.connection.execute(
+            "UPDATE jobs SET output_completeness='complete' WHERE job_id=?", (self.job_id,))
+        real_read = _trace_snapshot._read
+        base_inode = self.path.stat().st_ino
+        for reader in (self.trace, lambda: read_delivery_job_evidence(self.path, self.job_id)):
+            self.repository.connection.execute(
+                "UPDATE jobs SET lifecycle='running',exit_code=NULL,finished_at=NULL WHERE job_id=?",
+                (self.job_id,))
+            after_commit = []
+
+            def read(descriptor, length, budget, *, offset=0):
+                data = real_read(descriptor, length, budget, offset=offset)
+                if os.fstat(descriptor).st_ino == base_inode and not after_commit:
+                    self.repository.transition(self.job_id, 'succeeded', exit_code=0)
+                    after_commit.append(self.fingerprints())
+                return data
+
+            real_connect = sqlite3.connect
+            with patch.object(_trace_snapshot, '_read', side_effect=read):
+                with patch.object(sqlite3, 'connect', wraps=real_connect) as connect:
+                    result = reader()
+            self.assert_known(result, 'succeeded')
+            self.assertEqual(len(after_commit), 1)
+            self.assertEqual(self.fingerprints(), after_commit[0])
+            self.assertEqual([call.args[0] for call in connect.call_args_list], [':memory:'])
+
+    def test_checkpoint_during_base_copy_still_fails_closed(self):
+        real_read = _trace_snapshot._read
+        base_inode = self.path.stat().st_ino
+        for index, reader in enumerate((self.trace, lambda: read_delivery_job_evidence(self.path, self.job_id))):
+            self.repository.connection.execute(
+                "UPDATE jobs SET output_completeness=? WHERE job_id=?",
+                ('partial' if index == 0 else 'complete', self.job_id))
+            after_checkpoint = []
+
+            def read(descriptor, length, budget, *, offset=0):
+                data = real_read(descriptor, length, budget, offset=offset)
+                if os.fstat(descriptor).st_ino == base_inode and not after_checkpoint:
+                    self.repository.connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                    after_checkpoint.append(self.fingerprints())
+                return data
+
+            with patch.object(_trace_snapshot, '_read', side_effect=read):
+                result = reader()
+            self.assertEqual((result['state'], result['reason']),
+                             ('partial', 'job_evidence_unavailable'))
+            self.assertIsNone(result['job'])
+            self.assertEqual(len(after_checkpoint), 1)
+            self.assertEqual(self.fingerprints(), after_checkpoint[0])
+
+    def test_checkpoint_after_base_read_with_coarse_timestamps_never_serves_stale_rows(self):
+        # The base header is read before the WAL is sampled. A checkpoint in
+        # between moves the committed row into the base and empties the WAL,
+        # and with coarse timestamps the base identity cannot show it. Pages
+        # are read only after the head is sampled, so the reader must see the
+        # checkpointed row, never the stale pre-transition one.
+        owner = self.repository.connection
+        owner.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        self.repository.transition(self.job_id, 'succeeded', exit_code=0)
+        real_read = _trace_snapshot._read
+        real_identity = _trace_snapshot._identity
+        base_inode = self.path.stat().st_ino
+        checkpointed = []
+
+        def read(descriptor, length, budget, *, offset=0):
+            data = real_read(descriptor, length, budget, offset=offset)
+            if not checkpointed and os.fstat(descriptor).st_ino == base_inode:
+                checkpointed.append(owner.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone())
+            return data
+
+        with patch.object(_trace_snapshot, '_identity', side_effect=lambda st: real_identity(st)[:-2]), \
+             patch.object(_trace_snapshot, '_read', side_effect=read):
+            result = read_delivery_job_evidence(self.path, self.job_id)
+        self.assertEqual(len(checkpointed), 1)
+        self.assertEqual(checkpointed[0][0], 0)
+        self.assertEqual(self.path.with_name(self.path.name + '-wal').stat().st_size, 0)
+        self.assert_known(result, 'succeeded')
+
     def test_reused_wal_suffix_does_not_replace_the_published_head(self):
         owner = self.repository.connection
         owner.execute('CREATE TABLE fixture_padding(value BLOB)')

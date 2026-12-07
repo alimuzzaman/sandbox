@@ -278,7 +278,10 @@ Job evidence copies only the requested rows into a private in-memory database,
 with no SQLite connection to owner files. The reader walks the owner's B-trees
 itself and reads only the pages on the path to those rows, so its cost does
 not grow with job history. Stable WAL commits are checked against the published
-index head and frame checksums. The WAL is read whole and is limited to
+index head and frame checksums. The database header is read before sampling
+the WAL, so an append meanwhile can enter the captured head; pages are read
+only after that head is sampled, and a checkpoint after it invalidates the read.
+The WAL is read whole and is limited to
 256 MiB and 65,536 frames; one read visits at most 65,536 pages and one row is
 at most 16 MiB, all within the shared query budget. Every page used is read
 twice and must match. Changed, unsafe, unsupported, or corrupt captures remain

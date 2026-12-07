@@ -200,7 +200,7 @@ Merge order: user-global → project → override. See `docs/sandbox-config-refe
 5. `git rm -rf --cached` for nested git repos (not `git rm --cached`).
 6. `wp post meta update` JSON needs shell: `docker compose run --rm --entrypoint sh wpcli -c '…'`.
 7. Xdebug is trigger-gated (`XDEBUG_TRIGGER` required); background traffic skips the debugger.
-8. Pretty permalinks need `AllowOverride All` — compose `command:` override on `wp` service patches Apache default.
+8. Pretty permalinks need `AllowOverride All` — compose `command:` override on `wp` service patches Apache default and enables `headers expires deflate brotli setenvif` for plugin `.htaccess` rules.
 9. Snapshots are local-only; shareable fixtures → WXR seeds or wp-cli scripts.
 10. wp-config constants go in `WORDPRESS_CONFIG_EXTRA` (compose env). `wp config set` values persist across restarts and `sb apply` (the entrypoint only creates a missing wp-config.php) but are lost on recreate or fresh install.
 11. Mail capture via `00-sandbox-mail.php` mu-plugin (auto-written on `sb up`).

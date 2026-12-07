@@ -1490,6 +1490,39 @@ class LocalChunkConnections:
         argv=shlex.split(command);argv[0]=sys.executable;yield argv
 
 
+class CoordinatorSlotHandoffTests(unittest.TestCase):
+    """The coordinator's receiver admission, independent of Linux sockets."""
+
+    def test_replacement_receiver_waits_while_previous_receiver_drains_eof(self):
+        import threading,time
+        from sandbox.hosting.chunk_upload import wait_for_slot
+        # --upload-streams 1: one slot, still held by the receiver whose EOF
+        # the coordinator has not processed yet.
+        slots=threading.BoundedSemaphore(1);slots.acquire();stopping=threading.Event()
+        self.assertFalse(slots.acquire(blocking=False))  # the old immediate refusal
+        drained=threading.Timer(.2,slots.release);drained.start();self.addCleanup(drained.cancel)
+        started=time.monotonic()
+        self.assertTrue(wait_for_slot(slots,stopping,5))
+        self.assertGreaterEqual(time.monotonic()-started,.15)
+        self.assertFalse(slots.acquire(blocking=False))  # the replacement owns it
+
+    def test_genuine_overload_is_refused_once_the_bounded_wait_expires(self):
+        import threading,time
+        from sandbox.hosting.chunk_upload import wait_for_slot
+        slots=threading.BoundedSemaphore(1);slots.acquire();stopping=threading.Event()
+        started=time.monotonic()
+        self.assertFalse(wait_for_slot(slots,stopping,.3))
+        self.assertTrue(.3<=time.monotonic()-started<2)
+        stopping.set();slots.release()
+        self.assertFalse(wait_for_slot(slots,stopping,5))
+
+    def test_coordinator_admits_through_the_bounded_wait(self):
+        from sandbox.hosting import chunk_upload
+        program=chunk_upload.RUNTIME_PROGRAM
+        self.assertTrue('def wait_for_slot(' in program and 'wait_for_slot(slots,stopping,min(timeout,30))' in program)
+        self.assertFalse('acquire(blocking=False)' in program)
+
+
 class ChunkUploadTests(unittest.TestCase):
     def setUp(self):
         import hashlib
@@ -1545,6 +1578,55 @@ class ChunkUploadTests(unittest.TestCase):
             target=plan/(str(i)+'-'+item['sha256'][7:]+'.chunk')
             target.write_bytes(self.f.archive.read_bytes()[item['offset']:item['offset']+item['bytes']]);target.chmod(0o600)
         return manifest,plan
+
+    @unittest.skipUnless(sys.platform.startswith('linux'),'coordinator uses Linux abstract sockets and SO_PEERCRED')
+    def test_back_to_back_receiver_waits_for_draining_slot(self):
+        from sandbox.transports import chunk_local_images
+        # Hold every finished receiver's slot for a while after its EOF, so the
+        # controller's next connection always arrives before the slot frees.
+        slow=chunk_local_images.PROGRAM.replace('finally:slots.release()','finally:time.sleep(.3);slots.release()')
+        self.assertNotEqual(slow,chunk_local_images.PROGRAM)
+        for count in (1,2):
+            with self.subTest(streams=count):
+                self.f.reservation()
+                with patch.object(chunk_local_images,'PROGRAM',slow):result=self.upload(count)
+                self.assertEqual(result['bytes'],self.f.archive.stat().st_size)
+                self.assertEqual(result['uploaded_bytes'],self.f.archive.stat().st_size)
+
+    def test_reclaim_keeps_attribution_until_foreign_reservation_release_succeeds(self):
+        import os
+        self.f.context['project']='other'
+        _manifest,plan=self.seed([0,2])
+        store=self.f.home/'runtime/storage';ledger=store/'reservations.json'
+        foreign={'id':'e'*32,'kind':'host-local-images','target':str(self.f.home/'deploy-src/other')}
+        ledger.write_text(json.dumps([foreign]))
+        args=[sys.executable,'-c',remote_local_images._RECONCILE_PROGRAM,str(self.f.root),str(self.f.home/'deploy-src/app'),'-']
+        (self.f.root/'load-fence.lock').touch(mode=0o600)
+        # A group-writable ledger makes the release refuse after chunk data went.
+        os.chmod(ledger,0o620)
+        failed=run_test_process(args,capture_output=True,text=True,timeout=5)
+        self.assertNotEqual(failed.returncode,0)
+        self.assertIn('unsafe reservation ledger',failed.stderr)
+        self.assertEqual(sorted(path.name for path in plan.iterdir()),['manifest.json'])
+        os.chmod(ledger,0o600)
+        self.assertEqual(json.loads(ledger.read_text()),[foreign])
+        retried=run_test_process(args,capture_output=True,text=True,timeout=5)
+        self.assertEqual(retried.returncode,0,retried.stderr)
+        self.assertEqual(json.loads(retried.stdout),{'safe':True})
+        self.assertFalse(plan.exists())
+        self.assertEqual(json.loads(ledger.read_text()),[])
+        again=run_test_process(args,capture_output=True,text=True,timeout=5)
+        self.assertEqual((again.returncode,json.loads(again.stdout)),(0,{'safe':True}))
+
+    def test_unreleased_cleanup_keeps_manifest_only_plan_for_next_sweep(self):
+        from sandbox.hosting.chunk_upload import cleanup_chunk_plans
+        self.f.context['project']='other'
+        _manifest,plan=self.seed([0,1])
+        self.assertEqual(cleanup_chunk_plans(str(self.f.root/'chunks'),evict_other=True),set())
+        self.assertEqual([path.name for path in plan.iterdir()],['manifest.json'])
+        released=[]
+        self.assertEqual(cleanup_chunk_plans(str(self.f.root/'chunks'),evict_other=True,release=released.append),{'other'})
+        self.assertEqual(released,['other']);self.assertFalse(plan.exists())
 
     def test_nonprefix_resume_resends_only_missing_or_corrupt_chunks(self):
         manifest,plan=self.seed([0,2,4])

@@ -516,7 +516,7 @@ def _forwarded_cli_argv(argv, *, strict):
 
 
 @_config_parse_error_boundary
-def main(*, invocation_started_monotonic: float | None = None):
+def main(*, invocation_started_monotonic: float | None = None, release_checkout=None):
     if invocation_started_monotonic is None:
         invocation_started_monotonic = time.monotonic()
     p = argparse.ArgumentParser(
@@ -547,6 +547,9 @@ Per-project (each plugin carries its own sandbox.config.json):
              "accepted anywhere on the command line",
     )
     sub = p.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("client-update", help="update the Sandbox CLI from origin/main")
+    sp.add_argument("action", choices=("now", "schedule", "disable"), nargs="?", default="now")
 
     sp = sub.add_parser("setup", help="One-shot: boot, install WP, build MCP, wire Claude")
     sp.add_argument("--no-pick", action="store_true",
@@ -901,6 +904,18 @@ Per-project (each plugin carries its own sandbox.config.json):
         metavar="CHARS",
         help="keep the last CHARS characters of each cell's act output in the result; "
              "0 keeps all of it (default: 6000). Forwarded to --async and remote children")
+    ci_p.add_argument("--isolated", action="store_true",
+        help="run act with an environment of its own: an allow-listed environment, "
+             "empty HOME, XDG config, act config and Docker config, a local Docker "
+             "socket only, no Docker socket in jobs, no gh, Docker or Git credentials, "
+             "GITHUB_TOKEN empty unless given, and an empty working folder; the JSON "
+             "result then says \"isolation\": \"v1\". Local runs only")
+    ci_p.add_argument("--act-arg", dest="act_args", action="append", default=None,
+        metavar="--OPTION[=VALUE]",
+        help="pass one option to act (repeatable; write it as --act-arg=--network=NAME). "
+             "Only --container-daemon-socket=-, --container-options-policy=auto|restrict|allow, "
+             "--network=NAME (not host) and --no-cache-server. An --isolated act reads no "
+             "act config file, so its options come this way")
     ci_p.add_argument("--runtime", choices=("sandbox", "none"), default="sandbox",
         help="CI runtime mode: sandbox provisions a per-cell runtime (default); "
              "none runs act without a WordPress/runtime instance")
@@ -1768,6 +1783,12 @@ Per-project (each plugin carries its own sandbox.config.json):
     # newer published revision a remote reported, then re-run once.
     from sandbox.controller_update.hook import maybe_auto_update
     maybe_auto_update(args, sys.argv)
+
+    if args.cmd == "client-update":
+        from sandbox.controller_update.daily import run
+        if args.action == "now" and release_checkout is not None:
+            release_checkout()
+        raise SystemExit(run(args.action, ROOT))
 
     # Feedback storage is independent of machine config and must remain usable
     # when sandbox.local.yml itself needs recovery.

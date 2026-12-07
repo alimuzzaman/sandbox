@@ -305,7 +305,7 @@ class CrashHarness:
 
 
 class RaceHarness:
-    CAPABILITIES = ("activate", "adopt", "rollback", "image-recover", "apply", "sync",
+    CAPABILITIES = ("shared_credentials", "activate", "adopt", "rollback", "image-recover", "apply", "sync",
                     "login-url", "edge-continue", "failed-apply-recover", "image-stage",
                     "image-provision", "image-settle", "destroy")
     def __init__(self): self.owner = None; self.effects = []

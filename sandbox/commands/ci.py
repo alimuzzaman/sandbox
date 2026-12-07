@@ -686,6 +686,23 @@ def _container_limit_options(limits) -> list[str]:
     return options
 
 
+# Caps a job container gets for each key the caller leaves out. The shared
+# `ci.slice` parent is used only on a host that installs it, so a run on a host
+# without it (a laptop, another remote) is not pointed at a missing slice.
+_DEFAULT_CONTAINER_LIMITS = (("memory", "3g"), ("cpus", "2"))
+_CI_SLICE_UNIT = Path("/etc/systemd/system/ci.slice")
+
+
+def _effective_container_limits(limits) -> tuple[str, ...]:
+    """The caller's limits plus a default for each key it did not give."""
+    given = tuple(limits or ())
+    keys = {str(item).partition("=")[0] for item in given}
+    defaults = list(_DEFAULT_CONTAINER_LIMITS)
+    if _CI_SLICE_UNIT.is_file():
+        defaults.append(("cgroup-parent", _CI_SLICE_UNIT.name))
+    return given + tuple(f"{key}={value}" for key, value in defaults if key not in keys)
+
+
 DEFAULT_OUTPUT_LIMIT = 6000
 
 
@@ -775,7 +792,8 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
            "--bind",
            "--secret-file", str(secrets_path),
            "--container-options", " ".join(["--add-host=host.docker.internal:host-gateway",
-                                            *_container_limit_options(container_limits)]),
+                                            *_container_limit_options(
+                                                _effective_container_limits(container_limits))]),
            "--pull=false"]
     for k, v in cell.items():
         cmd += ["--matrix", f"{k}:{v}"]

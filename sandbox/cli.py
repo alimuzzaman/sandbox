@@ -933,7 +933,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     ci_p.add_argument("--container-limit", dest="container_limits", action="append", default=None,
         metavar="KEY=VALUE",
         help="cap each act job container (repeatable): memory=2g, cpus=2, pids=512 or "
-             "cgroup-parent=NAME.slice")
+             "cgroup-parent=NAME.slice; a key left out defaults to memory=3g, cpus=2 and, "
+             "on a host with /etc/systemd/system/ci.slice, cgroup-parent=ci.slice")
     ci_p.add_argument("--as-runner", dest="as_runner", action="store_true",
         help="run each act job container as GitHub's runner user (runner, uid 1001, "
              "passwordless sudo) from catthehacker/ubuntu:runner-*; a runs-on with no "

@@ -1055,6 +1055,18 @@ class ProbeRemoval(unittest.TestCase):
         self.assertEqual(result, "mount")
         self.assertTrue((self.path / "sub" / "f").exists())
 
+    def test_a_same_filesystem_bind_mount_of_an_intermediate_directory_is_never_entered(self):
+        from sandbox.resources.workspace_teardown import remove_tree_nofollow
+
+        # A mount point elsewhere whose root is deploy-src itself: deploy-src
+        # is not in the table by path, but stats as that mount's root.
+        point = self.home / "bindparent"
+        os.symlink(self.deploy, point)
+        result = remove_tree_nofollow(self.home, ["deploy-src", WS], None, ["/", str(point)],
+                                      mount_id=lambda fd: 1)
+        self.assertEqual(result, "mount")
+        self.assertTrue((self.path / "sub" / "f").exists())
+
     def test_a_same_filesystem_bind_mount_inside_is_never_entered(self):
         point = self.home / "bindpoint"
         os.symlink(self.path / "sub", point)

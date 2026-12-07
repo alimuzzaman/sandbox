@@ -46,6 +46,45 @@ def _local_test_entry(sc, root: str, args):
     return sc.registry_get(root, label=getattr(args, "label", None))
 
 
+# Start of the ensure error raised when WordPress cannot put a declared plugin
+# in its configured state (`_plugin_configuration_error` in core/_provision.py),
+# for example an unbuilt checkout whose plugin fatals without vendor/.
+_PLUGIN_STATE_FAILURE = "managed plugin "
+
+
+def _provision_unit_test_entry(cfg, sc, root: str, args) -> tuple[dict, str | None]:
+    """Create the instance a pure unit run needs for an unregistered project.
+
+    Unit mode runs PHPUnit in a one-off wpcli container, so it needs the
+    instance's Compose project but not an active plugin. Ensure registers the
+    instance before it wires plugins; a plugin-state failure therefore leaves
+    a usable instance and is returned to the caller. Any other failure stops.
+    """
+    from sandbox.application.context import wordpress_runtime_service
+    from sandbox.runtimes.base import OperationError, OperationRequest
+    from sandbox.services.redaction import redact_text
+    label = getattr(args, "label", None) or "default"
+    info(f"no instance for {root}; provisioning one for the unit suite…")
+    failure = None
+    try:
+        result = wordpress_runtime_service(cfg).invoke(OperationRequest(
+            project_root=root, operation="ensure", label=label,
+            arguments={"create": False,
+                       "config_file": getattr(args, "config_file", None)},
+        ))
+    except (sc.ConfigError, ValueError) as exc:
+        failure = str(exc)
+    else:
+        if isinstance(result, OperationError):
+            failure = result.message
+    if failure is not None and not failure.startswith(_PLUGIN_STATE_FAILURE):
+        die(redact_text(failure))
+    entry = _local_test_entry(sc, root, args)
+    if not entry:
+        die(redact_text(failure) if failure else f"no instance for {root} after ensure")
+    return entry, failure
+
+
 
 _TERMINAL_JOB_LIFECYCLES = {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}
 
@@ -422,8 +461,7 @@ def cmd_test(cfg, args) -> None:
             project_dir=pd, local=_test_requests_explicit_local(args),
             config_file=getattr(args, "config_file", None),
             remote=getattr(args, "remote", None), workspace=(
-                requested_workspaces[0]
-                if getattr(args, "mode", None) == "matrix" else None),
+                requested_workspaces[0] if len(requested_workspaces) == 1 else None),
             required_capability="job.exec" if getattr(args, "remote", None) else None,
             allow_inferred_remote=False,
         ))
@@ -507,6 +545,11 @@ def cmd_test(cfg, args) -> None:
                             cli_json, wait, transport)
         return
     entry = _local_test_entry(sc, pconf["root"], args)
+    plugin_state_failure = None
+    if (not entry and initial_mode == "unit" and not getattr(args, "instance", None)
+            and not sc.registry_list_for_root(pconf["root"])):
+        entry, plugin_state_failure = _provision_unit_test_entry(
+            cfg, sc, pconf["root"], args)
     if not entry:
         if label is None and len(sc.registry_list_for_root(pconf["root"])) > 1:
             known = [e["label"] for e in sc.registry_list_for_root(pconf["root"])]
@@ -528,6 +571,11 @@ def cmd_test(cfg, args) -> None:
         die(str(exc))
     if getattr(args, "provision_only", False) and mode == "unit":
         die("--provision-only is only valid for integration test mode")
+    if plugin_state_failure is not None:
+        if mode != "unit":
+            die(plugin_state_failure)
+        print(f"  note:       {plugin_state_failure}; the unit suite does not "
+              "need an active plugin, continuing")
 
     print(f"  mode:       {mode}")
     from sandbox.application.context import managed_native_instance_selected

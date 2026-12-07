@@ -1475,6 +1475,47 @@ def _emit_reclaim_cleanup(data: dict) -> None:
         )
 
 
+# Actions served by the remote host-memory protocol, which caps a budget at
+# 300 seconds (sandbox/resources/host_memory/remote.py).
+_HOST_MEMORY_ACTIONS = frozenset({
+    "swap-status", "swap-plan", "swap-apply", "swap-disable", "swap-history",
+})
+_MAX_HOST_MEMORY_BUDGET = 300
+
+
+def _invalid_budget(args) -> dict | None:
+    """Refuse an out-of-range ``--budget`` before any service or remote call.
+
+    The resource services and the remote probe reject the same values later,
+    but a remote rejection reaches the caller as a transport failure.
+    """
+    from sandbox.resources.detached import _MAX_PROBE_BUDGET
+
+    budget = getattr(args, "budget", None)
+    if budget is None:
+        return None
+    action = args.action
+    host_memory = action in _HOST_MEMORY_ACTIONS
+    limit = _MAX_HOST_MEMORY_BUDGET if host_memory else _MAX_PROBE_BUDGET
+    if math.isfinite(budget) and 0 < budget <= limit:
+        return None
+    message = (f"--budget must be more than 0 and at most {limit} seconds "
+               f"(got {budget:g})")
+    remote = getattr(args, "remote", None)
+    from sandbox.resources.service import ResourceError, result
+    error = ResourceError(message, "invalid_budget")
+    if action == "monitor":
+        return _monitor_refusal(remote, error, "invalid_budget")
+    if host_memory:
+        return {"schema_version": 1, "ok": False, "action": action,
+                "status": "refused",
+                "target": {"kind": "remote", "name": remote} if remote else None,
+                "data": {},
+                "error": {"code": "invalid_budget", "message": message,
+                          "retryable": False}}
+    return result(False, action, status="refused", error=error)
+
+
 def _tier_action(args) -> bool:
     return bool(getattr(args, "tier", None)) and args.action in {"plan", "cleanup"}
 
@@ -1821,6 +1862,12 @@ def cmd_resources(_cfg, args) -> None:
         if not payload.get("ok"):
             raise SystemExit(1)
         return
+    if action != "schedule":
+        invalid = _invalid_budget(args)
+        if invalid is not None:
+            emit = _emit_host_memory if action in _HOST_MEMORY_ACTIONS else _emit
+            emit(invalid, bool(args.json))
+            raise SystemExit(1)
     stray = ("<name>" if getattr(args, "name", None) is not None
              else "--local" if getattr(args, "pin_local", False) else None)
     if stray:

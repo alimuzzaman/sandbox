@@ -491,6 +491,33 @@ def _safe_remote_detail(value: object, *, limit: int = 512) -> str:
     return redact_text(value.strip())[-limit:]
 
 
+def _is_local_unit_test_command(argv: Sequence[str]) -> bool:
+    """True only for a nested ``sb test --local ... unit`` command.
+
+    Unit mode provisions its own instance and tolerates unactivated plugins
+    (feedback 3bf0061f), so the transport skips the separate ``sb ensure``
+    prefix while keeping it strict for integration and every other command.
+    """
+    if len(argv) < 3 or argv[0] != "sb" or argv[1] != "test":
+        return False
+    idx = 2
+    has_local = False
+    while idx < len(argv):
+        token = argv[idx]
+        if token == "--":
+            return False
+        if token == "--local":
+            has_local = True
+            idx += 1
+        elif token in ("--project-dir", "--config-file"):
+            idx += 2
+        elif token.startswith("--"):
+            idx += 1
+        else:
+            return has_local and token == "unit"
+    return False
+
+
 def _last_json(text: str) -> dict | None:
     if not isinstance(text, str) or len(text.encode("utf-8", errors="replace")) > _MAX_REMOTE_JSON_BYTES:
         return None
@@ -1409,14 +1436,17 @@ class RemoteJobTransport:
             # the co-located CLI with an explicit local target.  The staged
             # runtime is not assumed to be on the VPS PATH.  They also need
             # an instance in their freshly deployed workspace before the
-            # nested command can inspect or exercise the project.
+            # nested command can inspect or exercise the project — except
+            # local unit-test mode, which provisions its own instance and
+            # tolerates unactivated plugins (feedback 3bf0061f).
+            unit_test = _is_local_unit_test_command(argv)
             sb = self.remote_sb_path(remote)
             argv[0] = sb
-            controller = " && ".join((
-                f"cd {shlex.quote(workspace_path)}",
-                shlex.join([sb, "ensure", "--local", "--json"]),
-                with_ownership_repair(shlex.join(argv), sb, workspace_path),
-            ))
+            steps = [f"cd {shlex.quote(workspace_path)}"]
+            if not unit_test:
+                steps.append(shlex.join([sb, "ensure", "--local", "--json"]))
+            steps.append(with_ownership_repair(shlex.join(argv), sb, workspace_path))
+            controller = " && ".join(steps)
             argv = ["sh", "-lc", controller]
         args += ["--json", "--", *argv]
         unknown = {'acceptance': 'unknown', 'request_id': submission.request_id}

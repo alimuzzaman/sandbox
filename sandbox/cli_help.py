@@ -26,6 +26,10 @@ import textwrap
 HELP_ALL = "--help-all"
 _HELP_FLAGS = frozenset({"-h", "--help"})
 _LINE_WIDTH = 100
+# Most lines one flag's help may take in leaf help before it is cut.
+_FLAG_LINES = 2
+# Leaf help wraps flags only while it stays within this many lines.
+_LEAF_LINES = 30
 
 
 @dataclass(frozen=True)
@@ -448,15 +452,23 @@ def _clause(help_text: str, path: tuple[str, ...]) -> str:
 
     Shared flags carry per-action clauses such as ``host stack up/down: the
     stack slug; host exec/logs: a recorded stack``. Keep the clause whose
-    scope names this leaf's most specific word, else the whole text.
+    scope names this leaf's most specific word, plus the unscoped clauses
+    that follow it (``remote ssh: the command; it also needs --confirm``),
+    else the whole text.
     """
-    clauses = [part.strip() for part in re.split(r";\s+|\.\s+(?=[a-z`-][^:()]{0,119}:\s)", help_text)
-               if part.strip()]
-    scoped = []
-    for part in clauses:
+    pieces = re.split(r"(;\s+|\.\s+(?=[a-z`-][^:()]{0,119}:\s))", help_text)
+    clauses = []  # (text, separator before it)
+    for index in range(0, len(pieces), 2):
+        part = pieces[index].strip()
+        if part:
+            clauses.append((part, pieces[index - 1] if index else ""))
+    scoped = []  # [scope words, text]; unscoped clauses after a scope join it
+    for part, separator in clauses:
         scope, sep, rest = part.partition(":")
         if sep and len(scope) < 120 and "(" not in scope and rest.strip():
-            scoped.append((set(re.split(r"[\s/|,`]+", scope)), rest.strip()))
+            scoped.append([set(re.split(r"[\s/|,`]+", scope)), rest.strip()])
+        elif scoped:
+            scoped[-1][1] += separator.rstrip() + " " + part
     for word in reversed(path):
         for scope_words, rest in scoped:
             if word in scope_words:
@@ -466,11 +478,15 @@ def _clause(help_text: str, path: tuple[str, ...]) -> str:
     return help_text
 
 
-def _flag_line(parser, action, words) -> str:
+def _flag_text(parser, action, words) -> tuple[str, str]:
+    """Return ``(prefix, help text)`` for one flag of a leaf."""
     invocation = ", ".join(action.option_strings)
     if action.nargs != 0:
         formatter = parser._get_formatter()
-        invocation += " " + formatter._format_args(action, action.dest.upper())
+        metavar = formatter._format_args(action, action.dest.upper())
+        if action.choices and not action.help and len(invocation + metavar) > 28:
+            metavar = action.metavar or action.dest.upper()  # the text lists the choices
+        invocation += " " + metavar
     text = " ".join((action.help or "").split())
     if text:
         try:
@@ -480,11 +496,65 @@ def _flag_line(parser, action, words) -> str:
         text = _clause(text, words[1:])
     elif action.choices:
         text = "one of " + ", ".join(str(choice) for choice in action.choices)
+    prefix = f"  {invocation:<28} "
+    if len(prefix) > _LINE_WIDTH // 2:  # e.g. a long choices metavar
+        prefix = f"  {invocation}\n" + " " * 31
+    return prefix, text
+
+
+def _fit(prefix: str, text: str, width: int, max_lines: int) -> list[str]:
+    """Wrap ``text`` after ``prefix`` onto at most ``max_lines`` lines.
+
+    Text that does not fit is cut after its last whole clause that does,
+    so a contract such as ``required for every ... (including read-only
+    commands)`` is not cut mid-sentence; only a first clause too long for
+    the space is cut, at a word boundary.
+    """
+    head, _, prefix = prefix.rpartition("\n")
+    indent = " " * len(prefix)
+    room = max(width - len(indent), 20)
+
+    def wrap(body: str) -> list[str]:
+        return textwrap.wrap(body, room, break_long_words=False, break_on_hyphens=False)
+
+    lines = wrap(text)
+    if len(lines) > max_lines:
+        cuts = [m.start() for m in re.finditer(r"[;.](?=\s)", text)]
+        fitting = [cut for cut in cuts if len(wrap(text[:cut + 1] + " ...")) <= max_lines]
+        if fitting:
+            lines = wrap(text[:fitting[-1] + 1] + " ...")
+        else:
+            lines = lines[:max_lines]
+            last = lines[-1]
+            while len(last) + 3 > room and " " in last:
+                last = last.rsplit(" ", 1)[0]
+            lines[-1] = last.rstrip(" ;,.") + "..."
+    lines = [prefix + (lines[0] if lines else ""), *(indent + line for line in lines[1:])]
+    return ([head] if head else []) + [line.rstrip() for line in lines]
+
+
+def _flag_blocks(parser, actions, words, budget: int) -> list[list[str]]:
+    """Render each flag on up to ``_FLAG_LINES`` lines within ``budget`` lines.
+
+    Over budget, the wrapped flag that loses the least text goes back to
+    one line, until the leaf fits.
+    """
     width = min(shutil.get_terminal_size((_LINE_WIDTH, 24)).columns, _LINE_WIDTH)
-    line = f"  {invocation:<28} {text}".rstrip()
-    if len(line) > width:
-        line = line[:width - 3].rstrip() + "..."
-    return line
+    texts = [_flag_text(parser, action, words) for action in actions]
+    blocks = [_fit(prefix, text, width, _FLAG_LINES) for prefix, text in texts]
+    while sum(map(len, blocks)) > budget:
+        candidates = []
+        for index, (prefix, text) in enumerate(texts):
+            short = _fit(prefix, text, width, 1)
+            if len(short) < len(blocks[index]):
+                kept = sum(len(line.strip()) for line in short)
+                candidates.append((len(text) - kept, index, short))
+        if not candidates:
+            break
+        # Least text lost first; on a tie, fold the later flag.
+        _, index, short = min(candidates, key=lambda item: (item[0], -item[1]))
+        blocks[index] = short
+    return blocks
 
 
 def render(command: str, subparser: argparse.ArgumentParser, path: tuple[str, ...],
@@ -493,15 +563,16 @@ def render(command: str, subparser: argparse.ArgumentParser, path: tuple[str, ..
              + (f" {leaf.args}" if leaf.args else ""),
              leaf.summary, "", "options:"]
     words = (command, *path)
-    for flag in leaf.flags:
-        action = subparser._option_string_actions[flag]
-        lines.append(_flag_line(subparser, action, words))
-    lines += ["", "example:", f"  {leaf.example}"]
+    tail = ["", "example:", f"  {leaf.example}"]
     if leaf.json:
-        lines += ["", "json:", *textwrap.wrap(leaf.json, _LINE_WIDTH - 2, initial_indent="  ",
-                                              subsequent_indent="    ")]
-    lines += ["", f"Pass --help-all to see all {command} options."]
-    return "\n".join(lines) + "\n"
+        tail += ["", "json:", *textwrap.wrap(leaf.json, _LINE_WIDTH - 2, initial_indent="  ",
+                                             subsequent_indent="    ")]
+    tail += ["", f"Pass --help-all to see all {command} options."]
+    actions = [subparser._option_string_actions[flag] for flag in leaf.flags]
+    for block in _flag_blocks(subparser, actions, words,
+                              _LEAF_LINES - len(lines) - len(tail)):
+        lines += block
+    return "\n".join(lines + tail) + "\n"
 
 
 def _render_group(command: str, action: str, leaves) -> str:

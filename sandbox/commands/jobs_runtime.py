@@ -230,8 +230,12 @@ def _resolved_output_profile(target, explicit: str | None) -> str:
 
 
 def configure_start_parser(parser) -> None:
-    parser.description = "Start a detached durable job from explicit argv after --."
-    parser.add_argument("--project-dir", default=".")
+    parser.description = ("Start a detached durable job from explicit argv after --. A --remote "
+                          "job uploads --project-dir, so it must be a git checkout with at least "
+                          "one commit; use --local for a plain directory.")
+    parser.add_argument("--project-dir", default=".",
+                        help="project checkout (default: .); a --remote job needs a git checkout "
+                             "with at least one commit (--project-dir <git-repo>)")
     parser.add_argument("--exact-project-dir", action="store_true",
                         help="record --project-dir itself as the job's project root instead of "
                              "the project root above it; it must lie inside that project")

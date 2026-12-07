@@ -210,7 +210,7 @@ def dispatch_host_if_selected(args) -> bool:
                 own = "server_cli_source_unavailable"
             _failure(args, own, unknown=False, detail=detail,
                      error="Not submitted: source deployment failed before the job submission ("
-                           + type(error).__name__ + ").")
+                           + type(error).__name__ + ")." + _source_failure_hint(args, error, detail))
         _failure(args, "server_cli_acceptance_unknown" if unknown else
                  "server_cli_execution_unavailable", unknown=unknown, busy=busy)
 
@@ -244,6 +244,83 @@ def _source_busy(error):
             return str(error)
         error = error.__cause__ or error.__context__
     return None
+
+
+_SOURCE_HINT_NOT_GIT = (" The project directory is not a git checkout, so there is no source to"
+                        " upload: run from a git checkout or pass --project-dir <git-repo>.")
+_SOURCE_HINT_NO_COMMIT = (" The git checkout has no commit (no valid HEAD): commit at least once,"
+                          " or pass --project-dir <git-repo> with a commit.")
+_SOURCE_HINT_GIT_STATUS = (" Git could not list the checkout's changed files: check `git status`"
+                           " in --project-dir, then retry.")
+_SOURCE_HINT_GENERIC = (" Check that --project-dir names a git checkout with at least one commit"
+                        " and retry; nothing was submitted.")
+# Exact messages (or prefixes ending in a space) raised by the local deploy
+# steps in sandbox/core/_remote.py and the transport. Only the fixed hint is
+# shown; the matched text itself may carry paths or remote stderr.
+_SOURCE_HINTS = (
+    ("source_ref could not be resolved to a full commit",
+     " The requested git ref did not resolve to a commit in the source checkout:"
+     " check --ref, or fetch that ref and retry."),
+    ("source_ref requires a clean working tree",
+     " The source ref needs a clean working tree: commit or discard local changes and retry."),
+    ("dirty deployment identity ",
+     " The uncommitted changes cannot be uploaded (file count, size, symbolic link or path"
+     " limits): commit them or remove the offending untracked files, then retry."),
+    ("could not identify changed deployment source files", _SOURCE_HINT_GIT_STATUS),
+    ("could not identify deleted deployment source files", _SOURCE_HINT_GIT_STATUS),
+    ("the pinned source commit is not present in the local repository", _SOURCE_HINT_NO_COMMIT),
+    ("could not resolve the committed source tree", _SOURCE_HINT_NO_COMMIT),
+    ("deployment source did not resolve to a full lowercase commit", _SOURCE_HINT_NO_COMMIT),
+    ("deploy branch is required for a working-tree source",
+     " A working-tree upload needs a named branch: check out a branch and retry."),
+    ("git push to remote failed: ",
+     " The git push to the remote failed: check `sb remote readiness <remote>`, then retry."),
+    ("remote source deployment timed out",
+     " The source upload timed out before the job was submitted: retry the same command."),
+    ("remote deployment ",
+     " The remote did not return complete source metadata: check"
+     " `sb remote service status <remote>`, then retry."),
+)
+
+
+def _source_checkout_state(root):
+    """``not_git``, ``no_commit`` or ``ok`` for the source root; None when unknown."""
+    if not isinstance(root, str) or not root:
+        return None
+    from sandbox.core import _remote
+    run = dict(cwd=root, env=_remote.git_environment(), capture_output=True, text=True,
+               check=False, timeout=5)
+    try:
+        if subprocess.run(["git", "rev-parse", "--show-toplevel"], **run).returncode != 0:
+            return "not_git"
+        head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"], **run)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return "ok" if head.returncode == 0 and (head.stdout or "").strip() else "no_commit"
+
+
+def _source_failure_hint(args, error, detail):
+    """One fixed, closed next step for a source deployment that failed before submission.
+
+    Never echoes the exception text, a host path or remote output: the text is
+    only compared against known messages from this codebase.
+    """
+    if isinstance(detail, dict):
+        # A typed admission refusal carries its own redacted envelope.
+        return ""
+    state = _source_checkout_state(getattr(args, "_server_cli_source_root", None))
+    if state == "not_git":
+        return _SOURCE_HINT_NOT_GIT
+    if state == "no_commit":
+        return _SOURCE_HINT_NO_COMMIT
+    if getattr(error, "code", None) == "source_not_git_checkout":
+        return _SOURCE_HINT_NOT_GIT
+    message = str(error) if isinstance(error, (ValueError, RuntimeError)) else ""
+    for known, hint in _SOURCE_HINTS:
+        if message == known or (message.startswith(known)
+                                and (known.endswith(" ") or message[len(known)] in " ;:")):
+            return hint
+    return _SOURCE_HINT_GENERIC
 
 
 def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail=None):
@@ -353,6 +430,8 @@ def _dispatch_host_if_selected(args) -> bool:
         root, _ = template_checkout(Path(template).expanduser().resolve(strict=True))
     else:
         root = Path(project_dir or ".").expanduser().resolve(strict=True)
+    # Only for a fixed failure hint (_source_failure_hint); never shown.
+    args._server_cli_source_root = str(root)
     argv = list(original)
     source_ref = None
     if action == 'stack' and stack_action == 'up':

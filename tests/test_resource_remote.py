@@ -274,7 +274,7 @@ class TestRemoteResourceAdapter(unittest.TestCase):
                 "available_bytes": 20, "reserved_bytes": 0,
             },
             "resources": [item.internal_dict()],
-            "category_outcomes": [],
+            "category_outcomes": [{"category": "docker_build_cache", "status": "complete"}],
         }
 
         def ssh(_remote, command, *, input_data=None, timeout=0):
@@ -811,7 +811,7 @@ class TestRemoteProbeResilience(unittest.TestCase):
             }]), ""
         namespace["run"] = run
         self.assertEqual(namespace["remove"](), {
-            "status": "failed", "reason": "volume_identity_changed",
+            "status": "skipped", "reason": "volume_identity_changed",
         })
         self.assertEqual(calls, [("docker", "volume", "inspect", locator)])
 

@@ -377,15 +377,15 @@ Planning is read-only:
 ./sb resources plan --scope stale --thorough --budget 90 --json
 ```
 
-`cache` may include positively owned download cache, expired terminal-job
-artifacts, stopped temporary containers, unused managed networks, and exact
-unused Sandbox-labelled images. A provisioned named remote may also include
+`cache` includes only eligible exact unused Sandbox-labelled images and build
+cache. Download cache requires positive idle proof and currently stays unverified.
+Containers, networks and terminal-job artifacts are outside this scope.
+A provisioned named remote may include
 immutable build-cache records that its engine explicitly marks reclaimable;
 each record must also be an unused private root record and is planned and
 revalidated by exact build-cache ID. Buildx logical record sizes can overlap,
-so cleanup receipts use the host capacity delta as the authoritative physical
-reclamation result. It never
-includes named persistent volumes,
+so receipts keep logical item bytes separate from the observed filesystem
+capacity delta, which concurrent writes may also affect. It never includes named persistent volumes,
 host logs, package caches, retained backups, active resources, or unmanaged
 data.
 
@@ -1152,3 +1152,116 @@ Telemetry records and observation envelopes adhere to strict privacy rules:
 Feature 047 (host observations and autonomous decisions) may consume only `HostMemoryStatusProjection`.
 It receives read-only status and telemetry history projections; it is granted **no planning, provider,
 repository, apply, rollback, or disable authority**.
+
+### Exact scope plans and incomplete evidence
+
+Ordinary `--scope cache` plans include only eligible images, build cache, and
+positively idle download cache. They exclude containers, networks, volumes, and
+worktrees. Download cache currently has no supported positive idle proof, so both
+providers keep it `unverified` with `download_cache_idle_unverified`. Name, age and
+size do not authorize removal. Old cache plans containing containers or networks
+are skipped at apply time too.
+
+Repeat `--resource-id <id>` on `resources plan --scope cache` or on scope cleanup
+to select exact resource IDs. Every selected ID must be unique and present in the
+fresh eligible plan or stored candidate list. A bad selection refuses without
+consuming a stored plan. The stored plan preserves the caller's selection order;
+apply keeps that order unless the caller supplies a new exact subset. Omitting the
+selector retains the plan's candidate list. A singleton still requires ownership,
+non-use evidence, target binding, expiry, confirmation and fresh revalidation.
+
+A cleanup may also specify `--stop-at-available-bytes <integer>` together with
+`--capacity-scope-id <exact-id>`. The ID must match the capacity observation or a
+filesystem ID in deep attribution. Capacity is re-observed before each removal;
+missing or changed scope evidence stops effects. Once the threshold is reached,
+remaining selected items are skipped with `capacity_target_reached`, and that
+intentional stop can complete successfully. Top-level host capacity describes
+`/`; do not call it Docker capacity without an explicit filesystem binding.
+
+Resource observations may carry additive `engine` review metadata: exact engine
+ID, all image tags/digests, labels, creation identity, container Image ID and
+allowlisted State fields, restart count and health status, volume driver/options,
+and referencing container IDs including stopped containers. `references_complete`
+is false unless container enumeration completed. `labels_redacted` identifies
+credential-redacted labels/options, including auth keys, Basic/Bearer values,
+recognized credential prefixes and private-key markers. No Env, command, health logs or raw inspect
+blob is projected. Redacted or incomplete evidence cannot prove an absence claim.
+Image inventory uses `docker image ls --all -q`. Metadata changes invalidate
+candidate evidence digests. Volume deep measurements join on the same name plus
+creation identity used for the resource ID; measurement does not grant deletion
+authority. Filesystem observations preserve `container_data_root`, `device`, and
+`mount_point` even when Docker shares the root filesystem. Engine breakdown paths
+come from DockerRootDir rather than an assumed `/var/lib/docker`.
+
+Categories with unmeasured sizes report `partial` even when metadata enumeration
+succeeded. A partial cleanup has `ok=false`; a partial detached scan exits nonzero
+while retaining its result event. Inline scan `ok` still indicates a usable
+observation; inspect `status` and category coverage for completeness. Receipts
+include signed `available_bytes_delta`; the existing nonnegative reclaim estimate
+remains backward compatible. Failed read-only revalidation is
+`skipped/revalidation_unavailable`, never confirmed absence or a deletion failure.
+This includes a failed volume identity inspect immediately before removal.
+Missing or malformed final capacity, including observation decoder exceptions,
+makes the run `indeterminate` and retains and persists known item outcomes.
+An unavailable between-item capacity observation skips remaining items and
+persists outcomes already known. An unavailable initial observation refuses
+before accepting the plan, leaving it available for a later attempt.
+Missing removal receipts or removal exceptions produce an `indeterminate` item
+with unknown observed bytes and consume the plan as indeterminate, preventing replay.
+Known removals cannot be reported as successful completion without a final observation.
+
+Normal deep scans retry incomplete directory caches; `--fast` stays cache-only.
+This is a fresh bounded walk, not checkpoint resume. For a larger walk use
+`resources status --deep --refresh --budget 1800 --detach
+--request-id <stable-request-id> --json`. Retain the request identity and accepted
+job ID and use the returned polling commands. A compatibility refusal with no job
+ID precedes acceptance. Inspect `remote service status <name>` and its readiness
+remedy. The supported reconcile path is `remote service migrate <name> --confirm`,
+only with separate lifecycle authority. Overlapping `oldest_served` ranges do not
+provide a controller downgrade serializer. These additive resource fields do not
+change the durable job control protocol. Remote projections require the updated
+runtime; controller-side plan selection does not install it.
+
+### Repeatable remote cache cleanup
+
+Start with a durable scan and save its returned job ID. Choose one request ID for
+this scan and retain it for any acceptance recovery, rather than submitting a new
+identity when a response is missing. Use the returned polling commands until the
+job ends, then review its result and category coverage.
+
+```sh
+./sb resources status --remote <remote> --deep --refresh --budget 1800 \
+  --detach --request-id <scan-request-id> --json
+```
+
+From fresh inventory, select the exact eligible resource IDs in the desired
+removal order. Review the saved plan before applying it. The following example
+stops when the chosen filesystem has 40 GiB available. Copy its exact capacity
+scope ID from the observation, checking Docker's filesystem binding when needed.
+
+```sh
+./sb resources plan --remote <remote> --scope cache \
+  --resource-id <first-id> --resource-id <second-id> --json
+./sb resources cleanup --remote <remote> --plan-id <returned-plan-id> \
+  --stop-at-available-bytes 42949672960 --capacity-scope-id <scope-id> \
+  --confirm --json
+```
+
+An already exact singleton needs only one ID. Apply without selectors uses the
+reviewed plan's IDs and order. Capacity changes from other processes mean this
+threshold is a stop condition, not a promise of reclaimed bytes.
+
+| Result | Next step |
+|---|---|
+| Accepted scan | Poll its returned job ID with `./sb job-status <job-id> --remote <remote> --json` and read bounded `job-output`. |
+| Missing submission output | Read `./sb job-list --remote <remote> --project-dir . --json`, following `page.next_cursor` with `--cursor-job-id` as needed. Match the retained request ID before replaying it; poll the existing job if found. |
+| Compatibility refusal before acceptance | Read `./sb remote service status <remote>`. Use its supported lifecycle remedy with the required authority, then retry. No job was accepted. |
+| Partial or timed-out scan | Keep the partial evidence, inspect missing categories, then use a larger bounded scan budget. A retry starts a fresh walk. |
+| Expired plan or changed resource evidence | Scan again and review a new exact plan. |
+| Cleanup with unavailable evidence | Read persisted item outcomes, refresh evidence, and plan only what remains. An indeterminate plan cannot replay effects. |
+| No eligible cache candidates | Inspect eligibility reasons. Containers, named volumes and other persistent data require their own reviewed scope and authority. |
+
+The inventory projection fixes require an authorized runtime update before a
+remote host can supply them. Do that once through the supported lifecycle and
+verify the installed revision. Ordinary future cache cleanup then uses the
+commands above; it does not require a new source patch or a broad Docker prune.

@@ -202,8 +202,21 @@ def cmd_job_capabilities(_cfg, args) -> None:
                 raise ServerCLIUnavailable('target selectors require the installed inspection mode')
             payload = capabilities()
     except TargetRefusal as exc:
+        from sandbox.application.server_cli_exec import TARGET_REASON_CODES
+        from sandbox.hosting.server_target_selection import target_reason
         payload = {'schema_version': 1, 'ok': False, 'code': exc.code,
                    'error': 'owner target metadata is unavailable; no job was accepted'}
+        # Protocol 29: the closed sub-cause and, for a project file, its
+        # project-relative path. Anything outside the contract is dropped.
+        reason, locator = (
+            target_reason(getattr(exc, 'reason', None), getattr(exc, 'locator', None))
+            if exc.code in TARGET_REASON_CODES
+            else (None, None)
+        )
+        if reason is not None:
+            payload['reason'] = reason
+            if locator is not None:
+                payload['locator'] = locator
     except (ServerCLIUnavailable, OSError, ValueError, TypeError, KeyError):
         payload = {'schema_version': 1, 'ok': False, 'code': 'server_cli_capability_unavailable',
                    'error': 'installed server CLI capability is unavailable'}

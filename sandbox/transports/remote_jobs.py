@@ -41,6 +41,11 @@ class RemoteJobTransportError(RuntimeError):
     # The failed command's own typed ``code`` when its JSON carried a safe one.
     # Callers match it against a closed set; it is never shown verbatim.
     remote_code: str | None = None
+    # Protocol 29: the refusal's optional ``reason`` and ``locator``, kept only
+    # when shaped like a closed token and a short path. Callers validate both
+    # against their own closed contract before showing either.
+    remote_reason: str | None = None
+    remote_locator: str | None = None
     # True when the call got no answer from the remote CLI at all (the runner
     # raised, or ssh itself exited 255): a read-only probe may retry it.
     connection_failed: bool = False
@@ -507,9 +512,6 @@ _MATERIALIZATION_DETAIL_KEYS = (
     "owner_uid", "process_uid", "next_step", "busy_cause", "holder_job_id",
 )
 _BUSY_CODE = "workspace_materialization_busy"
-_DETAIL_CODE = "code"
-_DETAIL_BUSY_CAUSE = "busy_cause"
-_DETAIL_HOLDER_JOB = "holder_job_id"
 _HOLDER_JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
 
 
@@ -538,16 +540,16 @@ def _materialization_failure(stdout: object) -> tuple[str, bool, dict] | None:
             detail[key] = _safe_remote_detail(value, limit=400)
     # A busy cause outside the finite set, or a malformed holder id, is
     # dropped rather than forwarded.
-    if detail.get(_DETAIL_BUSY_CAUSE) not in BUSY_CAUSES or code != _BUSY_CODE:
-        detail.pop(_DETAIL_BUSY_CAUSE, None)
-    holder = detail.get(_DETAIL_HOLDER_JOB)
+    if detail.get("busy_cause") not in BUSY_CAUSES or code != _BUSY_CODE:
+        detail.pop("busy_cause", None)
+    holder = detail.get("holder_job_id")
     if not (isinstance(holder, str) and _HOLDER_JOB_ID.fullmatch(holder)) or code != _BUSY_CODE:
-        detail.pop(_DETAIL_HOLDER_JOB, None)
+        detail.pop("holder_job_id", None)
     parts = [code]
-    if detail.get(_DETAIL_BUSY_CAUSE):
-        parts.append(f"({detail[_DETAIL_BUSY_CAUSE]}"
-                     + (f", held by job {detail[_DETAIL_HOLDER_JOB]}"
-                        if detail.get(_DETAIL_HOLDER_JOB) else "") + ")")
+    if detail.get("busy_cause"):
+        parts.append(f"({detail['busy_cause']}"
+                     + (f", held by job {detail['holder_job_id']}"
+                        if detail.get("holder_job_id") else "") + ")")
     if detail.get("stage"):
         parts.append(f"during {detail['stage']}")
     cause = " ".join(str(detail[key]) for key in ("errno", "reason") if detail.get(key))
@@ -565,11 +567,11 @@ def _materialization_failure(stdout: object) -> tuple[str, bool, dict] | None:
 
 def _workspace_busy_error(message: str, detail: dict) -> RemoteJobWorkspaceBusy | None:
     """The typed busy refusal for a materializer failure detail, else None."""
-    if detail.get(_DETAIL_CODE) != _BUSY_CODE:
+    if detail.get("code") != _BUSY_CODE:
         return None
     return RemoteJobWorkspaceBusy(
-        message, busy_cause=detail.get(_DETAIL_BUSY_CAUSE),
-        holder_job_id=detail.get(_DETAIL_HOLDER_JOB), detail=detail)
+        message, busy_cause=detail.get("busy_cause"),
+        holder_job_id=detail.get("holder_job_id"), detail=detail)
 
 
 def _control_succeeded(payload: dict) -> bool:
@@ -1507,6 +1509,12 @@ class RemoteJobTransport:
             code = (payload or {}).get("code")
             if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
                 error.remote_code = code
+                reason = (payload or {}).get("reason")
+                if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+                    error.remote_reason = reason
+                    locator = (payload or {}).get("locator")
+                    if isinstance(locator, str) and 0 < len(locator) <= 255:
+                        error.remote_locator = locator
             elif getattr(result, "returncode", None) == 255 and not payload:
                 error.connection_failed = True
             raise error

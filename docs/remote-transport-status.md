@@ -118,6 +118,16 @@ JSON line carrying the contract, `target_identity`, `ownership_marker`, the echo
 `token_sha256`, `link_id`, `hostname`, `agent_mint` and the expiry, never a link. 28
 serves every runtime 27 did.
 
+Control protocol 29 adds optional keys only (decision
+`docs/decisions/0003-protocol-29-refusal-reasons.md`). A server exec refusal from
+`job-start` or `job-capabilities --inspect-host-target` may carry `reason`, one closed
+cause such as `compose_file_drift`, and for a project file a project-relative `locator`;
+`sb host exec` shows both and a matching hint. The workspace busy refusal's `detail`
+carries `busy_cause` and `holder_job_id`, and `sb workspace --json` reports
+`retryable`, `timeout_seconds` and `hint` on `workspace_remote_timeout`. A v28
+controller ignores the new keys; a v29 controller reading a v28 server sees none and
+keeps the generic hint. 29 serves every runtime 28 did.
+
 Control protocol 27 records the `_helper_failure` detail keys of the PostgreSQL
 recovery transport (`helper_code`, `step`, `command`, `exit`, `check`), which ee78ede and
 0a79b72 added under 26 without a bump. The controller builds them from the helper's

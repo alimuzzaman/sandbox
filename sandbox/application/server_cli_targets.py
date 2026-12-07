@@ -17,9 +17,14 @@ TARGET_REFUSAL_CODES = frozenset({
 class ServerTargetRefused(ServerCLIUnavailable):
     """The server refused the selector with one known code; nothing was accepted."""
 
-    def __init__(self, code):
+    def __init__(self, code, *, reason=None, locator=None):
         super().__init__('installed owner target observation was refused')
         self.code = code
+        # Optional closed sub-cause (protocol 29); ``code`` never changes.
+        self.reason, self.locator = None, None
+        from sandbox.application.server_cli_exec import TARGET_REASON_CODES, target_reason
+        if code in TARGET_REASON_CODES:
+            self.reason, self.locator = target_reason(reason, locator)
 
 
 def installed_inspector():
@@ -108,7 +113,8 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
         result = transport.control(remote_name, argv, timeout=remaining())
     except RemoteJobTransportError as error:
         if error.remote_code in TARGET_REFUSAL_CODES:
-            raise ServerTargetRefused(error.remote_code) from None
+            raise ServerTargetRefused(error.remote_code, reason=getattr(error, 'remote_reason', None),
+                                      locator=getattr(error, 'remote_locator', None)) from None
         raise
     if not isinstance(result, dict) or result.get('ok') is not True:
         raise ServerCLIUnavailable('installed owner target observation is unavailable')

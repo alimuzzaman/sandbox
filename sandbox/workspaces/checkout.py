@@ -87,9 +87,9 @@ def busy_detail(cause: str, *, holder_job_id: str | None = None) -> dict[str, ob
     """Structured detail for one busy refusal: its cause and verified holder."""
     if cause not in BUSY_CAUSES:
         raise ValueError("unknown busy cause")
-    detail = dict(busy_cause=cause)
+    detail: dict[str, object] = {"busy_cause": cause}
     if holder_job_id is not None:
-        detail.update(holder_job_id=holder_job_id)
+        detail["holder_job_id"] = holder_job_id
     return detail
 
 

@@ -121,7 +121,8 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(execute.refusal_code(old), OUTER[0])
 
     def test_old_client_parser_reads_the_outer_code_identically(self):
-        # The receipt shape is unchanged; an old controller's parser keys only on code.
+        # An old controller's parser keys only on code; protocol 29's additive
+        # reason and locator do not change what it reads.
         refused = execute.ServerCLIExecRefused(OUTER[0], "fixed", reason="compose_file_drift", locator=DRIFT)
         receipt = {"ok": False, "code": execute.refusal_code(refused), "status": "refused",
                    "error": "fixed server exec could not be admitted; no job was accepted"}
@@ -129,9 +130,10 @@ class CompatibilityTests(unittest.TestCase):
         newer = {**receipt, "reason": "compose_file_drift", "locator": DRIFT}
         self.assertEqual(host_exec.named_refusal(newer, execute.REFUSAL_CODES), OUTER[0])
 
-    def test_refusal_codes_and_protocol_are_unchanged(self):
-        from sandbox.remote_runtime.protocol import CONTROL_PROTOCOL_SPOKEN
-        self.assertEqual(CONTROL_PROTOCOL_SPOKEN, 28)
+    def test_refusal_codes_are_unchanged_and_protocol_29_serves_every_older_controller(self):
+        from sandbox.remote_runtime.protocol import CONTROL_PROTOCOL_OLDEST_SERVED, CONTROL_PROTOCOL_SPOKEN
+        self.assertEqual(CONTROL_PROTOCOL_SPOKEN, 29)
+        self.assertEqual(CONTROL_PROTOCOL_OLDEST_SERVED, 1)
         self.assertIn(OUTER[0], execute.REFUSAL_CODES)
         self.assertIn(OUTER[1], execute.REFUSAL_CODES)
 

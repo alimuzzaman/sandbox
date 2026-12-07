@@ -336,7 +336,7 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
     from types import SimpleNamespace
     from sandbox.transports.remote_jobs import RemoteJobTransport, RemoteJobTransportError
     from sandbox.hosting.host_exec import (SERVER_POST_COMMAND_SECONDS, SERVER_STDIN_INTAKE_SECONDS,
-        SERVER_WIRE_MAX_BYTES, TIMEOUT_MIN, named_refusal)
+        SERVER_WIRE_MAX_BYTES, TIMEOUT_MIN, named_refusal, named_refusal_reason)
     if (not isinstance(output_mode, str) or output_mode not in {'artifact', 'utf8'} or type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 3600
             or not isinstance(request_id, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', request_id) is None
             or not isinstance(service, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', service) is None
@@ -460,7 +460,11 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
                 refused = named_refusal(receipt, REFUSAL_CODES)
                 if (refused != TARGET_CHANGED or reobserve is None or attempt == TARGET_CHANGE_ATTEMPTS
                         or remaining() < SERVER_POST_COMMAND_SECONDS + TIMEOUT_MIN + 15):
-                    raise ServerCLIExecRefused(refused, 'installed server exec refused before job acceptance')
+                    # Protocol 29 servers may name a closed sub-cause; older
+                    # ones send none and this stays (None, None).
+                    reason, locator = named_refusal_reason(receipt, refused)
+                    raise ServerCLIExecRefused(refused, 'installed server exec refused before job acceptance',
+                                               reason=reason, locator=locator)
                 continue
             if (result.returncode or not isinstance(receipt, dict) or receipt.get('ok') is not True
                     or receipt.get('request_id') != request_id or receipt.get('selector_digest') != snapshot['selector_digest']

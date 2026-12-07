@@ -528,11 +528,18 @@ def cmd_job_start(_cfg, args) -> None:
         try:
             accepted = receive_server_cli_exec(args, stdin_fd=__import__('sys').stdin.fileno())
         except (ServerCLIUnavailable, AnonymousInputUnavailable) as error:
-            from sandbox.application.server_cli_exec import refusal_code
+            from sandbox.application.server_cli_exec import refusal_code, refusal_reason
             # One closed code names the cause; the text stays fixed so no
-            # stdin, argv or path detail reaches the controller.
-            _emit_json_line({'ok': False, 'code': refusal_code(error),
-                'status': 'refused', 'error': 'fixed server exec could not be admitted; no job was accepted'})
+            # stdin, argv or path detail reaches the controller. Protocol 29
+            # adds the closed ``reason`` and a project-relative ``locator``.
+            refusal = {'ok': False, 'code': refusal_code(error),
+                'status': 'refused', 'error': 'fixed server exec could not be admitted; no job was accepted'}
+            reason, locator = refusal_reason(error)
+            if reason is not None:
+                refusal['reason'] = reason
+                if locator is not None:
+                    refusal['locator'] = locator
+            _emit_json_line(refusal)
             raise SystemExit(1)
         _emit_json_line(accepted)
         return

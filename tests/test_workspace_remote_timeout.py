@@ -275,8 +275,8 @@ class RemoteWorkspaceTimeoutTests(unittest.TestCase):
         self.assertIsNone(raised.exception.retryable)
 
     def test_cli_json_reports_timeout_code_and_hint(self):
-        # The CLI error envelope keys are protocol-fingerprinted (protocol 28),
-        # so the timeout and hint travel in the message, not new keys.
+        # The message keeps the timeout and hint for older readers; protocol 29
+        # adds them as fields too.
         expired = subprocess.TimeoutExpired(cmd=["ssh", "host"], timeout=60)
         with self.assertRaises(RemoteWorkspaceError) as raised:
             self._transport(expired).list("xspeed-dev", project_identity="project:abc")
@@ -292,8 +292,12 @@ class RemoteWorkspaceTimeoutTests(unittest.TestCase):
             workspace_commands.cmd_workspace({}, args)
         payload = json.loads(output.getvalue())
         self.assertEqual(payload["ok"], False)
-        self.assertEqual(set(payload["error"]), {"code", "message"})
+        self.assertEqual(set(payload["error"]),
+                         {"code", "message", "retryable", "timeout_seconds", "hint"})
         self.assertEqual(payload["error"]["code"], "workspace_remote_timeout")
+        self.assertIs(payload["error"]["retryable"], True)
+        self.assertEqual(payload["error"]["timeout_seconds"], 60)
+        self.assertIn("./sb remote service status xspeed-dev", payload["error"]["hint"])
         self.assertIn("within 60s", payload["error"]["message"])
         self.assertIn("retry the same command", payload["error"]["message"])
         self.assertIn("./sb remote service status xspeed-dev", payload["error"]["message"])

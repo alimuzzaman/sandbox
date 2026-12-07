@@ -210,6 +210,19 @@ def cmd_workspace(_cfg, args) -> None:
         if args.json:
             code = getattr(exc, "code", "workspace_operation_failed")
             error = {"code": code, "message": str(exc)}
+            if code == "workspace_remote_timeout":
+                # Protocol 29: a local SSH timeout also names, as fields, that
+                # it may be retried, the budget it ran out of and what to do.
+                retryable = getattr(exc, "retryable", None)
+                timeout_seconds = getattr(exc, "timeout_seconds", None)
+                hint = getattr(exc, "hint", None)
+                if isinstance(retryable, bool):
+                    error["retryable"] = retryable
+                if (isinstance(timeout_seconds, int) and not isinstance(timeout_seconds, bool)
+                        and timeout_seconds > 0):
+                    error["timeout_seconds"] = timeout_seconds
+                if isinstance(hint, str) and hint:
+                    error["hint"] = hint
             details = getattr(exc, "details", None)
             # Workspace preflight details are finite, adapter-owned values.
             # Preserve only those fields so JSON callers receive the observed

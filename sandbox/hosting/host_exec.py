@@ -143,6 +143,21 @@ def named_refusal(receipt: object, codes: frozenset) -> str | None:
     return code if isinstance(code, str) and code in codes else "server_cli_exec_refused"
 
 
+def named_refusal_reason(receipt: object, code: str | None) -> tuple[str | None, str | None]:
+    """The ``(reason, locator)`` a protocol 29 server added to its refusal.
+
+    Only a refusal ``named_refusal`` accepts, under an outer ``code`` that may
+    carry a reason, yields one; both values go through the closed
+    ``target_reason`` contract. A server that predates protocol 29 sends
+    neither key, and an unknown reason or unsafe locator is dropped, so every
+    other case is ``(None, None)``.
+    """
+    from sandbox.application.server_cli_exec import TARGET_REASON_CODES, target_reason
+    if code not in TARGET_REASON_CODES or named_refusal(receipt, frozenset({code})) != code:
+        return None, None
+    return target_reason(receipt.get("reason"), receipt.get("locator"))
+
+
 def parse_timeout(value: object) -> int:
     if value is None:
         return TIMEOUT_DEFAULT

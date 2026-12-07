@@ -8,8 +8,13 @@
 # Without --apply it prints what it would do and changes nothing. Every step is
 # safe to rerun. It never touches another RexEnv instance: no host-wide
 # rexenv-headless/rexenv-edge units, no /etc/sudoers.d/rexenv-headless, no
-# other user's data. Rollback: --uninstall --apply (keeps the data root unless
-# --purge is also given).
+# other user's data.
+#
+# Rollback: --uninstall --apply removes the units, helper, sudoers line and
+# /opt and /etc trees. It keeps the data root, the sandbox-rex user and group,
+# the controller's membership in that group and the group's traversal ACLs on
+# the allowed roots, so a reinstall finds its sites. Add --purge to remove
+# those too (pass --allowed-root again if /etc/sandbox-rexenv/helper.json is gone).
 set -euo pipefail
 
 USER_NAME=sandbox-rex
@@ -58,7 +63,7 @@ while [[ $# -gt 0 ]]; do
     --apply) APPLY=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) die "unknown option $1" ;;
   esac
 done
@@ -66,8 +71,25 @@ done
 [[ $(uname -s) == Linux ]] || die "Linux only"
 [[ $APPLY != 1 || $EUID == 0 ]] || die "--apply must run as root"
 command -v systemctl >/dev/null || die "systemd is required"
+command -v python3 >/dev/null || die "python3 is required"
+
+# Allowed roots recorded in helper.json, NUL-separated (for --purge).
+recorded_roots() {
+  [[ -f $ETC_ROOT/helper.json ]] || return 0
+  python3 -I -c 'import json, sys
+for root in json.load(open(sys.argv[1]))["allowed_roots"]:
+    if isinstance(root, str) and root.startswith("/") and "\0" not in root:
+        sys.stdout.write(root + "\0")' "$ETC_ROOT/helper.json" || true
+}
 
 uninstall() {
+  local roots=(${ALLOWED_ROOTS[@]+"${ALLOWED_ROOTS[@]}"}) root path
+  if [[ $PURGE == 1 ]]; then
+    while IFS= read -r -d '' root; do roots+=("$root"); done < <(recorded_roots)
+  fi
+  for root in ${roots[@]+"${roots[@]}"}; do
+    [[ $root == /* ]] || die "allowed root $root must be an absolute path"
+  done
   for unit in sandbox-rexenv.service sandbox-rexenv-pasta.service sandbox-rexenv-netns.service; do
     run systemctl disable --now "$unit" || true
   done
@@ -76,10 +98,19 @@ uninstall() {
   run systemctl daemon-reload
   run rm -rf "$OPT_ROOT" "$ETC_ROOT"
   if [[ $PURGE == 1 ]]; then
+    # Drop the traversal entries the installer added, while the group name
+    # still resolves; a stale numeric entry would pass to a reused gid.
+    for root in ${roots[@]+"${roots[@]}"}; do
+      path=$root
+      while [[ $path != / ]]; do run setfacl -x "g:$USER_NAME" "$path" || true; path=$(dirname "$path"); done
+    done
+    [[ ${#roots[@]} -gt 0 ]] || say "no allowed roots known: pass --allowed-root to remove their ACL entries"
     run rm -rf "$DATA_ROOT"
+    # Deleting the group also ends the controller's membership in it.
     if id "$USER_NAME" >/dev/null 2>&1; then run userdel "$USER_NAME"; fi
+    if getent group "$USER_NAME" >/dev/null 2>&1; then run groupdel "$USER_NAME"; fi
   else
-    say "kept $DATA_ROOT and user $USER_NAME (add --purge to remove them)"
+    say "kept $DATA_ROOT, user and group $USER_NAME, the controller's membership in it and its traversal ACLs (add --purge to remove them)"
   fi
   say "the defaults.wordpressRuntime line in the controller's sandbox.local.yml is left for its owner"
 }
@@ -215,14 +246,27 @@ WantedBy=multi-user.target"
 
 say "helper $HELPER_DEST and sudoers $SUDOERS"
 run install -o root -g root -m 0755 "$HERE/sandbox-rexenv-helper.py" "$HELPER_DEST"
-roots_json=$(printf '"%s",' "${ALLOWED_ROOTS[@]}"); roots_json=[${roots_json%,}]
-write_file "$ETC_ROOT/helper.json" 0644 "{\"user\": \"$USER_NAME\", \"group\": \"$USER_NAME\",
- \"home\": \"$DATA_ROOT\", \"rex\": \"$REX\", \"netns\": \"$NETNS\", \"slice\": \"$SLICE\",
- \"resolv_conf\": \"$ETC_ROOT/resolv.conf\", \"runtime_dir\": \"/run/sandbox-rexenv\",
- \"controller_user\": \"$CONTROLLER\", \"allowed_roots\": $roots_json,
- \"tool_roots\": [\"$OPT_ROOT\"], \"build\": \"$BUILD\",
- \"edge_ports\": {\"http\": $EDGE_HTTP, \"https\": $EDGE_HTTPS},
- \"forwards\": {\"http\": $HTTP_FORWARD, \"mail_api\": $MAIL_FORWARD}}"
+# Values go in as argv and come out through json.dumps, so a quote, backslash
+# or newline in a user name or path cannot change the JSON.
+helper_json=$(python3 -I - "$USER_NAME" "$DATA_ROOT" "$REX" "$NETNS" "$SLICE" \
+  "$ETC_ROOT/resolv.conf" "$CONTROLLER" "$OPT_ROOT" "$BUILD" \
+  "$EDGE_HTTP" "$EDGE_HTTPS" "$HTTP_FORWARD" "$MAIL_FORWARD" "${ALLOWED_ROOTS[@]}" <<'HELPER_JSON'
+import json
+import sys
+
+(user, home, rex, netns, slice_, resolv_conf, controller, opt_root, build,
+ edge_http, edge_https, http_forward, mail_forward) = sys.argv[1:14]
+print(json.dumps({
+    "user": user, "group": user, "home": home, "rex": rex, "netns": netns,
+    "slice": slice_, "resolv_conf": resolv_conf, "runtime_dir": "/run/sandbox-rexenv",
+    "controller_user": controller, "allowed_roots": sys.argv[14:],
+    "tool_roots": [opt_root], "build": build,
+    "edge_ports": {"http": int(edge_http), "https": int(edge_https)},
+    "forwards": {"http": int(http_forward), "mail_api": int(mail_forward)},
+}, indent=1))
+HELPER_JSON
+)
+write_file "$ETC_ROOT/helper.json" 0644 "$helper_json"
 line="$CONTROLLER ALL=(root) NOPASSWD: $HELPER_DEST"
 if [[ $APPLY == 1 ]]; then
   tmp=$(mktemp)

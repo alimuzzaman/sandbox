@@ -85,6 +85,7 @@ class TestRunVerb(unittest.TestCase):
                          "--uid=sandbox-rex", "--slice=sandbox-rexenv.slice",
                          "--property=NetworkNamespacePath=/run/netns/sandbox-rexenv",
                          "--property=RuntimeMaxSec=600",
+                         "--property=NoNewPrivileges=yes",
                          "--working-directory=/home/alim/sandbox/wp/demo"):
             self.assertIn(expected, argv)
         self.assertEqual(argv[-6:], ["--", "php", "wp-cli.phar", "option", "get", "home"])

@@ -7,10 +7,12 @@ dry run, which must print its plan and write nothing.
 
 import getpass
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -71,7 +73,62 @@ class TestInstallerDryRun(unittest.TestCase):
         self.assertNotIn("rm -rf /var/lib/sandbox-rexenv", result.stdout)
 
 
+    def test_purge_dry_run_removes_the_traversal_acls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory, "sandbox-home")
+            result = subprocess.run(
+                ["bash", str(SCRIPT), "--uninstall", "--purge", "--allowed-root", str(root)],
+                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"setfacl -x g:sandbox-rex {root}", result.stdout)
+        self.assertIn(f"setfacl -x g:sandbox-rex {Path(directory)}", result.stdout)
+        self.assertIn("rm -rf /var/lib/sandbox-rexenv", result.stdout)
+        self.assertNotIn("kept /var/lib/sandbox-rexenv", result.stdout)
+
+
+def helper_json_program():
+    lines = SCRIPT.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if line.endswith("<<'HELPER_JSON'"))
+    end = lines.index("HELPER_JSON", start)
+    return "\n".join(lines[start + 1:end]) + "\n"
+
+
 class TestInstallerText(unittest.TestCase):
+    def test_helper_json_is_serialised_not_interpolated(self):
+        text = SCRIPT.read_text()
+        self.assertNotIn("roots_json", text)
+        self.assertIn('write_file "$ETC_ROOT/helper.json" 0644 "$helper_json"', text)
+        odd_user = 'ctl"user\\x'
+        odd_roots = ['/srv/a "quoted" root', "/srv/back\\slash", "/srv/new\nline", "/srv/\u00e9"]
+        result = subprocess.run(
+            [sys.executable, "-I", "-", "sandbox-rex", "/var/lib/sandbox-rexenv",
+             "/opt/sandbox-rexenv/current/usr/bin/rex", "sandbox-rexenv", "sandbox-rexenv.slice",
+             "/etc/sandbox-rexenv/resolv.conf", odd_user, "/opt/sandbox-rexenv", "0123456789abcdef",
+             "28180", "28543", "28088", "28025", *odd_roots],
+            input=helper_json_program(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
+        self.assertEqual(config["controller_user"], odd_user)
+        self.assertEqual(config["allowed_roots"], odd_roots)
+        self.assertEqual(config["user"], "sandbox-rex")
+        self.assertEqual(config["group"], "sandbox-rex")
+        self.assertEqual(config["tool_roots"], ["/opt/sandbox-rexenv"])
+        self.assertEqual(config["edge_ports"], {"http": 28180, "https": 28543})
+        self.assertEqual(config["forwards"], {"http": 28088, "mail_api": 28025})
+        for key in ("user", "group", "home", "rex", "netns", "slice", "resolv_conf",
+                    "controller_user", "allowed_roots"):
+            self.assertIn(key, config)
+
+    def test_uninstall_help_says_what_is_kept_without_purge(self):
+        result = subprocess.run(["bash", str(SCRIPT), "--help"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        help_text = result.stdout
+        self.assertIn("traversal ACLs", help_text)
+        self.assertIn("membership", help_text)
+        self.assertIn("--purge", help_text)
+        self.assertTrue(help_text.rstrip().endswith("is gone)."), help_text)
+
     def test_namespace_cannot_reach_the_host_loopback(self):
         text = SCRIPT.read_text()
         pasta = next(line for line in text.splitlines() if "ExecStart=$PASTA" in line)

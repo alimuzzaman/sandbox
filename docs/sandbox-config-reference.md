@@ -1605,7 +1605,9 @@ Valet, and POSIX status truthfully reports shared-host/lower isolation.
 ### Machine default: Sandbox's RexEnv runtime (`owned-native`)
 
 A machine can name a default WordPress runtime in `$SANDBOX_HOME/sandbox.local.yml`.
-Installing Sandbox's own RexEnv instance writes it; a project checkout never does:
+The machine's owner adds it by hand; a project checkout never does. The RexEnv
+installer (`tools/rexenv-helper/install-sandbox-rexenv.sh --set-default`) only prints
+this snippet and the file to put it in; it does not edit `sandbox.local.yml`:
 
 ```yaml
 defaults:

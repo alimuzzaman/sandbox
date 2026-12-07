@@ -6,9 +6,12 @@ user through one sudoers line. Three fixed verbs:
 
   rex [--timeout SECONDS] -- <argv...>
       Run the instance's `rex --json <argv...>` as the instance user, inside
-      the instance's network namespace. Commands
-      that act on the whole instance (stop, restart, update, `--all`) are
-      refused: every Sandbox workspace shares the instance.
+      the instance's network namespace. Commands that act on the whole
+      instance (stop, restart, update, `--all`) are refused so a workspace
+      does not stop or reconfigure the instance by mistake: every Sandbox
+      workspace shares it. This is a guard against mistakes, not a security
+      boundary: `run` executes any argv as the same instance user, and the
+      controller user is in the instance group.
 
   run --unit NAME --timeout SECONDS --cwd DIR [--path DIR]... [--env K=V]... -- <argv...>
       Run argv as a transient systemd service: instance user, the instance's
@@ -36,6 +39,9 @@ import sys
 CONFIG = Path("/etc/sandbox-rexenv/helper.json")
 UNIT_RE = re.compile(r"sandbox-rexenv-run-[a-z0-9][a-z0-9-]{0,62}")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
+# Instance-wide rex commands the `rex` verb refuses. Advisory only: it stops a
+# workspace from acting on the shared instance by mistake, but `run` can start
+# the same rex binary as the same user, so it does not isolate anything.
 REFUSED_REX = (
     ("stop",), ("restart",), ("start",), ("update",), ("mcp",), ("uninstall",),
     ("config", "set"), ("db", "versions"), ("php", "install"), ("php", "uninstall"),
@@ -92,6 +98,7 @@ def _inside(path: str, roots) -> str:
 def rex_argv(config: dict, argv: list[str], timeout: int = 300) -> list[str]:
     if not argv or any(not isinstance(item, str) or "\x00" in item for item in argv):
         raise HelperError("rex needs arguments")
+    # Mistake guard, not a boundary (see REFUSED_REX).
     words = tuple(item for item in argv if not item.startswith("-"))
     for refused in REFUSED_REX:
         if words[:len(refused)] == refused:
@@ -167,6 +174,8 @@ def run_argv(config: dict, parsed: dict) -> list[str]:
         f"--property=BindReadOnlyPaths={config['resolv_conf']}:/etc/resolv.conf",
         f"--property=RuntimeMaxSec={parsed['timeout']}",
         "--property=UMask=0002", "--property=PrivateTmp=yes",
+        # Project PHP runs here: setuid binaries must not raise its privileges.
+        "--property=NoNewPrivileges=yes",
         "--property=KillMode=control-group",
         f"--working-directory={cwd}",
         f"--setenv=HOME={home}", f"--setenv=USER={config['user']}",

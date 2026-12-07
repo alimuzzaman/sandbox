@@ -2039,6 +2039,9 @@ def lifecycle_evidence(workspace_projection=None):
             target = reservation.get("target")
             if not isinstance(target, str) or not target:
                 raise ValueError("unknown reservation target")
+            # Admission writes the target as the controller spelled it; compare
+            # canonical forms so a symlinked SANDBOX_HOME still matches.
+            target = str(Path(target).resolve(strict=False))
             for child in children:
                 canonical = str(child.resolve(strict=False))
                 if canonical == target or canonical.startswith(target + "-workspace-"):
@@ -3068,6 +3071,7 @@ def reclaim_run():
                         target = reservation.get("target")
                         if not isinstance(target, str) or not target:
                             raise ValueError("unknown reservation target")
+                        target = str(Path(target).resolve(strict=False))
                         busy = busy or canonical == target or canonical.startswith(target + "-workspace-")
                 except Exception:
                     busy = True

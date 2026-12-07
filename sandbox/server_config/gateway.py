@@ -254,7 +254,7 @@ class LocalDockerServerConfigGateway:
                         native_ok = False
                     else:
                         native_ok = True
-                    subprocess.run(["docker", "rm", "-f", cid], capture_output=True)
+                    subprocess.run(["docker", "rm", "-f", "-v", cid], capture_output=True)
                     self._validation_container_id = None
                 else:
                     native_ok = False
@@ -298,7 +298,7 @@ class LocalDockerServerConfigGateway:
         """Ensure disposable validation container is removed."""
         if self._validation_container_id:
             subprocess.run(
-                ["docker", "rm", "-f", self._validation_container_id],
+                ["docker", "rm", "-f", "-v", self._validation_container_id],
                 capture_output=True,
             )
             self._validation_container_id = None

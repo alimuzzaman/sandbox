@@ -96,13 +96,14 @@ was repeated for this audit.
 | 3 No-effect refusal recovery | Shipped in xspeed-dev-setup `origin/main` | `8b6755b`, `28f2cec`, `58e0c99`, `3e8ffd4` (not a Sandbox repo change) |
 | 4 One repair deadline | Shipped in xspeed-dev-setup `origin/main` | `8b6755b`, `a14e9ff` (retain refusal receipts within one repair deadline) |
 | 5 Panel overhead | Shipped, on xspeed-dev | `ce93e3054` (re-landed form of local `ba40a57`); no runtime speed claim recorded |
-| 6 Two dev instances | Still open | No commit resolves the conditional legacy-root lookup or adds the identity projection; ambiguity handling unproved |
-| 7 Lifetime inventory | Fix shipped, cause confirmation open | `c15fad532` (observe retained jobs), `edf741a1e` (lifetime rows); no saved current-host diagnostic proves the original symptom gone |
+| 6 Two dev instances | Pair gone; identity projection gap open (code fix needed) | The `t3-e279acb0-...-master`/`-master-2` pair is in neither inventory; `sb instances --json` still has no `root`, `status` or workspace field. See "Items 6 and 7 checks" below |
+| 7 Lifetime inventory | Closed | Live `/api/hosting` on xspeed-dev shows `partial_reasons: []`; cause was the server panel fetching a lifetime listing for its own alias, fixed by `335fcd0be` and `00b2c0209` (both on xspeed-dev). See "Items 6 and 7 checks" below |
 
 Checklist items still open after this audit:
 
 - Browser inspection of the web workflows and responsive layout: no recorded evidence.
-- Items 6 and 7 from current evidence: item 6 open, item 7 needs a bounded current diagnostic.
+- Items 6 and 7 from current evidence: item 7 closed; item 6 needs the inventory
+  identity fix described below (the original pair no longer exists).
 - Final assembled review, merged/deployed SHA record and runtime verification:
   code is merged and xspeed-dev runs `f6a32f31e`, but no acceptance record
   exists for sharing, revoke/recovery, inbox access or the repair budget.
@@ -115,3 +116,81 @@ Related finding from the same day: expired stack `gs`
 treated as unknown. `sandbox/hosting/destroy.py` now accepts exit 4 only when
 `systemctl show` confirms `not-found`/`inactive`; the host needs
 `sb remote service migrate` before its reaper uses the fix.
+
+### Items 6 and 7 checks (2026-12-07)
+
+Read-only. No state on xspeed-dev was changed, nothing was migrated, and no
+secrets or raw registry files were read. Only projected fields are recorded.
+
+**Item 7: closed.**
+
+- Controller: `sb host stack list --remote xspeed-dev --json` returned `ok: true`,
+  `remote: xspeed-dev`, no `remote_error`, 25 stacks, 4 targets, 0 invalid,
+  0 unclassified (3.5 s).
+- Server: `sandbox-web.service` is active (`sb web --host tailscale --port 8780`,
+  started 2026-12-07 07:04 UTC). Two `GET /api/hosting` reads a few seconds apart
+  returned `ok: true`, `partial_reasons: []`, sources `controller` and
+  `this-server`, 3 targets, 18 stacks and 24 lifetime rows. Every lifetime row is
+  classified `recorded` (22 from `this-server`, 2 from `controller`).
+- Cause of the 2026-11-12 `lifetime_unavailable:xspeed-dev`: the server panel
+  treated controller records copied to the server as a remote to list and ran
+  `sb host stack list --remote xspeed-dev` on the server itself. The server has no
+  registered remotes (`sb remote list` there is empty), and it is the host that
+  alias names. `335fcd0be` (2026-11-13) stopped fetching unregistered aliases
+  whose targets have an exact server record. `00b2c0209` (2026-11-16) added
+  `remotes.discard(server_remote)` in `sandbox/commands/ui_dash.py`, so the
+  server never lists itself. Both are ancestors of the installed source revision
+  `f6a32f31e`. Tests: `tests/test_web_hosting_api.py`
+  (`test_owner_mirrors_do_not_fetch_an_unregistered_controller_alias` and the
+  two tests after it).
+- Remaining low-severity behaviour, not a blocker: in
+  `sandbox/hosting/panel_lifetime.py`, `stack_list_fetcher` returns `None`
+  while an accepted durable listing job is still running. `LifetimeCache._run`
+  stores that as a successful fetch, and `snapshot` turns it into
+  `lifetime_unavailable:<remote>` until the job finishes. A controller panel
+  whose remote answers with an accepted job shows "unavailable" instead of
+  "not loaded yet" for one or more refreshes. Not seen today, because the
+  listing answered synchronously.
+
+**Item 6: original pair gone; identity projection still needs a code fix.**
+
+- The pair cannot be checked any more. Local `sb instances --json` has 63 rows
+  and none starts with `t3-` or contains `e279acb0`. On xspeed-dev it has 3 rows
+  (`runner-workspace-1f0da81`, `runner-workspace-df63e3c`,
+  `wt-f1-workspace-37a8eec1`), all with no registry owner (`label` and `project`
+  are `—`). `sb workspace list --remote xspeed-dev --json` (scoped to this repo's
+  project identity) has 1 workspace, `hotfix-proof`, and neither workspace suffix
+  `bab72981e71deb` nor `b37f4006682f79` appears.
+- Local registry integrity, counted through `sandbox_core.registry_all()` with
+  no paths printed: 66 entries, 0 duplicate instance names, 0 non-canonical roots,
+  0 keys that differ from `<root>::<label>`, 0 roots with more than one default.
+  38 entries name a root that no longer exists on disk; 9 have no
+  `instance_incarnation_id` (legacy records, refused for covered creation with
+  `instance_identity_legacy`).
+- Lookup code today: `ensure_instance` reads `pconf["root"]` (from
+  `find_project_root`, `expanduser().resolve()`) and calls
+  `registry_get(root, label=label)` (`sandbox/core/_instances.py:1621`).
+  `registry_get` (`sandbox_core.py:924`) matches canonical root plus exact label.
+  No legacy-root fallback lookup exists in the current source. The remaining
+  conditional ambiguity is `registry_find_instance` (`sandbox_core.py:966`),
+  which returns the first entry with a given instance name. It is wrong only
+  if two entries share a name; `_derive_instance_name` prevents that for new
+  records and there are 0 today.
+- Identity projection gap (confirmed in source and output):
+  `collect_instance_rows` (`sandbox/core/_dash.py:62`) emits `name`, `running`,
+  ports, URLs, `domain`, `server`, `mcp_server`, `project` (root basename only),
+  `label` and `focus`. It has no `root`, no registry `status`, no
+  `is_default`, no incarnation and no workspace identity. `cmd_instances`
+  calls it with `probe_runtime=False` (`sandbox/commands/instances_cmd.py:1305`,
+  from `0d7f40535`), so `running` is always `false` in `sb instances` output and
+  the table shows every instance as stopped. The remote allowlist in
+  `list_remote_instances` (`sandbox/core/_remote.py:2072`) accepts `status`,
+  which the local command never emits.
+- Proposed fix (not made here): in `collect_instance_rows` add `root`
+  (canonical owner root, or `null`), `status` (registry status, or `null` for a
+  block with no owner), `is_default` and `registered: true|false`. Emit
+  `running: null` when the runtime was not probed. Add the new keys to the
+  `public_fields` allowlist in `_remote.py`. Make `registry_find_instance`
+  return no owner (or raise) when more than one entry matches, instead of the
+  first match. Test: two roots with the same basename and label produce two rows
+  with distinct `root`, and a duplicated instance name gives no owner.

@@ -661,6 +661,15 @@ class ComposeAdapter:
             max(self.timeout, descriptor["instanceLifecycle"]["stopGraceSeconds"] + 10)
             if op == "suspend" else self.timeout
         )
+        if op == "destroy":
+            # Spec 021 keeps project volumes on destroy, so ``down`` never
+            # gets ``-v``.  Anonymous volumes have no name to keep and leak
+            # once their container is gone; ``rm -v`` removes only those.
+            # Best effort: ``down`` below stays the authoritative teardown.
+            self.dependencies.process.run(
+                ["docker", "compose", *project_args, "rm", "--stop", "--force", "-v"],
+                cwd=descriptor["root"], timeout=operation_timeout,
+            )
         result = self.dependencies.process.run(
             ["docker", "compose", *project_args, *commands[op]], cwd=descriptor["root"],
             timeout=self._operation_timeout(request) if op == "exec" else operation_timeout,

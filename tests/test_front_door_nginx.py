@@ -323,7 +323,7 @@ res = {{
     'own': find_conflicts(['x.a.example'], own_pairs),
     'wildcard': len(find_conflicts(['*.a.example'], own_pairs)),
     'parent_wildcard': len(find_conflicts(['x.a.example'], [('/etc/nginx/conf.d/sandbox-coverage-a.example.conf', '*.example')])),
-    'regex': len(find_conflicts(['x.a.example'], [('/etc/nginx/conf.d/sandbox-coverage-a.example.conf', r'~^.*\.a\.example$')])),
+    'regex': len(find_conflicts(['x.a.example'], [('/etc/nginx/conf.d/sandbox-coverage-a.example.conf', r'~^.*\\.a\\.example$')])),
 }}
 print(json.dumps(res))
 """

@@ -761,6 +761,7 @@ resources:
     mode: keep_set          # absent or legacy: the routine above, unchanged
     idle_window: 24h        # default 24h
     build_cache_cap: 10GB   # default 10GB
+    reap_dirty_deploy_src_after: 7d  # default off; minimum 24h
     dedicated: true         # the host runs Sandbox plus the co-tenants below
     cotenants:              # required for the dedicated-host rule
       - name: miu
@@ -811,6 +812,23 @@ as unknown ownership. Any other invalid value refuses the run
   (not ignored) file `uncommitted`, anything that cannot be read
   `unverifiable`. Git runs only for planned candidates, with repository
   hooks and fsmonitor disabled.
+- **Idle dirty `deploy-src` checkouts (opt-in)**: remote jobs leave scratch
+  output in their checkouts (`check-logs/`, archives, `deps/`, regenerated
+  `vendor/composer/autoload_*.php`), which makes them `uncommitted` and kept
+  forever. `reap_dirty_deploy_src_after` lets such a checkout go. It is off
+  unless set, and a value under `24h` or one that is not a duration refuses
+  the run. It applies only to an `uncommitted` checkout that is a direct
+  child of `deploy-src` (not `deploy-src/hosts`, not a symlink), and only
+  when its newest file time (`.git` ignored) is readable, not in the future,
+  and older than both `idle_window` and `reap_dirty_deploy_src_after`.
+  `uncommitted` already means `HEAD` is the materialized commit, with no
+  stash and no local commit in the `HEAD` reflog. `unpushed` and
+  `unverifiable` checkouts are always kept, and every other keep reason
+  (pins, active jobs, containers, processes, leases, hosted sites) still
+  applies. The rule is checked when the plan is made and again just before
+  removal, so a commit, a stash, unreadable Git state or a recent file
+  change in between keeps the checkout. The uncommitted files are deleted
+  with it.
 - **Finished-job workspaces (FR-012)**: a workspace whose every job finished
   longer ago than the finished-job threshold is retired with its own stack
   even if its directory was modified within the idle window; uncommitted,

@@ -206,19 +206,60 @@ class KeepSetRun:
         return not self.missing
 
 
-def _git_keep(env: HostEnv, cache: dict, deadline: float) -> Callable[[Any, bool], str | None]:
+def dirty_deploy_src_reapable(env: HostEnv, policy: kp.HostCleanupPolicy | None,
+                              path: str) -> bool:
+    """Whether the host's opt-in lets an ``uncommitted`` checkout at ``path`` go.
+
+    Off unless ``reap_dirty_deploy_src_after`` is set. Only for a checkout
+    that is a direct, non-symlink child of ``deploy-src`` (never ``hosts``),
+    whose activity time (``.git`` ignored) is readable, not in the future,
+    and older than both the idle window and the opt-in age. The caller must
+    already have read the git state as ``uncommitted``, which means ``HEAD``
+    is the materialized commit with no stash and no local commits;
+    ``unpushed`` and ``unverifiable`` are never relaxed.
+    """
+    after = policy.reap_dirty_deploy_src_after_seconds if policy is not None else None
+    if not after or not path:
+        return False
+    try:
+        root = os.path.realpath(env.sandbox_home / "deploy-src")
+        if os.path.islink(path):
+            return False
+        canonical = os.path.realpath(path)
+        lexical_parent = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    except (OSError, ValueError):
+        return False
+    name = os.path.basename(canonical)
+    if (os.path.dirname(canonical) != root or lexical_parent != root
+            or not name or name == tier_policy.HOSTS_ENTRY):
+        return False
+    stamp = ev.activity_mtime(canonical)
+    now = env.wall()
+    if stamp is None or stamp > now:
+        return False
+    return now - stamp >= max(policy.idle_window_seconds, after)
+
+
+def _git_keep(env: HostEnv, cache: dict, deadline: float,
+              policy: kp.HostCleanupPolicy | None = None) -> Callable[[Any, bool], str | None]:
     def check(entry, _finished: bool) -> str | None:
         # FR-002/FR-012: uncommitted (tracked or untracked), unpushed or
         # unverifiable work keeps a checkout, a finished job's workspace too;
         # FR-012 only lets that workspace's recent mtime and its own stack's
-        # containers stop protecting it.
+        # containers stop protecting it. The host's opt-in
+        # ``reap_dirty_deploy_src_after`` relaxes ``uncommitted`` alone, for
+        # long-idle deploy-src checkouts (dirty_deploy_src_reapable).
         path = str(getattr(entry, "path", "") or "")
         if path not in cache:
             if env.monotonic() >= deadline:
                 return "unverifiable"
             cache[path] = ev.git_state(path, env.run)
         state, _detail = cache[path]
-        return None if state == "clean" else state
+        if state == "clean":
+            return None
+        if state == "uncommitted" and dirty_deploy_src_reapable(env, policy, path):
+            return None
+        return state
     return check
 
 
@@ -314,7 +355,7 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
                     activity[str(entry.get("name"))] = quiet
         return tier_policy.KeepSetContext(
             window_seconds=policy.idle_window_seconds, kept_names=names,
-            check=_git_keep(env, git_cache, git_deadline), activity_mtimes=activity,
+            check=_git_keep(env, git_cache, git_deadline, policy), activity_mtimes=activity,
         )
 
     try:
@@ -527,7 +568,11 @@ def probe_revalidator(env: HostEnv, *, deadline: float,
         if item.get("kind") == "worktree":
             if Path(locator).exists():
                 git, _detail = ev.git_state(locator, env.run)
-                if git != "clean":
+                # Same opt-in as planning, re-read now: a new commit, stash,
+                # unreadable state or recent touch keeps the checkout.
+                if git != "clean" and not (
+                        git == "uncommitted"
+                        and dirty_deploy_src_reapable(env, policy, locator)):
                     return git
             stack = ev.workspace_stack(env.run, Path(locator).name)
             bound = ev.container_details(env.run, _bound_ids(item)) if stack is not None else None

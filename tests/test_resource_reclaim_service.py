@@ -717,7 +717,8 @@ class ProbeCase(unittest.TestCase):
 
 class TestGeneratedJobEvidence(unittest.TestCase):
     def setUp(self):
-        self.home = Path(tempfile.mkdtemp())
+        # The probe reports canonical paths (macOS: /var -> /private/var).
+        self.home = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         (self.home / "runtime").mkdir()
         (self.home / "deploy-src").mkdir()
@@ -863,6 +864,25 @@ class TestGeneratedJobEvidence(unittest.TestCase):
         ledger.parent.mkdir()
         ledger.write_text(json.dumps([{"target": str(self.home / "deploy-src" / "project"),
                                        "expires_at": time.time() + 3600}]))
+        self.assertEqual(self.reclaim()["reason"], "job_active_since_plan")
+        self.assertTrue(self.path.exists())
+
+    def test_reservation_through_a_symlinked_home_still_protects(self):
+        # Admission records the target as the controller spelled it; a home
+        # reached through a symlink must still match the canonical checkout.
+        links = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, links, ignore_errors=True)
+        alias = links / "home-link"
+        alias.symlink_to(self.home, target_is_directory=True)
+        ledger = self.home / "runtime" / "storage" / "reservations.json"
+        ledger.parent.mkdir()
+        ledger.write_text(json.dumps([{"target": str(alias / "deploy-src" / "project"),
+                                       "expires_at": time.time() + 3600}]))
+        old = time.time() - 30 * DAY
+        os.utime(self.path, (old, old))
+        entry = next(row for row in self.observe_block()["entries"]
+                     if row["path"] == str(self.path))
+        self.assertTrue(entry["active_job"])
         self.assertEqual(self.reclaim()["reason"], "job_active_since_plan")
         self.assertTrue(self.path.exists())
 

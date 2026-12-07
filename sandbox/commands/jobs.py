@@ -274,7 +274,7 @@ def _docker_job_running(instance: str, jid: str, pid_file: Path) -> bool | None:
 def _remove_docker_job_container(instance: str, jid: str) -> None:
     try:
         subprocess.run(
-            ["docker", "rm", "-f", _job_name(instance, jid)],
+            ["docker", "rm", "-f", "-v", _job_name(instance, jid)],
             check=False, capture_output=True, text=True, timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
@@ -519,7 +519,7 @@ container_absent() {
 }
 cleanup_and_record() {
   terminal_code=$1
-  docker rm -f -- "$container_name" >/dev/null 2>&1 || :
+  docker rm -f -v -- "$container_name" >/dev/null 2>&1 || :
   if ! container_absent; then return 1; fi
   printf '%s' "$terminal_code" > "$status_file" || return 1
   rm -f -- "$temporary_handle"

@@ -26,6 +26,7 @@ from sandbox.resources.host_guard import try_reclaim_guard
 from sandbox.resources.models import StorageTarget
 from sandbox.resources.plans import PlanStore
 from sandbox.resources.reclaim_service import ReclaimService
+from sandbox.resources import workspace_teardown
 from sandbox.resources.remote import LocalProbeAdapter
 
 DAY = 86400
@@ -36,6 +37,12 @@ FAKE_DOCKER = """#!/bin/sh
 echo "$@" >> "$(dirname "$0")/docker.log"
 exit 0
 """
+
+
+def read_mount_points():
+    # Shipped into the probe in place of the real reader on hosts without
+    # /proc (macOS), where the real one fails closed with mount_table_unreadable.
+    return ["/"]
 
 
 class SeededHost:
@@ -86,6 +93,11 @@ class RunCase(unittest.TestCase):
         })
         path_patch.start()
         self.addCleanup(path_patch.stop)
+        if not os.path.exists("/proc/self/mountinfo"):
+            mounts_patch = patch.object(workspace_teardown, "read_mount_points",
+                                        read_mount_points)
+            mounts_patch.start()
+            self.addCleanup(mounts_patch.stop)
         self.store = RoutineStore(self.runtime / "resources" / "cleanup-routine")
         self.store.write_config({
             "schema": 1, "enabled": True, "cadence": "daily",

@@ -32,6 +32,8 @@ from ..workspace_teardown import owns_compose_project
 
 DEFAULT_IDLE_WINDOW_SECONDS = 24 * 3600
 DEFAULT_BUILD_CACHE_CAP = 10 * 10**9
+# Shortest idle age the dirty deploy-src opt-in accepts.
+MIN_REAP_DIRTY_DEPLOY_SRC_SECONDS = 24 * 3600
 LEGACY_GLOB_REPORT_RUNS = 7
 # Login sessions, agents and editors keep sockets and state under these.
 SESSION_TMP_PREFIXES = (".", "tmux-", "ssh-", "systemd-", "snap-", "pyright", "vscode",
@@ -145,6 +147,9 @@ class HostCleanupPolicy:
     cotenants: tuple[CoTenant, ...] = ()
     declarations_available: bool = False
     errors: tuple[str, ...] = ()
+    # Opt-in, off by default: a deploy-src checkout whose only change is
+    # uncommitted files may go once idle this long (see routine._git_keep).
+    reap_dirty_deploy_src_after_seconds: int | None = None
 
     @property
     def keep_set(self) -> bool:
@@ -184,6 +189,7 @@ class HostCleanupPolicy:
             "dedicated": self.dedicated,
             "declarations_available": self.declarations_available,
             "cotenants": [item.name for item in self.cotenants],
+            "reap_dirty_deploy_src_after_seconds": self.reap_dirty_deploy_src_after_seconds,
             "errors": list(self.errors),
         }
 
@@ -252,6 +258,15 @@ def parse_policy(host_config: Mapping[str, Any] | None) -> HostCleanupPolicy:
             cap = parse_size(raw.get("build_cache_cap"))
         except KeepSetPolicyError:
             errors.append("cleanup_policy.build_cache_cap must be a size like 10GB")
+    reap_dirty: int | None = None
+    if raw.get("reap_dirty_deploy_src_after") is not None:
+        try:
+            reap_dirty = parse_duration(raw.get("reap_dirty_deploy_src_after"))
+        except ReclaimPolicyError:
+            reap_dirty = None
+        if reap_dirty is None or reap_dirty < MIN_REAP_DIRTY_DEPLOY_SRC_SECONDS:
+            errors.append("cleanup_policy.reap_dirty_deploy_src_after must be a duration >= 24h, like 7d")
+            reap_dirty = None
     dedicated = raw.get("dedicated", False)
     if not isinstance(dedicated, bool):
         errors.append("cleanup_policy.dedicated must be true or false")
@@ -264,6 +279,7 @@ def parse_policy(host_config: Mapping[str, Any] | None) -> HostCleanupPolicy:
         # rule everywhere; they never invalidate the rest of the policy.
         declarations_available=bool(dedicated and readable),
         errors=tuple(errors),
+        reap_dirty_deploy_src_after_seconds=reap_dirty,
     )
 
 

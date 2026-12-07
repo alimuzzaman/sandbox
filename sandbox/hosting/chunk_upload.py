@@ -264,7 +264,11 @@ def chunk_runtime(status):
                 try:peer,_addr=listener.accept()
                 except socket.timeout:continue
                 except OSError:break
-                if not slots.acquire(blocking=False):peer.close();continue
+                # The controller connects for the next chunk as soon as it
+                # reads chunk-verified, often before the previous receiver's
+                # EOF has freed its slot. Wait for that handoff; refuse only
+                # when the bounded wait expires (genuine overload).
+                if not wait_for_slot(slots,stopping,min(timeout,30)):peer.close();continue
                 threading.Thread(target=serve_bounded,args=(peer,),daemon=True).start()
         threading.Thread(target=accept,daemon=True).start()
         emit({'schema':1,'state':'chunk-session','manifest_id':mid,'token':nonce,'streams':streams,'inventory':inventory})
@@ -349,12 +353,29 @@ def chunk_runtime(status):
         os.close(fence)
 
 
-def cleanup_chunk_plans(root, *, keep_receipt=None, keep_manifest=None, evict_other=False, finish_manifest=None):
+def wait_for_slot(slots, stopping, seconds):
+    """Wait up to `seconds` for a receiver slot; False once stopping or expired."""
+    import time
+    deadline=time.monotonic()+seconds
+    while not stopping.is_set():
+        left=deadline-time.monotonic()
+        if left<=0:return False
+        if slots.acquire(timeout=min(.1,left)):return True
+    return False
+
+
+def cleanup_chunk_plans(root, *, keep_receipt=None, keep_manifest=None, evict_other=False, finish_manifest=None, release=None):
     """Caller holds EX worker fence and proved no quarantine (success excepted).
 
     Scan at most the legacy 32 plans, 24578 entries each. New sessions permit
     four plans; idle retention is at most 2 GiB. Before unrelated admission all
     foreign idle plans are removed, regardless of TTL. Never called unfenced.
+
+    A removed plan's manifest is the only attribution of its project's
+    reservation, so it is deleted last: chunk data first, then
+    release(project), then the manifest. A crash or a failed release leaves a
+    manifest-only plan that the next sweep attributes and releases again.
+    Without `release`, attributed plans keep that manifest for the next sweep.
     """
     import hashlib
     import json
@@ -401,7 +422,16 @@ def cleanup_chunk_plans(root, *, keep_receipt=None, keep_manifest=None, evict_ot
         remove=(retained+metadata>2*1024**3 or name==finish_manifest or newest<time.time()-86400 or
                 (evict_other and foreign) or count>=4)
         if remove:
-            for entry in entries:os.unlink(root+'/'+name+'/'+entry)
+            attributed=project is not None and name!=finish_manifest
+            for entry in entries:
+                if not (attributed and entry=='manifest.json'):os.unlink(root+'/'+name+'/'+entry)
+            if attributed:
+                fd=os.open(root+'/'+name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                try:os.fsync(fd)
+                finally:os.close(fd)
+                if release is None:continue
+                release(project)
+                os.unlink(root+'/'+name+'/manifest.json')
             os.rmdir(root+'/'+name)
             if project is not None:removed_projects.add(project)
         else:
@@ -423,7 +453,7 @@ def cleanup_chunk_plans(root, *, keep_receipt=None, keep_manifest=None, evict_ot
 
 
 CLEANUP_PROGRAM=inspect.getsource(cleanup_chunk_plans)
-RUNTIME_PROGRAM=CLEANUP_PROGRAM+inspect.getsource(chunk_runtime)+"""
+RUNTIME_PROGRAM=CLEANUP_PROGRAM+inspect.getsource(wait_for_slot)+inspect.getsource(chunk_runtime)+"""
 status={'phase':'worker_start','values':{},'effects':{'cache':'unknown','load':'unknown','reservation':'unknown'}}
 try:
  chunk_runtime(status)

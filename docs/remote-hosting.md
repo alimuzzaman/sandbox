@@ -4323,7 +4323,7 @@ Those images still travel inside a transferred full bundle and may be re-importe
 `transferred_bytes` and `transferred_bundles` expose the transport cost.
 
 Legacy workers can leave private `.upload-*.tar` files after a hard kill;
-those names still require operator reconciliation. Protocol25 v2 pushes use
+those names still require operator reconciliation. Protocol 31 v2 pushes use
 independent 8 MiB chunks instead of a single contiguous prefix. Re-run the same
 sealed-receipt push: verified chunks can be present in any order, corrupt chunks
 are invalidated individually and only missing chunks are sent. The full bundle
@@ -4342,13 +4342,17 @@ One exclusive worker flock spans coordinator and receivers: same-UID private
 Unix IPC duplicates its open file description via SCM_RIGHTS. Closing/killing
 the coordinator leaves receivers holding the same fence. Receivers do not
 release reservations or unlock that description. Duplicate chunk writers refuse
-under per-chunk locks; finalization waits for every receiver to settle. The
+under per-chunk locks; finalization waits for every receiver to settle. A new
+receiver waits up to 30 seconds for a stream slot while the previous one
+finishes; only an expired wait refuses it. The
 outer target-engine lease, storage reservation, mode 0400 fence and durable
 quarantine remain. Unknown loads require operator reconciliation, never a force
 retry. Successful load removes its chunks. Idle failed retention is at most
 2 GiB/four plans; unrelated chunks and orphan image reservations are reclaimed
 before any later v1/v2 storage admission, under the exclusive fence with no
-quarantine or active worker. Stale >24h plans also expire there. The full 3x
+quarantine or active worker. A reclaimed plan keeps its manifest until its
+project's reservation is released, so an interrupted reclaim is finished by the
+next one. Stale >24h plans also expire there. The full 3x
 budget remains conservative on retries.
 
 The fixed workers use Linux Unix sockets and SCM_RIGHTS; an unavailable or old

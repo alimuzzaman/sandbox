@@ -89,18 +89,38 @@ class GatedAndSiblingSeamTests(unittest.TestCase):
     def test_public_dispatch_flag_is_explicitly_disabled(self):
         self.assertIs(BROKER_PUBLIC_DISPATCH_ENABLED, False)
 
+    def test_installation_binding_port_resolves_with_stack1_landed(self):
+        port = load_installation_binding_port()
+        self.assertTrue(callable(port.read_installation_binding))
+        self.assertTrue(callable(port.validate_current))
+
     def test_sibling_stack_ports_fail_closed_when_absent(self):
-        for loader, expected_code in (
-            (load_installation_binding_port, "credential_installation_adapter_unavailable"),
-            (load_held_writer_port, "credential_held_writer_adapter_unavailable"),
-            (load_owner_peer_admission_port, "owner_peer_admission_unavailable"),
-            (load_owner_target_port, "credential_owner_target_adapter_unavailable"),
-            (load_owner_endpoint_port, "credential_owner_endpoint_adapter_unavailable"),
-        ):
-            with self.subTest(loader=loader.__name__):
-                with self.assertRaises(SiblingPortUnavailableError) as caught:
-                    loader()
-                self.assertEqual(caught.exception.code, expected_code)
+        import sys
+        from unittest import mock
+
+        blocked = {
+            "sandbox.installation.binding": None,
+            "sandbox.hosting.canonical_held_writer": None,
+            "sandbox.hosting.baselines.held_writer": None,
+            "sandbox.hosting.owner_job_admission": None,
+            "sandbox.hosting.owner_peers": None,
+            "sandbox.hosting.owner_targets": None,
+            "sandbox.hosting.endpoints.local": None,
+            "sandbox.hosting.endpoints.authority": None,
+            "sandbox.hosting.endpoints.repository": None,
+        }
+        with mock.patch.dict(sys.modules, blocked):
+            for loader, expected_code in (
+                (load_installation_binding_port, "credential_installation_adapter_unavailable"),
+                (load_held_writer_port, "credential_held_writer_adapter_unavailable"),
+                (load_owner_peer_admission_port, "owner_peer_admission_unavailable"),
+                (load_owner_target_port, "credential_owner_target_adapter_unavailable"),
+                (load_owner_endpoint_port, "credential_owner_endpoint_adapter_unavailable"),
+            ):
+                with self.subTest(loader=loader.__name__):
+                    with self.assertRaises(SiblingPortUnavailableError) as caught:
+                        loader()
+                    self.assertEqual(caught.exception.code, expected_code)
 
     def test_owner_authentication_fails_closed_without_sibling_stack_and_delegates_policy(self):
         with self.assertRaises(AuthenticationError) as absent:

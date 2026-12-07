@@ -510,13 +510,15 @@ _SUDO = 'if [ "$(id -u)" = 0 ]; then SUDO=; else SUDO="sudo -n"; fi; '
 
 
 def _ssh(entry: dict, command: str, *, timeout: int = 60, input_data=None):
-    from sandbox.core import _remote
-    return _remote.ssh_run(entry, command, timeout=timeout, input_data=input_data)
+    from sandbox.hosting.endpoints import runtime
+    return runtime.run(entry, command, timeout=timeout, input_data=input_data)
 
 
 def _diagnostic(entry: dict, result, limit: int = 800) -> str:
     from sandbox.core import _remote
-    return _remote._safe_remote_diagnostic(result, entry, limit=limit)
+    from sandbox.hosting.endpoints.models import OwnerLocal
+    return _remote._safe_remote_diagnostic(
+        result, None if isinstance(entry, OwnerLocal) else entry, limit=limit)
 
 
 def _python_program(entry: dict, program: str, payload: dict, *, timeout: int = 90) -> dict:
@@ -1103,7 +1105,8 @@ def configure_control_route(entry: dict, hostname: str, port: int) -> dict:
     name = f"mcp-{hostname}"
     facts = preflight(entry, declared=[hostname], own_file=route_file(name))
     feature = features(facts)
-    ipv6 = bool(entry.get("origin_ipv6"))
+    from sandbox.hosting.endpoints.runtime import policy
+    ipv6 = bool(policy(entry).get("origin_ipv6"))
     proxied = _record_proxied(hostname)
     if proxied:
         from sandbox.core import _cloudflare as cloudflare

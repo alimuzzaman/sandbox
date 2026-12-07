@@ -20,6 +20,7 @@ MIN_OUTPUT_WAIT_SECONDS = 0
 MAX_OUTPUT_WAIT_SECONDS = 20
 _JOB_ID = re.compile(r"^(?:[a-f0-9]{16}|[a-f0-9]{32})$")
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _ARTIFACT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
@@ -34,6 +35,13 @@ def _safe_text(value: object, label: str, *, allow_empty: bool = False) -> str:
 def _safe_name(value: object, label: str) -> str:
     if not isinstance(value, str) or not _SAFE_NAME.fullmatch(value):
         raise ValueError(f"{label} is invalid")
+    return value
+
+
+def validate_request_id(value: object) -> str:
+    """Replay identity shared with hosted admission; never used as a path."""
+    if type(value) is not str or _REQUEST_ID.fullmatch(value) is None:
+        raise ValueError('request id is invalid')
     return value
 
 
@@ -507,7 +515,7 @@ class JobSubmission:
         object.__setattr__(self, "deadline_seconds", _positive_seconds(
             self.deadline_seconds, "execution timeout"))
         if self.request_id is not None:
-            _safe_name(self.request_id, "request id")
+            validate_request_id(self.request_id)
         for job_id in (self.parent_job_id, self.retry_of_job_id):
             if job_id is not None:
                 validate_job_id(job_id)

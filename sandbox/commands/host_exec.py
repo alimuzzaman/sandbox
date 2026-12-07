@@ -108,6 +108,8 @@ def _prepare(args) -> tuple[ExecRequest, dict, str]:
                           timeout_seconds=timeout, capture=bool(getattr(args, "json", False)))
     from sandbox.commands.hosting import _compose_prefix
     validated = hosting.validate_manifest(target.project_dir, target.environment)
+    # Legacy Compose/SSH exec has no baseline gate journal or cessation proof.
+    hosting.require_site_baseline_runtime(validated)
     try:
         home = remote.resolve_sandbox_home(entry)
     except (RuntimeError, subprocess.SubprocessError, OSError) as exc:

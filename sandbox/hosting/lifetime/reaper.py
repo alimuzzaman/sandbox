@@ -88,6 +88,9 @@ def _candidates(store: hs.Store, now: int, front_doors=FRONT_DOORS) -> tuple[lis
         row = {"compose_project": key, "reason": verdict.reason, "state": record.state,
                "slug": record.stack.slug if record.stack else None,
                "owner": record.owner.label, "expires_at": record.expires_at}
+        if "baseline_binding" in record.extra:
+            skipped.append({**row, "status": "skipped", "reason": "baseline_lifecycle_unavailable"})
+            continue
         if record.front_door not in front_doors:
             skipped.append({**row, "status": "skipped", "reason": "front_door_capability_unavailable"})
             continue
@@ -301,6 +304,10 @@ def _prune(store: hs.Store, manifest: Manifest, now: int, keys: list[str], run_i
 
 def _teardown(home: Path, record: hs.TargetRecord, store: hs.Store, manifest: Manifest,
               runner: Runner) -> dict:
+    # A legacy deletion path cannot substitute for the original live gate
+    # actor, tracked cessation and canonical writer admission. No bypass flag.
+    if "baseline_binding" in record.extra:
+        raise RuntimeError("baseline_lifecycle_unavailable")
     from sandbox.hosting import destroy
     from sandbox.hosting.front_door import nginx as nginx_edge
     name = record.compose_project
@@ -379,6 +386,10 @@ def reap(home: Path, *, now: int | None = None, run_id: str | None = None, trigg
             records, _invalid = store.load()
             record = records.get(key)
             verdict = hs.eligibility(record, now) if record is not None else None
+            if record is not None and "baseline_binding" in record.extra:
+                result["outcomes"].append({"compose_project": key, "status": "skipped",
+                                           "reason": "baseline_lifecycle_unavailable"})
+                continue
             if record is None or not verdict.eligible or record.front_door not in front_doors:
                 result["outcomes"].append({"compose_project": key, "status": "skipped",
                                            "reason": "changed_since_plan"})

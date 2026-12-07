@@ -805,6 +805,9 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
     else:
         slug = stack_template.validate_slug(template, args.name)
     environment = _select_environment(template, getattr(args, "environment", None))
+    if "site_baseline" in ((template.raw.get("environments") or {}).get(environment) or {}):
+        # Baseline runtime is not installed: refuse before any lifetime claim.
+        hosting.require_site_baseline_runtime({"site_baseline": True})
     pins = stack_registry.parse_pins(getattr(args, "port", None), template.ports)
     project = stack_template.render_project(template, slug, ref)
     compose_project = hosting.compose_project_name({"project": project, "environment": environment})

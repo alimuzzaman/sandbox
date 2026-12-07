@@ -679,6 +679,19 @@ def validate_declared_ports(value: object, *, stack: bool) -> dict[str, int]:
     return dict(sorted(ports.items()))
 
 
+def require_site_baseline_runtime(validated: dict) -> None:
+    """Keep partial baseline source inert until the complete runtime is installed.
+
+    Parsing a declaration or obtaining an owner-context frame is not proof of
+    the gate, driver, admission and writer integrations required for apply.
+    There is deliberately no config/environment override for this refusal.
+    """
+    if "site_baseline" in validated:
+        raise HostingRefusal(
+            "site_baseline_unsupported",
+            "hosted site baseline execution is not available in this revision")
+
+
 def validate_manifest(project_dir: str | Path, environment: str | None = None, *,
                       git_root_observer=None) -> dict:
     root, manifest = load_manifest(project_dir)
@@ -947,6 +960,25 @@ def validate_loaded(root: Path, manifest: dict, environment: str | None = None, 
         "build": build,
         "build_timeout_seconds": build_timeout_seconds,
     }
+    site_baseline = None
+    if "site_baseline" in env:
+        from sandbox.hosting.baselines.models import BaselineError, Capability
+        try:
+            baseline = Capability.parse(env["site_baseline"])
+            site_baseline = baseline.as_mapping()
+        except BaselineError as exc:
+            raise HostingRefusal("site_baseline_invalid", str(exc)) from None
+        services = {compose["service"], *background_services, *init_services}
+        if (baseline.wordpress_service != compose["service"]
+                or baseline.database_service not in background_services
+                or services != set(baseline.writers) | {baseline.database_service}
+                or not set(init_services) <= set(baseline.writers) - {
+                    baseline.wordpress_service, baseline.database_service}):
+            raise HostingRefusal("site_baseline_unsupported",
+                                 "baseline services must match the fixed WordPress/database/writer topology")
+        if login_declaration:
+            raise HostingRefusal("site_baseline_unsupported",
+                                 "site baselines do not support generic login-service state")
     if login_declaration:
         # A background service gets start, health, and teardown from the
         # existing delivery path, with nothing special-cased for it.
@@ -960,6 +992,7 @@ def validate_loaded(root: Path, manifest: dict, environment: str | None = None, 
             "compose": normalized_compose, "healthcheck": healthcheck, "routes": routes,
             "deploy": deploy, "cloudflare": cf, "secrets": secrets,
             "autologin": _autologin(env), "login_service": login_declaration,
+            **({"site_baseline": site_baseline} if site_baseline is not None else {}),
             "basic_auth": basic_auth,
             "stack": ({key: value for key, value in stack.items() if key != "source_root"}
                       if stack is not None else None),

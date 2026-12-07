@@ -17,6 +17,7 @@ import sandbox.core._hosting as hosting
 from sandbox.core._hosting import HostingRefusal
 from sandbox.hosting import stack_registry, stack_template
 from sandbox.hosting.names import TARGET_PART_RE
+from sandbox.hosting.endpoints.models import OwnerLocal
 
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 
@@ -46,6 +47,137 @@ class ResolvedTarget:
     @property
     def state_key(self) -> str:
         return f"{self.remote}/{self.project}/{self.environment}"
+
+
+@dataclass(frozen=True)
+class ResolvedLocalTarget:
+    owner: OwnerLocal
+    project: str
+    environment: str
+    project_dir: str
+    slug: str
+    incarnation: str
+    last_apply_job_id: str | None = None
+    kind: Literal["stack"] = "stack"
+
+    @property
+    def remote(self) -> None:
+        return None
+
+    @property
+    def label(self) -> str:
+        return f"{self.project}/{self.environment}"
+
+    @property
+    def state_key(self) -> str:
+        from sandbox.hosting.endpoints.repository import owner_state_key
+        return owner_state_key(self.project, self.environment)
+
+
+def resolve_local(owner: OwnerLocal, *, name: str | None,
+                  environment: str | None = None) -> ResolvedLocalTarget:
+    """Resolve only a recorded owner stack; no caller manifest or path override."""
+    return _resolve_local(owner, name=name, environment=environment, creation=False)
+
+
+def resolve_local_apply(owner: OwnerLocal, *, name: str | None,
+                        environment: str | None = None) -> ResolvedLocalTarget:
+    """Admit only the original recorded durable child, including first apply.
+
+    Unlike ordinary recorded selection this can precede a deployed host record.
+    Genuine job/process/source evidence and the parent's exact request/job
+    binding replace that one requirement, never a public bypass flag.
+    """
+    return _resolve_local(owner, name=name, environment=environment, creation=True)
+
+
+def _resolve_local(owner: OwnerLocal, *, name: str | None,
+                   environment: str | None, creation: bool) -> ResolvedLocalTarget:
+    import os
+    import stat
+    from sandbox.hosting.endpoints.local import require_current
+    from sandbox.hosting.endpoints.repository import owner_record
+
+    require_current(owner)
+    if not isinstance(name, str) or not _SLUG_RE.fullmatch(name):
+        raise TargetRefusal(TARGET_INVALID, "--here target selection requires a recorded --name")
+    path = stack_registry.registry_path()
+    try:
+        details = path.lstat()
+    except OSError:
+        raise TargetRefusal(TARGET_UNKNOWN, "owner stack registry is unavailable") from None
+    if (not stat.S_ISREG(details.st_mode) or details.st_uid != os.geteuid()
+            or stat.S_IMODE(details.st_mode) != 0o600 or details.st_nlink != 1):
+        raise TargetRefusal(TARGET_INVALID, "owner stack registry is unsafe")
+    registry = stack_registry.Registry(stack_registry.read(), path)
+    record = registry.get_for_endpoint(owner, name)
+    if record is None:
+        raise TargetRefusal(TARGET_UNKNOWN, "no stack with this name belongs to the owner endpoint")
+    if not isinstance(record.get("copy_id"), str) or not re.fullmatch(r"[0-9a-f]{8}", record["copy_id"]):
+        raise TargetRefusal(TARGET_INVALID, "owner stack copy identity is unavailable")
+    project, env = parse_target(f"{record.get('project')}/{record.get('environment')}")
+    if environment is not None and environment != env:
+        raise TargetRefusal(TARGET_INVALID, "environment does not match the recorded owner stack")
+    incarnation = record.get("incarnation")
+    if not isinstance(incarnation, str) or not re.fullmatch(r"i-[0-9a-f]{32}", incarnation):
+        raise TargetRefusal(TARGET_INVALID, "owner stack incarnation is unavailable")
+    if (record.get("owner_authority_digest") != owner.authority_digest
+            or record.get("owner_revision") != owner.revision):
+        raise TargetRefusal(TARGET_INVALID, "owner stack policy or installed revision changed")
+    if not creation:
+        host = owner_record(owner, project, env)
+        if host.get("incarnation") != incarnation:
+            raise TargetRefusal(TARGET_INVALID, "owner stack and host incarnation disagree")
+    directory = stack_registry.stack_dir(name)
+    expected = directory / stack_template.MANIFEST_NAME
+    manifest = Path(record.get("manifest") or expected)
+    if manifest != expected:
+        raise TargetRefusal(TARGET_INVALID, "owner manifest must remain in its recorded stack directory")
+    for item in (stack_registry.stacks_dir(), directory, manifest):
+        try:
+            observed = item.lstat()
+        except OSError:
+            raise TargetRefusal(TARGET_UNKNOWN, "recorded owner manifest is unavailable") from None
+        if (stat.S_ISLNK(observed.st_mode) or observed.st_uid != owner.uid
+                or stat.S_IMODE(observed.st_mode) & 0o022):
+            raise TargetRefusal(TARGET_INVALID, "recorded owner manifest path is unsafe")
+        if item != manifest and not stat.S_ISDIR(observed.st_mode):
+            raise TargetRefusal(TARGET_INVALID, "recorded owner stack directory is invalid")
+        if item == manifest and (not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1):
+            raise TargetRefusal(TARGET_INVALID, "recorded owner manifest must be a private regular file")
+    if manifest != expected or not manifest.is_file():
+        raise TargetRefusal(TARGET_INVALID, "owner manifest must remain in its recorded stack directory")
+    validated = hosting.validate_manifest(directory, env)
+    if validated.get("project") != project:
+        raise TargetRefusal(TARGET_INVALID, "recorded owner manifest project changed")
+    if creation:
+        from sandbox.delivery.admission import validate_durable_context
+        import time
+        context = validate_durable_context(validated["project_root"])
+        # job-start may launch its child just before the parent persists job_id.
+        # Wait only for that bounded record publication; never submit or infer it.
+        deadline = time.monotonic() + 5
+        while True:
+            current = stack_registry.Registry(stack_registry.read(), path).get_for_endpoint(owner, name)
+            last = (current or {}).get("last_apply") or {}
+            if (not current or current.get("incarnation") != incarnation
+                    or current.get("copy_id") != record.get("copy_id")
+                    or current.get("manifest") != str(manifest)
+                    or current.get("owner_authority_digest") != owner.authority_digest
+                    or current.get("owner_revision") != owner.revision
+                    or last.get("request_id") != context["request_id"]
+                    or last.get("commit") != context["source_commit"]):
+                raise TargetRefusal(TARGET_INVALID, "durable child does not own the recorded stack request")
+            if last.get("job_id") is not None:
+                if last["job_id"] != context["job_id"]:
+                    raise TargetRefusal(TARGET_INVALID, "durable child job binding changed")
+                record = current
+                break
+            if time.monotonic() >= deadline:
+                raise TargetRefusal(TARGET_BUSY, "parent job binding is not yet authoritative")
+            time.sleep(0.05)
+    return ResolvedLocalTarget(owner, project, env, str(directory), name, incarnation,
+                               (record.get("last_apply") or {}).get("job_id") or None)
 
 
 def parse_target(value: object) -> tuple[str, str]:

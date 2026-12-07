@@ -36,13 +36,17 @@ from .. import reclaim as tier_policy
 from ..reclaim_service import EvidenceLost
 from . import evidence as ev
 from . import policy as kp
-from .apply import Revalidator, apply_items, manifest_append
+from .apply import DEPLOY_SRC_KINDS, Revalidator, apply_items, manifest_append
 
 PREVIEW_DIR = "previews"
 # A keep-set plan is executable only through this module (ReclaimService.plan).
 EXECUTION_PURPOSE = "keep_set"
 # Bound on one ``sudo -n`` /proc scan made while revalidating one item.
 REVALIDATION_SCAN_SECONDS = 30.0
+# How long one /proc scan may be reused across consecutive /tmp items,
+# admission locks and expired plans (real monotonic seconds). Each removal
+# still checks the item's own inode, ownership, idleness and lock.
+BUSY_SNAPSHOT_SECONDS = 2.0
 PREVIEW_TTL_SECONDS = 24 * 3600
 _MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 _PLAN_ID = __import__("re").compile(r"^[A-Za-z0-9_-]{8,128}$")
@@ -343,11 +347,14 @@ def plan_keepset(service, policy: kp.HostCleanupPolicy, env: HostEnv, *,
 # revalidation of probe candidates (checkouts, workspace volumes, runtime)
 # --------------------------------------------------------------------------
 
-def _safety_check(env: HostEnv) -> Callable[[], str | None]:
+def _safety_check(env: HostEnv, *, engine: bool = True) -> Callable[[], str | None]:
+    """Shared safety sources; ``engine=False`` skips the container engine
+    call for kinds whose evidence is local files only (``apply.LOCAL_KINDS``)."""
     def check() -> str | None:
-        code, _out, _err = env.run(["docker", "version", "--format", "{{.Server.Version}}"], 30)
-        if code != 0:
-            return "container_engine"
+        if engine:
+            code, _out, _err = env.run(["docker", "version", "--format", "{{.Server.Version}}"], 30)
+            if code != 0:
+                return "container_engine"
         if not ev.hosted_registry_readable(env.sandbox_home):
             return "hosted_site_registry"
         if not ev.lease_records_readable(env.sandbox_home):
@@ -778,18 +785,26 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
         busy_paths=lambda: _fresh_busy(env, deadline),
         safety=_safety_check(env), uid=env.uid, tmp_root=env.tmp_root,
         sandbox_home=env.sandbox_home, image_refs=image_refs,
+        local_safety=_safety_check(env, engine=False), busy_ttl=BUSY_SNAPSHOT_SECONDS,
     )
 
     def revalidator(item: kp.KeepSetItem) -> str | None:
         return (host_filter(item) if host_filter is not None else None) or fresh(item)
 
-    with try_reclaim_guard(runtime=runtime or env.runtime) as acquired:
-        if not acquired:
-            out["stopped"] = "host_reclaim_busy"
-            return out
-        out["host"] = apply_items(host_items, run_id=run_id, manifest=manifest,
-                                  revalidate=revalidator, run=env.run, policy=result.policy,
-                                  deadline=deadline, trigger=trigger, sandbox_home=env.sandbox_home)
+    guard_runtime = runtime or env.runtime
+
+    def item_guard(item: kp.KeepSetItem):
+        # Only deploy-src items take the reclaim guard, one item at a time.
+        # Holding it for the whole pass locked every checkout publication
+        # (``sb job-start --remote``) out for as long as the pass ran.
+        if item.kind not in DEPLOY_SRC_KINDS:
+            return None
+        return try_reclaim_guard(runtime=guard_runtime)
+
+    out["host"] = apply_items(host_items, run_id=run_id, manifest=manifest,
+                              revalidate=revalidator, run=env.run, policy=result.policy,
+                              deadline=deadline, trigger=trigger, sandbox_home=env.sandbox_home,
+                              item_guard=item_guard)
     out["stopped"] = out["host"].get("stopped")
     return out
 

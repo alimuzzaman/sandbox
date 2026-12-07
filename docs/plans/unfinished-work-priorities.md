@@ -78,3 +78,40 @@ Evidence:
 CFE delivery, runtime secret uptake and original-operation recovery remain with
 their existing owners. Miu baseline/reset and other larger features are separate,
 not silently added to these seven stack items.
+
+## Status Audit (2026-12-07)
+
+Read-only check of this plan against `origin/latest` = `51934b64d` (also `HEAD`
+of the auditing worktree). The text above is kept as the 2026-11-12 record.
+"Shipped" means the commit is on `origin/latest` and `origin/main`. "On
+xspeed-dev" means the commit is an ancestor of the source revision that host's
+control runtime reports (`f6a32f31e`, `sb remote service status`, runtime
+revision `mismatch` but protocol `compatible`). No browser or runtime acceptance
+was repeated for this audit.
+
+| Item | State on 2026-12-07 | Evidence |
+| --- | --- | --- |
+| 1 Share this stack / live links | Shipped, on xspeed-dev | `82e35c730` (integration), `99ad65c9a` (server-recorded stacks), spec 081 short links in `CLAUDE.md` gotcha 36 |
+| 2 Full stack-page access | Shipped, on xspeed-dev | `82e35c730` (`src/web/src/ui/stack-signin.ts`), `de987c8af`, `87f02756e`; `panel_release_missing` guidance added to `src/web/src/api.ts` and rebuilt into `config/sandbox-web.js` on 2026-12-07 |
+| 3 No-effect refusal recovery | Shipped in xspeed-dev-setup `origin/main` | `8b6755b`, `28f2cec`, `58e0c99`, `3e8ffd4` (not a Sandbox repo change) |
+| 4 One repair deadline | Shipped in xspeed-dev-setup `origin/main` | `8b6755b`, `a14e9ff` (retain refusal receipts within one repair deadline) |
+| 5 Panel overhead | Shipped, on xspeed-dev | `ce93e3054` (re-landed form of local `ba40a57`); no runtime speed claim recorded |
+| 6 Two dev instances | Still open | No commit resolves the conditional legacy-root lookup or adds the identity projection; ambiguity handling unproved |
+| 7 Lifetime inventory | Fix shipped, cause confirmation open | `c15fad532` (observe retained jobs), `edf741a1e` (lifetime rows); no saved current-host diagnostic proves the original symptom gone |
+
+Checklist items still open after this audit:
+
+- Browser inspection of the web workflows and responsive layout: no recorded evidence.
+- Items 6 and 7 from current evidence: item 6 open, item 7 needs a bounded current diagnostic.
+- Final assembled review, merged/deployed SHA record and runtime verification:
+  code is merged and xspeed-dev runs `f6a32f31e`, but no acceptance record
+  exists for sharing, revoke/recovery, inbox access or the repair budget.
+
+Related finding from the same day: expired stack `gs`
+(`sandbox-host-xspeed-hub-gs-sandbox`) failed reap on xspeed-dev with
+`route removal failed (exit 72)`. That host has no `caddy` unit
+(`LoadState=not-found`), and systemd 255 returns exit 4 from
+`systemctl is-active` for a missing unit, which the Caddy route cleanup
+treated as unknown. `sandbox/hosting/destroy.py` now accepts exit 4 only when
+`systemctl show` confirms `not-found`/`inactive`; the host needs
+`sb remote service migrate` before its reaper uses the fix.

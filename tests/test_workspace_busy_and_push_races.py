@@ -525,5 +525,83 @@ class TransportWorkspaceBusyTests(unittest.TestCase):
         self.assertLess(self.calls, 50)
 
 
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class BusyRetryTimeoutTests(unittest.TestCase):
+    """A capped busy retry never hides the busy cause behind an SSH timeout."""
+
+    GUARD = _busy_stdout("checkout_guard_held", "job-holder-7")
+
+    def run_with(self, outcomes, *, budget=30.0):
+        """Drive the real _run: each outcome is (seconds, result-or-exception)."""
+        clock = _Clock()
+        self.timeouts = []
+        steps = iter(outcomes)
+
+        def ssh_run(_remote, _command, *, timeout):
+            self.timeouts.append(timeout)
+            seconds, outcome = next(steps)
+            clock.now += seconds
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        transport = RemoteJobTransport(
+            deploy=lambda *a, **k: {}, remote_lookup=lambda name: {},
+            ssh_run=ssh_run, remote_sb_path=lambda record: "/fixed/sb")
+        transport.workspace_busy_wait_seconds = budget
+        with patch.object(remote_jobs.time, "monotonic", clock), \
+                patch.object(remote_jobs.time, "sleep", clock.sleep), \
+                patch.object(remote_jobs.random, "uniform", lambda _a, b: b):
+            with self.assertRaises(RemoteJobTransportError) as raised:
+                transport._prepare_workspace_waiting({}, "/srv/deploy/src", "shared")
+        return raised.exception
+
+    def test_default_minimum_retry_window_is_at_least_ten_seconds(self):
+        transport = RemoteJobTransport(
+            deploy=lambda *a, **k: {}, remote_lookup=lambda name: {},
+            ssh_run=lambda *a, **k: _done(), remote_sb_path=lambda record: "/fixed/sb")
+        self.assertGreaterEqual(transport._busy_min_retry_seconds, 10.0)
+
+    def test_no_retry_starts_with_less_than_the_minimum_window_left(self):
+        # The first attempt leaves 9 seconds: a retry would get a sub-viable
+        # SSH timeout, so the busy refusal is returned at once instead.
+        error = self.run_with([(21.0, _done(self.GUARD, code=1))])
+        self.assertIsInstance(error, RemoteJobWorkspaceBusy)
+        self.assertEqual(error.busy_cause, "checkout_guard_held")
+        self.assertEqual(error.holder_job_id, "job-holder-7")
+        self.assertEqual(self.timeouts, [120])
+
+    def test_retry_timeout_reports_the_busy_refusal_it_was_retrying(self):
+        expired = remote_jobs.subprocess.TimeoutExpired(cmd="ssh box", timeout=10)
+        error = self.run_with([(15.0, _done(self.GUARD, code=1)), (10.0, expired)])
+        self.assertIsInstance(error, RemoteJobWorkspaceBusy)
+        self.assertEqual(error.busy_cause, "checkout_guard_held")
+        self.assertEqual(error.holder_job_id, "job-holder-7")
+        payload = error.to_payload(remote="box", operation="exec")
+        self.assertEqual(payload["code"], "workspace_busy")
+        self.assertEqual(payload["detail"]["busy_cause"], "checkout_guard_held")
+        self.assertIsInstance(error.__cause__, remote_jobs.RemoteSshTimeout)
+        self.assertEqual(len(self.timeouts), 2)
+        self.assertGreaterEqual(self.timeouts[1], 10)
+
+    def test_first_attempt_timeout_is_still_an_ssh_timeout(self):
+        expired = remote_jobs.subprocess.TimeoutExpired(cmd="ssh box", timeout=120)
+        error = self.run_with([(120.0, expired)])
+        self.assertNotIsInstance(error, RemoteJobWorkspaceBusy)
+        self.assertEqual(error.code, "remote_ssh_timeout")
+        self.assertEqual(self.timeouts, [120])
+
+
 if __name__ == "__main__":
     unittest.main()

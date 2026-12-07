@@ -1242,8 +1242,10 @@ class RemoteJobTransport:
     workspace_busy_wait_seconds: float = 30.0
     _busy_initial_delay = 0.5
     _busy_max_delay = 5.0
-    # A retry is never started with less than this much budget left.
-    _busy_min_retry_seconds = 1.0
+    # A retry is never started with less than this much budget left. A loaded
+    # host can take more than a second per SSH round trip, so a shorter retry
+    # only times out and hides the busy cause behind remote_ssh_timeout.
+    _busy_min_retry_seconds = 10.0
 
     def _prepare_workspace_waiting(self, remote: dict, source_path: str, label: str, *,
                                    source_proof=None, request_id=None, project_identity=None) -> str:
@@ -1251,10 +1253,13 @@ class RemoteJobTransport:
         deadline = time.monotonic() + budget
         delay = self._busy_initial_delay
         # The first attempt keeps its normal SSH timeout; every retry must fit
-        # inside the remaining budget, so it is skipped below one second, and
-        # each of its steps (refresh, ownership repair, refresh) takes its SSH
-        # timeout from what is left of this one deadline.
+        # inside the remaining budget, so it is skipped when less than
+        # _busy_min_retry_seconds is left, and each of its steps (refresh,
+        # ownership repair, refresh) takes its SSH timeout from what is left of
+        # this one deadline. A retry that times out reports the busy refusal
+        # it was retrying, not the timeout its capped budget caused.
         retry_deadline = None
+        last_busy = None
         while True:
             try:
                 return self._prepare_workspace(
@@ -1262,8 +1267,9 @@ class RemoteJobTransport:
                     request_id=request_id, project_identity=project_identity,
                     deadline_monotonic=retry_deadline)
             except RemoteJobWorkspaceBusy as busy:
+                last_busy = busy
                 remaining = deadline - time.monotonic()
-                if not busy.transient or remaining <= self._busy_min_retry_seconds:
+                if not busy.transient or remaining < self._busy_min_retry_seconds:
                     raise
                 pause = min(remaining - self._busy_min_retry_seconds,
                             delay * random.uniform(0.5, 1.0))
@@ -1273,6 +1279,10 @@ class RemoteJobTransport:
                 if remaining < self._busy_min_retry_seconds:
                     raise
                 retry_deadline = deadline
+            except RemoteJobTransportError as error:
+                if last_busy is None or error.code != RemoteSshTimeout.code:
+                    raise
+                raise last_busy from error
 
     def _prepare_workspace(self, remote: dict, source_path: str, label: str, *,
                            source_proof=None, request_id=None, project_identity=None,

@@ -15,6 +15,7 @@ partial outcome; it is never recorded as a removal failure.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager, ExitStack
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -42,6 +43,12 @@ ORPHAN_PARENTS = {
     "orphan_follow_work": ("runtime", "hosting", "follow", "work"),
     "expired_plan": ("runtime", "resource-plans"),
 }
+# Kinds whose evidence is local files only: no container engine check, and a
+# process-table snapshot younger than ``busy_ttl`` may be reused across them.
+LOCAL_KINDS = frozenset({"tmp", "admission_lock", "expired_plan"})
+# Kinds under ``deploy-src`` that ``apply_items`` removes under a brief,
+# per-item ``item_guard`` (the host reclaim guard), never one held all run.
+DEPLOY_SRC_KINDS = frozenset({"hosted_source", "admission_lock"})
 
 
 def _now_iso() -> str:
@@ -68,7 +75,14 @@ class Revalidator:
     ``busy_paths`` and ``image_refs`` raise :class:`EvidenceLost` (or return
     an incomplete answer) instead of reusing an older snapshot, and
     ``safety`` names engine, hosted-site or lease evidence that became
-    unreadable.
+    unreadable. Each kind reads only the sources it needs.
+
+    Two bounded exceptions for :data:`LOCAL_KINDS` (``/tmp`` items, admission
+    locks, expired plans), which have no container evidence: they call
+    ``local_safety`` (when given) instead of ``safety``, so no engine call
+    runs per file, and with ``busy_ttl > 0`` they reuse a ``busy_paths``
+    snapshot taken less than ``busy_ttl`` seconds of ``clock`` ago. The
+    default ``busy_ttl`` of 0 reads the process table for every item.
     """
 
     def __init__(self, *, policy: HostCleanupPolicy, run: ev.Runner, now: Callable[[], float],
@@ -77,7 +91,10 @@ class Revalidator:
                  safety: Callable[[], str | None],
                  uid: int | None = None, tmp_root: str = "/tmp",
                  sandbox_home: Path | None = None,
-                 image_refs: Callable[[], tuple[frozenset, bool]] | None = None) -> None:
+                 image_refs: Callable[[], tuple[frozenset, bool]] | None = None,
+                 local_safety: Callable[[], str | None] | None = None,
+                 busy_ttl: float = 0.0,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.policy = policy
         self.run = run
         self.now = now
@@ -90,9 +107,28 @@ class Revalidator:
         self.image_refs = image_refs or (
             (lambda: ev.hosted_image_refs(self.sandbox_home)) if self.sandbox_home is not None
             else (lambda: (frozenset(), True)))
+        self.local_safety = local_safety
+        self.busy_ttl = max(float(busy_ttl), 0.0)
+        self.clock = clock
+        self._busy_snapshot: tuple[float, frozenset] | None = None
+
+    def _busy(self, item: KeepSetItem) -> frozenset:
+        """Process paths: fresh, or a snapshot younger than ``busy_ttl`` for a local kind."""
+        if item.kind in LOCAL_KINDS and self.busy_ttl > 0 and self._busy_snapshot is not None:
+            taken, busy = self._busy_snapshot
+            age = self.clock() - taken
+            if 0 <= age < self.busy_ttl:
+                return busy
+        # The snapshot's age counts from before the scan started.
+        taken = self.clock()
+        busy = self.busy_paths()
+        self._busy_snapshot = (taken, busy)
+        return busy
 
     def __call__(self, item: KeepSetItem) -> str | None:
-        lost = self.safety()
+        check = (self.local_safety if item.kind in LOCAL_KINDS and self.local_safety is not None
+                 else self.safety)
+        lost = check()
         if lost:
             raise EvidenceLost(lost)
         pins = self.pins()
@@ -189,7 +225,7 @@ class Revalidator:
             return "cotenant"
         if item.basis == "dedicated_host" and not self.policy.dedicated_ownership:
             return "unknown_ownership"
-        if str(path) in self.busy_paths():
+        if str(path) in self._busy(item):
             return "in_use"
         if not state["walk_complete"]:
             return "activity_unknown"
@@ -263,7 +299,7 @@ class Revalidator:
                      else ev.orphan_follow_work_state(self.sandbox_home, path, deadline=deadline))
         if state is None:
             return "already_absent"
-        pins, busy, now = self.pins(), self.busy_paths(), self.now()
+        pins, busy, now = self.pins(), self._busy(item), self.now()
         if item.kind == "admission_lock":
             keep = admission_lock_keep(state, self.policy, now=now, pins=pins, in_use=busy, uid=self.uid)
         elif item.kind == "expired_plan":
@@ -776,8 +812,15 @@ def _remove(item: KeepSetItem, *, run: ev.Runner, policy: HostCleanupPolicy,
 def apply_items(items: Iterable[KeepSetItem], *, run_id: str, manifest: Path,
                 revalidate: Callable[[KeepSetItem], str | None], run: ev.Runner,
                 policy: HostCleanupPolicy, deadline: float,
-                trigger: str = "scheduled_routine", sandbox_home: Path | None = None) -> dict:
-    """Revalidate and remove each item; never raises for one item's failure."""
+                trigger: str = "scheduled_routine", sandbox_home: Path | None = None,
+                item_guard: Callable[[KeepSetItem], AbstractContextManager[bool]] | None = None
+                ) -> dict:
+    """Revalidate and remove each item; never raises for one item's failure.
+
+    ``item_guard``, when given, is entered around one item's revalidation
+    and removal (``None`` for kinds it does not cover); an item whose guard
+    is not acquired is skipped as ``host_reclaim_busy`` and the pass goes on.
+    """
     outcomes: list[dict] = []
     stopped = None
     budget_exhausted = False
@@ -798,57 +841,68 @@ def apply_items(items: Iterable[KeepSetItem], *, run_id: str, manifest: Path,
         if time.monotonic() >= deadline:
             budget_exhausted = True
             break
-        try:
-            reason = revalidate(item)
-        except EvidenceLost as exc:
-            stopped = str(exc) or "safety_evidence"
-            reason = "stopped_" + stopped[:48]
-            manifest_append(manifest, {**record, "phase": "outcome", "status": "skipped",
-                                       "reason": reason, "bytes": 0, "verified_absent": False})
-            outcomes.append({"identity": item.identity, "status": "skipped", "reason": reason,
-                             "bytes": 0})
-            continue
-        if reason:
-            status = "already_absent" if reason == "already_absent" else "skipped"
-            manifest_append(manifest, {**record, "phase": "outcome", "status": status,
-                                       "reason": reason, "bytes": None,
-                                       "verified_absent": status == "already_absent"})
-            outcomes.append({"identity": item.identity, "status": status, "reason": reason,
-                             "bytes": 0})
-            continue
-        manifest_append(manifest, {**record, "phase": "intent", "bytes": item.bytes,
-                                   "size_state": item.size_state, "category": item.category,
-                                   "reason": item.reason, "owner_basis": item.basis,
-                                   "trigger": trigger})
-        try:
-            status, why = _remove(item, run=run, policy=policy, sandbox_home=sandbox_home,
-                                  recheck=revalidate)
-        except EvidenceLost as exc:
-            # Evidence lost under the source lock: record the item as kept
-            # (or as what the interrupted removal left) and stop; later items
-            # are kept as stopped_<evidence>, never removal failures.
-            stopped = str(exc) or "safety_evidence"
-            status = getattr(exc, "status", "skipped")
-            why = getattr(exc, "reason", "stopped_" + stopped[:48])
+        with ExitStack() as hold:
+            guard = item_guard(item) if item_guard is not None else None
+            if guard is not None and not hold.enter_context(guard):
+                # Someone holds the reclaim guard (a checkout publication):
+                # keep this item and go on with the rest of the pass.
+                manifest_append(manifest, {**record, "phase": "outcome", "status": "skipped",
+                                           "reason": "host_reclaim_busy", "bytes": None,
+                                           "verified_absent": False})
+                outcomes.append({"identity": item.identity, "status": "skipped",
+                                 "reason": "host_reclaim_busy", "bytes": 0})
+                continue
+            try:
+                reason = revalidate(item)
+            except EvidenceLost as exc:
+                stopped = str(exc) or "safety_evidence"
+                reason = "stopped_" + stopped[:48]
+                manifest_append(manifest, {**record, "phase": "outcome", "status": "skipped",
+                                           "reason": reason, "bytes": 0, "verified_absent": False})
+                outcomes.append({"identity": item.identity, "status": "skipped", "reason": reason,
+                                 "bytes": 0})
+                continue
+            if reason:
+                status = "already_absent" if reason == "already_absent" else "skipped"
+                manifest_append(manifest, {**record, "phase": "outcome", "status": status,
+                                           "reason": reason, "bytes": None,
+                                           "verified_absent": status == "already_absent"})
+                outcomes.append({"identity": item.identity, "status": status, "reason": reason,
+                                 "bytes": 0})
+                continue
+            manifest_append(manifest, {**record, "phase": "intent", "bytes": item.bytes,
+                                       "size_state": item.size_state, "category": item.category,
+                                       "reason": item.reason, "owner_basis": item.basis,
+                                       "trigger": trigger})
+            try:
+                status, why = _remove(item, run=run, policy=policy, sandbox_home=sandbox_home,
+                                      recheck=revalidate)
+            except EvidenceLost as exc:
+                # Evidence lost under the source lock: record the item as kept
+                # (or as what the interrupted removal left) and stop; later items
+                # are kept as stopped_<evidence>, never removal failures.
+                stopped = str(exc) or "safety_evidence"
+                status = getattr(exc, "status", "skipped")
+                why = getattr(exc, "reason", "stopped_" + stopped[:48])
+                removed_bytes = item.bytes if status == "removed" and isinstance(item.bytes, int) else 0
+                manifest_append(manifest, {**record, "phase": "outcome", "status": status,
+                                           "reason": why, "bytes": removed_bytes,
+                                           "size_state": item.size_state,
+                                           "verified_absent": status == "removed",
+                                           "at": _now_iso()})
+                outcomes.append({"identity": item.identity, "status": status, "reason": why,
+                                 "bytes": removed_bytes, "size_state": item.size_state})
+                continue
             removed_bytes = item.bytes if status == "removed" and isinstance(item.bytes, int) else 0
-            manifest_append(manifest, {**record, "phase": "outcome", "status": status,
-                                       "reason": why, "bytes": removed_bytes,
+            manifest_append(manifest, {**record, "phase": "outcome", "status": status, "reason": why,
+                                       "bytes": removed_bytes if status == "removed" else 0,
                                        "size_state": item.size_state,
-                                       "verified_absent": status == "removed",
+                                       "verified_absent": status in {"removed", "already_absent"},
                                        "at": _now_iso()})
             outcomes.append({"identity": item.identity, "status": status, "reason": why,
                              "bytes": removed_bytes, "size_state": item.size_state})
-            continue
-        removed_bytes = item.bytes if status == "removed" and isinstance(item.bytes, int) else 0
-        manifest_append(manifest, {**record, "phase": "outcome", "status": status, "reason": why,
-                                   "bytes": removed_bytes if status == "removed" else 0,
-                                   "size_state": item.size_state,
-                                   "verified_absent": status in {"removed", "already_absent"},
-                                   "at": _now_iso()})
-        outcomes.append({"identity": item.identity, "status": status, "reason": why,
-                         "bytes": removed_bytes, "size_state": item.size_state})
     return {"outcomes": outcomes, "stopped": stopped, "budget_exhausted": budget_exhausted}
 
 
-__all__ = ["APPLY_KINDS", "ORPHAN_PARENTS", "EvidenceLost", "Revalidator", "apply_items", "manifest_append",
+__all__ = ["APPLY_KINDS", "DEPLOY_SRC_KINDS", "LOCAL_KINDS", "ORPHAN_PARENTS", "EvidenceLost", "Revalidator", "apply_items", "manifest_append",
            "remove_tree_nofollow"]

@@ -633,6 +633,9 @@ if [ "$state" = 0 ]; then
   echo caddy=reloaded
 elif [ "$state" = 3 ]; then
   echo caddy=inactive
+elif [ "$state" = 4 ] && unit=$(timeout {timeout} systemctl show --property=LoadState --property=ActiveState --value caddy) \\
+    && [ "$(printf '%s' "$unit" | tr '\\n' ':')" = "not-found:inactive" ]; then
+  echo caddy=not_installed
 else
   echo caddy=observe_failed
   exit 72
@@ -649,8 +652,11 @@ def caddy_route_cleanup_command(name: str) -> str:
     reload between another transaction's validation and its reload. The
     reload runs whenever Caddy is active, also when the file is already gone,
     so a retry after an interrupted removal still makes the loaded config
-    match disk. Only ``systemctl is-active`` exit 3 counts as inactive
-    (nothing serves the route); any other failure, a timeout or a missing
+    match disk. ``systemctl is-active`` exit 3 counts as inactive (nothing
+    serves the route). Exit 4 is what systemd 255 returns for a unit that is
+    not installed; it counts as absent only when a separate ``systemctl show``
+    succeeds and reports exactly ``LoadState=not-found`` with
+    ``ActiveState=inactive``. Any other failure, a timeout or a missing
     ``systemctl`` means the state is unknown and the command fails (72).
     """
     route = shlex.quote(_route_file(name, "caddy"))

@@ -57,7 +57,18 @@ const signInGuidance: Record<string, string> = {
   sign_in_upgrade_required: "This stack's sign-in service predates the server's login runtime. Update the server and reapply this stack.",
 };
 
+// A runtime migrate can prune the release an old panel process still runs from;
+// the server then refuses with this exact code and reason (ui_dash.PANEL_RELEASE_MISSING).
+const panelReleaseMissingGuidance =
+  "The panel process is still running a pruned release. Restart the panel service: systemctl --user restart sandbox-web.service";
+
 function signInRefusal(value: unknown): ShareRefused {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)
+      && "ok" in value && value.ok === false
+      && "code" in value && value.code === "sign_in_unavailable"
+      && "reason" in value && value.reason === "panel_release_missing") {
+    return { ok: false, code: "sign_in_unavailable", message: panelReleaseMissingGuidance };
+  }
   if (typeof value !== "object" || value === null || Array.isArray(value)
       || !("ok" in value) || value.ok !== false
       || !("code" in value) || typeof value.code !== "string" || value.code.length > 64

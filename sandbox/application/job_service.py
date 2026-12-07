@@ -894,6 +894,10 @@ class JobService:
                 fields = {"result_json": json.dumps(normalized, sort_keys=True)} if lifecycle in terminal else {}
                 if stale_matrix:
                     fields["termination_reason"] = "matrix_reconciled" if members else "matrix_expired"
+                if stale_matrix or lifecycle in terminal:
+                    # Settle only the membership read above, with every
+                    # descendant terminal, in the transition's transaction: a
+                    # child admitted after that read keeps the parent open.
                     fields["quiescent_matrix_members"] = frozenset(child["job_id"] for child in members)
                     fields["expected_lifecycles"] = frozenset({snapshot["lifecycle"]})
                 snapshot = self.repository.transition(snapshot["job_id"], lifecycle, **fields)
@@ -1109,8 +1113,13 @@ class JobService:
         )}
         # The newest page alone misses old active rows on a busy host, so scan
         # active rows separately and keep the newest page for terminal sync.
+        # Expired matrix parents get their own oldest-first page: more than
+        # ``limit`` newer active rows would otherwise keep them out forever.
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=CI_MAX_AGE_SECONDS)
+                  ).isoformat().replace("+00:00", "Z")
         rows, seen = [], set()
-        for row in (*self.repository.list(limit=limit, active_only=True),
+        for row in (*self.repository.list_expired_matrices(accepted_before=cutoff, limit=limit),
+                    *self.repository.list(limit=limit, active_only=True),
                     *self.repository.list(limit=limit)):
             if row["job_id"] not in seen:
                 seen.add(row["job_id"])

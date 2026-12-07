@@ -1153,6 +1153,26 @@ class JobRepository:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_expired_matrices(self, *, accepted_before: str, limit: int = 50) -> list[dict[str, Any]]:
+        """Return active matrix parents accepted before a cutoff, oldest first.
+
+        Parents that still own an active child are left out, so a busy host
+        with many newer active rows, or old parents still waiting on their
+        children, cannot keep a settleable expired matrix out of the page.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+            raise ValueError("expired matrix limit must be between 1 and 200")
+        rows = self.connection.execute(
+            "SELECT * FROM jobs p WHERE p.kind='matrix' "
+            "AND p.lifecycle IN ('accepted','queued','running','cancelling') "
+            "AND p.accepted_at <= ? AND NOT EXISTS ("
+            "SELECT 1 FROM jobs c WHERE c.parent_job_id=p.job_id "
+            "AND c.lifecycle IN ('accepted','queued','running','cancelling')) "
+            "ORDER BY p.accepted_at ASC, p.job_id ASC LIMIT ?",
+            (str(accepted_before), limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def list_retention_candidates(
         self,
         *,

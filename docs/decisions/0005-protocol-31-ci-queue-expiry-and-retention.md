@@ -1,7 +1,7 @@
 ---
 id: 0005
 title: Protocol 31 expires stale queued CI work and keeps CI job logs three days
-status: proposed
+status: accepted
 updated: 2026-12-07
 paths:
   - sandbox/remote_runtime/protocol.py
@@ -14,6 +14,7 @@ paths:
   - sandbox/commands/ci.py
   - tests/test_job_reconciliation.py
   - tests/test_job_supervisor.py
+  - tests/test_job_queue_fifo.py
   - tests/test_remote_runtime_protocol_shapes.py
 ---
 
@@ -36,7 +37,10 @@ used for every job. Protocol 31 adds:
 3. Stale matrix parents: `reconcile_startup` reconciles an expired `matrix`
    parent through `_get_parent(stale_matrix=True)` once every member is
    terminal; a parent with no members ends `interrupted`
-   (`matrix_expired`). `JobRepository.accept` then refuses new members of a
+   (`matrix_expired`). It reads them from
+   `JobRepository.list_expired_matrices`, oldest first and without parents
+   that still own an active child, so newer active rows cannot keep them off
+   the page. `JobRepository.accept` then refuses new members of a
    parent ended that way, except retries.
 4. `CI_RETENTION_DAYS` (3): `retention_sweep` uses the shorter of this and the
    requested age for CI rows. The admission tick now runs the same bounded
@@ -57,7 +61,9 @@ non-CI jobs.
 - **Chosen:** bump `CONTROL_PROTOCOL_SPOKEN` from 30 to 31 and record the new
   `JobService` / `JobRepository` keys in `control_shapes.json`, because
   `sandbox/application/job_service.py` and `sandbox/jobs/registry.py` are in
-  `SHAPE_SOURCES` and protocol 30 is already in use.
+  `SHAPE_SOURCES` and protocol 30 is already in use. `30 -> 31` is one bump
+  shared with resumable local image upload (decision 0006); both first appear
+  together at `5f3c9a2df`, and no runtime speaks 31 with only one of them.
 - **Rejected:** ending CI jobs on their requested deadline plus the queue grace
   only, because a long requested deadline kept stale CI work queued for days.
 
@@ -66,6 +72,9 @@ non-CI jobs.
 - Expiry never ends a running or launched job; that stays with the owner
   identity checks in `reconcile_startup`.
 - A matrix parent is never made terminal while a member is still active.
+  Every terminal parent transition, from startup expiry or a status read,
+  passes `quiescent_matrix_members` so `JobRepository.transition` rechecks the
+  membership and every descendant in its own transaction.
 - Tests: `tests/test_job_reconciliation.py`, `tests/test_job_supervisor.py`,
   `tests/test_job_queue_fifo.py`, `tests/test_remote_runtime_protocol_shapes.py`.
 
@@ -81,3 +90,6 @@ non-CI jobs.
 
 - 2026-12-07: Proposed. Merged from `fix/ci-job-retention` (`baa6b48e4`), which
   spoke 29 on its own base; renumbered to 31 above protocol 30.
+- 2026-12-07: Accepted. A status read now settles a parent only under the
+  membership guard, and expired matrices get their own oldest-first page;
+  shared 31 bump with 0006 recorded.

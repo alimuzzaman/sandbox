@@ -7,7 +7,7 @@ from unittest.mock import patch
 from sandbox.application.job_service import JobService
 from sandbox.application.context import durable_job_dependencies
 from sandbox.application.target_service import TargetResolutionError
-from sandbox.jobs.models import JobSubmission, SourceIdentity, TargetRequest
+from sandbox.jobs.models import JobSubmission, Lifecycle, SourceIdentity, TargetRequest
 from sandbox.jobs.process import ProcessIdentity
 from sandbox.jobs.registry import JobRepository, JobTransitionConflict
 from sandbox.jobs.storage import JobStorage
@@ -111,6 +111,50 @@ class JobReconciliationTests(unittest.TestCase):
 
         self.assertEqual(self.repository.get(parent["job_id"])["lifecycle"], "queued")
         self.assertEqual(len(self.repository.children(parent["job_id"])), 2)
+
+    def test_a_status_read_never_settles_a_parent_while_a_late_child_runs(self):
+        parent, child = self._matrix(age_seconds=0)
+        self.repository.transition(child["job_id"], "succeeded")
+        transition = self.repository.transition
+        late = []
+
+        def admit_during_settle(job_id, target, **fields):
+            # The parent's settle races a child admitted after its member read.
+            if job_id == parent["job_id"] and Lifecycle(target) is Lifecycle.SUCCEEDED and not late:
+                row, _ = self.repository.accept(JobSubmission(
+                    "ci", self.temp.name, "project", "local", "late-cell", ("/bin/true",),
+                    60, SourceIdentity("source"), parent_job_id=parent["job_id"]))
+                transition(row["job_id"], "running")
+                late.append(row["job_id"])
+            return transition(job_id, target, **fields)
+
+        with patch.object(self.repository, "transition", side_effect=admit_during_settle):
+            self.service.get(parent["job_id"])
+
+        self.assertEqual(len(late), 1)
+        self.assertEqual(self.repository.get(late[0])["lifecycle"], "running")
+        self.assertNotIn(self.repository.get(parent["job_id"])["lifecycle"],
+                         {"succeeded", "failed", "timed_out", "cancelled", "interrupted"})
+        self.repository.transition(late[0], "succeeded")
+        outcome = self.service.get(parent["job_id"])
+        self.assertEqual(outcome["lifecycle"], "succeeded")
+        self.assertEqual(len(outcome["children"]), 2)
+
+    def test_newer_active_rows_never_starve_an_expired_empty_matrix(self):
+        parent, child = self._matrix(age_seconds=7 * 3600)
+        self.repository.connection.execute("DELETE FROM jobs WHERE job_id=?", (child["job_id"],))
+        self.repository.connection.commit()
+        newer = [self._queued(age_seconds=60)["job_id"] for _ in range(205)]
+
+        for _tick in range(2):
+            self.service.reconcile_startup()
+            if self.repository.get(parent["job_id"])["lifecycle"] == "interrupted":
+                break
+
+        outcome = self.repository.get(parent["job_id"])
+        self.assertEqual(outcome["lifecycle"], "interrupted")
+        self.assertEqual(outcome["termination_reason"], "matrix_expired")
+        self.assertEqual({self.repository.get(job_id)["lifecycle"] for job_id in newer}, {"queued"})
 
     def test_ci_queue_expires_in_six_hours_at_reconciliation_and_admission(self):
         for observe in (self.service.reconcile_startup, None):

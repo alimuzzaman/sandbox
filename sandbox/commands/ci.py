@@ -17,6 +17,7 @@ from pathlib import Path
 from sandbox.core import *  # noqa: F401,F403
 
 from sandbox.registry import register
+from sandbox.jobs.models import CI_MAX_AGE_SECONDS
 
 
 # See docs/ci-e2e-runner-spec.md §3 for the full design this module implements.
@@ -959,7 +960,7 @@ def _remote_ci_submissions(target, root: str, wf_path: Path, plan: dict, args) -
         "cancel_grace_seconds": None, "cancel_on_stall": None, "cleanup_policy": None,
     })())
     output_profile = _resolved_output_profile(target, getattr(args, "output_profile", None))
-    timeout = policy.deadline_seconds
+    timeout = min(policy.deadline_seconds, CI_MAX_AGE_SECONDS)
     label_prefix = (getattr(args, "label_prefix", None) or
                     getattr(target, "workspace_label", None) or "ci")
     # Keep enough room for a caller-visible workspace prefix plus the
@@ -1314,7 +1315,7 @@ def cmd_ci(cfg, args) -> None:
     keep_on_fail = bool(getattr(args, "keep_on_fail", False))
     strict_provision = bool(getattr(args, "strict_provision", False))
     label_prefix = getattr(args, "label_prefix", None) or "ci"
-    timeout = int(getattr(args, "timeout", 900) or 900)
+    timeout = min(int(getattr(args, "timeout", 900) or 900), CI_MAX_AGE_SECONDS)
     container_limits = tuple(getattr(args, "container_limits", None) or ())
     try:
         _container_limit_options(container_limits)  # refuse a bad limit before anything runs

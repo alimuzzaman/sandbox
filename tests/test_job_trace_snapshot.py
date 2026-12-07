@@ -126,6 +126,30 @@ class JobTraceSnapshotTests(unittest.TestCase):
             self.assert_known(result, 'succeeded')
         self.assertEqual(self.fingerprints(), before)
 
+    def test_checkpoint_during_base_page_read_fails_closed(self):
+        real_read = _trace_snapshot._read
+        base_inode = self.path.stat().st_ino
+        for index, reader in enumerate((self.trace, lambda: read_delivery_job_evidence(self.path, self.job_id))):
+            self.repository.connection.execute(
+                "UPDATE jobs SET output_completeness=? WHERE job_id=?",
+                ('partial' if index == 0 else 'complete', self.job_id))
+            after_checkpoint = []
+
+            def read(descriptor, length, budget, *, offset=0):
+                data = real_read(descriptor, length, budget, offset=offset)
+                if os.fstat(descriptor).st_ino == base_inode and not after_checkpoint:
+                    self.repository.connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                    after_checkpoint.append(self.fingerprints())
+                return data
+
+            with patch.object(_trace_snapshot, '_read', side_effect=read):
+                result = reader()
+            self.assertEqual((result['state'], result['reason']),
+                             ('partial', 'job_evidence_unavailable'))
+            self.assertIsNone(result['job'])
+            self.assertEqual(len(after_checkpoint), 1)
+            self.assertEqual(self.fingerprints(), after_checkpoint[0])
+
     def test_reused_wal_suffix_does_not_replace_the_published_head(self):
         owner = self.repository.connection
         owner.execute('CREATE TABLE fixture_padding(value BLOB)')

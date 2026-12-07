@@ -9,7 +9,7 @@ from sandbox.application.context import durable_job_dependencies
 from sandbox.application.target_service import TargetResolutionError
 from sandbox.jobs.models import JobSubmission, SourceIdentity, TargetRequest
 from sandbox.jobs.process import ProcessIdentity
-from sandbox.jobs.registry import JobRepository
+from sandbox.jobs.registry import JobRepository, JobTransitionConflict
 from sandbox.jobs.storage import JobStorage
 
 
@@ -68,6 +68,84 @@ class JobReconciliationTests(unittest.TestCase):
         self.assertNotIn(parent["job_id"], result["interrupted"])
         self.assertNotIn(self.repository.get(parent["job_id"])["lifecycle"],
                          {"interrupted", "cancelled", "failed"})
+
+    def test_reconcile_settles_an_old_matrix_from_its_finished_child(self):
+        parent, child = self._matrix(age_seconds=7 * 3600)
+        self.repository.transition(child["job_id"], "succeeded")
+
+        self.service.reconcile_startup()
+
+        outcome = self.service.get(parent["job_id"])
+        self.assertEqual(outcome["lifecycle"], "succeeded")
+        self.assertEqual(outcome["children"][0]["job_id"], child["job_id"])
+        self.assertEqual(outcome["result"]["passed"], 1)
+
+    def test_expired_empty_matrix_refuses_a_late_original_child(self):
+        parent, child = self._matrix(age_seconds=7 * 3600)
+        self.repository.connection.execute("DELETE FROM jobs WHERE job_id=?", (child["job_id"],))
+
+        self.service.reconcile_startup()
+
+        outcome = self.repository.get(parent["job_id"])
+        self.assertEqual(outcome["lifecycle"], "interrupted")
+        self.assertEqual(outcome["termination_reason"], "matrix_expired")
+        with self.assertRaises(JobTransitionConflict):
+            self.repository.accept(JobSubmission(
+                "ci", self.temp.name, "project", "local", "late-cell", ("/bin/true",),
+                60, SourceIdentity("source"), parent_job_id=parent["job_id"]))
+
+    def test_a_child_accepted_during_matrix_expiry_keeps_the_parent_active(self):
+        parent, child = self._matrix(age_seconds=7 * 3600)
+        self.repository.transition(child["job_id"], "succeeded")
+        transition = self.repository.transition
+
+        def accept_during_transition(job_id, target, **fields):
+            if "quiescent_matrix_members" in fields:
+                self.repository.accept(JobSubmission(
+                    "ci", self.temp.name, "project", "local", "late-cell", ("/bin/true",),
+                    60, SourceIdentity("source"), parent_job_id=parent["job_id"]))
+            return transition(job_id, target, **fields)
+
+        with patch.object(self.repository, "transition", side_effect=accept_during_transition):
+            self.service.reconcile_startup()
+
+        self.assertEqual(self.repository.get(parent["job_id"])["lifecycle"], "queued")
+        self.assertEqual(len(self.repository.children(parent["job_id"])), 2)
+
+    def test_ci_queue_expires_in_six_hours_at_reconciliation_and_admission(self):
+        for observe in (self.service.reconcile_startup, None):
+            stale = self._queued(age_seconds=7 * 3600)["job_id"]
+            fresh = self._queued(age_seconds=5 * 3600)["job_id"]
+            for job_id in (stale, fresh):
+                self.repository.connection.execute("UPDATE jobs SET kind='ci' WHERE job_id=?", (job_id,))
+            if observe:
+                observe()
+            else:
+                self.service.get(stale, reconcile=False)
+            self.assertEqual(self.repository.get(stale)["termination_reason"], "queue_expired")
+            self.assertEqual(self.repository.get(fresh)["lifecycle"], "queued")
+
+    def test_ci_log_expires_after_three_days_and_other_jobs_keep_the_previous_age(self):
+        logs = {}
+        for kind, label, age in (("ci", "ci-old", 4), ("ci", "ci-fresh", 2), ("exec", "exec-old", 4)):
+            row, _ = self.repository.accept(JobSubmission(
+                kind, self.temp.name, "project", "local", label, ("/bin/true",), 60,
+                SourceIdentity("source")))
+            job_id = row["job_id"]
+            self.repository.transition(job_id, "running")
+            self.repository.transition(job_id, "succeeded")
+            finished = (datetime.now(timezone.utc) - timedelta(days=age)).isoformat().replace("+00:00", "Z")
+            self.repository.connection.execute("UPDATE jobs SET finished_at=? WHERE job_id=?", (finished, job_id))
+            log = self.service.storage.job_dir(job_id, create=True) / "output" / "fixture.log"
+            log.parent.mkdir()
+            log.write_text("synthetic output", encoding="utf-8")
+            logs[label] = log
+
+        self.assertTrue(self.service.retention_sweep()["ok"])
+
+        self.assertFalse(logs["ci-old"].exists())
+        self.assertTrue(logs["ci-fresh"].exists())
+        self.assertTrue(logs["exec-old"].exists())
 
     def test_terminal_parent_with_active_child_reports_and_cancels_it(self):
         parent, child = self._matrix(age_seconds=0)

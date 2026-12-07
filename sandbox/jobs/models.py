@@ -71,6 +71,10 @@ def normalize_output_page_bytes(value: object) -> int:
     return value
 
 
+CI_MAX_AGE_SECONDS = 6 * 60 * 60
+CI_RETENTION_DAYS = 3
+
+
 class Lifecycle(str, Enum):
     ACCEPTED = "accepted"
     QUEUED = "queued"

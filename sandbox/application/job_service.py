@@ -20,7 +20,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-from sandbox.jobs.models import (ArtifactQuery, JobSubmission, OutputProfile, OutputQuery, SourceIdentity,
+from sandbox.jobs.models import (CI_MAX_AGE_SECONDS, CI_RETENTION_DAYS, ArtifactQuery, JobSubmission,
+                                 OutputProfile, OutputQuery, SourceIdentity,
                                  Health, output_profile_from_definition, validate_job_id)
 from sandbox.jobs.output import JobOutputStore, present_output
 from sandbox.jobs.health import classify
@@ -531,6 +532,11 @@ class JobService:
         # scheduler/launcher during status reconciliation.
         if self._is_aggregate(snapshot):
             return self._get_parent(snapshot)
+        if (snapshot["lifecycle"] == Lifecycle.QUEUED.value and snapshot.get("kind") == "ci"
+                and self._queue_expired(snapshot)):
+            if self._expire_queued_job(snapshot):
+                self._finalize_terminal_workspace(job_id)
+            return self.repository.snapshot(job_id)
         if snapshot["lifecycle"] == Lifecycle.QUEUED.value and self._drain_instead():
             # A status read of a queued job first offers free slots to older
             # jobs, oldest first (spec 083), then reads its own job as before;
@@ -832,14 +838,21 @@ class JobService:
                                    observed.process_group_id)
         return verify_process_identity(expected, observed)
 
-    def _get_parent(self, snapshot: dict) -> dict:
+    def _get_parent(self, snapshot: dict, *, stale_matrix: bool = False) -> dict:
         """Reconcile original aggregate members; expose retries separately."""
         members = self.repository.children(snapshot["job_id"])
         original_rows = [child for child in members if not child.get("retry_of_job_id")]
         retry_rows = [child for child in members if child.get("retry_of_job_id")]
-        children = [self.get(child["job_id"]) for child in original_rows]
-        retry_attempts = [self.get(child["job_id"]) for child in retry_rows]
-        if snapshot.get("failure_policy", "fail-fast") == "fail-fast" and any(
+        terminal = {item.value for item in (
+            Lifecycle.SUCCEEDED, Lifecycle.FAILED, Lifecycle.TIMED_OUT,
+            Lifecycle.CANCELLED, Lifecycle.INTERRUPTED,
+        )}
+        if stale_matrix and any(child["lifecycle"] not in terminal for child in members):
+            return snapshot
+        read = self.repository.snapshot if stale_matrix else self.get
+        children = [read(child["job_id"]) for child in original_rows]
+        retry_attempts = [read(child["job_id"]) for child in retry_rows]
+        if not stale_matrix and snapshot.get("failure_policy", "fail-fast") == "fail-fast" and any(
                 child["lifecycle"] in {Lifecycle.FAILED.value, Lifecycle.TIMED_OUT.value,
                                         Lifecycle.INTERRUPTED.value} for child in children):
             for child in children:
@@ -850,13 +863,9 @@ class JobService:
                     except RuntimeError:
                         pass
             children = [self.repository.snapshot(child["job_id"]) for child in original_rows]
-        terminal = {item.value for item in (
-            Lifecycle.SUCCEEDED, Lifecycle.FAILED, Lifecycle.TIMED_OUT,
-            Lifecycle.CANCELLED, Lifecycle.INTERRUPTED,
-        )}
         states = [child["lifecycle"] for child in children]
         if not states:
-            lifecycle = snapshot["lifecycle"]
+            lifecycle = Lifecycle.INTERRUPTED.value if stale_matrix else snapshot["lifecycle"]
         elif all(state in terminal for state in states):
             if any(state == Lifecycle.FAILED.value for state in states):
                 lifecycle = Lifecycle.FAILED.value
@@ -880,10 +889,15 @@ class JobService:
                 # on its first read. Preserve lifecycle validation by publishing
                 # the intermediate queued state before its terminal result.
                 if current == Lifecycle.ACCEPTED.value and lifecycle in terminal:
-                    snapshot = self.repository.transition(snapshot["job_id"], Lifecycle.QUEUED)
+                    snapshot = self.repository.transition(snapshot["job_id"], Lifecycle.QUEUED,
+                        expected_lifecycles=frozenset({Lifecycle.ACCEPTED.value}))
                 fields = {"result_json": json.dumps(normalized, sort_keys=True)} if lifecycle in terminal else {}
+                if stale_matrix:
+                    fields["termination_reason"] = "matrix_reconciled" if members else "matrix_expired"
+                    fields["quiescent_matrix_members"] = frozenset(child["job_id"] for child in members)
+                    fields["expected_lifecycles"] = frozenset({snapshot["lifecycle"]})
                 snapshot = self.repository.transition(snapshot["job_id"], lifecycle, **fields)
-            except ValueError:
+            except (ValueError, JobTransitionConflict):
                 # A child can finish between the read and transition. The next
                 # status request will reconcile from the authoritative children.
                 snapshot = self.repository.snapshot(snapshot["job_id"])
@@ -1045,13 +1059,36 @@ class JobService:
             return False
         try:
             accepted = datetime.fromisoformat(str(row.get("accepted_at", "")).replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if accepted.tzinfo is None:
+            return False
+        age = (now or datetime.now(timezone.utc)) - accepted
+        if row.get("kind") in {"ci", "matrix"}:
+            return age >= timedelta(seconds=CI_MAX_AGE_SECONDS)
+        try:
             deadline = int(row.get("deadline_seconds") or 0)
         except (TypeError, ValueError):
             return False
-        if accepted.tzinfo is None or deadline <= 0:
+        if deadline <= 0:
             return False
-        age = (now or datetime.now(timezone.utc)) - accepted
         return age > timedelta(seconds=deadline + QUEUE_EXPIRY_GRACE_SECONDS)
+
+    def _expire_queued_job(self, row: dict) -> bool:
+        try:
+            self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
+                termination_reason="queue_expired", output_completeness="unknown",
+                expected_lifecycles=frozenset({row["lifecycle"]}),
+                require_unlaunched=row.get("kind") == "ci",
+                result_json=json.dumps({
+                    "reconciled": True,
+                    "evidence": "job never started within its queue retention window",
+                }, sort_keys=True))
+        except (ValueError, JobTransitionConflict):
+            return False
+        if self.scheduler is not None:
+            self.scheduler.release(row["job_id"])
+        return True
 
     def reconcile_startup(self, *, limit: int = 200) -> dict:
         """Reconcile active jobs whose supervisor or child identity is gone.
@@ -1091,6 +1128,8 @@ class JobService:
                 # its lifecycle is derived from its children by _get_parent.
                 # Expiring or interrupting it here would make the parent
                 # terminal while a child it owns keeps running (2672614f).
+                if row.get("kind") == "matrix" and self._queue_expired(row):
+                    self._get_parent(row, stale_matrix=True)
                 continue
             if (
                 row["lifecycle"] == Lifecycle.QUEUED.value
@@ -1158,19 +1197,8 @@ class JobService:
                     except (ValueError, JobTransitionConflict):
                         pass
                     continue
-                if self._queue_expired(row):
-                    try:
-                        self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
-                            termination_reason="queue_expired", output_completeness="unknown",
-                            result_json=__import__("json").dumps({
-                                "reconciled": True,
-                                "evidence": "job never started within its deadline plus the queue grace",
-                            }, sort_keys=True))
-                        if self.scheduler is not None:
-                            self.scheduler.release(row["job_id"])
-                        interrupted.append(row["job_id"])
-                    except ValueError:
-                        pass
+                if self._queue_expired(row) and self._expire_queued_job(row):
+                    interrupted.append(row["job_id"])
                 continue
             if row["lifecycle"] not in {Lifecycle.RUNNING.value, Lifecycle.CANCELLING.value}:
                 continue
@@ -1700,7 +1728,9 @@ class JobService:
             raise ValueError("retention_days must be a non-negative whole number")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive whole number")
-        cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=retention_days)
+        ci_cutoff = now - timedelta(days=min(CI_RETENTION_DAYS, retention_days))
         cleaned = []
         sweep_ok = True
         if storage_pressure and not self.storage.is_under_pressure():
@@ -1729,6 +1759,8 @@ class JobService:
                 rows = self.repository.list_retention_candidates(
                     limit=batch_limit,
                     before_finished_at=before_finished_at,
+                    ci_before_finished_at=(ci_cutoff.isoformat().replace("+00:00", "Z")
+                                           if not storage_pressure and ci_cutoff != cutoff else None),
                     cursor_job_id=current_cursor,
                 )
             except ValueError as exc:
@@ -1750,12 +1782,13 @@ class JobService:
                 )}:
                     continue
                 finished = _parse_retention_timestamp(row.get("finished_at"))
+                job_cutoff = ci_cutoff if row.get("kind") == "ci" else cutoff
                 if finished is None:
                     finished = _parse_retention_timestamp(row.get("accepted_at"))
                 if finished is None:
                     if not storage_pressure:
                         continue
-                elif not storage_pressure and finished > cutoff:
+                elif not storage_pressure and finished > job_cutoff:
                     # Do not declare entire sweep exhausted on a single row!
                     # Skip future/anomalous row and continue scanning.
                     continue
@@ -1777,7 +1810,7 @@ class JobService:
                         "ok": False,
                         "removed": [],
                     })
-                elif ((storage_pressure or finished is None or finished <= cutoff) and
+                elif ((storage_pressure or finished is None or finished <= job_cutoff) and
                         (row.get("cleanup_state") != "completed" or
                          retained_materialization)):
                     try:

@@ -17,7 +17,7 @@ candidate is not yet merged, deployed or accepted at runtime.
 | 3 | Proven no-effect refusal recovery | Setup base 8b6755b plus local correction retaining ordinary-mode refusal JSON on stdout. Sol finding addressed; Astra source review found no further blocker. Tests, merge and deployment remain open. |
 | 4 | One repair deadline | Local source uses one monotonic budget and retains initial timeout output as diagnostics, never a complete result. Sol findings addressed; Astra source review returned. Tests, merge and deployment remain open. |
 | 5 | Panel overhead | Source implementation integrated: derive recorded Mailpit upstreams once, skip helper when empty, filter before certificate reads, use one public-certificate query. Source-reviewed local Sandbox commit ba40a57; not deployed and no runtime speed claim. |
-| 6 | Two dev instances | Conditional legacy-root lookup defect identified; applicability to the pair is unproved. Standard inventory lacks the full identity projection. Establish supported metadata and handle ambiguity safely; no adoption, migration or deletion from display names. |
+| 6 | Two dev instances | Fixed in source on `t3/audit-agent-turn-efficiency` (uncommitted when written): `sb instances` rows carry `root`, `status`, `is_default` and `registered`; `running` is null when not probed; `registry_find_instance` returns no owner for a shared name and `sb instance delete` refuses it. No adoption, migration or deletion from display names. Commit and deploy remain open. |
 | 7 | Lifetime inventory | Source review confirms cache retry and the need to preserve remote-only lifetime rows. No functional fix justified from saved evidence. Obtain bounded current diagnostics after host handback and resolve the actual cause. |
 
 ## Completion checklist
@@ -31,7 +31,7 @@ candidate is not yet merged, deployed or accepted at runtime.
 - [ ] Inspect the completed web workflows and responsive behavior in the browser.
 - [x] Implement explicit server-owned delivery inspection and receive independent Astra source acceptance.
 - [x] Implement independent rendered backing and guarded repair; receive Astra r3 source acceptance. Dynamic crash and Git compatibility checks remain open.
-- [ ] Resolve items 6 and 7 from supported current evidence, preserving unknown and ambiguous identities.
+- [ ] Resolve items 6 and 7 from supported current evidence, preserving unknown and ambiguous identities. (Item 7 closed; item 6 fixed in source with `tests/test_instances_identity_projection.py`, not yet committed or deployed.)
 - [x] Receive exact recovery refusal, unchanged-state terminal readback and host handback from the existing owner.
 - [x] Establish complete ceased-writer visibility and finish the approved exact lease recovery, preserving all other leases and original job/delivery.
 - [ ] Review the final assembled source and record all required gates in the user's deployment-first execution order.
@@ -96,7 +96,7 @@ was repeated for this audit.
 | 3 No-effect refusal recovery | Shipped in xspeed-dev-setup `origin/main` | `8b6755b`, `28f2cec`, `58e0c99`, `3e8ffd4` (not a Sandbox repo change) |
 | 4 One repair deadline | Shipped in xspeed-dev-setup `origin/main` | `8b6755b`, `a14e9ff` (retain refusal receipts within one repair deadline) |
 | 5 Panel overhead | Shipped, on xspeed-dev | `ce93e3054` (re-landed form of local `ba40a57`); no runtime speed claim recorded |
-| 6 Two dev instances | Pair gone; identity projection gap open (code fix needed) | The `t3-e279acb0-...-master`/`-master-2` pair is in neither inventory; `sb instances --json` still has no `root`, `status` or workspace field. See "Items 6 and 7 checks" below |
+| 6 Two dev instances | Pair gone; identity projection fixed in source (not yet committed or deployed) | The `t3-e279acb0-...-master`/`-master-2` pair is in neither inventory. `sb instances --json` now emits `root`, `status`, `is_default`, `registered` and `running: null` when not probed; a duplicated instance name has no owner. Workspace identity is still not projected. See "Items 6 and 7 checks" below |
 | 7 Lifetime inventory | Closed | Live `/api/hosting` on xspeed-dev shows `partial_reasons: []`; cause was the server panel fetching a lifetime listing for its own alias, fixed by `335fcd0be` and `00b2c0209` (both on xspeed-dev). See "Items 6 and 7 checks" below |
 
 Checklist items still open after this audit:
@@ -143,16 +143,15 @@ secrets or raw registry files were read. Only projected fields are recorded.
   `f6a32f31e`. Tests: `tests/test_web_hosting_api.py`
   (`test_owner_mirrors_do_not_fetch_an_unregistered_controller_alias` and the
   two tests after it).
-- Remaining low-severity behaviour, not a blocker: in
-  `sandbox/hosting/panel_lifetime.py`, `stack_list_fetcher` returns `None`
-  while an accepted durable listing job is still running. `LifetimeCache._run`
-  stores that as a successful fetch, and `snapshot` turns it into
-  `lifetime_unavailable:<remote>` until the job finishes. A controller panel
-  whose remote answers with an accepted job shows "unavailable" instead of
-  "not loaded yet" for one or more refreshes. Not seen today, because the
-  listing answered synchronously.
+- Follow-up fix shipped on 2026-12-07: in `sandbox/hosting/panel_lifetime.py`,
+  `stack_list_fetcher` now returns a `PENDING` sentinel while an accepted
+  durable listing job is still running, and `LifetimeCache` keeps the remote in
+  a bounded loading/pending state (preserving any prior valid listing and
+  bounding polls by `PENDING_MAX_SECONDS`) instead of flashing
+  `lifetime_unavailable:<remote>`. Tests: `tests/test_panel_lifetime_pending.py`
+  and `tests/test_panel_lifetime.py`.
 
-**Item 6: original pair gone; identity projection still needs a code fix.**
+**Item 6: original pair gone; identity projection fixed in source.**
 
 - The pair cannot be checked any more. Local `sb instances --json` has 63 rows
   and none starts with `t3-` or contains `e279acb0`. On xspeed-dev it has 3 rows
@@ -186,7 +185,7 @@ secrets or raw registry files were read. Only projected fields are recorded.
   the table shows every instance as stopped. The remote allowlist in
   `list_remote_instances` (`sandbox/core/_remote.py:2072`) accepts `status`,
   which the local command never emits.
-- Proposed fix (not made here): in `collect_instance_rows` add `root`
+- Fix (made in source after this audit, see below): in `collect_instance_rows` add `root`
   (canonical owner root, or `null`), `status` (registry status, or `null` for a
   block with no owner), `is_default` and `registered: true|false`. Emit
   `running: null` when the runtime was not probed. Add the new keys to the
@@ -194,3 +193,14 @@ secrets or raw registry files were read. Only projected fields are recorded.
   return no owner (or raise) when more than one entry matches, instead of the
   first match. Test: two roots with the same basename and label produce two rows
   with distinct `root`, and a duplicated instance name gives no owner.
+- Shipped fix: `collect_instance_rows` (`sandbox/core/_dash.py`) adds `root`,
+  `status`, `is_default` (null without an owner) and `registered`, and emits
+  `running: null` when `probe_runtime=False`; the `sb instances` table prints
+  `? unknown` for that case instead of `stopped`. `registry_find_instance`
+  (`sandbox_core.py`) returns None when more than one entry has the name;
+  `registry_instance_matches` lists them, `instance_name_taken` still counts a
+  shared name as taken, and `sb instance delete` refuses an ambiguous name. The
+  remote allowlist in `list_remote_instances` adds `root`, `is_default` and
+  `registered`; `login_url` and tokens stay out. No protocol bump: `_remote.py`
+  is not a fingerprinted shape source. Tests:
+  `tests/test_instances_identity_projection.py`.

@@ -963,16 +963,25 @@ def registry_remove(root, label=None) -> bool:
         raise ConfigError(str(exc)) from exc
 
 
+def registry_instance_matches(instance_name: str) -> list[dict]:
+    """Every registry entry whose `instance` field equals `instance_name`.
+    More than one match means the name is ambiguous; callers that need one
+    owner use `registry_find_instance`, which refuses to pick."""
+    return [e for e in registry_all().values() if e.get("instance") == instance_name]
+
+
 def registry_find_instance(instance_name: str) -> dict | None:
-    """Reverse lookup: which project (if any) owns a given instance name."""
-    return next(
-        (e for e in registry_all().values() if e.get("instance") == instance_name),
-        None,
-    )
+    """Reverse lookup: which project (if any) owns a given instance name.
+
+    Returns None when no entry matches or when several entries share the
+    name: an ambiguous name has no single owner, so no caller acts on an
+    arbitrary first match."""
+    matches = registry_instance_matches(instance_name)
+    return matches[0] if len(matches) == 1 else None
 
 
 def instance_name_taken(name: str) -> bool:
-    return registry_find_instance(name) is not None
+    return bool(registry_instance_matches(name))
 
 
 @contextmanager

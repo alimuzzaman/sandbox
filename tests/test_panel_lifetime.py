@@ -379,7 +379,7 @@ class AcceptedJobFetcherTest(unittest.TestCase):
 
     def test_refresh_observes_original_job_and_reassembles_exact_inventory(self):
         fetch = pl.stack_list_fetcher(Path("/checkout/sb"), run=self.run_command)
-        self.assertIsNone(fetch("joined"))
+        self.assertIs(fetch("joined"), pl.PENDING)
         self.running = False
         self.assertEqual(fetch("joined"), self.payload)
         self.assertEqual([c[1] for c in self.calls],
@@ -387,7 +387,7 @@ class AcceptedJobFetcherTest(unittest.TestCase):
 
     def test_wrong_job_and_bad_output_never_resubmit(self):
         fetch = pl.stack_list_fetcher(Path("/checkout/sb"), run=self.run_command)
-        self.assertIsNone(fetch("joined"))
+        self.assertIs(fetch("joined"), pl.PENDING)
         self.running = False
         self.wrong_job = True
         self.assertIsNone(fetch("joined"))
@@ -438,7 +438,7 @@ class AcceptedJobFetcherTest(unittest.TestCase):
         self.assertIsNone(fetch("joined"))
         first = self.request
         failing[0] = False
-        self.assertIsNone(fetch("joined"))  # a new listing, still running
+        self.assertIs(fetch("joined"), pl.PENDING)  # a new listing, still running
         self.assertNotEqual(self.request, first)
         self.assertEqual(sum(c[1] == "host" for c in self.calls), 2)
 
@@ -446,20 +446,20 @@ class AcceptedJobFetcherTest(unittest.TestCase):
         fetch = pl.stack_list_fetcher(Path("/checkout/sb"), run=self.run_command)
         clock = [1000.0]
         with mock.patch.object(pl.time, "monotonic", lambda: clock[0]):
-            self.assertIsNone(fetch("joined"))
+            self.assertIs(fetch("joined"), pl.PENDING)
             for _ in range(3):
                 clock[0] += pl.PENDING_MAX_SECONDS - 1
-                self.assertIsNone(fetch("joined"))  # still running, re-observed
+                self.assertIs(fetch("joined"), pl.PENDING)  # still running, re-observed
         self.assertEqual(sum(c[1] == "host" for c in self.calls), 1)
 
     def test_stale_observation_is_released_after_the_age_bound(self):
         fetch = pl.stack_list_fetcher(Path("/checkout/sb"), run=self.run_command)
         clock = [1000.0]
         with mock.patch.object(pl.time, "monotonic", lambda: clock[0]):
-            self.assertIsNone(fetch("joined"))
+            self.assertIs(fetch("joined"), pl.PENDING)
             first = self.request
             clock[0] += pl.PENDING_MAX_SECONDS + 1
-            self.assertIsNone(fetch("joined"))
+            self.assertIs(fetch("joined"), pl.PENDING)
         self.assertNotEqual(self.request, first)
         self.assertEqual(sum(c[1] == "host" for c in self.calls), 2)
 

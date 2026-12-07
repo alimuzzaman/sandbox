@@ -1029,8 +1029,12 @@ def cmd_instance(cfg, args) -> None:
     cannot interleave, while other projects are not blocked.
     """
     remote = getattr(args, "remote", None) and not getattr(args, "local", False)
-    owner = (_core().registry_find_instance(args.name)
-             if args.action == "delete" and args.name and not remote else None)
+    local_delete = args.action == "delete" and args.name and not remote
+    owner = _core().registry_find_instance(args.name) if local_delete else None
+    if local_delete and owner is None \
+            and len(_core().registry_instance_matches(args.name)) > 1:
+        die(f"instance name '{args.name}' is registered by more than one "
+            "project; refusing to delete an ambiguous instance")
     if not owner or not owner.get("root"):
         return _cmd_instance(cfg, args)
     with _core().project_lock(owner["root"]):
@@ -1326,7 +1330,9 @@ def cmd_instances(cfg, args) -> None:
     print(f"  {'STATUS':<10} {'NAME':<10} {'LABEL':<10} {'URL':<26} {'SERVER':<10} "
           f"{'MCP SERVER':<18} {'PROJECT':<12} FOCUS")
     for r in rows:
-        status = "● running" if r["running"] else "○ stopped"
+        running = r.get("running")
+        status = ("● running" if running else
+                  "? unknown" if running is None else "○ stopped")
         print(f"  {status:<10} {r['name']:<10} {r['label']:<10} {r['url']:<26} {r['server']:<10} "
               f"{r['mcp_server']:<18} {r['project']:<12} {r['focus']}")
     print()

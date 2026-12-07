@@ -255,6 +255,19 @@ def listing_from_stack_list(payload: object, now: int) -> LifetimeListing:
 
 # An observation not seen running for this long is dropped (a pruned or lost job).
 PENDING_MAX_SECONDS = 600
+# How often the cache polls a listing job it has seen running.
+PENDING_POLL_SECONDS = 10
+
+
+class _Pending:
+    """The listing job is alive and not finished: no result, and no failure either."""
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "PENDING"
+
+
+PENDING: object = _Pending()
 _REMOTE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 
 
@@ -269,6 +282,9 @@ def stack_list_fetcher(entry: Path, *, run: Callable = subprocess.run,
     changed submission digest refuses the replay until the age bound). A job
     that ended without usable output, or one not seen running for
     PENDING_MAX_SECONDS, is released so the next refresh starts a new one.
+
+    Returns the listing payload, ``PENDING`` while the job is seen alive and
+    not finished, or ``None`` when this attempt failed.
     """
     pending: dict[str, tuple[str, str | None, float]] = {}
     lock = threading.Lock()
@@ -335,11 +351,12 @@ def stack_list_fetcher(entry: Path, *, run: Callable = subprocess.run,
         if status.get("lifecycle") != "succeeded":
             if status.get("lifecycle") in {"failed", "timed_out", "cancelled", "interrupted"}:
                 release_observation()
-            else:
-                with lock:  # Seen alive: the age bound counts from the last sighting.
-                    if pending.get(remote, (None,))[0] == request_id:
-                        pending[remote] = (request_id, job_id, time.monotonic())
-            return None
+                return None
+            with lock:  # Seen alive: the age bound counts from the last sighting.
+                if pending.get(remote, (None,))[0] != request_id:
+                    return None
+                pending[remote] = (request_id, job_id, time.monotonic())
+            return PENDING
         if status.get("exit_code") != 0 or status.get("output_completeness") != "complete":
             release_observation()  # Terminal and unusable: the next refresh lists again.
             return None
@@ -385,12 +402,18 @@ class LifetimeCache:
     ``snapshot`` never waits: it returns what it has (``None`` until the first
     fetch lands) and schedules a refresh for anything older than ``ttl``, at
     most one per remote in flight.
+
+    A fetch that returns ``PENDING`` (the listing job is still running) keeps
+    the previous result, or the loading state on a first read, and is polled
+    again every ``poll`` seconds. A remote that stays pending longer than
+    ``pending_max`` is recorded as unavailable, like any other failure.
     """
 
     def __init__(self, fetch: Callable[[str], object], *, ttl: float = CACHE_TTL_SECONDS,
                  max_remotes: int = MAX_REMOTES, workers: int = 2,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
-                 submit: Callable[[Callable[[], None]], object] | None = None):
+                 submit: Callable[[Callable[[], None]], object] | None = None,
+                 poll: float = PENDING_POLL_SECONDS, pending_max: float = PENDING_MAX_SECONDS):
         self._fetch = fetch
         self._ttl = ttl
         self._max = max_remotes
@@ -398,7 +421,11 @@ class LifetimeCache:
         self._clock = clock
         self._wall = wall
         self._lock = threading.Lock()
+        self._poll = poll
+        self._pending_max = pending_max
         self._results: dict[str, tuple[float, object, bool]] = {}
+        # remote -> (first pending sighting, next poll), only while its job runs.
+        self._pending: dict[str, tuple[float, float]] = {}
         self._in_flight: set[str] = set()
         self._executor: ThreadPoolExecutor | None = None
         self._submit = submit or self._pool_submit
@@ -415,7 +442,16 @@ class LifetimeCache:
         except Exception:
             payload, ok = None, False
         with self._lock:
-            self._results[remote] = (self._clock(), payload, ok)
+            clock = self._clock()
+            if ok and payload is PENDING:
+                first = self._pending.get(remote, (clock, clock))[0]
+                if clock - first <= self._pending_max:
+                    self._pending[remote] = (first, clock + self._poll)
+                    self._in_flight.discard(remote)
+                    return
+                payload, ok = None, False  # Running too long: fail closed.
+            self._pending.pop(remote, None)
+            self._results[remote] = (clock, payload, ok)
             self._in_flight.discard(remote)
 
     def snapshot(self, remotes: Iterable[str], now: int) -> dict[str, LifetimeListing | None]:
@@ -434,6 +470,9 @@ class LifetimeCache:
             if len(self._results) > self._max:
                 keep = set(wanted) | self._in_flight
                 self._results = {name: value for name, value in self._results.items() if name in keep}
+            if len(self._pending) > self._max:
+                keep = set(wanted) | self._in_flight
+                self._pending = {name: value for name, value in self._pending.items() if name in keep}
             for remote in wanted:
                 cached = self._results.get(remote)
                 if cached is None:
@@ -445,8 +484,12 @@ class LifetimeCache:
                     if not parsed["available"]:
                         parsed = unavailable(f"lifetime_unavailable:{remote}")
                     out[remote] = parsed
-                if ((cached is None or clock - cached[0] >= self._ttl) and remote not in self._in_flight
-                        and len(self._in_flight) < self._max):
+                waiting = self._pending.get(remote)
+                if waiting is not None:
+                    due_now = clock >= waiting[1]
+                else:
+                    due_now = cached is None or clock - cached[0] >= self._ttl
+                if due_now and remote not in self._in_flight and len(self._in_flight) < self._max:
                     self._in_flight.add(remote)
                     due.append(remote)
         for remote in due:

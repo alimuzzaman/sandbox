@@ -63,6 +63,12 @@ def collect_instance_rows(cfg: dict, *, probe_runtime: bool = True) -> list[dict
     """Per-instance view-model shared by `cmd_instances` (static print) and the
     `dashboard` TUI, so the two never drift. One dict per instance with status,
     URLs, server, MCP server name, project, and focus.
+
+    Registry identity: `root` (canonical owner root), `status` (registry
+    status), `is_default` and `registered`. A block with no single registry
+    owner (unregistered, or a name shared by several entries) gets
+    `registered: false` and null identity fields. `running` is null when the
+    runtime was not probed, so callers never read "not probed" as "stopped".
     """
     sc = _core()
     rows = []
@@ -81,7 +87,7 @@ def collect_instance_rows(cfg: dict, *, probe_runtime: bool = True) -> list[dict
         _token = local_cfg.get("instances", {}).get(name, {}).get("autologin_token", "")
         rows.append({
             "name": name,
-            "running": _instance_running(name) if probe_runtime else False,
+            "running": _instance_running(name) if probe_runtime else None,
             "wordpress_port": inst_cfg["wordpress_port"],
             "mailpit_port": inst_cfg["mailpit_port"],
             "url": _base,
@@ -92,6 +98,10 @@ def collect_instance_rows(cfg: dict, *, probe_runtime: bool = True) -> list[dict
             "mcp_server": mcp_server_name(name),
             "project": project,
             "label": label,
+            "root": owner.get("root") if owner else None,
+            "status": owner.get("status") if owner else None,
+            "is_default": bool(owner.get("is_default", False)) if owner else None,
+            "registered": owner is not None,
             "focus": ff.read_text().strip() if ff.exists() else "—",
         })
     return rows

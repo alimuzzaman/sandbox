@@ -2072,7 +2072,7 @@ def list_remote_instances(remote: dict, target_path: str | None = None) -> list[
     public_fields = {
         "name", "running", "status", "wordpress_port", "mailpit_port",
         "url", "admin_url", "domain", "server", "mcp_server", "project",
-        "label", "focus",
+        "label", "focus", "root", "is_default", "registered",
     }
     return [
         {key: value for key, value in row.items() if key in public_fields}

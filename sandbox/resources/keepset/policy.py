@@ -911,12 +911,8 @@ def select_orphans(evidence: Mapping[str, Any], containers: Sequence[Mapping[str
     """
     busy = frozenset(in_use)
     items: list[KeepSetItem] = []
-    locks = evidence.get("admission_locks") or {}
-    if locks.get("complete"):
-        for row in locks.get("items") or ():
-            if row.get("path"):
-                items.append(orphan_item("admission_lock", row, admission_lock_keep(
-                    row, policy, now=now, pins=pins, in_use=busy, uid=locks.get("owner_uid"))))
+    # Reclaim large directory/plan orphans before potentially thousands of
+    # zero-byte admission locks so a tight run bound frees GiB first.
     wp = evidence.get("orphan_wp_dirs") or {}
     if wp.get("complete") and containers_complete:
         for row in wp.get("items") or ():
@@ -938,6 +934,12 @@ def select_orphans(evidence: Mapping[str, Any], containers: Sequence[Mapping[str
             if row.get("path"):
                 items.append(orphan_item("expired_plan", row, expired_plan_keep(
                     row, policy, now=now, pins=pins, in_use=busy, uid=plans.get("owner_uid"))))
+    locks = evidence.get("admission_locks") or {}
+    if locks.get("complete"):
+        for row in locks.get("items") or ():
+            if row.get("path"):
+                items.append(orphan_item("admission_lock", row, admission_lock_keep(
+                    row, policy, now=now, pins=pins, in_use=busy, uid=locks.get("owner_uid"))))
     return items
 
 
@@ -1077,16 +1079,19 @@ def select(evidence: Mapping[str, Any], policy: HostCleanupPolicy, *, now: float
     else:
         cache = CachePlan(None, policy.build_cache_cap_bytes, "unknown", "container_engine_unavailable",
                           {}, 0, 0, 0, False, "container_engine_unavailable")
-    tmp = evidence.get("tmp") or {}
-    if tmp.get("complete"):
-        items += select_tmp(tmp.get("items") or (), policy, now=now, pins=pins,
-                            in_use=in_use_paths)
+    # Put high-yield single-step build-cache trim, hosted sources, and orphan
+    # directories before /tmp so thousands of small /tmp entries cannot starve
+    # multi-GiB reclamation when a run bound expires.
+    items.append(cache.item())
     if docker.get("complete"):
         items += select_hosted_sources(evidence.get("hosted_sources"), evidence.get("hosted_references"),
                                        containers, policy, now=now, pins=pins, in_use=in_use_paths)
     items += select_orphans(evidence, containers, policy, now=now, pins=pins, in_use=in_use_paths,
                             containers_complete=bool(docker.get("complete")))
-    items.append(cache.item())
+    tmp = evidence.get("tmp") or {}
+    if tmp.get("complete"):
+        items += select_tmp(tmp.get("items") or (), policy, now=now, pins=pins,
+                            in_use=in_use_paths)
     return KeepSetPlan(tuple(items), cache)
 
 

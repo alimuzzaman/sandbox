@@ -3,7 +3,7 @@
 
 import { $, esc } from "./dom";
 import { localHostName, store, thisServer } from "./state";
-import { currentRoute, hostContext, instancePath, remoteInstancePath, type Route } from "./router";
+import { currentRoute, hostContext, instancePath, localHostPath, remoteInstancePath, type Route } from "./router";
 import { instanceView } from "./pages/instance";
 import { usageView } from "./pages/usage";
 import { hostsView, localHostView, sidebarHostSelector } from "./pages/hosts";
@@ -11,9 +11,12 @@ import { createView, captureCreateDraft, initCreateView } from "./pages/create";
 import { remoteView } from "./pages/remote";
 import { hostingView } from "./pages/hosting";
 import { stackView } from "./pages/stack";
+import { notFoundView } from "./pages/notfound";
+import { theme } from "./theme";
 import { rowMenu, type RowMenuItem } from "./ui/rowmenu";
-import { hostedCountText, showBulkActions } from "./ui/hostlabels";
+import { hostedCountText, navOrder, showBulkActions, type NavKey } from "./ui/hostlabels";
 import { activityView } from "./ui/console";
+import { detailWriteMode, patchHtml } from "./ui/morph";
 import type { Instance } from "./types";
 
 // The instance whose row is highlighted / whose console the term targets.
@@ -94,24 +97,65 @@ function remoteItems(host: string): string {
     : `<div class="px-3 py-3 text-[11px] text-neutral-400">${warning ? "No instance rows available" : "No remote instances reported"}</div>`);
 }
 
+const NAV_ICON: Record<NavKey, string> = {
+  overview: `<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/>`,
+  hosting: `<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>`,
+  instances: `<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>`,
+  usage: `<path d="M12 3a9 9 0 1 0 9 9h-9z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15z"/>`,
+};
+
+// The four primary sections, in one consistent place under the host picker.
+function primaryNav(route: Route): string {
+  const server = thisServer();
+  const hosted = server ? store.remote[server.name]?.hosted_targets : undefined;
+  const dev = store.data.instances;
+  const devRunning = dev.filter(item => item.running).length;
+  const hostedText = hostedCountText(hosted?.total, hosted?.running);
+  const items: Record<NavKey, { href: string; label: string; active: boolean; badge: string; title: string; live?: boolean }> = {
+    overview: { href: "/", label: "Overview", active: route.page === "home", badge: "", title: "All hosts at a glance" },
+    hosting: { href: "/hosting", label: "Stacks & sites", active: route.page === "hosting" || route.page === "stack",
+      badge: hosted?.total ? String(hosted.total) : "", title: hostedText || "Stacks and hosted sites", live: !!hosted?.total },
+    instances: { href: localHostPath(), label: "Dev instances",
+      active: route.page === "local-host" || route.page === "instance" || route.page === "create",
+      badge: dev.length ? `${devRunning}/${dev.length}` : "", title: dev.length ? `${devRunning} of ${dev.length} running` : "Sandbox dev instances" },
+    usage: { href: "/usage", label: "Usage", active: route.page === "usage", badge: "", title: "Agent token usage on this machine" },
+  };
+  return navOrder(!!server).map(key => {
+    const item = items[key];
+    const tone = item.active
+      ? "bg-white font-medium text-neutral-900 shadow-sm dark:bg-neutral-800 dark:text-neutral-50"
+      : "text-neutral-600 hover:bg-neutral-200/60 dark:text-neutral-300 dark:hover:bg-neutral-800/60";
+    const badge = item.badge ? `<span class="ml-auto rounded-md px-1.5 text-[11px] tabular-nums ${item.live
+      ? "bg-emerald-50 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+      : "bg-neutral-200/70 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300"}">${esc(item.badge)}</span>` : "";
+    return `<a href="${item.href}" data-link data-key="nav-${key}" title="${esc(item.title)}" ${item.active ? 'aria-current="page"' : ""} class="flex w-full items-center gap-2.5 rounded px-3 py-2 text-left text-[13px] ${tone}">
+      <svg aria-hidden="true" class="h-4 w-4 shrink-0 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${NAV_ICON[key]}</svg>
+      <span class="truncate">${esc(item.label)}</span>${badge}</a>`;
+  }).join("");
+}
+
+function setText(id: string, text: string): void {
+  const el = $(id);
+  if (el.textContent !== text) el.textContent = text;
+}
+
+// Local-only actions show on the local host and are left out elsewhere, rather
+// than sitting greyed out on overview and server pages.
 function setLocalActionState(local: boolean): void {
-  const reason = "Available only for the local host";
-  for (const id of ["newBtn", "termBtn", "startAll", "stopAll"]) {
-    const button = $(id) as HTMLButtonElement;
-    button.disabled = !local;
-    button.title = local ? "" : reason;
-    button.classList.toggle("opacity-40", !local);
-    button.classList.toggle("cursor-not-allowed", !local);
+  $("newBtn").classList.toggle("hidden", !local);
+  const active = activeInstanceName();
+  const target = active || store.data.instances[0]?.name || "";
+  const term = $("termBtn");
+  term.classList.toggle("hidden", !local || !target);
+  if (target) {
+    setText("termLabel", `Terminal · ${target}`);
+    const title = active ? `Open a shell in ${target}` : `Open a shell in ${target}, the first dev instance`;
+    if (term.title !== title) term.title = title;
   }
   // "Start all" / "Stop all" act on Sandbox dev instances only, never on hosted
   // apps; with no dev instances there is nothing for them to do.
-  const bulk = showBulkActions(store.data.instances.length);
+  const bulk = local && showBulkActions(store.data.instances.length);
   for (const id of ["startAll", "stopAll"]) $(id).classList.toggle("hidden", !bulk);
-  const usage = $("usageBtn") as HTMLAnchorElement;
-  usage.setAttribute("aria-disabled", String(!local));
-  usage.title = local ? "" : reason;
-  usage.classList.toggle("opacity-40", !local);
-  usage.classList.toggle("cursor-not-allowed", !local);
 }
 
 export function renderSidebar(forceHost = false): void {
@@ -125,7 +169,11 @@ export function renderSidebar(forceHost = false): void {
   const active = currentRoute();
   const context = hostContext(active);
   const activeHost = context.kind === "remote" ? context.name : context.kind;
-  $("hostSelectorSlot").innerHTML = sidebarHostSelector(activeHost);
+  // Every write below patches in place and skips unchanged markup, so the
+  // several redraws one poll makes cost nothing when nothing changed.
+  patchHtml($("hostSelectorSlot"), sidebarHostSelector(activeHost));
+  if (forceHost) document.getElementById("hostSelector")?.removeAttribute("open");
+  patchHtml($("primaryNav"), primaryNav(active));
   const localItems = store.data.instances;
   let total = 0, running = 0, markup = "";
   if (context.kind === "local") {
@@ -151,24 +199,15 @@ export function renderSidebar(forceHost = false): void {
       markup += groupLabel(remote.name + " · remote") + remoteItems(remote.name);
     }
   }
-  $("list").innerHTML = markup;
-  // Hosted apps (`sb host apply` / stacks) are counted apart from dev instances.
-  const hostedHost = context.kind === "remote" ? context.name : thisServer()?.name;
-  const hosted = hostedHost ? store.remote[hostedHost]?.hosted_targets : undefined;
-  const hostedCount = document.getElementById("hostedcount");
-  if (hostedCount) {
-    const text = hostedCountText(hosted?.total, hosted?.running);
-    hostedCount.textContent = text;
-    hostedCount.classList.toggle("hidden", !text);
-  }
+  patchHtml($("list"), markup);
   if (context.kind === "remote" && !store.remote[context.name]) {
-    $("runcount").textContent = store.remoteBusy[context.name] ? "…" : "—";
-    $("footstat").textContent = store.remoteBusy[context.name]
-      ? "loading remote inventory" : "remote inventory not loaded";
+    setText("runcount", store.remoteBusy[context.name] ? "…" : "—");
+    setText("footstat", store.remoteBusy[context.name]
+      ? "loading remote inventory" : "remote inventory not loaded");
   } else {
-    $("runcount").textContent = running + "/" + total;
-    $("footstat").textContent = total ? running + " of " + total + " running"
-      : context.kind === "all" ? "no known instances" : "no instances reported";
+    setText("runcount", running + "/" + total);
+    setText("footstat", total ? running + " of " + total + " running"
+      : context.kind === "all" ? "no known instances" : "no instances reported");
   }
   setLocalActionState(context.kind === "local");
 }
@@ -178,12 +217,12 @@ let detailSig = "";
 function detailSignature(route: Route): string {
   if (route.page === "instance") {
     const r = store.data.instances.find((i) => i.name === route.name) || null;
-    if (!r) return "instance:none:" + route.name;
+    if (!r) return "instance:none:" + route.name + ":" + store.localLoaded;
     return JSON.stringify(["instance", r.name, r.running, r.server, r.focus,
       r.project, !!r.pending, r.url, r.domain || "",
-      store.busy[r.name] || "", store.data.plugins.length]);
+      store.busy[r.name] || "", store.data.plugins.length, !!store.usage]);
   }
-  if (route.page === "usage") return "usage:" + (store.usage ? "loaded" : "pending");
+  if (route.page === "usage") return "usage:" + store.usageLoading + ":" + JSON.stringify(store.usage);
   if (route.page === "stack") return `stack:${route.remote}/${route.slug}:` + store.hostingError + ":" + JSON.stringify(store.hosting);
   if (route.page === "hosting") return "hosting:" + store.hostingError + ":" + JSON.stringify(store.hosting);
   if (route.page === "local-host") {
@@ -194,15 +233,25 @@ function detailSignature(route: Route): string {
       !!(server && store.remoteBusy[server.name]) + ":" + JSON.stringify(server ? store.remote[server.name] || null : null);
   }
   if (route.page === "remote" || route.page === "remote-instance") return route.page + ":" + route.name + ":" + (route.page === "remote-instance" ? route.instance : "") + ":" + !!store.remoteBusy[route.name] + ":" + JSON.stringify(store.remote[route.name] || null);
-  if (route.page === "home") return "home:" + store.sync.refreshing + ":" + store.sync.lastCompleted + ":" + store.sync.error + ":" + JSON.stringify(store.data.remotes) + ":" + JSON.stringify(store.remote);
+  // A background poll's start and end are not page changes: only its result is.
+  if (route.page === "home") return "home:" + store.sync.lastCompleted + ":" + JSON.stringify(store.data) + ":" + JSON.stringify(store.remote) + ":" + JSON.stringify(store.remoteBusy);
+  if (route.page === "notfound") return "notfound:" + location.pathname;
   return route.page;
 }
 
+// A redraw waits while someone is typing, choosing or reading a confirmation.
+// Open <details>, scroll position and focus survive redraws on their own,
+// because a redraw of the same page patches nodes in place (ui/morph.ts).
 function userIsInteracting(): boolean {
   const a = document.activeElement as HTMLElement | null;
-  if (a && (a.tagName === "INPUT" || a.tagName === "SELECT" || a.tagName === "TEXTAREA")) return true;
+  if (a && (a.tagName === "INPUT" || a.tagName === "SELECT" || a.tagName === "TEXTAREA" || a.isContentEditable)) return true;
   if (!$("modal").classList.contains("hidden")) return true;
+  if ($("detail").querySelector("[data-csel-pop]:not(.hidden), [data-rowmenu-pop]:not(.hidden)")) return true;
   return false;
+}
+
+function loadingView(text: string): string {
+  return `<div role="status" class="px-6 py-16 text-center text-[13px] ${theme.quiet}">${esc(text)}</div>`;
 }
 
 function viewForRoute(route: Route): string {
@@ -216,11 +265,27 @@ function viewForRoute(route: Route): string {
     case "remote-instance": return remoteView(route.name, store.remote[route.name], route.instance);
     case "instance": {
       const r = store.data.instances.find((i) => i.name === route.name) || null;
-      return instanceView(r);
+      if (r) return instanceView(r);
+      if (!store.localLoaded) return loadingView("Loading dev instances…");
+      return notFoundView("Instance not found",
+        `No dev instance named “${route.name}” is on this machine. It may have been deleted.`,
+        localHostPath(), "Show dev instances");
     }
     case "home": return hostsView();
-    default: return hostsView();
+    default: return notFoundView("Page not found", "This address does not match any page in the panel.");
   }
+}
+
+let detailPath: string | null = null;
+let enterTimer = 0;
+
+// The fade plays once per route change and never on a poll redraw.
+function playRouteEnter(detail: HTMLElement): void {
+  detail.classList.remove("route-enter");
+  void detail.offsetWidth;
+  detail.classList.add("route-enter");
+  window.clearTimeout(enterTimer);
+  enterTimer = window.setTimeout(() => detail.classList.remove("route-enter"), 260);
 }
 
 export function renderDetail(force: boolean): void {
@@ -236,13 +301,25 @@ export function renderDetail(force: boolean): void {
     ? [focused?.selectionStart ?? null, focused?.selectionEnd ?? null] : null;
   const inventoryWarning = store.sync.error && ["instance", "local-host", "create"].includes(route.page)
     ? '<p role="status" class="m-4 text-[12px] text-amber-600">Local inventory could not be refreshed. Existing rows may be stale; an empty list does not confirm there are no instances.</p>' : "";
-  $("detail").innerHTML = activityView() + inventoryWarning + viewForRoute(route);
-  if (route.page === "create") {
+  const html = activityView() + inventoryWarning + viewForRoute(route);
+  // Read the path after the view: a stack page may canonicalize its URL.
+  const path = location.pathname;
+  const replace = detailWriteMode(detailPath, path) === "replace";
+  detailPath = path;
+  const detail = $("detail");
+  const changed = patchHtml(detail, html, replace);
+  if (replace) {
+    if (!location.hash) detail.scrollTop = 0;
+    playRouteEnter(detail);
+  }
+  if (route.page === "create" && changed) {
     initCreateView();
     if (selection && focusId) {
       const replacement = document.getElementById(focusId) as HTMLInputElement | null;
-      replacement?.focus();
-      replacement?.setSelectionRange(selection[0] ?? null, selection[1] ?? null);
+      if (replacement && document.activeElement !== replacement) {
+        replacement.focus();
+        replacement.setSelectionRange(selection[0] ?? null, selection[1] ?? null);
+      }
     }
   }
 }

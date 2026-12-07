@@ -14,6 +14,8 @@ export const store: {
   operations: Record<string, Operation>;
   busy: Record<string, string>;   // instance name -> in-flight action
   usage: Usage | null;
+  usageLoading: boolean;
+  localLoaded: boolean;           // first local inventory answered (success or failure)
   remote: Record<string, RemoteInventory>;
   remoteBusy: Record<string, boolean>;
   hosting: HostingView | null;
@@ -28,6 +30,8 @@ export const store: {
   busy: {},
   operations: {},
   usage: null,
+  usageLoading: false,
+  localLoaded: false,
   remote: {},
   remoteBusy: {},
   hosting: null,
@@ -42,7 +46,8 @@ export const store: {
 export function thisServer() { return store.data.remotes.find(remote => remote.local); }
 export function localHostName(): string { return thisServer() ? "This server" : "Local host"; }
 export function localHostStatus(): string { return thisServer() ? "Instances and actions" : "This machine"; }
+// The server's own resource view is the same machine, so it carries the same name.
 export function remoteLabel(name: string): string {
-  return store.data.remotes.find(remote => remote.name === name)?.local ? "This server · resources" : name;
+  return store.data.remotes.find(remote => remote.name === name)?.local ? "This server" : name;
 }
 export function otherRemotes() { return store.data.remotes.filter(remote => !remote.local); }

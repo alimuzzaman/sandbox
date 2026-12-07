@@ -23,6 +23,8 @@ import { hostingStillChecking } from "./pages/hosting";
 import { shareLinks, shareStack } from "./pages/share";
 import { openCleanup } from "./pages/cleanup";
 import { signInStack } from "./pages/stack";
+import { remoteBusyVisible, routeLoads } from "./ui/refresh-policy";
+import type { Route } from "./router";
 import type { SbApi } from "./types";
 
 // ---- data refresh scheduler ----
@@ -33,18 +35,32 @@ let refreshInFlight: Promise<void> | null = null;
 let refreshQueued = false;
 const remoteInFlight = new Map<string, Promise<void>>();
 
-function loadRemote(name: string, mode: "fast" | "deep" = "fast"): Promise<void> {
+// `foreground` marks a refresh the user asked for. A background poll of a host
+// already on screen stays quiet: no busy flag, no disabled buttons, no redraw
+// until its answer differs from what is shown.
+function loadRemote(name: string, mode: "fast" | "deep" = "fast", foreground = false): Promise<void> {
   const active = remoteInFlight.get(name);
-  if (active && mode === "fast") return active;
+  if (active && mode === "fast") {
+    if (foreground && !store.remoteBusy[name]) {
+      store.remoteBusy[name] = true;
+      renderSidebar(false);
+      renderDetail(false);
+      active.catch(() => undefined).then(() => { delete store.remoteBusy[name]; renderSidebar(false); renderDetail(false); });
+    }
+    return active;
+  }
   const run = async (): Promise<void> => {
     if (active) await active;
-    store.remoteBusy[name] = true;
-    renderSidebar(false);
-    renderDetail(false);
+    const showBusy = remoteBusyVisible(foreground, !!store.remote[name]);
+    if (showBusy) {
+      store.remoteBusy[name] = true;
+      renderSidebar(false);
+      renderDetail(false);
+    }
     try {
       store.remote[name] = await fetchRemote(name, mode);
     } finally {
-      delete store.remoteBusy[name];
+      if (showBusy) delete store.remoteBusy[name];
       renderSidebar(false);
     }
   };
@@ -99,8 +115,9 @@ function scrollToHostingAnchor(): void {
 async function performRefresh(): Promise<void> {
   if (store.paused) return;
   store.sync.refreshing = true;
-  store.sync.error = null;
-  renderDetail(false);
+  // The previous error stays on screen until this refresh settles, so a
+  // persistent failure does not blink off and on with every poll.
+  let error: string | null = null;
   // The hosting view reads local files only; never hold it behind the slower
   // instance inventory.
   if (isHostingRoute()) void loadHosting();
@@ -120,6 +137,7 @@ async function performRefresh(): Promise<void> {
         ...data,
         remotes: remoteSummariesLoaded ? store.data.remotes : data.remotes,
       };
+      store.localLoaded = true;
       renderSidebar(false);
       renderDetail(false);
     });
@@ -130,7 +148,7 @@ async function performRefresh(): Promise<void> {
     if (failures.length === results.length) throw failures[0].reason;
     if (failures.length) {
       const failure = failures[0].reason;
-      store.sync.error = failure instanceof Error ? failure.message : "Refresh incomplete";
+      error = failure instanceof Error ? failure.message : "Refresh incomplete";
     }
     const route = currentRoute();
     if (route.page === "remote" || route.page === "remote-instance") {
@@ -141,10 +159,12 @@ async function performRefresh(): Promise<void> {
       await loadRemote(thisServer()!.name);
     }
     store.sync.lastCompleted = Date.now();
-  } catch (error) {
-    store.sync.error = error instanceof Error ? error.message : "Refresh failed";
+  } catch (failure) {
+    error = failure instanceof Error ? failure.message : "Refresh failed";
   } finally {
+    store.sync.error = error;
     store.sync.refreshing = false;
+    store.localLoaded = true;
     renderSidebar();
     renderDetail(false);
   }
@@ -166,16 +186,24 @@ function refresh(queueAfterCurrent = false): Promise<void> {
 }
 
 // ---- page-level handlers ----
-async function showUsage(): Promise<void> {
-  if (hostContext().kind !== "local") {
-    toast("Agent usage is available only for the local host", "err");
-    return;
-  }
-  navigate("/usage");
-  $("detail").innerHTML = `<div class="px-6 py-12 text-center text-neutral-400 text-[13px]">Loading agent usage…</div>`;
-  try { store.usage = await fetchUsage(); } catch { store.usage = { available: false }; }
-  renderDetail(true);
+// Usage loads whenever /usage is reached: sidebar link, typed URL, back/forward.
+let usageInFlight: Promise<void> | null = null;
+function loadUsage(): Promise<void> {
+  if (usageInFlight) return usageInFlight;
+  store.usageLoading = true;
+  renderDetail(false);
+  usageInFlight = (async () => {
+    try { store.usage = await fetchUsage(); } catch { store.usage = { available: false }; }
+    finally {
+      store.usageLoading = false;
+      usageInFlight = null;
+      renderDetail(false);
+    }
+  })();
+  return usageInFlight;
 }
+
+function showUsage(): void { navigate("/usage"); }
 
 function goHome(): void { navigate("/"); }
 function selectInstance(name: string): void { navigate(instancePath(name)); }
@@ -187,7 +215,7 @@ function requireLocal(action: string): boolean {
 }
 async function refreshRemote(name: string, deep = false): Promise<void> {
   try {
-    await loadRemote(name, deep ? "deep" : "fast");
+    await loadRemote(name, deep ? "deep" : "fast", true);
     renderDetail(true);
   } catch {
     toast("remote inventory refresh failed", "err");
@@ -196,7 +224,7 @@ async function refreshRemote(name: string, deep = false): Promise<void> {
 
 async function refreshHosts(): Promise<void> {
   const names = store.data.remotes.filter(remote => remote.control_ready).map(remote => remote.name);
-  const outcomes = await Promise.allSettled(names.map(name => loadRemote(name)));
+  const outcomes = await Promise.allSettled(names.map(name => loadRemote(name, "fast", true)));
   const failed = outcomes.filter(outcome => outcome.status === "rejected").length;
   if (failed) toast(`${failed} host ${failed === 1 ? "refresh" : "refreshes"} failed`, "err");
   renderDetail(true);
@@ -237,6 +265,15 @@ const sb: SbApi & { copyText: (t: string, b: HTMLElement) => void } = {
 };
 window.sb = sb;
 
+// The same loads for every way of reaching a page. The first paint leaves the
+// inventory to the poller, which starts right after it.
+function startRouteLoads(route: Route, navigation: boolean): void {
+  const loads = routeLoads(route);
+  if (loads.hosting) refreshHosting();
+  if (loads.usage) void loadUsage();
+  if (loads.inventory && navigation) void refresh();
+}
+
 // ---- boot ----
 function boot(): void {
   // Mutations request one follow-up refresh if a passive poll is already in
@@ -256,12 +293,6 @@ function boot(): void {
   ($("newBtn") as HTMLButtonElement).onclick = doCreate;
   ($("startAll") as HTMLButtonElement).onclick = () => { if (requireLocal("Start all")) act("*", "start-all"); };
   ($("stopAll") as HTMLButtonElement).onclick = () => { if (requireLocal("Stop all")) act("*", "stop-all"); };
-  ($("usageBtn") as HTMLAnchorElement).onclick = (event) => {
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void showUsage();
-  };
   ($("helpBtn") as HTMLButtonElement).onclick = showHelp;
   ($("termBtn") as HTMLButtonElement).onclick = () => {
     if (!requireLocal("Terminal")) return;
@@ -275,10 +306,7 @@ function boot(): void {
   onRoute((route) => {
     closeNavigation();
     render();
-    if (isHostingRoute(route)) refreshHosting();
-    if (route.page === "remote" || route.page === "remote-instance" || route.page === "home" || route.page === "local-host") {
-      void refresh();
-    }
+    startRouteLoads(route, true);
     if (route.page === "instance" && route.console) {
       // Deep-linked console: open the terminal for that instance.
       openTerminal(route.name);
@@ -289,7 +317,7 @@ function boot(): void {
 
   // Initial paint from current URL, then start polling.
   render();
-  if (isHostingRoute()) refreshHosting();
+  startRouteLoads(currentRoute(), false);
   const r0 = currentRoute();
   if (r0.page === "instance" && r0.console) openTerminal(r0.name);
   startPolling();

@@ -994,11 +994,12 @@ CPU sum can exceed 100% on multicore hosts. This requires diagnostics schema 2;
 update an older installed remote through the supported Sandbox lifecycle first.
 
 Open the local dashboard with `./sb web`, then choose a configured remote from the
-**Remotes** rail. Its inventory page shows hosted-instance counts, running/stopped
-state, per-instance container memory/CPU attribution, process/apps, containers, jobs,
-RAM/load/disk, and storage evidence. The quick view is cache-only and may be partial;
-**Rebuild attribution** performs a bounded deep refresh through the authenticated
-service. Unknown and overlapping values are shown as unknown/non-additive rather than
+host picker. Its inventory page shows hosted apps, Sandbox dev instances, RAM, load
+and disk first; the storage breakdown, other measurements, and the process and
+container tables sit in collapsed sections below. The quick snapshot is cache-only and
+may be partial; **Full rescan** performs a bounded deep refresh through the authenticated
+service. Redraws from the 30-second poll patch the page in place, so open sections,
+menus and typed text stay as they are. Unknown and overlapping values are shown as unknown/non-additive rather than
 treated as safe cleanup candidates.
 
 The dashboard uses a loopback HTTP BFF with one in-flight refresh per resource and

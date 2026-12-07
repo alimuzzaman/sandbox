@@ -20,7 +20,7 @@ class WebPollerTests(unittest.TestCase):
         result = run_test_process(
             [node, "--test", "src/web/tests/poller.test.ts", "src/web/tests/hostlabels.test.ts",
              "src/web/tests/sharelabels.test.ts", "src/web/tests/stack-route.test.ts",
-             "src/web/tests/stackfacts.test.ts"],
+             "src/web/tests/stackfacts.test.ts", "src/web/tests/morph.test.ts"],
             cwd=ROOT, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-1000:])
@@ -42,6 +42,27 @@ class WebPollerTests(unittest.TestCase):
         for text in ("unclassified, protected", "applied before tracking", "delivery unverified",
                      "Hosted apps (sb host apply / stacks)", "Sandbox dev instances", "point-in-time"):
             self.assertIn(text, bundle)
+
+    def test_page_shell_fades_only_on_route_changes(self):
+        from sandbox.core._paths import _WEB_PAGE
+        dev = (ROOT / "src" / "web" / "index.html").read_text(encoding="utf-8")
+        for name, page in (("_WEB_PAGE", _WEB_PAGE), ("index.html", dev)):
+            with self.subTest(page=name):
+                # A poll redraw must never replay the fade on every panel child.
+                self.assertNotIn("#detail > * {", page)
+                self.assertIn("#detail.route-enter > * { animation: fadein", page)
+                # No imitation window controls.
+                for color in ("#ff5f57", "#febc2e", "#28c840"):
+                    self.assertNotIn(color, page)
+                self.assertIn('id="primaryNav"', page)
+                self.assertNotIn('id="usageBtn"', page)
+
+    def test_vendored_bundle_patches_redraws_in_place(self):
+        bundle = (ROOT / "config" / "sandbox-web.js").read_text(encoding="utf-8")
+        for text in ("route-enter", "data-morph-preserve", "data-rowmenu-pop", "Live on this server",
+                     "Ready to clean up", "Page not found", "Loading agent usage"):
+            self.assertIn(text, bundle)
+        self.assertNotIn("This server · resources", bundle)
 
 
 if __name__ == "__main__":

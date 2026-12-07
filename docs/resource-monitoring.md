@@ -595,7 +595,7 @@ directory index is marked `cached` in the inventory. Workspace materialization
 locks stay outside every cleanup tier because an interrupted operation can
 retain its lock for recovery.
 
-**Rebuild attribution** can spend up to 180 seconds on its storage scan.
+**Full rescan** (formerly "Rebuild attribution") can spend up to 180 seconds on its storage scan.
 A second request to the same server process reports that a scan is pending.
 Use the installed runtime revision that includes this change for remote refreshes.
 

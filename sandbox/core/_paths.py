@@ -568,7 +568,6 @@ _WEB_PAGE = """<!doctype html>
     body.nav-open #appSidebar { display: flex; }
     body.nav-open #navBackdrop { display: block; position: fixed; inset: 2.25rem 0 0;
       z-index: 45; background: #0006; }
-    #appTitlebar > span { display: none; }
     #appContent > footer { height: auto; min-height: 3rem; flex-wrap: wrap; padding: .5rem .75rem; }
   }
   @media (max-width: 767px) and (prefers-color-scheme: dark) {
@@ -586,33 +585,31 @@ _WEB_PAGE = """<!doctype html>
   #conBody { background:
     linear-gradient(180deg, rgba(255,255,255,.015), transparent 120px); }
 
-  /* fade-in for panel content swaps */
-  #detail > * { animation: fadein .18s ease; }
+  /* fade-in on route changes only; poll redraws patch the panel in place */
+  #detail.route-enter > * { animation: fadein .18s ease; }
   @keyframes fadein { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { #detail.route-enter > * { animation: none; } }
+  @media (max-width: 639px) { #console:not(.w-0) { width: 100vw; } }
 </style></head>
 <body class="font-sans bg-page dark:bg-page-dark text-ink dark:text-ink-dark antialiased h-screen overflow-hidden flex flex-col">
 
-<!-- Desktop title bar (window chrome) -->
+<!-- Title bar -->
 <div id="appTitlebar" class="h-9 shrink-0 flex items-center px-3.5 gap-2 border-b border-brd dark:border-brd-dark
      bg-neutral-100/80 dark:bg-neutral-900/80 backdrop-blur select-none">
   <button id="navToggle" type="button" aria-controls="appSidebar" aria-expanded="false">Menu</button>
-  <span class="w-3 h-3 rounded-full" style="background:#ff5f57"></span>
-  <span class="w-3 h-3 rounded-full" style="background:#febc2e"></span>
-  <span class="w-3 h-3 rounded-full" style="background:#28c840"></span>
   <div id="appTitle" class="flex-1 text-center text-[12px] font-medium text-neutral-500 dark:text-neutral-400">
     Sandbox — WordPress dev environments</div>
-  <span class="w-12"></span>
 </div>
 
 <div class="flex flex-1 min-h-0">
-  <!-- Sidebar: instance list (Local-style) -->
+  <!-- Sidebar: host picker, sections, instance list -->
   <button id="navBackdrop" type="button" tabindex="-1" aria-label="Close navigation"></button>
   <aside id="appSidebar" aria-label="Sandbox navigation" class="w-60 shrink-0 border-r border-brd dark:border-brd-dark
                 bg-neutral-100/60 dark:bg-neutral-950 flex flex-col">
     <div id="hostSelectorSlot" class="border-b border-brd px-2 py-1.5 dark:border-brd-dark"></div>
+    <nav id="primaryNav" aria-label="Sections" class="border-b border-brd px-2 py-2 space-y-0.5 dark:border-brd-dark"></nav>
     <div class="flex items-center px-3 pt-3 pb-1 text-[11px] font-medium uppercase tracking-wide
-                text-neutral-400"><span>Dev instances</span><span id="runcount" class="ml-auto"></span></div>
-    <a id="hostedcount" data-link href="/hosting" class="hidden px-3 pb-1 text-[11px] text-neutral-500 hover:underline dark:text-neutral-400"></a>
+                text-neutral-400"><span id="listTitle">Instances</span><span id="runcount" class="ml-auto"></span></div>
     <nav id="list" class="flex-1 overflow-auto px-2 pb-2 space-y-0.5"></nav>
     <div class="p-2 border-t border-brd dark:border-brd-dark space-y-0.5">
       <button id="newBtn" class="w-full text-[13px] px-3 py-2 rounded
@@ -622,15 +619,7 @@ _WEB_PAGE = """<!doctype html>
       <button id="termBtn" class="w-full text-[13px] px-3 py-2 rounded text-left
         text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800
         flex items-center gap-2">
-        <span class="text-[13px] leading-none font-mono">›_</span> Terminal</button>
-      <a id="hostingBtn" href="/hosting" data-link class="w-full text-[13px] px-3 py-2 rounded text-left
-        text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800
-        flex items-center gap-2">
-        <span class="text-[13px] leading-none">⧉</span> Stacks &amp; sites</a>
-      <a id="usageBtn" href="/usage" data-link class="w-full text-[13px] px-3 py-2 rounded text-left
-        text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800
-        flex items-center gap-2">
-        <span class="text-[13px] leading-none">◴</span> Agent usage</a>
+        <span class="text-[13px] leading-none font-mono">›_</span> <span id="termLabel" class="truncate">Terminal</span></button>
       <button id="helpBtn" class="w-full text-[13px] px-3 py-2 rounded text-left
         text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800
         flex items-center gap-2">

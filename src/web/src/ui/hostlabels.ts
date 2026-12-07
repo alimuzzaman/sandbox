@@ -69,14 +69,39 @@ export function lifetimeLabel(view: LifetimeLike | undefined): string {
   if (!view || (view.classification === "unknown" && view.reason !== "loading")) return "lifetime unknown";
   if (view.classification === "unknown") return "lifetime loading…";
   if (view.classification !== "recorded" || !view.lifetime) return UNCLASSIFIED;
-  return view.canonical ? `${view.lifetime} · canonical` : view.lifetime;
+  return view.canonical ? `${view.lifetime} · main copy` : view.lifetime;
 }
 
-/** Only a valid record can ever read as reapable. */
+export const MAIN_COPY_TITLE = "The canonical copy for this project; cleanup of temporary copies never removes it.";
+
+export const READY_TO_CLEAN = "Ready to clean up";
+
+/** Only a valid record can ever read as ready to clean up (reap-eligible). */
 export function reapLabel(view: LifetimeLike | undefined): string {
-  if (!view || view.classification === "unknown") return "unknown";
-  if (view.classification !== "recorded") return "protected";
-  return view.reap_eligible ? `reapable${view.reap_reason ? ` · ${view.reap_reason}` : ""}` : "not reapable";
+  if (!view || view.classification === "unknown") return "Unknown";
+  if (view.classification !== "recorded") return "Protected";
+  return view.reap_eligible ? `${READY_TO_CLEAN}${view.reap_reason ? ` (${view.reap_reason})` : ""}` : "Active";
+}
+
+/** Copies the server would remove on its next cleanup pass, or is removing now. */
+export function cleanupDueCount(rows: LifetimeLike[]): number {
+  return rows.filter(row => row.classification === "recorded" &&
+    (row.reap_eligible || row.state === "reaping")).length;
+}
+
+/** A host inventory's evidence in plain words: how much was read, and how. */
+export function snapshotLabel(status: string | null | undefined, mode: string | null | undefined): string {
+  const scan = mode === "deep" ? "Full scan" : "Quick snapshot";
+  if (status === "complete") return scan;
+  if (status === "partial") return `${scan} · some values unknown`;
+  return "Snapshot unavailable";
+}
+
+export type NavKey = "overview" | "hosting" | "instances" | "usage";
+
+/** Primary sections. A server that hosts apps leads with them. */
+export function navOrder(serverMode: boolean): NavKey[] {
+  return serverMode ? ["hosting", "overview", "instances", "usage"] : ["overview", "instances", "hosting", "usage"];
 }
 
 /** "Start all" / "Stop all" act on Sandbox dev instances only; hide them when there are none. */

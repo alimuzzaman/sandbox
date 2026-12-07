@@ -10,7 +10,8 @@ import { shareButtons } from "./share";
 import { stackSignInAction } from "../ui/stack-signin";
 import type { HostedTargets, HostingApply, HostingHealth, HostingServer, HostingStack, HostingTarget, LifetimeRow, LifetimeView } from "../types";
 import {
-  applyLabel, compareLifetimes, expiryTone, lifetimeLabel, reapLabel, timeLeft, CPU_LABEL, CPU_TITLE, type Tone,
+  applyLabel, cleanupDueCount, compareLifetimes, expiryTone, lifetimeLabel, reapLabel, timeLeft,
+  CPU_LABEL, CPU_TITLE, MAIN_COPY_TITLE, READY_TO_CLEAN, type Tone,
 } from "../ui/hostlabels";
 
 const when = (epoch: number | null | undefined): string =>
@@ -113,7 +114,8 @@ function lifetimeBadge(view: LifetimeView | undefined): string {
   const title = view?.classification === "unclassified"
     ? (view.reason === "invalid" ? "The lifetime record could not be read or is invalid; server cleanup never removes it."
       : "No lifetime record; server cleanup never removes it.")
-    : view?.classification === "unknown" ? "This source's lifetime records could not be read yet." : "";
+    : view?.classification === "unknown" ? "This source's lifetime records could not be read yet."
+    : view?.canonical ? MAIN_COPY_TITLE : "";
   return badge(lifetimeLabel(view), TONE_BADGE[tone], title);
 }
 
@@ -127,7 +129,9 @@ function expiryCell(view: LifetimeView | undefined): string {
 
 function reapCell(view: LifetimeView | undefined): string {
   const text = reapLabel(view);
-  return text.startsWith("reapable") ? badge(text, TONE_BADGE.bad) : `<span class="${theme.quiet}">${esc(text)}</span>`;
+  return text.startsWith(READY_TO_CLEAN)
+    ? badge(text, TONE_BADGE.bad, "The server removes this copy on its next cleanup pass (reap-eligible).")
+    : `<span class="${theme.quiet}">${esc(text)}</span>`;
 }
 
 function lifetimeLine(view: LifetimeView): string {
@@ -147,7 +151,7 @@ function lifetimesSection(rows: LifetimeRow[]): string {
     const name = row.card
       ? `<a href="#${esc(encodeURIComponent(anchor))}" class="font-medium text-blue-700 hover:underline dark:text-blue-300">${esc(row.name)}</a>`
       : `<span class="font-medium">${esc(row.name)}</span>`;
-    const sub = [row.ref_branch || "", row.source === "this-server" ? "" : row.remote, row.card ? "" : "no card"]
+    const sub = [row.ref_branch || "", row.source === "this-server" ? "" : row.remote, row.card ? "" : "No active app"]
       .filter(Boolean).join(" · ");
     return `<tr class="border-t border-neutral-200 align-top dark:border-neutral-800">
       <td class="break-words p-3 text-[12px]">${name}${sub ? `<div class="mt-0.5 text-[11px] ${theme.quiet}">${esc(sub)}</div>` : ""}</td>
@@ -158,11 +162,16 @@ function lifetimesSection(rows: LifetimeRow[]): string {
       <td class="p-3 text-[12px]">${row.state ? esc(row.state) : `<span class="${theme.quiet}">—</span>`}</td>
       <td class="p-3 text-[12px] tabular-nums">${row.classification === "recorded" ? esc(String(row.extended_count)) : `<span class="${theme.quiet}">—</span>`}</td></tr>`;
   }).join("");
-  return `<section class="space-y-3"><div class="flex flex-wrap items-end justify-between gap-2"><h2 class="text-[14px] font-semibold">Lifetimes</h2>
-    <span class="text-[11px] ${theme.quiet}">temporary copies nearest expiry first · read-only; cleanup runs on the server</span></div>
+  // Secondary to the stacks themselves: collapsed, with a count of copies due for cleanup.
+  const due = cleanupDueCount(rows);
+  const dueBadge = due ? badge(`${due} ready to clean up`, TONE_BADGE.bad) : "";
+  return `<details id="hosting-lifetimes" class="group space-y-3"><summary class="flex cursor-pointer list-none flex-wrap items-center gap-2 rounded-lg py-1 focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <svg aria-hidden="true" class="h-4 w-4 shrink-0 text-neutral-400 transition-transform group-open:rotate-90" viewBox="0 0 24 24" fill="none"><path d="m9 6 6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <h2 class="text-[14px] font-semibold">Lifetimes</h2>${badge(`${rows.length} cop${rows.length === 1 ? "y" : "ies"}`, TONE_BADGE.quiet)}${dueBadge}
+    <span class="ml-auto text-[11px] ${theme.quiet}">temporary copies nearest expiry first · read-only; cleanup runs on the server</span></summary>
     <div class="overflow-x-auto ${theme.panel}"><table class="w-full min-w-[760px] text-left"><thead><tr>${
       ["Copy", "Owner", "Lifetime", "Expires", "Cleanup", "State", "Extended"]
-        .map(label => `<th scope="col" class="p-3 ${theme.label}">${label}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div></section>`;
+        .map(label => `<th scope="col" class="p-3 ${theme.label}">${label}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div></details>`;
 }
 
 function field(label: string, value: string): string {
@@ -289,7 +298,8 @@ export function hostingView(): string {
   const stacks = data.stacks.length ? `<section class="space-y-4"><div class="flex items-center justify-between"><h2 class="text-[14px] font-semibold">Stacks</h2><span class="text-[11px] ${theme.quiet}">${data.stacks.length} stack${data.stacks.length === 1 ? "" : "s"}</span></div>${data.stacks.map(stackCard).join("")}</section>` : "";
   const targets = data.targets.length ? `<section class="space-y-4"><div class="flex items-center justify-between"><h2 class="text-[14px] font-semibold">Hosted sites</h2><span class="text-[11px] ${theme.quiet}">projects hosted with <code>sb host apply</code>, without a stack</span></div>${data.targets.map(targetRow).join("")}</section>` : "";
   const lifetimes = lifetimesSection(data.lifetimes || []);
-  return `<div class="${theme.page}"><div class="${theme.shell} space-y-6">${header}${partial}${empty}${lifetimes}${stacks}${targets}</div></div>`;
+  // Stacks and sites first; the lifetime ledger is reference material below them.
+  return `<div class="${theme.page}"><div class="${theme.shell} space-y-6">${header}${partial}${empty}${stacks}${targets}${lifetimes}</div></div>`;
 }
 
 export function hostingStillChecking(): boolean {

@@ -8,6 +8,8 @@ const tkSum = (u: TokenBucket): number =>
 
 export function usageView(): string {
   const u = store.usage;
+  if (!u && store.usageLoading)
+    return `<div role="status" class="px-6 py-12 text-center text-neutral-400 text-[13px]">Loading agent usage…</div>`;
   if (!u || !u.available)
     return `<div class="px-6 py-12 text-center text-neutral-400 text-[14px]">
       No supported agent-usage data found.</div>`;
@@ -36,15 +38,15 @@ export function usageView(): string {
       <span class="flex-1 text-neutral-400 truncate">${(s.instances || []).join(", ") || "—"}</span>
       <span class="text-neutral-500">${fmtN(s.tokens)}</span>
       <span class="w-16 text-right text-neutral-700 dark:text-neutral-200">${fmt$(s.cost)}</span></div>`).join("");
-  return `<div class="px-6 py-6 max-w-3xl">
+  return `<div class="px-4 py-6 sm:px-6 max-w-3xl">
     <h1 class="text-[19px] font-semibold text-neutral-900 dark:text-neutral-50">Agent usage</h1>
     <p class="mt-1 text-[12.5px] text-neutral-400">Local host telemetry only. Currently collected from Claude sessions; this collector does not yet include Codex. Cost is <b>estimated</b> from public per-token prices.</p>
-    <div class="mt-5 grid grid-cols-3 gap-3">
+    <div class="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
       ${statCard("Total tokens", fmtN(u.tokens))}
       ${statCard("Estimated cost", fmt$(u.cost))}
       ${statCard("Sessions", fmtN(sessions.length) + (sessions.length >= 25 ? "+" : ""))}
     </div>
-    <div class="mt-5 grid grid-cols-2 gap-3 text-[12px] text-neutral-400">
+    <div class="mt-5 grid grid-cols-1 gap-3 text-[12px] text-neutral-400 sm:grid-cols-2">
       <div class="rounded-lg border border-brd dark:border-brd-dark p-3">in ${fmtN(t.in)} · out ${fmtN(t.out)}</div>
       <div class="rounded-lg border border-brd dark:border-brd-dark p-3">cache write ${fmtN(t.cw)} · cache read ${fmtN(t.cr)}</div>
     </div>
@@ -54,7 +56,7 @@ export function usageView(): string {
       <div class="flex items-center gap-3 py-1 text-[11px] uppercase tracking-wide text-neutral-400 border-b border-brd dark:border-brd-dark">
         <span>id</span><span class="w-16">model</span><span class="flex-1">instances</span><span>tokens</span><span class="w-16 text-right">cost</span></div>
       ${sess}</div>
-    <button onclick="sb.showUsage()" class="mt-5 text-[13px] text-accent dark:text-blue-400 hover:underline">↻ Refresh</button>
+    <button onclick="sb.showUsage()" ${store.usageLoading ? "disabled" : ""} class="mt-5 text-[13px] text-accent dark:text-blue-400 hover:underline">${store.usageLoading ? "Refreshing…" : "↻ Refresh"}</button>
   </div>`;
 }
 

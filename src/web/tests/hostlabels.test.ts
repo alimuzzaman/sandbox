@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   applyLabel, timeLeft, lifetimeLabel, reapLabel, expiryTone, showBulkActions, hostedCountText,
   humanReason, compareLifetimes, CPU_LABEL, CPU_TITLE, type LifetimeLike,
+  cleanupDueCount, snapshotLabel, navOrder,
 } from "../src/ui/hostlabels.ts";
 
 const NOW = 1_800_000_000;
@@ -55,7 +56,7 @@ test("expiry tone flags expired and near-expiry copies", () => {
 
 test("lifetime labels: unclassified is protected, unknown is not guessed", () => {
   assert.equal(lifetimeLabel(lifetime()), "temporary");
-  assert.equal(lifetimeLabel(lifetime({ lifetime: "hosted", canonical: true })), "hosted · canonical");
+  assert.equal(lifetimeLabel(lifetime({ lifetime: "hosted", canonical: true })), "hosted · main copy");
   assert.equal(lifetimeLabel(lifetime({ classification: "unclassified", reason: "invalid", lifetime: null })),
     "unclassified, protected");
   assert.equal(lifetimeLabel(lifetime({ classification: "unclassified", reason: "no_record", lifetime: null })),
@@ -66,13 +67,13 @@ test("lifetime labels: unclassified is protected, unknown is not guessed", () =>
 });
 
 test("reap labels never call an unclassified or unknown row reapable", () => {
-  assert.equal(reapLabel(lifetime({ reap_eligible: true, reap_reason: "expired" })), "reapable · expired");
-  assert.equal(reapLabel(lifetime()), "not reapable");
+  assert.equal(reapLabel(lifetime({ reap_eligible: true, reap_reason: "expired" })), "Ready to clean up (expired)");
+  assert.equal(reapLabel(lifetime()), "Active");
   assert.equal(reapLabel(lifetime({ classification: "unclassified", reason: "invalid", lifetime: null, reap_eligible: true })),
-    "protected");
+    "Protected");
   assert.equal(reapLabel(lifetime({ classification: "unknown", reason: "loading", lifetime: null, reap_eligible: true })),
-    "unknown");
-  assert.equal(reapLabel(undefined), "unknown");
+    "Unknown");
+  assert.equal(reapLabel(undefined), "Unknown");
 });
 
 test("bulk instance actions only with dev instances; hosted count text", () => {
@@ -101,4 +102,26 @@ test("host page rows sort temporary copies near expiry first", () => {
   const order = [...rows].sort(compareLifetimes).map(row => `${row.lifetime}:${row.expires_at ?? "-"}`);
   assert.deepEqual(order, [`temporary:${NOW + 99999}`, `temporary:${NOW + 60}`, `temporary:${NOW + 9000}`,
     "hosted:-", "permanent:-", "null:-"]);
+});
+
+test("plain snapshot words replace evidence jargon", () => {
+  assert.equal(snapshotLabel("complete", "fast"), "Quick snapshot");
+  assert.equal(snapshotLabel("partial", "fast"), "Quick snapshot · some values unknown");
+  assert.equal(snapshotLabel("complete", "deep"), "Full scan");
+  assert.equal(snapshotLabel("unavailable", "fast"), "Snapshot unavailable");
+  assert.equal(snapshotLabel(undefined, undefined), "Snapshot unavailable");
+});
+
+test("cleanup-due count covers reap-eligible and reaping records only", () => {
+  assert.equal(cleanupDueCount([
+    lifetime({ reap_eligible: true, reap_reason: "expired" }),
+    lifetime({ state: "reaping" }),
+    lifetime(),
+    lifetime({ classification: "unclassified", reason: "invalid", lifetime: null, reap_eligible: true }),
+  ]), 2);
+});
+
+test("a server leads its navigation with stacks and sites", () => {
+  assert.deepEqual(navOrder(true), ["hosting", "overview", "instances", "usage"]);
+  assert.deepEqual(navOrder(false), ["overview", "instances", "hosting", "usage"]);
 });

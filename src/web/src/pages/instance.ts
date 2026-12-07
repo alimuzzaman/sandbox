@@ -74,13 +74,13 @@ export function instanceView(r: Instance | null): string {
         flex items-center gap-2">${b === "start" ? spinner("white") : "▶"} Start site</button>`;
 
   return `
-  <div class="px-6 pt-5 pb-3.5 border-b border-brd dark:border-brd-dark flex items-start gap-4">
+  <div class="px-6 pt-5 pb-3.5 border-b border-brd dark:border-brd-dark flex flex-wrap items-start gap-4">
     <div class="min-w-0">
       <div class="flex items-center gap-2.5">
         <h1 class="text-[19px] font-semibold text-neutral-900 dark:text-neutral-50 truncate">${esc(r.name)}</h1>
         ${statusPill(r.running)}
       </div>
-      <div class="mt-0.5 text-[12px] text-neutral-400 flex items-center gap-1">
+      <div class="mt-0.5 text-[12px] text-neutral-400 flex flex-wrap items-center gap-1 break-all">
         ${r.url} · <code>${esc(r.mcp_server)}</code></div>
     </div>
     <div class="ml-auto flex items-center gap-2">
@@ -88,7 +88,7 @@ export function instanceView(r: Instance | null): string {
       ${pillLink(r.url, "View site", r.running)}
     </div>
   </div>
-  <div class="px-6 py-3.5 flex items-center gap-2">
+  <div class="px-6 py-3.5 flex flex-wrap items-center gap-2">
     ${primaryBtn}
     <button onclick="sb.act('${r.name}','restart')" ${(!r.running || b) ? "disabled" : ""} class="px-4 py-1.5 rounded-full border
       border-brd dark:border-neutral-700 text-[13px] text-neutral-700 dark:text-neutral-300
@@ -151,7 +151,7 @@ export function instanceView(r: Instance | null): string {
         bg-app dark:bg-neutral-900 text-[13px] focus:border-accent outline-none">
       <button class="${toolBtn}" onclick="sb.doInstall('${r.name}')">Install from .org</button>
     </div>
-    <div id="plugResults" class="mt-2 flex flex-col gap-1"></div>
+    <div id="plugResults" data-morph-preserve class="mt-2 flex flex-col gap-1"></div>
   </div>
 
   <div class="px-6 pb-8">

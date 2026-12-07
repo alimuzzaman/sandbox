@@ -496,7 +496,12 @@ def _require_local_executable(command, project_root: str, cwd_relative: str,
     _die(f"{payload['code']}: {payload['error']}")
 
 def _remote_status_reader(transport, remote_name: str):
-    """One remote status read; a transport blip becomes a retryable read failure."""
+    """One remote status read; a transport blip becomes a retryable read failure.
+
+    The job is already accepted, so no read failure may end the wait without
+    its job_id: anything the remote side raises (the home lookup before the
+    call included) counts as one failed read, retried inside the budget.
+    """
     from sandbox.application.job_wait import ObservationReadError
     from sandbox.core._remote import RemoteHomeResolutionTimeout
     from sandbox.transports.remote_jobs import RemoteJobTransportError
@@ -505,7 +510,7 @@ def _remote_status_reader(transport, remote_name: str):
         try:
             return transport.status(remote_name, job_id)
         except (RemoteJobTransportError, RemoteHomeResolutionTimeout,
-                subprocess.TimeoutExpired, OSError) as exc:
+                subprocess.TimeoutExpired, OSError, RuntimeError, ValueError) as exc:
             raise ObservationReadError(type(exc).__name__) from None
     return read
 

@@ -84,13 +84,26 @@ def emit(payload):
 
 
 def enter_phase(phase):
-    # Re-publish the capacity envelope naming the step now running, so a
-    # probe killed at its deadline still says which step stalled.
+    # Re-publish the envelope naming the step now running, so a probe killed
+    # at its deadline still says which step stalled.  Once lifecycle evidence
+    # is in, each envelope also carries every resource and category outcome
+    # measured so far: a kill then loses only the step that was running.
     global PHASE
     PHASE = phase
-    if ENVELOPE is not None:
-        ENVELOPE["category_outcomes"][0]["phase"] = phase
+    if ENVELOPE is None:
+        return
+    ENVELOPE["category_outcomes"][0]["phase"] = phase
+    if PROGRESS is None:
         emit(ENVELOPE)
+        return
+    measured_resources, measured_outcomes = PROGRESS
+    checkpoint = dict(ENVELOPE)
+    checkpoint["resources"] = list(measured_resources)
+    checkpoint["category_outcomes"] = [{
+        "category": "remote_probe", "status": "partial",
+        "reason": "probe_incomplete_in_" + phase, "phase": phase,
+    }] + [item for item in measured_outcomes if isinstance(item, dict)]
+    emit(checkpoint)
 
 BYTE_SIZE = re.compile(
     r"^([0-9]+(?:\.[0-9]+)?)\s*([kmgtpe]?i?b)?$", re.I,
@@ -650,8 +663,13 @@ def docker_inventory():
         "containers": [], "volumes": [], "networks": [], "images": [],
         "build_cache": [],
     }
+    # Container metadata (state, labels, mounts) decides what is safe to clean,
+    # so it is read in full first.  ``--size`` makes the engine walk every
+    # writable layer; container_sizes() pays for that last, inside its own
+    # share of the budget, so it cannot starve images, build cache and the
+    # deployment roots measured after the engine inventory.
     commands = (
-        ("containers", ["docker", "ps", "-aq"], ["docker", "inspect", "--size"]),
+        ("containers", ["docker", "ps", "-aq"], ["docker", "inspect"]),
         ("volumes", ["docker", "volume", "ls", "-q"], ["docker", "volume", "inspect"]),
         ("networks", ["docker", "network", "ls", "-q"], ["docker", "network", "inspect"]),
         ("images", ["docker", "image", "ls", "-q"], ["docker", "image", "inspect"]),
@@ -747,7 +765,65 @@ def docker_inventory():
     else:
         status = "timed_out" if code == 124 else "unavailable"
     outcomes.append({"category": "docker_build_cache", "status": status})
+    sized = inventory["containers"]
+    if REQUEST.get("target_kind") and REQUEST.get("target_locator"):
+        # A targeted revalidation reports one row; size only that one.
+        target = str(REQUEST.get("target_locator"))
+        sized = [
+            row for row in sized
+            if REQUEST.get("target_kind") == "container"
+            and str(row.get("Id") or row.get("Name") or "") == target
+        ]
+    container_sizes(sized)
     return inventory, outcomes
+
+
+# How the last container_sizes() pass ended: complete, partial (a container
+# vanished) or timed_out (its budget share ran out).
+CONTAINER_SIZE_STATE = "not_measured"
+
+
+def container_sizes(rows, share=0.35):
+    # Add SizeRw to inspected container rows, bounded to a share of what is
+    # left so the deployment and artifact categories still get measured.
+    global CONTAINER_SIZE_STATE
+    by_id = {}
+    for row in rows:
+        identifier = str(row.get("Id") or "")
+        if identifier:
+            by_id[identifier] = row
+    identifiers = list(by_id)
+    stop = min(time.monotonic() + budget_share(share), DEADLINE)
+    state = "complete"
+    for offset in range(0, len(identifiers), DOCKER_INSPECT_BATCH_SIZE):
+        left = stop - time.monotonic()
+        if left <= 0.05:
+            state = "timed_out"
+            break
+        batch = identifiers[offset:offset + DOCKER_INSPECT_BATCH_SIZE]
+        code, out, _err = run(
+            ["docker", "inspect", "--type=container", "--size",
+             "--format={{.Id}} {{json .SizeRw}}"]
+            + batch,
+            min(20.0, left),
+        )
+        for line in (out or "").splitlines():
+            parts = line.split()
+            if len(parts) != 2 or parts[0] not in by_id:
+                continue
+            try:
+                value = json.loads(parts[1])
+            except ValueError:
+                continue
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                by_id[parts[0]]["SizeRw"] = value
+        if code == 124:
+            state = "timed_out"
+            break
+        if code != 0:
+            state = "partial"
+    CONTAINER_SIZE_STATE = state
+    return state
 
 def observation(kind, locator, display, owner_kind, owner_id, classification,
                 size_state, size_bytes, reclaimable, references=(), evidence=(),
@@ -3252,7 +3328,7 @@ def scan():
     # Capacity costs microseconds and is the one answer a full disk always
     # needs.  Publish it before any bounded work so a probe that is killed
     # later still reports it instead of reporting nothing at all.
-    global ENVELOPE
+    global ENVELOPE, PROGRESS
     ENVELOPE = {
         "stage": "envelope",
         "identity": identity,
@@ -3280,6 +3356,19 @@ def scan():
         lifecycle_complete,
         lifecycle_outcomes,
     ) = lifecycle_evidence(workspace_projection)
+    workspace_outcome = {
+        "category": "workspace_ownership",
+        "status": (
+            "complete" if isinstance(workspace_projection, dict)
+            and not (workspace_projection.get("counts") or {}).get("incomplete")
+            and not (workspace_projection.get("counts") or {}).get("unresolved")
+            and not (workspace_projection.get("counts") or {}).get("conflict")
+            else "partial" if isinstance(workspace_projection, dict)
+            else "unavailable"
+        ),
+        "reason": "workspace_index_unavailable" if workspace_projection is None else None,
+    }
+    PROGRESS = ([], list(lifecycle_outcomes) + [workspace_outcome])
     enter_phase("docker_inventory")
     if FAST:
         inventory = {
@@ -3297,20 +3386,8 @@ def scan():
     else:
         inventory, outcomes = docker_inventory()
     outcomes.extend(lifecycle_outcomes)
-    outcomes.append({
-        "category": "workspace_ownership",
-        "status": (
-            "complete" if isinstance(workspace_projection, dict)
-            and not (workspace_projection.get("counts") or {}).get("incomplete")
-            and not (workspace_projection.get("counts") or {}).get("unresolved")
-            and not (workspace_projection.get("counts") or {}).get("conflict")
-            else "partial" if isinstance(workspace_projection, dict)
-            else "unavailable"
-        ),
-        "reason": "workspace_index_unavailable" if workspace_projection is None else None,
-    })
+    outcomes.append(workspace_outcome)
     resources = []
-    global PROGRESS
     PROGRESS = (resources, outcomes)
     deep = None
     if not targeted and focus is None and deep_requested:
@@ -3320,6 +3397,8 @@ def scan():
                 capacity,
                 tuple(Path(path) for path in protected_paths),
             )
+            # Later checkpoints and a failure record keep the finished result.
+            ENVELOPE["deep_attribution"] = deep
         except Exception:
             outcomes.append({
                 "category": "deep_attribution", "status": "unavailable",
@@ -3381,6 +3460,11 @@ def scan():
             continue
         raw_size = container.get("SizeRw")
         measured = isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
+        size_state = (
+            "measured" if measured
+            else "timed_out" if CONTAINER_SIZE_STATE == "timed_out"
+            else "unavailable"
+        )
         workspace_active = "workspace_active_reference" in owner_evidence
         if running or workspace_active:
             classification = "active"
@@ -3405,7 +3489,7 @@ def scan():
         resources.append(observation(
             "container", locator, str(container.get("Name") or locator).lstrip("/"),
             owner_kind, owner_id, classification,
-            "measured" if measured else "unavailable", raw_size if measured else None,
+            size_state, raw_size if measured else None,
             raw_size if measured and classification == "disposable_cache" else 0,
             references,
             (
@@ -3702,6 +3786,7 @@ def scan():
                 continue
         index_paths(managed_paths, budget_share(0.6), count_links=True)
     for root, category in ((DEPLOY, "deploy_worktrees"), (RUNTIME, "sandbox_runtime")):
+        enter_phase(category)
         if skip_worktrees_for_cache and root == DEPLOY:
             outcomes.append({
                 "category": category, "status": "skipped",
@@ -4157,13 +4242,17 @@ _STAGE_RANK = {"envelope": 0, "error": 1, "final": 2}
 def _salvage_payload(stdout: str) -> dict | None:
     """Keep the richest complete probe record the transport delivered.
 
-    The probe publishes a capacity envelope before it starts bounded work and
-    the full record last.  A probe that is killed mid-write therefore still
-    yields capacity, so a full disk never degrades to "unmeasurable".
+    The probe publishes a capacity envelope before it starts bounded work,
+    re-publishes it with everything measured so far as each step starts, and
+    writes the full record last.  A probe that is killed mid-write therefore
+    still yields capacity plus every finished category, and names the step it
+    was in, so a full disk never degrades to "unmeasurable".  Within a stage
+    the newest record wins; reading newest first stops at the final record
+    without parsing every checkpoint before it.
     """
     best = None
     best_rank = -1
-    for line in (stdout or "").splitlines():
+    for line in reversed((stdout or "").splitlines()):
         line = line.strip()
         if not line or not line.startswith("{"):
             continue
@@ -4174,8 +4263,10 @@ def _salvage_payload(stdout: str) -> dict | None:
         if not isinstance(candidate, dict) or not candidate.get("identity"):
             continue
         rank = _STAGE_RANK.get(str(candidate.get("stage") or ""), 0)
-        if rank >= best_rank:
+        if rank > best_rank:
             best, best_rank = candidate, rank
+            if rank == _STAGE_RANK["final"]:
+                break
     return best
 
 

@@ -209,11 +209,15 @@ def _transient_remote_error(exc: BaseException, args) -> RemoteJobTransportError
         from sandbox.remote_runtime.execution_capabilities import ExecutionCapabilityUnavailable
     except ImportError:
         return None
+    detail = None
     if isinstance(exc, RemoteHomeResolutionTimeout):
         code, message, retryable = "remote_home_resolution_timeout", str(exc), True
     elif isinstance(exc, RemoteMaterializationBusy):
         # Names an unsettled operation to inspect; a plain retry does not clear it.
         code, message, retryable = "remote_materialization_busy", str(exc), False
+        operation_id = getattr(exc, "operation_id", None)
+        if operation_id is not None:
+            detail = {"operation_id": operation_id}
     elif isinstance(exc, ExecutionCapabilityUnavailable):
         # Only a transient pre-acceptance probe failure is retryable; a
         # changed identity, a refusal or a missing contract is not.
@@ -228,7 +232,7 @@ def _transient_remote_error(exc: BaseException, args) -> RemoteJobTransportError
         message = f"a remote control call timed out after {int(exc.timeout or 0)} seconds"
     else:
         return None
-    mapped = RemoteJobTransportError(message, retryable=retryable)
+    mapped = RemoteJobTransportError(message, retryable=retryable, detail=detail)
     mapped.code = code
     return mapped
 

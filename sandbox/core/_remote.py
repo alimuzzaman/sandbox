@@ -115,12 +115,19 @@ class RemoteHomeResolutionTimeout(RuntimeError):
 
     error_code = "remote_home_resolution_timeout"
 
-    def __init__(self, timeout_seconds: int) -> None:
+    def __init__(self, timeout_seconds: int, *, attempts: int = 1,
+                 cause: str | None = None) -> None:
         self.timeout_seconds = timeout_seconds
-        super().__init__(
-            "remote Sandbox home resolution timed out after "
-            f"{timeout_seconds} seconds; no deploy mutation was attempted"
-        )
+        self.attempts = attempts
+        # A fixed label (see _TRANSIENT_SSH_FAILURES), never raw ssh stderr.
+        self.cause = cause
+        tries = f" on each of {attempts} attempts" if attempts > 1 else ""
+        if cause is None:
+            message = ("remote Sandbox home resolution timed out after "
+                       f"{timeout_seconds} seconds{tries}")
+        else:
+            message = f"remote Sandbox home resolution failed{tries}: {cause}"
+        super().__init__(message + "; no deploy mutation was attempted")
 
 
 class SourceNotGitCheckout(RuntimeError):
@@ -1664,29 +1671,80 @@ def resolve_sandbox_home(remote: dict, *, timeout: int = 15) -> str:
     return home
 
 
-def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int) -> str:
+# ssh's own connect or transport failures (exit 255) that a new session can
+# clear, each with the fixed label shown instead of ssh's stderr, which names
+# the host.
+_TRANSIENT_SSH_FAILURES = (
+    ("operation timed out", "ssh connection timed out"),
+    ("connection timed out", "ssh connection timed out"),
+    ("connection reset", "ssh connection reset"),
+    ("broken pipe", "ssh connection broken"),
+    ("connection closed by", "ssh connection closed"),
+    ("kex_exchange_identification", "ssh key exchange failed"),
+    ("ssh_exchange_identification", "ssh key exchange failed"),
+    ("no route to host", "no route to host"),
+    ("network is unreachable", "network unreachable"),
+    ("temporary failure in name resolution", "temporary name resolution failure"),
+)
+# Pauses before the second and third attempt.
+_HOME_RETRY_DELAYS = (0.5, 1.5)
+
+
+def _transient_ssh_failure(res) -> str | None:
+    """The fixed label of a retryable ssh connect/transport failure, else None."""
+    if getattr(res, "returncode", None) != 255:
+        return None
+    text = getattr(res, "stderr", "")
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    text = text.lower() if isinstance(text, str) else ""
+    for needle, label in _TRANSIENT_SSH_FAILURES:
+        if needle in text:
+            return label
+    return None
+
+
+def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) -> str:
+    """One validated home path; transient ssh failures get two more tries.
+
+    Only ssh's own connect/transport failures (exit 255 with a known message,
+    after the tailnet refusal check) are retried; ssh's ConnectTimeout ends
+    each of them well inside ``timeout``. A TimeoutExpired already spent the
+    caller's whole budget and is raised at once, as are a tailnet policy
+    refusal, a check prompt and a remote command failure.
+    """
     from sandbox.remote_runtime import tailnet_ssh
     timeout = normalize_remote_push_timeout(timeout)
-    refusal = None
-    try:
-        res = ssh_run(
-            remote, "echo ${SANDBOX_HOME:-$HOME/sandbox}", timeout=timeout
-        )
-    except subprocess.TimeoutExpired as exc:
-        if tailnet_ssh.joined(remote) and tailnet_ssh.symptom(exc) == tailnet_ssh.CHECK_REQUIRED:
-            refusal = tailnet_ssh.refusal_error(remote, tailnet_ssh.CHECK_REQUIRED)
-        else:
-            raise RemoteHomeResolutionTimeout(timeout) from exc
-    if refusal is not None:
-        raise refusal
-    if res.returncode != 0:
-        # Every SSH-only command resolves this home first, so a joined
-        # remote's tailnet SSH refusal is classified here, once.
-        refusal = tailnet_ssh.refusal_error(remote, tailnet_ssh.classify(
-            remote, res, lambda: ssh_run(remote, tailnet_ssh.PROBE_COMMAND,
-                                         timeout=tailnet_ssh.PROBE_TIMEOUT)))
+    pause = time.sleep if sleep is None else sleep
+    attempts = len(_HOME_RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        refusal = None
+        try:
+            res = ssh_run(
+                remote, "echo ${SANDBOX_HOME:-$HOME/sandbox}", timeout=timeout
+            )
+        except subprocess.TimeoutExpired as exc:
+            if tailnet_ssh.joined(remote) and tailnet_ssh.symptom(exc) == tailnet_ssh.CHECK_REQUIRED:
+                refusal = tailnet_ssh.refusal_error(remote, tailnet_ssh.CHECK_REQUIRED)
+            else:
+                raise RemoteHomeResolutionTimeout(timeout) from exc
         if refusal is not None:
             raise refusal
+        if res.returncode != 0:
+            # Every SSH-only command resolves this home first, so a joined
+            # remote's tailnet SSH refusal is classified here, once.
+            refusal = tailnet_ssh.refusal_error(remote, tailnet_ssh.classify(
+                remote, res, lambda: ssh_run(remote, tailnet_ssh.PROBE_COMMAND,
+                                             timeout=tailnet_ssh.PROBE_TIMEOUT)))
+            if refusal is not None:
+                raise refusal
+            cause = _transient_ssh_failure(res)
+            if cause is not None:
+                if attempt >= attempts:
+                    raise RemoteHomeResolutionTimeout(timeout, attempts=attempt, cause=cause)
+                pause(_HOME_RETRY_DELAYS[attempt - 1])
+                continue
+        break
     if res.returncode != 0 or type(res.stdout) is not str or not res.stdout:
         raise RuntimeError(
             f"could not resolve $SANDBOX_HOME on remote: "
@@ -2780,18 +2838,20 @@ def _remote_materialization_lock(remote: dict, target_path: str):
     try:
         try:
             lease.acquire()
-        except RemoteMaterializationBusy:
+        except RemoteMaterializationBusy as busy:
             # A sync this controller lost (timeout) left a completed receipt:
             # release that exact operation once, then take the lock.
             if _reconcile_recorded_materialization(remote, target_path) is None:
                 pending = recorded_materialization_operations(remote).get(target_path)
+                holder = pending or busy.operation_id
                 name = _materialization_key(remote) or "REMOTE"
                 raise RemoteMaterializationBusy(
                     "remote source materialization lock is busy"
-                    + (f" (operation {pending} of an earlier sync is still unsettled)" if pending else "")
+                    + (f" (operation {pending} of an earlier sync is still unsettled)" if pending
+                       else f" (held by operation {holder})" if holder else "")
                     + f"; inspect with `sb remote materialization inspect {name}"
-                    + (f" --operation-id {pending}" if pending else " --operation-id OPERATION_ID")
-                    + " --project-dir DIR`") from None
+                    + (f" --operation-id {holder}" if holder else " --operation-id OPERATION_ID")
+                    + " --project-dir DIR`", operation_id=holder) from None
             # Bind the new lease before acquiring, so a lost response records
             # this operation, not the one just released.
             lease = RemoteMaterializationLease(remote, target_path, ssh_run)

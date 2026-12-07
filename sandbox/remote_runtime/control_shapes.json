@@ -2361,8 +2361,10 @@
    "workspaces"
   ],
   "sandbox/core/remote_materialization.py": [
+   "<:COORDINATOR>:json.dumps(0)={holder_operation_id,schema_version,state}",
    "<:COORDINATOR>:read[content_digest]",
    "<:COORDINATOR>:read[exit_code]",
+   "<:COORDINATOR>:read[operation_id]",
    "<:COORDINATOR>:read[state]",
    "<:COORDINATOR>:read[step]",
    "<:COORDINATOR>:value={operation_id,schema_version,state,step}",
@@ -2384,9 +2386,13 @@
    "RemoteMaterializationLease.measure:read[content_digest]",
    "RemoteMaterializationLease.reconcile:read[state]",
    "RemoteMaterializationLease.run:read[exit_code]",
+   "_busy_holder:read[holder_operation_id]",
+   "_busy_holder:read[schema_version]",
+   "_busy_holder:read[state]",
    "acquire",
    "content_digest",
    "exit_code",
+   "holder_operation_id",
    "input_data",
    "intent_digest",
    "measure",
@@ -5363,5 +5369,5 @@
    "content_digest.head:subprocess.run(env=)={GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM,GIT_NO_REPLACE_OBJECTS,GIT_OPTIONAL_LOCKS,HOME,PATH}"
   ]
  },
- "spoken": 29
+ "spoken": 30
 }

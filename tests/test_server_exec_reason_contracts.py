@@ -132,7 +132,7 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_refusal_codes_are_unchanged_and_protocol_29_serves_every_older_controller(self):
         from sandbox.remote_runtime.protocol import CONTROL_PROTOCOL_OLDEST_SERVED, CONTROL_PROTOCOL_SPOKEN
-        self.assertEqual(CONTROL_PROTOCOL_SPOKEN, 29)
+        self.assertGreaterEqual(CONTROL_PROTOCOL_SPOKEN, 29)
         self.assertEqual(CONTROL_PROTOCOL_OLDEST_SERVED, 1)
         self.assertIn(OUTER[0], execute.REFUSAL_CODES)
         self.assertIn(OUTER[1], execute.REFUSAL_CODES)

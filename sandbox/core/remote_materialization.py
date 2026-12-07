@@ -31,6 +31,28 @@ if action == "acquire":
     try:
         os.mkdir(name, 0o700, dir_fd=parent_fd)
     except FileExistsError:
+        # Name the holder so the refusal can say what to inspect. Best effort:
+        # no lock is taken, and only a 32-hex id ever leaves this branch.
+        holder = None
+        try:
+            held = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+                control = os.open("control", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
+                try:
+                    data = os.read(control, 4097) if stat.S_ISREG(os.fstat(control).st_mode) else b""
+                finally:
+                    os.close(control)
+            finally:
+                os.close(held)
+            if len(data) <= 4096:
+                holder = json.loads(data).get("operation_id")
+        except Exception:
+            holder = None
+        if not (isinstance(holder, str) and len(holder) == 32 and
+                all(c in "0123456789abcdef" for c in holder)):
+            holder = None
+        print(json.dumps({"schema_version": 1, "state": "busy", "holder_operation_id": holder},
+                         sort_keys=True, separators=(",", ":")), flush=True)
         raise SystemExit(73)
     os.fsync(parent_fd)
 directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
@@ -149,8 +171,40 @@ class RemoteMaterializationUnknown(RuntimeError):
         )
 
 
+_OPERATION_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _valid_operation_id(value):
+    return value if isinstance(value, str) and _OPERATION_ID.fullmatch(value) else None
+
+
 class RemoteMaterializationBusy(RuntimeError):
-    """An existing operation owns the shared source directory lease."""
+    """An existing operation owns the shared source directory lease.
+
+    ``operation_id`` names the holder when the coordinator could read it, so a
+    caller can point at ``sb remote materialization inspect``; else None.
+    """
+
+    def __init__(self, message: str = "remote source materialization lock is busy",
+                 *, operation_id: str | None = None):
+        super().__init__(message)
+        self.operation_id = _valid_operation_id(operation_id)
+
+
+def _busy_holder(output):
+    """The holder id from a busy acquire's stdout, or None; never raises."""
+    try:
+        if isinstance(output, str):
+            output = output.encode("ascii")
+        if not isinstance(output, bytes) or len(output) > 4096:
+            return None
+        value = json.loads(output)
+        if (not isinstance(value, dict) or value.get("schema_version") != 1
+                or value.get("state") != "busy"):
+            return None
+        return _valid_operation_id(value.get("holder_operation_id"))
+    except (ValueError, UnicodeError, RecursionError):
+        return None
 
 
 class RemoteMaterializationMeasureFailed(RuntimeError):
@@ -186,7 +240,9 @@ class RemoteMaterializationLease:
             result = self.transport(self.remote, shlex.join(args), timeout=timeout,
                                     **({"input_data": input_data} if input_data is not None else {}))
             if action == "acquire" and result.returncode == 73:
-                raise RemoteMaterializationBusy("remote source materialization lock is busy")
+                raise RemoteMaterializationBusy(
+                    "remote source materialization lock is busy",
+                    operation_id=_busy_holder(getattr(result, "stdout", None)))
             if result.returncode != 0:
                 raise ValueError("missing remote completion receipt")
             output = result.stdout

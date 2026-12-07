@@ -52,6 +52,7 @@ def _resource_contract(payload: dict) -> dict:
         from sandbox.resources.cleanup_routine import host as cleanup_routine
 
         return cleanup_routine.handle(payload, live_revision=_live_runtime_revision())
+    from sandbox.resources.detached import _MAX_PROBE_BUDGET
     from sandbox.resources.remote import LocalProbeAdapter, _salvage_payload
 
     action = payload.get("action")
@@ -66,11 +67,18 @@ def _resource_contract(payload: dict) -> dict:
         raise ValueError("resource budget_seconds must be finite") from None
     if not math.isfinite(budget) or budget <= 0:
         raise ValueError("resource budget_seconds must be finite and positive")
+    # The probe plans its own work against budget_seconds, so a lower kill
+    # deadline here would stop it mid-step.  Refuse a budget the resource
+    # scan does not support instead of silently cutting it short.
+    if budget > _MAX_PROBE_BUDGET:
+        raise ValueError(
+            f"resource budget_seconds must be at most {_MAX_PROBE_BUDGET} seconds"
+        )
     adapter = LocalProbeAdapter()
     # Leave time to return the envelope before the client times out.
     # Mutation probes get a longer grace period to finish an active operation.
     grace = 2 if action == "observe" else 8
-    response = adapter._run(payload, min(max(budget + grace, 1), 900 + grace))
+    response = adapter._run(payload, max(budget + grace, 1))
     result = _salvage_payload(response.stdout) if action == "observe" else None
     if result is None:
         for line in reversed((response.stdout or "").splitlines()):

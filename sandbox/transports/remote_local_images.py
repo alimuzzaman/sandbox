@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 from sandbox.core import _remote
-from sandbox.hosting import local_images
+from sandbox.hosting import local_images, resumable_upload, chunk_upload
 from sandbox.resources.storage_floor import RESERVATION_RELEASE_PROGRAM
 
 _REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -23,8 +23,9 @@ _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 
 class RemoteLocalImageError(RuntimeError):
-    def __init__(self, code: str, message: str = "local image transport failed"):
+    def __init__(self, code: str, message: str = "local image transport failed", *, failure=None):
         self.code = code
+        self.failure = failure
         super().__init__(f"{code}: {message}")
 
 
@@ -193,9 +194,35 @@ finally:
 '''
 
 
+_RESUMABLE_STAGE_PROGRAM = RESERVATION_RELEASE_PROGRAM + resumable_upload.STAGE_PROGRAM
+
+
 def load_archive(remote_name: str, archive: Path, artifact: dict, *, timeout: int,
                  progress=None, cancelled=None, entry: dict | None = None,
-                 reservation_id: str | None = None, on_started=None) -> dict:
+                 reservation_id: str | None = None, on_started=None,
+                 resume_context: dict | None = None, upload_streams: int = 8) -> dict:
+    """V2 uses independent chunks; the legacy path remains for unbound callers."""
+    if type(upload_streams) is not int or not 1 <= upload_streams <= 8:
+        raise RemoteLocalImageError("local_images_upload_streams_invalid", "--upload-streams must be 1–8; default 8, explicit serial fallback 1.")
+    if resume_context is None:
+        return _prefix_load_archive(remote_name, archive, artifact, timeout=timeout, progress=progress,
+            cancelled=cancelled, entry=entry, reservation_id=reservation_id, on_started=on_started)
+    archive = Path(archive)
+    try: info = archive.lstat()
+    except OSError: raise RemoteLocalImageError("local_images_archive_unavailable") from None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077):
+        raise RemoteLocalImageError("local_images_archive_unsafe")
+    if ("members" not in artifact or reservation_id is None or resume_context.get("bundle_digest") != artifact["archive_sha256"]
+            or resume_context.get("archive_bytes") != artifact["archive_bytes"]):
+        raise RemoteLocalImageError("local_images_receipt_invalid")
+    from sandbox.transports.chunk_local_images import load_chunks
+    return load_chunks(_entry(remote_name) if entry is None else entry, archive, resume_context, reservation_id,
+        timeout=timeout, streams=upload_streams, progress=progress, cancelled=cancelled, on_started=on_started)
+
+
+def _prefix_load_archive(remote_name: str, archive: Path, artifact: dict, *, timeout: int,
+                 progress=None, cancelled=None, entry: dict | None = None,
+                 reservation_id: str | None = None, on_started=None, resume_context: dict | None = None) -> dict:
     """Verify the complete staged bytes before invoking the fixed Docker load."""
     started = time.monotonic()
     entry = _entry(remote_name) if entry is None else entry
@@ -219,16 +246,40 @@ def load_archive(remote_name: str, archive: Path, artifact: dict, *, timeout: in
         argv.append(str(1800 + (size + 1048575) // 1048576))
         if reservation_id is not None:
             argv.append(reservation_id)
+    if resume_context is not None:
+        if ("members" not in artifact or reservation_id is None
+                or resume_context.get("bundle_digest") != digest or resume_context.get("archive_bytes") != size):
+            raise RemoteLocalImageError("local_images_receipt_invalid")
+        argv = ["python3", "-c", _RESUMABLE_STAGE_PROGRAM, root,
+                json.dumps(resume_context, sort_keys=True, separators=(",", ":")), reservation_id,
+                str(1800 + (size + 1048575) // 1048576)]
     timeout -= time.monotonic() - started
     if timeout <= 0:
         raise RemoteLocalImageError("local_images_transfer_unknown")
     handshake = {}
-    if reservation_id is not None:
+    if resume_context is not None:
+        handshake["resume_frame"] = {"schema": 2, "state": "resume", "reservation_id": reservation_id,
+            "upload_id": local_images.canonical_digest(resume_context).split(":", 1)[1], "size": size}
+        handshake["on_started"] = on_started
+    elif reservation_id is not None:
         handshake["ready_frame"] = {"schema": 1, "state": "ready", "reservation_id": reservation_id}
         handshake["on_started"] = on_started
     result = local_images.stream_archive(
         _remote.ssh_command_args(entry, shlex.join(argv), multiplex=False),
         archive, timeout=timeout, progress=progress, cancelled=cancelled, **handshake)
+    if resume_context is not None:
+        preparation_errors = {
+            31: ("local_images_receipt_invalid", "Resume binding refused; use the original sealed v2 receipt and matching archives."),
+            36: ("local_images_partial_cache_full", "Retained upload cache is full; owner must inspect space/partials, then retry the same receipt; no cleanup bypass."),
+            37: ("local_images_partial_metadata_invalid", "Partial metadata was rejected; no archive bytes sent. Retry the same receipt to recreate its partial; no fallback."),
+            75: ("local_images_target_busy", "A worker fence or load quarantine blocks this upload; inspect the existing operation, then retry the same receipt; never delete its fence."),
+        }
+        if result["returncode"] in preparation_errors:
+            code, message = preparation_errors[result["returncode"]]
+            raise RemoteLocalImageError(code, message)
+    if result.get("resume_protocol_error"):
+        raise RemoteLocalImageError("local_images_resume_protocol_unsupported",
+            "worker did not offer upload protocol 2; no archive bytes sent, no automatic fallback; use a matching reviewed controller/runtime")
     if result["timed_out"] or result["cancelled"] or result["broken_pipe"]:
         raise RemoteLocalImageError("local_images_transfer_unknown")
     if result["returncode"] == 34 or ("members" in artifact and result["returncode"] != 0):
@@ -241,7 +292,7 @@ def load_archive(remote_name: str, archive: Path, artifact: dict, *, timeout: in
         raise RemoteLocalImageError("local_images_transfer_unknown") from None
     if frame != {"schema": 1, "state": "loaded", "bytes": size}:
         raise RemoteLocalImageError("local_images_transfer_unknown")
-    return frame
+    return {**frame, "resumed_bytes": result["resumed_bytes"]} if resume_context is not None else frame
 
 
 _PUBLISH_PROGRAM = r'''import hashlib,json,os,stat,sys,tempfile
@@ -425,6 +476,8 @@ class _TransferLease:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+        if process.stdout is not None:
+            process.stdout.close()
 
     def __exit__(self, exc_type, _exc, _traceback):
         lost = self.lost()
@@ -444,9 +497,10 @@ def target_image_lease(remote_name: str, project: str, environment: str,
     return _TransferLease(entry, timeout=timeout)
 
 
-_RECONCILE_PROGRAM = RESERVATION_RELEASE_PROGRAM + r"""
+_RECONCILE_PROGRAM = RESERVATION_RELEASE_PROGRAM + resumable_upload.UPLOAD_HELPERS_PROGRAM + chunk_upload.CLEANUP_PROGRAM + r"""
 import fcntl,json,os,stat,sys
-root,target=sys.argv[1:]
+root,target=sys.argv[1:3]
+keep=sys.argv[3] if len(sys.argv)>3 and sys.argv[3]!='-' else None
 def done(safe): print(json.dumps({'safe':safe},separators=(',',':')))
 if os.path.lexists(root+'/load-unverified'):
  done(False);sys.exit(0)
@@ -458,8 +512,14 @@ try:
  try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
  except BlockingIOError: done(False);sys.exit(0)
  if os.path.lexists(root+'/load-unverified'): done(False);sys.exit(0)
+ cleanup_partials(root+'/uploads')
+ removed=cleanup_chunk_plans(root+'/chunks',keep_receipt=keep,evict_other=True)
  store=os.path.dirname(root)+'/storage'
- if os.path.exists(store): release_storage_reservation(store,None,orphan_target=target)
+ if os.path.exists(store):
+  # Foreign pins are released only for fully reclaimed canonical plans. A
+  # peer reservation without an attributable cache remains untouched.
+  targets={target}|{os.path.normpath(os.path.join(os.path.dirname(os.path.dirname(root)),'deploy-src',project)) for project in removed}
+  for item in sorted(targets):release_storage_reservation(store,None,orphan_target=item)
  done(True)
 finally: os.close(fd)
 """
@@ -469,7 +529,7 @@ def _reconcile_reservations(entry: dict, receipt: dict, *, timeout: float = 30) 
     """Caller holds the engine lease; worker fence + marker prove orphans."""
     root = _local_image_root(entry)
     target = posixpath.normpath(posixpath.join(_remote.resolve_sandbox_home(entry), "deploy-src", receipt["project"]))
-    output = _checked(entry, shlex.join(["python3", "-c", _RECONCILE_PROGRAM, root, target]), timeout=timeout)
+    output = _checked(entry, shlex.join(["python3", "-c", _RECONCILE_PROGRAM, root, target, receipt["receipt_digest"] if receipt.get("schema") == local_images.RECEIPT_SCHEMA_V2 else "-"]), timeout=timeout)
     return json.loads(output) == {"safe": True}
 
 
@@ -529,7 +589,7 @@ def _storage_admission(entry: dict, receipt: dict, observation: dict, *,
         if mismatches:
             missing_bytes += artifact.get("archive_bytes", 0)
     if receipt["schema"] == local_images.RECEIPT_SCHEMA_V2:
-        # Reserve the complete immutable transport before the engine lease:
+        # Reserve the complete immutable transport under the engine lease:
         # a later locked observation can discover a changed tag.
         missing_bytes = sum(b["archive_bytes"] for b in receipt["bundles"].values())
     # The upload file and Docker's content-store import can coexist.
@@ -564,7 +624,7 @@ def _release_reservation(entry: dict, receipt: dict, reservation_id: str) -> Non
 
 def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: int,
                  artifact_timeout: int, machine_identity: str,
-                 registered_host_digest: str, progress=None,
+                 registered_host_digest: str, progress=None, upload_streams: int | None = None,
                  entry: dict | None = None) -> dict:
     deadline = time.monotonic() + timeout
     wrote = False
@@ -590,6 +650,9 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
 
     receipt, path = local_images.load_receipt(receipt_path_value)
     bundle_receipt = receipt["schema"] == local_images.RECEIPT_SCHEMA_V2
+    streams = (8 if bundle_receipt else 1) if upload_streams is None else upload_streams
+    if type(streams) is not int or not 1 <= streams <= 8 or (not bundle_receipt and streams != 1):
+        raise RemoteLocalImageError("local_images_upload_streams_invalid", "v2 --upload-streams must be 1–8 (default 8); v1 uses 1. Retry explicitly with --upload-streams 1.")
     entry = _entry(remote_name) if entry is None else entry
     try:
         observation = observe(remote_name, receipt, timeout=remaining(120), entry=entry)
@@ -597,22 +660,18 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
         mismatches = local_images.compare_engine(receipt, observation)
         if mismatches:
             raise RemoteLocalImageError("local_images_platform_mismatch")
-        budget = remaining(60)
-        # Storage admission may create lock/reservation files even on refusal.
-        if not bundle_receipt:
-            reservation_id = _storage_admission(entry, receipt, observation, timeout=budget,
-                               before_write=mark_write)
         budget = remaining(30)
         wrote = True  # The lease creates remote lock files.
         loaded, skipped = [], []
         with target_image_lease(
                 remote_name, receipt["project"], receipt["environment"],
                 receipt["receipt_digest"], entry=entry, timeout=budget) as lease:
-            if bundle_receipt:
-                if not _reconcile_reservations(entry, receipt, timeout=remaining(30)):
-                    raise RemoteLocalImageError("local_images_target_busy")
-                reservation_id = _storage_admission(entry, receipt, observation,
-                    timeout=remaining(60), before_write=mark_write)
+            # Both formats reclaim unrelated idle chunks before admission. The
+            # engine lease and EX worker fence exclude active DEV/PROD writers.
+            if not _reconcile_reservations(entry, receipt, timeout=remaining(30)):
+                raise RemoteLocalImageError("local_images_target_busy")
+            reservation_id = _storage_admission(entry, receipt, observation,
+                timeout=remaining(60), before_write=mark_write)
             observation = observe(remote_name, receipt, timeout=remaining(120), entry=entry)
             remaining(30)
             lease.require()
@@ -622,6 +681,7 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
             if not daemon_id_before or len(daemon_id_before) > 256:
                 raise RemoteLocalImageError("local_images_daemon_unavailable")
             transferred_bundles, transferred_bytes = [], 0
+            upload_stats = None
             if receipt["schema"] == local_images.RECEIPT_SCHEMA_V2:
                 for key in sorted(receipt["artifacts"]):
                     mismatch, _ = local_images.compare_images(receipt, observation, artifacts={key})
@@ -630,17 +690,24 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
                     for key, bundle in receipt["bundles"].items():
                         local_images.bundle_identities(path.parent / bundle["archive"], receipt["artifacts"])
                         try:
-                            load_archive(remote_name, path.parent / bundle["archive"], bundle,
+                            upload_stats = load_archive(remote_name, path.parent / bundle["archive"], bundle,
                                          timeout=remaining(artifact_timeout), progress=progress,
                                          cancelled=lease.lost, entry=entry, reservation_id=reservation_id,
-                                         on_started=worker_started)
-                        except Exception:
+                                         on_started=worker_started, upload_streams=streams, resume_context={
+                                             "schema": 1, "machine_identity": machine_identity,
+                                             "registered_host_digest": registered_host_digest,
+                                             "project": receipt["project"], "environment": receipt["environment"],
+                                             "receipt_digest": receipt["receipt_digest"],
+                                             "bundle_digest": bundle["archive_sha256"], "archive_bytes": bundle["archive_bytes"]})
+                        except Exception as error:
                             # Once the acknowledged worker exits before quarantine,
                             # a free fence proves these reservations are orphans.
                             if worker_may_run:
                                 try:
                                     if _reconcile_reservations(entry, receipt, timeout=30):
                                         reservation_id = None
+                                        if isinstance(error,RemoteLocalImageError) and error.failure:
+                                            error.failure['effects']['reservation']='released'
                                 except Exception:
                                     pass  # Keep the original error and the pin.
                             raise
@@ -711,4 +778,4 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
     return {"receipt": receipt, "remote_receipt_digest": digest,
             "loaded": loaded, "skipped": skipped, "daemon_identity": engine_id,
             "transferred_bundles": transferred_bundles, "transferred_bytes": transferred_bytes,
-            "reservation_cleanup_pending": cleanup_pending}
+            "reservation_cleanup_pending": cleanup_pending, "upload": upload_stats}

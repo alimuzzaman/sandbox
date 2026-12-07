@@ -4287,9 +4287,46 @@ In v2 results, `skipped` means initially verified at the locked observation.
 Those images still travel inside a transferred full bundle and may be re-imported;
 `transferred_bytes` and `transferred_bundles` expose the transport cost.
 
-A hard-killed stage worker can leave its private `.upload-*.tar` file behind.
-There is no automatic sweeper; inspect task-owned staging during operator
-reconciliation after proving the daemon idle.
+Legacy workers can leave private `.upload-*.tar` files after a hard kill;
+those names still require operator reconciliation. Protocol25 v2 pushes use
+independent 8 MiB chunks instead of a single contiguous prefix. Re-run the same
+sealed-receipt push: verified chunks can be present in any order, corrupt chunks
+are invalidated individually and only missing chunks are sent. The full bundle
+hash is recomputed from ordered chunks before Docker; no second assembled tar
+is written. See [chunk resume and connection costs](../README.md#resuming-an-interrupted-v2-upload).
+
+`--upload-streams N` (1–8) defaults to8 for v2; explicit 1 is the serial fallback.
+The pool is bounded, stops scheduling on failure and performs no automatic
+chunk retries. SSH authentication is serial and paced, with at most three
+transient setup attempts (1 s, 2 s backoff); established masters are reused. Progress gives stream count, chunks done and aggregate
+decimalMB/s; JSON upload statistics distinguish retained and uploaded bytes.
+The logical `transferred_bytes` compatibility field remains full-bundle bytes.
+No implicit switch to a legacy upload or registry mode occurs.
+
+One exclusive worker flock spans coordinator and receivers: same-UID private
+Unix IPC duplicates its open file description via SCM_RIGHTS. Closing/killing
+the coordinator leaves receivers holding the same fence. Receivers do not
+release reservations or unlock that description. Duplicate chunk writers refuse
+under per-chunk locks; finalization waits for every receiver to settle. The
+outer target-engine lease, storage reservation, mode 0400 fence and durable
+quarantine remain. Unknown loads require operator reconciliation, never a force
+retry. Successful load removes its chunks. Idle failed retention is at most
+2 GiB/four plans; unrelated chunks and orphan image reservations are reclaimed
+before any later v1/v2 storage admission, under the exclusive fence with no
+quarantine or active worker. Stale >24h plans also expire there. The full 3x
+budget remains conservative on retries.
+
+The fixed workers use Linux Unix sockets and SCM_RIGHTS; an unavailable or old
+chunk handshake refuses rather than bypassing the fence. At eight data streams,
+up to ten SSH connections (engine lease, coordinator and eight receivers) can
+coexist. MaxStartups/authentication contention, sshd/Python memory, crypto CPU,
+file descriptors and buffers are shared-host rollout concerns. The implementation
+changes no sshd setting and offers explicit serial fallback. No real-host
+throughput or memory headroom is guaranteed by fake tests.
+
+Runtime adoption/re-pin requires separate owner approval; nothing is installed
+by this source change. Pre-transfer identity revision refusal remains
+`remote_runtime_revision_mismatch`, with safe revision values and a status command.
 
 ### V2 reservation lifecycle and quarantine recovery
 
@@ -4320,7 +4357,7 @@ other write access, links and foreign ownership refuse. Release waits up to ten
 seconds for the ledger lock. A tight all-present v2 host can still fail the full
 budget check; select a separately exported v1 receipt for that fallback.
 
-The current contract requires **protocol 17**. Migrate runtimes first using the
+The reservation lifecycle was introduced in protocol17; this checkout requires **protocol 24**. Migrate runtimes first using the
 plan/confirmed migration/status workflow above, then bump client pins. No remote
 migration is performed by this change.
 
@@ -4579,3 +4616,39 @@ is used. The installed CLI parser is the wire grammar; no new envelope or schema
 version is introduced. Deployment must verify the installed revision independently.
 Source review is required before deployment; tests and runtime acceptance were
 not performed as part of this source-only implementation.
+
+### Resumable upload safety and failures (pending runtime migration)
+
+V2 uploads keep the default eight streams (one is the serial fallback), but
+authenticate upload-owned SSH masters serially, at least 250 ms apart. Each
+master carries many sequential chunk channels. Channel fallback to a fresh TCP
+connection is disabled; transient setup refusals get at most three attempts with
+1 s and 2 s backoff. Authentication denial is never retried. At most **one**
+connection from this upload can be unauthenticated at once; two already
+authenticated lease/coordinator connections plus eight masters give ten
+established connections. Other controllers still share the host's limits.
+The masters exit on normal completion, or after 60 idle seconds following a
+controller crash. No payload retry is automatic.
+
+Successful Docker loads remove their chunks before releasing the reservation.
+Idle failed caches retain at most 2 GiB across four plans; a crash may leave a
+larger, fully reserved active bundle until fenced reconciliation. Every v1/v2
+push reclaims unrelated idle chunks under the engine lease and exclusive worker
+fence **before** storage admission. Active receivers and quarantined/uncertain
+loads cannot be reclaimed; their safe refusal takes priority over deployment.
+The floor and full 3x admission estimate remain unchanged.
+
+Manifests are private temporary files, fsynced and atomically renamed; an invalid
+manifest, including JSON that exceeds parser recursion depth, can be rebuilt
+from the incoming digest-bound manifest immediately.
+Worker refusals carry a stable cause, phase, safe actual values and known effects
+through text and JSON, plus an inspection/repair instruction, an exact same-receipt
+resume command and no bypass for shared-host integrity. An uncertain load never
+claims nothing changed. Inspect quarantine before replay.
+
+Each established SSH connection costs server sshd processes, encryption and
+kernel buffers plus a Python receiver when active; no per-connection memory
+budget is claimed. Saved read-only host evidence reports MaxStartups 10:30:100,
+MaxSessions 10 per TCP connection, LoginGraceTime 120 s and MaxAuthTries 6.
+The serial authentication budget stays below ten; unrelated logins can still
+reach the shared threshold. No host configuration was changed.

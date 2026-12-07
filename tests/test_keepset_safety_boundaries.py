@@ -577,6 +577,12 @@ class SourceRemoval(apply_base.Harness):
 # Finding 6: the reaper forgets only this host's own copy
 # --------------------------------------------------------------------------
 
+def _readable_mount_table():
+    # A plain function, not a Mock: the teardown command embeds this helper's
+    # source through inspect.getsource.
+    return ["/"]
+
+
 class ReaperRemote(unittest.TestCase):
     def setUp(self):
         import tests.test_target_lifetime as lifetime
@@ -593,8 +599,13 @@ class ReaperRemote(unittest.TestCase):
         data = lifetime.stack_record("demo", expires=lifetime.hs.to_rfc3339(lifetime.NOW - 60))
         data["updated_at"] = lifetime.hs.to_rfc3339(lifetime.NOW - 3 * 86400)
         lifetime._write_record(self.home, data)
+        # The guarded stack-directory removal refuses when the mount table
+        # cannot be read (no /proc off Linux); pin a readable table with
+        # nothing mounted below the test home, as the other removal tests do.
         with mock.patch("sandbox.core._paths.RUNTIME_DIR", self.home / "runtime"), \
-                mock.patch("sandbox.core._remote.get_remote", get_remote):
+                mock.patch("sandbox.core._remote.get_remote", get_remote), \
+                mock.patch("sandbox.resources.workspace_teardown.read_mount_points",
+                           _readable_mount_table):
             with stack_registry.locked() as registry:
                 (stack_registry.stack_dir("demo") / "source").mkdir(parents=True)
                 registry.put({"remote": "edge", "slug": "demo", "project": "hub-demo",

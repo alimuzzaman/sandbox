@@ -947,9 +947,16 @@ class ReaperTests(unittest.TestCase):
     def test_host_stack_record_and_directory_go_with_the_reap_unless_followed(self):
         from sandbox.hosting import stack_registry
         from sandbox.hosting.follow.store import FollowStore
+        from sandbox.resources import workspace_teardown
+
+        def _readable_mount_table():
+            return ["/"]
+
         _write_record(self.home, self.expired())
         _write_record(self.home, self.expired("kept", copy_id="0000000b"))
-        with unittest.mock.patch("sandbox.core._paths.RUNTIME_DIR", self.home / "runtime"):
+        with unittest.mock.patch("sandbox.core._paths.RUNTIME_DIR", self.home / "runtime"), \
+                unittest.mock.patch.object(workspace_teardown, "read_mount_points",
+                                           _readable_mount_table):
             with stack_registry.locked() as registry:
                 for slug, copy in (("demo", "0000000a"), ("kept", "0000000b")):
                     (stack_registry.stack_dir(slug) / "source").mkdir(parents=True)

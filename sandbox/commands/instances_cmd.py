@@ -1010,37 +1010,15 @@ def _emit_delete_preview(args, preview: dict) -> None:
     print(f"nothing was changed; to delete, run: {payload['confirm_cmd']}")
 
 
-def _local_delete_preview(cfg, name: str, owner) -> dict:
-    """Read-only: the artifacts a local `instance delete` of ``name`` removes."""
-    owner = owner if isinstance(owner, Mapping) else None
-    base = {"target": "local", "project_root": (owner or {}).get("root"),
-            "label": (owner or {}).get("label")}
-    registry = bool(owner and owner.get("root"))
-    if owner and owner.get("runtime_mode") == "managed_native":
-        return {**base, "kind": "managed_native",
-                "would_remove": {"native_runtime": name, "registry_entry": registry}}
-    if owner and owner.get("kind") == "compose":
-        return {**base, "kind": "compose",
-                "would_remove": {"compose_stack": name, "routes": True,
-                                 "project_volumes": "kept"}}
-    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,30}$", name or ""):
-        die("instance name must be lowercase, start with [a-z0-9], "
-            "and contain only [a-z0-9_-] (max 31 chars)")
-    instances = resolve_instances(cfg)
-    if name not in instances:
-        die(f"unknown instance '{name}'. Defined: {', '.join(instances.keys())}")
-    paths = [wp_dir(name), snapshots_dir(name), RUNTIME_DIR / "herd-shims" / name,
-             focus_file(name), active_project_file(name), compose_file(name)]
-    herd = instances[name].get("server") == "herd"
-    local = _local_yaml()
-    return {**base, "kind": "herd" if herd else "docker",
-            "would_remove": {
-                "runtime": ("herd databases, isolation and link" if herd
-                            else "containers and the DB volume (compose down -v)"),
-                "paths": [str(path) for path in paths if path.exists()],
-                "config_block": (f"instances.{name} in {CONFIG_LOCAL.name}"
-                                 if name in (local.get("instances") or {}) else None),
-                "registry_entry": registry, "routes": True}}
+def _local_delete_preview(owner, kind: str, would_remove: dict) -> dict:
+    """Read-only payload for a local `instance delete --dry-run`.
+
+    The caller picks ``kind`` inside the same dispatch the real delete uses, so
+    the preview and the delete cannot disagree about the runtime.
+    """
+    owner = owner if isinstance(owner, Mapping) else {}
+    return {"target": "local", "project_root": owner.get("root"),
+            "label": owner.get("label"), "kind": kind, "would_remove": would_remove}
 
 
 def cmd_instance(cfg, args) -> None:
@@ -1161,10 +1139,13 @@ def _cmd_instance(cfg, args) -> None:
         if (context['project_identity'] != identity['identity']
                 or context['project_root_digest'] != creation_digest(str(Path(owner['root']).resolve()))):
             die('conditional_instance_delete_owner_mismatch')
-    if getattr(args, "dry_run", False):
-        _emit_delete_preview(args, _local_delete_preview(cfg, name, owner))
-        return
+    dry_run = getattr(args, "dry_run", False)
+    registry_entry = bool(owner and owner.get("root"))
     if owner and owner.get("runtime_mode") == "managed_native":
+        if dry_run:
+            _emit_delete_preview(args, _local_delete_preview(owner, "managed_native", {
+                "native_runtime": name, "registry_entry": registry_entry}))
+            return
         if not _cleanup_native_owner(cfg, owner):
             return
         _core().registry_remove(owner["root"], label=owner.get("label"))
@@ -1174,6 +1155,10 @@ def _cmd_instance(cfg, args) -> None:
         return
 
     if owner and owner.get("kind") == "compose":
+        if dry_run:
+            _emit_delete_preview(args, _local_delete_preview(owner, "compose", {
+                "compose_stack": name, "routes": True, "project_volumes": "kept"}))
+            return
         _cleanup_instance_routes(cfg, owner)
         result = runtime_service(cfg).invoke(OperationRequest(
             owner["root"], "destroy", label=owner.get("label", "default"),
@@ -1193,6 +1178,20 @@ def _cmd_instance(cfg, args) -> None:
     if name not in instances:
         die(f"unknown instance '{name}'. Defined: "
             f"{', '.join(instances.keys())}")
+
+    if dry_run:
+        herd = instances[name].get("server") == "herd"
+        paths = [wp_dir(name), snapshots_dir(name), RUNTIME_DIR / "herd-shims" / name,
+                 focus_file(name), active_project_file(name), compose_file(name)]
+        local = _local_yaml()
+        _emit_delete_preview(args, _local_delete_preview(owner, "herd" if herd else "docker", {
+            "runtime": ("herd databases, isolation and link" if herd
+                        else "containers and the DB volume (compose down -v)"),
+            "paths": [str(path) for path in paths if path.exists()],
+            "config_block": (f"instances.{name} in {CONFIG_LOCAL.name}"
+                             if name in (local.get("instances") or {}) else None),
+            "registry_entry": registry_entry, "routes": True}))
+        return
 
     if not args.yes:
         print(f"\n  This will:")

@@ -166,7 +166,7 @@ class ComposeDeclaredTests(unittest.TestCase):
                         "tests": {"modes": {"fast": {"argv": ["pnpm", "test:fast"]}}}}
 
         target = SimpleNamespace(kind="local", project_root="/fixture")
-        for child_status, expected in ((7, 7), (124, 124), (0, 1), (-1, 1),
+        for child_status, expected in ((7, 7), (124, 124), (0, 1), (-1, 129),
                                        (True, 1), (None, 1), ("7", 1)):
             with self.subTest(child_status=child_status):
                 service = SimpleNamespace(invoke=lambda request: OperationResult(

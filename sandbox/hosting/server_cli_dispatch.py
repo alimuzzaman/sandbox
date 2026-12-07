@@ -353,11 +353,29 @@ def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail
 
 
 def source_independent_read(args) -> bool:
-    """``host stack list`` and ``host status --all``: owner inventory reads that
-    never need a checkout, so they never stage one into a server CLI job."""
+    """Owner reads that never need a checkout, so they never stage one into a
+    server CLI job: ``host stack list``, ``host status --all``, ``host stack
+    limits`` with no limit flag and no ``--confirm`` (the store's ``policy`` op
+    without ``set``), and ``host stack reap --plan`` without ``--confirm`` (the
+    remote's ``reap --here --plan``, which returns before any manifest or write).
+
+    ``host follow status`` is not one: it reads the server's own follow store
+    and needs the retained server CLI job's owner context. ``host status``
+    without ``--all`` validates the local ``sandbox.hosting.yml``.
+    """
     action = getattr(args, "action", None)
-    return ((action == "stack" and getattr(args, "image_action", None) == "list")
-            or (action == "status" and bool(getattr(args, "all", False))))
+    sub = getattr(args, "image_action", None)
+    if action == "status":
+        return bool(getattr(args, "all", False))
+    if action != "stack":
+        return False
+    if sub == "list":
+        return True
+    if getattr(args, "confirm", False):
+        return False
+    if sub == "limits":
+        return all(getattr(args, flag, None) is None for flag in ("per_owner", "total", "min_free_gb"))
+    return sub == "reap" and bool(getattr(args, "plan", False))
 
 
 def _dispatch_host_if_selected(args) -> bool:
@@ -373,9 +391,9 @@ def _dispatch_host_if_selected(args) -> bool:
         return dispatch_exec_if_selected(args)
     stack_action = getattr(args, "image_action", None)
     if source_independent_read(args):
-        # A bounded read of the remote's lifetime store over the registered
-        # transport (host_stack._list); no source is staged and no job runs,
-        # so it works from any directory.
+        # A bounded read of the remote's lifetime store or reap plan over the
+        # registered transport (host_stack._list/_limits/_reap); no source is
+        # staged and no job runs, so it works from any directory.
         return False
     # Tailnet names retain controller-owned DNS records, ACME state and broker
     # authority; their fixed remote runner already uses the registered transport.

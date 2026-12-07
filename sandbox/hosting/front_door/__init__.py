@@ -75,6 +75,9 @@ def validate_mode(value: object) -> str:
 
 def front_door_mode(entry: dict | None) -> str:
     """Resolve a registered remote's front door; unrecorded means the default."""
+    from sandbox.hosting.endpoints.models import OwnerLocal
+    if isinstance(entry, OwnerLocal):
+        return validate_mode(entry.policy.front_door)
     raw = (entry or {}).get("front_door")
     if raw is None:
         if (entry or {}).get('joined') is True and (entry or {}).get('control_access') == 'tailnet':

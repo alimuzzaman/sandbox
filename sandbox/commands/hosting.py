@@ -3799,6 +3799,7 @@ def _opaque_recovery_config_digests(observation: dict, compose_file_count: int,
 
 def _with_host_writer_lock(validated: dict, remote_name: str, callback):
     """Serialize same-target writers with apply/recovery and reload their state."""
+    hosting.require_site_baseline_runtime(validated)
     repository = RecoveryRepository()
     key = hosting.state_key(remote_name, validated)
     with repository.target_mutation_port("login-url").target_mutation_transaction(key):
@@ -3810,6 +3811,7 @@ def _with_host_writer_lock(validated: dict, remote_name: str, callback):
 
 def _with_host_effect_lease(validated: dict, remote_name: str, callback):
     """Hold target effect ownership while releasing shared state after validation."""
+    hosting.require_site_baseline_runtime(validated)
     repository = RecoveryRepository()
     key = hosting.state_key(remote_name, validated)
     with repository.target_mutation_port("sync").target_mutation_transaction(key):
@@ -6503,6 +6505,7 @@ def _release_host_apply_lease(entry: dict, lease: dict | None) -> None:
 
 
 def _apply_host(validated: dict, entry: dict, remote_name: str, runtime: dict, *args, **kwargs) -> dict:
+    hosting.require_site_baseline_runtime(validated)
     from sandbox.hosting.apply_output import owner_apply_output_scope
     with owner_apply_output_scope(entry):
         lease = _acquire_host_apply_lease(entry, validated)
@@ -9890,6 +9893,8 @@ def cmd_host(cfg, args) -> None:
         args.project_dir, args.environment = resolved.project_dir, resolved.environment
     try:
         validated = hosting.validate_manifest(args.project_dir or ".", args.environment)
+        if args.action in {"apply", "recover", "refresh-front-door", "retire-delivery", "sync", "login-url", "image"}:
+            hosting.require_site_baseline_runtime(validated)
         if (args.action == "login-url" and resolved is not None
                 and (validated["project"], validated["environment"]) != (resolved.project, resolved.environment)):
             raise hosting.HostingError("recorded stack manifest no longer matches the selected target")

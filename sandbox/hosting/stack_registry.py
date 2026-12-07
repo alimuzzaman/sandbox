@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from contextlib import contextmanager
@@ -55,7 +56,9 @@ class SiteLinkRef(TypedDict, total=False):
 
 
 class StackRecord(TypedDict, total=False):
-    remote: str
+    remote: str | None
+    endpoint: dict
+    incarnation: str
     slug: str
     project: str
     environment: str
@@ -106,6 +109,31 @@ def registry_path() -> Path:
 
 def record_key(remote_name: str, slug: str) -> str:
     return f"{remote_name}/{slug}"
+
+
+def endpoint_record_key(endpoint, slug: str) -> str:
+    from sandbox.hosting.endpoints.models import OwnerLocal, RegisteredRemote
+    if isinstance(endpoint, OwnerLocal):
+        # '@' cannot occur in a registered remote name. This is a registry
+        # namespace, never a remote selection or registration.
+        return f"@{endpoint.identity}/{slug}"
+    if isinstance(endpoint, RegisteredRemote):
+        return record_key(endpoint.name, slug)
+    raise StackRegistryError(REGISTRY_UNREADABLE, "invalid stack endpoint identity")
+
+
+def _row_key(record: StackRecord) -> str:
+    endpoint = record.get("endpoint")
+    if isinstance(endpoint, dict) and endpoint.get("kind") == "local":
+        identity = endpoint.get("id")
+        if (set(endpoint) != {"kind", "id"} or not isinstance(identity, str)
+                or not re.fullmatch(r"local-[0-9a-f]{24}", identity)
+                or record.get("remote") is not None):
+            raise StackRegistryError(REGISTRY_UNREADABLE, "invalid local stack endpoint record")
+        return f"@{identity}/{record['slug']}"
+    if not isinstance(record.get("remote"), str):
+        raise StackRegistryError(REGISTRY_UNREADABLE, "stack has no recorded remote or local endpoint")
+    return record_key(record["remote"], record["slug"])
 
 
 def _empty() -> dict:
@@ -182,7 +210,27 @@ class Registry:
         return self.data["stacks"].get(record_key(remote_name, slug))
 
     def put(self, record: StackRecord) -> None:
-        self.data["stacks"][record_key(record["remote"], record["slug"])] = record
+        self.data["stacks"][_row_key(record)] = record
+        _write(self.data, self._path)
+
+    def get_for_endpoint(self, endpoint, slug: str) -> StackRecord | None:
+        key = endpoint_record_key(endpoint, slug)
+        record = self.data["stacks"].get(key)
+        if record is not None:
+            if (not isinstance(record, dict) or _row_key(record) != key
+                    or (endpoint.kind == "local" and record.get("endpoint") != endpoint.public())):
+                raise StackRegistryError(REGISTRY_UNREADABLE, "stack endpoint binding is invalid")
+        return record
+
+    def put_for_endpoint(self, endpoint, record: StackRecord) -> None:
+        if (record.get("endpoint") != endpoint.public()
+                or _row_key(record) != endpoint_record_key(endpoint, record["slug"])):
+            raise StackRegistryError(REGISTRY_UNREADABLE, "stack write belongs to another endpoint")
+        self.put(record)
+
+    def delete_for_endpoint(self, endpoint, slug: str) -> None:
+        self.get_for_endpoint(endpoint, slug)
+        self.data["stacks"].pop(endpoint_record_key(endpoint, slug), None)
         _write(self.data, self._path)
 
     def delete(self, remote_name: str, slug: str) -> None:
@@ -239,7 +287,7 @@ def matches_apply(record: Mapping, request_id: str | None, commit: str | None) -
 
 
 def record_delivery(remote_name: str, slug: str, *, request_id: str | None, commit: str,
-                    now: int | None = None, path: Path | None = None) -> bool:
+                    now: int | None = None, path: Path | None = None, endpoint=None) -> bool:
     """Move a stack's ``commit`` to the commit its apply just delivered.
 
     `sb host apply` calls this when the apply completes. Only the apply the
@@ -249,7 +297,8 @@ def record_delivery(remote_name: str, slug: str, *, request_id: str | None, comm
     if not request_id:
         return False
     with locked(path) as registry:
-        record = registry.data["stacks"].get(record_key(remote_name, slug))
+        record = (registry.get_for_endpoint(endpoint, slug) if endpoint is not None else
+                  registry.data["stacks"].get(record_key(remote_name, slug)))
         if not isinstance(record, dict) or not matches_apply(record, request_id, commit):
             return False
         facts = record["last_apply"].get("facts", record.get("facts") or [])
@@ -268,6 +317,18 @@ def record_delivery(remote_name: str, slug: str, *, request_id: str | None, comm
 def records_for_remote(data: dict, remote_name: str) -> list[StackRecord]:
     return [record for record in data["stacks"].values()
             if isinstance(record, dict) and record.get("remote") == remote_name]
+
+
+def records_for_endpoint(data: dict, endpoint) -> list[StackRecord]:
+    if endpoint.kind == "remote":
+        return records_for_remote(data, endpoint.name)
+    result = []
+    for key, record in data["stacks"].items():
+        if isinstance(record, dict) and record.get("endpoint") == endpoint.public():
+            if key != endpoint_record_key(endpoint, record.get("slug")) or _row_key(record) != key:
+                raise StackRegistryError(REGISTRY_UNREADABLE, "local stack record has a conflicting key")
+            result.append(record)
+    return result
 
 
 def records_for_slug(data: dict, slug: str) -> list[StackRecord]:

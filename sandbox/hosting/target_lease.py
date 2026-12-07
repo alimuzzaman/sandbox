@@ -58,6 +58,12 @@ acquire)
   mv -f "$f.new" "$f" ;;
 release)
   if [ "$t" = "$token" ]; then rm -f "$f"; fi ;;
+retire)
+  [ "$t" = "$token" ] && [ "$o" = "$owner" ] || exit 45
+  rm "$f"
+  [ ! -e "$f" ] || exit 46 ;;
+check)
+  [ "$t" = "$token" ] && [ "$o" = "$owner" ] || exit 45 ;;
 *) exit 2 ;;
 esac
 """

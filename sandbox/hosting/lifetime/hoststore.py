@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import tempfile
@@ -402,6 +403,41 @@ def _parse(data, name):
     if not isinstance(overrides, list) or not all(isinstance(item, dict) for item in overrides):
         raise ValueError("overrides must be a list of objects")
     extra = {key: value for key, value in data.items() if key not in _KNOWN_KEYS}
+    proposed = extra.get("baseline_capability_digest")
+    if proposed is not None and (kind != "stack" or not isinstance(proposed, str)
+                                 or not re.fullmatch(r"[0-9a-f]{64}", proposed)):
+        raise ValueError("invalid baseline capability proposal")
+    binding = extra.get("baseline_binding")
+    operation = extra.get('owner_operation')
+    if operation is not None:
+        if (type(operation) is not dict or set(operation) != {'schema_version', 'job_id', 'request_id',
+                'operation_id', 'intent_digest', 'claim_digest'}
+                or type(operation['schema_version']) is not int or operation['schema_version'] != 1
+                or any(type(operation[key]) is not str or re.fullmatch(r'[0-9a-f]{32}', operation[key]) is None
+                       for key in ('job_id', 'operation_id'))
+                or any(type(operation[key]) is not str or re.fullmatch(r'[0-9a-f]{64}', operation[key]) is None
+                       for key in ('intent_digest', 'claim_digest'))
+                or type(operation['request_id']) is not str
+                or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}', operation['request_id']) is None):
+            raise ValueError('invalid retained owner operation binding')
+    target_binding = extra.get('target_binding')
+    if target_binding is not None:
+        if (type(target_binding) is not dict or set(target_binding) != {'version', 'incarnation'}
+                or type(target_binding['version']) is not int or target_binding['version'] != 1
+                or not isinstance(target_binding['incarnation'], str)
+                or not re.fullmatch(r'i-[0-9a-f]{32}', target_binding['incarnation'])):
+            raise ValueError('invalid host target identity')
+    if binding is not None:
+        if (kind != "stack" or type(binding) is not dict
+                or set(binding) != {"version", "incarnation", "capability_digest"}
+                or type(binding["version"]) is not int or binding["version"] != 1
+                or not isinstance(binding["incarnation"], str)
+                or not re.fullmatch(r"i-[0-9a-f]{32}", binding["incarnation"])
+                or not isinstance(binding["capability_digest"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", binding["capability_digest"])):
+            raise ValueError("invalid host baseline identity")
+        if target_binding is not None and binding['incarnation'] != target_binding['incarnation']:
+            raise ValueError('baseline and generic target identities disagree')
     return TargetRecord(
         compose_project=compose_project, project=project, environment=environment, kind=kind,
         lifetime=lifetime, lifetime_source=source, ttl_seconds=ttl, expires_at=expires,
@@ -716,6 +752,50 @@ class Store:
             raise StoreRefusal(REQUEST_INVALID, "not a hosted compose project: %r" % compose_project)
         return self.root / (compose_project + _FILE_SUFFIX)
 
+    def peek_owned(self, compose_project, now, *, uid):
+        """Bounded, no-follow owner record for host authority consumers.
+
+        This read creates nothing. Missing or unsafe evidence is a refusal,
+        never permission to adopt a target or generate another incarnation.
+        """
+        target = self.path(compose_project)
+        if type(uid) is not int or uid < 0:
+            raise StoreRefusal(RECORD_INVALID, "invalid lifetime owner identity")
+        parent = os.open(str(self.root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            observed = os.fstat(parent)
+            if observed.st_uid != uid or stat.S_IMODE(observed.st_mode) != 0o700:
+                raise StoreRefusal(RECORD_INVALID, "lifetime directory is not owner-private")
+            descriptor = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                 dir_fd=parent)
+            try:
+                observed = os.fstat(descriptor)
+                if (not stat.S_ISREG(observed.st_mode) or observed.st_uid != uid
+                        or stat.S_IMODE(observed.st_mode) != 0o600 or observed.st_nlink != 1):
+                    raise StoreRefusal(RECORD_INVALID, "lifetime record is not owner-private")
+                with os.fdopen(os.dup(descriptor), "rb") as stream:
+                    body = stream.read(PEEK_MAX_BYTES + 1)
+                if len(body) > PEEK_MAX_BYTES:
+                    raise StoreRefusal(RECORD_INVALID, "lifetime record exceeds its limit")
+                try:
+                    def unique_fields(pairs):
+                        result = {}
+                        for key, value in pairs:
+                            if key in result:
+                                raise ValueError("duplicate lifetime field")
+                            result[key] = value
+                        return result
+                    record = parse_record(json.loads(body, object_pairs_hook=unique_fields), target.name)
+                except (ValueError, UnicodeError):
+                    raise StoreRefusal(RECORD_INVALID, "lifetime record is malformed") from None
+                if isinstance(record, Invalid):
+                    raise StoreRefusal(RECORD_INVALID, "lifetime record binding is invalid")
+                return view(record, now)
+            finally:
+                os.close(descriptor)
+        finally:
+            os.close(parent)
+
     def load(self):
         """``(records by compose project, invalid compose projects -> reason)``."""
         records, invalid = {}, {}
@@ -804,6 +884,11 @@ class Store:
                 os.fsync(handle.fileno())
             os.chmod(temporary, 0o600)
             os.replace(temporary, str(target))
+            parent = os.open(str(self.root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
         except BaseException:
             try:
                 os.unlink(temporary)
@@ -958,11 +1043,17 @@ def _is_expected(record, expected):
     return current == wanted
 
 
-def _claim(store, request, now, *, write):
+def _plan_claim_with_prior(store, request, now, *, write, intended_incarnation=None):
     caller = _caller(request)
     draft = parse_record(request.get("record"))
     if isinstance(draft, Invalid):
         raise StoreRefusal(LIFETIME_INVALID, "the stack's record is not valid: " + draft.reason)
+    host_owned = ('baseline_binding', 'target_binding', 'owner_operation')
+    if any(key in draft.extra for key in host_owned):
+        # Re-claims and restores echo a record this host returned. A client
+        # value is never adopted: drop it, then keep or assign the host's own.
+        draft = replace(draft, extra={key: value for key, value in draft.extra.items()
+                                      if key not in host_owned})
     records, invalid = store.load()
     prior = records.get(draft.compose_project)
     if request.get("expect_record") is not None and not _is_expected(
@@ -974,12 +1065,56 @@ def _claim(store, request, now, *, write):
         explicit_copy=bool(request.get("explicit_copy")), legacy=bool(request.get("legacy")),
         lifetime_explicit=bool(request.get("lifetime_explicit")), new_ttl=bool(request.get("new_ttl")),
         now=now, policy=store.policy(), free_bytes=store.free_bytes())
-    if write:
-        store.write(decision.stored)
-        store.audit("claim", decision.stored.compose_project, caller, now,
-                    slug=decision.stored.stack.slug, copy_id=decision.stored.stack.copy_id,
-                    commit=decision.stored.stack.commit, new=decision.is_new)
-    response = {"record": view(decision.stored, now), "new": decision.is_new}
+    proposed = draft.extra.get("baseline_capability_digest")
+    previous = prior
+    binding = ((previous.extra or {}).get("baseline_binding")
+               if previous is not None and not decision.is_new else None)
+    if binding is not None and binding["capability_digest"] != proposed:
+        raise StoreRefusal(RECORD_INVALID, "baseline capability cannot be removed or changed on this copy")
+    stored = decision.stored
+    target_binding = ((previous.extra or {}).get('target_binding')
+                      if previous is not None and not decision.is_new else None)
+    if target_binding is None and binding is not None:
+        # This is the existing genuine host identity, never a client mirror.
+        target_binding = {'version': 1, 'incarnation': binding['incarnation']}
+    if write and decision.is_new:
+        target_binding = {'version': 1, 'incarnation': intended_incarnation or 'i-' + secrets.token_hex(16)}
+    if intended_incarnation is not None and (
+            not isinstance(intended_incarnation, str)
+            or re.fullmatch(r'i-[0-9a-f]{32}', intended_incarnation) is None
+            or target_binding is None or target_binding['incarnation'] != intended_incarnation):
+        raise StoreRefusal(RECORD_INVALID, 'retained target preparation does not match the claim')
+    if write and target_binding is not None:
+        stored = replace(stored, extra={**stored.extra, 'target_binding': target_binding})
+    if proposed is not None and write:
+        if target_binding is None:
+            raise StoreRefusal(RECORD_INVALID, 'baseline initialization requires a fresh host-owned copy')
+        binding = binding or {"version": 1, "incarnation": target_binding['incarnation'],
+                              "capability_digest": proposed}
+        extra = {key: value for key, value in stored.extra.items()
+                 if key not in {"baseline_capability_digest", "baseline_binding"}}
+        stored = replace(stored, extra={**extra, "baseline_binding": binding})
+    return stored, decision, caller, prior
+
+
+def _plan_claim(store, request, now, *, write, intended_incarnation=None):
+    stored, decision, caller, _prior = _plan_claim_with_prior(
+        store, request, now, write=write, intended_incarnation=intended_incarnation)
+    return stored, decision, caller
+
+
+def _publish_claim(store, stored, decision, caller, now):
+    store.write(stored)
+    store.audit("claim", stored.compose_project, caller, now,
+                slug=stored.stack.slug, copy_id=stored.stack.copy_id,
+                commit=stored.stack.commit, new=decision.is_new)
+    return {"record": view(stored, now), "new": decision.is_new}
+
+
+def _claim(store, request, now, *, write):
+    stored, decision, caller, prior = _plan_claim_with_prior(store, request, now, write=write)
+    response = (_publish_claim(store, stored, decision, caller, now) if write
+                else {"record": view(stored, now), "new": decision.is_new})
     if prior is not None:
         response["previous_record"] = record_to_dict(prior)
     return response

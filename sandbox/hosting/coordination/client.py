@@ -14,7 +14,10 @@ import hashlib
 import json
 import os
 import re
-from typing import Callable
+from typing import Callable, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sandbox.hosting.endpoints.transport import EndpointTransport
 
 from sandbox.hosting.coordination import program
 
@@ -95,15 +98,32 @@ def _lease_ok(lease) -> bool:
 class CoordinationClient:
     """The coordination store on one remote, reached through ``ssh_run``."""
 
-    def __init__(self, entry: dict, ssh_run: Callable | None = None):
+    def __init__(self, entry: dict | None = None, ssh_run: Callable | None = None,
+                 *, endpoint: EndpointTransport | None = None):
+        if endpoint is not None:
+            if entry is not None or ssh_run is not None:
+                raise ValueError("select one coordination endpoint")
+            self.entry = None
+            self._endpoint = endpoint
+            self._ssh_run = None
+            return
         if ssh_run is None:
             from sandbox.core._remote import ssh_run as default_ssh_run
             ssh_run = default_ssh_run
         self.entry = entry
         self._ssh_run = ssh_run
+        self._endpoint = None
 
     @property
     def remedy(self) -> str:
+        if self._endpoint is not None and self._endpoint.endpoint.kind == "local":
+            return ("owner-local hosting coordination must be installed and enabled through "
+                    "the supported hosting lifecycle before this operation")
+        if self._endpoint is not None:
+            name = self._endpoint.endpoint.name
+            return (f"./sb remote service migrate {name} --plan, then --confirm, so the "
+                    "remote runtime carries hosting coordination; the per-target "
+                    "conversion (spec 060 T028) then enables it")
         name = self.entry.get("name") if isinstance(self.entry, dict) else None
         name = name if isinstance(name, str) and _SEGMENT.fullmatch(name) else "<remote>"
         return (f"./sb remote service migrate {name} --plan, then --confirm, so the "
@@ -117,13 +137,18 @@ class CoordinationClient:
     def _call(self, request: dict) -> dict:
         command = program.remote_command(request)
         try:
-            result = self._ssh_run(self.entry, command, timeout=TIMEOUT_SECONDS)
+            result = (self._endpoint.run(command, timeout=TIMEOUT_SECONDS)
+                      if self._endpoint is not None else
+                      self._ssh_run(self.entry, command, timeout=TIMEOUT_SECONDS))
         except Exception:  # noqa: BLE001 - transport detail is never forwarded
             raise self._unavailable("hosting coordination is unreachable") from None
         stdout = getattr(result, "stdout", "")
         if isinstance(stdout, bytes):
             stdout = stdout.decode("utf-8", "replace")
-        if getattr(result, "returncode", 1) != 0 or not isinstance(stdout, str):
+        if (getattr(result, "returncode", 1) != 0 or not isinstance(stdout, str)
+                or getattr(result, "termination_reason", None) is not None
+                or getattr(result, "stdout_truncated", False)
+                or getattr(result, "stderr_truncated", False)):
             raise self._unavailable("hosting coordination program failed")
         try:
             value = json.loads(stdout.strip().splitlines()[-1])

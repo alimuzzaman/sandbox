@@ -306,9 +306,8 @@ def _projected_machine_identity() -> str:
         raise ValueError("observation_invalid") from None
     if re.fullmatch(r"[0-9a-f]{32}", machine_id) is None:
         raise ValueError("observation_invalid")
-    return hashlib.sha256(
-        b"sandbox-host-machine-id-v1\0" + machine_id.encode("ascii")
-    ).hexdigest()[:24]
+    from sandbox.services.host_identity import project_machine_id
+    return project_machine_id(machine_id)
 
 
 def execute(plan: dict, credential: bytes, *, run_root: Path | None = None,

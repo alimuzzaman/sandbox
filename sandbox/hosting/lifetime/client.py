@@ -11,7 +11,10 @@ import shlex
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sandbox.hosting.endpoints.transport import EndpointTransport
 
 from sandbox.core._hosting import HostingRefusal
 from sandbox.hosting.lifetime import hoststore
@@ -35,6 +38,13 @@ def ssh_runner(entry: dict) -> Runner:
 
     def run(command: str, payload: str):
         return remote.ssh_run(entry, command, timeout=60, input_data=payload)
+    return run
+
+
+def endpoint_runner(transport: EndpointTransport) -> Runner:
+    """Invoke the same host store through an explicitly selected endpoint."""
+    def run(command: str, payload: str):
+        return transport.run(command, timeout=60, input_data=payload)
     return run
 
 
@@ -74,6 +84,10 @@ class StoreClient:
         if not payload.get("ok"):
             raise LifetimeRefusal(str(payload.get("code") or UNAVAILABLE),
                                   str(payload.get("error") or "refused"), payload.get("holder"))
+        if (result.returncode != 0 or getattr(result, "termination_reason", None) is not None
+                or getattr(result, "stdout_truncated", False)
+                or getattr(result, "stderr_truncated", False)):
+            raise LifetimeRefusal(UNAVAILABLE, "the lifetime store result is incomplete")
         return payload.get("result") or {}
 
     def list(self) -> dict:

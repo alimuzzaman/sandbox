@@ -118,6 +118,9 @@ class BoundedProcessRunner:
 
     ``env=None`` leaves native OS inheritance to ``Popen`` without reading the
     parent environment. Any explicit mapping is the complete child environment.
+
+    ``stdin`` optionally forwards an already-open descriptor. Request payloads
+    stay out of argv and process metadata; the default remains DEVNULL.
     """
 
     _TERMINATION_GRACE = 0.2

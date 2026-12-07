@@ -1529,7 +1529,8 @@ def _compose_config(instance: str, *, timeout: float = 60) -> dict:
     return json.loads(result.stdout)
 
 
-def docker_daemon_preflight(*, timeout: float = 5.0) -> dict[str, object]:
+def docker_daemon_preflight(*, timeout: float = 5.0,
+                            environment: Mapping[str, str] | None = None) -> dict[str, object]:
     """Return a bounded, read-only Docker engine readiness observation.
 
     ``ensure`` can otherwise spend its entire outer job timeout inside the
@@ -1566,6 +1567,7 @@ def docker_daemon_preflight(*, timeout: float = 5.0) -> dict[str, object]:
         try:
             result = run(
                 ["docker", "info"], check=False, capture=True, timeout=budget,
+                **({"env": environment} if environment is not None else {}),
             )
             break
         except subprocess.TimeoutExpired:

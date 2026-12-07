@@ -1877,7 +1877,7 @@ def drain_after_release(registry_path) -> bool:
     Only for this host's own registry, so a supervisor of a temporary registry
     (tests, tools) never touches host state. Building the services reconciles
     and drains. Then it runs one small retention sweep (the `sb job-retention`
-    default, 7 days), so finished jobs' output rows cannot grow the registry
+    default), so finished jobs' output rows cannot grow the registry
     past the delivery snapshot cap when nobody runs retention by hand. Errors
     are swallowed: the job's result is already durable.
     """
@@ -1918,7 +1918,13 @@ def run_admission_tick() -> None:
     the request threads' connection. Building them runs startup reconciliation
     (ending jobs whose owner is proved gone) and then the oldest-first drain.
     """
-    _close_job_dependencies(durable_job_dependencies())
+    dependencies = durable_job_dependencies()
+    try:
+        dependencies["job_service"].retention_sweep(
+            retention_days=RETENTION_DAYS_AFTER_RELEASE, limit=RETENTION_JOBS_PER_RELEASE,
+            max_scanned=RETENTION_JOBS_PER_RELEASE)
+    finally:
+        _close_job_dependencies(dependencies)
 
 
 def sync_service_dependencies():

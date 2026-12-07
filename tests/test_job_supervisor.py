@@ -15,6 +15,7 @@ from sandbox.application.job_service import JobService
 from sandbox.jobs import supervisor
 from sandbox.jobs.models import JobSubmission, Lifecycle, SourceIdentity
 from sandbox.jobs.output import OutputError
+from sandbox.jobs.process import ProcessIdentity
 from sandbox.jobs.registry import JobRepository
 from sandbox.jobs.scheduler import JobScheduler, WorkspaceBusy
 from sandbox.jobs.storage import JobStorage
@@ -148,6 +149,29 @@ class SupervisorTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(descendant_pid, 0)
             repository.close()
+
+    def test_ci_does_not_start_a_process_after_its_six_hour_budget(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with contextlib.closing(JobRepository(Path(temp) / "registry.sqlite")) as repo:
+                storage = JobStorage(temp, free_disk_reserve=0)
+                row, _ = repo.accept(JobSubmission(
+                    "ci", temp, "p", "local", "expired-ci", ("/bin/true",),
+                    30, SourceIdentity("source")))
+                job_id = row["job_id"]
+                repo.connection.execute(
+                    "UPDATE jobs SET accepted_at=? WHERE job_id=?", ("2000-01-01T00:00:00Z", job_id))
+                descriptor_path = storage.write_json_atomic(job_id, "descriptor.json", {
+                    "job_id": job_id, "registry_path": str(repo.path), "runtime_dir": temp,
+                    "argv": ["/bin/true"], "cwd": temp, "deadline_seconds": 30,
+                    "nonce_hash": "0" * 64, "environment": dict(synthetic_environment()),
+                })
+                identity = ProcessIdentity("11111111-2222-3333-4444-555555555555",
+                                           os.getpid(), "fixture", "0" * 64)
+                with (patch("sandbox.jobs.supervisor.capture_process_identity", return_value=identity),
+                      patch("sandbox.jobs.supervisor.subprocess.Popen") as child):
+                    self.assertEqual(run_descriptor(descriptor_path), 124)
+                child.assert_not_called()
+                self.assertEqual(repo.get(job_id)["lifecycle"], "timed_out")
 
     def test_nonzero_child_exit_is_preserved_as_a_failed_result(self):
         with tempfile.TemporaryDirectory() as temp:

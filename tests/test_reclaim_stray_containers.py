@@ -362,7 +362,7 @@ class StrayTeardownTest(unittest.TestCase):
         self.assertEqual(result["projects"], [PROJECT])
         self.assertEqual(engine.containers, {})
         stray_rm = engine.calls.index(["docker", "rm", ID])
-        member_rm = engine.calls.index(["docker", "rm", "-f", OTHER])
+        member_rm = engine.calls.index(["docker", "rm", "-f", "-v", OTHER])
         self.assertLess(stray_rm, member_rm)
 
     def test_no_strays_and_nothing_bound_is_a_noop(self):

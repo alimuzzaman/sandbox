@@ -590,6 +590,7 @@ def _cmd_host_image_push_local(args) -> None:
     from sandbox.jobs.models import ResolvedTarget
     from sandbox.readiness.gate import require_ready
     from sandbox.transports.remote_jobs import RemoteJobAdmissionError
+    from sandbox.resources.host_memory.remote import RemoteProtocolError
 
     if not args.confirm:
         die("host image push-local is protected; pass --confirm")
@@ -599,6 +600,9 @@ def _cmd_host_image_push_local(args) -> None:
     artifact_timeout = 3600 if args.artifact_timeout is None else args.artifact_timeout
     if not 1 <= timeout <= 86400 or not 1 <= artifact_timeout <= 86400:
         die("local image transfer timeouts must be between 1 and 86400 seconds")
+    upload_streams = getattr(args, "upload_streams", None)
+    if upload_streams is not None and (type(upload_streams) is not int or not 1 <= upload_streams <= 8):
+        die("--upload-streams must be 1–8; default 8 for v2, serial fallback 1")
     try:
         with remote.registered_remote_lock(remote.registration_lock_name(args.remote)):
             entry = remote_local_images._entry(args.remote)
@@ -614,12 +618,29 @@ def _cmd_host_image_push_local(args) -> None:
             home = remote.resolve_sandbox_home(entry)
             progress = None if args.json else lambda message: info(
                 "host image push-local: " + remote.redact_text(message)[:500])
+            try:
+                machine_identity = _authenticated_machine_identity(args.remote)
+            except RemoteProtocolError as exc:
+                if exc.code != "remote_runtime_revision_mismatch":
+                    raise
+                service = entry.get("mcp_service") or {}
+                registered = service.get("runtime_revision") if isinstance(service, dict) else None
+                controller = remote._remote_mcp_runtime_revision()
+                def fingerprint(value):
+                    return value if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{24}", value) else "unknown"
+                status = shlex.join(["./sb", "remote", "service", "status", args.remote, "--json"])
+                raise remote_local_images.RemoteLocalImageError(
+                    "remote_runtime_revision_mismatch",
+                    f"Identity refused before archive transfer: registered {fingerprint(registered)}, "
+                    f"controller {fingerprint(controller)}, live unknown through this error; inspect with `{status}`. "
+                    "Use a compatible reviewed controller; runtime adoption needs owner approval. "
+                    "Retry the same receipt after reconciliation; bypass none.") from None
             result = remote_local_images.push_receipt(
                 args.remote, args.receipt, timeout=timeout,
                 artifact_timeout=artifact_timeout,
-                machine_identity=_authenticated_machine_identity(args.remote),
+                machine_identity=machine_identity,
                 registered_host_digest=registered_host_digest(entry, args.remote, home),
-                progress=progress, entry=entry)
+                progress=progress, entry=entry, upload_streams=upload_streams)
         payload = {"ok": True, "action": "push-local", "remote": args.remote,
                    "receipt_digest": result["receipt"]["receipt_digest"],
                    "remote_receipt_digest": result["remote_receipt_digest"],
@@ -628,6 +649,7 @@ def _cmd_host_image_push_local(args) -> None:
                    "transferred_bytes": result.get("transferred_bytes", 0)}
         if result["receipt"]["schema"] == local_images.RECEIPT_SCHEMA_V2:
             payload["reservation_cleanup_pending"] = result.get("reservation_cleanup_pending", False)
+            payload["upload"] = result.get("upload")
     except RemoteJobAdmissionError as exc:
         if args.json:
             print(json.dumps(exc.to_payload(remote=args.remote, operation="push-local"),
@@ -635,6 +657,13 @@ def _cmd_host_image_push_local(args) -> None:
             raise SystemExit(1)
         die(str(exc))
     except (local_images.LocalImageError, remote_local_images.RemoteLocalImageError) as exc:
+        if isinstance(exc, remote_local_images.RemoteLocalImageError) and exc.failure is not None:
+            from sandbox.transports.chunk_failures import public_failure, render_failure
+            payload = public_failure(exc, receipt=args.receipt, remote=args.remote, streams=upload_streams)
+            if args.json:
+                print(json.dumps(payload, sort_keys=True))
+                raise SystemExit(1)
+            die(render_failure(payload))
         payload = {"ok": False, "code": exc.code,
                    "message": remote.redact_text(str(exc).split(": ", 1)[-1])[:500]}
         if args.json:
@@ -9699,7 +9728,8 @@ def cmd_host(cfg, args) -> None:
     for value, expected, label in (
             (getattr(args, "revision", None), "build-local", "--revision"),
             (getattr(args, "receipt", None), "push-local", "--receipt"),
-            (getattr(args, "artifact_timeout", None), "push-local", "--artifact-timeout")):
+            (getattr(args, "artifact_timeout", None), "push-local", "--artifact-timeout"),
+            (getattr(args, "upload_streams", None), "push-local", "--upload-streams")):
         if value is not None and image_action != expected and not (label == "--receipt" and image_action == "storage-admission"):
             die(f"{label} is only available with `host image {expected}`")
     if getattr(args, "timeout", None) is not None \

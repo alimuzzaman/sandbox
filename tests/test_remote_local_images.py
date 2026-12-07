@@ -326,7 +326,7 @@ class RemoteLocalImageTests(unittest.TestCase):
                  returncode=0, stdout=json.dumps(document))):
             self.assertEqual(remote_local_images.read_receipt("target", digest), document)
 
-    def test_storage_floor_refusal_precedes_coordination_and_remote_write(self):
+    def test_storage_floor_refusal_follows_fenced_cache_reclaim_before_upload(self):
         with tempfile.TemporaryDirectory() as directory:
             path = self._write_receipt(directory)
             entry = {"provisioned": True, "storage_floor_gb": 30}
@@ -336,7 +336,8 @@ class RemoteLocalImageTests(unittest.TestCase):
                  patch.object(remote_local_images, "_entry", return_value=entry), \
                  patch.object(remote_local_images, "_storage_admission",
                               side_effect=refusal) as admission, \
-                 patch.object(remote_local_images, "_TransferLease") as lease:
+                 patch.object(remote_local_images, "_TransferLease") as lease, \
+                 patch.object(remote_local_images,"_reconcile_reservations",return_value=True) as reclaim:
                 with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError,
                                             "remote_storage_floor"):
                     remote_local_images.push_receipt(
@@ -345,7 +346,8 @@ class RemoteLocalImageTests(unittest.TestCase):
             admission.assert_called_once_with(
                 entry, _receipt(), self._matching_observation(),
                 timeout=ANY, before_write=ANY)
-            lease.assert_not_called()
+            lease.assert_called_once()
+            reclaim.assert_called_once()
 
     def test_transfer_lock_is_held_by_registered_ssh_process_until_exit(self):
         process = MagicMock()
@@ -493,6 +495,7 @@ with tempfile.TemporaryDirectory() as sandbox_root:
                                    ("target_image_lease", acquire), ("_checked", daemon),
                                    ("load_archive", upload), ("publish", publish)):
                 stack.enter_context(patch.object(remote_local_images, name, side_effect=function))
+            stack.enter_context(patch.object(remote_local_images,"_reconcile_reservations",return_value=True))
             lookup = stack.enter_context(patch.object(remote_local_images, "_entry", return_value=entry))
             stack.enter_context(patch.object(remote_local_images.time, "monotonic", side_effect=lambda: clock[0]))
             def load_receipt(_path):
@@ -512,7 +515,7 @@ with tempfile.TemporaryDirectory() as sandbox_root:
         lookup.assert_called_once_with("target")
         self.assertEqual(result["loaded"], ["image-1"])
         self.assertEqual([name for name, _budget in calls], [
-            "initial_observe", "admission", "lease", "reobserve", "daemon_before",
+            "initial_observe", "lease", "admission", "reobserve", "daemon_before",
             "load", "post_load_observe", "daemon_after", "publish"])
 
     def test_transfer_with_explicit_entry_never_resolves_registration(self):
@@ -527,7 +530,7 @@ with tempfile.TemporaryDirectory() as sandbox_root:
         with self._push_steps(elapsed=elapsed) as (calls, _lookup, _entry):
             self._push()
         self.assertEqual(calls, [
-            ("initial_observe", 60), ("admission", 58), ("lease", 30),
+            ("initial_observe", 60), ("lease", 30), ("admission", 54),
             ("reobserve", 51), ("daemon_before", 30), ("load", 30),
             ("post_load_observe", 30), ("daemon_after", 28), ("publish", 25)])
 
@@ -535,7 +538,7 @@ with tempfile.TemporaryDirectory() as sandbox_root:
         for name in ("initial_observe", "admission", "lease", "reobserve",
                      "daemon_before", "load", "post_load_observe", "daemon_after", "publish"):
             with self.subTest(step=name), self._push_steps(elapsed={name: 61}) as (calls, _, _entry):
-                expected = "transfer_timeout" if name in ("initial_observe", "admission") else "transfer_unknown"
+                expected = "transfer_timeout" if name == "initial_observe" else "transfer_unknown"
                 with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError, expected):
                     self._push()
                 self.assertEqual(calls[-1][0], name)
@@ -953,17 +956,25 @@ class SSHReadinessWarningTests(unittest.TestCase):
         for garbage in (False,True):
             with self.subTest(garbage=garbage),tempfile.TemporaryDirectory() as directory, \
                  helper.controller(directory) as (_,_,release,_,_,publish):
-                frame={'schema':1,'state':'ready','reservation_id':'a'*32}
                 warnings='x'*5000+'\nWarning: Permanently added host\nWARNING: connection is not using a post-quantum key exchange algorithm\nAuthorized users only\n'
-                script='import sys,json\nsys.stderr.write('+repr(warnings)+');sys.stderr.flush()\n'
-                if garbage:script+="print('garbage on stdout',flush=True)\n"
-                script+='print('+repr(json.dumps(frame))+",flush=True)\ndata=sys.stdin.buffer.read()\nprint(json.dumps({'schema':1,'state':'loaded','bytes':len(data)}),flush=True)\n"
-                results=[];real_stream=local_images.stream_archive
-                def stream(*args,**kwargs):
-                    value=real_stream(*args,**kwargs);results.append(value);return value
+                results=[];real_stream=local_images.stream_archive;real_spawn=subprocess.Popen
+                def spawn(*args,**kwargs):
+                    kwargs['env']=synthetic_environment({'PATH':'/nonexistent'})
+                    return real_spawn(*args,**kwargs)
+                def stream(_argv,*args,**kwargs):
+                    import hashlib
+                    frame={**kwargs['resume_frame'],'offset':0,'prefix_sha256':'sha256:'+hashlib.sha256(b'').hexdigest()}
+                    script='import sys,json\nsys.stderr.write('+repr(warnings)+');sys.stderr.flush()\n'
+                    if garbage:script+="print('garbage on stdout',flush=True)\n"
+                    script+='print('+repr(json.dumps(frame))+",flush=True)\nack=json.loads(sys.stdin.buffer.readline())\n"
+                    ready={'schema':2,'state':'ready','reservation_id':frame['reservation_id'],'upload_id':frame['upload_id'],'offset':0}
+                    script+='print('+repr(json.dumps(ready))+",flush=True)\ndata=sys.stdin.buffer.read()\nprint(json.dumps({'schema':1,'state':'loaded','bytes':len(data)}),flush=True)\n"
+                    value=real_stream([sys.executable,'-c',script],*args,**kwargs);results.append(value);return value
                 with patch.object(remote_local_images,'observe',side_effect=[missing,missing,matching]), \
-                     patch.object(remote_local_images._remote,'ssh_command_args',return_value=[sys.executable,'-c',script]), \
-                     patch.object(local_images,'stream_archive',side_effect=stream):
+                     patch.object(remote_local_images._remote,'ssh_command_args',return_value=['synthetic']), \
+                     patch.object(local_images.subprocess,'Popen',side_effect=spawn), \
+                     patch.object(local_images,'stream_archive',side_effect=stream), \
+                     patch.object(remote_local_images,'load_archive',side_effect=lambda *a,**k:remote_local_images._prefix_load_archive(*a,**{key:value for key,value in k.items() if key!='upload_streams'})):
                     if garbage:
                         with self.assertRaises(remote_local_images.RemoteLocalImageError):helper.push()
                         publish.assert_not_called();release.assert_called_once()
@@ -1168,3 +1179,798 @@ class OwnerTargetLocalImageTests(unittest.TestCase):
                     self.assertFalse(lease.lost())
                 owner.require_current.assert_called_once()
 
+
+class ResumableStreamTests(unittest.TestCase):
+    def test_verified_prefix_is_not_sent_again(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory, 'bundle.tar')
+            archive.write_bytes(b'prefix-suffix')
+            prefix = 'sha256:' + hashlib.sha256(b'prefix-').hexdigest()
+            base = {'schema': 2, 'state': 'resume', 'reservation_id': 'a'*32,
+                    'upload_id': 'b'*64, 'size': 13}
+            worker = """
+import json,sys
+base=json.loads(sys.argv[1]);prefix=sys.argv[2]
+print(json.dumps(dict(base,offset=7,prefix_sha256=prefix)),flush=True)
+ack=json.loads(sys.stdin.buffer.readline())
+assert ack=={'schema':2,'action':'resume','offset':7,'prefix_sha256':prefix},ack
+print(json.dumps({'schema':2,'state':'ready','reservation_id':base['reservation_id'],'upload_id':base['upload_id'],'offset':7}),flush=True)
+raw=sys.stdin.buffer.read()
+assert raw==b'suffix',raw
+print(json.dumps({'schema':1,'state':'loaded','bytes':13}))
+"""
+            real_spawn = subprocess.Popen
+            def spawn(*args, **kwargs):
+                kwargs['env'] = synthetic_environment()
+                return real_spawn(*args, **kwargs)
+            with patch.object(local_images.subprocess, 'Popen', side_effect=spawn):
+                result = local_images.stream_archive([sys.executable, '-c', worker, json.dumps(base), prefix], archive,
+                    timeout=3, resume_frame=base)
+            self.assertEqual(result['returncode'], 0, result['output_tail'])
+            self.assertEqual(result['sent_bytes'], 6)
+            self.assertEqual(result['resumed_bytes'], 7)
+            self.assertEqual(result['sha256'], 'sha256:' + hashlib.sha256(archive.read_bytes()).hexdigest())
+
+class ResumableWorkerTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.home = Path(self.temporary.name)
+        self.root = self.home / 'runtime/host-local-images'
+        self.root.mkdir(parents=True, mode=0o700)
+        self.archive = self.home / 'bundle-1.tar'
+        self.archive.write_bytes(b'abcdefgh' * (1024 * 1024))
+        self.archive.chmod(0o600)
+        self.want = 'sha256:' + hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.context = {'schema': 1, 'project': 'app', 'environment': 'development',
+                        'machine_identity': 'a'*24, 'registered_host_digest': 'sha256:'+'b'*64,
+                        'receipt_digest': 'sha256:'+'c'*64, 'bundle_digest': self.want,
+                        'archive_bytes': self.archive.stat().st_size}
+        self.token = 'd'*32
+        self.bin = self.home / 'bin'; self.bin.mkdir()
+        self.loaded = self.home / 'loaded'
+        (self.bin / 'docker').write_text('#!'+sys.executable+'\nimport pathlib,sys\npathlib.Path('+repr(str(self.loaded))+').write_text(str(pathlib.Path(sys.argv[-1]).stat().st_size))\n')
+        (self.bin / 'docker').chmod(0o700)
+        self.child_env = {'PATH': str(self.bin)+':/usr/bin:/bin', 'TMPDIR': str(self.home), 'PYTHONDONTWRITEBYTECODE': '1'}
+        self.reservation()
+
+    def reservation(self):
+        store = self.home / 'runtime/storage'; store.mkdir(mode=0o700, exist_ok=True)
+        ledger = store / 'reservations.json'
+        ledger.write_text(json.dumps([{'id':self.token,'kind':'host-local-images','target':str(self.home/'deploy-src/app')}]))
+        ledger.chmod(0o600)
+
+    def command(self):
+        return [sys.executable, '-c', remote_local_images._RESUMABLE_STAGE_PROGRAM,
+                str(self.root/'uploads'), json.dumps(self.context), self.token, '5']
+
+    def start(self):
+        child = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env=synthetic_environment(self.child_env))
+        self.addCleanup(self.stop, child)
+        return child
+
+    @staticmethod
+    def stop(child):
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=5)
+
+    @staticmethod
+    def offer(child):
+        import selectors
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            if not selector.select(3):
+                raise AssertionError('no bounded offer from local worker')
+        return json.loads(child.stdout.readline())
+
+    def partial(self, content=b'abcdefgh'):
+        child = self.start(); offer = self.offer(child)
+        child.stdin.write((json.dumps({'schema':2,'action':'resume','offset':0,'prefix_sha256':offer['prefix_sha256']})+'\n').encode())
+        child.stdin.flush(); self.assertEqual(self.offer(child)['state'], 'ready')
+        child.stdin.write(content);child.stdin.close();child.stdin=None
+        output, error = child.communicate(timeout=5)
+        self.assertEqual(child.returncode, 32, error)
+        paths = list((self.root/'uploads').glob('.resume-*.tar'))
+        self.assertEqual(len(paths),1)
+        self.assertEqual(paths[0].read_bytes(), content)
+        self.assertFalse(self.loaded.exists())
+        self.reservation()
+        return paths[0]
+
+    def transfer(self):
+        real_spawn = subprocess.Popen
+        def spawn(*args, **kwargs):
+            kwargs['env'] = synthetic_environment(self.child_env)
+            return real_spawn(*args, **kwargs)
+        artifact = {'archive':self.archive.name,'archive_sha256':self.want,
+                    'archive_bytes':self.archive.stat().st_size,'members':['image-1']}
+        with patch.object(remote_local_images._remote,'resolve_sandbox_home',return_value=str(self.home)), \
+             patch.object(remote_local_images._remote,'ssh_command_args',return_value=self.command()), \
+             patch.object(local_images.subprocess,'Popen',side_effect=spawn):
+            return remote_local_images._prefix_load_archive('local',self.archive,artifact,timeout=10,entry={},
+                reservation_id=self.token,resume_context=self.context)
+
+    def test_connection_drop_keeps_prefix_and_rerun_sends_only_suffix(self):
+        self.partial()
+        frame = self.transfer()
+        self.assertEqual(frame['resumed_bytes'],8)
+        self.assertEqual(self.loaded.read_text(),str(self.archive.stat().st_size))
+        self.assertEqual(list((self.root/'uploads').glob('.resume-*')),[])
+
+    def test_corrupted_prefix_is_discarded_before_suffix_can_be_sent(self):
+        path = self.partial();path.write_bytes(b'corrupt!')
+        self.assertEqual(self.transfer()['resumed_bytes'],0)
+        self.assertTrue(self.loaded.exists())
+
+    def test_two_controllers_cannot_append_concurrently(self):
+        first = self.start(); self.offer(first)
+        second = self.start(); out, error = second.communicate(timeout=3)
+        self.assertEqual(second.returncode,75,error)
+        self.assertEqual(out,b'')
+        self.assertFalse(self.loaded.exists())
+
+    def test_killed_controller_leaves_reusable_bytes_and_releases_fences(self):
+        import signal,time,fcntl
+        harness = """
+import json,os,signal,sys
+from pathlib import Path
+from unittest.mock import patch
+from sandbox.transports import remote_local_images as transport
+ctx=json.loads(sys.argv[3]);home=Path(sys.argv[1]);archive=Path(sys.argv[2])
+artifact={'archive':archive.name,'archive_sha256':ctx['bundle_digest'],'archive_bytes':ctx['archive_bytes'],'members':['image-1']}
+def command(entry, command, **kwargs):
+ import shlex
+ argv=shlex.split(command);argv[0]=sys.executable;return argv
+def kill_after_chunk(message):
+ if 'MiB (' in message: os.kill(os.getpid(),signal.SIGKILL)
+with patch.object(transport._remote,'resolve_sandbox_home',return_value=str(home)),patch.object(transport._remote,'ssh_command_args',side_effect=command):
+ with transport.target_image_lease('local','app','development',ctx['receipt_digest'],entry={}) as lease:
+  transport._prefix_load_archive('local',archive,artifact,timeout=10,entry={},reservation_id=sys.argv[4],resume_context=ctx,progress=kill_after_chunk,cancelled=lease.lost)
+"""
+        result=run_test_process([sys.executable,'-c',harness,str(self.home),str(self.archive),json.dumps(self.context),self.token],env=self.child_env,capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,-signal.SIGKILL,result.stderr)
+        deadline=time.monotonic()+5
+        while True:
+            with open(self.root/'load-fence.lock','rb') as handle:
+                try:fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if time.monotonic()>=deadline:raise AssertionError('worker survived EOF')
+                    time.sleep(.01);continue
+                break
+        paths=list((self.root/'uploads').glob('.resume-*.tar'))
+        self.assertEqual(len(paths),1)
+        saved=paths[0].stat().st_size
+        self.assertGreater(saved,0);self.assertLess(saved,self.archive.stat().st_size)
+        self.reservation()
+        self.assertEqual(self.transfer()['resumed_bytes'],saved)
+        self.assertTrue(self.loaded.exists())
+
+    def test_busy_worker_does_not_release_another_controllers_reservation(self):
+        first=self.start();self.offer(first)
+        second=self.start();second.communicate(timeout=3)
+        self.assertEqual(second.returncode,75)
+        ledger=json.loads((self.home/'runtime/storage/reservations.json').read_text())
+        self.assertEqual([row['id'] for row in ledger],[self.token])
+        engine=run_test_process([sys.executable,'-c',remote_local_images._ENGINE_LOCK_PROGRAM,str(self.root)],input=b'',capture_output=True,timeout=3)
+        self.assertEqual(engine.returncode,75,engine.stderr)
+        self.assertEqual(json.loads(engine.stdout),{'schema':1,'acquired':False})
+
+    def test_matching_full_partial_loads_without_resending_bytes(self):
+        self.partial(self.archive.read_bytes()[:-1])
+        paths=list((self.root/'uploads').glob('.resume-*.tar'))
+        paths[0].write_bytes(self.archive.read_bytes())
+        self.assertEqual(self.transfer()['resumed_bytes'],self.archive.stat().st_size)
+        self.assertTrue(self.loaded.exists())
+
+    def test_new_receipt_discards_same_scope_old_bundle_partial(self):
+        old=self.partial()
+        self.context['receipt_digest']='sha256:'+'e'*64
+        self.assertEqual(self.transfer()['resumed_bytes'],0)
+        self.assertFalse(old.exists())
+
+    def test_same_receipt_cannot_reuse_partial_from_another_machine(self):
+        old=self.partial()
+        self.context['machine_identity']='e'*24
+        self.assertEqual(self.transfer()['resumed_bytes'],0)
+        self.assertTrue(old.exists())  # Foreign identity is not silently deleted.
+
+    def test_missing_reservation_sends_no_offer_and_loads_nothing(self):
+        (self.home/'runtime/storage/reservations.json').write_text('[]')
+        child=self.start();output,_=child.communicate(timeout=3)
+        self.assertNotEqual(child.returncode,0)
+        self.assertEqual(output,b'');self.assertFalse(self.loaded.exists())
+
+    def test_symlink_and_hardlink_partial_are_not_followed_or_removed(self):
+        import os
+        for kind in ('symlink','hardlink'):
+            with self.subTest(kind=kind):
+                path=self.partial();path.unlink()
+                victim=self.home/'victim';victim.write_bytes(b'untouched');victim.chmod(0o600)
+                if kind=='symlink':path.symlink_to(victim)
+                else:os.link(victim,path)
+                child=self.start();child.communicate(timeout=3)
+                self.assertNotEqual(child.returncode,0)
+                self.assertEqual(victim.read_bytes(),b'untouched')
+                self.assertTrue(path.exists());path.unlink();victim.unlink()
+                self.reservation()
+
+    def test_stale_partial_is_reaped_under_fence_before_reservation_admission(self):
+        import os,time
+        path=self.partial()
+        for item in (self.root/'uploads').iterdir():os.utime(item,(time.time()-90000,)*2)
+        program=remote_local_images._RECONCILE_PROGRAM
+        result=run_test_process([sys.executable,'-c',program,str(self.root),str(self.home/'deploy-src/app')],capture_output=True,text=True,timeout=3)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(json.loads(result.stdout),{'safe':True})
+        self.assertFalse(path.exists())
+        self.reservation()
+        self.assertEqual(self.transfer()['resumed_bytes'],0)
+
+    def test_quarantine_blocks_gc_and_preserves_load_evidence(self):
+        import os,time
+        path=self.partial()
+        for item in (self.root/'uploads').iterdir():os.utime(item,(time.time()-90000,)*2)
+        (self.root/'load-unverified').write_text('{}')
+        result=run_test_process([sys.executable,'-c',remote_local_images._RECONCILE_PROGRAM,str(self.root),str(self.home/'deploy-src/app')],capture_output=True,text=True,timeout=3)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(json.loads(result.stdout),{'safe':False})
+        self.assertTrue(path.exists())
+
+    def test_failed_load_retains_full_archive_reservation_and_quarantine(self):
+        (self.bin/'docker').write_text('#!'+sys.executable+'\nraise SystemExit(1)\n')
+        with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError,'local_images_transfer_unknown'):
+            self.transfer()
+        self.assertTrue((self.root/'load-unverified').exists())
+        self.assertEqual((self.root/'load-fence.lock').stat().st_mode&0o777,0o400)
+        self.assertEqual(len(list((self.root/'uploads').glob('.resume-*.tar'))),1)
+        self.assertEqual(len(json.loads((self.home/'runtime/storage/reservations.json').read_text())),1)
+
+    def test_old_worker_handshake_refuses_clearly_without_sending_archive(self):
+        legacy="import json,sys;print(json.dumps({'schema':1,'state':'ready','reservation_id':sys.argv[1]}),flush=True);assert not sys.stdin.buffer.read()"
+        real_spawn=subprocess.Popen
+        def spawn(*args,**kwargs):
+            kwargs['env']=synthetic_environment(self.child_env);return real_spawn(*args,**kwargs)
+        artifact={'archive':self.archive.name,'archive_sha256':self.want,'archive_bytes':self.archive.stat().st_size,'members':['image-1']}
+        with patch.object(remote_local_images._remote,'resolve_sandbox_home',return_value=str(self.home)), \
+             patch.object(remote_local_images._remote,'ssh_command_args',return_value=[sys.executable,'-c',legacy,self.token]), \
+             patch.object(local_images.subprocess,'Popen',side_effect=spawn):
+            with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError,'local_images_resume_protocol_unsupported'):
+                remote_local_images._prefix_load_archive('local',self.archive,artifact,timeout=3,entry={},reservation_id=self.token,resume_context=self.context)
+
+    def test_old_runtime_identity_failure_is_a_clear_pretransfer_refusal(self):
+        from sandbox.resources.host_memory.remote import RemoteProtocolError
+        args=SimpleNamespace(confirm=True,remote='target',receipt='/synthetic/receipt.json',timeout=60,artifact_timeout=30,json=True)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hosting_cmd.remote,'registered_remote_lock'))
+            stack.enter_context(patch.object(hosting_cmd.remote,'registration_lock_name',return_value='fixture'))
+            stack.enter_context(patch.object(remote_local_images,'_entry',return_value={'mcp_service':{'runtime_revision':'a'*24}}))
+            stack.enter_context(patch('sandbox.readiness.gate.require_ready'))
+            stack.enter_context(patch.object(hosting_cmd.remote,'resolve_sandbox_home',return_value='/synthetic'))
+            stack.enter_context(patch.object(hosting_cmd.remote,'_remote_mcp_runtime_revision',return_value='b'*24))
+            stack.enter_context(patch.object(hosting_cmd,'_authenticated_machine_identity',side_effect=RemoteProtocolError('remote_runtime_revision_mismatch','secret-canary')))
+            push=stack.enter_context(patch.object(remote_local_images,'push_receipt'))
+            output=io.StringIO()
+            with redirect_stdout(output),self.assertRaises(SystemExit):hosting_cmd._cmd_host_image_push_local(args)
+            value=json.loads(output.getvalue())
+            self.assertEqual(value['code'],'remote_runtime_revision_mismatch')
+            for value_part in ['a'*24,'b'*24,'live unknown','before archive transfer','remote service status target --json','owner approval']:
+                self.assertIn(value_part,value['message'])
+            self.assertNotIn('secret-canary',output.getvalue());push.assert_not_called()
+
+    def test_cache_capacity_refuses_before_creating_an_extra_pair(self):
+        uploads=self.root/'uploads';uploads.mkdir(mode=0o700)
+        for index in range(127):
+            path=uploads/('unrecognized-'+str(index));path.touch(mode=0o600)
+        with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError,'local_images_partial_cache_full'):
+            self.transfer()
+        self.assertEqual(len(list(uploads.iterdir())),127)
+        self.assertFalse(self.loaded.exists())
+
+    def test_corrupt_metadata_never_authorizes_append_and_retry_recreates_pair(self):
+        self.partial()
+        meta=next((self.root/'uploads').glob('.resume-*.json'))
+        meta.write_text('{"bad":true}')
+        with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError,'local_images_partial_metadata_invalid'):
+            self.transfer()
+        self.assertFalse(self.loaded.exists())
+        self.reservation()
+        self.assertEqual(self.transfer()['resumed_bytes'],0)
+
+class LocalChunkConnections:
+    """Local process adapter; network-pool behavior is tested independently."""
+    def __init__(self,entry,streams,remaining,cancelled):pass
+    def __enter__(self):return self
+    def __exit__(self,*args):return False
+    @contextmanager
+    def channel(self,command):
+        argv=shlex.split(command);argv[0]=sys.executable;yield argv
+
+
+class ChunkUploadTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        self.fixture=ResumableWorkerTests();self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.f=self.fixture
+        self.f.archive.write_bytes(bytes(range(256))*1024+b'last')
+        self.f.want='sha256:'+hashlib.sha256(self.f.archive.read_bytes()).hexdigest()
+        self.f.context.update(bundle_digest=self.f.want,archive_bytes=self.f.archive.stat().st_size)
+        (self.f.bin/'docker').write_text('#!'+sys.executable+'\nimport hashlib,pathlib,sys\ndata=sys.stdin.buffer.read()\nassert "sha256:"+hashlib.sha256(data).hexdigest()=='+repr(self.f.want)+'\npathlib.Path('+repr(str(self.f.loaded))+').write_text(str(len(data)))\n')
+        self.messages=[]
+
+    @contextmanager
+    def ports(self):
+        real_spawn=subprocess.Popen
+        def spawn(*args,**kwargs):
+            kwargs['env']=synthetic_environment(self.f.child_env)
+            return real_spawn(*args,**kwargs)
+        def argv(_entry,command,**kwargs):
+            parsed=shlex.split(command);parsed[0]=sys.executable;return parsed
+        with patch.object(remote_local_images._remote,'resolve_sandbox_home',return_value=str(self.f.home)), \
+             patch.object(remote_local_images._remote,'ssh_command_args',side_effect=argv), \
+             patch.object(local_images.subprocess,'Popen',side_effect=spawn), \
+             patch('sandbox.transports.chunk_local_images.UploadConnections',LocalChunkConnections):yield
+
+    def upload(self,streams=8):
+        from sandbox.transports import chunk_local_images
+        artifact={'archive':self.f.archive.name,'archive_sha256':self.f.want,'archive_bytes':self.f.archive.stat().st_size,'members':['image-1']}
+        with self.ports(),patch.object(chunk_local_images,'CHUNK_BYTES',65536):
+            with remote_local_images.target_image_lease('local','app','development',self.f.context['receipt_digest'],entry={}) as lease:
+                return remote_local_images.load_archive('local',self.f.archive,artifact,timeout=15,entry={},reservation_id=self.f.token,
+                    resume_context=self.f.context,upload_streams=streams,progress=self.messages.append,cancelled=lease.lost)
+
+    def test_eight_streams_and_serial_use_same_verified_chunk_format(self):
+        for count in (8,1):
+            with self.subTest(streams=count):
+                self.f.reservation();result=self.upload(count)
+                self.assertEqual(result['bytes'],self.f.archive.stat().st_size)
+                self.assertEqual(result['streams'],count)
+                self.assertEqual(result['chunk_count'],5)
+                self.assertEqual(self.f.loaded.read_text(),str(self.f.archive.stat().st_size))
+                self.assertTrue(any('MB/s' in line and 'streams' in line and 'chunks' in line for line in self.messages))
+
+    def seed(self,indices):
+        from sandbox.transports import chunk_local_images
+        with patch.object(chunk_local_images,'CHUNK_BYTES',65536):manifest=chunk_local_images.manifest_for(self.f.archive,self.f.context)
+        mid=local_images.canonical_digest(manifest)[7:]
+        plan=self.f.root/'chunks'/mid;plan.mkdir(parents=True,mode=0o700)
+        (self.f.root/'chunks').chmod(0o700)
+        meta=plan/'manifest.json';meta.write_text(json.dumps(manifest));meta.chmod(0o600)
+        for i in indices:
+            item=manifest['chunks'][i]
+            target=plan/(str(i)+'-'+item['sha256'][7:]+'.chunk')
+            target.write_bytes(self.f.archive.read_bytes()[item['offset']:item['offset']+item['bytes']]);target.chmod(0o600)
+        return manifest,plan
+
+    def test_nonprefix_resume_resends_only_missing_or_corrupt_chunks(self):
+        manifest,plan=self.seed([0,2,4])
+        bad=next(plan.glob('2-*.chunk'));bad.write_bytes(b'corrupt')
+        self.f.reservation();result=self.upload(8)
+        self.assertEqual(result['resumed_bytes'],65540)
+        self.assertEqual(result['uploaded_bytes'],3*65536)
+        self.assertFalse(plan.exists())
+        self.assertTrue(self.f.loaded.exists())
+
+    @contextmanager
+    def session(self,streams=8):
+        from sandbox.transports import chunk_local_images as chunks
+        from sandbox.hosting import chunk_upload
+        with patch.object(chunks,'CHUNK_BYTES',65536):manifest=chunks.manifest_for(self.f.archive,self.f.context)
+        args=[sys.executable,'-c',chunks.PROGRAM,'coordinate',str(self.f.root),self.f.token,'15',str(streams)]
+        with chunks.Session(args,manifest,streams,15,None) as session:yield chunks,manifest,session
+
+    def put(self,chunks,manifest,session,index):
+        args=[sys.executable,'-c',chunks.PROGRAM,'put',str(self.f.root),self.f.token,'10',session.ready['manifest_id'],session.ready['token'],str(index)]
+        child=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=synthetic_environment(self.f.child_env))
+        self.addCleanup(ResumableWorkerTests.stop,child)
+        return child
+
+    def test_duplicate_chunk_cannot_append_or_release_owner_reservation(self):
+        with self.ports():
+            with remote_local_images.target_image_lease('local','app','development',self.f.context['receipt_digest'],entry={}):
+                with self.session() as (chunks,manifest,session):
+                    first=self.put(chunks,manifest,session,0)
+                    self.assertEqual(ResumableWorkerTests.offer(first)['state'],'chunk-ready')
+                    second=self.put(chunks,manifest,session,0);out,_=second.communicate(timeout=3)
+                    self.assertNotEqual(second.returncode,0)
+                    self.assertEqual(json.loads((self.f.home/'runtime/storage/reservations.json').read_text())[0]['id'],self.f.token)
+                    first.stdin.write(self.f.archive.read_bytes()[:65536]);first.stdin.close();first.stdin=None
+                    out,error=first.communicate(timeout=3)
+                    self.assertEqual(first.returncode,0,error)
+                    self.assertEqual(json.loads(out)['state'],'chunk-verified')
+                    duplicate=self.put(chunks,manifest,session,0);out,error=duplicate.communicate(timeout=3)
+                    self.assertEqual(duplicate.returncode,0,error)
+                    self.assertEqual(json.loads(out)['state'],'chunk-verified')
+
+    def test_coordinator_and_engine_lease_death_leave_fence_with_receiver(self):
+        import fcntl
+        with self.ports():
+            lease=remote_local_images.target_image_lease('local','app','development',self.f.context['receipt_digest'],entry={})
+            lease.__enter__();self.addCleanup(lease._stop)
+            with self.session() as (chunks,manifest,session):
+                receiver=self.put(chunks,manifest,session,0);self.assertEqual(ResumableWorkerTests.offer(receiver)['state'],'chunk-ready')
+                session.process.kill();session.process.wait(timeout=3)
+                lease.process.kill();lease.process.wait(timeout=3)
+                with open(self.f.root/'load-fence.lock','rb') as probe:
+                    with self.assertRaises(BlockingIOError):fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                other=run_test_process([sys.executable,'-c',remote_local_images._ENGINE_LOCK_PROGRAM,str(self.f.root)],input=b'',capture_output=True,timeout=3)
+                self.assertEqual(other.returncode,75,other.stderr)
+                self.assertEqual(len(json.loads((self.f.home/'runtime/storage/reservations.json').read_text())),1)
+                receiver.communicate(timeout=3)
+                with open(self.f.root/'load-fence.lock','rb') as probe:fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB)
+
+    def test_competing_coordinator_refuses_without_releasing_the_owner(self):
+        from sandbox.transports.chunk_local_images import Session
+        with self.ports():
+            with remote_local_images.target_image_lease('local','app','development',self.f.context['receipt_digest'],entry={}):
+                with self.session() as (chunks,manifest,first):
+                    args=[sys.executable,'-c',chunks.PROGRAM,'coordinate',str(self.f.root),self.f.token,'10','8']
+                    with self.assertRaises(remote_local_images.RemoteLocalImageError):
+                        with Session(args,manifest,8,10,None):self.fail('competing controller admitted')
+                    self.assertEqual(len(json.loads((self.f.home/'runtime/storage/reservations.json').read_text())),1)
+
+    def test_killed_controller_retains_independent_chunks_and_rerun_fills_gaps(self):
+        import signal,fcntl,time
+        harness='''
+import json,os,shlex,signal,sys
+from pathlib import Path
+from unittest.mock import patch
+from sandbox.transports import remote_local_images as transport,chunk_local_images as chunks
+from tests.test_remote_local_images import LocalChunkConnections
+home=Path(sys.argv[1]);archive=Path(sys.argv[2]);ctx=json.loads(sys.argv[3]);chunks.CHUNK_BYTES=65536
+artifact={'archive':archive.name,'archive_bytes':ctx['archive_bytes'],'archive_sha256':ctx['bundle_digest'],'members':['image-1']}
+def command(entry,value,**kwargs):
+ argv=shlex.split(value);argv[0]=sys.executable;return argv
+def progress(line):
+ if 'chunks 1/' in line:os.kill(os.getpid(),signal.SIGKILL)
+with patch.object(transport._remote,'resolve_sandbox_home',return_value=str(home)),patch.object(transport._remote,'ssh_command_args',side_effect=command),patch.object(chunks,'UploadConnections',LocalChunkConnections):
+ with transport.target_image_lease('local','app','development',ctx['receipt_digest'],entry={}) as lease:
+  transport.load_archive('local',archive,artifact,timeout=15,entry={},reservation_id=sys.argv[4],resume_context=ctx,upload_streams=8,progress=progress,cancelled=lease.lost)
+'''
+        result=run_test_process([sys.executable,'-c',harness,str(self.f.home),str(self.f.archive),json.dumps(self.f.context),self.f.token],env=self.f.child_env,capture_output=True,text=True,timeout=20)
+        self.assertEqual(result.returncode,-signal.SIGKILL,result.stderr)
+        deadline=time.monotonic()+5
+        while True:
+            with open(self.f.root/'load-fence.lock','rb') as handle:
+                try:fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if time.monotonic()>=deadline:raise AssertionError('chunk receivers retained fence past deadline')
+                    time.sleep(.01);continue
+                break
+        saved=list((self.f.root/'chunks').glob('*/*.chunk'));self.assertGreater(len(saved),0)
+        self.assertFalse(self.f.loaded.exists())
+        self.f.token='e'*32;self.f.reservation()
+        saved_bytes=sum(path.stat().st_size for path in saved)
+        follow=self.upload(8)
+        self.assertEqual(follow['resumed_bytes'],saved_bytes)
+        self.assertEqual(follow['uploaded_bytes']+follow['resumed_bytes'],self.f.archive.stat().st_size)
+
+    def test_one_stream_failure_stops_scheduling_without_retry_storm(self):
+        from sandbox.transports import chunk_local_images as chunks
+        from pathlib import Path
+        self.seed([0]);attempts=[];real_stream=local_images.stream_archive
+        def fail(argv,*args,**kwargs):
+            index=int(argv[-1]);attempts.append(index)
+            if index==1:
+                argv=[sys.executable,'-c','raise SystemExit(75)']
+            return real_stream(argv,*args,**kwargs)
+        with patch.object(local_images,'stream_archive',side_effect=fail):
+            with self.assertRaises(remote_local_images.RemoteLocalImageError):self.upload(8)
+        self.assertEqual(attempts.count(1),1)
+        self.assertLessEqual(len(attempts),4)
+        self.assertFalse(self.f.loaded.exists())
+        self.f.token='e'*32;self.f.reservation()
+        result=self.upload(1)
+        self.assertGreaterEqual(result['resumed_bytes'],65536)
+        self.assertTrue(self.f.loaded.exists())
+
+    def test_stream_bounds_refuse_before_starting_ssh(self):
+        artifact={'archive':self.f.archive.name,'archive_sha256':self.f.want,'archive_bytes':self.f.archive.stat().st_size,'members':['image-1']}
+        for value in (0,9,True,1.5):
+            with patch.object(remote_local_images._remote,'ssh_command_args') as ssh:
+                with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError,'upload_streams_invalid'):
+                    remote_local_images.load_archive('local',self.f.archive,artifact,timeout=2,entry={},reservation_id=self.f.token,resume_context=self.f.context,upload_streams=value)
+                ssh.assert_not_called()
+
+    def test_parallel_load_quarantines_and_marks_fence_0400_before_docker(self):
+        audit=self.f.home/'load-guard-proof'
+        (self.f.bin/'docker').write_text('#!'+sys.executable+'\nimport pathlib,stat,sys\nroot=pathlib.Path('+repr(str(self.f.root))+')\nassert (root/"load-unverified").exists()\nassert stat.S_IMODE((root/"load-fence.lock").stat().st_mode)==0o400\npathlib.Path('+repr(str(audit))+').write_text("guarded")\nraise SystemExit(1)\n')
+        with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError,'chunk_load_unknown') as caught:self.upload(8)
+        self.assertEqual(caught.exception.failure['phase'],'docker_load')
+        self.assertEqual(caught.exception.failure['values']['docker_exit'],1)
+        self.assertEqual(audit.read_text(),'guarded')
+        self.assertTrue((self.f.root/'load-unverified').exists())
+        self.assertEqual((self.f.root/'load-fence.lock').stat().st_mode&0o777,0o400)
+        self.assertEqual(len(list((self.f.root/'chunks').glob('*/*.chunk'))),5)
+        self.assertEqual(len(json.loads((self.f.home/'runtime/storage/reservations.json').read_text())),1)
+
+    def test_corrupt_stream_never_becomes_a_verified_chunk(self):
+        with self.ports():
+            with remote_local_images.target_image_lease('local','app','development',self.f.context['receipt_digest'],entry={}):
+                with self.session() as (chunks,manifest,session):
+                    child=self.put(chunks,manifest,session,2)
+                    self.assertEqual(ResumableWorkerTests.offer(child)['state'],'chunk-ready')
+                    child.stdin.write(b'x'*65536);child.stdin.close();child.stdin=None
+                    output,error=child.communicate(timeout=3)
+                    self.assertNotEqual(child.returncode,0)
+                    self.assertEqual(json.loads(output)['state'],'refused')
+                    self.assertEqual(list((self.f.root/'chunks').glob('*/2-*.chunk')),[])
+                    self.assertFalse(self.f.loaded.exists())
+        self.f.token='e'*32;self.f.reservation()
+        self.assertEqual(self.upload(8)['uploaded_bytes'],self.f.archive.stat().st_size)
+
+    def test_whole_bundle_hash_is_required_even_when_all_chunk_hashes_match(self):
+        from sandbox.transports import chunk_local_images as chunks
+        with patch.object(chunks,'CHUNK_BYTES',65536):manifest=chunks.manifest_for(self.f.archive,self.f.context)
+        manifest['context']['bundle_digest']='sha256:'+'f'*64
+        mid=local_images.canonical_digest(manifest)[7:]
+        plan=self.f.root/'chunks'/mid;plan.mkdir(parents=True,mode=0o700);(self.f.root/'chunks').chmod(0o700)
+        meta=plan/'manifest.json';meta.write_text(json.dumps(manifest));meta.chmod(0o600)
+        for item in manifest['chunks']:
+            name=plan/(str(item['index'])+'-'+item['sha256'][7:]+'.chunk')
+            name.write_bytes(self.f.archive.read_bytes()[item['offset']:item['offset']+item['bytes']]);name.chmod(0o600)
+        args=[sys.executable,'-c',chunks.PROGRAM,'coordinate',str(self.f.root),self.f.token,'10','8']
+        with self.ports():
+            with remote_local_images.target_image_lease('local','app','development',self.f.context['receipt_digest'],entry={}):
+                with chunks.Session(args,manifest,8,10,None) as session:
+                    self.assertEqual(session.ready['inventory'],list(range(5)))
+                    with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError,'bundle_hash_mismatch'):session.finalize()
+        self.assertFalse(self.f.loaded.exists());self.assertFalse((self.f.root/'load-unverified').exists())
+
+    def test_old_handshake_is_refused_without_any_data_connections(self):
+        from sandbox.transports import chunk_local_images as chunks
+        with patch.object(chunks,'CHUNK_BYTES',65536):manifest=chunks.manifest_for(self.f.archive,self.f.context)
+        script='import json,sys;sys.stdin.buffer.readline();print(json.dumps({"schema":1,"state":"ready"}),flush=True);sys.stdin.buffer.read()'
+        args=[sys.executable,'-c',script]
+        with self.ports():
+            with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError,'chunk_protocol_unsupported') as caught:
+                with chunks.Session(args,manifest,8,3,None):self.fail('old peer accepted')
+            self.assertEqual(caught.exception.failure['values']['cause'],'handshake_incompatible')
+            from sandbox.remote_runtime.protocol import CONTROL_PROTOCOL_SPOKEN
+            self.assertEqual(caught.exception.failure['values']['expected_control_protocol'],CONTROL_PROTOCOL_SPOKEN)
+            self.assertEqual(caught.exception.failure['effects']['load'],'unknown')
+        self.assertFalse(self.f.loaded.exists())
+
+    def test_stale_chunks_are_cleaned_only_without_active_worker_or_quarantine(self):
+        import time,os
+        manifest,plan=self.seed([0,2])
+        for path in plan.iterdir():os.utime(path,(time.time()-90000,)*2)
+        os.utime(plan,(time.time()-90000,)*2)
+        (self.f.root/'load-fence.lock').touch(mode=0o600)
+        (self.f.root/'load-unverified').write_text('{}')
+        args=[sys.executable,'-c',remote_local_images._RECONCILE_PROGRAM,str(self.f.root),str(self.f.home/'deploy-src/app')]
+        held=run_test_process(args,capture_output=True,text=True,timeout=3)
+        self.assertEqual(json.loads(held.stdout),{'safe':False});self.assertTrue(plan.exists())
+        (self.f.root/'load-unverified').unlink()
+        cleared=run_test_process(args,capture_output=True,text=True,timeout=3)
+        self.assertEqual(cleared.returncode,0,cleared.stderr)
+        self.assertEqual(json.loads(cleared.stdout),{'safe':True});self.assertFalse(plan.exists())
+
+    def test_maximum_active_receivers_is_bounded_by_configured_pool(self):
+        import threading,time
+        current=0;peak=0;guard=threading.Lock();actual=local_images.stream_archive
+        def measured(*args,**kwargs):
+            nonlocal current,peak
+            with guard:current+=1;peak=max(peak,current)
+            try:time.sleep(.03);return actual(*args,**kwargs)
+            finally:
+                with guard:current-=1
+        with patch.object(local_images,'stream_archive',side_effect=measured):result=self.upload(2)
+        self.assertEqual(peak,2);self.assertEqual(current,0)
+        self.assertEqual(result['streams'],2)
+        self.assertEqual(result['uploaded_bytes'],self.f.archive.stat().st_size)
+
+    def test_command_rejects_invalid_stream_count_before_registration_lock(self):
+        args=SimpleNamespace(confirm=True,remote='target',receipt='/synthetic/receipt',timeout=60,artifact_timeout=30,json=True,upload_streams=9)
+        with patch.object(hosting_cmd.remote,'registered_remote_lock') as lock,redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):hosting_cmd._cmd_host_image_push_local(args)
+        lock.assert_not_called()
+
+    def test_chunk_objects_are_never_followed_through_symlinks_or_hardlinks(self):
+        import os
+        for mode in ('symlink','hardlink'):
+            with self.subTest(mode=mode):
+                manifest,plan=self.seed([0]) if not (self.f.root/'chunks').exists() else (None,next((self.f.root/'chunks').iterdir()))
+                path=next(plan.glob('0-*.chunk'));path.unlink()
+                victim=self.f.home/'victim';victim.write_bytes(b'private-untouched');victim.chmod(0o600)
+                if mode=='symlink':path.symlink_to(victim)
+                else:os.link(victim,path)
+                self.f.reservation()
+                with self.assertRaises(remote_local_images.RemoteLocalImageError):self.upload(8)
+                self.assertEqual(victim.read_bytes(),b'private-untouched')
+                path.unlink();victim.unlink()
+                item=json.loads((plan/'manifest.json').read_text())['chunks'][0]
+                path.write_bytes(self.f.archive.read_bytes()[:item['bytes']]);path.chmod(0o600)
+
+
+    def test_invalid_manifest_is_rebuilt_immediately_and_good_chunks_reused(self):
+        manifest,plan=self.seed([0,2])
+        (plan/'manifest.json').write_bytes(b'{"schema":')
+        self.f.reservation();result=self.upload(1)
+        self.assertEqual(result['resumed_bytes'],2*65536)
+        self.assertFalse(plan.exists())
+
+    def test_manifest_write_crash_is_atomic_and_rerun_has_no_ttl_wait(self):
+        import signal
+        from sandbox.transports import chunk_local_images as chunks
+        manifest,plan=self.seed([0]);(plan/'manifest.json').unlink()
+        # Kill the actual worker inside the first write to its private temp.
+        program=chunks.PROGRAM.replace('\n chunk_runtime(status)\n', """
+ import os,signal
+ original_write=os.write
+ def crash(fd,data):
+  if '/.manifest-' in os.readlink('/proc/self/fd/'+str(fd)):
+   original_write(fd,bytes(data[:5]));os.kill(os.getpid(),signal.SIGKILL)
+  return original_write(fd,data)
+ os.write=crash
+ chunk_runtime(status)
+""")
+        result=run_test_process([sys.executable,'-c',program,'coordinate',str(self.f.root),self.f.token,'10','1'],input=(json.dumps(manifest)+'\n').encode(),capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,-signal.SIGKILL,result.stderr)
+        self.assertFalse((plan/'manifest.json').exists())
+        self.assertEqual(len(list(plan.glob('.manifest-*.tmp'))),1)
+        self.f.token='e'*32;self.f.reservation()
+        follow=self.upload(1)
+        self.assertEqual(follow['resumed_bytes'],65536)
+        self.assertFalse(plan.exists())
+
+    def test_worker_failure_retains_cause_values_and_contract_in_text_json(self):
+        from sandbox.transports.chunk_failures import worker_failure,public_failure,render_failure
+        with self.ports():
+            with remote_local_images.target_image_lease('local','app','development',self.f.context['receipt_digest'],entry={}):
+                with self.session(1) as (chunks,manifest,session):
+                    child=self.put(chunks,manifest,session,0)
+                    self.assertEqual(ResumableWorkerTests.offer(child)['state'],'chunk-ready')
+                    output,_=child.communicate(b'corrupted-private-canary',timeout=3)
+                    frame=json.loads(output);detail=worker_failure(frame)
+                    self.assertEqual(frame['code'],'chunk_hash_mismatch')
+                    self.assertEqual(detail['values']['expected_bytes'],65536)
+                    self.assertEqual(detail['values']['actual_bytes'],len(b'corrupted-private-canary'))
+                    self.assertEqual(detail['effects']['load'],'not_started')
+                    error=remote_local_images.RemoteLocalImageError('local_images_'+frame['code'],failure=detail)
+                    payload=public_failure(error,receipt="/receipt's path ;$.json",remote='dev',streams=8)
+                    text=render_failure(payload)
+                    for label in ('What failed:','Why:','State:','Fix:','Resume:','Bypass:'):self.assertIn(label,text)
+                    self.assertNotEqual(payload['fix']['command'],payload['resume'])
+                    self.assertNotIn('private-canary',json.dumps(payload))
+                    self.assertEqual(shlex.split(payload['resume'])[-6:],['--receipt',"/receipt's path ;$.json",'--upload-streams','8','--confirm','--json'])
+                    self.assertIsNone(worker_failure({**frame,'values':{'secret':'private-canary'}}))
+
+    def test_idle_cache_is_reclaimed_before_unrelated_prod_admission(self):
+        from sandbox.resources import storage_floor as sf
+        _manifest,plan=self.seed([0,2])
+        receipt={'schema':local_images.RECEIPT_SCHEMA,'project':'prod-other-project'}
+        target=self.f.home/'deploy-src'/receipt['project'];target.mkdir(parents=True)
+        ledger=self.f.home/'runtime/storage/reservations.json'
+        entries=json.loads(ledger.read_text());entries[0]['target']=str(self.f.home/'deploy-src'/'app')
+        entries.append({'id':'ordinary-job','kind':'job','target':'prod','estimate_bytes':1,'expires_at':9999999999})
+        ledger.write_text(json.dumps(entries));ledger.chmod(0o600)
+        def measured(_entry,command,**_kwargs):
+            argv=shlex.split(command)
+            prefix='import os\nfrom pathlib import Path\nfrom types import SimpleNamespace\nbase=Path('+repr(str(self.f.root/'chunks'))+')\ncached=sum(p.stat().st_size for p in base.glob("*/*") if p.is_file())\nos.statvfs=lambda _:SimpleNamespace(f_bavail='+str(6*sf.GB+65536)+'-cached,f_frsize=1)\n'
+            return run_test_process([sys.executable,'-c',prefix+argv[2],*argv[3:]],capture_output=True,text=True,timeout=5,env=self.f.child_env)
+        with patch.object(sf,'ssh_run',side_effect=measured):
+            before=sf.remote_storage_floor_admission({'storage_floor_gb':1},str(target),minimum_estimate_bytes=5*sf.GB)
+            self.assertFalse(before['ok'])
+            with self.ports():
+                with remote_local_images.target_image_lease('local','app','production',self.f.context['receipt_digest'],entry={}):
+                    self.assertTrue(remote_local_images._reconcile_reservations({},receipt))
+                    self.assertFalse(plan.exists())
+                    self.assertEqual([item['id'] for item in json.loads(ledger.read_text())],['ordinary-job'])
+                    after=sf.remote_storage_floor_admission({'storage_floor_gb':1},str(target),minimum_estimate_bytes=5*sf.GB)
+                    self.assertTrue(after['ok'])
+                    self.assertGreaterEqual(after['free_bytes']-after['reserved_bytes']-after['estimate_bytes'],after['floor_bytes'])
+        self.assertFalse(self.f.loaded.exists())
+
+    def test_idle_retention_cap_and_active_or_quarantine_exclusion(self):
+        from sandbox.hosting.chunk_upload import cleanup_chunk_plans
+        import fcntl
+        manifest,plan=self.seed([0])
+        # Sparse logical size exercises the cap without allocating GiB.
+        chunk=next(plan.glob('*.chunk'))
+        with chunk.open('r+b') as handle:handle.truncate(2*1024**3+1)
+        with self.ports():
+            with remote_local_images.target_image_lease('local','app','development',self.f.context['receipt_digest'],entry={}):
+                with self.session(1) as (_chunks,_manifest,_session):
+                    # Coordinator repairs corrupt chunk before offering session.
+                    (self.f.root/'load-unverified').write_text('uncertain');(self.f.root/'load-unverified').chmod(0o600)
+                    self.assertFalse(remote_local_images._reconcile_reservations({}, {'project':'app'}))
+                    self.assertTrue(plan.exists())
+                    (self.f.root/'load-unverified').unlink()
+                    self.assertFalse(remote_local_images._reconcile_reservations({}, {'project':'app'}))
+        with (self.f.root/'load-fence.lock').open('rb') as handle:
+            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            # Recreate oversize idle partial, which must be removed without TTL.
+            with (plan/('1-'+'a'*64+'.part')).open('wb') as partial:partial.truncate(2*1024**3+1)
+            (plan/('1-'+'a'*64+'.part')).chmod(0o600)
+            cleanup_chunk_plans(str(self.f.root/'chunks'),keep_manifest=plan.name)
+            self.assertTrue(plan.exists())
+            self.assertLessEqual(sum(item.stat().st_size for item in plan.iterdir()),2*1024**3)
+
+    def test_command_renders_same_failure_contract_in_text_and_json(self):
+        error=remote_local_images.RemoteLocalImageError('local_images_chunk_no_space',failure={
+            'phase':'chunk_receive','values':{'errno':28,'index':2,'expected_bytes':65536},
+            'effects':{'cache':'partial_may_exist','load':'not_started','reservation':'unknown'}})
+        for json_mode in (True,False):
+            args=SimpleNamespace(confirm=True,remote='target',receipt="/synthetic/receipt's ;$.json",timeout=60,artifact_timeout=30,json=json_mode,upload_streams=8)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(hosting_cmd.remote,'registered_remote_lock'))
+                stack.enter_context(patch.object(hosting_cmd.remote,'registration_lock_name',return_value='fixture'))
+                stack.enter_context(patch.object(remote_local_images,'_entry',return_value={}))
+                stack.enter_context(patch('sandbox.readiness.gate.require_ready'))
+                stack.enter_context(patch.object(hosting_cmd.remote,'resolve_sandbox_home',return_value='/synthetic'))
+                stack.enter_context(patch.object(hosting_cmd,'_authenticated_machine_identity',return_value='fixture'))
+                stack.enter_context(patch('sandbox.delivery.context.registered_host_digest',return_value='sha256:'+'a'*64))
+                stack.enter_context(patch.object(remote_local_images,'push_receipt',side_effect=error))
+                output=io.StringIO();diagnostic=io.StringIO()
+                with redirect_stdout(output),redirect_stderr(diagnostic),self.assertRaises(SystemExit):hosting_cmd._cmd_host_image_push_local(args)
+                if json_mode:
+                    payload=json.loads(output.getvalue())
+                    self.assertEqual(payload['code'],error.code)
+                    self.assertEqual(payload['why']['errno'],28)
+                    self.assertEqual(payload['state']['load'],'not_started')
+                    self.assertIsNone(payload['bypass']['flag'])
+                    self.assertNotEqual(payload['fix']['command'],payload['resume'])
+                    self.assertEqual(shlex.split(payload['resume'])[-6:],['--receipt',args.receipt,'--upload-streams','8','--confirm','--json'])
+                else:
+                    for marker in ('What failed:','Why:','State:','Fix:','Resume:','Bypass:'):self.assertIn(marker,diagnostic.getvalue())
+
+    def test_lost_load_ack_keeps_completed_load_safe_and_cache_removed(self):
+        self.seed(list(range(5)))
+        with self.ports():
+            with remote_local_images.target_image_lease('local','app','development',self.f.context['receipt_digest'],entry={}):
+                with self.session(1) as (_chunks,_manifest,session):
+                    read=session.read
+                    def lost():
+                        reply=read()
+                        self.assertEqual(reply['state'],'loaded')
+                        raise session.channel_failure('load_ack_lost')
+                    with patch.object(session,'read',side_effect=lost):
+                        with self.assertRaises(remote_local_images.RemoteLocalImageError) as caught:session.finalize()
+                    self.assertEqual(caught.exception.failure['effects']['load'],'unknown')
+        self.assertTrue(self.f.loaded.exists())
+        self.assertEqual(list((self.f.root/'chunks').iterdir()),[])
+        self.assertEqual(json.loads((self.f.home/'runtime/storage/reservations.json').read_text()),[])
+        self.assertFalse((self.f.root/'load-unverified').exists())
+        self.assertEqual((self.f.root/'load-fence.lock').stat().st_mode&0o777,0o600)
+
+
+    def test_distinct_successful_dev_receipts_leave_no_chunks_for_prod(self):
+        for digit in ('a','b','c'):
+            self.f.context['receipt_digest']='sha256:'+digit*64
+            self.f.token=digit*32;self.f.reservation()
+            self.upload(1)
+            self.assertEqual(list((self.f.root/'chunks').iterdir()),[])
+            self.assertEqual(json.loads((self.f.home/'runtime/storage/reservations.json').read_text()),[])
+
+    def test_missing_coordinator_executable_is_a_known_pretransfer_failure(self):
+        from sandbox.transports import chunk_local_images as chunks
+        with patch.object(chunks,'CHUNK_BYTES',65536):manifest=chunks.manifest_for(self.f.archive,self.f.context)
+        with self.assertRaises(remote_local_images.RemoteLocalImageError) as caught:
+            with chunks.Session(['/definitely-absent-ssh'],manifest,1,3,None):self.fail('missing executable admitted')
+        self.assertEqual(caught.exception.code,'local_images_coordinator_start_failed')
+        self.assertEqual(caught.exception.failure['effects']['load'],'not_started')
+        self.assertEqual(caught.exception.failure['values']['errno'],2)
+
+
+    def test_deeply_nested_invalid_manifest_rebuilds_and_reuses_good_chunks(self):
+        _manifest,plan=self.seed([0,2])
+        (plan/'manifest.json').write_bytes(b'['*200000+b']'*200000)
+        self.f.reservation();result=self.upload(1)
+        self.assertEqual(result['resumed_bytes'],2*65536)
+        self.assertEqual(result['uploaded_bytes'],self.f.archive.stat().st_size-2*65536)
+        self.assertFalse(plan.exists())
+
+    def test_deeply_nested_invalid_manifest_does_not_block_another_receipt(self):
+        _manifest,plan=self.seed([0,2])
+        (plan/'manifest.json').write_bytes(b'['*200000+b']'*200000)
+        receipt={'schema':local_images.RECEIPT_SCHEMA_V2,'project':'app','receipt_digest':'sha256:'+'f'*64}
+        with self.ports():
+            with remote_local_images.target_image_lease('local','app','production',receipt['receipt_digest'],entry={}):
+                self.assertTrue(remote_local_images._reconcile_reservations({},receipt))
+                self.assertFalse(plan.exists())
+        self.assertFalse(self.f.loaded.exists())

@@ -1526,7 +1526,9 @@ Docker/Caddy proxy plus Sandbox-owned DNS — on every platform and for every ru
 Naming any other adapter opts in to host adoption. `./sb domains use <provider>` writes the
 machine-local selection and `./sb domains use` reports the active one; switching never
 reprovisions and never changes the persisted hostname. `SANDBOX_CLEAN_URL_MODE` overrides
-both for one shell. See [the clean-URL default](clean-url-default.md).
+both for one shell. Selecting `disabled` also skips secure-at-create before
+any proxy, DNS, certificate, or hostname setup. It retains the per-port URL.
+See [the clean-URL default](clean-url-default.md).
 
 Host ingress is separate from the project resolver policy. The committed project pin, when
 supported by the project schema, is an intent only; a gitignored machine-local override is

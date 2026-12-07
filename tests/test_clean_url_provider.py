@@ -85,6 +85,45 @@ class TestProviderResolution(unittest.TestCase):
 
 
 class TestCoreFacadeDelegates(unittest.TestCase):
+    def test_secure_at_create_respects_disabled_before_host_effects(self):
+        from unittest import mock
+        from sandbox.core import _domains
+
+        for source in ("environment", "machine", "project"):
+            with self.subTest(source=source):
+                env = {ENV_VARIABLE: "disabled"} if source == "environment" else {}
+                machine = {"ingress": "disabled"} if source == "machine" else {}
+                cfg = {"domains": {"ingress": "disabled"}} if source == "project" else {}
+                with mock.patch.dict(_domains.os.environ, env, clear=True), \
+                     mock.patch.object(_domains, "_machine_domains_block", return_value=machine), \
+                     mock.patch.object(_domains, "resolve_instances", side_effect=AssertionError("instance lookup")), \
+                     mock.patch.object(_domains, "_local_yaml", side_effect=AssertionError("local write preparation")), \
+                     mock.patch.object(_domains, "_ensure_url_proxy", side_effect=AssertionError("proxy setup")), \
+                     mock.patch.object(_domains, "clean_url_compatibility_handoff", side_effect=AssertionError("adoption")):
+                    self.assertFalse(_domains._secure_at_create(cfg, "task"))
+
+    def test_secure_at_create_default_and_adoption_continue(self):
+        from unittest import mock
+        from sandbox.core import _domains
+
+        for provider in (None, DEFAULT_PROVIDER, "herd-valet"):
+            with self.subTest(provider=provider):
+                env = {ENV_VARIABLE: provider} if provider else {}
+                with mock.patch.dict(_domains.os.environ, env, clear=True), \
+                     mock.patch.object(_domains, "_machine_domains_block", return_value={}), \
+                     mock.patch.object(_domains, "resolve_instances", return_value={"task": {"server": "apache"}}), \
+                     mock.patch.object(_domains, "_ca_trusted_macos", return_value=True), \
+                     mock.patch.object(_domains.shutil, "which", return_value="/fake/mkcert"), \
+                     mock.patch.object(_domains, "_local_yaml", side_effect=RuntimeError("default path retained")), \
+                     mock.patch.object(_domains, "clean_url_compatibility_handoff", return_value={"ok": False}) as adoption:
+                    if provider == "herd-valet":
+                        self.assertFalse(_domains._secure_at_create({}, "task"))
+                        adoption.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "default path retained"):
+                            _domains._secure_at_create({}, "task")
+                        adoption.assert_not_called()
+
     def test_core_mode_helpers_use_the_application_seam(self):
         from unittest import mock
 

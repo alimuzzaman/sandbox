@@ -1960,6 +1960,8 @@ def _secure_at_create(cfg: dict, name: str) -> bool:
     wildcard *.<name>.<tld> SAN). The caller must, after multisite-convert,
     re-render compose + recreate the web tier so DOMAIN_CURRENT_SITE matches the
     network domain convert stored (see ensure_instance)."""
+    if clean_url_selection(cfg).disabled:
+        return False
     ic = resolve_instances(cfg).get(name, {})
     if ic.get("server") == "herd":
         return False

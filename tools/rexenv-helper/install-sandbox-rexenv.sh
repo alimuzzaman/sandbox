@@ -224,7 +224,8 @@ WantedBy=multi-user.target"
 # reaches its sites through the forwards, not .rex names. Slice 0 checks this
 # is enough; if not, the fork gets a "caller owns ingress" switch.
 run install -d -o root -g root -m 0755 "$ETC_ROOT/etc-rexenv/dns.d"
-write_file "$ETC_ROOT/etc-rexenv/dns.d/rex" 0644 "# Sandbox RexEnv: resolver owned by the caller, not installed"
+write_file "$ETC_ROOT/etc-rexenv/dns.d/rex" 0644 "nameserver 127.0.0.1
+port 15353"
 write_file "$ETC_ROOT/resolv.conf" 0644 "# Host upstream resolver reached via pasta outbound NAT
 nameserver $UPSTREAM_DNS"
 run install -d -o root -g root -m 0755 "/etc/netns/$NETNS"

@@ -1642,7 +1642,7 @@ def _ensure_instance_impl(cfg: dict, project_dir: str, label: str = "default",
                 creation_context, pconf, label=label, create_allowed=bool(create),
                 config_label=config_label,
             )
-            if (pconf.get('wordpressRuntime') or {}).get('mode', 'compose') != 'compose' or pconf.get('server') == 'herd':
+            if (pconf.get('wordpressRuntime') or {}).get('mode', 'compose') not in {'compose', 'owned_native'} or pconf.get('server') == 'herd':
                 raise CreationRequestError('unsupported_capability')
             if expected_incarnation is not None and (existing or {}).get('instance_incarnation_id') != expected_incarnation:
                 raise CreationRequestError('instance_incarnation_changed')
@@ -1663,7 +1663,8 @@ def _ensure_instance_impl(cfg: dict, project_dir: str, label: str = "default",
         server_hint = _valid_server(
             (existing or {}).get("server") or pconf.get("server") or "nginx"
         )
-        if server_hint != "herd":
+        runtime_mode = (pconf.get("wordpressRuntime") or {}).get("mode", "compose")
+        if server_hint != "herd" and runtime_mode != "owned_native":
             daemon = docker_daemon_preflight()
             if not daemon.get("ok"):
                 error = sc.ConfigError(

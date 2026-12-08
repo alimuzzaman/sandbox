@@ -79,8 +79,9 @@ class FrontDoorManifestTests(unittest.TestCase):
         entry = {"front_door": "nginx"}
         self.assertEqual(front_door.require_capability(entry, "host_routes"), "nginx")
         self.assertEqual(front_door.require_capability(entry, "control_route"), "nginx")
+        self.assertEqual(front_door.require_capability(entry, front_door.INSTANCE_ROUTES), "nginx")
         self.assertEqual(front_door.require_capability(entry, front_door.ZONE_COVERAGE), "nginx")
-        for capability in ("instance_routes", "preview_routes"):
+        for capability in ("preview_routes",):
             with self.assertRaises(front_door.FrontDoorError) as ctx:
                 front_door.require_capability(entry, capability)
             self.assertEqual(ctx.exception.code, "front_door_capability_unavailable")

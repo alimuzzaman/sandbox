@@ -256,9 +256,11 @@ class InstanceRouteDispatchTests(unittest.TestCase):
             front_door.instance_route_adapter({})
         self.assertEqual(ctx.exception.code, "front_door_capability_unavailable")
 
-    def test_manifest_still_refuses_instance_routes_on_nginx_until_wired(self):
-        with self.assertRaises(front_door.FrontDoorError):
-            front_door.require_capability({"front_door": "nginx"}, front_door.INSTANCE_ROUTES)
+    def test_manifest_advertises_instance_routes_on_nginx_when_wired(self):
+        self.assertEqual(
+            front_door.require_capability({"front_door": "nginx"}, front_door.INSTANCE_ROUTES),
+            "nginx",
+        )
 
 
 class DockerlessStorageFloorTests(unittest.TestCase):

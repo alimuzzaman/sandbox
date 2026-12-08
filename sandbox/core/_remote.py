@@ -669,6 +669,7 @@ def deploy_exact_working_tree(
     committed_only: bool = False,
     diverged_fallback: bool = False,
     pinned_commit: str | None = None,
+    owned_native: bool = False,
 ) -> dict:
     """Deploy committed, modified, and untracked project state once.
 
@@ -699,6 +700,7 @@ def deploy_exact_working_tree(
     # its admission decision instead of leaking a local cwd error.  Existing
     # source trees still pass the public dirty-overlay size/byte limits before
     # the remote probe; those limits are part of the deploy envelope contract.
+    effective_subnets = 0 if owned_native else required_subnets
     network_capacity = None
     if not root.is_dir():
         admitted_remote_name = remote_name
@@ -708,7 +710,7 @@ def deploy_exact_working_tree(
             admitted_remote_name = candidate if isinstance(candidate, str) \
                 and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", candidate) else None
         network_capacity = remote_network_capacity_admission(
-            remote, required_subnets=required_subnets, remote_name=admitted_remote_name,
+            remote, required_subnets=effective_subnets, remote_name=admitted_remote_name,
         )
         if network_capacity.get("ok") is not True:
             raise NetworkCapacityAdmissionError(network_capacity)
@@ -734,7 +736,7 @@ def deploy_exact_working_tree(
             and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", candidate) else None
     if network_capacity is None:
         network_capacity = remote_network_capacity_admission(
-            remote, required_subnets=required_subnets, remote_name=admitted_remote_name,
+            remote, required_subnets=effective_subnets, remote_name=admitted_remote_name,
         )
         if network_capacity.get("ok") is not True:
             raise NetworkCapacityAdmissionError(network_capacity)
@@ -745,8 +747,9 @@ def deploy_exact_working_tree(
         from sandbox.resources.storage_floor import (
             StorageFloorAdmissionError, remote_storage_floor_admission,
         )
+        floor_kwargs = {"owned_native": True} if owned_native else {}
         storage_floor = remote_storage_floor_admission(
-            remote, deploy_target_path(remote, root, home_timeout=push_timeout))
+            remote, deploy_target_path(remote, root, home_timeout=push_timeout), **floor_kwargs)
         if storage_floor is not None and storage_floor.get("ok") is not True:
             raise StorageFloorAdmissionError(storage_floor)
     target = ensure_deploy_repo(remote, root, home_timeout=push_timeout)
@@ -2213,8 +2216,20 @@ def _instance_route_command(domain: str, command: str) -> str:
 
 
 def verify_instance_https_route(remote, domain: str, port: int, *, incarnation=None) -> None:
-    _require_front_door(remote, 'instance_routes')
+    mode = _require_front_door(remote, 'instance_routes')
     domain = _validate_hostname(domain, 'remote instance domain')
+    if mode == 'nginx':
+        from sandbox.hosting.front_door import FrontDoorError, nginx as nginx_front_door
+        if not incarnation:
+            raise FrontDoorError(
+                'front_door_incarnation_required',
+                'nginx instance routes require an exact instance incarnation id',
+            )
+        listed = nginx_front_door.list_instance_routes(remote)
+        matched = nginx_front_door.select_instance_routes(listed.get('routes') or [], incarnation)
+        if not any(domain in (row.get('hostnames') or []) and row.get('port') == int(port) for row in matched):
+            raise RuntimeError('preview_route_custody_mismatch')
+        return
     digest = hashlib.sha256(_caddy_proxy_site(domain, port, incarnation=incarnation).encode()).hexdigest()
     path = f'/etc/caddy/conf.d/sandbox-instance-{domain}.caddy'
     command = f'test "$(sha256sum {shlex.quote(path)} | cut -d " " -f 1)" = {digest}'
@@ -2223,10 +2238,27 @@ def verify_instance_https_route(remote, domain: str, port: int, *, incarnation=N
         raise RuntimeError('preview_route_custody_mismatch')
 
 
-def configure_instance_https_route(remote: dict, domain: str, port: int, *, incarnation=None) -> None:
-    """Route a preview hostname through Caddy unless permanent hosting owns it."""
-    _require_front_door(remote, "instance_routes")
+def configure_instance_https_route(remote: dict, domain: str, port: int, *,
+                                   incarnation=None, instance_name: str | None = None) -> None:
+    """Route a preview hostname through the remote front door unless permanent hosting owns it."""
+    mode = _require_front_door(remote, "instance_routes")
     domain = _validate_hostname(domain, "remote instance domain")
+    if mode == "nginx":
+        from sandbox.hosting.front_door import FrontDoorError, nginx as nginx_front_door
+        if not incarnation:
+            raise FrontDoorError(
+                "front_door_incarnation_required",
+                "nginx instance routes require an exact instance incarnation id",
+            )
+        resolved_name = instance_name or domain.split(".", 1)[0]
+        nginx_front_door.configure_instance_route(
+            remote,
+            incarnation_id=incarnation,
+            instance_name=resolved_name,
+            hostnames=[domain],
+            port=int(port),
+        )
+        return
     cmd = _caddy_proxy_command(
         domain,
         port,
@@ -2250,9 +2282,18 @@ class _RemoteCommandFailed(RuntimeError):
 
 
 def remove_instance_https_route(remote: dict, domain: str, *, expected_port=None, incarnation=None) -> None:
-    """Remove only Sandbox's Caddy fragment for one public instance route."""
-    _require_front_door(remote, "instance_routes")
+    """Remove only Sandbox's front-door fragment for one public instance route."""
+    mode = _require_front_door(remote, "instance_routes")
     domain = _validate_hostname(domain, "remote instance domain")
+    if mode == "nginx":
+        from sandbox.hosting.front_door import FrontDoorError, nginx as nginx_front_door
+        if not incarnation:
+            raise FrontDoorError(
+                "front_door_incarnation_required",
+                "nginx instance routes require an exact instance incarnation id",
+            )
+        nginx_front_door.remove_instance_route(remote, incarnation)
+        return
     path = f"/etc/caddy/conf.d/sandbox-instance-{domain}.caddy"
     guard = ''
     if expected_port is not None:
@@ -2275,19 +2316,20 @@ def remove_instance_https_route(remote: dict, domain: str, *, expected_port=None
         )
 
 
-def instance_route_hosts(remote: dict, port: int) -> list[str]:
-    """Hostnames whose Sandbox instance route currently proxies to `port`.
-
-    Read back from the remote's own Caddy fragments rather than from local
-    state, because the routes outlive the machine that created them: a route
-    added from another checkout, or by an earlier `--expose --domain`, is still
-    live and still owned by this instance's port. That makes stale-route
-    pruning self-describing instead of dependent on a local record that may not
-    exist. Only Sandbox's own `sandbox-instance-*` fragments are considered —
-    permanent `sb host` routes are never in scope."""
+def instance_route_hosts(remote: dict, port: int, *, incarnation: str | None = None) -> list[str]:
+    """Hostnames whose Sandbox instance route currently proxies to `port` (Caddy) or `incarnation` (nginx)."""
     if not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError("invalid remote instance port")
-    _require_front_door(remote, "instance_routes")
+    mode = _require_front_door(remote, "instance_routes")
+    if mode == "nginx":
+        from sandbox.hosting.front_door import FrontDoorError, nginx as nginx_front_door
+        if not incarnation:
+            raise FrontDoorError(
+                "front_door_incarnation_required",
+                "nginx instance routes require an exact instance incarnation id",
+            )
+        listed = nginx_front_door.list_instance_routes(remote)
+        return nginx_front_door.instance_route_hostnames(listed.get("routes") or [], incarnation)
     cmd = (
         "if [ \"$(id -u)\" = 0 ]; then SUDO=; else SUDO=sudo; fi; "
         f"$SUDO grep -l -F {shlex.quote(f'reverse_proxy 127.0.0.1:{int(port)}')} "
@@ -4373,8 +4415,15 @@ def remote_network_capacity_admission(
     from sandbox.resources.network_capacity import evaluate_network_capacity
 
     if isinstance(required_subnets, bool) or not isinstance(required_subnets, int) \
-            or required_subnets < 1:
-        raise ValueError("required_subnets must be a positive integer")
+            or required_subnets < 0:
+        raise ValueError("required_subnets must be a non-negative integer")
+    if required_subnets == 0:
+        return {
+            "ok": True,
+            "status": "skipped",
+            "reason": "zero_subnets_required",
+            "required_subnets": 0,
+        }
     if (isinstance(timeout, bool) or not isinstance(timeout, int)
             or timeout < 1 or timeout > _NETWORK_CAPACITY_MAX_TIMEOUT_SECONDS):
         raise ValueError(

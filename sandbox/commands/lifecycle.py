@@ -1156,6 +1156,17 @@ def cmd_logs(cfg, args) -> None:
     if _is_herd_instance(args.resolved_instance):
         die("no containers on a herd instance — tail the WP debug log instead: "
             f"tail -f runtime/wp-{args.resolved_instance}/wp-content/debug.log")
+    from sandbox.runtimes.rexenv.dispatch import is_rexenv_instance, rexenv_read_logs
+    if is_rexenv_instance(args.resolved_instance):
+        lines = _log_tail(args)
+        try:
+            log_result = rexenv_read_logs(args.resolved_instance, source="nginx", lines=lines)
+        except (OSError, RuntimeError) as exc:
+            die(str(exc))
+        content = log_result.get("content", "")
+        if content:
+            print(content, end="" if content.endswith("\n") else "\n")
+        return
     lines = _log_tail(args)
     options = ["--no-color", f"--tail={lines}"]
     if getattr(args, "since", None):

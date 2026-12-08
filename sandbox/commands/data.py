@@ -55,6 +55,27 @@ def cmd_snapshot(cfg, args) -> None:
     if _is_herd_instance(inst):
         die("snapshots aren't supported on herd (host) instances yet — "
             "use `./sb wp db export` / `db import` directly")
+    from sandbox.runtimes.rexenv.dispatch import is_rexenv_instance, rexenv_snapshot
+    if is_rexenv_instance(inst):
+        if not name:
+            die(f"could not derive a snapshot name from '{args.name}' — use "
+                "letters, numbers, spaces or hyphens")
+        if name == "list":
+            die("'list' is not a snapshot name; `./sb snapshots` lists them. Pick another name to save one.")
+        if name == _BASELINE_DIR:
+            die(f"'{name}' is reserved for the install baseline — use `./sb reset --rebaseline`")
+        snap_root = snapshots_dir(inst)
+        snap_root.mkdir(parents=True, exist_ok=True)
+        target = snap_root / name
+        if target.exists() and not bool(getattr(args, "force", False)):
+            die(f"snapshot '{name}' exists — pass --force to overwrite")
+        db_only = bool(getattr(args, "db_only", False))
+        try:
+            rexenv_snapshot(inst, snap_root, name, db_only=db_only)
+        except (OSError, RuntimeError) as exc:
+            die(str(exc))
+        ok(f"Snapshot '{name}' saved ({'db-only' if db_only else 'full'}).")
+        return
     if not name:
         die(f"could not derive a snapshot name from '{args.name}' — use "
             "letters, numbers, spaces or hyphens")
@@ -314,6 +335,14 @@ def cmd_restore(cfg, args) -> None:
                                        action="restore",
                                        uploads_sentence=uploads_sentence):
         return
+    from sandbox.runtimes.rexenv.dispatch import is_rexenv_instance, rexenv_restore
+    if is_rexenv_instance(inst):
+        try:
+            rexenv_restore(inst, snap_root, name)
+        except (OSError, RuntimeError) as exc:
+            die(str(exc))
+        ok(f"Restored snapshot '{name}'.")
+        return
     _restore_snapshot(inst, snap_root, name)
     ok(f"Restored snapshot '{name}'.")
 
@@ -379,6 +408,14 @@ def cmd_reset(cfg, args) -> None:
             "`./sb reset --rebaseline` (captures the current DB as the baseline).")
     if not _confirm_destructive_action(inst, "post-install baseline", args,
                                        action="reset"):
+        return
+    from sandbox.runtimes.rexenv.dispatch import is_rexenv_instance, rexenv_reset
+    if is_rexenv_instance(inst):
+        try:
+            rexenv_reset(inst, snap_root, baseline_name=_BASELINE_DIR)
+        except (OSError, RuntimeError) as exc:
+            die(str(exc))
+        ok("Reset to the post-install baseline (uploads untouched).")
         return
     _restore_snapshot(inst, snap_root, _BASELINE_DIR)
     ok("Reset to the post-install baseline (uploads untouched).")

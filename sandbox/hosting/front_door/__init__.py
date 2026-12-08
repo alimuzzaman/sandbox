@@ -49,18 +49,16 @@ FRONT_DOOR_MANIFEST: tuple[FrontDoorDeclaration, ...] = (
         "caddy", True, frozenset({HOST_ROUTES, CONTROL_ROUTE, INSTANCE_ROUTES, PREVIEW_ROUTES}),
         "Sandbox installs Caddy and Caddy owns public 80/443"),
     FrontDoorDeclaration(
-        "nginx", False, frozenset({HOST_ROUTES, CONTROL_ROUTE, ZONE_COVERAGE, TAILNET_NAMES}),
+        "nginx", False, frozenset({HOST_ROUTES, CONTROL_ROUTE, INSTANCE_ROUTES, ZONE_COVERAGE, TAILNET_NAMES}),
         "a host-incumbent nginx owns 80/443; Sandbox manages only its own "
         "/etc/nginx/conf.d/sandbox-*.conf files"),
 )
 
 DEFAULT_FRONT_DOOR = next(item.mode for item in FRONT_DOOR_MANIFEST if item.default)
 
-# Front doors whose adapter has incarnation-bound instance-route primitives
-# (RexEnv slice 4, docs/research/rexenv-runtime.md section 8). This is not the
-# manifest: the instance-route callers in core/_remote.py still write Caddy
-# files, so require_capability keeps refusing instance_routes on nginx, before
-# any side effect, until those callers dispatch through instance_route_adapter.
+# Front doors whose adapter uses incarnation-bound instance-route primitives
+# (RexEnv slice 4, docs/research/rexenv-runtime.md section 8). Callers in
+# core/_remote.py dispatch through instance_route_adapter when front_door == "nginx".
 INSTANCE_ROUTE_ADAPTERS = {"nginx": "sandbox.hosting.front_door.nginx"}
 
 

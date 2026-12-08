@@ -607,6 +607,7 @@ def cmd_ensure(cfg, args) -> None:
                 operation="ensure",
                 label=label or "default",
                 arguments={"create": create, "config_file": getattr(args, "config_file", None),
+                           "runtime": getattr(args, "runtime", None),
                            "creation_context": _creation_context_argument(args),
                            "expected_incarnation": getattr(args, "expected_incarnation", None)},
             ))

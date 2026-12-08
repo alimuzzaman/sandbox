@@ -1672,6 +1672,9 @@ def _wpcli_unleased(args: list[str], instance: str,
     )
     if gateway is not None:
         return gateway
+    from sandbox.runtimes.rexenv.dispatch import is_rexenv_instance, run_rexenv_wpcli
+    if is_rexenv_instance(instance):
+        return run_rexenv_wpcli(instance, args, check=check, capture=capture, timeout=timeout)
     if _is_herd_instance(instance):
         # Run wp-cli under the instance's PINNED PHP (php_version), not the
         # phar's default `php` — so plugin code, migrations, and `wp eval`

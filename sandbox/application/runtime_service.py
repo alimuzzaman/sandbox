@@ -651,11 +651,19 @@ class RuntimeService:
                     else "invalid_descriptor")
             return OperationError(code, f"runtime descriptor is invalid: {exc}",
                                   requested_capability=request.operation)
+        if kind == "wordpress" and request.arguments.get("runtime") is not None:
+            from sandbox.runtimes.rexenv.dispatch import runtime_override_from_flag
+            try:
+                override = runtime_override_from_flag(request.arguments.get("runtime"))
+            except ValueError as exc:
+                return OperationError("invalid_runtime", str(exc), kind, request.operation)
+            if override is not None:
+                descriptor = {**dict(descriptor), "wordpressRuntime": override}
         if request.arguments.get('expected_incarnation') is not None and request.arguments.get('creation_context') is None:
             return OperationError('creation_context_required', 'expected incarnation requires the original creation context', kind, request.operation)
         if request.arguments.get('creation_context') is not None:
             runtime = descriptor.get('wordpressRuntime') or {}
-            if kind not in {'wordpress', 'compose'} or runtime.get('mode', 'compose') != 'compose' or descriptor.get('server') == 'herd':
+            if kind not in {'wordpress', 'compose'} or runtime.get('mode', 'compose') not in {'compose', 'owned_native'} or descriptor.get('server') == 'herd':
                 return OperationError('unsupported_capability', 'selected runtime does not support instance_creation_receipt_v1', kind, 'instance_creation_receipt_v1')
         if kind == "wordpress":
             spec, selection_error = self._runtime_selection_error(descriptor, request)

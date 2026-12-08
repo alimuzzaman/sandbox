@@ -1501,6 +1501,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     en.add_argument("--create", action="store_true",
         help="deliberately mint a new instance for --label if one doesn't "
              "exist yet (guards against typo-spawning an extra stack)")
+    en.add_argument("--runtime", choices=("docker", "rexenv"), default=None,
+        help="explicit runtime for creating a WordPress instance (docker or rexenv)")
     en.add_argument("--reveal-login", dest="reveal_login", action="store_true",
         help="emit the usable autologin login_url in --json output instead of "
              "the redacted placeholder (local loopback instances, or the "
@@ -1524,7 +1526,7 @@ Per-project (each plugin carries its own sandbox.config.json):
         help="mutate home/siteurl under the original creation context and exact incarnation")
     en.add_argument("--creation-kind", choices=("wordpress", "compose"), default=None,
         help="runtime kind for a controller-only creation capability query")
-    en.add_argument("--creation-runtime-mode", choices=("compose",), default=None,
+    en.add_argument("--creation-runtime-mode", choices=("compose", "owned-native"), default=None,
         help="runtime mode for a controller-only creation capability query")
 
     ins = sub.add_parser("instance",

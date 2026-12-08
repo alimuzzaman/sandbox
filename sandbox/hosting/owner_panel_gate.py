@@ -12,12 +12,14 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
+import struct
 import subprocess
 import time
 import uuid
 
-from sandbox.hosting import login_service as login
+from sandbox.hosting import docker_engine_read, login_service as login
 from sandbox.hosting import panel_records
 from sandbox.hosting.owner_share_record import digest
 from sandbox.hosting.share import ShareRefusal
@@ -101,14 +103,40 @@ def _observe_bound(owner, snapshot):
     rows = [(r["name"], r["index"], r["container_id"]) for r in snapshot["services"]]
     if not rows or len(rows) > 64 or any(not re.fullmatch(r"[0-9a-f]{12,64}", ident) for _, _, ident in rows):
         raise _refuse()
+    env = _environment(owner)
+    project = compose_project_for(snapshot["project"], snapshot["environment"])
+    sock = docker_engine_read.resolve_owner_socket(owner, env)
+    if sock is not None:
+        try:
+            records = docker_engine_read.inspect_containers(
+                sock, owner.uid, [ident for _, _, ident in rows], timeout=10)
+        except docker_engine_read.DockerSocketError:
+            raise _refuse("owner_share_target_changed") from None
+        if len(records) != len(rows):
+            raise _refuse("owner_share_target_changed")
+        observed = []
+        for (service, index, ident), record in zip(rows, records):
+            full_id = record["id"]
+            running = record["running"]
+            labels = record["labels"]
+            command = record["cmd"]
+            label_project = labels.get("com.docker.compose.project")
+            label_service = labels.get("com.docker.compose.service")
+            number = labels.get("com.docker.compose.container-number")
+            oneoff = labels.get("com.docker.compose.oneoff")
+            if (not isinstance(full_id, str) or not re.fullmatch(r"[0-9a-f]{64}", full_id)
+                    or not full_id.startswith(ident) or running is not True
+                    or label_project != project or label_service != service or number != str(index)):
+                raise _refuse("owner_share_target_changed")
+            observed.append((service, index, full_id, json.dumps(command), oneoff))
+        return tuple(observed)
     result = subprocess.run(["docker", "inspect", "--format", _BOUND, *(ident for _, _, ident in rows)],
-        cwd=owner.home, env=_environment(owner), capture_output=True, text=True, timeout=10)
+        cwd=owner.home, env=env, capture_output=True, text=True, timeout=10)
     if result.returncode or result.stderr or len(result.stdout) > 1048576:
         raise _refuse("owner_share_target_changed")
     lines = result.stdout.splitlines()
     if len(lines) != len(rows):
         raise _refuse("owner_share_target_changed")
-    project = compose_project_for(snapshot["project"], snapshot["environment"])
     observed = []
     for (service, index, ident), line in zip(rows, lines):
         try:
@@ -130,10 +158,18 @@ def _running_services(owner, compose_project):
     changes this set. `docker run` / `compose run` containers carry no
     `oneoff=False` label, so they neither satisfy nor break it.
     """
+    env = _environment(owner)
+    sock = docker_engine_read.resolve_owner_socket(owner, env)
+    if sock is not None:
+        try:
+            return set(docker_engine_read.list_project_containers(
+                sock, owner.uid, compose_project, oneoff="False", timeout=10))
+        except docker_engine_read.DockerSocketError:
+            raise _refuse("owner_share_target_changed") from None
     result = subprocess.run(["docker", "ps", "--no-trunc", "--quiet",
         "--filter", "label=com.docker.compose.project=" + compose_project,
         "--filter", "label=com.docker.compose.oneoff=False"],
-        cwd=owner.home, env=_environment(owner), capture_output=True, text=True, timeout=10)
+        cwd=owner.home, env=env, capture_output=True, text=True, timeout=10)
     ids = result.stdout.split()
     if (result.returncode or result.stderr or len(ids) > 64
             or any(not re.fullmatch(r"[0-9a-f]{64}", ident) for ident in ids)):
@@ -318,7 +354,7 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
     if verb == "list":
         if grant.request.action not in ("list", "revoke"):
             raise _refuse()
-    elif verb in ("mint", "wp_install", "wp_admin"):
+    elif verb in ("mint", "wp_install", "wp_admin", "wp_admin_key"):
         if grant.request.action != "create":
             raise _refuse()
     elif verb in ("revoke", "wp_remove"):
@@ -332,13 +368,52 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
     data = json.dumps(payload, sort_keys=True).encode() if payload is not None else b""
     if len(data) > 786432:
         raise _refuse()
-    if verb in ("wp_install", "wp_remove", "wp_admin"):
+    if verb in ("wp_install", "wp_remove", "wp_admin", "wp_admin_key"):
         from sandbox.hosting.share import stack_page
         wp = grant.validated["autologin"]
         if not grant.wordpress_id or not re.fullmatch(r"l-(?:[0-9a-f]{12}|[0-9a-f]{32})", str(grant_id)):
             raise _refuse()
         directory = stack_page.key_directory(wp["container_path"])
-        if verb == "wp_admin":
+        if verb == "wp_admin_key":
+            from sandbox.hosting import autologin
+            if (not isinstance(wordpress, dict)
+                    or not isinstance(wordpress.get("kid"), str)
+                    or not re.fullmatch(r"[0-9a-f]{24}", wordpress["kid"])
+                    or not isinstance(wordpress.get("key"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", wordpress["key"])
+                    or type(wordpress.get("expires_at")) is not int):
+                raise _refuse()
+            target = wp["container_path"]
+            key_dir = posixpath.dirname(target) + "/" + autologin.KEY_SUBDIR
+            key_target = key_dir + "/" + wordpress["kid"] + ".php"
+            literal = stack_page._php
+            program = (
+                "if (fread(STDIN,1)!==chr(1)) exit(73); umask(0022); "
+                "$raw=stream_get_contents(STDIN); "
+                "if (!is_string($raw) || strlen($raw)<4) exit(74); "
+                "$plen=unpack('N',substr($raw,0,4))[1]; "
+                "if ($plen<1 || strlen($raw)<4+$plen+1) exit(74); "
+                "$pbytes=substr($raw,4,$plen); $kbytes=substr($raw,4+$plen); "
+                f"$t={literal(target)}; $d=dirname($t); "
+                "if (!is_dir($d) && !mkdir($d,0755,true)) exit(74); "
+                "if (!is_file($t) || file_get_contents($t)!==$pbytes) { "
+                "$tmp=$t.'.tmp.'.getmypid(); "
+                "if (file_put_contents($tmp,$pbytes)!==strlen($pbytes) || !chmod($tmp,0644) || !rename($tmp,$t)) exit(75); "
+                "} "
+                f"$kd={literal(key_dir)}; $kt={literal(key_target)}; "
+                "if (!is_dir($kd) && !mkdir($kd,0755,true)) exit(74); "
+                "$ktmp=$kt.'.tmp.'.getmypid(); "
+                "if (file_put_contents($ktmp,$kbytes)!==strlen($kbytes) || !chmod($ktmp,0644) || !rename($ktmp,$kt)) exit(75); "
+                "$cutoff=time()-86400; "
+                "foreach (glob($kd.'/*.php') ?: array() as $f) { "
+                "if ($f!==$kt && @filemtime($f)<$cutoff) { @unlink($f); } "
+                "}"
+            )
+            plugin_bytes = autologin.render_plugin().encode()
+            key_bytes = autologin.render_key_file(
+                wordpress["kid"], wordpress["key"], wp["user"], wordpress["expires_at"]).encode()
+            data = struct.pack(">I", len(plugin_bytes)) + plugin_bytes + key_bytes
+        elif verb == "wp_admin":
             from sandbox.hosting import autologin
             target = wp["container_path"]
             literal = stack_page._php

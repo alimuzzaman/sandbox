@@ -235,8 +235,139 @@ class AutologinRefusalTextTest(unittest.TestCase):
         self.assertIsNotNone(script_m)
         style_hash = base64.b64encode(hashlib.sha256(style_m.group(1).encode("utf-8")).digest()).decode()
         script_hash = base64.b64encode(hashlib.sha256(script_m.group(1).encode("utf-8")).digest()).decode()
-        self.assertIn(f"style-src 'sha256-{style_hash}'", plugin)
-        self.assertIn(f"script-src 'sha256-{script_hash}'", plugin)
+        _page, csp = autologin.opener_response()
+        self.assertIn(f"style-src 'sha256-{style_hash}'", csp)
+        self.assertIn(f"script-src 'sha256-{script_hash}'", csp)
+        self.assertIn(f"style-src \\'sha256-{style_hash}\\'", plugin)
+        self.assertIn(f"script-src \\'sha256-{script_hash}\\'", plugin)
+
+    def test_caddy_and_nginx_openers_unescape_to_exact_opener_html(self):
+        page, csp = autologin.opener_response()
+        caddy = autologin.caddy_opener_block("/wp-login.php")
+        match = re.search(r"respond `([^`]*)` 200", caddy)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1).replace("\\{", "{").replace("\\}", "}"), page)
+        self.assertIn(f'Content-Security-Policy "{csp}"', caddy)
+
+        maps, loc, dispatch = autologin.nginx_opener_config("p", "/wp-login.php", ni_loc=[])
+        self.assertIn('"GET:/wp-login.php:1" 1;', "\n".join(maps))
+        self.assertIn("if ($p_autologin_opener) {", "\n".join(dispatch))
+        nx_match = re.search(r"return 200 '(.*)';$", "\n".join(loc), re.M)
+        self.assertIsNotNone(nx_match)
+        self.assertEqual(re.sub(r"\\(.)", r"\1", nx_match.group(1)), page)
+
+
+@unittest.skipUnless(shutil.which("php"), "PHP CLI is unavailable")
+class AutologinSignedV2Test(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / "plugin.php").write_text(autologin.render_plugin())
+        self.kid = "a1b2c3d4e5f60718293a4b5c"
+        self.key_hex = "0f" * 32
+        self.expires = int(time.time()) + 600
+        self.key_dir = self.root / autologin.KEY_SUBDIR
+        self.key_dir.mkdir()
+        (self.key_dir / f"{self.kid}.php").write_text(
+            autologin.render_key_file(self.kid, self.key_hex, "admin", self.expires + 3600)
+        )
+        self.runner = self.root / "run_v2.php"
+        self.runner.write_text('''<?php
+const ABSPATH = '/fixture/';
+class JsonDB {
+    public $base_prefix = 'wp_';
+    private $path;
+    function __construct($path) { $this->path = $path; }
+    function prepare($sql, ...$args) { return array($sql, $args); }
+    function query($prepared) {
+        [$sql, $args] = $prepared;
+        $rows = file_exists($this->path) ? json_decode(file_get_contents($this->path), true) : array();
+        if (str_contains($sql, 'INSERT IGNORE INTO')) {
+            if (isset($rows[$args[0]])) return 0;
+            $rows[$args[0]] = (int) $args[1];
+            file_put_contents($this->path, json_encode($rows));
+            return 1;
+        }
+        if (str_contains($sql, 'DELETE FROM')) {
+            $cutoff = (int) $args[1];
+            $removed = 0;
+            foreach ($rows as $name => $exp) {
+                if (str_starts_with($name, 'sb_al_n_') && (int) $exp < $cutoff) {
+                    unset($rows[$name]);
+                    $removed++;
+                }
+            }
+            file_put_contents($this->path, json_encode($rows));
+            return $removed;
+        }
+        return 0;
+    }
+    function get_var($prepared) { return '1'; }
+}
+$wpdb = new JsonDB(__DIR__ . '/options_db.json');
+function get_site_option($k, $d) { return $d; }
+function update_site_option($k, $v) { return true; }
+function add_action($name, $cb, ...$args) { $GLOBALS['action'] = $cb; }
+function wp_cache_delete(...$a) {}
+function is_multisite() { return false; }
+function home_url($p) { return 'https://wp.example.test' . $p; }
+function status_header($s) {}
+function wp_die($m, $t='', $a=array()) { echo 'refused:' . ($a['response'] ?? 500); exit; }
+function wp_unslash($v) { return $v; }
+function get_user_by($f, $v) { return $v === 'admin' ? (object) array('ID' => 1) : false; }
+function wp_set_current_user($id) {}
+function wp_set_auth_cookie(...$a) {}
+function is_ssl() { return true; }
+function admin_url() { return 'https://wp.example.test/wp-admin/'; }
+function wp_safe_redirect($u) { echo 'signed-in'; }
+require __DIR__ . '/plugin.php';
+$in = json_decode($argv[1], true);
+$_GET = array();
+$_POST = array('sandbox_autologin' => $in['token']);
+$_SERVER['REQUEST_METHOD'] = 'POST';
+if (isset($in['origin'])) $_SERVER['HTTP_ORIGIN'] = $in['origin'];
+if (isset($in['site'])) $_SERVER['HTTP_SEC_FETCH_SITE'] = $in['site'];
+($GLOBALS['action'])();
+''')
+
+    def post(self, token, *, origin="https://wp.example.test", site="same-origin"):
+        payload = {"token": token, **({"origin": origin} if origin is not None else {}),
+                   **({"site": site} if site is not None else {})}
+        res = run_test_process([shutil.which("php"), str(self.runner), json.dumps(payload)],
+                               capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout
+
+    def test_v2_signed_token_enforces_origin_single_use_expiry_mac_and_kid(self):
+        token = autologin.signed_token(self.kid, self.key_hex, "admin", self.expires)
+        self.assertEqual(len(token), 87)
+        # Foreign origin is refused BEFORE consuming the nonce, so valid click still succeeds.
+        self.assertEqual(self.post(token, origin="https://evil.example.test"), "refused:403")
+        self.assertEqual(self.post(token), "signed-in")
+        self.assertEqual(self.post(token), "refused:403")
+
+        tampered = token[:-1] + ("B" if token[-1] != "B" else "C")
+        self.assertEqual(self.post(tampered), "refused:403")
+        expired = autologin.signed_token(self.kid, self.key_hex, "admin", int(time.time()) - 5)
+        self.assertEqual(self.post(expired), "refused:403")
+        unknown_kid = autologin.signed_token("ff" * 12, self.key_hex, "admin", self.expires)
+        self.assertEqual(self.post(unknown_kid), "refused:403")
+
+        # Key file refuses direct non-WordPress includes cleanly.
+        direct = run_test_process([shutil.which("php"), str(self.key_dir / f"{self.kid}.php")],
+                                  capture_output=True, text=True, timeout=15)
+        self.assertEqual(direct.stdout, "")
+
+    def test_v2_consume_prunes_stale_nonce_options(self):
+        db = self.root / "options_db.json"
+        db.write_text(json.dumps({"sb_al_n_stale001": int(time.time()) - 10, "unrelated": 1}))
+        token = autologin.signed_token(self.kid, self.key_hex, "admin", self.expires)
+        self.assertEqual(self.post(token), "signed-in")
+        stored = json.loads(db.read_text())
+        self.assertNotIn("sb_al_n_stale001", stored)
+        self.assertIn("unrelated", stored)
+        self.assertTrue(any(k.startswith("sb_al_n_") for k in stored))
 
 
 @unittest.skipUnless(shutil.which('php') and shutil.which('node') and

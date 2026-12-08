@@ -122,9 +122,38 @@ the original ids and exact bindings, including after gate state loss; it never
 cleans a same-name replacement. Link/session listing uses the existing response
 allow-list. Named-person attribution and URLs never enter audit records.
 
-WordPress admin clicks use the existing bounded hash-pool/fragment POST protocol
-on the exact applied WordPress service. Unknown admin registration is fenced too;
-no URL can be recovered or displayed from the journal. Private WordPress routes
+WordPress admin clicks run under the same target lease and mutation lock as
+owner sharing. When a local Docker Engine Unix socket is available for the
+admitted Linux owner (`sandbox/hosting/docker_engine_read.py`, verified via
+`SO_PEERCRED`), `bind`, `require_current`, and `inspect_server_exec_target`
+read `/containers/json` and bounded non-secret container inspect fields over one
+keep-alive `AF_UNIX` HTTP connection instead of spawning repeated `docker` CLI
+processes. Multi-file Compose Git blob checks run concurrently for local server
+target reads, and warm `Store` opens skip no-op `synchronous=FULL` commits.
+
+For fast warm clicks without sacrificing one-time use or container binding,
+`wordpress_admin` lazily provisions a 24-hour per-copy HMAC-SHA256 v2 key into
+the bound WordPress container (`wp_admin_key`, writing
+`sandbox-host-autologin.php` and `.sandbox-autologin-keys/<kid>.php` directly
+without booting WordPress or MySQL) and caches that key in owner-private
+`0700`/`0600` JSON under `runtime/share-links/owner-panel/wp-keys/<binding_id>.json`
+(bound to `project`, `environment`, `copy_id`, `wordpress_id`, `user`,
+`container_path`, and `plugin_sha256`; never written to `operations.sqlite` or
+`audit.jsonl`). Subsequent clicks for the unchanged running container prove
+currentness via `parent.require_current()` under lock and mint an 87-character v2
+signed token in Python with zero `docker exec`; any container restart or plugin
+update rotates cleanly to a new random 24-hex `kid`. WordPress verifies the v2
+MAC and claims the 16-byte nonce once atomically via `INSERT IGNORE` on
+`{$wpdb->base_prefix}options`, while `src/web/src/api.ts` accepts both
+43-character pool tokens and 87-character signed v2 tokens.
+
+For zero-PHP `GET <request_path>?sandbox_autologin=1` opener rendering, Caddy
+and Nginx host templates emit a static CSP-hashed HTML opener directly behind
+any declared Basic Auth gate for non-private primary app routes; un-reapplied
+WordPress runtimes also answer `GET` immediately on include inside
+`sandbox-host-autologin.php` before loading plugins or themes. Unknown admin
+registrations continue to be fenced via `operations.sqlite` until expiry; no
+URL can be recovered or displayed from the journal, and private WordPress routes
 continue to refuse direct admin handoff rather than promise unreachable access.
 
 ## Deliberate refusal boundaries
@@ -173,7 +202,7 @@ server's (after an update that changes it), and the stack needs a reapply.
 Unknown or malformed replies use generic guidance; server text and error URLs
 are never reflected. Success requires an unexpired integer timestamp, the one-time
 flag, a bounded user, and an HTTPS URL without credentials, whitespace or
-backslashes, with the exact autologin query and 43-character token fragment.
+backslashes, with the exact autologin query and 43- or 87-character token fragment.
 
 Lost process handles, changed applied copies, gate replacements and disabled
 current opt-in require coordinated recovery. This implementation does not add an

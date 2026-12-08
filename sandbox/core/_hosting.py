@@ -1502,9 +1502,17 @@ def caddyfile(validated: dict, port: int, cert_path: str | None = None,
     if auth and basic_auth_hash is not None and not basic_auth_hash.startswith("$"):
         raise HostingError("basic_auth_hash must be a Caddy password hash")
 
-    def basic_for(upstream: int) -> str:
+    wp_autologin = validated.get("autologin")
+    opener_matcher = opener_handle = ""
+    if (not private and app_hosts and isinstance(wp_autologin, dict)
+            and isinstance(wp_autologin.get("request_path"), str)):
+        from sandbox.hosting import autologin as _autologin
+        opener_matcher, opener_handle = _autologin.caddy_opener_parts(wp_autologin["request_path"])
+    has_bypass = bool(auth and (auth.get("bypass_paths") or auth.get("bypass_routes") or auth.get("bypass_ips")))
+
+    def basic_for(upstream: int, *, include_opener: bool = False) -> tuple[str, bool]:
         if not auth or basic_auth_hash is None:
-            return ""
+            return "", False
         # The gate's credential is for Caddy alone; forwarding it makes an
         # upstream app that reads Authorization reject every request.
         auth_block = ("        basicauth {\n"
@@ -1546,14 +1554,26 @@ def caddyfile(validated: dict, port: int, cert_path: str | None = None,
                                 f"        reverse_proxy 127.0.0.1:{int(upstream)}\n"
                                 "    }\n")
         if bypass_handlers:
+            fallback_proxy = f"        reverse_proxy 127.0.0.1:{int(upstream)}\n"
+            if include_opener and opener_handle:
+                nested_opener = "".join(
+                    f"    {line}\n" if line else "\n"
+                    for line in opener_handle.splitlines()
+                )
+                fallback_proxy = (
+                    f"{nested_opener}"
+                    "        handle {\n"
+                    f"            reverse_proxy 127.0.0.1:{int(upstream)}\n"
+                    "        }\n"
+                )
             return (bypass_handlers + "    handle {\n"
                     f"{auth_block}"
-                    f"        reverse_proxy 127.0.0.1:{int(upstream)}\n"
-                    "    }\n")
+                    f"{fallback_proxy}"
+                    "    }\n"), (include_opener and bool(opener_handle))
         return ("    basicauth {\n"
                 f"        {auth['username']} {basic_auth_hash}\n"
                 "    }\n"
-                "    request_header -Authorization\n")
+                "    request_header -Authorization\n"), False
 
     # Cloudflare supplies this header only when it is the immediate peer.
     # Direct-origin callers can set it themselves, so remove it before every
@@ -1562,25 +1582,44 @@ def caddyfile(validated: dict, port: int, cert_path: str | None = None,
                       + " ".join(_CLOUDFLARE_PROXY_CIDRS) + "\n"
                       "    request_header @sandbox_untrusted_cloudflare_peer -CF-Connecting-IP\n")
 
-    def site(hosts: list[str], basic: str, upstream: int | None) -> str:
-        proxy = (f"    reverse_proxy 127.0.0.1:{int(upstream)}\n" if upstream is not None
-                 else "    respond 404\n")
+    def site(hosts: list[str], basic_info: tuple[str, bool] | str, upstream: int | None,
+             *, matcher: str = "", handler: str = "") -> str:
+        basic, proxy_emitted = basic_info if isinstance(basic_info, tuple) else (basic_info, False)
+        if proxy_emitted:
+            proxy = ""
+        elif upstream is None:
+            proxy = "    respond 404\n"
+        elif handler:
+            proxy = (
+                f"{handler}"
+                "    handle {\n"
+                f"        reverse_proxy 127.0.0.1:{int(upstream)}\n"
+                "    }\n"
+            )
+        else:
+            proxy = f"    reverse_proxy 127.0.0.1:{int(upstream)}\n"
         if robots:
-            # Everything but the site-level `tls` moves inside a catch-all handle,
+            # Everything but the site-level `tls` and matchers moves inside a catch-all handle,
             # so the robots handler and the rest are mutually exclusive routes
             # rather than two candidates for the same request.
             body = "".join(f"    {line}\n" if line else "\n"
                            for line in (basic + proxy).splitlines())
-            return (f"{', '.join(hosts)} {{\n{tls}{noindex}{untrusted_peer}{robots}"
+            return (f"{', '.join(hosts)} {{\n{tls}{noindex}{untrusted_peer}{matcher}{robots}"
                     f"    handle {{\n{body}    }}\n}}\n")
-        return f"{', '.join(hosts)} {{\n{untrusted_peer}{noindex}{basic}{tls}{proxy}}}\n"
+        return f"{', '.join(hosts)} {{\n{untrusted_peer}{matcher}{noindex}{basic}{tls}{proxy}}}\n"
 
     blocks = []
     if app_hosts:
-        blocks.append(site(app_hosts, "", None) if private else site(app_hosts, basic_for(port), port))
+        if private:
+            blocks.append(site(app_hosts, ("", False), None))
+        else:
+            basic_info = basic_for(port, include_opener=bool(opener_handle and has_bypass))
+            blocks.append(site(app_hosts, basic_info, port,
+                               matcher=opener_matcher,
+                               handler="" if (has_bypass and auth and basic_auth_hash is not None) else opener_handle))
     if gate_hosts:
         gate_port = login_service.gate_loopback_port(port)
-        blocks.append(site(gate_hosts, "", None) if deny
+        blocks.append(site(gate_hosts, ("", False), None) if deny
                       else site(gate_hosts, basic_for(gate_port), gate_port))
     for route in validated["routes"]:
         if route["mode"] == "redirect":

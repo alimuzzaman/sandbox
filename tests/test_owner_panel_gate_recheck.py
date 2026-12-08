@@ -652,5 +652,80 @@ class StorePruneCommitTests(unittest.TestCase):
                 self.assertEqual(len(commits), 1)
 
 
+class LazySignedKeyTests(GateRecheckTests):
+    def setUp(self):
+        super().setUp()
+        resolved = str(gate.Path(self.owner.sandbox_home).resolve())
+        self.owner = SimpleNamespace(sandbox_home=resolved, home=resolved, uid=gate.os.geteuid())
+        self.current_owner = self.owner
+        self.summary["owner_share"]["validated"]["routes"] = [
+            {"hostname": "wp.example.test", "mode": "serve", "primary": True},
+        ]
+
+    def test_wordpress_admin_lazy_key_install_and_zero_exec_warm_cache_hit(self):
+        import struct
+        from sandbox.hosting import autologin
+
+        written_payloads = []
+        original_popen = self.docker.popen
+
+        def capture_popen(argv, **kwargs):
+            child = original_popen(argv, **kwargs)
+            orig_comm = child.communicate
+            def capture_comm(data=b"", timeout=None):
+                written_payloads.append(data)
+                return orig_comm(data=data, timeout=timeout)
+            child.communicate = capture_comm
+            return child
+
+        self.docker.popen = capture_popen
+        with patch.object(gate.subprocess, "Popen", side_effect=capture_popen), \
+                patch.object(share.login, "is_private", return_value=False), \
+                patch.object(share.login, "enabled_until_epoch", return_value=4_000_000_000):
+            # Click 1 (cold): installs plugin + per-copy key once via wp_admin_key.
+            res1 = share.wordpress_admin(self.request)
+            self.assertTrue(res1["ok"])
+            token1 = res1["url"].split("#", 1)[1]
+            self.assertEqual(len(token1), 87)
+            self.assertEqual(len(self.docker.effects), 1)
+            self.assertEqual(self.docker.effects[0], ["docker", "exec", "-i", WP_ID, "php"])
+            raw1 = written_payloads[0]
+            self.assertEqual(raw1[:1], b"\x01")
+            plen = struct.unpack(">I", raw1[1:5])[0]
+            self.assertEqual(raw1[5:5 + plen], autologin.render_plugin().encode())
+            self.assertIn(b"return array('kid' =>", raw1[5 + plen:])
+
+            # Click 2 (warm): zero docker exec, still re-checks currentness under _held.
+            inspects_before = self.docker.inspects
+            res2 = share.wordpress_admin(self.request)
+            self.assertTrue(res2["ok"])
+            token2 = res2["url"].split("#", 1)[1]
+            self.assertEqual(len(token2), 87)
+            self.assertNotEqual(token1, token2)
+            self.assertEqual(len(self.docker.effects), 1)
+            self.assertEqual(self.docker.inspects - inspects_before, 2)
+
+            # Container replacement invalidates the bound cache and installs a rotated key.
+            new_wp = WP_ID[:12] + "9" * 52
+            self.docker.containers[WP_ID[:12]][0] = new_wp
+            res3 = share.wordpress_admin(self.request)
+            self.assertTrue(res3["ok"])
+            self.assertEqual(len(self.docker.effects), 2)
+            self.assertEqual(self.docker.effects[1], ["docker", "exec", "-i", new_wp, "php"])
+
+            # A symlinked key file is refused on load and forces a clean rotation.
+            key_dir = share._wp_key_dir(self.owner.sandbox_home)
+            key_files = list(key_dir.glob("*.json"))
+            self.assertTrue(key_files)
+            target_file = key_files[0]
+            decoy = key_dir / "decoy.txt"
+            decoy.write_text("{}")
+            target_file.unlink()
+            target_file.symlink_to(decoy)
+            res4 = share.wordpress_admin(self.request)
+            self.assertTrue(res4["ok"])
+            self.assertEqual(len(self.docker.effects), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

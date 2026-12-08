@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { postSignIn } from "../src/api.ts";
 import {
   stackSignInAction,
   signInPendingPage,
@@ -7,6 +8,38 @@ import {
   primarySignInHost,
   preconnectSignIn,
 } from "../src/ui/stack-signin.ts";
+
+test("postSignIn accepts both 43-char pool tokens and 87-char signed v2 tokens", async () => {
+  const prevFetch = globalThis.fetch;
+  const expiresAt = Math.floor(Date.now() / 1000) + 600;
+  for (const token of ["a".repeat(43), "B".repeat(87)]) {
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      ok: true,
+      url: `https://wp.example.test/?sandbox_autologin=1#${token}`,
+      expires_at: expiresAt,
+      one_time: true,
+      user: "admin",
+    }), { status: 200 })) as typeof fetch;
+    const result = await postSignIn({ remote: "xspeed-dev", stack: "demo" });
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      assert.equal(result.url, `https://wp.example.test/?sandbox_autologin=1#${token}`);
+    }
+  }
+  globalThis.fetch = (async () => new Response(JSON.stringify({
+    ok: true,
+    url: `https://wp.example.test/?sandbox_autologin=1#${"x".repeat(50)}`,
+    expires_at: expiresAt,
+    one_time: true,
+    user: "admin",
+  }), { status: 200 })) as typeof fetch;
+  try {
+    const rejected = await postSignIn({ remote: "xspeed-dev", stack: "demo" });
+    assert.equal(rejected.ok, false);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
 
 test("available stack access renders one safe one-time WordPress admin action", () => {
   const html = stackSignInAction({

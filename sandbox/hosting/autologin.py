@@ -10,12 +10,24 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import re
+import secrets
+import struct
+from pathlib import Path
 
 NATIVE_PLUGIN_PATH = "wp-content/mu-plugins/sandbox-host-autologin.php"
 NATIVE_MEMORY_LIMIT = "1024M"
 NATIVE_TIMEOUT_SECONDS = 120
+KEY_SUBDIR = ".sandbox-autologin-keys"
+KEY_TTL_SECONDS = 86400
+TOKEN_V2_VERSION = 2
+TOKEN_V2_DOMAIN = "sandbox-host-autologin.v2"
 _RELATIVE_PHP = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*\.php\Z")
+_KID_RE = re.compile(r"[0-9a-f]{24}\Z")
+_KEY_RE = re.compile(r"[0-9a-f]{64}\Z")
+_USER_RE = re.compile(r"[\x21-\x7e]{1,60}\Z")
+_REQUEST_PATH_RE = re.compile(r"/[^\s?#\"`\\]*\Z")
 
 
 class AutologinError(RuntimeError):
@@ -56,7 +68,8 @@ _SCRIPT = (
     "history.replaceState(null,'',location.pathname+location.search);"
     "var s2=document.getElementById('s2'),s3=document.getElementById('s3'),"
     "note=document.getElementById('note'),spin=document.getElementById('spin');"
-    "if(/^[A-Za-z0-9_-]{43}$/.test(token)){"
+    "var ok=(token.length===43||token.length===87)&&!/[^A-Za-z0-9_-]/.test(token);"
+    "if(ok){"
     "if(s2)s2.setAttribute('data-state','done');"
     "if(s3)s3.setAttribute('data-state','active');"
     "if(note)note.textContent='Signed-in request sent. Opening WordPress dashboard\\u2026';"
@@ -74,8 +87,57 @@ def _php_literal(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def render_plugin() -> str:
-    """Keep hashes in WordPress, independent of later plugin installs or clicks."""
+def _validate_request_path(request_path: str) -> str:
+    if (not isinstance(request_path, str) or not _REQUEST_PATH_RE.fullmatch(request_path)
+            or ".." in Path(request_path).parts):
+        raise ValueError("autologin.request_path must be a clean absolute URL path")
+    return request_path
+
+
+def signed_token(kid: str, key_hex: str, user: str, expires_at: int, *,
+                 nonce: bytes | None = None) -> str:
+    """Build a short-lived HMAC-SHA256 v2 autologin token (87 base64url chars)."""
+    if not isinstance(kid, str) or not _KID_RE.fullmatch(kid):
+        raise ValueError("autologin kid must be 24 lowercase hex chars")
+    if not isinstance(key_hex, str) or not _KEY_RE.fullmatch(key_hex):
+        raise ValueError("autologin key must be 64 lowercase hex chars")
+    if not isinstance(user, str) or not _USER_RE.fullmatch(user):
+        raise ValueError("autologin user must be printable ASCII")
+    if type(expires_at) is not int or not 0 < expires_at < (1 << 32):
+        raise ValueError("autologin expires_at must fit in uint32")
+    if nonce is None:
+        nonce_bytes = secrets.token_bytes(16)
+    elif isinstance(nonce, (bytes, bytearray)) and len(nonce) == 16:
+        nonce_bytes = bytes(nonce)
+    else:
+        raise ValueError("autologin nonce must be 16 bytes")
+    msg = f"{TOKEN_V2_DOMAIN}|{kid}|{expires_at}|{nonce_bytes.hex()}|{user}".encode("ascii")
+    mac = hmac.new(bytes.fromhex(key_hex), msg, hashlib.sha256).digest()
+    raw = bytes([TOKEN_V2_VERSION]) + bytes.fromhex(kid) + struct.pack(">I", expires_at) + nonce_bytes + mac
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def render_key_file(kid: str, key_hex: str, user: str, expires_at: int) -> str:
+    """Render the per-copy WordPress PHP verification key module."""
+    if not isinstance(kid, str) or not _KID_RE.fullmatch(kid):
+        raise ValueError("autologin kid must be 24 lowercase hex chars")
+    if not isinstance(key_hex, str) or not _KEY_RE.fullmatch(key_hex):
+        raise ValueError("autologin key must be 64 lowercase hex chars")
+    if not isinstance(user, str) or not _USER_RE.fullmatch(user):
+        raise ValueError("autologin user must be printable ASCII")
+    if type(expires_at) is not int or expires_at <= 0:
+        raise ValueError("autologin key expires_at must be a positive integer")
+    lit = _php_literal
+    return (
+        "<?php\n"
+        "if (!defined('ABSPATH')) { http_response_code(404); exit; }\n"
+        f"return array('kid' => {lit(kid)}, 'key' => {lit(key_hex)}, "
+        f"'user' => {lit(user)}, 'expires_at' => {int(expires_at)});\n"
+    )
+
+
+def opener_response() -> tuple[str, str]:
+    """Return ``(html_body, csp_value)`` shared by PHP, Caddy, and Nginx openers."""
     style_hash = base64.b64encode(hashlib.sha256(_STYLE.encode()).digest()).decode()
     script_hash = base64.b64encode(hashlib.sha256(_SCRIPT.encode()).digest()).decode()
     page = (
@@ -97,11 +159,86 @@ def render_plugin() -> str:
         '<noscript><p class="note">Enable JavaScript to finish signing in.</p></noscript>'
         f'<script>{_SCRIPT}</script></main></body></html>'
     )
+    csp = (
+        f"default-src 'none'; style-src 'sha256-{style_hash}'; "
+        f"script-src 'sha256-{script_hash}'; form-action 'self'; "
+        "base-uri 'none'; frame-ancestors 'none'"
+    )
+    return page, csp
+
+
+def caddy_opener_parts(request_path: str) -> tuple[str, str]:
+    """Return ``(site_level_matcher, handle_block)`` for zero-PHP GET autologin opener."""
+    path = _validate_request_path(request_path)
+    page, csp = opener_response()
+    if "`" in page or "\n" in page or "\r" in page:
+        raise ValueError("opener HTML contains unsupported characters for Caddyfile")
+    escaped_page = page.replace("{", "\\{").replace("}", "\\}")
+    matcher = (
+        "    @sandbox_autologin_opener {\n"
+        "        method GET HEAD\n"
+        f"        path {path}\n"
+        "        query sandbox_autologin=1\n"
+        "    }\n"
+    )
+    handler = (
+        "    handle @sandbox_autologin_opener {\n"
+        "        header Content-Type \"text/html; charset=utf-8\"\n"
+        "        header Cache-Control \"no-store\"\n"
+        "        header Referrer-Policy \"same-origin\"\n"
+        f"        header Content-Security-Policy \"{csp}\"\n"
+        f"        respond `{escaped_page}` 200\n"
+        "    }\n"
+    )
+    return matcher, handler
+
+
+def caddy_opener_block(request_path: str) -> str:
+    matcher, handler = caddy_opener_parts(request_path)
+    return matcher + handler
+
+
+def nginx_opener_config(prefix: str, request_path: str, *,
+                        ni_loc: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Return ``(map_lines, location_lines, dispatch_lines)`` for zero-PHP GET opener."""
+    path = _validate_request_path(request_path)
+    page, csp = opener_response()
+    if "$" in page or "\n" in page or "\r" in page:
+        raise ValueError("opener HTML contains unsupported characters for Nginx")
+    escaped_page = page.replace("\\", "\\\\").replace("'", "\\'")
+    map_lines = [
+        f'map "$request_method:$uri:$arg_sandbox_autologin" ${prefix}_autologin_opener {{',
+        "    default 0;",
+        f'    "GET:{path}:1" 1;',
+        f'    "HEAD:{path}:1" 1;',
+        "}",
+    ]
+    location_lines = [
+        "    location @sandbox_autologin_opener {",
+        '        default_type "text/html; charset=utf-8";',
+        '        add_header Cache-Control "no-store" always;',
+        '        add_header Referrer-Policy "same-origin" always;',
+        f'        add_header Content-Security-Policy "{csp}" always;',
+        *ni_loc,
+        f"        return 200 '{escaped_page}';",
+        "    }",
+    ]
+    dispatch_lines = [
+        "        error_page 418 =200 @sandbox_autologin_opener;",
+        f"        if (${prefix}_autologin_opener) {{",
+        "            return 418;",
+        "        }",
+    ]
+    return map_lines, location_lines, dispatch_lines
+
+
+def render_plugin() -> str:
+    """Keep hashes and signed-key verification in WordPress across plugin installs."""
+    page, csp = opener_response()
     return (
         _PLUGIN
         .replace('__PAGE__', _php_literal(page))
-        .replace('__STYLE_HASH__', style_hash)
-        .replace('__SCRIPT_HASH__', script_hash)
+        .replace('__CSP__', _php_literal(csp))
     )
 
 
@@ -188,6 +325,79 @@ function sandbox_host_autologin_consume($token) {
     });
 }
 
+function sandbox_host_autologin_consume_signed($token) {
+    if (!is_string($token) || strlen($token) !== 87 || preg_match('/[^A-Za-z0-9_-]/', $token)) {
+        return false;
+    }
+    $raw = base64_decode(strtr($token, '-_', '+/') . '=', true);
+    if (!is_string($raw) || strlen($raw) !== 65 || ord($raw[0]) !== 2) {
+        return false;
+    }
+    $kid = bin2hex(substr($raw, 1, 12));
+    if (!preg_match('/^[0-9a-f]{24}$/D', $kid)) {
+        return false;
+    }
+    $exp_parts = unpack('N', substr($raw, 13, 4));
+    if (!is_array($exp_parts) || !isset($exp_parts[1])) {
+        return false;
+    }
+    $exp = (int) $exp_parts[1];
+    $now = time();
+    if ($exp <= $now || $exp > $now + 3600) {
+        return false;
+    }
+    $nonce_hex = bin2hex(substr($raw, 17, 16));
+    $mac = substr($raw, 33, 32);
+    $key_file = dirname(__FILE__) . '/.sandbox-autologin-keys/' . $kid . '.php';
+    if (!is_file($key_file)) {
+        return false;
+    }
+    $meta = include $key_file;
+    if (!is_array($meta) || ($meta['kid'] ?? null) !== $kid
+            || !is_string($meta['key'] ?? null) || !preg_match('/^[0-9a-f]{64}$/D', $meta['key'])
+            || !is_string($meta['user'] ?? null) || $meta['user'] === ''
+            || !is_int($meta['expires_at'] ?? null) || $now >= $meta['expires_at'] || $exp > $meta['expires_at']) {
+        return false;
+    }
+    $key_bin = hex2bin($meta['key']);
+    if ($key_bin === false) {
+        return false;
+    }
+    $msg = 'sandbox-host-autologin.v2|' . $kid . '|' . $exp . '|' . $nonce_hex . '|' . $meta['user'];
+    $expected = hash_hmac('sha256', $msg, $key_bin, true);
+    if (!hash_equals($expected, $mac)) {
+        return false;
+    }
+    global $wpdb;
+    if (!isset($wpdb) || !is_object($wpdb)) {
+        return false;
+    }
+    $used = 'sb_al_n_' . substr(hash('sha256', $kid . '|' . $nonce_hex), 0, 40);
+    $claimed = $wpdb->query($wpdb->prepare(
+        "INSERT IGNORE INTO {$wpdb->base_prefix}options (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+        $used, (string) $exp
+    ));
+    if ((int) $claimed !== 1) {
+        return false;
+    }
+    $wpdb->query($wpdb->prepare(
+        "DELETE FROM {$wpdb->base_prefix}options WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) < %d LIMIT 32",
+        'sb\\_al\\_n\\_%',
+        $now
+    ));
+    return $meta['user'];
+}
+
+function sandbox_host_autologin_emit_opener() {
+    header('Cache-Control: no-store');
+    header('Referrer-Policy: same-origin');
+    header('X-Robots-Tag: noindex, nofollow');
+    header('Content-Type: text/html; charset=utf-8');
+    header('Content-Security-Policy: ' . __CSP__);
+    echo __PAGE__;
+    exit;
+}
+
 function sandbox_host_autologin_same_origin($origin) {
     if (!is_string($origin)) { return false; }
     $source = parse_url($origin);
@@ -206,15 +416,12 @@ function sandbox_host_autologin_same_origin($origin) {
 
 $sandbox_host_autologin_handle = static function () {
     if (!isset($_GET['sandbox_autologin']) && !isset($_POST['sandbox_autologin'])) { return; }
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+        sandbox_host_autologin_emit_opener();
+    }
     header('Cache-Control: no-store');
     header('Referrer-Policy: same-origin');
     header('X-Robots-Tag: noindex, nofollow');
-    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
-        header('Content-Type: text/html; charset=utf-8');
-        header("Content-Security-Policy: default-src 'none'; style-src 'sha256-__STYLE_HASH__'; script-src 'sha256-__SCRIPT_HASH__'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
-        echo __PAGE__;
-        exit;
-    }
     if (is_multisite() && function_exists('ms_cookie_constants')) {
         ms_cookie_constants();
     }
@@ -238,12 +445,18 @@ $sandbox_host_autologin_handle = static function () {
         wp_die('This sign-in must be opened in a browser from the stack page.', '', array('response' => 403));
     }
     $token = $_POST['sandbox_autologin'] ?? null;
-    if (!is_string($token) || !preg_match('/^[A-Za-z0-9_-]{43}$/D', $token)) {
+    if (!is_string($token) || (strlen($token) !== 43 && strlen($token) !== 87) || preg_match('/[^A-Za-z0-9_-]/', $token)) {
         status_header(403);
         wp_die('Open a fresh sign-in link from the stack page.', '', array('response' => 403));
     }
-    try { $login = sandbox_host_autologin_consume(wp_unslash($token)); }
-    catch (Throwable $error) { $login = false; }
+    try {
+        $unslashed = wp_unslash($token);
+        $login = strlen($unslashed) === 87
+            ? sandbox_host_autologin_consume_signed($unslashed)
+            : sandbox_host_autologin_consume($unslashed);
+    } catch (Throwable $error) {
+        $login = false;
+    }
     if (!$login || !($user = get_user_by('login', $login))) {
         status_header(403);
         wp_die('This Sandbox sign-in was used or expired. Click sign-in again on the stack page.', '',
@@ -254,6 +467,11 @@ $sandbox_host_autologin_handle = static function () {
     wp_safe_redirect(is_multisite() ? network_admin_url() : admin_url());
     exit;
 };
+if (PHP_SAPI !== 'cli' && isset($_GET['sandbox_autologin'])
+        && (string) $_GET['sandbox_autologin'] === '1'
+        && ($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+    sandbox_host_autologin_emit_opener();
+}
 if (PHP_SAPI !== 'cli') {
     add_action('muplugins_loaded', $sandbox_host_autologin_handle, 1);
 }

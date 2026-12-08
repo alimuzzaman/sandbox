@@ -268,6 +268,16 @@ def _render(validated: dict, port: int, *, name: str, cert_path, key_path,
                     "    default 0;", '    "00" 1;', "}",
                     f"map ${p}_public ${p}_authorization {{",
                     '    default "";', "    1 $http_authorization;", "}"]
+    wp_autologin = validated.get("autologin")
+    opener_location: list[str] = []
+    opener_dispatch: list[str] = []
+    if (cert_path and app_served and not private
+            and isinstance(wp_autologin, dict)
+            and isinstance(wp_autologin.get("request_path"), str)):
+        from sandbox.hosting import autologin as _autologin
+        opener_maps, opener_location, opener_dispatch = _autologin.nginx_opener_config(
+            p, wp_autologin["request_path"], ni_loc=ni_loc)
+        out += opener_maps
     marker_location = [
         f"    location = {MARKER_PATH} {{",
         "        default_type text/plain;",
@@ -293,7 +303,8 @@ def _render(validated: dict, port: int, *, name: str, cert_path, key_path,
                  *ni_server]
         return head
 
-    def served_block(names: list[str], upstream: int | None, with_auth: bool) -> list[str]:
+    def served_block(names: list[str], upstream: int | None, with_auth: bool,
+                     *, use_opener: bool = False) -> list[str]:
         block = tls_head(names) + [
             "    client_max_body_size 0;",
             "    client_body_timeout 3600s;",
@@ -307,6 +318,8 @@ def _render(validated: dict, port: int, *, name: str, cert_path, key_path,
                       *ni_loc,
                       f'        return 200 "{ROBOTS_DENY_BODY}";',
                       "    }"]
+        if use_opener and upstream is not None:
+            block += opener_location
         block.append("    location / {")
         block += ni_loc
         if upstream is None:
@@ -318,6 +331,8 @@ def _render(validated: dict, port: int, *, name: str, cert_path, key_path,
                       *(f"    {line}" for line in ni_loc),
                       "            return 401;",
                       "        }"]
+        if use_opener:
+            block += opener_dispatch
         block += [
             f"        proxy_pass http://127.0.0.1:{int(upstream)};",
             "        proxy_http_version 1.1;",
@@ -343,7 +358,8 @@ def _render(validated: dict, port: int, *, name: str, cert_path, key_path,
         return block
 
     if cert_path and app_served:
-        out += [""] + served_block(app_served, None if private else port, bool(auth))
+        out += [""] + served_block(app_served, None if private else port, bool(auth),
+                                   use_opener=bool(opener_location))
     if cert_path and gate_served:
         # Spec 081 private closure: a deny route answers 404 on the gate hostnames too.
         deny = bool(validated.get("route_deny"))

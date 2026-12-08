@@ -130,6 +130,52 @@ def _vanished(result, ids):
         match is not None and match[1] in ids for match in matches)
 
 
+_COMPOSE_PROJECTION_LABELS = (
+    "com.docker.compose.project",
+    "com.docker.compose.project.config_files",
+    "com.docker.compose.project.working_dir",
+    "com.docker.compose.service",
+    "com.docker.compose.container-number",
+)
+
+
+def _compose_containers_socket(socket_path: str, owner_uid: int, compose_project: str, *,
+                               check, timeout: float = 10):
+    from sandbox.hosting import docker_engine_read
+    for _ in range(_SCANS):
+        check()
+        try:
+            ids = docker_engine_read.list_project_containers(
+                socket_path, owner_uid, compose_project, timeout=timeout)
+        except docker_engine_read.DockerSocketError:
+            _refuse(reason="container_inspect_failed")
+        if not ids:
+            _refuse(reason="containers_missing")
+        if len(ids) > 64 or any(re.fullmatch(r"[0-9a-f]{12,64}", item) is None for item in ids):
+            _refuse(reason="container_inspect_failed")
+        try:
+            records = docker_engine_read.inspect_containers(
+                socket_path, owner_uid, ids, timeout=timeout)
+        except docker_engine_read.ContainerNotFoundError:
+            continue
+        except docker_engine_read.DockerSocketError:
+            _refuse(reason="container_inspect_failed")
+        lines = [
+            json.dumps([record["labels"].get(key) for key in _COMPOSE_PROJECTION_LABELS])
+            for record in records
+        ]
+        try:
+            relisted = docker_engine_read.list_project_containers(
+                socket_path, owner_uid, compose_project, timeout=timeout)
+        except docker_engine_read.DockerSocketError:
+            _refuse(reason="container_inspect_failed")
+        if sorted(relisted) != sorted(ids):
+            continue
+        check()
+        return ids, lines
+    _refuse(reason="containers_unsettled")
+
+
 def _compose_containers(run, compose_project, projection):
     """List, inspect and re-list the project's running containers.
 
@@ -235,9 +281,12 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
             _refuse(reason="probe_failed")
         return result
 
+    from sandbox.hosting import docker_engine_read
+    env = server_cli.owner_environment(owner)
+    sock = docker_engine_read.resolve_owner_socket(owner, env)
     snapshot = _read_exec_snapshot(owner, origin_remote_name,
         target=target, name=name, environment=environment, run=run, check=check,
-        parallel_git=True)
+        parallel_git=True, docker_socket=(sock, owner.uid) if sock is not None else None)
     resolved = snapshot["target"]
     return {"schema_version": 1, "target_identity": owner.target_identity,
         "ownership_marker": owner.ownership_marker, "runtime_revision": owner.runtime_revision,
@@ -252,7 +301,7 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
 
 
 def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, check,
-                        parallel_git: bool = False):
+                        parallel_git: bool = False, docker_socket: tuple[str, int] | None = None):
     """Metadata only; these plain fields cannot construct execution authority."""
     from sandbox.hosting.lifetime.hoststore import Store, compose_project_for
     from sandbox.hosting.panel_records import read_server_records
@@ -335,7 +384,10 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
                   '{{json (index .Config.Labels "com.docker.compose.project.working_dir")}},'
                   '{{json (index .Config.Labels "com.docker.compose.service")}},'
                   '{{json (index .Config.Labels "com.docker.compose.container-number")}}]')
-    ids, lines = _compose_containers(run, compose_project, projection)
+    if docker_socket is not None:
+        ids, lines = _compose_containers_socket(docker_socket[0], docker_socket[1], compose_project, check=check)
+    else:
+        ids, lines = _compose_containers(run, compose_project, projection)
     if len(lines) != len(ids):
         _refuse(reason="container_label_mismatch")
     try:

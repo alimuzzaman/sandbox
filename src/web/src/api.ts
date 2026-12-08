@@ -114,7 +114,7 @@ function signInResponse(value: unknown): SignInResult {
     const url = new URL(value.url);
     if (!value.url.startsWith("https://") || /[\s\\\u0000-\u001f\u007f]/.test(value.url)
         || url.protocol !== "https:" || !url.hostname || url.username || url.password
-        || url.search !== "?sandbox_autologin=1" || !/^#[A-Za-z0-9_-]{43}$/.test(url.hash))
+        || url.search !== "?sandbox_autologin=1" || !/^#(?:[A-Za-z0-9_-]{43}|[A-Za-z0-9_-]{87})$/.test(url.hash))
       return signInUnavailable();
     return { ok: true, url: url.href, expires_at: value.expires_at, one_time: true, user: value.user };
   } catch {

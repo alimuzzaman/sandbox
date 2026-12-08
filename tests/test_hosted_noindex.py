@@ -200,5 +200,40 @@ class TailnetNameCoverageTests(unittest.TestCase):
                     self.assertNotIn("add_header", server.replace(f"\n    {header}", "", 1))
 
 
+class AutologinOpenerFrontDoorTests(unittest.TestCase):
+    AUTOLOGIN = {
+        "user": "admin",
+        "container_path": "/var/www/html/wp-content/mu-plugins/sandbox-host-autologin.php",
+        "request_path": "/wp-login.php",
+        "ttl_seconds": 900,
+    }
+
+    def test_caddy_and_nginx_emit_opener_with_noindex_and_basic_auth_ordering(self):
+        env = _environment(autologin=dict(self.AUTOLOGIN), basic_auth={**BASIC, "bypass_paths": ["/healthz"]})
+        validated = _validate(env)
+        validated["route_tag"] = "a" * 32
+
+        caddy = hosting.caddyfile(validated, PORT, "/c.pem", "/k.pem", "$2a$14$" + "x" * 53)
+        sites = _caddy_sites(caddy)
+        self.assertEqual(len(sites), 2)
+        # Named matcher must stay at site-block level ahead of handle /robots.txt.
+        self.assertIn("    @sandbox_autologin_opener {", sites[0])
+        self.assertLess(sites[0].index("    @sandbox_autologin_opener {"), sites[0].index("    handle /robots.txt {"))
+        self.assertIn(CADDY_HEADER, sites[0])
+        self.assertIn("handle @sandbox_autologin_opener {", sites[0])
+
+        conf = nginx.render_host_conf(validated, PORT, name="mockups", cert_path="/c.pem", key_path="/k.pem",
+                                      basic_auth_password="pw")
+        self.assertEqual(NginxCoverageTests.uncovered(conf), [])
+        self.assertEqual(conf.count("add_header X-Robots-Tag"), conf.count("add_header X-Sandbox-Route"))
+        self.assertLess(conf.index("return 401;"), conf.index("return 418;"))
+
+    def test_private_share_and_unauthed_manifests_omit_or_keep_shape(self):
+        priv = _validate(_environment(_share(private=True), autologin=dict(self.AUTOLOGIN)))
+        self.assertNotIn("@sandbox_autologin_opener", hosting.caddyfile(priv, PORT, "/c.pem", "/k.pem"))
+        self.assertNotIn("@sandbox_autologin_opener", nginx.render_host_conf(priv, PORT, name="mockups",
+                                                                             cert_path="/c.pem", key_path="/k.pem"))
+
+
 if __name__ == "__main__":
     unittest.main()

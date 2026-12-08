@@ -1,4 +1,4 @@
-import { $ } from "../dom";
+import { $ } from "../dom.ts";
 
 type ToastType = "ok" | "err" | "info";
 

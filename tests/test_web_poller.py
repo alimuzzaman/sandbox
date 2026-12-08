@@ -20,7 +20,8 @@ class WebPollerTests(unittest.TestCase):
         result = run_test_process(
             [node, "--test", "src/web/tests/poller.test.ts", "src/web/tests/hostlabels.test.ts",
              "src/web/tests/sharelabels.test.ts", "src/web/tests/stack-route.test.ts",
-             "src/web/tests/stackfacts.test.ts", "src/web/tests/morph.test.ts"],
+             "src/web/tests/stackfacts.test.ts", "src/web/tests/morph.test.ts",
+             "src/web/tests/stack-signin.test.ts"],
             cwd=ROOT, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-1000:])

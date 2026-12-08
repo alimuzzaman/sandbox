@@ -1,8 +1,8 @@
-import { esc } from "../dom";
-import { postSignIn } from "../api";
+import { esc } from "../dom.ts";
+import { postSignIn } from "../api.ts";
 import type { HostingStack } from "../types";
-import { theme } from "../theme";
-import { toast } from "./toast";
+import { theme } from "../theme.ts";
+import { toast } from "./toast.ts";
 
 type StackSignInTarget = Pick<HostingStack, "remote" | "slug" | "page_access">;
 // Only identities are retained, never one-time URLs. Polling may replace buttons.

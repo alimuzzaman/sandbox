@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -21,7 +22,7 @@ from sandbox.hosting import panel_records
 from sandbox.hosting import share
 from sandbox.hosting import owner_panel_gate as gate
 from sandbox.hosting.owner_share_record import digest
-from sandbox.hosting.owner_share_store import Store, _directory, _file, apply_lease
+from sandbox.hosting.owner_share_store import Store, _directory, apply_lease
 from sandbox.hosting.share import ShareRefusal, stack_page
 
 
@@ -436,10 +437,16 @@ def _load_wp_key(home: str, *, binding_id: str, project: str, environment: str,
     path = directory / f"{binding_id}.json"
     try:
         _directory(directory, private=True)
-        descriptor = _file(path, private=True)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path, flags)
     except (OSError, ValueError):
         return None
     try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            os.close(descriptor)
+            return None
         with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
             raw = handle.read(8192)
     except (OSError, UnicodeDecodeError):
@@ -483,24 +490,28 @@ def _save_wp_key(home: str, *, binding_id: str, kid: str, key_hex: str, expires_
             if existing == target or existing.is_symlink():
                 continue
             try:
-                old = json.loads(existing.read_text(encoding="utf-8"))
-                if type(old.get("expires_at")) is int and old["expires_at"] <= now:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                efd = os.open(existing, flags)
+                with os.fdopen(efd, "r", encoding="utf-8") as handle:
+                    old = json.loads(handle.read(8192))
+                if isinstance(old, dict) and type(old.get("expires_at")) is int and old["expires_at"] <= now:
                     existing.unlink()
-            except (OSError, ValueError):
+            except (OSError, ValueError, UnicodeDecodeError):
                 continue
-        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
+            os.replace(tmp, target)
         except BaseException:
             try:
                 tmp.unlink()
             except OSError:
                 pass
             raise
-        os.replace(tmp, target)
     except (OSError, ValueError):
         return
 

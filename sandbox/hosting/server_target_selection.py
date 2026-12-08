@@ -140,13 +140,19 @@ _COMPOSE_PROJECTION_LABELS = (
 
 
 def _compose_containers_socket(socket_path: str, owner_uid: int, compose_project: str, *,
-                               check, timeout: float = 10):
+                               check, timeout: float = 10, deadline: float | None = None):
     from sandbox.hosting import docker_engine_read
+
+    def call_timeout() -> float:
+        if deadline is None:
+            return timeout
+        return max(0.001, min(float(timeout), deadline - time.monotonic()))
+
     for _ in range(_SCANS):
         check()
         try:
             ids = docker_engine_read.list_project_containers(
-                socket_path, owner_uid, compose_project, timeout=timeout)
+                socket_path, owner_uid, compose_project, timeout=call_timeout())
         except docker_engine_read.DockerSocketError:
             _refuse(reason="container_inspect_failed")
         if not ids:
@@ -155,7 +161,7 @@ def _compose_containers_socket(socket_path: str, owner_uid: int, compose_project
             _refuse(reason="container_inspect_failed")
         try:
             records = docker_engine_read.inspect_containers(
-                socket_path, owner_uid, ids, timeout=timeout)
+                socket_path, owner_uid, ids, timeout=call_timeout())
         except docker_engine_read.ContainerNotFoundError:
             continue
         except docker_engine_read.DockerSocketError:
@@ -166,13 +172,16 @@ def _compose_containers_socket(socket_path: str, owner_uid: int, compose_project
         ]
         try:
             relisted = docker_engine_read.list_project_containers(
-                socket_path, owner_uid, compose_project, timeout=timeout)
+                socket_path, owner_uid, compose_project, timeout=call_timeout())
         except docker_engine_read.DockerSocketError:
             _refuse(reason="container_inspect_failed")
         if sorted(relisted) != sorted(ids):
             continue
         check()
-        return ids, lines
+        short_ids = [item[:12] for item in ids]
+        if len(set(short_ids)) != len(ids):
+            _refuse(reason="container_inspect_failed")
+        return short_ids, lines
     _refuse(reason="containers_unsettled")
 
 
@@ -286,7 +295,8 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
     sock = docker_engine_read.resolve_owner_socket(owner, env)
     snapshot = _read_exec_snapshot(owner, origin_remote_name,
         target=target, name=name, environment=environment, run=run, check=check,
-        parallel_git=True, docker_socket=(sock, owner.uid) if sock is not None else None)
+        parallel_git=True, docker_socket=(sock, owner.uid) if sock is not None else None,
+        deadline=deadline)
     resolved = snapshot["target"]
     return {"schema_version": 1, "target_identity": owner.target_identity,
         "ownership_marker": owner.ownership_marker, "runtime_revision": owner.runtime_revision,
@@ -301,7 +311,8 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
 
 
 def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, check,
-                        parallel_git: bool = False, docker_socket: tuple[str, int] | None = None):
+                        parallel_git: bool = False, docker_socket: tuple[str, int] | None = None,
+                        deadline: float | None = None):
     """Metadata only; these plain fields cannot construct execution authority."""
     from sandbox.hosting.lifetime.hoststore import Store, compose_project_for
     from sandbox.hosting.panel_records import read_server_records
@@ -385,7 +396,8 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
                   '{{json (index .Config.Labels "com.docker.compose.service")}},'
                   '{{json (index .Config.Labels "com.docker.compose.container-number")}}]')
     if docker_socket is not None:
-        ids, lines = _compose_containers_socket(docker_socket[0], docker_socket[1], compose_project, check=check)
+        ids, lines = _compose_containers_socket(docker_socket[0], docker_socket[1], compose_project,
+                                              check=check, deadline=deadline)
     else:
         ids, lines = _compose_containers(run, compose_project, projection)
     if len(lines) != len(ids):

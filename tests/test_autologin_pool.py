@@ -250,11 +250,29 @@ class AutologinRefusalTextTest(unittest.TestCase):
         self.assertIn(f'Content-Security-Policy "{csp}"', caddy)
 
         maps, loc, dispatch = autologin.nginx_opener_config("p", "/wp-login.php", ni_loc=[])
-        self.assertIn('"GET:/wp-login.php:1" 1;', "\n".join(maps))
+        self.assertIn('"~^GET:/wp\\-login\\.php:1$" 1;', "\n".join(maps))
         self.assertIn("if ($p_autologin_opener) {", "\n".join(dispatch))
         nx_match = re.search(r"return 200 '(.*)';$", "\n".join(loc), re.M)
         self.assertIsNotNone(nx_match)
         self.assertEqual(re.sub(r"\\(.)", r"\1", nx_match.group(1)), page)
+
+    def test_unsafe_request_paths_are_refused_across_openers_and_manifest_validation(self):
+        import sandbox.core._hosting as hosting
+
+        for bad in ("/}", "/{http.request.uri}", "/*", "/a;b", "/a\x00b", "/../wp-login.php"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    autologin.caddy_opener_parts(bad)
+                with self.assertRaises(ValueError):
+                    autologin.nginx_opener_config("p", bad, ni_loc=[])
+                with self.assertRaisesRegex(hosting.HostingError, "autologin.request_path"):
+                    hosting._autologin({
+                        "autologin": {
+                            "user": "admin",
+                            "container_path": "/var/www/html/wp-content/mu-plugins/x.php",
+                            "request_path": bad,
+                        },
+                    })
 
 
 @unittest.skipUnless(shutil.which("php"), "PHP CLI is unavailable")

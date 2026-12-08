@@ -69,7 +69,7 @@ class DockerEngineReadTests(unittest.TestCase):
             "com.example.unrelated-secret": "drop-me",
         }
         routes = {
-            '/containers/json?filters=%7B%22status%22%3A%5B%22running%22%5D%2C%22label%22%3A%5B%22com.docker.compose.project%3Dsandbox-host-demo-prod%22%2C%22com.docker.compose.oneoff%3DFalse%22%5D%7D': (
+            '/containers/json?filters=%7B%22label%22%3A%5B%22com.docker.compose.project%3Dsandbox-host-demo-prod%22%2C%22com.docker.compose.oneoff%3DFalse%22%5D%7D': (
                 200, [{"Id": id_a}, {"Id": id_b}],
             ),
             f"/containers/{id_a}/json": (200, {
@@ -139,7 +139,8 @@ class DockerEngineReadTests(unittest.TestCase):
         owner = ServerCliOwner(1000, "/home/u", "/home/u/sandbox", "/sb", "m", "k", "r")
         with patch.object(engine.sys, "platform", "linux"), \
                 patch("sandbox.core._docker.local_runtime_selection",
-                      return_value=SimpleNamespace(remote_only=False)):
+                      return_value=SimpleNamespace(remote_only=False)), \
+                patch.object(engine.os, "access", return_value=True):
             self.assertIsNone(engine.resolve_owner_socket(owner, {}))
             self.assertIsNone(engine.resolve_owner_socket(SimpleNamespace(uid=1000), {"DOCKER_HOST": "unix://" + sock_path}))
             self.assertIsNone(engine.resolve_owner_socket(owner, {"DOCKER_HOST": "tcp://127.0.0.1:2375"}))
@@ -150,6 +151,58 @@ class DockerEngineReadTests(unittest.TestCase):
             self.assertIsNone(engine.resolve_owner_socket(owner, {"DOCKER_HOST": "unix://" + sock_path}))
         with patch.object(engine.sys, "platform", "darwin"):
             self.assertIsNone(engine.resolve_owner_socket(owner, {"DOCKER_HOST": "unix://" + sock_path}))
+
+    def test_resolve_owner_socket_context_priority_and_access_checks(self):
+        from sandbox.application.server_cli import ServerCliOwner
+        import stat as stat_mod
+
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        home = Path(tmpdir.name).resolve()
+        (home / ".docker").mkdir()
+        owner = ServerCliOwner(1000, str(home), str(home / "sandbox"), "/sb", "m", "k", "r")
+        sock_stat = SimpleNamespace(st_mode=stat_mod.S_IFSOCK | 0o660)
+        accessible = {"/var/run/docker.sock", "/run/user/1000/docker.sock"}
+
+        with patch.object(engine.sys, "platform", "linux"), \
+                patch("sandbox.core._docker.local_runtime_selection",
+                      return_value=SimpleNamespace(remote_only=False)), \
+                patch.object(engine.os, "stat", return_value=sock_stat), \
+                patch.object(engine.os, "access", side_effect=lambda p, _m: p in accessible):
+            # Default context prefers /var/run/docker.sock over $XDG_RUNTIME_DIR/docker.sock.
+            self.assertEqual(engine.resolve_owner_socket(owner, {"XDG_RUNTIME_DIR": "/run/user/1000"}), "/var/run/docker.sock")
+
+            # Rootless context selects $XDG_RUNTIME_DIR/docker.sock cleanly.
+            (home / ".docker" / "config.json").write_text('{"currentContext": "rootless"}')
+            self.assertEqual(engine.resolve_owner_socket(owner, {"XDG_RUNTIME_DIR": "/run/user/1000"}), "/run/user/1000/docker.sock")
+
+            # Custom context returns None so Docker CLI handles it.
+            (home / ".docker" / "config.json").write_text('{"currentContext": "colima"}')
+            self.assertIsNone(engine.resolve_owner_socket(owner, {"XDG_RUNTIME_DIR": "/run/user/1000"}))
+
+            # Unreadable /var/run/docker.sock falls back to accessible $XDG_RUNTIME_DIR/docker.sock.
+            (home / ".docker" / "config.json").unlink()
+            accessible.remove("/var/run/docker.sock")
+            self.assertEqual(engine.resolve_owner_socket(owner, {"XDG_RUNTIME_DIR": "/run/user/1000"}), "/run/user/1000/docker.sock")
+
+    def test_inspect_containers_rejects_mismatched_id_or_invalid_cmd_and_labels(self):
+        id_a, id_b, id_c = "a" * 64, "b" * 64, "c" * 64
+        routes = {
+            f"/containers/{id_a[:12]}/json": (200, {
+                "Id": "f" * 64, "State": {"Running": True}, "Config": {"Cmd": ["ok"], "Labels": {}},
+            }),
+            f"/containers/{id_b}/json": (200, {
+                "Id": id_b, "State": {"Running": True}, "Config": {"Cmd": [123], "Labels": {}},
+            }),
+            f"/containers/{id_c}/json": (200, {
+                "Id": id_c, "State": {"Running": True},
+                "Config": {"Cmd": ["ok"], "Labels": {"com.docker.compose.project": 99}},
+            }),
+        }
+        sock_path, _ = _start_unix_server(self, routes)
+        for bad_id in (id_a[:12], id_b, id_c):
+            with self.subTest(bad_id=bad_id), self.assertRaises(engine.DockerSocketError):
+                engine.inspect_containers(sock_path, os.geteuid(), [bad_id])
 
     def test_gate_and_target_selection_use_socket_without_cli_and_retry_on_churn(self):
         proj = "sandbox-host-demo-prod"
@@ -203,13 +256,84 @@ class DockerEngineReadTests(unittest.TestCase):
                 patch.object(gate, "_environment", return_value={"DOCKER_HOST": "unix://" + sock_path}), \
                 patch.object(gate.subprocess, "run", side_effect=AssertionError("docker CLI should not run")):
             ids, lines = selection._compose_containers_socket(sock_path, owner.uid, proj, check=lambda: None)
-            self.assertEqual(ids, [wp_id, db_id])
+            self.assertEqual(ids, [wp_id[:12], db_id[:12]])
             self.assertEqual(len(lines), 2)
             observed = gate._observe_bound(owner, snapshot)
             self.assertEqual(observed[0][0], "wordpress")
             self.assertEqual(observed[0][2], wp_id)
             running = gate._running_services(owner, proj)
             self.assertEqual(running, {wp_id, db_id})
+
+    def test_socket_and_cli_produce_identical_services_and_selector_digest(self):
+        import subprocess
+        from sandbox.application.server_cli import ServerCliOwner
+
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        home = Path(tmpdir.name).resolve()
+        source = home / "deploy-src" / "hosts" / "project"
+        override = home / "runtime" / "hosts" / "project" / "dev" / "compose.override.yml"
+        source.mkdir(parents=True)
+        override.parent.mkdir(parents=True)
+        compose = source / "compose.yml"
+        compose.write_text("services: {web: {image: synthetic}}\n")
+        override.write_text("services: {}\n")
+        commit, blob = "e" * 40, "a" * 40
+        proj = "sandbox-host-project-dev"
+        full_id = "f" * 64
+        labels = {
+            "com.docker.compose.project": proj,
+            "com.docker.compose.project.config_files": f"{compose},{override}",
+            "com.docker.compose.project.working_dir": str(source),
+            "com.docker.compose.service": "web",
+            "com.docker.compose.container-number": "1",
+        }
+        lifetime = {"project": "project", "environment": "dev", "kind": "stack",
+                    "slug": "named", "copy_id": "1234abcd", "commit": commit,
+                    "compose_project": proj, "state": "active", "ports": {}}
+        summary = {"project": "project", "environment": "dev", "compose_project": proj,
+                   "commit": commit, "last_apply": {"status": "succeeded"},
+                   "stack": {"slug": "named", "commit": commit, "ports": {}}}
+        sock_path, _ = _start_unix_server(self, {
+            '/containers/json?filters=%7B%22label%22%3A%5B%22com.docker.compose.project%3Dsandbox-host-project-dev%22%5D%7D': (
+                200, [{"Id": full_id}],
+            ),
+            f"/containers/{full_id}/json": (200, {
+                "Id": full_id, "State": {"Running": True}, "Config": {"Cmd": ["web"], "Labels": labels},
+            }),
+        })
+        owner = ServerCliOwner(os.geteuid(), str(home), str(home), "/sb", "m", "k", "r")
+
+        def run(argv):
+            if argv[:2] == ["docker", "ps"]:
+                out = full_id[:12] + "\n"
+            elif argv[:2] == ["docker", "inspect"]:
+                out = json.dumps([labels[k] for k in selection._COMPOSE_PROJECTION_LABELS]) + "\n"
+            elif "rev-parse" in argv:
+                out = commit if argv[-1] == "HEAD" else blob
+            elif "cat-file" in argv:
+                out = "blob"
+            elif "hash-object" in argv:
+                out = blob
+            else:
+                out = ""
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+        with patch("sandbox.hosting.lifetime.hoststore.Store.peek",
+                   side_effect=lambda *a, **k: {"records": [lifetime], "invalid": [], "truncated": False}), \
+                patch("sandbox.hosting.panel_records.read_server_records",
+                      side_effect=lambda *a, **k: {"targets": [summary], "partial_reasons": []}), \
+                patch("sandbox.hosting.recovery.repository.RecoveryRepository.load",
+                      return_value={"hosts": {"box/project/dev": {}}}):
+            cli_snap = selection._read_exec_snapshot(
+                owner, "box", target=None, name="named", environment=None, run=run, check=lambda: None,
+                docker_socket=None)
+            sock_snap = selection._read_exec_snapshot(
+                owner, "box", target=None, name="named", environment=None, run=run, check=lambda: None,
+                docker_socket=(sock_path, owner.uid))
+        self.assertEqual(sock_snap["services"], cli_snap["services"])
+        self.assertEqual(sock_snap["services"], (("web", 1, full_id[:12]),))
+        self.assertEqual(sock_snap["fingerprint"], cli_snap["fingerprint"])
 
 
 if __name__ == "__main__":

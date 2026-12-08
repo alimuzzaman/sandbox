@@ -384,8 +384,8 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
                     or type(wordpress.get("expires_at")) is not int):
                 raise _refuse()
             target = wp["container_path"]
-            key_dir = posixpath.dirname(target) + "/" + autologin.KEY_SUBDIR
-            key_target = key_dir + "/" + wordpress["kid"] + ".php"
+            key_dir = posixpath.join(posixpath.dirname(target), autologin.KEY_SUBDIR)
+            key_target = posixpath.join(key_dir, wordpress["kid"] + ".php")
             literal = stack_page._php
             program = (
                 "if (fread(STDIN,1)!==chr(1)) exit(73); umask(0022); "
@@ -398,12 +398,12 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
                 "if (!is_dir($d) && !mkdir($d,0755,true)) exit(74); "
                 "if (!is_file($t) || file_get_contents($t)!==$pbytes) { "
                 "$tmp=$t.'.tmp.'.getmypid(); "
-                "if (file_put_contents($tmp,$pbytes)!==strlen($pbytes) || !chmod($tmp,0644) || !rename($tmp,$t)) exit(75); "
+                "if (file_put_contents($tmp,$pbytes)!==strlen($pbytes) || !chmod($tmp,0644) || !rename($tmp,$t)) { @unlink($tmp); exit(75); } "
                 "} "
                 f"$kd={literal(key_dir)}; $kt={literal(key_target)}; "
                 "if (!is_dir($kd) && !mkdir($kd,0755,true)) exit(74); "
                 "$ktmp=$kt.'.tmp.'.getmypid(); "
-                "if (file_put_contents($ktmp,$kbytes)!==strlen($kbytes) || !chmod($ktmp,0644) || !rename($ktmp,$kt)) exit(75); "
+                "if (file_put_contents($ktmp,$kbytes)!==strlen($kbytes) || !chmod($ktmp,0644) || !rename($ktmp,$kt)) { @unlink($ktmp); exit(75); } "
                 "$cutoff=time()-86400; "
                 "foreach (glob($kd.'/*.php') ?: array() as $f) { "
                 "if ($f!==$kt && @filemtime($f)<$cutoff) { @unlink($f); } "

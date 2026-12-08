@@ -726,6 +726,41 @@ class LazySignedKeyTests(GateRecheckTests):
             self.assertTrue(res4["ok"])
             self.assertEqual(len(self.docker.effects), 3)
 
+    def test_cache_miss_does_not_create_empty_key_file_and_prune_ignores_nondict_json(self):
+        import hashlib
+        import time as _time
+        from sandbox.hosting import autologin
+
+        key_dir = share._wp_key_dir(self.owner.sandbox_home)
+        binding_id = "0" * 24
+        plugin_sha = hashlib.sha256(autologin.render_plugin().encode()).hexdigest()
+
+        # Cache miss on non-existent wp-keys dir/file must leave nothing behind.
+        loaded = share._load_wp_key(
+            self.owner.sandbox_home, binding_id=binding_id,
+            project=PROJECT, environment=ENV, copy_id="0123abcd",
+            wordpress_id=WP_ID, user="admin",
+            container_path="/var/www/html/wp-content/mu-plugins/x.php",
+            plugin_sha256=plugin_sha, now=int(_time.time()),
+        )
+        self.assertIsNone(loaded)
+        self.assertFalse((key_dir / f"{binding_id}.json").exists())
+
+        # A non-dict JSON file in wp-keys must not crash pruning inside _save_wp_key.
+        key_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        junk = key_dir / "junk.json"
+        junk.write_text("[]", encoding="utf-8")
+        share._save_wp_key(
+            self.owner.sandbox_home, binding_id=binding_id,
+            kid="a" * 24, key_hex="f" * 64, expires_at=int(_time.time()) + 3600,
+            project=PROJECT, environment=ENV, copy_id="0123abcd",
+            wordpress_id=WP_ID, user="admin",
+            container_path="/var/www/html/wp-content/mu-plugins/x.php",
+            plugin_sha256=plugin_sha, now=int(_time.time()),
+        )
+        self.assertTrue((key_dir / f"{binding_id}.json").is_file())
+        self.assertTrue(junk.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

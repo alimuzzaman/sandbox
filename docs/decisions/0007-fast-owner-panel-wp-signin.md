@@ -1,7 +1,7 @@
 ---
 id: 0007
 title: Direct Docker socket reads, lazy HMAC WordPress sign-in keys, and static front-door openers
-status: proposed
+status: accepted
 updated: 2026-12-08
 paths:
   - sandbox/hosting/docker_engine_read.py
@@ -14,10 +14,14 @@ paths:
   - sandbox/hosting/front_door/nginx.py
   - src/web/src/api.ts
   - src/web/src/ui/stack-signin.ts
+  - src/web/src/main.ts
+  - src/web/src/types.ts
+  - src/web/src/pages/stack.ts
   - docs/owner-panel-sharing.md
   - tests/test_docker_engine_read.py
   - tests/test_autologin_pool.py
   - tests/test_owner_panel_gate_recheck.py
+  - tests/test_hosted_noindex.py
 ---
 
 # 0007: Direct Docker socket reads, lazy HMAC WordPress sign-in keys, and static front-door openers
@@ -57,7 +61,7 @@ Non-goals:
   carries a 16-byte nonce claimed atomically once via `INSERT IGNORE` on
   `{$wpdb->base_prefix}options` on `POST`.
 - **Front-door privacy and noindex:** Static `GET` openers render only on
-  non-private primary app hosts when `validated["autologin"]["request_path"]` is
+  non-gate `serve` hosts when `validated["autologin"]["request_path"]` is
   present, sit behind Basic Auth when configured, carry `no-store` /
   `same-origin` / CSP SHA-256 hashes, and preserve `X-Robots-Tag` and
   `X-Sandbox-Route` invariants on Caddy and Nginx.
@@ -112,6 +116,10 @@ Non-goals:
 
 ## Decision Log
 
-- 2026-12-08: Proposed. Added direct read-only Docker Engine Unix socket
-  inspection, lazy per-copy HMAC v2 WordPress sign-in keys, and Caddy/Nginx
-  static opener routes.
+- 2026-12-08: Accepted after independent security review and fixes: normalized
+  socket container IDs to 12 hex to match `sb host exec` `selector_digest` and
+  pre-upgrade share-link bindings, matched `docker ps` status filtering and
+  `~/.docker/config.json` / `/var/run/docker.sock` context priority with
+  `os.access` checks, restricted `autologin.request_path` to safe path characters
+  with Nginx regex map keys and size guard, and hardened read-only `_load_wp_key`
+  plus PHP 8 query handling.

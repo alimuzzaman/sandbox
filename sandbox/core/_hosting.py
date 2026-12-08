@@ -444,9 +444,9 @@ def _autologin(env: dict) -> dict | None:
     if service and not _SERVICE_RE.fullmatch(service):
         raise HostingError("autologin.service contains unsupported characters")
     request_path = str(raw.get("request_path") or "/").strip()
-    if (not request_path.startswith("/") or "?" in request_path
-            or "#" in request_path or ".." in Path(request_path).parts):
-        raise HostingError("autologin.request_path must be an absolute URL path without a query or fragment")
+    if (not re.fullmatch(r"/[A-Za-z0-9._~/-]*", request_path)
+            or ".." in Path(request_path).parts):
+        raise HostingError("autologin.request_path must be a clean absolute URL path")
     return {"user": user, "container_path": path, "ttl_seconds": ttl,
             "service": service or None, "request_path": request_path}
 

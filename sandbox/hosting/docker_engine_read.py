@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import stat
@@ -42,6 +43,29 @@ class ContainerNotFoundError(DockerSocketError):
         self.container_id = container_id
 
 
+def _docker_context(home: str) -> str | None:
+    path = Path(home) / ".docker" / "config.json"
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(65537)
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
+    if len(raw) > 65536:
+        return None
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    ctx = cfg.get("currentContext")
+    if ctx is None:
+        return ""
+    return ctx if isinstance(ctx, str) else None
+
+
 def resolve_owner_socket(owner, env: dict[str, str] | None) -> str | None:
     """Return an authorized local Docker Unix socket path, or ``None`` to use CLI."""
     if sys.platform != "linux" or not isinstance(env, dict):
@@ -66,10 +90,17 @@ def resolve_owner_socket(owner, env: dict[str, str] | None) -> str | None:
             return None
         candidates.append(docker_host[7:])
     else:
+        ctx = _docker_context(owner.home)
+        if ctx not in ("", "default", "rootless"):
+            return None
         xdg = env.get("XDG_RUNTIME_DIR")
-        if isinstance(xdg, str) and xdg:
-            candidates.append(f"{xdg}/docker.sock")
-        candidates.append("/var/run/docker.sock")
+        if ctx == "rootless":
+            if isinstance(xdg, str) and xdg:
+                candidates.append(f"{xdg}/docker.sock")
+        else:
+            candidates.append("/var/run/docker.sock")
+            if isinstance(xdg, str) and xdg:
+                candidates.append(f"{xdg}/docker.sock")
 
     for candidate in candidates:
         if (not isinstance(candidate, str) or not os.path.isabs(candidate)
@@ -79,13 +110,15 @@ def resolve_owner_socket(owner, env: dict[str, str] | None) -> str | None:
             info = os.stat(candidate)
         except OSError:
             continue
-        if stat.S_ISSOCK(info.st_mode):
+        if stat.S_ISSOCK(info.st_mode) and os.access(candidate, os.R_OK | os.W_OK):
             return candidate
     return None
 
 
 def _verify_peer_cred(sock, owner_uid: int) -> None:
     if not hasattr(socket, "SO_PEERCRED"):
+        if sys.platform == "linux":
+            raise DockerSocketError("docker socket peer credentials unavailable")
         return
     try:
         cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -93,7 +126,7 @@ def _verify_peer_cred(sock, owner_uid: int) -> None:
         raise DockerSocketError("docker socket peer credentials unavailable") from exc
     if not isinstance(cred, (bytes, bytearray)) or len(cred) != 12:
         raise DockerSocketError("docker socket peer credentials malformed")
-    pid, uid, _gid = struct.unpack("3i", cred)
+    pid, uid, _gid = struct.unpack("iII", cred)
     if pid <= 0 or uid not in (0, owner_uid):
         raise DockerSocketError("docker socket peer is not owned by this host authority")
 
@@ -142,7 +175,7 @@ def list_project_containers(socket_path: str, owner_uid: int, compose_project: s
     labels = ["com.docker.compose.project=" + compose_project]
     if oneoff is not None:
         labels.append("com.docker.compose.oneoff=" + oneoff)
-    filters = json.dumps({"status": ["running"], "label": labels}, separators=(",", ":"))
+    filters = json.dumps({"label": labels}, separators=(",", ":"))
     path = f"/containers/json?filters={quote(filters, safe='')}"
     conn = _UnixHTTPConnection(socket_path, owner_uid, timeout=timeout)
     try:
@@ -175,22 +208,31 @@ def inspect_containers(socket_path: str, owner_uid: int, container_ids, *,
             if not isinstance(payload, dict):
                 raise DockerSocketError("docker socket inspect payload is invalid")
             full_id = payload.get("Id")
-            if not isinstance(full_id, str) or not _FULL_ID.fullmatch(full_id):
+            if not isinstance(full_id, str) or not _FULL_ID.fullmatch(full_id) or not full_id.startswith(ident):
                 raise DockerSocketError("docker socket inspect returned invalid container id")
             state = payload.get("State")
             config = payload.get("Config")
             if not isinstance(state, dict) or not isinstance(config, dict):
                 raise DockerSocketError("docker socket inspect payload missing State/Config")
+            cmd = config.get("Cmd")
+            if cmd is not None and (not isinstance(cmd, list) or not all(isinstance(item, str) for item in cmd)):
+                raise DockerSocketError("docker socket inspect payload has invalid Cmd")
             raw_labels = config.get("Labels")
             if raw_labels is None:
                 raw_labels = {}
             elif not isinstance(raw_labels, dict):
                 raise DockerSocketError("docker socket inspect payload has invalid Labels")
+            projected_labels: dict[str, str | None] = {}
+            for key in ALLOWED_COMPOSE_LABELS:
+                value = raw_labels.get(key)
+                if value is not None and not isinstance(value, str):
+                    raise DockerSocketError("docker socket inspect payload has invalid label value")
+                projected_labels[key] = value
             results.append({
                 "id": full_id,
                 "running": state.get("Running") is True,
-                "cmd": config.get("Cmd"),
-                "labels": {key: raw_labels.get(key) for key in ALLOWED_COMPOSE_LABELS},
+                "cmd": cmd,
+                "labels": projected_labels,
             })
     finally:
         conn.close()

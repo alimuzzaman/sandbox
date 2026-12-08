@@ -27,7 +27,7 @@ _RELATIVE_PHP = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*\.php\Z")
 _KID_RE = re.compile(r"[0-9a-f]{24}\Z")
 _KEY_RE = re.compile(r"[0-9a-f]{64}\Z")
 _USER_RE = re.compile(r"[\x21-\x7e]{1,60}\Z")
-_REQUEST_PATH_RE = re.compile(r"/[^\s?#\"`\\]*\Z")
+_REQUEST_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]*\Z")
 
 
 class AutologinError(RuntimeError):
@@ -206,11 +206,14 @@ def nginx_opener_config(prefix: str, request_path: str, *,
     if "$" in page or "\n" in page or "\r" in page:
         raise ValueError("opener HTML contains unsupported characters for Nginx")
     escaped_page = page.replace("\\", "\\\\").replace("'", "\\'")
+    if len(escaped_page) > 3800:
+        raise ValueError("opener HTML exceeds Nginx parameter bound")
+    escaped_rx = re.escape(path)
     map_lines = [
         f'map "$request_method:$uri:$arg_sandbox_autologin" ${prefix}_autologin_opener {{',
         "    default 0;",
-        f'    "GET:{path}:1" 1;',
-        f'    "HEAD:{path}:1" 1;',
+        f'    "~^GET:{escaped_rx}:1$" 1;',
+        f'    "~^HEAD:{escaped_rx}:1$" 1;',
         "}",
     ]
     location_lines = [
@@ -468,7 +471,8 @@ $sandbox_host_autologin_handle = static function () {
     exit;
 };
 if (PHP_SAPI !== 'cli' && isset($_GET['sandbox_autologin'])
-        && (string) $_GET['sandbox_autologin'] === '1'
+        && is_string($_GET['sandbox_autologin'])
+        && $_GET['sandbox_autologin'] === '1'
         && ($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
     sandbox_host_autologin_emit_opener();
 }

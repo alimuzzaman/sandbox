@@ -145,6 +145,13 @@ REXENV=$OPT_ROOT/current/usr/bin/rexenv
 CLI_SOCKET=$DATA_ROOT/.local/share/rexenv/config/rexenv-cli.sock
 PASTA=$(command -v pasta || echo /usr/bin/pasta)
 CONTROLLER_HOME=$(getent passwd "$CONTROLLER" | cut -d: -f6)
+UPSTREAM_DNS=$(
+  for f in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
+    [[ -r $f ]] || continue
+    awk '/^nameserver[[:space:]]+/ { if ($2 !~ /^127\./ && $2 != "::1") { print $2; exit } }' "$f"
+  done | head -n 1
+)
+UPSTREAM_DNS=${UPSTREAM_DNS:-1.1.1.1}
 
 say "user and group $USER_NAME"
 if ! id "$USER_NAME" >/dev/null 2>&1; then
@@ -207,7 +214,7 @@ Requires=sandbox-rexenv-netns.service
 After=sandbox-rexenv-netns.service network-online.target
 [Service]
 Type=simple
-ExecStart=$PASTA --foreground --config-net --quiet --no-map-gw --dns-forward $NS_DNS -T none -U none -u none -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
+ExecStart=$PASTA --runas 0 --foreground --config-net --quiet --no-map-gw --dns-forward $NS_DNS -D $UPSTREAM_DNS -T none -U none -u none -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target"
@@ -245,7 +252,7 @@ Restart=on-failure
 WantedBy=multi-user.target"
 
 say "helper $HELPER_DEST and sudoers $SUDOERS"
-run install -o root -g root -m 0755 "$HERE/sandbox-rexenv-helper.py" "$HELPER_DEST"
+run install -D -o root -g root -m 0755 "$HERE/sandbox-rexenv-helper.py" "$HELPER_DEST"
 # Values go in as argv and come out through json.dumps, so a quote, backslash
 # or newline in a user name or path cannot change the JSON.
 helper_json=$(python3 -I - "$USER_NAME" "$DATA_ROOT" "$REX" "$NETNS" "$SLICE" \

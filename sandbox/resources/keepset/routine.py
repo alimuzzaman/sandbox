@@ -844,7 +844,7 @@ def execute(service, result: KeepSetRun, env: HostEnv, *, run_id: str, trigger: 
         # (``sb job-start --remote``) out for as long as the pass ran.
         if item.kind not in DEPLOY_SRC_KINDS:
             return None
-        return try_reclaim_guard(runtime=guard_runtime)
+        return try_reclaim_guard(runtime=guard_runtime, holder="keepset_reclaim")
 
     out["host"] = apply_items(host_items, run_id=run_id, manifest=manifest,
                               revalidate=revalidator, run=env.run, policy=result.policy,

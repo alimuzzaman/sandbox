@@ -804,8 +804,10 @@ def _restore_checkout(artifact: Path, expected_digest: str,
                         busy_cause=BUSY_RESTORE_PUBLICATION_RACE)
                 os.rename(restored, checkout)
         except CheckoutAdmissionError as exc:
+            holder = getattr(exc, "holder", None)
             raise WorkspaceIndexError(
-                "workspace_materialization_busy", "host cleanup holds the publication guard",
+                "workspace_materialization_busy", "host cleanup holds the publication guard"
+                + (f" ({holder})" if holder else ""),
                 busy_cause=BUSY_CHECKOUT_GUARD_HELD) from exc
     except WorkspaceIndexError:
         raise

@@ -83,13 +83,23 @@ def verified_holder_job_id(rows) -> str | None:
     return None
 
 
-def busy_detail(cause: str, *, holder_job_id: str | None = None) -> dict[str, object]:
-    """Structured detail for one busy refusal: its cause and verified holder."""
+def busy_detail(cause: str, *, holder_job_id: str | None = None,
+                holder: str | None = None) -> dict[str, object]:
+    """Structured detail for one busy refusal: its cause and verified holder.
+
+    ``holder`` is the host reclaim guard's self-described holder ("held by
+    checkout_reclaim pid=12345 for 12s"). It travels as ``reason``, a key this
+    failure detail already carries (``_failure_detail``) and every controller
+    already reads and renders after the cause, so the wire shape and control
+    protocol are unchanged.
+    """
     if cause not in BUSY_CAUSES:
         raise ValueError("unknown busy cause")
     detail: dict[str, object] = {"busy_cause": cause}
     if holder_job_id is not None:
         detail["holder_job_id"] = holder_job_id
+    if holder:
+        detail.update(reason=str(holder)[:200])
     return detail
 
 
@@ -502,9 +512,11 @@ def _checkout_admission(root):
             yield
     except CheckoutAdmissionError as error:
         if error.code == 'checkout_admission_busy':
+            holder = getattr(error, 'holder', None)
             raise WorkspaceMaterializationError(
-                'workspace_materialization_busy', 'workspace admission lock is unavailable',
-                busy_detail(BUSY_CHECKOUT_GUARD_HELD)) from None
+                'workspace_materialization_busy',
+                'workspace admission lock is unavailable' + (f' ({holder})' if holder else ''),
+                busy_detail(BUSY_CHECKOUT_GUARD_HELD, holder=holder)) from None
         raise WorkspaceMaterializationError(
             'workspace_lock_unavailable', 'workspace admission lock is unavailable') from None
 

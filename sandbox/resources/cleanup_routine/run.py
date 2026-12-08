@@ -182,7 +182,7 @@ def run_routine(
     # the guard again for the removal itself, which closes the race.
     if apply_transaction_active():
         return close("skipped_busy", "apply_transaction_active")
-    with try_reclaim_guard(runtime=runtime) as acquired:
+    with try_reclaim_guard(runtime=runtime, holder="cleanup_routine") as acquired:
         pass
     if not acquired:
         return close("skipped_busy", "host_reclaim_busy")
@@ -650,7 +650,7 @@ def _hosted_pass(runtime: Path, run_id: str, remaining: float, *, allow_caddy: b
     try:
         from sandbox.hosting.lifetime import reaper
 
-        with try_reclaim_guard(runtime=runtime) as acquired:
+        with try_reclaim_guard(runtime=runtime, holder="cleanup_routine") as acquired:
             if not acquired:
                 return {"ok": True, "status": "skipped_busy", "outcomes": []}
             return reaper.reap(runtime.parent, run_id=run_id, trigger=TRIGGER, confirm=True,

@@ -2276,7 +2276,17 @@ LEASE_DIR = RUNTIME / "resources" / "leases"
 DELETION_DIR = RUNTIME / "resources" / "deletions"
 # Kept in lockstep with sandbox/resources/host_guard.py (parity-tested).  The
 # probe is self-contained, so the guard and the apply-lock probe are inlined.
-RECLAIM_GUARD = RUNTIME / "resources" / "reclaim-host.lock"
+RECLAIM_GUARD_NAME = "reclaim-host.lock"
+# The reclaim takes the guard per candidate, not for the whole run: a batch of
+# checkout removals held it for many minutes and every checkout publication
+# (``sb job-start --remote``) was refused for as long as the batch ran.
+# Between workspace candidates it is released for a short gap that a polling
+# publisher (sandbox/workspaces/content.py) gets into.  A candidate whose guard
+# stays held past the wait is skipped as host_reclaim_busy.
+RECLAIM_GUARD_GAP_SECONDS = 0.25
+RECLAIM_GUARD_WAIT_SECONDS = 30.0
+RECLAIM_GUARD_BUSY_LIMIT = 2
+RECLAIM_GUARD_HOLDER = "checkout_reclaim"
 RECLAIM_BLOCKING_LOCKS = (
     "/run/lock/sandbox-hosting-caddy.lock",
     "/run/lock/sandbox-edge-nginx.lock",
@@ -2892,20 +2902,40 @@ def apply_transaction_active():
     return False
 
 
-def take_reclaim_guard():
+def take_reclaim_guard(wait_seconds=0.0):
     # Return a descriptor holding the shared host reclaim guard, or None when
-    # another reclaim holds it or the file is not a safe owner-only file.
+    # another holder keeps it past wait_seconds or the file is not a safe
+    # owner-only file.  The holder record (kind, pid, start time; never a path)
+    # names this run to a refused publisher; release_reclaim_guard clears it.
     descriptor = -1
     try:
-        RECLAIM_GUARD.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        guard_path = RUNTIME / "resources" / RECLAIM_GUARD_NAME
+        guard_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         descriptor = os.open(
-            str(RECLAIM_GUARD), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600,
+            str(guard_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600,
         )
         state = os.fstat(descriptor)
         if (not stat.S_ISREG(state.st_mode) or state.st_uid != os.getuid()
                 or stat.S_IMODE(state.st_mode) & 0o077):
             raise OSError("unsafe reclaim guard")
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.monotonic() + max(0.0, float(wait_seconds or 0))
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+                continue
+            break
+        try:
+            os.ftruncate(descriptor, 0)
+            os.pwrite(descriptor, json.dumps({
+                "holder": RECLAIM_GUARD_HOLDER, "pid": os.getpid(),
+                "started_at": round(time.time(), 3),
+            }, separators=(",", ":")).encode(), 0)
+        except OSError:
+            pass
         return descriptor
     except OSError:
         if descriptor >= 0:
@@ -2913,10 +2943,20 @@ def take_reclaim_guard():
         return None
 
 
+def release_reclaim_guard(descriptor):
+    if descriptor is None:
+        return
+    try:
+        os.ftruncate(descriptor, 0)
+    except OSError:
+        pass
+    os.close(descriptor)
+
+
 def reclaim_action():
     # Every reclaiming path on this host (manual and remote cleanup, the
     # pressure-triggered monitor, the scheduled routine) ends here, so one
-    # non-blocking guard serializes them all.  Busy is reported before any
+    # non-blocking guard serializes each removal.  Busy is reported before any
     # manifest line exists.
     run_id = str(REQUEST.get("run_id") or "")
     if not re.fullmatch(r"[a-f0-9]{32}", run_id):
@@ -2928,13 +2968,19 @@ def reclaim_action():
     if guard is None:
         return {"stage": "final", "ok": False, "reason": "host_reclaim_busy",
                 "detail": "guard"}
+    held = {"fd": guard}
     try:
-        return reclaim_run()
+        return reclaim_run(held)
     finally:
-        os.close(guard)
+        release_reclaim_guard(held["fd"])
 
 
-def reclaim_run():
+def reclaim_run(held=None):
+    # held["fd"] is the guard descriptor while one is held.  It is held for
+    # one candidate at a time (its rechecks, removal and record reconciliation)
+    # and released before the next.
+    if held is None:
+        held = {"fd": None}
     run_id = str(REQUEST.get("run_id") or "")
     if not re.fullmatch(r"[a-f0-9]{32}", run_id):
         return {"stage": "final", "ok": False, "reason": "invalid_run_id"}
@@ -2964,9 +3010,37 @@ def reclaim_run():
         "workspace_ownership_unreadable": "workspace_ownership",
     }
     stop_reason = None
+    reconciled = {
+        "registry_removed": 0, "index_removed": 0, "index_pending": 0,
+        "leases_removed": 0, "status": "complete",
+    }
+    workspace_ids = REQUEST.get("workspace_ids")
+    workspace_ids = workspace_ids if isinstance(workspace_ids, dict) else {}
+    settled = 0
+    gap = False
+    busy_streak = 0
+
+    def settle():
+        # Reconcile the records of what the last candidate removed while its
+        # guard is still held (a publication cannot recreate the checkout in
+        # between), then release the guard for the next candidate.
+        nonlocal settled
+        gone = {item["locator"] for item in outcomes[settled:]
+                if item["status"] in {"removed", "already_absent"}}
+        settled = len(outcomes)
+        if gone and held["fd"] is not None:
+            merge_reconciled(reconciled, reconcile_after_removal(gone, workspace_ids, False))
+        elif gone:
+            reconciled["status"] = "partial"
+            reconciled.setdefault("reason", "host_reclaim_busy")
+        release_reclaim_guard(held["fd"])
+        held["fd"] = None
+
     # Legacy plans may list a workspace's volume before the workspace itself.
     # Let the teardown remove its own volumes, then check anything left for an owner.
     for candidate in sorted(candidates, key=lambda item: isinstance(item, dict) and item.get("kind") == "volume"):
+        if held["fd"] is not None and len(outcomes) > settled:
+            settle()
         if time.monotonic() >= DEADLINE:
             budget_exhausted = True
             break
@@ -2976,6 +3050,32 @@ def reclaim_run():
         kind = str(candidate.get("kind") or "")
         locator = str(candidate.get("locator") or "")
         planned_bytes = candidate.get("bytes")
+        if stop_reason is None and held["fd"] is None:
+            if gap:
+                # Let a waiting checkout publication take the guard first.
+                time.sleep(RECLAIM_GUARD_GAP_SECONDS)
+            held["fd"] = take_reclaim_guard(
+                min(RECLAIM_GUARD_WAIT_SECONDS, max(DEADLINE - time.monotonic(), 0.0)))
+            if held["fd"] is None:
+                busy_streak += 1
+                if busy_streak >= RECLAIM_GUARD_BUSY_LIMIT:
+                    stop_reason = "host_reclaim_busy"
+                refusal = "host_reclaim_busy"
+                outcomes.append({
+                    "seq": seq, "locator": locator, "status": "skipped",
+                    "reason": refusal, "bytes": planned_bytes,
+                    "elevated": False, "verified_absent": False,
+                })
+                manifest_append(manifest, {
+                    "schema": 1, "run_id": run_id, "seq": seq, "phase": "outcome",
+                    "path": locator, "status": "skipped", "reason": refusal,
+                    "elevated": False, "verified_absent": False, "bytes": None,
+                    "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                })
+                settled = len(outcomes)
+                continue
+            busy_streak = 0
+        gap = kind == "worktree"
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         refusal = stop_reason or refuse_target(kind, locator)
         if refusal is not None:
@@ -3114,7 +3214,7 @@ def reclaim_run():
                     if candidate.get("reason") == "finished_job_idle":
                         busy = busy or "finished_job_idle" not in fresh.get(canonical, ())
                     # Admission writes its source-family reservation while
-                    # holding the same reclaim-host guard as this entire run.
+                    # holding the same reclaim-host guard as this candidate.
                     reservation_path = RUNTIME / "storage" / "reservations.json"
                     try:
                         reservations = json.loads(reservation_path.read_text())
@@ -3238,14 +3338,8 @@ def reclaim_run():
             "teardown": teardown,
             "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         })
-    removed_paths = {
-        item["locator"] for item in outcomes
-        if item["status"] in {"removed", "already_absent"}
-    }
-    workspace_ids = REQUEST.get("workspace_ids")
-    reconciled = reconcile_after_removal(
-        removed_paths, workspace_ids if isinstance(workspace_ids, dict) else {},
-    )
+    settle()
+    reconciled = _sweep_ranges(reconciled)
     after = shutil.disk_usage("/")
     return {
         "stage": "final",
@@ -3272,7 +3366,17 @@ def reclaim_run():
     }
 
 
-def reconcile_after_removal(removed_paths, workspace_ids):
+def merge_reconciled(total, part):
+    for key, value in part.items():
+        if key in {"registry_removed", "index_removed", "index_pending", "leases_removed"}:
+            total[key] = total.get(key, 0) + int(value or 0)
+        elif key == "status" and value != "complete":
+            total["status"] = value
+        elif key == "reason":
+            total.setdefault("reason", value)
+
+
+def reconcile_after_removal(removed_paths, workspace_ids, sweep=True):
     # Drop records whose storage is gone, and name what could not be dropped.
     #
     # The index and the disk disagreed in both directions, so removal is the only
@@ -3287,7 +3391,7 @@ def reconcile_after_removal(removed_paths, workspace_ids):
     }
     names = {Path(item).name for item in removed_paths if item}
     if not names:
-        return _sweep_ranges(result)
+        return _sweep_ranges(result) if sweep else result
     try:
         from sandbox.project_registry import JsonRegistryRepository
 
@@ -3333,7 +3437,7 @@ def reconcile_after_removal(removed_paths, workspace_ids):
             result["leases_removed"] += 1
         except OSError:
             pass
-    return _sweep_ranges(result)
+    return _sweep_ranges(result) if sweep else result
 
 
 def _sweep_ranges(result):

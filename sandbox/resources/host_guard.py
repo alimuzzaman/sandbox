@@ -14,9 +14,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 import errno
 import fcntl
+import json
+import math
 import os
 from pathlib import Path
+import re
 import stat
+import time
 from typing import Iterator, Sequence
 
 # Literal copies of the lock files held by host apply transactions: Caddy
@@ -37,6 +41,13 @@ RECLAIM_BLOCKING_LOCKS = APPLY_TRANSACTION_LOCKS + (
     "/run/lock/sandbox-hosting-compose-publish.lock",
 )
 GUARD_NAME = "reclaim-host.lock"
+# An exclusive holder writes one small JSON record into the guard file and
+# clears it before release: its holder kind, pid and start time, never a path
+# or a secret.  A refused publisher reads it to name who holds the guard.  The
+# probe program carries its own copy of the writer (parity-tested).
+HOLDER_KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+HOLDER_RECORD_LIMIT = 256
+_POLL_SECONDS = 0.05
 
 
 def host_runtime() -> Path:
@@ -49,13 +60,40 @@ def reclaim_guard_path(runtime: Path | None = None) -> Path:
     return Path(runtime or host_runtime()) / "resources" / GUARD_NAME
 
 
+def write_holder_record(descriptor: int, holder: str) -> None:
+    """Replace the guard file's content with this exclusive holder's record."""
+    if not HOLDER_KIND.fullmatch(holder):
+        holder = "host_reclaim"
+    record = json.dumps({"holder": holder, "pid": os.getpid(),
+                         "started_at": round(time.time(), 3)},
+                        separators=(",", ":")).encode()
+    try:
+        os.ftruncate(descriptor, 0)
+        os.pwrite(descriptor, record, 0)
+    except OSError:
+        pass
+
+
+def clear_holder_record(descriptor: int) -> None:
+    try:
+        os.ftruncate(descriptor, 0)
+    except OSError:
+        pass
+
+
 @contextmanager
-def try_reclaim_guard(*, runtime: Path | None = None, shared: bool = False) -> Iterator[bool]:
+def try_reclaim_guard(*, runtime: Path | None = None, shared: bool = False,
+                      holder: str = "host_reclaim",
+                      wait_seconds: float = 0.0) -> Iterator[bool]:
     """Take the guard without blocking; yield whether it was acquired.
 
     A guard file that cannot be opened safely (a symlink, another owner, not a
     regular file) yields ``False``: the caller treats it as busy and removes
-    nothing.
+    nothing.  ``wait_seconds`` polls a held guard for that long before giving
+    up; a reclaim releases it between checkouts, so a publisher that polls gets
+    in at the next gap.  An exclusive holder records ``holder`` (a short kind
+    such as ``checkout_reclaim``), its pid and start time in the file and
+    clears them before release.
     """
     path = reclaim_guard_path(runtime)
     descriptor = -1
@@ -70,14 +108,80 @@ def try_reclaim_guard(*, runtime: Path | None = None, shared: bool = False) -> I
             if (stat.S_ISREG(state.st_mode) and state.st_uid == os.getuid()
                     and not stat.S_IMODE(state.st_mode) & 0o077):
                 mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-                fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+                deadline = time.monotonic() + max(0.0, float(wait_seconds or 0))
+                while True:
+                    try:
+                        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(_POLL_SECONDS)
+                        continue
+                    break
                 acquired = True
+                if not shared:
+                    write_holder_record(descriptor, holder)
         except OSError:
             acquired = False
         yield acquired
     finally:
         if descriptor >= 0:
+            if acquired and not shared:
+                clear_holder_record(descriptor)
             os.close(descriptor)
+
+
+def read_holder(runtime: Path | None = None, *, now: float | None = None) -> dict | None:
+    """The current exclusive holder's record, or None; never raises.
+
+    Best effort and bounded: an absent, empty, oversized, malformed or stale
+    record (its pid no longer runs) gives None.  Only the holder kind, pid and
+    age in whole seconds are returned.
+    """
+    try:
+        descriptor = os.open(str(reclaim_guard_path(runtime)),
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        state = os.fstat(descriptor)
+        if not stat.S_ISREG(state.st_mode) or state.st_uid != os.getuid():
+            return None
+        raw = os.pread(descriptor, HOLDER_RECORD_LIMIT + 1, 0)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > HOLDER_RECORD_LIMIT:
+        return None
+    try:
+        record = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    holder, pid, started = record.get("holder"), record.get("pid"), record.get("started_at")
+    if (not isinstance(holder, str) or not HOLDER_KIND.fullmatch(holder)
+            or type(pid) is not int or pid <= 0
+            or type(started) not in (int, float) or not math.isfinite(started)):
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except OSError:
+        pass  # alive but owned by someone else
+    current = time.time() if now is None else now
+    return {"holder": holder, "pid": pid, "age_seconds": max(0, int(current - started))}
+
+
+def describe_holder(runtime: Path | None = None, *, now: float | None = None) -> str | None:
+    """``held by <kind> pid=<pid> for <n>s``, or None when no holder is known."""
+    record = read_holder(runtime, now=now)
+    if record is None:
+        return None
+    return (f"held by {record['holder']} pid={record['pid']} "
+            f"for {record['age_seconds']}s")
 
 
 def apply_transaction_active(paths: Sequence[str | os.PathLike] = RECLAIM_BLOCKING_LOCKS) -> bool:
@@ -110,7 +214,11 @@ __all__ = [
     "RECLAIM_BLOCKING_LOCKS",
     "GUARD_NAME",
     "apply_transaction_active",
+    "clear_holder_record",
+    "describe_holder",
     "host_runtime",
+    "read_holder",
     "reclaim_guard_path",
     "try_reclaim_guard",
+    "write_holder_record",
 ]

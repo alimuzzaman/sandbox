@@ -19,7 +19,7 @@ def terminal_cleanup_guard(deployment_root):
         yield
         return
     runtime = Path(deployment_root).parent / 'runtime'
-    with try_reclaim_guard(runtime=runtime) as acquired:
+    with try_reclaim_guard(runtime=runtime, holder="ci_teardown") as acquired:
         if not acquired:
             raise RuntimeError('host_reclaim_busy')
         yield

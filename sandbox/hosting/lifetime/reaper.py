@@ -445,7 +445,7 @@ def run_here(*, confirm: bool, trigger: str = "stack_reap", run_id: str | None =
     if apply_transaction_active():
         return {"ok": True, "action": "stack-reap", "mode": "confirm", "status": "skipped_busy",
                 "reason": "apply_transaction_active", "candidates": [], "outcomes": []}
-    with try_reclaim_guard(runtime=home / "runtime") as acquired:
+    with try_reclaim_guard(runtime=home / "runtime", holder="stack_reaper") as acquired:
         if not acquired:
             return {"ok": True, "action": "stack-reap", "mode": "confirm", "status": "skipped_busy",
                     "reason": "host_reclaim_busy", "candidates": [], "outcomes": []}

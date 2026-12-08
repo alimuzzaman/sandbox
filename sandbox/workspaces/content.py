@@ -14,9 +14,17 @@ _held = threading.local()
 
 
 class CheckoutAdmissionError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, holder=None):
         self.code = code
-        super().__init__(code)
+        # Human-readable holder of the host reclaim guard, e.g. "held by
+        # checkout_reclaim pid=12345 for 12s"; None when unknown.
+        self.holder = holder
+        super().__init__(code if holder is None else f"{code} ({holder})")
+
+
+# A host reclaim releases its guard between checkouts; a publisher polls this
+# long for that gap instead of failing on the first held probe.
+PUBLICATION_GUARD_WAIT_SECONDS = 15.0
 
 
 def source_content_available():
@@ -172,15 +180,17 @@ def checkout_guard(root):
 @contextmanager
 def managed_checkout_publication(root):
     """Exclude host reclaim only when publishing to the managed checkout directory."""
-    from sandbox.resources.host_guard import host_runtime, try_reclaim_guard
+    from sandbox.resources.host_guard import describe_holder, host_runtime, try_reclaim_guard
 
     runtime = host_runtime()
     if Path(root).parent.resolve() != runtime.parent / "deploy-src":
         yield
         return
-    with try_reclaim_guard(runtime=runtime, shared=True) as acquired:
+    with try_reclaim_guard(runtime=runtime, shared=True,
+                           wait_seconds=PUBLICATION_GUARD_WAIT_SECONDS) as acquired:
         if not acquired:
-            raise CheckoutAdmissionError("checkout_admission_busy")
+            raise CheckoutAdmissionError("checkout_admission_busy",
+                                         holder=describe_holder(runtime))
         yield
 
 

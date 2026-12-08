@@ -635,6 +635,22 @@ nothing, when another reclaim holds the guard or a hosting apply holds one of
 `/run/lock/sandbox-docker-pool.lock`. `resources cleanup` reports that as
 `status: "skipped"` and the reviewed plan stays retryable.
 
+The run holds the guard for one candidate at a time: its rechecks, its removal
+and the reconciliation of its records. It releases the guard before the next
+candidate, and after a workspace it pauses briefly so a waiting checkout
+publication (`sb job-start --remote`) can take the shared guard first.
+Publications wait up to 15 seconds for that gap. A candidate whose guard stays
+held for 30 seconds is skipped as `host_reclaim_busy`; after two such skips in
+a row, the remaining candidates are skipped the same way.
+
+An exclusive holder writes a small record into the guard file and clears it
+before release. The record holds only the holder kind (`checkout_reclaim`,
+`keepset_reclaim`, `cleanup_routine`, `ci_teardown`, `stack_reaper`), the pid
+and the start time. A refused publication names the holder in its busy reason,
+for example `workspace_materialization_busy (checkout_guard_held) (held by
+checkout_reclaim pid=12345 for 12s)`. A missing, malformed or stale record
+(its pid is gone) gives the bare cause.
+
 After removal the host reconciles: registry records whose root is gone are
 dropped through the typed repository, feature-owned lease files are removed, and
 workspace index records are dropped through `sb workspace destroy

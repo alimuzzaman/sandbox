@@ -260,7 +260,12 @@ def bind(request: PanelRequest, slug: str | None = None, *, gate_verbs: bool = T
         raise _refuse()
     containers = _observe_bound(owner, snapshot)
     gate_id, command = _first(containers, "sandbox-login")
-    if command != ["python3", "-c", login._LOADER, login._runtime_source()]:
+    if gate_verbs:
+        if command != ["python3", "-c", login._LOADER, login._runtime_source()]:
+            raise _refuse("owner_share_upgrade_required")
+    elif not (isinstance(command, list) and len(command) == 4
+              and command[:3] == ["python3", "-c", login._LOADER]
+              and isinstance(command[3], str) and command[3]):
         raise _refuse("owner_share_upgrade_required")
     wordpress_id = None
     wp = access["validated"].get("autologin")

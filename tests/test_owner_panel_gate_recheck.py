@@ -285,6 +285,20 @@ class GateRecheckTests(unittest.TestCase):
         with self.assertRaises(ShareRefusal) as raised:
             self.bind()
         self.assertEqual(raised.exception.code, "owner_share_upgrade_required")
+        with self.assertRaises(ShareRefusal) as raised_wp:
+            gate.bind(self.request, gate_verbs=False)
+        self.assertEqual(raised_wp.exception.code, "owner_share_upgrade_required")
+
+    def test_wp_sign_in_bind_tolerates_older_runtime_source_while_share_still_refuses(self):
+        self.docker.containers[GATE_ID[:12]][5] = ["python3", "-c", gate.login._LOADER, "b2xkLXJ1bnRpbWU="]
+        # Owner-panel sharing (gate_verbs=True) still requires the matching login runtime.
+        with self.assertRaises(ShareRefusal) as raised:
+            self.bind()
+        self.assertEqual(raised.exception.code, "owner_share_upgrade_required")
+        # WordPress admin sign-in (gate_verbs=False) runs only in the WordPress container.
+        grant = gate.bind(self.request, gate_verbs=False)
+        self.assertFalse(grant.gate_verbs)
+        self.assertEqual(grant.wordpress_id, WP_ID)
 
 
 

@@ -562,9 +562,13 @@ def _share_entry(share: dict, *, gate_hosts: set[str], compose: dict, native: bo
     if native and not 1 <= port <= 65535:
         raise _invalid("a native target's routed port must be 1 to 65535")
     host = "127.0.0.1" if native else compose["service"]
-    return {"mode": "site_gate", "requires_email": False, "hostname": share["hostname"],
-            "path": f"{SITE_PATH_PREFIX}{SHARE_ENTRY}", "ttl_seconds": DEFAULT_LINK_SECONDS,
-            "upstream": f"http://{host}:{port}", "landing_path": "/"}
+    entry = {"mode": "site_gate", "requires_email": False, "hostname": share["hostname"],
+             "path": f"{SITE_PATH_PREFIX}{SHARE_ENTRY}", "ttl_seconds": DEFAULT_LINK_SECONDS,
+             "upstream": f"http://{host}:{port}", "landing_path": "/"}
+    if not native and not share.get("inbox_sign_in") and "mailpit" in (compose.get("background_services") or ()):
+        entry["mail_upstream"] = "http://mailpit:8025"
+        entry["mail_path"] = "/mail/"
+    return entry
 
 
 def enabled_until_epoch(declaration: dict) -> int:
@@ -612,8 +616,12 @@ def gate_loopback_port(port: int) -> int:
 
 def site_upstream_services(declaration: dict) -> list[str]:
     """Compose services that a site_gate entry forwards to."""
-    return sorted({urllib.parse.urlsplit(entry["upstream"]).hostname
-                   for entry in declaration["entries"].values() if entry["mode"] == "site_gate"})
+    services = {urllib.parse.urlsplit(entry["upstream"]).hostname
+                for entry in declaration["entries"].values() if entry["mode"] == "site_gate"}
+    for entry in declaration["entries"].values():
+        if entry["mode"] == "site_gate" and entry.get("mail_upstream"):
+            services.add(urllib.parse.urlsplit(entry["mail_upstream"]).hostname)
+    return sorted(services)
 
 
 def status_view(declaration: dict, *, now: float) -> dict:
@@ -743,6 +751,9 @@ def preflight_upstreams(declaration: dict, primary: str) -> list[str]:
     services = {urllib.parse.urlsplit(entry["upstream"]).hostname
                 for name, entry in declaration["entries"].items()
                 if entry["mode"] == "site_gate" and name != SHARE_ENTRY}
+    for entry in declaration["entries"].values():
+        if entry["mode"] == "site_gate" and entry.get("mail_upstream"):
+            services.add(urllib.parse.urlsplit(entry["mail_upstream"]).hostname)
     if is_private(declaration):
         services.add(primary)
     return sorted(services)

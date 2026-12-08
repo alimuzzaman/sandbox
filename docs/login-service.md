@@ -351,9 +351,10 @@ one; the `share` block's entry is the default. MCP tools `host_share_create`,
 **Stacks a joined server records.** On a joined Tailnet remote, `host stack up` and the
 server's own follows (`host follow`) run on the server, so the stack record, its rendered
 manifest and the hosting state live there and the controller resolves nothing. There
-`create`, `list` and `revoke` with `--name` or `--target` run on the server, as
+`create`, `list` and `revoke` with `--name`, `--target` or `--stack` run on the server, as
 `host login-url` does: the controller reads the installed runtime's `job-capabilities`
-(contract `host.share-here.v1` under `host_share_capabilities`), then makes one control
+(contract `host.share-here.v1`, plus `host.share-stack-here.v1` for `create --stack`,
+under `host_share_capabilities`), then makes one control
 call, `sb host share <verb> --here`. The installed owner resolves its recorded stack,
 changes the gate under the target's writer lock, audits it on the server and answers
 with one JSON line. For `create` the controller makes the token and sends only its
@@ -363,9 +364,11 @@ rules above. With no terminal to show it on, the controller passes `--agent-link
 target without `share.agent_mint: true` refuses on the server before anything is stored.
 A `create` that times out is not sent again, because it may have stored the record;
 revoke that id if it shows up in `list`. A runtime older than control protocol 28 lacks
-the contract and refuses with `login_url_server_unavailable` and
+`host.share-here.v1` (and older than protocol 32 lacks `host.share-stack-here.v1`) and
+refuses with `login_url_server_unavailable` and
 `sb remote service migrate <remote> --confirm`. `--project-dir` cannot be combined with
-`--name` or `--target` there. A stack page (`--stack`) keeps the controller path.
+`--name`, `--target` or `--stack` there. A stack with direct `stack.uses` companions is
+shared from the owner's Tailnet panel.
 
 `host login-url --service <site entry>` still mints a whole-site link (terminal only,
 one use by default), now in the same form.
@@ -427,8 +430,16 @@ an ordinary route to no action means author-declared `open`, subject to known pr
 Basic Auth restrictions. Missing linked-site access metadata is a gap, never evidence
 of anonymous reachability. `share.route_sign_in` maps at most 16 exact served hostnames
 to listed entry names or `$wordpress` for the configured WP primary. Magic-link mapping
-uses link_origin hostname. `inbox_sign_in` is parser-optional but coverage-required
-whenever recorded `ports.mailpit` exists, and must name a listed inbox_gate.
+uses link_origin hostname. When a Compose stack runs `mailpit` in
+`compose.background_services` and declares no separate `share.inbox_sign_in`, the `share`
+gate automatically covers Mailpit at `/mail/` (forwarding to `http://mailpit:8025` for
+live whole-stack sessions and `/`- or `/mail/`-scoped site sessions without
+`X-Sandbox-Share-Session`, with full normal Mailpit access and an **Open inbox** link on
+`/__sandbox/stack`); otherwise recorded `ports.mailpit` requires `share.inbox_sign_in`
+naming a listed `inbox_gate`. When `share.vouch_secret` is declared, a live whole-stack
+session also unlocks the gate's upstream site at `/` with `X-Sandbox-Share-Session`
+(whole-site scope `/`) and an **Open shared site** link on `/__sandbox/stack`, matching
+tailnet stack access until the link expires or is revoked.
 `stack_sign_in` parses unique names; v2 page limits actions to 16. The pending pool
 limit of eight is a separate rule. Overflow/gaps refuse, never silently truncate.
 

@@ -36,7 +36,8 @@ ENTRY = {"provisioned": True, "joined": True, "control_transport": "tailscale",
          "mcp_service": {"ownership_marker": MARKER, "runtime_revision": "c" * 24},
          "control_identity": {"schema_version": 1, "target_identity": IDENTITY}}
 CAPS = {"schema_version": 1, "ok": True, "target_identity": IDENTITY, "ownership_marker": MARKER,
-        "host_login_url_capabilities": [slu.CONTRACT], "host_share_capabilities": [server_share.CONTRACT]}
+        "host_login_url_capabilities": [slu.CONTRACT],
+        "host_share_capabilities": [server_share.CONTRACT, server_share.STACK_CONTRACT]}
 OWNER = SimpleNamespace(sandbox_home="/home/owner/sandbox", target_identity=IDENTITY, ownership_marker=MARKER)
 SLUG = "wp-xspilot"
 
@@ -53,6 +54,9 @@ class JoinedShareTests(unittest.TestCase):
         self.validated = _validate(_environment(_share()))
         # Built before the fakes: _validate goes through the patched validate_manifest.
         self.terminal_only = _validate(_environment(_share(agent_mint=False)))
+        stack_env = _environment(_share(private=False))
+        stack_env["compose"]["background_services"] = ["mailpit"]
+        self.stack_validated = _validate(stack_env)
         self.resolved = ResolvedTarget(remote=REMOTE, project=self.validated["project"],
                                        environment=self.validated["environment"], kind="stack",
                                        project_dir="/home/owner/sandbox/runtime/stacks/" + SLUG, slug=SLUG)
@@ -224,9 +228,39 @@ class JoinedShareTests(unittest.TestCase):
         self.assertEqual(json.loads(reply.stdout)["code"], "share_options_conflict")
         self.assertEqual(self.gate, [])
 
-    def test_an_ordinary_remote_and_a_stack_page_keep_the_controller_path(self):
+    def test_joined_stack_selector_creates_lists_and_revokes_whole_stack_links(self):
+        self.validated = self.stack_validated
+        stack_rec = {
+            "remote": REMOTE, "slug": SLUG, "project": self.validated["project"],
+            "environment": self.validated["environment"],
+            "hostnames": ["site.dev.example.test"], "ports": {"mailpit": 18163},
+        }
+        with patch.object(stack_registry, "read", return_value={"stacks": {
+                stack_registry.record_key(REMOTE, SLUG): stack_rec}}):
+            created = host_share.create_share(REMOTE, stack=SLUG, ttl="2d")
+            self.assertTrue(created["ok"], created)
+            self.assertEqual((created["kind"], created["scope"]), ("stack", share.STACK_PAGE_PATH))
+            token = created["link"].split("#", 1)[1]
+            self.assertEqual(created["link_id"], share.short_link_id(token))
+            self._no_token_sent(token)
+            listed = host_share.list_shares(REMOTE, stack=SLUG)
+            self.assertEqual([link["id"] for link in listed["links"]], [created["link_id"]])
+            revoked = host_share.revoke_share(REMOTE, created["link_id"], stack=SLUG)
+            self.assertEqual((revoked["ok"], revoked["revoked_links"]), (True, 1))
+
+    def test_joined_stack_create_refuses_older_runtime_while_list_still_works(self):
+        self.caps = {**CAPS, "host_share_capabilities": [server_share.CONTRACT]}
+        listed = host_share.list_shares(REMOTE, stack=SLUG)
+        self.assertTrue(listed["ok"])
+        with self.assertRaises(share.ShareRefusal) as raised:
+            host_share.create_share(REMOTE, stack=SLUG)
+        self.assertEqual(raised.exception.code, slu.UNAVAILABLE)
+        self.assertIn(f"sb remote service migrate {REMOTE} --confirm", raised.exception.message)
+
+    def test_an_ordinary_remote_keeps_the_controller_path_while_joined_stack_routes_to_server(self):
         self.assertIsNone(server_share.joined_entry("other", target=None, name=SLUG))
-        self.assertIsNone(server_share.joined_entry(REMOTE, target=None, name=None, stack=SLUG))
+        self.assertIsNone(server_share.joined_entry("other", target=None, name=None, stack=SLUG))
+        self.assertIs(server_share.joined_entry(REMOTE, target=None, name=None, stack=SLUG), ENTRY)
         self.assertIs(server_share.joined_entry(REMOTE, target=None, name=SLUG), ENTRY)
 
 

@@ -16,13 +16,15 @@ link. A ``create`` that timed out is not repeated: it may have stored the record
 on, so a target without ``share.agent_mint: true`` refuses before anything is
 stored. Both sides refuse inside a durable job, whose output is stored.
 
-Only ``--name`` and ``--target`` selectors use this path; a stack page
-(``--stack``) keeps the controller path.
+Only ``--name``, ``--target`` and ``--stack`` selectors use this path on a
+joined remote; a stack with direct ``uses`` companions keeps the owner-panel
+path.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -34,6 +36,7 @@ from sandbox.hosting import server_login_url as slu
 from sandbox.hosting.share import ShareRefusal
 
 CONTRACT = "host.share-here.v1"
+STACK_CONTRACT = "host.share-stack-here.v1"
 CAPABILITY_KEY = "host_share_capabilities"
 TIMEOUT_SECONDS = 120
 JOB_ENV = slu.JOB_ENV
@@ -45,7 +48,7 @@ VERBS = ("create", "list", "revoke")
 def joined_entry(remote_name: str | None, *, target: str | None, name: str | None,
                  stack: str | None = None) -> dict | None:
     """The joined Tailnet registration when the named target is the server's own, else None."""
-    if stack or not (target or name) or not remote_name:
+    if not (target or name or stack) or not remote_name:
         return None
     import sandbox.core._remote as remote
     entry = remote.get_remote(remote_name)
@@ -59,28 +62,34 @@ def check_selectors(*, remote_name, target, name, project_dir, email=None, stack
     if os.environ.get(JOB_ENV):
         raise ShareRefusal("job_output_refused",
                            "a durable job stores its output, and a share link must not land there")
-    if stack or bool(target) == bool(name):
+    if sum(bool(value) for value in (target, name, stack)) != 1:
         raise ShareRefusal("share_options_conflict",
-                           "a target the server records takes exactly one of --name or --target")
+                           "a target the server records takes exactly one of --name, --target or --stack")
     if project_dir:
         raise ShareRefusal("share_options_conflict",
-                           "--project-dir cannot be combined with --name or --target on a joined remote: "
+                           "--project-dir cannot be combined with --name, --target or --stack on a joined remote: "
                            "the server's recorded stack is used, never a local checkout")
-    if email is not None:
+    if email is not None and not stack:
         raise ShareRefusal("share_options_conflict", "--email applies only to --stack")
-    if name is not None and not slu._NAME_RE.fullmatch(name):
+    slug = name or stack
+    if slug is not None and not slu._NAME_RE.fullmatch(slug):
         raise ShareRefusal("share_options_conflict", "invalid stack name")
     if not isinstance(remote_name, str) or not slu._REMOTE_RE.fullmatch(remote_name):
         raise ShareRefusal("share_options_conflict", "--remote must name the remote the target is recorded for")
 
 
-def command(verb: str, remote_name: str, *, target=None, name=None, environment=None, entry=None,
-            link_id=None, path=None, ttl=None, uses=None, token_sha256=None, agent_link=False) -> str:
+def command(verb: str, remote_name: str, *, target=None, name=None, stack=None, environment=None, entry=None,
+            link_id=None, path=None, ttl=None, uses=None, email=None, token_sha256=None, agent_link=False) -> str:
     """The fixed server command; selectors, options and at most the token's hash, never a link."""
-    argv = ["host", "share", verb, *([link_id] if link_id else []), "--here", "--remote", remote_name,
-            "--name" if name else "--target", name or target]
+    if stack and verb == "create":
+        selector = ["--stack", stack]
+    elif name or stack:
+        selector = ["--name", name or stack]
+    else:
+        selector = ["--target", target]
+    argv = ["host", "share", verb, *([link_id] if link_id else []), "--here", "--remote", remote_name, *selector]
     for flag, value in (("--environment", environment), ("--entry", entry), ("--path", path),
-                        ("--ttl", ttl), ("--uses", uses), ("--token-sha256", token_sha256)):
+                        ("--ttl", ttl), ("--uses", uses), ("--email", email), ("--token-sha256", token_sha256)):
         if value is not None:
             argv += [flag, str(value)]
     if agent_link:
@@ -99,9 +108,11 @@ def call(remote_name: str, registration: dict, verb: str, *, ssh_run=None, **opt
         raise ShareRefusal(slu.UNAVAILABLE, f"the registration for {remote_name} records no owner identity or "
                            "ownership marker to check the reply against; re-join or refresh it "
                            f"(sb remote service status {remote_name}); nothing was changed")
+    contract = STACK_CONTRACT if verb == "create" and options.get("stack") else CONTRACT
+    purpose = "create whole-stack share links" if contract == STACK_CONTRACT else "manage share links"
     try:
         slu._require_capability(SimpleNamespace(remote=remote_name), registration, ssh_run, identity, marker,
-                                key=CAPABILITY_KEY, contract=CONTRACT, purpose="manage share links")
+                                key=CAPABILITY_KEY, contract=contract, purpose=purpose)
         result = slu._call(registration, ssh_run, command(verb, remote_name, **options), TIMEOUT_SECONDS,
                            what=f"{remote_name}'s share {verb}", retry_timeout=verb != "create")
     except hosting.HostingRefusal as exc:
@@ -114,7 +125,7 @@ def call(remote_name: str, registration: dict, verb: str, *, ssh_run=None, **opt
     if payload.get("ok") is not True:
         code = payload.get("code") if isinstance(payload.get("code"), str) else slu.UNAVAILABLE
         raise ShareRefusal(code, remote.redact_text(str(payload.get("error") or "refused"))[:500])
-    if (payload.get("contract") != CONTRACT or payload.get("target_identity") != identity
+    if (payload.get("contract") != contract or payload.get("target_identity") != identity
             or payload.get("ownership_marker") != marker
             or payload.get("token_sha256") != options.get("token_sha256")):
         raise ShareRefusal(slu.UNAVAILABLE, "the reply did not come from this remote's registered owner "
@@ -124,14 +135,19 @@ def call(remote_name: str, registration: dict, verb: str, *, ssh_run=None, **opt
 
 # ---------------------------------------------------------------------- server
 
+def _compose_prefix_here(validated: dict, home: str) -> str:
+    from sandbox.commands.hosting import _compose_prefix
+    runtime_dir = f"{home}/runtime/hosts/{validated['project']}/{validated['environment']}"
+    return _compose_prefix(validated, f"{home}/deploy-src/hosts/{validated['project']}",
+                           f"{runtime_dir}/compose.override.yml", f"{runtime_dir}/environment.env")
+
+
 def _site_here(validated: dict, home: str, verb: str, name: str, *extra: str,
                input_data: str | None = None) -> dict:
     """``_site_remote`` on the host itself: one site verb in the running login service."""
-    from sandbox.commands.hosting import _compose_prefix, _remote_failure_message
+    from sandbox.commands.hosting import _remote_failure_message
     from sandbox.hosting import login_service as login
-    runtime_dir = f"{home}/runtime/hosts/{validated['project']}/{validated['environment']}"
-    prefix = _compose_prefix(validated, f"{home}/deploy-src/hosts/{validated['project']}",
-                             f"{runtime_dir}/compose.override.yml", f"{runtime_dir}/environment.env")
+    prefix = _compose_prefix_here(validated, home)
     try:
         result = subprocess.run(
             ["sh", "-c", login.site_command(prefix, verb, name, *extra)], capture_output=True, text=True,
@@ -144,11 +160,61 @@ def _site_here(validated: dict, home: str, verb: str, name: str, *extra: str,
     return login.parse_site_reply(result.stdout)
 
 
+def _install_wordpress_here(validated: dict, home: str, wordpress: dict, expires_at: int) -> None:
+    """Write one stack link's WordPress verification key file into its container locally."""
+    from sandbox.commands.hosting import _remote_failure_message
+    from sandbox.hosting.share import stack_page
+    script, plugin = stack_page.wordpress_key_install(wordpress, expires_at)
+    service = shlex.quote(wordpress["service"])
+    prefix = _compose_prefix_here(validated, home)
+    try:
+        result = subprocess.run(
+            ["sh", "-c", f"{prefix} exec -T {service} sh -c {shlex.quote(script)}"],
+            input=plugin, capture_output=True, text=True, check=False, timeout=60, start_new_session=True)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("installing the WordPress sign-in key timed out") from None
+    if result.returncode:
+        raise RuntimeError(_remote_failure_message((result.stderr or "") + "\n" + (result.stdout or ""), 500))
+
+
+def _remove_wordpress_keys_here(validated: dict, home: str, link_id: str) -> int:
+    """Delete one stack link's WordPress verification key file(s) locally."""
+    autologin = validated.get("autologin")
+    if not autologin or link_id.startswith("s-"):
+        return 0
+    from sandbox.hosting.share import stack_page
+    if link_id != "all" and not stack_page._KID.fullmatch(link_id[2:]):
+        return 0
+    directory = stack_page.key_directory(autologin["container_path"])
+    pattern = f"{stack_page.KEY_FILE_PREFIX}*-*.php" if link_id == "all" else f"{stack_page.KEY_FILE_PREFIX}*-{link_id[2:]}.php"
+    script = (f"n=0; for f in {shlex.quote(directory)}/{pattern}; do [ -e \"$f\" ] || continue; "
+              "rm -f \"$f\" || exit 1; [ ! -e \"$f\" ] || exit 1; n=$((n+1)); done; echo \"sandbox-keys=$n\"")
+    service = shlex.quote(autologin.get("service") or validated["compose"]["service"])
+    prefix = _compose_prefix_here(validated, home)
+    try:
+        result = subprocess.run(
+            ["sh", "-c", f"{prefix} exec -T {service} sh -c {shlex.quote(script)}"],
+            capture_output=True, text=True, check=False, timeout=60, start_new_session=True,
+            stdin=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        raise ShareRefusal("share_failed", "the link is revoked, but its WordPress sign-in key could not be "
+                                           "removed; retry the revoke") from None
+    if result.returncode:
+        raise ShareRefusal("share_failed", "the link is revoked, but its WordPress sign-in key could not be "
+                                           "removed; retry the revoke")
+    lines = [line.strip() for line in str(result.stdout or "").splitlines() if line.strip()]
+    matched = re.fullmatch(r"sandbox-keys=([0-9]{1,4})", lines[-1]) if lines else None
+    if matched is None:
+        raise ShareRefusal("share_failed", "the link is revoked, but removing its WordPress sign-in key gave "
+                                           "no readable answer; retry the revoke")
+    return int(matched.group(1))
+
+
 def _resolve_here(args):
     """The owner, the recorded stack's share target and its site_gate entry name."""
     from sandbox.application.server_cli import read_current_server_owner, ServerCLIUnavailable
     from sandbox.commands.host_share import ShareTarget, _declaration, _entry_name
-    from sandbox.hosting import target_resolution
+    from sandbox.hosting import stack_registry, target_resolution
     check_selectors(remote_name=getattr(args, "remote", None), target=getattr(args, "target", None),
                     name=getattr(args, "name", None), project_dir=getattr(args, "project_dir", None),
                     email=getattr(args, "email", None), stack=getattr(args, "stack", None))
@@ -158,8 +224,9 @@ def _resolve_here(args):
         raise ShareRefusal(slu.UNAVAILABLE, "--here runs only on a remote's installed Sandbox owner") from None
     slu._require_this_host(args.remote, command="host share")
     registry = slu._require_stack(args.remote, args, command="host share")
+    selector_name = getattr(args, "name", None) or getattr(args, "stack", None)
     resolved = target_resolution.resolve(
-        args.remote, target=getattr(args, "target", None), name=getattr(args, "name", None),
+        args.remote, target=getattr(args, "target", None), name=selector_name,
         environment=getattr(args, "environment", None), registry=registry)
     if resolved.kind != "stack":
         raise ShareRefusal(slu.NOT_STACK, f"{resolved.label} is not a stack this server records")
@@ -169,8 +236,10 @@ def _resolve_here(args):
     if not isinstance((hosting.load_host_state().get("hosts") or {}).get(
             hosting.state_key(args.remote, validated)), dict):
         raise ShareRefusal("share_failed", "host is not deployed; apply the stack before sharing it")
+    stack_record = ((registry.get("stacks") or {}).get(
+        stack_registry.record_key(args.remote, resolved.slug)) if resolved.slug else None)
     found = ShareTarget(remote=args.remote, validated=validated, entry=None, label=resolved.label,
-                        project_dir=resolved.project_dir)
+                        project_dir=resolved.project_dir, stack=stack_record)
     declaration = _declaration(found)
     return owner, found, declaration, _entry_name(declaration, getattr(args, "entry", None))
 
@@ -183,7 +252,72 @@ def _locked(found, callback):
         raise ShareRefusal("share_failed", "another host apply or recovery owns this target") from None
 
 
+def _create_stack_here(args, owner, found, declaration, entry_name) -> dict:
+    from sandbox.hosting import login_service as login
+    from sandbox.hosting import share
+    from sandbox.hosting.share import stack_page
+    if getattr(args, "share_path", None) is not None:
+        raise ShareRefusal("share_options_conflict", "--path does not apply to a stack page")
+    login.assert_applicable(declaration, now=time.time())
+    agent_mint = bool((login.share_declaration(declaration) or {}).get("agent_mint"))
+    if not agent_mint:
+        raise ShareRefusal(
+            "agent_mint_not_enabled",
+            "whole-stack links require `share.agent_mint: true` in the manifest and an apply")
+    stack_record = dict(found.stack or {})
+    if stack_record.get("uses"):
+        raise ShareRefusal(
+            "share_options_conflict",
+            "stacks with direct companion uses must be shared from the owner's Tailnet panel")
+    slug = str(stack_record.get("slug") or args.stack)
+    if not stack_record.get("hostnames"):
+        stack_record["hostnames"] = [route["hostname"] for route in found.validated.get("routes") or []
+                                     if route.get("mode") == "serve"]
+    context = stack_page.TargetContext(
+        found.remote, slug, found.validated, declaration, stack_record,
+        commit=stack_record.get("commit"), state="serving")
+    stack_page.coverage(context).require_complete()
+    saved = (hosting.load_host_state().get("hosts", {}).get(
+        hosting.state_key(found.remote, found.validated)) or {}).get(login.STATE_KEY)
+    actions = []
+    for name in (declaration.get("share") or {}).get("stack_sign_in", []):
+        config = declaration["entries"][name]
+        action = {"entry": name}
+        if config["mode"] == "magic_link":
+            action["email"] = login.resolve_email(
+                config, requested=getattr(args, "email", None), replace_default=False,
+                saved=saved, stdin=stack_page._NoPrompt(), stderr=sys.stderr).address
+        actions.append(action)
+    if getattr(args, "email", None) is not None and not any("email" in item for item in actions):
+        raise ShareRefusal("share_options_conflict", "--email applies only to a magic_link sign-in entry")
+    prepared = stack_page.build_v2(context, sign_in=actions)
+    request = share.LinkRequest(entry=entry_name, kind="stack", scope=share.STACK_PAGE_PATH,
+                                ttl_seconds=share.parse_ttl(args.ttl), uses=share.parse_uses(args.uses))
+
+    def mint():
+        record, clamped = share.hashed_link_record(
+            request, args.token_sha256, now=time.time(),
+            ends_at=login.enabled_until_epoch(found.validated["login_service"]))
+        page = stack_page.with_key(prepared, record["id"])
+        if page.get("wordpress"):
+            _install_wordpress_here(found.validated, owner.sandbox_home, page["wordpress"], record["expires_at"])
+        gate_stack = stack_page.gate_record(page, entry_name, record["id"])
+        reply = _site_here(found.validated, owner.sandbox_home, "mint", entry_name,
+                           input_data=json.dumps({"link": record, "stack": gate_stack}, sort_keys=True))
+        if reply.get("id") != record["id"]:
+            raise ShareRefusal("share_failed", "the gate did not confirm the link")
+        return record, clamped
+
+    record, clamped = _locked(found, mint)
+    return {"entry": entry_name, "kind": "stack", "scope": request.scope, "uses": request.uses,
+            "link_id": record["id"], "expires_at": record["expires_at"], "expires_clamped": clamped,
+            "hostname": found.validated["login_service"]["entries"][entry_name]["hostname"],
+            "agent_mint": agent_mint, "token_sha256": args.token_sha256}
+
+
 def _create_here(args, owner, found, declaration, entry_name) -> dict:
+    if getattr(args, "stack", None):
+        return _create_stack_here(args, owner, found, declaration, entry_name)
     from sandbox.hosting import login_service as login
     from sandbox.hosting import share
     login.assert_applicable(declaration, now=time.time())
@@ -222,13 +356,29 @@ def _list_here(args, owner, found, _declaration, entry_name) -> dict:
 
 
 def _revoke_here(args, owner, found, _declaration, entry_name) -> dict:
+    from sandbox.hosting import login_service as login
     from sandbox.hosting import share
     link_id = getattr(args, "share_id", None)
     if not isinstance(link_id, str) or not share.REVOKE_TARGET_RE.fullmatch(link_id):
         raise ShareRefusal("site_link_unknown", "pass a link id (l-...), a session id (s-...), or all")
-    reply = _locked(found, lambda: _site_here(found.validated, owner.sandbox_home, "revoke", entry_name, link_id))
+
+    def revoke():
+        try:
+            reply = _site_here(found.validated, owner.sandbox_home, "revoke", entry_name, link_id)
+        except login.LoginServiceError as exc:
+            if exc.code != "site_link_unknown" or link_id.startswith("s-"):
+                raise
+            reply = None
+        keys = _remove_wordpress_keys_here(found.validated, owner.sandbox_home, link_id)
+        if reply is None:
+            if not keys:
+                raise login.LoginServiceError("site_link_unknown", "no live share link or session has that id")
+            reply = {"revoked_links": 0, "revoked_sessions": 0}
+        return reply, keys
+
+    reply, keys = _locked(found, revoke)
     return {"entry": entry_name, "revoked_links": reply.get("revoked_links", 0),
-            "revoked_sessions": reply.get("revoked_sessions", 0), "revoked_keys": 0}
+            "revoked_sessions": reply.get("revoked_sessions", 0), "revoked_keys": keys}
 
 
 _HANDLERS = {"create": _create_here, "list": _list_here, "revoke": _revoke_here}
@@ -241,6 +391,7 @@ def run_here(args) -> None:
     from sandbox.hosting.login_service import LoginServiceError
     verb = getattr(args, "image_action", None)
     found, entry_name, payload = None, None, None
+    contract = STACK_CONTRACT if verb == "create" and getattr(args, "stack", None) else CONTRACT
     try:
         if verb not in _HANDLERS:
             raise ShareRefusal("share_options_conflict", "usage: sb host share create|list|revoke ID|all --here")
@@ -250,7 +401,8 @@ def run_here(args) -> None:
             raise ShareRefusal("share_options_conflict", "--token-sha256 and --agent-link apply only to create")
         owner, found, declaration, entry_name = _resolve_here(args)
         result = _HANDLERS[verb](args, owner, found, declaration, entry_name)
-        payload = {"ok": True, "contract": CONTRACT, "target": found.label, "name": getattr(args, "name", None),
+        payload = {"ok": True, "contract": contract, "target": found.label,
+                   "name": getattr(args, "name", None) or getattr(args, "stack", None),
                    "target_identity": owner.target_identity, "ownership_marker": owner.ownership_marker,
                    **result}
     except Exception as exc:  # noqa: BLE001 - the contract is one JSON line, whatever failed

@@ -708,6 +708,20 @@ def valid_scope(scope):
     return bool(_SCOPE_CHARS.fullmatch(scope)) and len(scope) <= 512 and not unsafe_path(scope)
 
 
+def _mail_proxy_path(entry):
+    """Return the validated mailpit prefix (e.g. ``/mail/``) when configured on a site_gate."""
+    upstream = entry.get("mail_upstream")
+    path = entry.get("mail_path", "/mail/")
+    if (not isinstance(upstream, str) or not upstream.startswith("http://")
+            or not isinstance(path, str) or not path.startswith("/") or not path.endswith("/")
+            or path == "/" or unsafe_path(path)):
+        return None
+    parsed = urllib.parse.urlsplit(upstream)
+    if parsed.scheme != "http" or not parsed.hostname or parsed.port is None:
+        return None
+    return path
+
+
 def scope_covers(scope, raw_path):
     """Kept identical to sandbox.hosting.share.scope_covers."""
     if scope == "/":
@@ -1445,18 +1459,38 @@ class _PublicHandler(http.server.BaseHTTPRequestHandler):
                 return self._not_found()
             self._drain()
             return self._stack_page(name, entry, store, stack)
+        mail_path = _mail_proxy_path(entry)
+        if mail_path is not None:
+            mail_root = mail_path.rstrip("/")
+            if raw_path == mail_root or raw_path.startswith(mail_path):
+                session = next((item for item in reversed(sessions)
+                                if item["kind"] == "stack"
+                                or (item["kind"] == "site" and scope_covers(item["scope"], mail_path))), None)
+                if session is None:
+                    return self._not_found()
+                if raw_path == mail_root:
+                    if self.command not in ("GET", "HEAD"):
+                        return self._not_found()
+                    self._drain()
+                    return self._reply(303, b"", [("Location", mail_path)])
+                mail_upstream = urllib.parse.urlsplit(entry["mail_upstream"])
+                return self._forward((mail_upstream.hostname, mail_upstream.port), self._site_headers(entry),
+                                     session["expires_at"], lambda: store.session_alive(session["digest"]))
         session = next((item for item in reversed(sessions)
-                        if item["kind"] == "site" and scope_covers(item["scope"], raw_path)), None)
+                        if (item["kind"] == "site" and scope_covers(item["scope"], raw_path))
+                        or (item["kind"] == "stack" and self.gate.vouch_key is not None
+                            and not raw_path.startswith("/__sandbox/"))), None)
         if session is None:
             return self._not_found()
         upstream = urllib.parse.urlsplit(entry["upstream"])
         vouch = None
         if self.gate.vouch_key is not None:
+            vouch_session = {**session, "scope": "/"} if session["kind"] == "stack" else session
             # Signed only once the body is in and the session re-checked, so a slow
             # upload never reaches the upstream with a stale issued-at.
             def vouch():
                 return [(VOUCH_HEADER, vouch_value(self.gate.vouch_key, entry["hostname"], name,
-                                                   session, int(self.gate.clock())))]
+                                                   vouch_session, int(self.gate.clock())))]
         return self._forward((upstream.hostname, upstream.port), self._site_headers(entry),
                              session["expires_at"], lambda: store.session_alive(session["digest"]),
                              late_headers=vouch)
@@ -1655,6 +1689,12 @@ class _PublicHandler(http.server.BaseHTTPRequestHandler):
             actions.append((f"companion:{index}", "Open shared stack: " + child["title"]))
         controls = "".join('<li><button data-action="' + html.escape(action, quote=True) + '">'
                            + html.escape(label) + '</button></li>' for action, label in actions)
+        if gate.vouch_key is not None:
+            controls += '<li><a href="/" rel="noreferrer noopener" target="_blank">Open shared site</a></li>'
+        mail_path = _mail_proxy_path(entry)
+        if mail_path is not None:
+            controls += ('<li><a href="' + html.escape(mail_path, quote=True)
+                         + '" rel="noreferrer noopener" target="_blank">Open inbox</a></li>')
         body = render_stack_page(record, health, [])
         body = body.replace(b"</head>", ('<meta name="stack-csrf" content="' + gate.csrf(session) + '"></head>').encode())
         body = body.replace(b"<ul><li>This stack declares no sign-in links.</li></ul>",

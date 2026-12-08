@@ -183,7 +183,7 @@ def create_share(remote_name: str, *, stack: str | None = None, target: str | No
     """
     joined = server_share.joined_entry(remote_name, target=target, name=name, stack=stack)
     if joined is not None:
-        return _create_joined(remote_name, joined, target=target, name=name, project_dir=project_dir,
+        return _create_joined(remote_name, joined, target=target, name=name, stack=stack, project_dir=project_dir,
                               environment=environment, entry=entry, path=path, ttl=ttl, uses=uses,
                               email=email, caller=caller)
     found = None
@@ -286,21 +286,25 @@ def _joined(op: str, remote_name: str, label: str, run) -> dict:
     return result
 
 
-def _create_joined(remote_name, entry_record, *, target, name, project_dir, environment, entry, path,
+def _create_joined(remote_name, entry_record, *, target, name, stack=None, project_dir, environment, entry, path,
                    ttl, uses, email, caller) -> dict:
     """``create`` for a target the joined server records: the token stays here."""
     def run(fields):
-        server_share.check_selectors(remote_name=remote_name, target=target, name=name,
+        server_share.check_selectors(remote_name=remote_name, target=target, name=name, stack=stack,
                                      project_dir=project_dir, email=email)
-        scope, ttl_seconds, use_limit = share.validate_scope(path), share.parse_ttl(ttl), share.parse_uses(uses)
+        if stack and path is not None:
+            raise ShareRefusal("share_options_conflict", "--path does not apply to a stack page")
+        scope = None if stack else share.validate_scope(path)
+        ttl_seconds, use_limit = share.parse_ttl(ttl), share.parse_uses(uses)
         terminal = (_operator_terminal()
                     if caller == "cli" and not os.environ.get(CALLER_ENV) else None)
         try:
             token = share.new_token()
             reply = server_share.call(
-                remote_name, entry_record, "create", target=target, name=name, environment=environment,
-                entry=entry, path=None if path is None else scope, ttl=None if ttl is None else ttl_seconds,
-                uses=use_limit, token_sha256=share.token_hash(token), agent_link=terminal is None)
+                remote_name, entry_record, "create", target=target, name=name, stack=stack,
+                environment=environment, entry=entry, path=None if (stack or path is None) else scope,
+                ttl=None if ttl is None else ttl_seconds, uses=use_limit, email=email,
+                token_sha256=share.token_hash(token), agent_link=terminal is None)
             fields.update(target=reply["target"], entry=reply["entry"])
             if reply.get("link_id") != share.short_link_id(token):
                 raise ShareRefusal("share_failed", "the server did not confirm this link")
@@ -326,7 +330,8 @@ def _create_joined(remote_name, entry_record, *, target, name, project_dir, envi
         finally:
             if terminal is not None:
                 terminal.close()
-    return {"ok": True, **_joined("create", remote_name, target or name, run)}
+    label = target or name or (f"stack:{stack}" if stack else "unresolved")
+    return {"ok": True, **_joined("create", remote_name, label, run)}
 
 
 def _mint_locked(found: ShareTarget, request: share.LinkRequest, stack_record: dict | None) -> dict:
@@ -362,14 +367,14 @@ def list_shares(remote_name: str, *, target: str | None = None, name: str | None
     joined = server_share.joined_entry(remote_name, target=target, name=name, stack=stack)
     if joined is not None:
         def run(fields):
-            server_share.check_selectors(remote_name=remote_name, target=target, name=name,
+            server_share.check_selectors(remote_name=remote_name, target=target, name=name, stack=stack,
                                          project_dir=project_dir)
-            reply = server_share.call(remote_name, joined, "list", target=target, name=name,
+            reply = server_share.call(remote_name, joined, "list", target=target, name=name, stack=stack,
                                       environment=environment, entry=entry)
             fields.update(target=reply["target"], entry=reply["entry"])
             return {"ok": True, "target": reply["target"], "entry": reply["entry"],
                     "links": list(reply["links"]), "sessions": list(reply["sessions"])}
-        return _joined("list", remote_name, target or name, run)
+        return _joined("list", remote_name, target or name or f"stack:{stack}", run)
     found, label, name_ = None, target or name or stack or "unresolved", entry
     rows = ()
     try:
@@ -468,16 +473,16 @@ def revoke_share(remote_name: str, link_id: str, *, target: str | None = None, n
         joined = None
     if joined is not None:
         def run(fields):
-            server_share.check_selectors(remote_name=remote_name, target=target, name=name,
+            server_share.check_selectors(remote_name=remote_name, target=target, name=name, stack=stack,
                                          project_dir=project_dir)
             if not isinstance(link_id, str) or not share.REVOKE_TARGET_RE.fullmatch(link_id):
                 raise ShareRefusal("site_link_unknown", "pass a link id (l-...), a session id (s-...), or all")
-            reply = server_share.call(remote_name, joined, "revoke", target=target, name=name,
+            reply = server_share.call(remote_name, joined, "revoke", target=target, name=name, stack=stack,
                                       environment=environment, entry=entry, link_id=link_id)
             fields.update(target=reply["target"], entry=reply["entry"])
             return {"ok": True, "target": reply["target"], "entry": reply["entry"], "link_id": link_id,
                     **{key: reply.get(key, 0) for key in ("revoked_links", "revoked_sessions", "revoked_keys")}}
-        return _joined("revoke", remote_name, target or name, run)
+        return _joined("revoke", remote_name, target or name or f"stack:{stack}", run)
     found, label, name_ = None, target or name or stack or "unresolved", entry
     try:
         if sum(value is not None for value in (target, name, stack)) > 1:

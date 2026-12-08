@@ -199,7 +199,8 @@ def coverage(context: TargetContext) -> CoverageResult:
         login.validate_route_sign_in(share, entries, routes, wordpress=wp)
     except login.LoginServiceError as exc:
         gap("", "route_mapping_invalid", exc.message)
-    if context.record.get("ports", {}).get("mailpit") is not None and not share.get("inbox_sign_in"):
+    mail_via_share = bool((entries.get("share") or {}).get("mail_upstream"))
+    if context.record.get("ports", {}).get("mailpit") is not None and not share.get("inbox_sign_in") and not mail_via_share:
         gap("", "inbox_uncovered", "set share.inbox_sign_in to a listed inbox_gate entry and apply")
     sources = [(route.get("hostname"), "internal", None) for route in routes]
     sources += [(host, "internal", None) for host in context.record.get("hostnames") or []]

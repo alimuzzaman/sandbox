@@ -371,6 +371,7 @@ export interface SbApi {
   copyText(t: string, btn: HTMLElement): void;
   shareStack(button: HTMLElement): void;
   shareLinks(button: HTMLElement): void;
+  preconnectSignIn(button: HTMLButtonElement): void;
   signInStack(button: HTMLButtonElement): void;
 }
 

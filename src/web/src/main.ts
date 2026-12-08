@@ -22,7 +22,7 @@ import { doCreate, submitCreate } from "./pages/create";
 import { hostingStillChecking } from "./pages/hosting";
 import { shareLinks, shareStack } from "./pages/share";
 import { openCleanup } from "./pages/cleanup";
-import { signInStack } from "./pages/stack";
+import { preconnectSignIn, signInStack } from "./pages/stack";
 import { remoteBusyVisible, routeLoads } from "./ui/refresh-policy";
 import type { Route } from "./router";
 import type { SbApi } from "./types";
@@ -261,6 +261,7 @@ const sb: SbApi & { copyText: (t: string, b: HTMLElement) => void } = {
   copyText,
   shareStack: (button: HTMLElement) => { void shareStack(button); },
   shareLinks,
+  preconnectSignIn: (button: HTMLButtonElement) => { preconnectSignIn(button); },
   signInStack: (button: HTMLButtonElement) => { void signInStack(button); },
 };
 window.sb = sb;

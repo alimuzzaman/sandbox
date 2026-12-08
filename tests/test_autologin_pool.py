@@ -1,9 +1,11 @@
 """Exercise the bounded WordPress hash pool with PHP and a small WP API fixture."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -204,6 +206,37 @@ class AutologinRefusalTextTest(unittest.TestCase):
         self.assertIn("add_action('muplugins_loaded', $sandbox_host_autologin_handle, 1)", plugin)
         for symbol in ("ms_cookie_constants()", "wp_cookie_constants()", "wp_ssl_constants()", "pluggable.php"):
             self.assertIn(symbol, plugin)
+
+    def test_rendered_plugin_csp_matches_inline_style_and_script_hashes(self):
+        plugin = autologin.render_plugin()
+        self.assertIn("header('Content-Type: text/html; charset=utf-8');", plugin)
+        self.assertNotIn("unsafe-inline", plugin)
+        runner = (
+            "<?php\n"
+            "const ABSPATH = '/fixture/';\n"
+            "function add_action($name, $cb, ...$args) { $GLOBALS['h'] = $cb; }\n"
+            + plugin.replace("<?php", "", 1) + "\n"
+            "$_GET['sandbox_autologin'] = '1';\n"
+            "$_SERVER['REQUEST_METHOD'] = 'GET';\n"
+            "($GLOBALS['h'])();\n"
+        )
+        php = shutil.which("php")
+        if not php:
+            self.skipTest("PHP CLI is unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "get.php"
+            script.write_text(runner)
+            res = run_test_process([php, str(script)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            html = res.stdout
+        style_m = re.search(r"<style>(.*?)</style>", html, re.S)
+        script_m = re.search(r"<script>(.*?)</script>", html, re.S)
+        self.assertIsNotNone(style_m)
+        self.assertIsNotNone(script_m)
+        style_hash = base64.b64encode(hashlib.sha256(style_m.group(1).encode("utf-8")).digest()).decode()
+        script_hash = base64.b64encode(hashlib.sha256(script_m.group(1).encode("utf-8")).digest()).decode()
+        self.assertIn(f"style-src 'sha256-{style_hash}'", plugin)
+        self.assertIn(f"script-src 'sha256-{script_hash}'", plugin)
 
 
 @unittest.skipUnless(shutil.which('php') and shutil.which('node') and

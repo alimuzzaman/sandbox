@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import re
 
 NATIVE_PLUGIN_PATH = "wp-content/mu-plugins/sandbox-host-autologin.php"
@@ -27,7 +26,47 @@ class AutologinError(RuntimeError):
         self.code = code
 
 
-_SCRIPT = """(function(){var token=location.hash.slice(1);history.replaceState(null,'',location.pathname+location.search);if(/^[A-Za-z0-9_-]{43}$/.test(token)){var f=document.forms[0];f.elements.sandbox_autologin.value=token;f.submit();}else{document.getElementById('note').textContent='Open a fresh sign-in link from the stack page.';}})();"""
+_STYLE = (
+    'body{margin:0;min-height:100vh;display:grid;place-items:center;'
+    'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;'
+    'background:#fafafa;color:#171717}'
+    '.card{width:min(420px,calc(100vw - 32px));padding:22px 24px;border-radius:12px;'
+    'border:1px solid #e5e5e5;background:#fff;box-sizing:border-box}'
+    '.head{display:flex;align-items:center;gap:10px}'
+    '.title{font-size:15px;font-weight:600}'
+    '.spin{width:16px;height:16px;border-radius:9999px;border:2px solid rgba(127,127,127,.3);'
+    'border-top-color:#2563eb;animation:s .7s linear infinite;flex:none}'
+    '@keyframes s{to{transform:rotate(360deg)}}'
+    '.steps{margin:16px 0 0;padding:0;list-style:none;display:grid;gap:8px;font-size:13px}'
+    '.step{display:flex;align-items:center;gap:8px;opacity:.55}'
+    '.step[data-state=active],.step[data-state=done]{opacity:1}'
+    '.dot{width:8px;height:8px;border-radius:9999px;background:currentColor;opacity:.4;flex:none}'
+    '.step[data-state=active] .dot{background:#2563eb;opacity:1}'
+    '.step[data-state=done] .dot{background:#16a34a;opacity:1}'
+    '.step[data-state=error] .dot{background:#dc2626;opacity:1}'
+    '.note{margin:14px 0 0;font-size:13px;opacity:.75}'
+    '.sr,[hidden]{display:none}'
+    '@media(prefers-color-scheme:dark){body{background:#0a0a0a;color:#f5f5f5}'
+    '.card{background:#111;border-color:#262626}.spin{border-top-color:#60a5fa}'
+    '.step[data-state=active] .dot{background:#60a5fa}.step[data-state=done] .dot{background:#4ade80}}'
+)
+_SCRIPT = (
+    "(function(){"
+    "var token=location.hash.slice(1);"
+    "history.replaceState(null,'',location.pathname+location.search);"
+    "var s2=document.getElementById('s2'),s3=document.getElementById('s3'),"
+    "note=document.getElementById('note'),spin=document.getElementById('spin');"
+    "if(/^[A-Za-z0-9_-]{43}$/.test(token)){"
+    "if(s2)s2.setAttribute('data-state','done');"
+    "if(s3)s3.setAttribute('data-state','active');"
+    "if(note)note.textContent='Signed-in request sent. Opening WordPress dashboard\\u2026';"
+    "var f=document.forms[0];f.elements.sandbox_autologin.value=token;f.submit();"
+    "}else{"
+    "if(spin)spin.hidden=true;"
+    "if(s2)s2.setAttribute('data-state','error');"
+    "if(note)note.textContent='Open a fresh sign-in link from the stack page.';"
+    "}})();"
+)
 
 
 def _php_literal(value: str) -> str:
@@ -37,13 +76,33 @@ def _php_literal(value: str) -> str:
 
 def render_plugin() -> str:
     """Keep hashes in WordPress, independent of later plugin installs or clicks."""
+    style_hash = base64.b64encode(hashlib.sha256(_STYLE.encode()).digest()).decode()
     script_hash = base64.b64encode(hashlib.sha256(_SCRIPT.encode()).digest()).decode()
-    page = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
-            '<meta name="robots" content="noindex,nofollow"><title>Signing in</title></head>'
-            '<body><form method="post"><input type="hidden" name="sandbox_autologin">'
-            '<button>Continue</button></form><p id="note">Signing in…</p>'
-            f'<script>{_SCRIPT}</script></body></html>')
-    return _PLUGIN.replace('__PAGE__', json.dumps(page)).replace('__SCRIPT_HASH__', script_hash)
+    page = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="color-scheme" content="light dark">'
+        '<meta name="robots" content="noindex,nofollow"><title>Signing into WordPress…</title>'
+        f'<style>{_STYLE}</style></head>'
+        '<body><main class="card">'
+        '<div class="head"><span id="spin" class="spin" aria-hidden="true"></span>'
+        '<div class="title">Signing into WordPress…</div></div>'
+        '<ol class="steps">'
+        '<li class="step" data-state="done"><span class="dot" aria-hidden="true"></span><span>One-time login link ready.</span></li>'
+        '<li id="s2" class="step" data-state="active"><span class="dot" aria-hidden="true"></span><span>Signing into WordPress.</span></li>'
+        '<li id="s3" class="step" data-state="pending"><span class="dot" aria-hidden="true"></span><span>Opening WordPress dashboard.</span></li>'
+        '</ol>'
+        '<p id="note" class="note">Verifying one-time login…</p>'
+        '<form method="post" class="sr"><input type="hidden" name="sandbox_autologin">'
+        '<button type="submit">Continue</button></form>'
+        '<noscript><p class="note">Enable JavaScript to finish signing in.</p></noscript>'
+        f'<script>{_SCRIPT}</script></main></body></html>'
+    )
+    return (
+        _PLUGIN
+        .replace('__PAGE__', _php_literal(page))
+        .replace('__STYLE_HASH__', style_hash)
+        .replace('__SCRIPT_HASH__', script_hash)
+    )
 
 
 def register_script(container_path: str, token_hash: str, user: str, issued_at: int, expires_at: int) -> str:
@@ -151,7 +210,8 @@ $sandbox_host_autologin_handle = static function () {
     header('Referrer-Policy: same-origin');
     header('X-Robots-Tag: noindex, nofollow');
     if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
-        header("Content-Security-Policy: default-src 'none'; script-src 'sha256-__SCRIPT_HASH__'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+        header('Content-Type: text/html; charset=utf-8');
+        header("Content-Security-Policy: default-src 'none'; style-src 'sha256-__STYLE_HASH__'; script-src 'sha256-__SCRIPT_HASH__'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
         echo __PAGE__;
         exit;
     }

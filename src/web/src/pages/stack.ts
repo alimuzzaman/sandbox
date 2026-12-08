@@ -7,7 +7,7 @@ import { stackCard } from "./hosting";
 import type { HostingStack } from "../types";
 import { resolveStack, stackSegment } from "../ui/stack-route";
 import { factRows } from "../ui/stackfacts";
-export { signInStack } from "../ui/stack-signin";
+export { preconnectSignIn, signInStack } from "../ui/stack-signin";
 
 // A shared stack is looked up by its exact segment only: the remote-name alias
 // is for addresses built from /api/hosting, never for mixing record sources.

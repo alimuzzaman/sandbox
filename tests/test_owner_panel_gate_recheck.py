@@ -601,5 +601,56 @@ class WordpressAdminSettlementTests(SettleTests):
                 self.assertEqual(raised.exception.code, "owner_share_effect_unknown")
 
 
+class StorePruneCommitTests(unittest.TestCase):
+    def test_warm_open_skips_noop_commits_and_commits_when_pruned(self):
+        import sqlite3
+        from pathlib import Path
+        from sandbox.hosting import owner_share_store
+
+        real_connect = sqlite3.connect
+        commits = []
+
+        class TrackedConn:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, *args, **kwargs):
+                return self._conn.execute(*args, **kwargs)
+
+            def commit(self):
+                commits.append("commit")
+                return self._conn.commit()
+
+            def close(self):
+                return self._conn.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            home = str(Path(td).resolve())
+            with patch.object(owner_share_store.sqlite3, "connect",
+                              side_effect=lambda *a, **k: TrackedConn(real_connect(*a, **k))):
+                # First open creates table -> 1 commit (prune skips empty commit).
+                with owner_share_store.Store(home):
+                    pass
+                self.assertEqual(len(commits), 1)
+                commits.clear()
+
+                # Warm open with nothing to prune -> 0 commits.
+                with owner_share_store.Store(home) as store:
+                    self.assertEqual(commits, [])
+                    store.save({
+                        "id": "a-" + "1" * 32, "remote": "fixture", "stack": "demo",
+                        "phase": "admin-completed", "grants": [], "kind": "wordpress-admin",
+                        "bindings": [{"snapshot": {"project": "p", "environment": "e"}}],
+                        "operation": {"state": "completed"}, "expires_at": 1,
+                    })
+                self.assertEqual(len(commits), 1)
+                commits.clear()
+
+                # Warm open with expired admin row + released lease -> prunes and commits once.
+                with owner_share_store.Store(home) as store:
+                    self.assertEqual(store.rows("fixture", "demo"), [])
+                self.assertEqual(len(commits), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

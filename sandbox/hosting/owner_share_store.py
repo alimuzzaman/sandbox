@@ -55,8 +55,9 @@ class Store:
             os.close(descriptor)
             self.db = sqlite3.connect(str(path), timeout=0)
             self.db.execute("PRAGMA synchronous=FULL")
-            self.db.execute("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, record TEXT NOT NULL)")
-            self.db.commit()
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operations'").fetchone():
+                self.db.execute("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, record TEXT NOT NULL)")
+                self.db.commit()
             self.prune()
             return self
         except BaseException:
@@ -107,6 +108,7 @@ class Store:
         rows = self.db.execute("SELECT id, record FROM operations LIMIT ?", (_MAX_ROWS + 1,)).fetchall()
         if len(rows) > _MAX_ROWS:
             raise ValueError("owner share journal is full")
+        changed = False
         for identity, text in rows:
             if len(text) > 262144:
                 raise ValueError("owner share operation exceeds bound")
@@ -132,7 +134,9 @@ class Store:
                 closed = True
             if closed and self._leases_released(row):
                 self.db.execute("DELETE FROM operations WHERE id=?", (identity,))
-        self.db.commit()
+                changed = True
+        if changed:
+            self.db.commit()
 
     def _leases_released(self, row):
         # A crash after the final journal write can precede lease release. Keep

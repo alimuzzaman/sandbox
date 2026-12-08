@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { stackSignInAction, signInPendingPage } from "../src/ui/stack-signin.ts";
+import {
+  stackSignInAction,
+  signInPendingPage,
+  advancePendingPage,
+  primarySignInHost,
+  preconnectSignIn,
+} from "../src/ui/stack-signin.ts";
 
 test("available stack access renders one safe one-time WordPress admin action", () => {
   const html = stackSignInAction({
@@ -40,5 +46,69 @@ test("signInPendingPage renders a safe escaped loading page for the pending tab"
 
   assert.match(html, /Opening WordPress admin for demo&lt;stack&gt;/);
   assert.match(html, /Preparing a one-time login link\./);
+  assert.match(html, /id="sb-step-1"[^>]*data-state="active"/);
+  assert.match(html, /id="sb-step-2"[^>]*data-state="pending"/);
+  assert.match(html, /id="sb-step-3"[^>]*data-state="pending"/);
+  assert.match(html, /id="sb-note"/);
   assert.doesNotMatch(html, /<script|https?:|autologin|login_url/i);
+});
+
+test("available stack access attaches sanitized preconnect attributes without exposing URLs", () => {
+  const html = stackSignInAction({
+    remote: "remote",
+    slug: "demo",
+    page_access: { sign_in: { available: true, code: "sign_in_available", message: "Sign in to WordPress admin" } },
+    servers: [
+      { hostname: "Secondary.Example.Test", primary: false },
+      { hostname: "App.Example.Test.", primary: true },
+    ],
+  });
+
+  assert.match(html, /data-host="app\.example\.test"/);
+  assert.match(html, /onpointerenter="sb\.preconnectSignIn\(this\)"/);
+  assert.match(html, /onfocus="sb\.preconnectSignIn\(this\)"/);
+  assert.doesNotMatch(html, /https?:|autologin|login_url/i);
+  assert.equal(primarySignInHost({ servers: [{ hostname: "bad/host", primary: true }] }), null);
+});
+
+test("advancePendingPage and preconnectSignIn update progress and append deduplicated head links", () => {
+  const attrs = new Map<string, Map<string, string>>();
+  const makeNode = (id: string) => ({
+    textContent: "",
+    setAttribute(name: string, value: string) {
+      if (!attrs.has(id)) attrs.set(id, new Map());
+      attrs.get(id)!.set(name, value);
+    },
+  });
+  const step1 = makeNode("sb-step-1");
+  const step2 = makeNode("sb-step-2");
+  const note = makeNode("sb-note");
+  const doc = {
+    getElementById(id: string) {
+      return id === "sb-step-1" ? step1 : id === "sb-step-2" ? step2 : id === "sb-note" ? note : null;
+    },
+  } as unknown as Document;
+
+  advancePendingPage(doc, "editor");
+  assert.equal(attrs.get("sb-step-1")?.get("data-state"), "done");
+  assert.equal(attrs.get("sb-step-2")?.get("data-state"), "active");
+  assert.equal(note.textContent, "One-time sign-in ready for editor. Signing into WordPress…");
+
+  const appended: Array<{ rel: string; href: string }> = [];
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    head: { appendChild: (el: { rel: string; href: string }) => { appended.push(el); return el; } },
+    createElement: () => ({ rel: "", href: "" }),
+  } as unknown as Document;
+  try {
+    const btn = { dataset: { host: "wp-fast.example.test" } } as unknown as HTMLButtonElement;
+    preconnectSignIn(btn);
+    preconnectSignIn(btn);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+  assert.deepEqual(appended, [
+    { rel: "preconnect", href: "https://wp-fast.example.test" },
+    { rel: "dns-prefetch", href: "https://wp-fast.example.test" },
+  ]);
 });

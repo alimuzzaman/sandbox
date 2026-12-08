@@ -995,6 +995,69 @@ class ServerSelectionTests(OwnerTargetTests):
         with self.assertRaises(targets.OwnerTargetUnavailable):
             targets.require_owner_target(result)
 
+    def test_multiple_compose_files_verify_in_parallel_with_deterministic_refusal_order(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from sandbox.services.process import ProcessResult
+
+        extra = self.source / "compose.extra.yml"
+        extra.write_text("services: {worker: {image: synthetic}}\n")
+        self.labels = [
+            "sandbox-host-project-dev",
+            f"{self.compose},{extra},{self.override}",
+            str(self.source),
+            "web",
+            "1",
+        ]
+        # Prove concurrent workers enter git checks simultaneously for multiple files.
+        barrier = threading.Barrier(2, timeout=2)
+        executors = []
+
+        class SpyExecutor(ThreadPoolExecutor):
+            def __init__(self, *args, **kwargs):
+                executors.append(kwargs.get("max_workers"))
+                super().__init__(*args, **kwargs)
+
+        def parallel_output(owner, command, **kwargs):
+            argv = shlex.split(command)
+            if argv[:2] == ["docker", "ps"] or argv[:2] == ["docker", "inspect"]:
+                return self.process.side_effect(owner, command, **kwargs)
+            if "rev-parse" in argv and argv[-1].startswith("HEAD:"):
+                barrier.wait()
+            return self.process.side_effect(owner, command, **kwargs)
+
+        def run_ok(argv, **kwargs):
+            result = parallel_output(self.owner, shlex.join(argv))
+            return ProcessResult(tuple(argv), result.returncode, result.stdout, result.stderr)
+
+        with patch.object(sdk, "read_current_server_owner", return_value=self.owner), \
+                patch.object(sdk, "owner_environment", return_value={"PATH": "/usr/bin:/bin"}), \
+                patch.object(selection, "ThreadPoolExecutor", SpyExecutor), \
+                patch("sandbox.services.process.BoundedProcessRunner.run", side_effect=run_ok):
+            result = selection.inspect_server_exec_target(origin_remote_name="box", name="named")
+        self.assertEqual(executors, [2])
+        self.assertEqual(result["compose_files"], [str(self.compose), str(extra), str(self.override)])
+
+        # When both compose files fail, the first file in paths order determines the refusal.
+        def both_fail_run(argv, **kwargs):
+            if "hash-object" in argv:
+                target = argv[-1]
+                out = "b" * 40 if target == "compose.yml" else "a" * 40
+            elif "rev-parse" in argv and argv[-1] == "HEAD:compose.extra.yml":
+                out = "not-a-sha"
+            else:
+                result = self.process.side_effect(self.owner, shlex.join(argv))
+                out = result.stdout
+            return ProcessResult(tuple(argv), 0, out, "")
+
+        with patch.object(sdk, "read_current_server_owner", return_value=self.owner), \
+                patch.object(sdk, "owner_environment", return_value={"PATH": "/usr/bin:/bin"}), \
+                patch("sandbox.services.process.BoundedProcessRunner.run", side_effect=both_fail_run), \
+                self.assertRaises(TargetRefusal) as caught:
+            selection.inspect_server_exec_target(origin_remote_name="box", name="named")
+        self.assertEqual(caught.exception.reason, "compose_file_drift")
+        self.assertEqual(caught.exception.locator, "compose.yml")
+
 
 class SubmissionBoundaryTests(unittest.TestCase):
     def test_missing_job_outcome_fences_original_request_and_no_new_stack_effects(self):

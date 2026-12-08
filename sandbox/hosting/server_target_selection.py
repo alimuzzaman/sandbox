@@ -6,6 +6,7 @@ target. Missing historical evidence remains unavailable.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -165,6 +166,21 @@ def _git_metadata(source, *args):
             '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '-C', str(source), *args]
 
 
+def _verify_compose_file(run, source, relative):
+    # Compare the deployed bytes to the committed blob without index refresh,
+    # diff/textconv or clean/smudge filters. Even read-only Git index/diff
+    # commands can execute repository-configured helpers.
+    blob = _output(run, _git_metadata(source, 'rev-parse', '--verify', 'HEAD:' + relative),
+                   reason="compose_file_uncommitted", locator=relative)
+    if (re.fullmatch(r'[0-9a-f]{40}', blob) is None
+            or _output(run, _git_metadata(source, 'cat-file', '-t', blob),
+                       reason="compose_file_uncommitted", locator=relative) != 'blob'):
+        _refuse(reason="compose_file_uncommitted", locator=relative)
+    if _output(run, _git_metadata(source, 'hash-object', '--no-filters', '--', relative),
+               reason="compose_file_drift", locator=relative) != blob:
+        _refuse(reason="compose_file_drift", locator=relative)
+
+
 def read_owner_exec_selection(entry, *, target=None, name=None, environment=None,
                               expected_selector_digest=None):
     from sandbox.hosting.server_cli_target import require_owner_target
@@ -220,7 +236,8 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
         return result
 
     snapshot = _read_exec_snapshot(owner, origin_remote_name,
-        target=target, name=name, environment=environment, run=run, check=check)
+        target=target, name=name, environment=environment, run=run, check=check,
+        parallel_git=True)
     resolved = snapshot["target"]
     return {"schema_version": 1, "target_identity": owner.target_identity,
         "ownership_marker": owner.ownership_marker, "runtime_revision": owner.runtime_revision,
@@ -234,7 +251,8 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
         "selector_digest": "sha256:" + snapshot["fingerprint"]}
 
 
-def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, check):
+def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, check,
+                        parallel_git: bool = False):
     """Metadata only; these plain fields cannot construct execution authority."""
     from sandbox.hosting.lifetime.hoststore import Store, compose_project_for
     from sandbox.hosting.panel_records import read_server_records
@@ -345,6 +363,7 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
         _refuse(reason="compose_files_mismatch")
     if working != str(Path(paths[0]).parent):
         _refuse(reason="compose_files_mismatch")
+    relatives = []
     for raw in paths:
         path = Path(raw)
         if path != override and (source not in path.parents or path.suffix not in {".yml", ".yaml", ".json"}):
@@ -355,19 +374,22 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
             _refuse(reason="compose_override_missing" if path == override else "compose_file_missing",
                     locator=locator)
         if path != override:
-            relative = locator
-            # Compare the deployed bytes to the committed blob without index
-            # refresh, diff/textconv or clean/smudge filters. Even read-only Git
-            # index/diff commands can execute repository-configured helpers.
-            blob = _output(run, _git_metadata(source, 'rev-parse', '--verify', 'HEAD:' + relative),
-                           reason="compose_file_uncommitted", locator=relative)
-            if (re.fullmatch(r'[0-9a-f]{40}', blob) is None
-                    or _output(run, _git_metadata(source, 'cat-file', '-t', blob),
-                               reason="compose_file_uncommitted", locator=relative) != 'blob'):
-                _refuse(reason="compose_file_uncommitted", locator=relative)
-            if _output(run, _git_metadata(source, 'hash-object', '--no-filters', '--', relative),
-                       reason="compose_file_drift", locator=relative) != blob:
-                _refuse(reason="compose_file_drift", locator=relative)
+            relatives.append(locator)
+    if parallel_git and len(relatives) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(relatives))) as pool:
+            futures = [pool.submit(_verify_compose_file, run, source, relative) for relative in relatives]
+            first_error = None
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+            if first_error is not None:
+                raise first_error
+    else:
+        for relative in relatives:
+            _verify_compose_file(run, source, relative)
     # Bind measured public source/manifest selection and runtime container set,
     # not provider bytes or opaque owner claims from the controller.
     digest = hashlib.sha256(json.dumps({"lifetime": lifetime, "summary": summary,

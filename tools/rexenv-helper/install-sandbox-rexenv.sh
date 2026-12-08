@@ -269,10 +269,10 @@ User=$USER_NAME
 Group=$USER_NAME
 Slice=$SLICE
 NetworkNamespacePath=/run/netns/$NETNS
-BindReadOnlyPaths=$ETC_ROOT/resolv.conf:/etc/resolv.conf $ETC_ROOT/etc-rexenv:/etc/rexenv $ETC_ROOT/usr-local-lib-rexenv:/usr/local/lib/rexenv
-# Hide resolvectl so LinuxDns sees status=None and trusts our private dns.d/rex + dns-route.sh
+# Bind /dev/null (S_IFCHR, not is_file()) over /usr/bin/resolvectl so LinuxDns's
+# which("resolvectl") returns None and trusts our private dns.d/rex + dns-route.sh
 # without touching the host's systemd-resolved or rexenv0 link.
-InaccessiblePaths=-/usr/bin/resolvectl
+BindReadOnlyPaths=$ETC_ROOT/resolv.conf:/etc/resolv.conf $ETC_ROOT/etc-rexenv:/etc/rexenv $ETC_ROOT/usr-local-lib-rexenv:/usr/local/lib/rexenv /dev/null:/usr/bin/resolvectl
 # Hides the host-wide rexenv-edge.service, which RexEnv would treat as its own edge.
 TemporaryFileSystem=/etc/systemd/system:ro
 RuntimeDirectory=sandbox-rexenv

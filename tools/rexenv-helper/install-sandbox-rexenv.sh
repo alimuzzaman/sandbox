@@ -223,9 +223,36 @@ WantedBy=multi-user.target"
 # when that file is absent, which needs root and fails headless; Sandbox
 # reaches its sites through the forwards, not .rex names. Slice 0 checks this
 # is enough; if not, the fork gets a "caller owns ingress" switch.
-run install -d -o root -g root -m 0755 "$ETC_ROOT/etc-rexenv/dns.d"
+run install -d -o root -g root -m 0755 "$ETC_ROOT/etc-rexenv/dns.d" "$ETC_ROOT/usr-local-lib-rexenv"
 write_file "$ETC_ROOT/etc-rexenv/dns.d/rex" 0644 "nameserver 127.0.0.1
 port 15353"
+write_file "$ETC_ROOT/usr-local-lib-rexenv/dns-route.sh" 0755 '#!/bin/sh
+# Managed by rexenv - routes the TLDs under /etc/rexenv/dns.d to its local resolver through the
+# dummy link rexenv0 (link-scoped routing domains, no default route). Do not edit.
+set -e
+/sbin/ip link show rexenv0 >/dev/null 2>&1 || /sbin/ip link add rexenv0 type dummy
+/sbin/ip link set rexenv0 up
+/sbin/ip addr replace 192.0.2.53/32 dev rexenv0
+/bin/udevadm settle --timeout=5 2>/dev/null || true
+i=0; until /usr/bin/resolvectl status rexenv0 >/dev/null 2>&1 || [ $i -ge 50 ]; do i=$((i+1)); sleep 0.1; done
+D=""
+for f in /etc/rexenv/dns.d/*; do
+  [ -f "$f" ] || continue
+  n=$(/usr/bin/basename "$f")
+  case "$n" in *[!a-z]*) continue;; esac
+  D="$D ~$n"
+done
+t=0
+while [ $t -lt 3 ]; do
+  t=$((t+1))
+  /usr/bin/resolvectl dns rexenv0 127.0.0.1:15353
+  /usr/bin/resolvectl domain rexenv0 $D
+  /usr/bin/resolvectl default-route rexenv0 no
+  sleep 0.3
+  if /usr/bin/resolvectl dns rexenv0 2>/dev/null | /bin/grep -q 127.0.0.1:15353; then break; fi
+  echo "rexenv: rexenv0 lost its DNS server right after it was set (try $t) - setting it again" >&2
+done
+/usr/bin/resolvectl flush-caches'
 write_file "$ETC_ROOT/resolv.conf" 0644 "# Host upstream resolver reached via pasta outbound NAT
 nameserver $UPSTREAM_DNS"
 run install -d -o root -g root -m 0755 "/etc/netns/$NETNS"
@@ -242,7 +269,10 @@ User=$USER_NAME
 Group=$USER_NAME
 Slice=$SLICE
 NetworkNamespacePath=/run/netns/$NETNS
-BindReadOnlyPaths=$ETC_ROOT/resolv.conf:/etc/resolv.conf $ETC_ROOT/etc-rexenv:/etc/rexenv
+BindReadOnlyPaths=$ETC_ROOT/resolv.conf:/etc/resolv.conf $ETC_ROOT/etc-rexenv:/etc/rexenv $ETC_ROOT/usr-local-lib-rexenv:/usr/local/lib/rexenv
+# Hide resolvectl so LinuxDns sees status=None and trusts our private dns.d/rex + dns-route.sh
+# without touching the host's systemd-resolved or rexenv0 link.
+InaccessiblePaths=-/usr/bin/resolvectl
 # Hides the host-wide rexenv-edge.service, which RexEnv would treat as its own edge.
 TemporaryFileSystem=/etc/systemd/system:ro
 RuntimeDirectory=sandbox-rexenv

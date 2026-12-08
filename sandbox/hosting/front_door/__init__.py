@@ -56,6 +56,13 @@ FRONT_DOOR_MANIFEST: tuple[FrontDoorDeclaration, ...] = (
 
 DEFAULT_FRONT_DOOR = next(item.mode for item in FRONT_DOOR_MANIFEST if item.default)
 
+# Front doors whose adapter has incarnation-bound instance-route primitives
+# (RexEnv slice 4, docs/research/rexenv-runtime.md section 8). This is not the
+# manifest: the instance-route callers in core/_remote.py still write Caddy
+# files, so require_capability keeps refusing instance_routes on nginx, before
+# any side effect, until those callers dispatch through instance_route_adapter.
+INSTANCE_ROUTE_ADAPTERS = {"nginx": "sandbox.hosting.front_door.nginx"}
+
 
 def declaration(mode: str) -> FrontDoorDeclaration:
     for item in FRONT_DOOR_MANIFEST:
@@ -103,6 +110,26 @@ def require_capability(entry: dict | None, capability: str) -> str:
                           if capability in item.capabilities)
             + " for this surface (see docs/remote-hosting.md, nginx front door)")
     return mode
+
+
+def instance_route_adapter(entry: dict | None):
+    """The module holding a remote's incarnation-bound instance-route primitives.
+
+    Resolves the remote's front door like :func:`require_capability` and
+    refuses before any side effect when that front door has none. Caddy's
+    per-hostname instance routes live in ``sandbox.core._remote``.
+    """
+    import importlib
+    mode = front_door_mode(entry)
+    target = INSTANCE_ROUTE_ADAPTERS.get(mode)
+    if target is None:
+        raise FrontDoorError(
+            "front_door_capability_unavailable",
+            f"this remote's {mode} front door has no incarnation-bound instance routes; "
+            "use a remote whose front door is "
+            + " or ".join(sorted(INSTANCE_ROUTE_ADAPTERS))
+            + " (see docs/research/rexenv-runtime.md, section 6)")
+    return importlib.import_module(target)
 
 
 def manifest_summary() -> list[dict]:

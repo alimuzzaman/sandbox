@@ -8,6 +8,13 @@ repository and, under a host lock, either records a reservation or refuses.
 
 No floor configured means no probe. With a floor, any failure to measure
 refuses: protecting production outranks test convenience.
+
+Measured filesystems: the checkout root, plus Docker's data root when it
+exists. A Docker-less RexEnv host (``owned_native``, docs/research/rexenv-runtime.md
+section 2) has no ``/var/lib/docker``; there the RexEnv data root is measured
+instead. A caller that knows the remote runs ``owned_native`` passes
+``owned_native=True`` so the data root is required: a missing one cannot be
+measured and refuses. Docker-present hosts measure exactly what they did before.
 """
 from __future__ import annotations
 
@@ -27,6 +34,9 @@ RESERVATION_WINDOW_SECONDS = 45 * 60
 OPERATION_RESERVATION_EXPIRY = 253402300799  # 9999-12-31, explicit release only.
 PROBE_TIMEOUT_SECONDS = 60
 MAX_FLOOR_GB = 100000
+DOCKER_DATA_ROOT = "/var/lib/docker"
+REXENV_DATA_ROOT = "/var/lib/sandbox-rexenv"
+_DATA_ROOT_RE = re.compile(r"/[A-Za-z0-9._/-]{1,255}")
 
 CODE = "remote_storage_floor"
 
@@ -118,8 +128,30 @@ def refusal_payload(decision: dict, *, remote=None, detail=None) -> dict:
     }
 
 
-def _run_probe(remote: dict, request: dict, *, timeout: int) -> dict | None:
-    program = "REQUEST = " + repr(request) + "\n" + _PROGRAM
+def data_root_options(rexenv_data_root: str | None = None,
+                      owned_native: bool = False) -> tuple | None:
+    """Arguments for the remote ``storage_roots``; None when the root is unsafe.
+
+    The empty tuple keeps the program's defaults (and its historical text).
+    """
+    if rexenv_data_root is None and owned_native is False:
+        return ()
+    root = REXENV_DATA_ROOT if rexenv_data_root is None else rexenv_data_root
+    if (not isinstance(root, str) or _DATA_ROOT_RE.fullmatch(root) is None
+            or root.rstrip("/") != root or "//" in root
+            or any(part in (".", "..") for part in root.split("/")[1:])
+            or type(owned_native) is not bool):
+        return None
+    return (root, owned_native)
+
+
+def _run_probe(remote: dict, request: dict, *, timeout: int,
+               root_options: tuple = ()) -> dict | None:
+    program = "REQUEST = " + repr(request) + "\n"
+    if root_options:
+        # Bound before the program; it keeps its defaults when this is absent.
+        program += "ROOT_OPTIONS = " + repr(tuple(root_options)) + "\n"
+    program += _PROGRAM
     encoded = base64.b64encode(program.encode()).decode()
     command = "python3 -c " + shlex.quote(
         "import base64;exec(base64.b64decode(" + repr(encoded) + "))")
@@ -235,7 +267,9 @@ def remote_storage_floor_release(remote: dict, target: str, reservation_id: str,
 def remote_storage_floor_admission(remote: dict, target: str, *,
                                    timeout: int = PROBE_TIMEOUT_SECONDS,
                                    minimum_estimate_bytes: int = 0,
-                                   reservation_id: str | None = None) -> dict | None:
+                                   reservation_id: str | None = None,
+                                   rexenv_data_root: str | None = None,
+                                   owned_native: bool = False) -> dict | None:
     """Probe, decide and (when admitted) reserve. None when no floor is set."""
     value = remote.get("storage_floor_gb")
     if value is None or (type(value) is int and value == 0):
@@ -243,6 +277,9 @@ def remote_storage_floor_admission(remote: dict, target: str, *,
     floor = floor_bytes(remote)
     if floor is None or value > MAX_FLOOR_GB:
         return evaluate_storage_floor(None, floor_gb=0)
+    options = data_root_options(rexenv_data_root, owned_native)
+    if options is None:
+        return evaluate_storage_floor(None, floor_gb=floor // GB)
     if type(minimum_estimate_bytes) is not int or minimum_estimate_bytes < 0:
         return evaluate_storage_floor(None, floor_gb=floor // GB)
     if reservation_id is not None and (not isinstance(reservation_id, str)
@@ -256,18 +293,22 @@ def remote_storage_floor_admission(remote: dict, target: str, *,
     if reservation_id is not None:
         request["reservation_id"] = reservation_id
         request["operation_expiry"] = OPERATION_RESERVATION_EXPIRY
-    payload = _run_probe(remote, request, timeout=timeout)
+    payload = (_run_probe(remote, request, timeout=timeout, root_options=options) if options
+               else _run_probe(remote, request, timeout=timeout))
     return evaluate_storage_floor(payload, floor_gb=floor // GB)
 
 
 def remote_storage_floor_inspection(remote: dict, target: str, *, archive_bytes: int | None = None,
-                                    multiplier: int = 3, timeout: int = 60) -> dict:
+                                    multiplier: int = 3, timeout: int = 60,
+                                    rexenv_data_root: str | None = None,
+                                    owned_native: bool = False) -> dict:
     """Advisory admission only. The later push must reserve and recheck."""
     from sandbox.hosting.local_images import MAX_RECEIPT_BYTES
     floor_value = remote.get("storage_floor_gb")
     absent_floor = floor_value is None or (type(floor_value) is int and floor_value == 0)
     floor = 1 if absent_floor else floor_value
-    valid = type(floor) is int and 0 < floor <= MAX_FLOOR_GB
+    options = data_root_options(rexenv_data_root, owned_native)
+    valid = type(floor) is int and 0 < floor <= MAX_FLOOR_GB and options is not None
     valid = valid and (archive_bytes is None or _count(archive_bytes) is not None)
     valid = valid and type(multiplier) is int and multiplier in (2, 3)
     minimum = max(multiplier * (archive_bytes or 0), MAX_RECEIPT_BYTES) if valid else 0
@@ -276,7 +317,10 @@ def remote_storage_floor_inspection(remote: dict, target: str, *, archive_bytes:
     request = {"target": target, "floor_bytes": floor * GB if valid else 0,
                "default_estimate": DEFAULT_ESTIMATE_BYTES, "minimum_estimate": minimum,
                "inspect_only": True}
-    payload = _run_probe(remote, request, timeout=timeout) if valid and not skipped else None
+    payload = None
+    if valid and not skipped:
+        payload = (_run_probe(remote, request, timeout=timeout, root_options=options) if options
+                   else _run_probe(remote, request, timeout=timeout))
     live = _count(payload.get("live_reservations")) if isinstance(payload, dict) else None
     snapshot_at = payload.get("snapshot_at") if isinstance(payload, dict) else None
     try:
@@ -311,12 +355,19 @@ def remote_storage_floor_inspection(remote: dict, target: str, *, archive_bytes:
     return decision
 
 
-def remote_free_space(remote: dict, *, timeout: int = 30) -> dict:
+def remote_free_space(remote: dict, *, timeout: int = 30,
+                      rexenv_data_root: str | None = None,
+                      owned_native: bool = False) -> dict:
     """Measure free space only (no estimate, no reservation) for heal."""
     request = {"target": None, "floor_bytes": None, "default_estimate": 0,
                "window_seconds": RESERVATION_WINDOW_SECONDS, "reservations": None,
                "measure_only": True}
-    payload = _run_probe(remote, request, timeout=timeout)
+    options = data_root_options(rexenv_data_root, owned_native)
+    payload = None
+    if options:
+        payload = _run_probe(remote, request, timeout=timeout, root_options=options)
+    elif options is not None:
+        payload = _run_probe(remote, request, timeout=timeout)
     if not isinstance(payload, dict) or payload.get("status") != "complete":
         return {"status": "unavailable", "free_bytes": None}
     free = _count(payload.get("free_bytes"))
@@ -359,6 +410,26 @@ def storage_estimate(deploy, target, request):
     estimate_source = ("minimum" if minimum_estimate > ordinary_estimate
                        else "history" if history else "default")
     return history, estimate, estimate_source
+
+
+def storage_roots(deploy, home, rexenv_data_root="/var/lib/sandbox-rexenv",
+                  owned_native=False, docker_root="/var/lib/docker"):
+    """Filesystems one admission keeps above the floor (runs on the remote).
+
+    The checkout root always counts and Docker's data root counts when it
+    exists, as before. Without Docker the RexEnv data root counts when it
+    exists. ``owned_native`` always adds it, so a missing data root fails
+    statvfs and the admission refuses instead of measuring too little.
+    """
+    import os
+    from pathlib import Path
+    roots = [str(deploy if deploy.exists() else home if home.exists() else Path.home())]
+    if os.path.isdir(docker_root):
+        roots.append(docker_root)
+    if owned_native or (not os.path.isdir(docker_root) and os.path.isdir(rexenv_data_root)):
+        if rexenv_data_root not in roots:
+            roots.append(rexenv_data_root)
+    return roots
 
 
 def storage_free_bytes(paths):
@@ -446,6 +517,7 @@ def inspect_storage_floor(home, deploy, target, request, roots):
 # Runs on the remote with ``REQUEST`` bound. Prints exactly one JSON line.
 _PROGRAM = (RESERVATION_RELEASE_PROGRAM + "\n" + inspect.getsource(storage_estimate)
             + "\n" + inspect.getsource(storage_free_bytes)
+            + "\n" + inspect.getsource(storage_roots)
             + "\n" + inspect.getsource(inspect_storage_floor)) + r'''
 import fcntl, json, math, os, stat, subprocess, time
 from pathlib import Path
@@ -454,6 +526,11 @@ def emit(payload):
     print(json.dumps(payload, sort_keys=True))
 
 free_bytes = storage_free_bytes
+
+try:
+    ROOT_OPTIONS
+except NameError:
+    ROOT_OPTIONS = ()
 
 def main():
     target = REQUEST.get("target")
@@ -464,10 +541,7 @@ def main():
     if REQUEST.get("release_id") is not None:
         release_storage_reservation(str(home / "runtime" / "storage"), REQUEST["release_id"])
         return emit({"status": "released"})
-    roots = [str(deploy if deploy.exists() else home if home.exists() else Path.home())]
-    for docker_root in ("/var/lib/docker",):
-        if os.path.isdir(docker_root):
-            roots.append(docker_root)
+    roots = storage_roots(deploy, home, *ROOT_OPTIONS)
     if REQUEST.get("inspect_only"):
         return emit(inspect_storage_floor(home, deploy, target, REQUEST, roots))
     free = free_bytes(roots)

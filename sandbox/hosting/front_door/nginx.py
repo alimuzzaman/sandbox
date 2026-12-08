@@ -1201,3 +1201,379 @@ def remove_route_and_certificates(entry: dict, name: str) -> dict:
     cleanup = _ssh(entry, command, timeout=120)
     result["certificates_removed"] = cleanup.returncode == 0
     return result
+
+
+# ---------------------------------------------------------------------------
+# Instance routes (RexEnv slice 4, docs/research/rexenv-runtime.md sections 6, 8)
+# ---------------------------------------------------------------------------
+#
+# Every RexEnv site behind one host shares a single loopback forward
+# (127.0.0.1:28088 into the instance's network namespace), so an upstream port
+# says nothing about which site a route belongs to. Each instance route is
+# therefore one file per instance incarnation, ``sandbox-inst-<incarnation>.conf``,
+# whose header records that incarnation, the instance name, the upstream and
+# the hostnames. Removal and pruning select files by exact incarnation only;
+# the port is never a selector.
+
+REXENV_FORWARD_PORT = 28088
+INSTANCE_ROUTE_PREFIX = "inst-"
+INSTANCE_ROUTE_SCHEMA = "sandbox-instance-route/v1"
+_INCARNATION_RE = re.compile(r"inc_[0-9a-f]{32}")
+_INSTANCE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
+_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_INSTANCE_FILE_RE = re.compile(re.escape(FILE_PREFIX + INSTANCE_ROUTE_PREFIX)
+                               + r"(inc_[0-9a-f]{32})\.conf")
+_HEADER_KEYS = ("Schema", "Incarnation", "Instance", "Upstream", "Hostnames")
+MAX_INSTANCE_HOSTNAMES = 16
+
+
+def validate_incarnation(value: object) -> str:
+    if not isinstance(value, str) or _INCARNATION_RE.fullmatch(value) is None:
+        raise ValueError("instance incarnation must be inc_ followed by 32 hex digits")
+    return value
+
+
+def validate_instance_hostname(value: object) -> str:
+    """One exact, lower-case DNS name; wildcards and IP literals are refused."""
+    if not isinstance(value, str):
+        raise ValueError("instance hostname must be a string")
+    host = value.strip()
+    labels = host.split(".")
+    if (host != host.lower() or len(host) > 253 or len(labels) < 2
+            or not all(_LABEL_RE.fullmatch(label) for label in labels)
+            or labels[-1].isdigit()):
+        raise ValueError(f"invalid instance hostname {value!r}")
+    return host
+
+
+def _upstream_port(value: object) -> int:
+    if type(value) is not int or not 1024 <= value <= 65535:
+        raise ValueError("instance upstream port must be an integer in 1024..65535")
+    return value
+
+
+def instance_route_name(incarnation_id: str) -> str:
+    """The route owner name; ``route_file`` turns it into the conf.d path."""
+    return INSTANCE_ROUTE_PREFIX + validate_incarnation(incarnation_id)
+
+
+def instance_route_file(incarnation_id: str) -> str:
+    return route_file(instance_route_name(incarnation_id))
+
+
+def incarnation_of_file(path: str) -> str | None:
+    """The incarnation a conf.d file name binds, or None for any other file."""
+    if not isinstance(path, str) or not path.startswith(CONF_DIR + "/"):
+        return None
+    match = _INSTANCE_FILE_RE.fullmatch(path[len(CONF_DIR) + 1:])
+    return match.group(1) if match else None
+
+
+def validate_instance_route(*, incarnation_id: object, instance_name: object,
+                            hostnames: object, port: object = REXENV_FORWARD_PORT) -> dict:
+    """Normalize one instance route declaration or raise ValueError."""
+    if not isinstance(instance_name, str) or _INSTANCE_NAME_RE.fullmatch(instance_name) is None:
+        raise ValueError("invalid instance name")
+    if isinstance(hostnames, str) or not isinstance(hostnames, (list, tuple)) or not hostnames:
+        raise ValueError("instance route needs at least one hostname")
+    if len(hostnames) > MAX_INSTANCE_HOSTNAMES:
+        raise ValueError(f"instance route takes at most {MAX_INSTANCE_HOSTNAMES} hostnames")
+    hosts = [validate_instance_hostname(host) for host in hostnames]
+    if len(set(hosts)) != len(hosts):
+        raise ValueError("instance route hostnames must be distinct")
+    return {"incarnation_id": validate_incarnation(incarnation_id),
+            "instance_name": instance_name, "hostnames": hosts,
+            "port": _upstream_port(port)}
+
+
+def _instance_marker(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:24]
+
+
+def render_instance_route(*, incarnation_id: str, instance_name: str, hostnames,
+                          port: int = REXENV_FORWARD_PORT, cert_path: str | None,
+                          key_path: str | None, ipv6: bool = False,
+                          http2_directive: bool = True) -> str:
+    """Render the Sandbox-owned nginx file for one instance incarnation.
+
+    Each hostname gets its own TLS server so the upstream sees that exact name
+    as ``Host``: RexEnv's nginx answers only names added to the site, and an
+    unknown name gets its 421. Without ``cert_path`` only the port-80 server
+    renders (ACME bootstrap before the public certificate exists).
+    """
+    route = validate_instance_route(incarnation_id=incarnation_id, instance_name=instance_name,
+                                    hostnames=hostnames, port=port)
+    if (cert_path is None) != (key_path is None):
+        raise ValueError("cert_path and key_path go together")
+    if cert_path is not None:
+        _q(cert_path)
+        _q(key_path)
+    seed = _render_instance(route, cert_path=cert_path, key_path=key_path, marker="MARKER",
+                            ipv6=ipv6, http2_directive=http2_directive)
+    return _render_instance(route, cert_path=cert_path, key_path=key_path,
+                            marker=_instance_marker(seed), ipv6=ipv6,
+                            http2_directive=http2_directive)
+
+
+def _render_instance(route: dict, *, cert_path, key_path, marker: str, ipv6: bool,
+                     http2_directive: bool) -> str:
+    name = instance_route_name(route["incarnation_id"])
+    p = _var(name)
+    hosts = route["hostnames"]
+    upstream = f"127.0.0.1:{route['port']}"
+    tag = f'add_header X-Robots-Tag "{ROBOTS_TAG}" always;'
+    out = [
+        f"# Managed by Sandbox (front door: nginx). Owner: {name}.",
+        "# Do not edit: re-run the Sandbox command that owns this route.",
+        f"# Sandbox-Instance-Schema: {INSTANCE_ROUTE_SCHEMA}",
+        f"# Sandbox-Instance-Incarnation: {route['incarnation_id']}",
+        f"# Sandbox-Instance-Instance: {route['instance_name']}",
+        f"# Sandbox-Instance-Upstream: {upstream}",
+        f"# Sandbox-Instance-Hostnames: {' '.join(hosts)}",
+        "",
+        f"map $host ${p}_host {{",
+        "    default 0;",
+        *(f"    {_rx(host)} 1;" for host in hosts),
+        "}",
+    ]
+    guard = [f"    if (${p}_host = 0) {{", "        return 444;", "    }"]
+    marker_location = [
+        f"    location = {MARKER_PATH} {{",
+        "        default_type text/plain;",
+        f"        {tag}",
+        f'        return 200 "{marker}\\n";',
+        "    }",
+    ]
+    robots = [
+        "    location = /robots.txt {",
+        '        default_type "text/plain; charset=utf-8";',
+        f"        {tag}",
+        f'        return 200 "{ROBOTS_DENY_BODY}";',
+        "    }",
+    ]
+    if cert_path:
+        out += [f"map $http_upgrade ${p}_connection {{", "    default upgrade;", '    "" "";', "}"]
+        for host in hosts:
+            listen = "    listen 443 ssl;" if http2_directive else "    listen 443 ssl http2;"
+            block = ["", "server {", listen]
+            if ipv6:
+                block.append("    listen [::]:443 ssl;" if http2_directive
+                             else "    listen [::]:443 ssl http2;")
+            if http2_directive:
+                block.append("    http2 on;")
+            block += [
+                f"    server_name {host};",
+                f"    ssl_certificate {cert_path};",
+                f"    ssl_certificate_key {key_path};",
+                f"    {tag}",
+                "    client_max_body_size 0;",
+                "    client_body_timeout 3600s;",
+                "    send_timeout 3600s;",
+                *guard, *marker_location, *robots,
+                "    location / {",
+                f"        {tag}",
+                f"        proxy_pass http://{upstream};",
+                "        proxy_http_version 1.1;",
+                # The exact declared name, never $http_host: RexEnv's nginx routes
+                # by Host, and the guard above already holds $host to this name.
+                f"        proxy_set_header Host {host};",
+                "        proxy_set_header X-Forwarded-Proto https;",
+                "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+                f"        proxy_set_header X-Forwarded-Host {host};",
+                "        proxy_set_header Upgrade $http_upgrade;",
+                f"        proxy_set_header Connection ${p}_connection;",
+                "        proxy_hide_header X-Robots-Tag;",
+                "        proxy_read_timeout 3600s;",
+                "        proxy_send_timeout 3600s;",
+                "        proxy_redirect off;",
+                "    }",
+                "}",
+            ]
+            out += block
+    plain = ["", "server {", "    listen 80;"]
+    if ipv6:
+        plain.append("    listen [::]:80;")
+    plain += [f"    server_name {' '.join(hosts)};", f"    {tag}", *guard, *marker_location,
+              "    location ^~ /.well-known/acme-challenge/ {",
+              f"        root {ACME_ROOT};",
+              "        default_type text/plain;",
+              f"        {tag}",
+              "        try_files $uri =404;",
+              "    }",
+              "    location / {",
+              f"        {tag}",
+              "        return 308 https://$host$request_uri;",
+              "    }", "}"]
+    out += plain
+    return "\n".join(out) + "\n"
+
+
+def parse_instance_route(content: object, *, file: str | None = None) -> dict | None:
+    """The ownership header of one instance route file, or None if it is not one.
+
+    Every field is re-validated; a file whose name binds a different
+    incarnation than its header is not treated as an instance route.
+    """
+    if not isinstance(content, str):
+        return None
+    header: dict = {}
+    for line in content.splitlines()[:16]:
+        match = re.fullmatch(r"# Sandbox-Instance-([A-Za-z]+): (.*)", line)
+        if match and match.group(1) in _HEADER_KEYS and match.group(1) not in header:
+            header[match.group(1)] = match.group(2)
+    if set(header) != set(_HEADER_KEYS) or header["Schema"] != INSTANCE_ROUTE_SCHEMA:
+        return None
+    upstream = re.fullmatch(r"127\.0\.0\.1:([0-9]{4,5})", header["Upstream"])
+    if upstream is None:
+        return None
+    try:
+        route = validate_instance_route(
+            incarnation_id=header["Incarnation"], instance_name=header["Instance"],
+            hostnames=header["Hostnames"].split(" "), port=int(upstream.group(1)))
+    except ValueError:
+        return None
+    path = instance_route_file(route["incarnation_id"])
+    if file is not None and file != path:
+        return None
+    route["file"] = path
+    route["marker"] = route_marker(content)
+    return route
+
+
+def select_instance_routes(routes: Iterable[dict], incarnation_id: str) -> list[dict]:
+    """Routes owned by exactly this incarnation. The upstream port is never a key."""
+    wanted = validate_incarnation(incarnation_id)
+    return [route for route in routes if route.get("incarnation_id") == wanted]
+
+
+def instance_route_hostnames(routes: Iterable[dict], incarnation_id: str) -> list[str]:
+    return sorted({host for route in select_instance_routes(routes, incarnation_id)
+                   for host in route.get("hostnames") or []})
+
+
+def stale_instance_incarnations(routes: Iterable[dict], *, instance_name: str,
+                                current_incarnation: str) -> list[str]:
+    """Older incarnations of one instance that still hold a route.
+
+    The result names incarnations; removal still goes through
+    :func:`remove_instance_route`, one exact incarnation at a time.
+    """
+    current = validate_incarnation(current_incarnation)
+    return sorted({route["incarnation_id"] for route in routes
+                   if route.get("instance_name") == instance_name
+                   and route.get("incarnation_id") != current})
+
+
+_INSTANCE_LIST_PROGRAM = '''import json, os, re, stat, sys
+CONF_DIR = %(conf_dir)r
+PATTERN = re.compile(%(pattern)r)
+rows = []
+names = sorted(os.listdir(CONF_DIR)) if os.path.isdir(CONF_DIR) else []
+for name in names:
+    if not PATTERN.fullmatch(name):
+        continue
+    path = os.path.join(CONF_DIR, name)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        rows.append({"file": path, "readable": False}); continue
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 262144:
+            rows.append({"file": path, "readable": False}); continue
+        text = handle.read(262145).decode("utf-8", "replace")
+    rows.append({"file": path, "readable": True, "content": text})
+print(json.dumps({"ok": True, "routes": rows[:500]}, sort_keys=True))
+'''
+
+
+def list_instance_routes(entry: dict, *, timeout: float = 60) -> dict:
+    """Read every ``sandbox-inst-*.conf`` and parse its ownership header.
+
+    Returns ``{"routes": [...], "unparsed": [files]}``. A file that cannot be
+    read or whose header does not match its name is reported, never selected.
+    """
+    program = _INSTANCE_LIST_PROGRAM % {"conf_dir": CONF_DIR,
+                                        "pattern": _INSTANCE_FILE_RE.pattern}
+    data = _python_program(entry, program, {}, timeout=timeout)
+    rows = data.get("routes")
+    if data.get("ok") is not True or not isinstance(rows, list):
+        raise FrontDoorError("front_door_probe_failed", "instance route listing returned no rows")
+    routes, unparsed = [], []
+    for row in rows:
+        path = row.get("file") if isinstance(row, dict) else None
+        parsed = (parse_instance_route(row.get("content"), file=path)
+                  if isinstance(row, dict) and row.get("readable") is True else None)
+        if parsed is None:
+            unparsed.append(path if isinstance(path, str) else None)
+        else:
+            routes.append(parsed)
+    return {"routes": routes, "unparsed": unparsed}
+
+
+def configure_instance_route(entry: dict, *, incarnation_id: str, instance_name: str,
+                             hostnames, port: int = REXENV_FORWARD_PORT,
+                             log: Callable[[str], None] | None = None) -> dict:
+    """Install (or replace) the route of one instance incarnation.
+
+    Re-exposing the same incarnation under other names rewrites only its own
+    file, so its old names go with it; another incarnation's file, even one
+    proxying to the same port, is never read for selection or changed.
+    """
+    route = validate_instance_route(incarnation_id=incarnation_id, instance_name=instance_name,
+                                    hostnames=hostnames, port=port)
+    name = instance_route_name(route["incarnation_id"])
+    path = route_file(name)
+    current = read_route_strict(entry, name)
+    if current is not None:
+        owner = parse_instance_route(current, file=path)
+        if owner is None or owner["incarnation_id"] != route["incarnation_id"]:
+            raise FrontDoorError("front_door_route_not_owned",
+                                 f"{path} exists but is not this incarnation's route")
+    facts = preflight(entry, declared=route["hostnames"], own_file=path)
+    feature = features(facts)
+    from sandbox.hosting.endpoints.runtime import policy
+    ipv6 = bool(policy(entry).get("origin_ipv6"))
+    render = dict(incarnation_id=route["incarnation_id"], instance_name=route["instance_name"],
+                  hostnames=route["hostnames"], port=route["port"], ipv6=ipv6,
+                  http2_directive=feature["http2_directive"])
+    if all(_record_proxied(host) for host in route["hostnames"]):
+        from sandbox.core import _cloudflare as cloudflare
+        cert_path, key_path, _ = ensure_origin_certificate(
+            entry, name, route["hostnames"], cloudflare.Client())
+    else:
+        if not public_certificate_present(entry, name, route["hostnames"]):
+            apply_route(entry, name, render_instance_route(cert_path=None, key_path=None, **render),
+                        log=log)
+        cert_path, key_path, _ = ensure_public_certificate(entry, name, route["hostnames"])
+    content = render_instance_route(cert_path=cert_path, key_path=key_path, **render)
+    result = apply_route(entry, name, content, log=log)
+    result.update(incarnation_id=route["incarnation_id"], instance_name=route["instance_name"],
+                  hostnames=list(route["hostnames"]), upstream=f"127.0.0.1:{route['port']}")
+    return result
+
+
+def remove_instance_route(entry: dict, incarnation_id: str) -> dict:
+    """Remove the route of exactly one incarnation, then its certificates.
+
+    The file is chosen by incarnation alone and its header must name the same
+    incarnation; a confirmed-absent file is already removed.
+    """
+    name = instance_route_name(incarnation_id)
+    path = route_file(name)
+    current = read_route_strict(entry, name)
+    if current is None:
+        return {"state": "absent", "file": path, "incarnation_id": incarnation_id}
+    owner = parse_instance_route(current, file=path)
+    if owner is None or owner["incarnation_id"] != incarnation_id:
+        raise FrontDoorError("front_door_route_not_owned",
+                             f"{path} is not an instance route for {incarnation_id}; left in place")
+    result = remove_route_and_certificates(entry, name)
+    result["incarnation_id"] = incarnation_id
+    return result
+
+
+def prune_instance_routes(entry: dict, incarnation_ids: Iterable[str]) -> list[dict]:
+    """Remove the routes of the named incarnations, one exact match each."""
+    wanted = sorted({validate_incarnation(item) for item in incarnation_ids})
+    return [remove_instance_route(entry, item) for item in wanted]

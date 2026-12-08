@@ -210,10 +210,32 @@ image with `find` and `chown`; otherwise the refusal stands and the entry must
 be removed or chowned as root on that host.
 
 `workspace status|reset|destroy --remote` select the one record with the label
-that belongs to the project. Unattributed legacy records are listed under
-every project and are not candidates. If more than one attributed record
-remains, the refusal lists `candidates` with status and source; rerun with
-`--workspace-id <id>`.
+that belongs to the project. Live records are searched first (up to 500), and
+destroyed ones only when no live record has the label. Unattributed legacy
+records are listed under every project and are not candidates. A record listed
+twice, as its index row and as the legacy `workspace.json` leaf its own
+`legacy:<namespace>:<label>` alias covers, counts once. If more than one
+workspace remains, the refusal `workspace_identity_ambiguous` names their IDs
+in `error`, `next_step` and `workspace_ids`, and lists `candidates` with status
+and source; rerun with `--workspace-id <id>`. No record with the label is
+`workspace_not_found`.
+
+`workspace status` text output prints the lifecycle state for a workspace that
+is not ready, for example `rev-head: destroyed (ws_...)`, instead of `ok`. The
+JSON record carries the same value in `state`.
+
+`workspace destroy` on a job-reference workspace (one a `job-start` registered)
+removes the workspace directory and marks the record destroyed, but keeps the
+deploy-src checkout the job ran in, because the workspace never owned it. The
+result says `checkout_retained: true`; over `--remote` it also carries
+`checkout_retention` with the reason and the commands that remove it:
+`./sb workspace reap --remote R --dry-run` names the checkout,
+`./sb workspace release <checkout-name> --remote R` marks it done and
+`./sb workspace reap --remote R --confirm` removes it under the reclaim
+safety rules. `job-start --cleanup-policy always` likewise removes only a
+CI-materialized checkout (`kind: ci`, workspace mode `isolated` or
+`ephemeral`); every other job reports `cleanup_state: retained` and its
+checkout goes through the same release and reap.
 ## Job slots and resource floors
 
 The scheduler runs on the host that owns the job registry, so its limits are

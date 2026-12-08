@@ -542,6 +542,9 @@ deletion manifest before each removal so "what happened to X" stays answerable:
 ./sb workspace release <name> --remote scaleway-sandbox    # done with it
 ./sb workspace ttl <name> --ttl 14d --remote scaleway-sandbox
 ./sb workspace reap --remote scaleway-sandbox --dry-run
+# a deploy-src checkout kept by `workspace destroy` (checkout_retained) or by a
+# non-CI job's cleanup (cleanup_state: retained) goes the same way:
+# release <checkout-name>, then reap --confirm
 # keep 30 GiB free for hosted sites: remote test/job submissions that would
 # cross it are refused before any upload (remote_storage_floor, spec 066)
 ./sb remote set-storage-floor scaleway-sandbox --gb 30

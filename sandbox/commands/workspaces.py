@@ -46,7 +46,11 @@ def configure_parser(parser) -> None:
                              "(default reports null sizes with a reason)")
     parser.add_argument("--mode", default="persistent")
     parser.add_argument("--confirm", "--yes", dest="confirm", action="store_true",
-                        help="required before reset or destroy changes a workspace")
+                        help="required before reset or destroy changes a workspace; "
+                             "destroy keeps a deploy-src checkout the workspace only "
+                             "referenced (checkout_retained): remove it with "
+                             "'workspace release <checkout-name>' then "
+                             "'workspace reap --confirm'")
     # Creation is already idempotent; keep the documented spelling as an
     # explicit acknowledgement without creating a second behavior branch.
     parser.add_argument("--ensure", action="store_true",
@@ -297,7 +301,10 @@ def cmd_workspace(_cfg, args) -> None:
         if result.get("next_step"):
             print(f"  next: {result['next_step']}")
     else:
-        print(f"{args.workspace}: {'ok' if result.get('ok') else result.get('code', 'failed')}")
+        from sandbox.workspaces.guidance import lifecycle_lines
+        for line in lifecycle_lines(args.action, args.workspace, result,
+                                    remote_name=args.remote):
+            print(line)
     if result.get("ok") is False:
         raise SystemExit(1)
 

@@ -1631,51 +1631,119 @@ def _remote_workspace_control(resolved_target, action, request=None):
         }}
 
     if workspace_id is None:
-        listing = transport.list(
-            resolved_target.remote_name, project_identity=identity)
-        matches = [item for item in listing.get("workspaces", ())
-                   if isinstance(item, dict)
-                   and item.get("label") == resolved_target.workspace_label]
-        # The controller lists unattributed legacy records under every
-        # project so an incomplete index stays visible. They are not
-        # candidates for this project's lifecycle control: when exactly one
-        # attributed record carries the label, it is the workspace.
-        attributed = [item for item in matches
-                      if item.get("status") not in _UNATTRIBUTED_WORKSPACE_STATUSES]
-        if len(matches) != 1 and len(attributed) == 1:
-            matches = attributed
-        if len(matches) != 1 or not matches[0].get("workspace_id"):
-            if listing.get("ok") is False:
-                return listing
-            workspace_ids = sorted({
-                item["workspace_id"] for item in matches
-                if isinstance(item.get("workspace_id"), str)
-            })
-            candidates = [
-                {key: item.get(key) for key in ("workspace_id", "status", "source",
-                                                "lifecycle", "created_at")}
-                for item in sorted(matches, key=lambda entry: str(entry.get("workspace_id")))
-                if isinstance(item.get("workspace_id"), str)
-            ]
-            return {"ok": False, "code": "workspace_identity_ambiguous",
-                    "error": ("workspace ID is required for remote lifecycle control: "
-                              f"{len(workspace_ids)} records carry label "
-                              f"'{resolved_target.workspace_label}' and "
-                              f"{len(attributed)} of them belong to this project"),
-                    "workspace_ids": workspace_ids, "candidates": candidates,
-                    "next_step": ("rerun with --workspace-id <id>; records with status "
-                                  "'unresolved' are legacy entries not attributed to "
-                                  "this project")}
-        workspace_id = matches[0]["workspace_id"]
+        workspace_id, refusal = _resolve_remote_workspace_label(
+            transport, resolved_target.remote_name, identity,
+            resolved_target.workspace_label)
+        if refusal is not None:
+            return refusal
     if action == "status":
         return transport.status(
             resolved_target.remote_name, workspace_id,
             project_identity=identity)
     if action in {"reset", "destroy"}:
-        return getattr(transport, action)(
+        result = getattr(transport, action)(
             resolved_target.remote_name, workspace_id, confirm=confirm,
             project_identity=identity)
+        if isinstance(result, dict) and result.get("checkout_retained") is True:
+            from sandbox.workspaces.guidance import checkout_retention
+            result = {**result, "checkout_retention": checkout_retention(
+                resolved_target.remote_name)}
+        return result
     raise RuntimeError(f"unsupported remote workspace action {action!r}")
+
+
+# Label resolution lists up to this many records. The listing is sorted by
+# label and keeps destroyed records, so the remote's default page of 50 could
+# end before the requested label and report a workspace as missing.
+_LABEL_RESOLUTION_LIMIT = 500
+
+
+def _label_candidates(listing: dict, label: str) -> list[dict]:
+    """The workspaces carrying ``label``, each counted once.
+
+    The same workspace may be listed twice: as its index record and as the
+    legacy ``workspace.json`` leaf that record already owns through its
+    ``legacy:<namespace>:<label>`` alias. Neither copy is a second workspace.
+    """
+    unique: dict[Any, dict] = {}
+    for index, item in enumerate(listing.get("workspaces") or ()):
+        if not isinstance(item, dict) or item.get("label") != label:
+            continue
+        key = item.get("workspace_id")
+        key = key if isinstance(key, str) and key else ("", index)
+        current = unique.get(key)
+        if current is None or (
+                current.get("status") in _UNATTRIBUTED_WORKSPACE_STATUSES and
+                item.get("status") not in _UNATTRIBUTED_WORKSPACE_STATUSES):
+            unique[key] = item
+    candidates = list(unique.values())
+    alias_owner = {}
+    for item in candidates:
+        aliases = item.get("aliases")
+        for alias in aliases if isinstance(aliases, (list, tuple)) else ():
+            if isinstance(alias, str):
+                alias_owner[alias] = item.get("workspace_id")
+    return [item for item in candidates
+            if alias_owner.get(f"legacy:{item.get('namespace')}:{label}",
+                               item.get("workspace_id")) == item.get("workspace_id")]
+
+
+def _resolve_remote_workspace_label(transport, remote_name, identity, label):
+    """Return ``(workspace_id, None)`` or ``(None, refusal)`` for one label.
+
+    Live records are searched first; destroyed ones only when no live record
+    carries the label, so status can still report a destroyed workspace.
+    """
+    listing: dict = {}
+    matches: list[dict] = []
+    for active_only in (True, False):
+        listing = transport.list(
+            remote_name, project_identity=identity,
+            limit=_LABEL_RESOLUTION_LIMIT, active_only=active_only)
+        matches = _label_candidates(listing, label)
+        if matches:
+            break
+    # The controller lists unattributed legacy records under every project so
+    # an incomplete index stays visible. They are not candidates for this
+    # project's lifecycle control: when exactly one attributed record carries
+    # the label, it is the workspace.
+    attributed = [item for item in matches
+                  if item.get("status") not in _UNATTRIBUTED_WORKSPACE_STATUSES]
+    if len(matches) != 1 and len(attributed) == 1:
+        matches = attributed
+    if len(matches) == 1 and matches[0].get("workspace_id"):
+        return matches[0]["workspace_id"], None
+    if listing.get("ok") is False:
+        return None, listing
+    list_command = f"./sb workspace list --remote {remote_name} --json"
+    if not matches:
+        searched = len(listing.get("workspaces") or ())
+        scope = (f" among the first {searched} records listed"
+                 if searched >= _LABEL_RESOLUTION_LIMIT else "")
+        return None, {"ok": False, "code": "workspace_not_found", "label": label,
+                      "error": f"no workspace carries label '{label}' for this project{scope}",
+                      "next_step": (f"{list_command} shows this project's workspaces; "
+                                    "pass --workspace-id <id> to select one")}
+    workspace_ids = sorted({
+        item["workspace_id"] for item in matches
+        if isinstance(item.get("workspace_id"), str)
+    })
+    candidates = [
+        {key: item.get(key) for key in ("workspace_id", "status", "source",
+                                        "lifecycle", "namespace", "created_at")}
+        for item in sorted(matches, key=lambda entry: str(entry.get("workspace_id")))
+        if isinstance(item.get("workspace_id"), str)
+    ]
+    return None, {"ok": False, "code": "workspace_identity_ambiguous",
+                  "error": ("workspace ID is required for remote lifecycle control: "
+                            f"{len(workspace_ids)} workspaces carry label '{label}' "
+                            f"and {len(attributed)} of them belong to this project: "
+                            + ", ".join(workspace_ids)),
+                  "workspace_ids": workspace_ids, "candidates": candidates,
+                  "next_step": ("rerun with --workspace-id <id> (one of "
+                                + ", ".join(workspace_ids)
+                                + "); records with status 'unresolved' are legacy "
+                                "entries not attributed to this project")}
 
 
 def _remote_workspace_service_status(resolved_target):

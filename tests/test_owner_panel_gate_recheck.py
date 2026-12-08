@@ -467,5 +467,116 @@ class EffectDeadlineTests(unittest.TestCase):
         self.assertNotIn(b"landed", done.stdout)
 
 
+class WordpressAdminSettlementTests(SettleTests):
+    """Feedback ee9aed3e: ceased/expired wordpress-admin rows must settle and release leases."""
+
+    def setUp(self):
+        super().setUp()
+        resolved = str(gate.Path(self.owner.sandbox_home).resolve())
+        self.owner = SimpleNamespace(sandbox_home=resolved, home=resolved, uid=1000)
+        self.current_owner = self.owner
+
+    def _admin_row(self, row_id, parent, *, expires_at, exited_at=None):
+        return {
+            "id": row_id,
+            "remote": self.request.remote,
+            "stack": self.request.stack,
+            "phase": "cleanup_pending",
+            "grants": [],
+            "kind": "wordpress-admin",
+            "bindings": [share._binding(parent)],
+            "expires_at": expires_at,
+            "operation": {
+                "id": "o-" + "1" * 32,
+                "verb": "wp_admin",
+                "pid": 4242,
+                "state": "unknown",
+                "grant_id": "l-" + "2" * 32,
+                "boot_id": BOOT,
+                "start": "111",
+                "start_source": "proc",
+                **({"exited_at": exited_at} if exited_at is not None else {}),
+            },
+        }
+
+    def _seed_store_and_lease(self, row):
+        from sandbox.hosting import owner_share_store, target_lease
+        with owner_share_store.Store(self.owner.sandbox_home) as store:
+            store.save(row)
+        lease = gate.Path(target_lease.lease_path(self.owner.sandbox_home, PROJECT, ENV))
+        lease.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        owner_id = row["id"].removeprefix("a-")
+        lease.write_text(f"{'f' * 32} {owner_id} {int(self.clock[0])}\n", encoding="utf-8")
+        lease.chmod(0o600)
+        return owner_share_store.Store, lease
+
+    def _sign_in(self):
+        with patch.object(share.login, "is_private", return_value=False), \
+                patch.object(share.login, "enabled_until_epoch", return_value=4_000_000_000), \
+                patch("sandbox.core._hosting.autologin_url", return_value="redacted"):
+            return share.wordpress_admin(self.request)
+
+    def test_wordpress_admin_settles_same_binding_pending_row_and_releases_lease(self):
+        parent = gate.bind(self.request, gate_verbs=False)
+        row_id = "a-" + "a" * 32
+        row = self._admin_row(
+            row_id, parent, expires_at=int(self.clock[0]) + 600,
+            exited_at=self.clock[0] - gate.EFFECT_DRAIN_SECONDS,
+        )
+        store_cls, lease = self._seed_store_and_lease(row)
+        with patch.object(gate, "time", SimpleNamespace(time=lambda: self.clock[0])), \
+                patch.object(share.time, "time", side_effect=lambda: self.clock[0]):
+            result = self._sign_in()
+        self.assertTrue(result["ok"])
+        self.assertFalse(lease.exists())
+        with store_cls(self.owner.sandbox_home) as store:
+            rows = {item["id"]: item for item in store.rows(self.request.remote, self.request.stack)}
+        self.assertEqual(rows[row_id]["phase"], "admin-unreported")
+
+    def test_wordpress_admin_settles_expired_row_after_stack_reapply(self):
+        parent = gate.bind(self.request, gate_verbs=False)
+        row_id = "a-" + "b" * 32
+        row = self._admin_row(
+            row_id, parent, expires_at=int(self.clock[0]) - 10,
+            exited_at=self.clock[0] - gate.EFFECT_DRAIN_SECONDS,
+        )
+        store_cls, lease = self._seed_store_and_lease(row)
+        # Reapply changes container identities while keeping project/environment.
+        self.docker.containers[WP_ID[:12]][0] = WP_ID[:12] + "e" * 52
+        self.summary["last_apply"] = {"status": "succeeded", "at": 2}
+        with patch.object(gate, "time", SimpleNamespace(time=lambda: self.clock[0])), \
+                patch.object(share.time, "time", side_effect=lambda: self.clock[0]):
+            result = self._sign_in()
+        self.assertTrue(result["ok"])
+        self.assertFalse(lease.exists())
+        with store_cls(self.owner.sandbox_home) as store:
+            ids = {item["id"] for item in store.rows(self.request.remote, self.request.stack)}
+        self.assertNotIn(row_id, ids)
+
+    def test_wordpress_admin_still_refuses_live_undrained_unexpired_or_grant_rows(self):
+        parent = gate.bind(self.request, gate_verbs=False)
+        cases = (
+            ("live_process", lambda r: None, False, False),
+            ("undrained", lambda r: r["operation"].update({"exited_at": self.clock[0] - 5}), True, False),
+            ("reapplied_unexpired", lambda r: r["operation"].update({"exited_at": self.clock[0] - gate.EFFECT_DRAIN_SECONDS}), True, True),
+            ("has_grants", lambda r: r.update({"grants": [{"id": "l-" + "c" * 12, "status": "minting", "expires_at": int(self.clock[0]) + 60, "target": "t"}]}), True, False),
+        )
+        for name, mutate, absent, reapply in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                parent = gate.bind(self.request, gate_verbs=False)
+                row = self._admin_row("a-" + "d" * 32, parent, expires_at=int(self.clock[0]) + 600)
+                mutate(row)
+                self._seed_store_and_lease(row)
+                if reapply:
+                    self.docker.containers[WP_ID[:12]][0] = WP_ID[:12] + "e" * 52
+                with patch.object(gate._process, "process_absence_proven", return_value=absent), \
+                        patch.object(gate, "time", SimpleNamespace(time=lambda: self.clock[0])), \
+                        patch.object(share.time, "time", side_effect=lambda: self.clock[0]):
+                    with self.assertRaises(ShareRefusal) as raised:
+                        self._sign_in()
+                self.assertEqual(raised.exception.code, "owner_share_effect_unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

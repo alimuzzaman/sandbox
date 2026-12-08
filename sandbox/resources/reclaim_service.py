@@ -524,8 +524,10 @@ class ReclaimService:
 
     def _selection(self, tier: str, *, budget_seconds: float,
                    directory_cache: str | None, exclude_kinds=(),
-                   exclude_names=(), keep_set=None, only_locators=None,
-                   block_hook=None) -> tuple:
+                   exclude_names=(), include_names=(), keep_set=None,
+                   only_locators=None, block_hook=None,
+                   selection_stats: dict | None = None) -> tuple:
+        includes = tuple(item for item in (include_names or ()) if isinstance(item, str) and item)
         block, capacity = self._evidence(
             budget_seconds=budget_seconds, directory_cache=directory_cache,
         )
@@ -537,6 +539,7 @@ class ReclaimService:
         now = self.monotonic()
         selection = policy.tier_candidates(
             block, tier, now=now, hosted_sites=block.get("hosted_sites") or (),
+            allow_unmeasured_names=includes,
             **({"keep_set": keep_set} if keep_set is not None else {}),
         )
         if only_locators is not None:
@@ -600,13 +603,72 @@ class ReclaimService:
                 ),
                 skipped=selection.skipped + dropped,
             )
+        if includes:
+            def name_included(name: str) -> bool:
+                return any(fnmatch.fnmatchcase(name, pattern) for pattern in includes)
+
+            included_workspaces = {
+                str(item.display_name or "") for item in selection.candidates
+                if item.kind == "worktree" and name_included(str(item.display_name or ""))
+            }
+            included_all_worktrees = included_workspaces | {
+                str(row.get("display_name") or "") for row in selection.skipped
+                if row.get("kind") == "worktree" and name_included(str(row.get("display_name") or ""))
+            }
+
+            def candidate_included(item) -> bool:
+                if item.kind == "worktree":
+                    return name_included(str(item.display_name or ""))
+                if item.kind == "volume" and included_workspaces:
+                    match = policy.WORKSPACE_VOLUME_PATTERN.fullmatch(str(item.locator or ""))
+                    if match is not None and policy._workspace_matches(
+                            match.group("workspace"), included_workspaces):
+                        return True
+                return False
+
+            def skipped_included(row) -> bool:
+                if row.get("kind") == "worktree":
+                    return name_included(str(row.get("display_name") or ""))
+                if row.get("kind") == "volume":
+                    match = policy.WORKSPACE_VOLUME_PATTERN.fullmatch(str(row.get("locator") or ""))
+                    if match is not None:
+                        workspace = match.group("workspace")
+                        if included_all_worktrees:
+                            return bool(policy._workspace_matches(workspace, included_all_worktrees))
+                        return name_included(workspace)
+                return False
+
+            omitted = (
+                sum(1 for item in selection.candidates if not candidate_included(item))
+                + sum(1 for row in selection.skipped if not skipped_included(row))
+            )
+            kept_candidates = tuple(
+                _replace(item, seq=index + 1)
+                for index, item in enumerate(
+                    item for item in selection.candidates if candidate_included(item)
+                )
+            )
+            kept_skipped = tuple(row for row in selection.skipped if skipped_included(row))
+            totals = {name: 0 for name in policy.TIERS}
+            for item in kept_candidates:
+                for name in policy.TIERS[policy.tier_rank(item.tier):]:
+                    totals[name] += item.bytes
+            selection = _replace(
+                selection,
+                candidates=kept_candidates,
+                skipped=kept_skipped,
+                totals=totals,
+            )
+            if selection_stats is not None:
+                selection_stats["selected_checkouts"] = list(includes)
+                selection_stats["other_entries_omitted"] = omitted
         return selection, block, capacity
 
     def plan(self, tier: str, *, budget_seconds: float = 60,
              directory_cache: str | None = None, exclude_kinds=(),
-             exclude_names=(), keep_set=None, only_locators=None,
-             block_hook=None, execution_purpose: str | None = None,
-             persist=None) -> dict:
+             exclude_names=(), include_names=(), keep_set=None,
+             only_locators=None, block_hook=None,
+             execution_purpose: str | None = None, persist=None) -> dict:
         """Plan one tier.
 
         ``execution_purpose`` (spec 090) marks a plan that only its own path
@@ -625,12 +687,14 @@ class ReclaimService:
         except policy.ReclaimPolicyError as exc:
             return result(False, "plan", status="failed",
                           error=ResourceError(str(exc), exc.code))
+        selection_stats: dict = {}
         try:
             selection, block, _capacity = self._selection(
                 tier, budget_seconds=budget_seconds,
                 directory_cache=directory_cache, exclude_kinds=exclude_kinds,
-                exclude_names=exclude_names, keep_set=keep_set,
-                only_locators=only_locators, block_hook=block_hook,
+                exclude_names=exclude_names, include_names=include_names,
+                keep_set=keep_set, only_locators=only_locators,
+                block_hook=block_hook, selection_stats=selection_stats,
             )
             target = self.target()
             evidence = {
@@ -648,6 +712,7 @@ class ReclaimService:
                     "workspace_ids": dict(block.get("workspace_ids") or {}),
                     "tier": tier,
                     **evidence,
+                    **(selection_stats if selection_stats else {}),
                     **({"execution_purpose": execution_purpose}
                        if execution_purpose is not None else {}),
                 },
@@ -671,6 +736,7 @@ class ReclaimService:
                 "expires_at": stored.to_dict(public=True)["expires_at"],
                 "candidates": [item.to_dict() for item in selection.candidates],
                 "skipped": list(selection.skipped),
+                **(selection_stats if selection_stats else {}),
                 "estimated_reclaimable_bytes": selection.estimated_bytes,
                 "tier_totals": dict(selection.totals),
                 "inventory_status": block.get("status"),
@@ -734,7 +800,7 @@ class ReclaimService:
                 confirm: bool = False, trigger: str = "manual",
                 budget_seconds: float = 900,
                 directory_cache: str | None = None,
-                exclude_kinds=(), exclude_names=(),
+                exclude_kinds=(), exclude_names=(), include_names=(),
                 run_id: str | None = None, revalidate=None,
                 execution_purpose: str | None = None,
                 candidate_extra=None) -> dict:
@@ -783,7 +849,7 @@ class ReclaimService:
                 planned = self.plan(
                     tier, budget_seconds=min(budget_seconds, 120),
                     directory_cache=directory_cache, exclude_kinds=exclude_kinds,
-                    exclude_names=exclude_names,
+                    exclude_names=exclude_names, include_names=include_names,
                 )
                 if not planned.get("ok"):
                     return {**planned, "action": "cleanup", "status": "refused"}
@@ -1031,6 +1097,11 @@ class ReclaimService:
         if revalidate is not None:
             payload["revalidated_skips"] = len(prechecked)
             payload["evidence_lost"] = evidence_lost
+        if (stored.metadata or {}).get("selected_checkouts"):
+            payload["selected_checkouts"] = list(stored.metadata["selected_checkouts"])
+            payload["other_entries_omitted"] = int(stored.metadata.get("other_entries_omitted") or 0)
+            if stored.exclusions:
+                payload["skipped"] = list(stored.exclusions)
         return result(
             not indeterminate, "cleanup", status=run_status,
             target=stored.target, data=payload,
@@ -1093,7 +1164,7 @@ class ReclaimService:
     def reap(self, *, dry_run: bool = True, ttl: str | None = None,
              confirm: bool = False, budget_seconds: float = 900,
              directory_cache: str | None = None, tier: str = "all",
-             exclude_names=(), trigger: str = "reap") -> dict:
+             exclude_names=(), include_names=(), trigger: str = "reap") -> dict:
         """Reclaim expired, not-in-use workspaces and one-shot base targets.
 
         ``trigger`` names the caller in the deletion manifest; the scheduled
@@ -1108,7 +1179,8 @@ class ReclaimService:
         if dry_run:
             planned = self.plan(tier, budget_seconds=min(budget_seconds, 120),
                                 directory_cache=directory_cache,
-                                exclude_kinds=("runtime",), exclude_names=exclude_names)
+                                exclude_kinds=("runtime",), exclude_names=exclude_names,
+                                include_names=include_names)
             if planned.get("ok"):
                 planned["action"] = "reap"
                 planned["data"]["dry_run"] = True
@@ -1122,7 +1194,8 @@ class ReclaimService:
         outcome = self.cleanup(tier=tier, confirm=True, trigger=trigger,
                                budget_seconds=budget_seconds,
                                directory_cache=directory_cache,
-                               exclude_kinds=("runtime",), exclude_names=exclude_names)
+                               exclude_kinds=("runtime",), exclude_names=exclude_names,
+                               include_names=include_names)
         outcome["action"] = "reap"
         return outcome
 

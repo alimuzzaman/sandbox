@@ -131,9 +131,9 @@ class RemoteLabelResolutionTests(unittest.TestCase):
         retention = result["checkout_retention"]
         self.assertEqual(retention["reason"], "checkout_not_owned_by_workspace")
         self.assertEqual(retention["commands"], [
-            "./sb workspace reap --remote vps --dry-run",
+            "./sb workspace reap --checkout <checkout-name> --remote vps --dry-run",
             "./sb workspace release <checkout-name> --remote vps",
-            "./sb workspace reap --remote vps --confirm",
+            "./sb workspace reap --checkout <checkout-name> --remote vps --confirm",
         ])
 
 
@@ -195,7 +195,7 @@ class CheckoutRetentionTextTests(unittest.TestCase):
         self.assertIn("checkout retained", lines[1])
         self.assertIn("./sb workspace release <checkout-name> --remote xspeed-dev",
                       "\n".join(lines))
-        self.assertIn("./sb workspace reap --remote xspeed-dev --confirm",
+        self.assertIn("./sb workspace reap --checkout <checkout-name> --remote xspeed-dev --confirm",
                       "\n".join(lines))
 
     def test_ambiguity_text_lists_workspace_ids(self):

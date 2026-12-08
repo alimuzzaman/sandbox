@@ -158,6 +158,27 @@ class SecretParserTests(unittest.TestCase):
             replace_assignment(document, "TOKEN", "replacement")
         self.assertEqual(raised.exception.code, "missing_key")
 
+    def test_parse_errors_carry_value_free_line_and_key_metadata(self):
+        cases = (
+            (b"OK=one\n# comment\nBAD_KEY=$OTHER\n", "expansion_not_allowed", 3, "BAD_KEY"),
+            (b"OK=one\nUNCLOSED='abc\n", "invalid_quoting", 2, "UNCLOSED"),
+            (b"OK=one\nsource .env.local\n", "unsupported_syntax", 2, None),
+            (b"FIRST=1\nFIRST=2\n", "duplicate_key", 2, "FIRST"),
+            ((b"A=1\n" + (b"B" * 129) + b"=2\n"), "invalid_key", 2, None),
+            (b"A=1\nB=2\n# bad\x1b[31m\n", "control_character", 3, None),
+            (b"A=1\nBAD=\xff\n", "invalid_encoding", 2, None),
+        )
+        for content, code, expected_line, expected_key in cases:
+            with self.subTest(code=code):
+                with self.assertRaises(SecretParseError) as raised:
+                    parse_document(content)
+                exc = raised.exception
+                self.assertEqual(exc.code, code)
+                self.assertEqual(str(exc), code)
+                self.assertEqual(exc.line, expected_line)
+                self.assertEqual(exc.key, expected_key)
+                self.assertIsNone(exc.__context__)
+
 
 if __name__ == "__main__":
     unittest.main()

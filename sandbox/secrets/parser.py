@@ -32,8 +32,24 @@ _ASSIGNMENT = re.compile(
 class SecretParseError(ValueError):
     """A parse refusal containing only a stable, non-secret reason code."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        line: int | None = None,
+        key: str | None = None,
+    ) -> None:
         self.code = code
+        self.line = (
+            line
+            if isinstance(line, int) and not isinstance(line, bool) and line > 0
+            else None
+        )
+        self.key = (
+            key
+            if isinstance(key, str) and len(key) <= MAX_KEY_LENGTH and _KEY.fullmatch(key)
+            else None
+        )
         super().__init__(code)
 
 
@@ -96,27 +112,51 @@ class ParsedDocument:
         )
 
 
-def _refuse(code: str) -> None:
-    raise SecretParseError(code)
+def _refuse(code: str, *, line: int | None = None, key: str | None = None) -> None:
+    raise SecretParseError(code, line=line, key=key)
 
 
-def _validate_key(key: str) -> None:
+def format_parse_refusal(exc: Exception, base: str) -> str:
+    """Format a value-free refusal carrying closed reason code, line, and validated key."""
+    parts: list[str] = []
+    reason = getattr(exc, "code", None)
+    if isinstance(reason, str) and reason and _KEY.fullmatch(reason):
+        parts.append(reason)
+    line = getattr(exc, "line", None)
+    if isinstance(line, int) and not isinstance(line, bool) and line > 0:
+        parts.append(f"line {line}")
+    key = getattr(exc, "key", None)
+    if isinstance(key, str) and len(key) <= MAX_KEY_LENGTH and _KEY.fullmatch(key):
+        parts.append(f"key {key}")
+    return f"{base} ({', '.join(parts)})" if parts else base
+
+
+def _validate_key(key: str, *, line: int | None = None) -> None:
     if len(key) > MAX_KEY_LENGTH:
-        _refuse("invalid_key")
+        _refuse("invalid_key", line=line)
     if not _KEY.fullmatch(key):
-        _refuse("invalid_key")
+        _refuse("invalid_key", line=line)
 
 
-def _validate_controls(text: str, *, line_structure: bool) -> None:
+def _validate_controls(
+    text: str,
+    *,
+    line_structure: bool,
+    line: int | None = None,
+    key: str | None = None,
+) -> None:
+    current_line = 1 if line_structure else line
     for character in text:
         if line_structure and character in "\n\r\t":
+            if character == "\n" and current_line is not None:
+                current_line += 1
             continue
         category = unicodedata.category(character)
         if category in {"Cc", "Cf"}:
-            _refuse("control_character")
+            _refuse("control_character", line=current_line, key=key)
 
 
-def _utf8_size(text: str) -> int:
+def _utf8_size(text: str, *, line: int | None = None, key: str | None = None) -> int:
     encoded: bytes | None
     try:
         encoded = text.encode("utf-8", errors="strict")
@@ -124,11 +164,16 @@ def _utf8_size(text: str) -> int:
         # Do not retain an exception whose object field contains candidate data.
         encoded = None
     if encoded is None:
-        _refuse("invalid_encoding")
+        _refuse("invalid_encoding", line=line, key=key)
     return len(encoded)
 
 
-def _decode_literal(encoded: str) -> str:
+def _decode_literal(
+    encoded: str,
+    *,
+    line: int | None = None,
+    key: str | None = None,
+) -> str:
     """Decode one shell-shaped word while refusing every active expansion."""
     encoded = encoded.strip(" \t")
     if not encoded:
@@ -156,12 +201,12 @@ def _decode_literal(encoded: str) -> str:
             if character == "\\":
                 index += 1
                 if index >= len(encoded):
-                    _refuse("invalid_quoting")
+                    _refuse("invalid_quoting", line=line, key=key)
                 output.append(encoded[index])
                 index += 1
                 continue
             if character in {"$", "`"}:
-                _refuse("expansion_not_allowed")
+                _refuse("expansion_not_allowed", line=line, key=key)
             output.append(character)
             index += 1
             continue
@@ -177,31 +222,31 @@ def _decode_literal(encoded: str) -> str:
         if character == "\\":
             index += 1
             if index >= len(encoded):
-                _refuse("invalid_quoting")
+                _refuse("invalid_quoting", line=line, key=key)
             output.append(encoded[index])
             index += 1
             continue
         if character in {"$", "`"}:
-            _refuse("expansion_not_allowed")
+            _refuse("expansion_not_allowed", line=line, key=key)
         if character == "~" and not output:
-            _refuse("expansion_not_allowed")
+            _refuse("expansion_not_allowed", line=line, key=key)
         if character in "<>" and index + 1 < len(encoded) and encoded[index + 1] == "(":
-            _refuse("expansion_not_allowed")
+            _refuse("expansion_not_allowed", line=line, key=key)
         if character.isspace():
-            _refuse("unsupported_syntax")
+            _refuse("unsupported_syntax", line=line, key=key)
         output.append(character)
         index += 1
 
     if state != "plain":
-        _refuse("invalid_quoting")
+        _refuse("invalid_quoting", line=line, key=key)
     value = "".join(output)
-    _validate_controls(value, line_structure=False)
+    _validate_controls(value, line_structure=False, line=line, key=key)
     return value
 
 
 def _split_raw_lines(content: bytes) -> list[tuple[bytes, bytes, bytes]]:
     lines: list[tuple[bytes, bytes, bytes]] = []
-    for raw in content.splitlines(keepends=True):
+    for line_no, raw in enumerate(content.splitlines(keepends=True), start=1):
         if raw.endswith(b"\r\n"):
             body, ending = raw[:-2], b"\r\n"
         elif raw.endswith(b"\n"):
@@ -209,7 +254,7 @@ def _split_raw_lines(content: bytes) -> list[tuple[bytes, bytes, bytes]]:
         else:
             body, ending = raw, b""
         if b"\r" in body:
-            _refuse("control_character")
+            _refuse("control_character", line=line_no)
         lines.append((raw, body, ending))
     return lines
 
@@ -227,21 +272,23 @@ def parse_document(
     if len(content) > max_bytes:
         _refuse("source_too_large")
     decoded: str | None
+    invalid_line: int | None = None
     try:
         decoded = content.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as err:
         # Raise outside the handler so the retained exception context cannot
         # carry a representation of the secret-bearing byte buffer.
+        invalid_line = content[:err.start].count(b"\n") + 1
         decoded = None
     if decoded is None:
-        _refuse("invalid_encoding")
+        _refuse("invalid_encoding", line=invalid_line)
     _validate_controls(decoded, line_structure=True)
 
     records: list[Record] = []
     entries: dict[str, AssignmentRecord] = {}
     endings: set[bytes] = set()
 
-    for raw, body, ending in _split_raw_lines(content):
+    for line_no, (raw, body, ending) in enumerate(_split_raw_lines(content), start=1):
         if ending:
             endings.add(ending)
         text = body.decode("utf-8")
@@ -255,17 +302,17 @@ def parse_document(
 
         match = _ASSIGNMENT.fullmatch(text)
         if not match:
-            _refuse("unsupported_syntax")
+            _refuse("unsupported_syntax", line=line_no)
         key = match.group("key")
-        _validate_key(key)
+        _validate_key(key, line=line_no)
         if key in entries:
-            _refuse("duplicate_key")
+            _refuse("duplicate_key", line=line_no, key=key)
         if len(entries) >= max_entries:
-            _refuse("too_many_entries")
+            _refuse("too_many_entries", line=line_no, key=key)
 
-        value = _decode_literal(match.group("encoded"))
-        if _utf8_size(value) > max_value_bytes:
-            _refuse("value_too_large")
+        value = _decode_literal(match.group("encoded"), line=line_no, key=key)
+        if _utf8_size(value, line=line_no, key=key) > max_value_bytes:
+            _refuse("value_too_large", line=line_no, key=key)
         record = AssignmentRecord(
             raw=raw,
             text=text,
@@ -353,6 +400,7 @@ __all__ = [
     "MAX_KEY_LENGTH",
     "ParsedDocument",
     "SecretParseError",
+    "format_parse_refusal",
     "parse_document",
     "render_assignment",
     "replace_assignment",

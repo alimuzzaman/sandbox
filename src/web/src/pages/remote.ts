@@ -50,7 +50,7 @@ export function remoteView(name: string, data?: RemoteInventory, selectedInstanc
   const apps = (data.process_view?.apps || []) as ResourceRow[];
   const processes = (data.process_view?.processes || []) as ResourceRow[];
   const containers = (data.containers?.rows || []) as ResourceRow[];
-  const refresh = JSON.stringify(name);
+  const refresh = esc(JSON.stringify(name));
   const busy = !!store.remoteBusy[name];
   const selectedUsage = selectedInstance ? perInstance.find(row => row.name === selectedInstance) : undefined;
   const selectedMeta = selectedInstance ? instances.rows.find(row => row.name === selectedInstance) : undefined;

@@ -21,7 +21,7 @@ class WebPollerTests(unittest.TestCase):
             [node, "--test", "src/web/tests/poller.test.ts", "src/web/tests/hostlabels.test.ts",
              "src/web/tests/sharelabels.test.ts", "src/web/tests/stack-route.test.ts",
              "src/web/tests/stackfacts.test.ts", "src/web/tests/morph.test.ts",
-             "src/web/tests/stack-signin.test.ts"],
+             "src/web/tests/stack-signin.test.ts", "src/web/tests/remote-view.test.ts"],
             cwd=ROOT, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-1000:])
@@ -64,6 +64,12 @@ class WebPollerTests(unittest.TestCase):
                      "Ready to clean up", "Page not found", "Loading agent usage"):
             self.assertIn(text, bundle)
         self.assertNotIn("This server · resources", bundle)
+
+    def test_vendored_bundle_escapes_remote_refresh_and_cleanup_onclick(self):
+        bundle = (ROOT / "config" / "sandbox-web.js").read_text(encoding="utf-8")
+        self.assertRegex(bundle, r'sb\.openCleanup\(\$\{[A-Za-z0-9_$]+\}\)')
+        self.assertRegex(bundle, r'sb\.refreshRemote\(\$\{[A-Za-z0-9_$]+\},true\)')
+        self.assertNotIn('JSON.stringify(name)', (ROOT / "src" / "web" / "src" / "pages" / "remote.ts").read_text(encoding="utf-8").replace('esc(JSON.stringify(name))', ''))
 
 
 if __name__ == "__main__":

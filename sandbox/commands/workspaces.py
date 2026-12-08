@@ -50,7 +50,7 @@ def configure_parser(parser) -> None:
                              "destroy keeps a deploy-src checkout the workspace only "
                              "referenced (checkout_retained): remove it with "
                              "'workspace release <checkout-name>' then "
-                             "'workspace reap --confirm'")
+                             "'workspace reap --checkout <checkout-name> --confirm'")
     # Creation is already idempotent; keep the documented spelling as an
     # explicit acknowledgement without creating a second behavior branch.
     parser.add_argument("--ensure", action="store_true",
@@ -65,6 +65,11 @@ def configure_parser(parser) -> None:
     parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                         help="reap: keep candidates whose name matches GLOB (repeatable); "
                              "added to resources.reclaim_exclude from config")
+    parser.add_argument("--checkout", "--include", action="append", default=[],
+                        dest="checkouts", metavar="GLOB",
+                        help="reap: restrict candidates to deploy-src checkouts whose name "
+                             "matches GLOB (repeatable); preserves all safety protections "
+                             "and leaves every other checkout untouched")
     parser.add_argument("--budget", type=float, default=None)
     parser.add_argument("--json", action="store_true")
 
@@ -94,6 +99,11 @@ def _reclaim_excludes(cfg, args) -> tuple[str, ...]:
     return tuple(item for item in patterns if isinstance(item, str) and item)
 
 
+def _reclaim_includes(args) -> tuple[str, ...]:
+    patterns = getattr(args, "checkouts", None) or ()
+    return tuple(item for item in patterns if isinstance(item, str) and item)
+
+
 def cmd_retention(args, cfg=None) -> None:
     """Agent-facing retention: declare done, extend, or reap what expired."""
     from sandbox.resources.context import reclaim_service
@@ -107,6 +117,7 @@ def cmd_retention(args, cfg=None) -> None:
             budget_seconds=args.budget if args.budget is not None else 900,
             tier=getattr(args, "tier", "all") or "all",
             exclude_names=_reclaim_excludes(cfg, args),
+            include_names=_reclaim_includes(args),
         )
     elif not args.name:
         from sandbox.core import die
@@ -132,7 +143,12 @@ def cmd_retention(args, cfg=None) -> None:
         if args.action == "ttl" and data.get("expires_at"):
             print(f"  expires: {data['expires_at']}")
         if args.action == "reap":
+            from sandbox.workspaces.guidance import (
+                reap_empty_selection_lines, reap_filter_header_lines,
+            )
             print(f"  dry-run: {bool(data.get('dry_run'))}")
+            for line in reap_filter_header_lines(data):
+                print(line)
             for item in (data.get("candidates") or ())[:200]:
                 print(f"    {item.get('kind')} {item.get('display_name')} "
                       f"[{item.get('reason')}]")
@@ -144,6 +160,8 @@ def cmd_retention(args, cfg=None) -> None:
             for item in (data.get("outcomes") or ())[:200]:
                 print(f"    {item.get('status')} {item.get('resource_id')} "
                       f"[{item.get('reason')}]")
+            for line in reap_empty_selection_lines(data):
+                print(line)
             if data.get("manifest_path"):
                 print(f"  manifest: {data['manifest_path']}")
     if not payload.get("ok"):

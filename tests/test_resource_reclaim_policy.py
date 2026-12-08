@@ -608,5 +608,34 @@ class TestManifestRecords(unittest.TestCase):
         )
 
 
+class TestTargetedUnmeasured(unittest.TestCase):
+    def test_allow_unmeasured_names_unlocks_only_matching_protected_free_entries(self):
+        inventory = {
+            "entries": [
+                entry("target-workspace-1", size_bytes=None, size_state="not_measured"),
+                entry("other-workspace-2", size_bytes=None, size_state="not_measured"),
+                entry("target-retained-3", size_bytes=None, size_state="not_measured",
+                      protections=["retained_terminal"]),
+                entry("target-hosted-4", size_bytes=None, size_state="not_measured",
+                      hosted=True),
+            ],
+            "volumes": [],
+            "scratch": [],
+            "leases": {},
+            "hosted_sites": [],
+            "status": "complete",
+        }
+        selection = reclaim.tier_candidates(
+            inventory, "all", now=NOW,
+            allow_unmeasured_names=("target-workspace-1", "target-retained-3", "target-hosted-4"),
+        )
+        self.assertEqual([item.display_name for item in selection.candidates], ["target-workspace-1"])
+        self.assertEqual(selection.candidates[0].size_state, "unmeasured")
+        skipped_reasons = {row["display_name"]: row["reason"] for row in selection.skipped}
+        self.assertEqual(skipped_reasons["other-workspace-2"], "size_unmeasured")
+        self.assertEqual(skipped_reasons["target-retained-3"], "retained_terminal")
+        self.assertEqual(skipped_reasons["target-hosted-4"], "hosted_site")
+
+
 if __name__ == "__main__":
     unittest.main()

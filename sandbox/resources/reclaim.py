@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import fnmatch
 import hashlib
 import re
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -709,6 +710,7 @@ def tier_candidates(
     now: float,
     hosted_sites: Iterable[str] = (),
     keep_set: KeepSetContext | None = None,
+    allow_unmeasured_names: Iterable[str] = (),
 ) -> TierSelection:
     """Select the reviewed candidate set for one tier.
 
@@ -794,7 +796,11 @@ def tier_candidates(
                     "reason": str(kept), "bytes": entry.size_bytes,
                 })
                 continue
-        if entry.size_bytes is None and not (keep_set is not None and keep_set.allow_unmeasured):
+        allow_unmeasured = (
+            (keep_set is not None and keep_set.allow_unmeasured)
+            or any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in allow_unmeasured_names)
+        )
+        if entry.size_bytes is None and not allow_unmeasured:
             skipped.append({
                 "kind": "worktree", "locator": entry.path,
                 "display_name": entry.name, "class": entry.lifecycle_class,

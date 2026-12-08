@@ -1045,5 +1045,95 @@ class TestBusyMapping(ServiceCase):
         self.assertEqual(bad["error"]["code"], "invalid_run_id")
 
 
+class TestTargetedCheckoutReap(ServiceCase):
+    def _inventory(self, *, extra=()):
+        return {
+            "deployment_root": "/deploy",
+            "runtime_root": "/runtime",
+            "entries": [
+                entry("my-workspace-1", size_bytes=None, size_state="not_measured"),
+                entry("other-workspace-2", size_bytes=5_000),
+                entry("another-workspace-3", size_bytes=7_000),
+                *extra,
+            ],
+            "volumes": [
+                {"name": "sandbox-my-workspace-1_node_modules", "size_bytes": 111,
+                 "mounted_running": False},
+                {"name": "sandbox-other-workspace-2_node_modules", "size_bytes": 222,
+                 "mounted_running": False},
+            ],
+            "scratch": [],
+            "leases": {},
+            "hosted_sites": [],
+            "index_names": [],
+            "workspace_ids": {},
+            "status": "complete",
+            "truncated": False,
+            "unmeasured_count": 1,
+        }
+
+    def test_targeted_reap_dry_run_and_confirm_act_only_on_selected_checkout(self):
+        provider = FakeProvider(block=self._inventory())
+        service = self.service(provider)
+
+        dry = service.reap(dry_run=True, include_names=("my-workspace-1",))
+        self.assertTrue(dry["ok"], dry)
+        data = dry["data"]
+        self.assertEqual(data["selected_checkouts"], ["my-workspace-1"])
+        self.assertGreater(data["other_entries_omitted"], 0)
+        self.assertEqual(
+            [item["display_name"] for item in data["candidates"]],
+            ["sandbox-my-workspace-1_node_modules", "my-workspace-1"],
+        )
+        worktree = next(item for item in data["candidates"] if item["kind"] == "worktree")
+        self.assertEqual(worktree["size_state"], "unmeasured")
+        self.assertEqual(data["estimated_reclaimable_bytes"], 111)
+        self.assertEqual(data["tier_totals"], {"safe": 111, "tmp": 111, "all": 111})
+        self.assertEqual(data["skipped"], [])
+
+        ran = service.reap(dry_run=False, confirm=True, include_names=("my-workspace-1",))
+        self.assertTrue(ran["ok"], ran)
+        self.assertEqual(ran["data"]["selected_checkouts"], ["my-workspace-1"])
+        reclaim_call = next(item for item in provider.calls if item[0] == "reclaim")
+        self.assertEqual(
+            [c["locator"] for c in reclaim_call[3]],
+            ["sandbox-my-workspace-1_node_modules", "/deploy/my-workspace-1"],
+        )
+
+    def test_targeted_reap_respects_exclude_and_protections_without_leaking_others(self):
+        block = self._inventory(extra=(
+            entry("protected-ws", size_bytes=None, size_state="not_measured",
+                  protections=["retained_terminal"]),
+        ))
+        provider = FakeProvider(block=block)
+        service = self.service(provider)
+
+        excluded = service.reap(
+            dry_run=True, exclude_names=("my-workspace-1",), include_names=("my-workspace-1",),
+        )
+        self.assertEqual(excluded["data"]["candidates"], [])
+        self.assertEqual(
+            [(r["display_name"], r["reason"]) for r in excluded["data"]["skipped"]],
+            [
+                ("sandbox-my-workspace-1_node_modules", "excluded_by_request"),
+                ("my-workspace-1", "excluded_by_request"),
+            ],
+        )
+
+        protected = service.reap(dry_run=False, confirm=True, include_names=("protected-ws",))
+        self.assertTrue(protected["ok"], protected)
+        reclaim_call = next(item for item in provider.calls if item[0] == "reclaim")
+        self.assertEqual(reclaim_call[3], [])
+        self.assertEqual(
+            [(r["display_name"], r["reason"]) for r in protected["data"]["skipped"]],
+            [("protected-ws", "retained_terminal")],
+        )
+
+        missing = service.reap(dry_run=True, include_names=("nonexistent-*",))
+        self.assertEqual(missing["data"]["candidates"], [])
+        self.assertEqual(missing["data"]["skipped"], [])
+        self.assertEqual(missing["data"]["estimated_reclaimable_bytes"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

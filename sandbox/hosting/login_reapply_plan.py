@@ -61,6 +61,6 @@ def plan(remote: dict, ssh_run, *, timeout: int = 60) -> dict:
                 "note": "could not read running sandbox-login containers; reapply stacks "
                         "that use login_service if owner-panel sign-in is refused"}
     return {"state": "complete", "needs_reapply": sorted(stale), "current": sorted(current - stale),
-            "note": ("after this migrate, owner-panel sign-in and sharing refuse "
+            "note": ("after this migrate, owner-panel sharing refuses "
                      "owner_share_upgrade_required on these stacks until each is reapplied"
                      if stale else "no running sandbox-login needs a reapply")}

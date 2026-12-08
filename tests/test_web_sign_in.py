@@ -71,6 +71,8 @@ class OwnerSignInRefusalTest(unittest.TestCase):
         self.assertIsInstance(mapped, panel_access.SignInUnavailable)
         self.assertEqual(mapped.code, "sign_in_upgrade_required")
         self.assertIn("reapply", mapped.message)
+        self.assertIn("current controller", mapped.message)
+        self.assertNotIn("predates", mapped.message)
 
     def test_other_owner_refusals_stay_generic(self):
         from sandbox.commands import ui_dash

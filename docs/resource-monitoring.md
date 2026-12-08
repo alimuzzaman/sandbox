@@ -661,7 +661,9 @@ workspace index records are dropped through `sb workspace destroy
 job-reference workspace removes only its own directory and reports the
 referenced checkout as `checkout_retained`; remove that checkout with
 `./sb workspace release <checkout-name> --remote R` and
-`./sb workspace reap --remote R --confirm` (`reap --dry-run` names it). A CI-materialized workspace whose
+`./sb workspace reap --checkout <checkout-name> --remote R --confirm` (`--checkout GLOB`
+limits the sweep to matching checkouts while keeping every safety protection and
+allowing unmeasured sizes). A CI-materialized workspace whose
 checkout still exists is refused with `workspace_cleanup_owned_by_job`, because
 only terminal job cleanup or `sb workspace reap --confirm` may remove that
 checkout. Once the checkout is gone, destroy drops the index record and reports
@@ -674,8 +676,10 @@ checkout. Once the checkout is gone, destroy drops the index record and reports
 ```sh
 ./sb workspace release <name> --remote R          # done with it, reclaim now
 ./sb workspace ttl <name> --ttl 14d --remote R    # keep it longer
-./sb workspace reap --remote R --dry-run          # what would expire
-./sb workspace reap --remote R --confirm          # reclaim it
+./sb workspace reap --remote R --dry-run                       # what would expire
+./sb workspace reap --checkout <name> --remote R --dry-run     # preview one checkout
+./sb workspace reap --checkout <name> --remote R --confirm     # reclaim only that checkout
+./sb workspace reap --remote R --confirm                       # reclaim all expired
 ```
 
 The default retention window is **7 days** for workspaces and 7 days for
@@ -683,10 +687,15 @@ one-shot base deployments. Leases live in
 `$SANDBOX_HOME/runtime/resources/leases/<name>.json` (mode `0600`); the name
 grammar is path-free. `reap` is a dry run unless `--confirm` is passed, and it
 never touches disposable runtime scratch — that stays with `--tier tmp`.
-`reap --tier safe|tmp|all` narrows the sweep (default `all`). `--exclude GLOB`
+`reap --tier safe|tmp|all` narrows the sweep (default `all`). `--checkout GLOB`
+(repeatable, also `--include GLOB`) restricts the sweep to matching checkouts
+(and their workspace-scoped volumes) while keeping every safety protection,
+allowing unmeasured sizes on the named checkouts, and reporting how many other
+entries were omitted. `--exclude GLOB`
 (repeatable) keeps candidates whose name matches, and `resources.reclaim_exclude`
 in `sandbox.local.yml` holds a persistent list (for example `["lenzora*"]`).
-Excluded items are reported as skipped with reason `excluded_by_request`.
+Excluded items are reported as skipped with reason `excluded_by_request`
+(`--exclude` takes precedence over `--checkout`).
 Exclusions only remove candidates; PROTECTED and LIVE entries stay protected.
 
 ### Threshold alerting

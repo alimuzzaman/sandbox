@@ -478,3 +478,40 @@ def observe_original(grant: GateGrant, row, store):
         _LIVE.pop(operation["id"], None)
     except Exception:
         return
+
+
+def observe_ceased_operation(row, store) -> bool:
+    """Settle a ceased operation without re-checking the original container binding.
+
+    Used only when closing an expired, non-grant ``wordpress-admin`` row after
+    stack reapply replaced the original container or gate.
+    """
+    operation = row.get("operation") or {}
+    if operation.get("state") == "settled":
+        return True
+    if operation.get("state") not in ("accepted", "unknown"):
+        return False
+    child = _LIVE.get(operation.get("id"))
+    try:
+        if operation.get("exited_at") is None:
+            if child is not None:
+                try:
+                    child.communicate(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    return False
+                operation["exited_at"] = time.time()
+                store.save(row)
+            elif _original_gone(operation):
+                operation["exited_at"] = time.time()
+                store.save(row)
+            else:
+                return False
+        if time.time() - operation["exited_at"] < EFFECT_DRAIN_SECONDS:
+            return False
+        operation["state"] = "settled"
+        row["phase"] = "cleanup_pending"
+        store.save(row)
+        _LIVE.pop(operation.get("id"), None)
+        return True
+    except Exception:
+        return False

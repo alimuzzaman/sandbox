@@ -13,7 +13,7 @@ import time
 
 from sandbox.secrets.adapter_manifest import source_kind
 from sandbox.secrets.models import SecretBrokerError
-from sandbox.secrets.parser import SecretParseError, parse_document
+from sandbox.secrets.parser import SecretParseError, format_parse_refusal, parse_document
 
 from .continuity import capture
 from .models import SourceContinuity
@@ -48,7 +48,7 @@ def _snapshot(registry, alias: str):
     except SecretParseError as exc:
         code = "duplicate_key" if exc.code == "duplicate_key" else "syntax_unsupported"
         raise SecretBrokerError(
-            code, "registered secret source could not be parsed safely",
+            code, format_parse_refusal(exc, "registered secret source could not be parsed safely"),
         ) from None
     continuity = capture(alias, info, document.entries.keys(), now_ns=time.time_ns())
     return document, continuity

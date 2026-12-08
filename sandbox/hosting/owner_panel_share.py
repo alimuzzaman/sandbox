@@ -154,10 +154,55 @@ def _saved_email(grant):
     return next(iter(addresses), None)
 
 
+def _settle_pending_non_grant(store, request, parent, row) -> bool:
+    """Settle a pending non-grant observation or wordpress-admin row when safe."""
+    if (row.get("phase") not in ("prepared", "minting", "revoking", "cleanup_pending")
+            or row.get("grants")
+            or row.get("kind") not in ("wordpress-admin", "observation")):
+        return False
+    bindings = row.get("bindings")
+    if not isinstance(bindings, list) or len(bindings) != 1 or not isinstance(bindings[0], dict):
+        return False
+    if _binding(parent) == bindings[0]:
+        gate.observe_original(parent, row, store)
+        if (row.get("operation") or {}).get("state") != "settled":
+            return False
+        with _held([parent], row):
+            row["phase"] = ("observed" if row["kind"] == "observation"
+                            else "admin-unreported")
+            store.save(row)
+        if row["kind"] == "observation":
+            store.finish_observation(row)
+        elif type(row.get("expires_at")) is int and row["expires_at"] <= time.time():
+            prune = getattr(store, "prune", None)
+            if callable(prune):
+                prune()
+        return True
+    if (row.get("kind") != "wordpress-admin"
+            or type(row.get("expires_at")) is not int
+            or row["expires_at"] > time.time()):
+        return False
+    orig_snapshot = bindings[0].get("snapshot") or {}
+    if (orig_snapshot.get("project") != parent.snapshot["project"]
+            or orig_snapshot.get("environment") != parent.snapshot["environment"]):
+        return False
+    if not gate.observe_ceased_operation(row, store):
+        return False
+    with _held([parent], row):
+        row["phase"] = "admin-unreported"
+        store.save(row)
+    prune = getattr(store, "prune", None)
+    if callable(prune):
+        prune()
+    return True
+
+
 def _create(store, request, parent, rows):
     for previous in rows:
         if previous["phase"] in ("prepared", "minting", "cleanup_pending", "revoking"):
             if not previous.get("grants"):
+                if _settle_pending_non_grant(store, request, parent, previous):
+                    continue
                 return {"ok": False, "code": "share_cleanup_pending", "phase": "cleanup_pending",
                         "attempt_id": previous["id"], "still_live": []}
             originals = _resolve_original(request, previous)
@@ -277,6 +322,10 @@ def execute(request: gate.PanelRequest):
             if request.action == "list":
                 pending = [row for row in rows if row["phase"] in ("prepared", "minting", "revoking", "cleanup_pending")]
                 for original in pending:
+                    if (not original.get("grants")
+                            and original.get("kind") in ("wordpress-admin", "observation")
+                            and _settle_pending_non_grant(store, request, parent, original)):
+                        continue
                     originals = _resolve_original(request, original)
                     gate.observe_original(originals[0], original, store)
                     if (not original.get("grants") and original.get("kind") in ("wordpress-admin", "observation")
@@ -376,7 +425,8 @@ def wordpress_admin(request: gate.PanelRequest):
     with Store(parent.owner.sandbox_home) as store:
         for previous in store.rows(request.remote, request.stack):
             if previous["phase"] in ("prepared", "minting", "revoking", "cleanup_pending"):
-                raise gate._refuse("owner_share_effect_unknown")
+                if not _settle_pending_non_grant(store, request, parent, previous):
+                    raise gate._refuse("owner_share_effect_unknown")
         issued = int(time.time())
         expires = min(issued + wp["ttl_seconds"], login.enabled_until_epoch(parent.validated["login_service"]))
         if expires - issued < 60:

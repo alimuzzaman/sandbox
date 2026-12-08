@@ -38,11 +38,14 @@ class Recorder:
                 "data": {"expires_at": "2030-01-01T00:00:00Z",
                          "ttl_seconds": 1209600}}
 
-    def reap(self, *, dry_run, ttl, confirm, budget_seconds, tier="all", exclude_names=()):
+    def reap(self, *, dry_run, ttl, confirm, budget_seconds, tier="all", exclude_names=(), include_names=()):
         self.calls.append(("reap", dry_run, ttl, confirm))
-        self.reap_options = (tier, exclude_names)
-        return {**self.payload, "action": "reap",
-                "data": {"dry_run": dry_run, "candidates": [], "tier": "all"}}
+        self.reap_options = (tier, exclude_names, include_names)
+        data = {"dry_run": dry_run, "candidates": [], "tier": tier}
+        if include_names:
+            data["selected_checkouts"] = list(include_names)
+            data["other_entries_omitted"] = 4
+        return {**self.payload, "action": "reap", "data": data}
 
 
 @contextlib.contextmanager
@@ -97,7 +100,18 @@ class TestRetentionCommands(unittest.TestCase):
         with run(recorder):
             workspaces.cmd_workspace(cfg, args(action="reap", tier="safe",
                                                exclude=["keep-*"]))
-        self.assertEqual(recorder.reap_options, ("safe", ("lenzora*", "keep-*")))
+        self.assertEqual(recorder.reap_options, ("safe", ("lenzora*", "keep-*"), ()))
+
+    def test_reap_forwards_checkout_filter_and_prints_summary(self):
+        recorder = Recorder()
+        with run(recorder) as stream:
+            workspaces.cmd_workspace(None, args(
+                action="reap", tier="all", json=False, checkouts=["only-mine"]))
+        self.assertEqual(recorder.reap_options, ("all", (), ("only-mine",)))
+        text = stream.getvalue()
+        self.assertIn("selected checkouts: only-mine", text)
+        self.assertIn("other entries omitted: 4", text)
+        self.assertIn("no matching checkouts found", text)
 
     def test_reap_with_confirmation_is_not_a_dry_run(self):
         recorder = Recorder()

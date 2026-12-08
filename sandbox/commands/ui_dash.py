@@ -528,7 +528,11 @@ _SHARE_MESSAGES = {
     "stack_share_coverage_incomplete": "stack access coverage is incomplete",
     "share_failed": "the share request failed; inspect it on the controller",
     "owner_share_unavailable": "This stack has no current applied owner-sharing evidence.",
-    "owner_share_upgrade_required": "Update the server and reapply this stack before owner-local sharing.",
+    "owner_share_upgrade_required": (
+        "This stack's login service does not match the server's runtime; "
+        "reapply this stack from a current controller (or update the server if the stack is newer) "
+        "before owner-local sharing."
+    ),
     "owner_share_target_changed": "The original stack changed; its previous operation must be resolved first.",
     "owner_share_gate_changed": "The original gate changed; its previous operation must be resolved first.",
     "owner_share_original_target_changed": "Cleanup cannot target a replacement stack or gate.",
@@ -764,8 +768,8 @@ def _owner_sign_in_refusal(exc: BaseException) -> BaseException:
     if isinstance(exc, ShareRefusal) and exc.code == "owner_share_upgrade_required":
         return panel_access.SignInUnavailable(
             "sign_in_upgrade_required",
-            "This stack's sign-in service predates the server's login runtime. "
-            "Update the server and reapply this stack.")
+            "This stack's sign-in service does not match the server's login runtime; "
+            "reapply this stack from a current controller (or update the server if the stack is newer).")
     return exc
 
 

@@ -23,7 +23,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import stat
+from urllib.parse import quote
 
 ACQUIRED = "host_apply_lease_acquired"
 RELEASED = "host_apply_lease_released"
@@ -207,6 +209,55 @@ def take_over_ended_apply_lease(path, *, owner, target, job_id, repository=None)
         return lease, previous
 
 
+def _safe_panel_token(value: object, *, limit: int = 40) -> str:
+    if isinstance(value, str) and re.fullmatch(rf"[A-Za-z0-9_.-]{{1,{limit}}}", value):
+        return value
+    return "unknown"
+
+
+def _describe_owner_panel_holder(lease_path: Path, holder: str) -> str | None:
+    """Return a public owner-panel share-row summary if ``holder`` matches one."""
+    if not re.fullmatch(r"[0-9a-f]{32}", holder):
+        return None
+    try:
+        db_path = (
+            lease_path.parents[1] / "runtime" / "share-links" / "owner-panel" / "operations.sqlite"
+        )
+        descriptor = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                return None
+        finally:
+            os.close(descriptor)
+        conn = sqlite3.connect(f"file:{quote(str(db_path))}?mode=ro", uri=True, timeout=0.5)
+        try:
+            row = conn.execute(
+                "SELECT record FROM operations WHERE id=?", (f"a-{holder}",)
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row or not isinstance(row[0], str) or len(row[0]) > 262144:
+            return None
+        record = json.loads(row[0])
+        if not isinstance(record, dict):
+            return None
+        kind = _safe_panel_token(record.get("kind"))
+        phase = _safe_panel_token(record.get("phase"))
+        stack = _safe_panel_token(record.get("stack"), limit=64)
+        return f"owner-panel operation a-{holder} (kind={kind}, phase={phase}, stack={stack})"
+    except Exception:  # noqa: BLE001 - diagnostic context only; refusal stays intact
+        return None
+
+
+def _owner_panel_lease_description(path: str) -> str | None:
+    try:
+        _, holder, _ = _lease_body(Path(path))
+    except Exception:  # noqa: BLE001
+        return None
+    return _describe_owner_panel_holder(Path(path), holder)
+
+
 def acquire_owner_lease(entry, path, project, environment, run):
     """Take this server-cli job's lease, or a dead job's, and record it."""
     import sys
@@ -215,9 +266,12 @@ def acquire_owner_lease(entry, path, project, environment, run):
     owner, target = apply_lease_owner(job_id), f"{project}/{environment}"
     try:
         lease = target_lease.acquire(run, path, owner)
-    except target_lease.LeaseHeld:
+    except target_lease.LeaseHeld as held_exc:
         taken = take_over_ended_apply_lease(path, owner=owner, target=target, job_id=job_id)
         if taken is None:
+            desc = _owner_panel_lease_description(path)
+            if desc:
+                raise target_lease.LeaseHeld(f"{held_exc}; held by {desc}") from None
             raise
         lease, previous = taken
         if previous is not None:

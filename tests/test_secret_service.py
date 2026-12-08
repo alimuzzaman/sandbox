@@ -827,6 +827,35 @@ class TestSecretBrokerService(unittest.TestCase):
         self.assertNotIn(canary, rendered)
         self.assertNotIn("credentials.json", rendered)
 
+    def test_malformed_dotenv_reports_value_free_reason_line_and_key(self):
+        canary = "SB_SYNTHETIC_DOTENV_CANARY_419f"
+        dotenv_path = self.root / ".env.broken"
+        dotenv_path.write_text(f"FIRST=ok\n# comment\nBAD_KEY={canary}$OTHER\n", encoding="utf-8")
+        dotenv_path.chmod(0o600)
+        self.service.registry._sources["broken"] = {
+            "path": ".env.broken", "format": "dotenv",
+            "mcpModes": ["keys", "metadata"],
+        }
+
+        for label, call in (
+            ("inspect", lambda: self.service.inspect("broken")),
+            ("organize", lambda: self.service.organize("broken")),
+            ("unset", lambda: self.service.unset("broken", "FIRST")),
+        ):
+            with self.subTest(call=label):
+                with self.assertRaises(SecretBrokerError) as raised:
+                    call()
+                error = raised.exception
+                self.assertEqual(error.code, "syntax_unsupported")
+                self.assertIn("expansion_not_allowed", str(error))
+                self.assertIn("line 3", str(error))
+                self.assertIn("key BAD_KEY", str(error))
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                rendered = "".join(traceback.format_exception(error))
+                self.assertNotIn(canary, rendered)
+                self.assertNotIn(".env.broken", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

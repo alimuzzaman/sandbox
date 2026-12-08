@@ -258,6 +258,34 @@ class AcquireAndReleaseRecordTests(unittest.TestCase):
                                            self.run_lease(code=target_lease.HELD_EXIT))
         self.assertEqual(self.registry.events, [])
 
+    def test_a_held_lease_owned_by_panel_row_names_the_operation(self):
+        from sandbox.hosting import owner_share_store
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        holder = "a" * 32
+        row_id = "a-" + holder
+        with owner_share_store.Store(str(home)) as store:
+            store.save({
+                "id": row_id,
+                "remote": "fixture",
+                "stack": "example",
+                "phase": "cleanup_pending",
+                "kind": "wordpress-admin",
+                "grants": [],
+                "bindings": [{"snapshot": {"project": "project", "environment": "dev"}}],
+            })
+        lease_path = Path(target_lease.lease_path(str(home), "project", "dev"))
+        lease_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lease_path.write_text(f"{'b' * 32} {holder} 123\n", encoding="utf-8")
+        lease_path.chmod(0o600)
+        with patch.object(leases, "take_over_ended_apply_lease", return_value=None):
+            with self.assertRaises(target_lease.LeaseHeld) as raised:
+                leases.acquire_owner_lease(self.entry, str(lease_path), "project", "dev",
+                                           self.run_lease(code=target_lease.HELD_EXIT))
+        self.assertIn(f"owner-panel operation {row_id}", str(raised.exception))
+        self.assertIn("kind=wordpress-admin", str(raised.exception))
+        self.assertIn("phase=cleanup_pending", str(raised.exception))
+        self.assertIn("stack=example", str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

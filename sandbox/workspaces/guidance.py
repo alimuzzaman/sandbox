@@ -14,7 +14,7 @@ _NOT_READY_REPORTED = frozenset({
 })
 
 
-def checkout_retention(remote_name: str | None = None) -> dict[str, Any]:
+def checkout_retention(remote_name: str | None = None, checkout_name: str | None = None) -> dict[str, Any]:
     """Why ``destroy`` kept a checkout, and the supported way to remove it.
 
     A job-reference workspace records the deploy-src checkout its job ran in
@@ -24,15 +24,16 @@ def checkout_retention(remote_name: str | None = None) -> dict[str, Any]:
     stay protected).
     """
     target = f" --remote {remote_name}" if remote_name else ""
+    name = checkout_name or "<checkout-name>"
     return {
         "reason": "checkout_not_owned_by_workspace",
         "detail": ("the workspace only referenced its deploy-src checkout, so "
                    "destroy left it in place; reclaim it with workspace "
-                   "release and reap"),
+                   "release and targeted reap"),
         "commands": [
-            f"./sb workspace reap{target} --dry-run",
-            f"./sb workspace release <checkout-name>{target}",
-            f"./sb workspace reap{target} --confirm",
+            f"./sb workspace reap --checkout {name}{target} --dry-run",
+            f"./sb workspace release {name}{target}",
+            f"./sb workspace reap --checkout {name}{target} --confirm",
         ],
     }
 
@@ -63,3 +64,23 @@ def lifecycle_lines(action: str, label: str, result: dict[str, Any], *,
         lines.append(f"  checkout retained: {hint.get('detail')}")
         lines.extend(f"    {command}" for command in hint.get("commands") or ())
     return lines
+
+
+def reap_filter_header_lines(data: dict[str, Any]) -> list[str]:
+    """Header lines describing a targeted ``workspace reap --checkout`` filter."""
+    lines: list[str] = []
+    selected = data.get("selected_checkouts")
+    if isinstance(selected, list) and selected:
+        lines.append(f"  selected checkouts: {', '.join(str(item) for item in selected)}")
+    omitted = data.get("other_entries_omitted")
+    if isinstance(omitted, int) and not isinstance(omitted, bool) and omitted > 0:
+        lines.append(f"  other entries omitted: {omitted}")
+    return lines
+
+
+def reap_empty_selection_lines(data: dict[str, Any]) -> list[str]:
+    """Notice when a targeted ``workspace reap --checkout`` matched nothing."""
+    if (data.get("selected_checkouts") and not data.get("candidates")
+            and not data.get("skipped") and not data.get("outcomes")):
+        return ["  no matching checkouts found"]
+    return []

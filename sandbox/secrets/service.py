@@ -12,7 +12,7 @@ from .models import (
     DEFAULT_SESSION_SECONDS, MAX_SELECTED_KEYS, MAX_VALUE_BYTES, SecretBrokerError,
     UseProfile, success,
 )
-from .parser import SecretParseError, parse_document
+from .parser import SecretParseError, format_parse_refusal, parse_document
 from .policy import fixed_mask, length_bucket, metadata, validate, validate_key
 from .runner import refuse_escalation, run_with_secret, run_with_secrets
 from .session import run_session, validate_lifetime
@@ -332,7 +332,10 @@ class SecretService:
             return safe, document
         except (SecretParseError, SecretFormatError) as exc:
             code = "duplicate_key" if exc.code == "duplicate_key" else "syntax_unsupported"
-            raise SecretBrokerError(code, "registered secret source could not be parsed safely") from exc
+            raise SecretBrokerError(
+                code,
+                format_parse_refusal(exc, "registered secret source could not be parsed safely"),
+            ) from None
 
     def _validate_source_key(self, source: str, key: str) -> str:
         policy = self.registry.policy(source)
@@ -838,7 +841,10 @@ class SecretService:
                 report = organize_document(document)
             except SecretParseError as exc:
                 code = exc.code if exc.code in {"mixed_newlines", "round_trip_failed"} else "syntax_unsupported"
-                raise SecretBrokerError(code, "secret source could not be organized safely") from exc
+                raise SecretBrokerError(
+                    code,
+                    format_parse_refusal(exc, "secret source could not be organized safely"),
+                ) from None
             revision_key = load_revision_key(self.revision_key_path)
             revision = opaque_revision(revision_key, safe.content)
             if apply and report.changed:
@@ -926,7 +932,10 @@ class SecretService:
                 document = parse_document(safe.content)
             except SecretParseError as exc:
                 code = "duplicate_key" if exc.code == "duplicate_key" else "syntax_unsupported"
-                raise SecretBrokerError(code, "secret source syntax cannot be updated") from None
+                raise SecretBrokerError(
+                    code,
+                    format_parse_refusal(exc, "secret source syntax cannot be updated"),
+                ) from None
             if key not in document.entries:
                 raise SecretBrokerError("key_missing", "secret key does not exist")
             expected = capture(source, info, document.entries, now_ns=time.time_ns())

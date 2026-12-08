@@ -9707,6 +9707,13 @@ def _cmd_host_heal(args) -> None:
 
 
 def cmd_host(cfg, args) -> None:
+    # One $SANDBOX_HOME lookup per remote for the whole host action (apply,
+    # plan, status, destroy, heal, stack ...); the cache ends with this command.
+    with remote.remote_home_cache():
+        _cmd_host(cfg, args)
+
+
+def _cmd_host(cfg, args) -> None:
     if getattr(args, "permanent", False):
         if args.action != "login-url":
             die("--permanent is only available with host login-url")

@@ -1934,7 +1934,9 @@ def cmd_host_stack(args) -> None:
     if action not in handlers:
         die("host stack needs one of: " + ", ".join(STACK_ACTIONS))
     try:
-        payload = handlers[action](args)
+        # One $SANDBOX_HOME lookup per remote for the whole action.
+        with remote.remote_home_cache():
+            payload = handlers[action](args)
     except (hosting.HostingError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         _refuse(args, exc)
         return

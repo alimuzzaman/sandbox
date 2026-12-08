@@ -74,7 +74,11 @@ session, and their steps interleave in the log. The Hub's `npm run build`
   Measured on a `--plan`: 5 lookups became 1, round trips went from 15 to 11,
   and the dispatch went from 41 to 51 s down to 32 s. The cache holds only the
   validated path, keyed by the exact SSH argv, and ends with the dispatch.
-  Every other remote command still opens its own session.
+  Since then the same cache covers `sb deploy`, `sb host` (apply, plan,
+  status, destroy, heal and the rest), `sb host stack` and the remote job
+  commands (`job-start`, `job-status`, `job-output`, `job-list`,
+  `job-cancel` and the other `job-*` controls); see "Client-side dispatch
+  cache" below.
 - **Fewer Cloudflare calls.** `_ZoneLookup` asks each zone candidate once per
   apply; only a definite `zone_not_found` is remembered. A record that already
   holds exactly what `upsert_address` would write (type, content, proxied, TTL
@@ -99,6 +103,43 @@ certbot), and about 4 s less route verification. An unchanged re-apply also
 saves about 5 s of Cloudflare calls. The server-side changes take effect once
 the remote runs a release that includes them, and the new markers will then
 give the real per-phase numbers.
+
+## Client-side dispatch cache
+
+- **Re-entrant.** `remote_home_cache()` opens a cache only when none is open.
+  A nested block reuses the open one, so leaving it keeps what the outer block
+  resolved; the outermost block clears it. It is still a context variable that
+  ends with the command: nothing is written to disk, and the next CLI call asks
+  again. The key is still the exact SSH argv, so a changed registration gets a
+  new key, and a failed or invalid lookup is never stored.
+- **Wider scope.** `cmd_deploy`, `cmd_host`, `cmd_host_stack` and the
+  `job-*` commands each run inside one cache. `deploy_exact_working_tree`
+  opens its own too, so every caller (remote jobs, server-cli, workspaces)
+  gets one lookup per deploy. With a storage floor set, a deploy used to ask
+  twice before the push (the floor's `deploy_target_path`, then
+  `ensure_deploy_repo`); it now asks once, and `remote_sb_path`, the
+  workspace path and the deployment receipt reuse that answer. Each saved
+  lookup is one Tailnet SSH session, 1.6 to 5 s on xspeed-dev.
+- **Not merged.** `ensure_deploy_repo` (`mkdir`, `git init`) still runs its
+  own session before the `git push`: the push is a separate `git` transport,
+  and doing the setup on the remote before the home is validated here would
+  skip that check. The network capacity probe (run with `sudo`) and the
+  storage floor probe stay separate admissions, and the four
+  materialization-lease steps are unchanged (see below). No payload or
+  receipt changed; the control protocol stays at 31.
+
+### `cloudflare.dns: wildcard` for short-lived stacks
+
+A target that declares `cloudflare: {proxied: false, tls: acme, dns:
+wildcard}` (nginx front door, every host name one label under one zone, no
+private login service) writes no per-name DNS record and asks for no
+certificate of its own (`sandbox/hosting/front_door/wildcard_cert.py`). The
+remote serves it from one shared DNS-only `*.<zone>` record and one
+`*.<zone>` certificate issued by DNS-01. `desired_plan` returns no records,
+so the apply makes no per-name Cloudflare writes, has no fresh host names
+and skips the 20 s new-record DNS grace; it also skips the per-target
+HTTP-01 certbot run. The shared certificate is reissued only when it has
+fewer than 30 days left. This is the fastest edge path for ephemeral stacks.
 
 ## What did not change, and why
 

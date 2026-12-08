@@ -330,6 +330,19 @@ Slice 1 touches `core/_instances.py`, `_docker.py` and `application/context.py`,
 `fix/exec-wordpress-kind` and `feat/qa-testing-parity` also edit. The edits there stay
 to one check per entry point.
 
+### Implementation status (2026-12-08)
+
+- **Code with unit and integration tests:** slices 1 to 6 and the native hosting
+  foundation (models, login unit, services) are on `origin/latest` (`249872353`).
+  The CLI wiring, operation-boundary dispatch and nginx instance routes
+  (`7c37b2819`) are on feature branches and not yet merged to `latest`.
+- **Slice 6 is code only.** `tests/live_rexenv_acceptance.py` exists, but it has
+  not run on a Linux host.
+- **Pending the owner's host go-ahead:** slice 0 (installing the instance on
+  xspeed-dev) and live Linux acceptance (`SANDBOX_LIVE_REXENV=1`). Until both
+  pass, the adapter is not qualified on Linux and is not marked adoptable.
+- **Not started:** slice 7 (installer default and docs).
+
 ## 9. For the owner
 
 All grilling questions are decided above. One thing remains:

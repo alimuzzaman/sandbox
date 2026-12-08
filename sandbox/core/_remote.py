@@ -686,7 +686,24 @@ def deploy_exact_working_tree(
     This is the reusable deploy primitive for remote jobs.  It intentionally
     returns identity metadata rather than a mutable instance record, allowing a
     job to prove which exact working tree it was accepted against.
+
+    The storage floor, the deploy repo and every later step share one
+    ``$SANDBOX_HOME`` lookup: the whole deploy runs inside
+    ``remote_home_cache()`` (a caller's open cache is reused).
     """
+    with remote_home_cache():
+        return _deploy_exact_working_tree(
+            remote, project_root, source_ref=source_ref, source_root=source_root,
+            required_subnets=required_subnets, remote_name=remote_name,
+            push_timeout=push_timeout, committed_only=committed_only,
+            diverged_fallback=diverged_fallback, pinned_commit=pinned_commit,
+            owned_native=owned_native)
+
+
+def _deploy_exact_working_tree(remote, project_root, *, source_ref, source_root,
+                               required_subnets, remote_name, push_timeout,
+                               committed_only, diverged_fallback, pinned_commit,
+                               owned_native) -> dict:
     root = Path(project_root).resolve()
     if type(committed_only) is not bool or (committed_only and source_ref is None):
         raise ValueError('committed-only publication requires an explicit source ref')
@@ -1643,12 +1660,17 @@ _HOME_CACHE: "contextvars.ContextVar[dict | None]" = contextvars.ContextVar(
 def remote_home_cache():
     """Resolve each remote's $SANDBOX_HOME at most once inside this block.
 
-    One command (a server-cli dispatch) otherwise asks the same constant
-    question over a fresh Tailnet SSH session several times, about two seconds
-    each. The cache holds only the validated path, keyed by the exact SSH
-    endpoint, and ends with the block; every other command still runs on its
-    own session.
+    One command (a deploy, a host or stack action, a job command, a
+    server-cli dispatch) otherwise asks the same constant question over a
+    fresh Tailnet SSH session several times, about two seconds each. The
+    cache holds only the validated path, keyed by the exact SSH endpoint, and
+    ends with the outermost block. A nested block reuses the open cache, so
+    leaving it keeps what the outer block already resolved. Nothing outlives
+    the command that opened it.
     """
+    if _HOME_CACHE.get() is not None:
+        yield
+        return
     token = _HOME_CACHE.set({})
     try:
         yield

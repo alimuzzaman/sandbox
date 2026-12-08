@@ -594,10 +594,13 @@ def _warn_unstaged_composer_vendor(root, include_paths, *, as_json: bool) -> lis
     return ["composer_vendor_not_staged"]
 
 def cmd_deploy(cfg, args):
-    if getattr(args, 'ensure', False) or getattr(args, 'expose', False):
-        with sr.registered_remote_lock(sr.registration_lock_name(getattr(args, 'remote', None))):
-            return _cmd_deploy(cfg, args)
-    return _cmd_deploy(cfg, args)
+    # One $SANDBOX_HOME lookup per remote for the whole deploy (push, ensure,
+    # expose, stack link); the cache ends with this command.
+    with sr.remote_home_cache():
+        if getattr(args, 'ensure', False) or getattr(args, 'expose', False):
+            with sr.registered_remote_lock(sr.registration_lock_name(getattr(args, 'remote', None))):
+                return _cmd_deploy(cfg, args)
+        return _cmd_deploy(cfg, args)
 
 
 register({'deploy': cmd_deploy})

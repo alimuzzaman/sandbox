@@ -30,6 +30,22 @@ def _die(message: str) -> None:
     die(message)
 
 
+def _remote_home_cached(command):
+    """Run one job command with one $SANDBOX_HOME lookup per remote.
+
+    Submission, workspace staging and every control call resolve the same
+    remote home; the cache ends when the command returns.
+    """
+    import functools
+
+    @functools.wraps(command)
+    def run(_cfg, args):
+        from sandbox.core._remote import remote_home_cache
+        with remote_home_cache():
+            return command(_cfg, args)
+    return run
+
+
 def _emit_json_line(payload: dict) -> None:
     """Publish one complete control-plane envelope before process teardown."""
     encoded = json.dumps(payload, sort_keys=True)
@@ -529,6 +545,7 @@ def _job_observer(read_state, owner, *, remote: str | None, interval: float):
     return JobObserver(read_state, remote=remote, read_tail=read_tail, interval=interval)
 
 
+@_remote_home_cached
 def cmd_job_start(_cfg, args) -> None:
     if getattr(args, 'server_cli_exec_selector', None) is not None:
         from sandbox.application.server_cli_exec import receive_server_cli_exec
@@ -775,6 +792,7 @@ def _job_id_argument(value: str) -> str:
     return candidate
 
 
+@_remote_home_cached
 def cmd_job_status(_cfg, args) -> None:
     _normalize_observation_job_id(args)
     # --follow-children implies a bounded wait; a failed first read is then
@@ -831,6 +849,7 @@ def cmd_job_status(_cfg, args) -> None:
           f"workspace={workspace} deadline={deadline.get('seconds')}s source={deadline.get('source')}")
 
 
+@_remote_home_cached
 def cmd_job_output(_cfg, args) -> None:
     _normalize_observation_job_id(args)
     try:
@@ -909,6 +928,7 @@ def cmd_job_output(_cfg, args) -> None:
         time.sleep(.2)
 
 
+@_remote_home_cached
 def cmd_job_list(_cfg, args) -> None:
     remote_name = getattr(args, "remote", None)
     project_dir = getattr(args, "project_dir", None)
@@ -1020,6 +1040,7 @@ def cmd_job_list(_cfg, args) -> None:
             print(capacity_line(envelope["slots"]))
 
 
+@_remote_home_cached
 def cmd_job_cancel(_cfg, args) -> None:
     try:
         if args.remote:
@@ -1049,6 +1070,7 @@ def cmd_job_cancel(_cfg, args) -> None:
     print(json.dumps(result, sort_keys=True) if args.json else f"{result['job_id']} cancelling")
 
 
+@_remote_home_cached
 def cmd_job_retry(_cfg, args) -> None:
     if args.remote:
         from sandbox.core import _remote
@@ -1060,6 +1082,7 @@ def cmd_job_retry(_cfg, args) -> None:
     print(json.dumps(result, sort_keys=True) if args.json else result["job_id"])
 
 
+@_remote_home_cached
 def cmd_job_cleanup(_cfg, args) -> None:
     if not args.confirm:
         _die("job cleanup requires --yes")
@@ -1076,6 +1099,7 @@ def cmd_job_cleanup(_cfg, args) -> None:
     print(json.dumps(result, sort_keys=True) if args.json else f"{result['job_id']} cleanup={result['cleanup_state']}")
 
 
+@_remote_home_cached
 def cmd_job_metrics(_cfg, args) -> None:
     if args.remote:
         from sandbox.core import _remote
@@ -1091,6 +1115,7 @@ def cmd_job_metrics(_cfg, args) -> None:
             print(json.dumps(item, sort_keys=True))
 
 
+@_remote_home_cached
 def cmd_job_artifacts(_cfg, args) -> None:
     if args.remote:
         from sandbox.core import _remote
@@ -1104,6 +1129,7 @@ def cmd_job_artifacts(_cfg, args) -> None:
         for item in result.get("artifacts", ())))
 
 
+@_remote_home_cached
 def cmd_job_artifact_get(_cfg, args) -> None:
     query = ArtifactQuery(artifact_id=args.artifact_id, offset=args.offset,
                           max_bytes=args.max_bytes, encoding="base64")
@@ -1152,6 +1178,7 @@ def cmd_job_artifact_get(_cfg, args) -> None:
         print(f"{result['artifact_id']} {result['bytes_read']} bytes")
 
 
+@_remote_home_cached
 def cmd_job_reconcile(_cfg, args) -> None:
     job_id = getattr(args, "job_id", None)
     confirm = getattr(args, "confirm", False)
@@ -1202,6 +1229,7 @@ def cmd_job_reconcile(_cfg, args) -> None:
         print(f"interrupted={len(result['interrupted'])} released={len(result['released_leases'])}")
 
 
+@_remote_home_cached
 def cmd_declared_test_plan(_cfg, args) -> None:
     """Submit one configured multi-step test plan as durable matrix children."""
     dependencies = durable_job_dependencies()
@@ -1315,6 +1343,7 @@ def cmd_job_retention(_cfg, args) -> None:
         print(f"cleaned={len(result['cleaned'])} retention_days={result['retention_days']}{cursor_part}{truncated_part}")
 
 
+@_remote_home_cached
 def cmd_job_matrix(_cfg, args) -> None:
     command = list(args.command or ())
     if command[:1] == ["--"]: command = command[1:]

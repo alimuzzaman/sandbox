@@ -2,6 +2,13 @@
 
 A project opts in through ``autologin.login_service`` plus named
 ``autologin.entries`` in its hosting manifest. See docs/login-service.md.
+
+``runtime_kind`` (default ``"compose"``) chooses how the gate runs. A Compose
+target runs it as the ``sandbox-login`` Compose service, which needs Docker
+Compose 2.20.2 and Engine 25. A native target (docs/research/rexenv-runtime.md
+section 7) runs the same runtime file as ``sandbox-login@<target>.service`` on
+loopback port ``target_port + 3000`` (``native_login_unit``): no container, no
+Docker version check, and no mail capture, so only the ``share`` gate applies.
 """
 from __future__ import annotations
 
@@ -45,6 +52,9 @@ SITE_STATE_TMPFS_SIZE = "8m"
 SHARE_ENTRY = "share"
 DEFAULT_SHARE_SESSION_SECONDS = 43200
 GATE_PORT_OFFSET = 3000
+RUNTIME_COMPOSE = "compose"
+RUNTIME_NATIVE = "native"
+RUNTIME_KINDS = (RUNTIME_COMPOSE, RUNTIME_NATIVE)
 # The runtime travels as one argv string, and Linux caps a single argument at
 # 128 KiB (MAX_ARG_STRLEN). Compressed, it stays far below that.
 _LOADER = "import base64,sys,zlib;exec(compile(zlib.decompress(base64.b64decode(sys.argv[1])),'login_service','exec'))"
@@ -78,6 +88,18 @@ class LoginServiceError(Exception):
 
 def _invalid(message: str) -> LoginServiceError:
     return LoginServiceError("login_service_invalid", message)
+
+
+def _runtime_kind(value: object) -> str:
+    if value not in RUNTIME_KINDS:
+        raise LoginServiceError("login_service_runtime_invalid",
+                                "runtime_kind must be " + " or ".join(RUNTIME_KINDS))
+    return value
+
+
+def requires_engine_check(runtime_kind: str = RUNTIME_COMPOSE) -> bool:
+    """Whether the gate needs the Docker/Compose minimum versions (Compose targets only)."""
+    return _runtime_kind(runtime_kind) == RUNTIME_COMPOSE
 
 
 def is_declared(raw: object) -> bool:
@@ -386,13 +408,19 @@ def _share_block(share: object, *, declared_service: bool) -> tuple[dict, dict |
 
 
 def parse_declaration(raw: object, *, routes: list[dict], compose: dict, secrets: dict,
-                      share: object = None) -> dict | None:
+                      share: object = None, runtime_kind: str = RUNTIME_COMPOSE) -> dict | None:
     """Return the normalized declaration, or None when none is declared.
 
     ``share`` is the environment's ``share:`` block (spec 081). Without
     ``autologin.login_service`` it carries the service fields itself; either way it
     adds the reserved ``share`` site_gate entry in front of the routed service.
+
+    With ``runtime_kind="native"``, ``compose`` names the routed native service
+    and its loopback port (``service``, ``container_port``); the gate forwards to
+    ``127.0.0.1:<port>``. A native target has no mail capture and no Compose
+    services to forward to, so only the ``share`` entry is accepted.
     """
+    native = _runtime_kind(runtime_kind) == RUNTIME_NATIVE
     declared = is_declared(raw)
     if not declared and share is None:
         return None
@@ -432,6 +460,9 @@ def parse_declaration(raw: object, *, routes: list[dict], compose: dict, secrets
         validate_linked_access(share_own["linked_access"], suffixes)
     if not isinstance(entries, dict) or (not entries and share_own is None):
         raise _invalid("entries must be a non-empty mapping")
+    if native and (entries or "capture" in service):
+        raise _invalid("a native target's gate serves only the share block; entries and capture "
+                       "need Compose services")
     needs_capture = any(not isinstance(item, dict) or item.get("mode") != "site_gate"
                         for item in entries.values())
     capture = None
@@ -447,7 +478,8 @@ def parse_declaration(raw: object, *, routes: list[dict], compose: dict, secrets
                                 suffixes=suffixes, upstreams=set(background))
               for name, item in entries.items()}
     if share_own is not None:
-        parsed[SHARE_ENTRY] = _share_entry(share_own, gate_hosts=gate_hosts, compose=compose)
+        parsed[SHARE_ENTRY] = _share_entry(share_own, gate_hosts=gate_hosts, compose=compose,
+                                           native=native)
         for name in share_own["stack_sign_in"]:
             if parsed.get(name, {}).get("mode") not in ("magic_link", "inbox_gate"):
                 raise _invalid(f"share.stack_sign_in names {name!r}, which is not a magic_link or "
@@ -518,14 +550,21 @@ def validate_route_sign_in(share: dict, entries: dict, routes: list[dict], *,
         raise _invalid("share.inbox_sign_in must name a listed inbox_gate entry")
 
 
-def _share_entry(share: dict, *, gate_hosts: set[str], compose: dict) -> dict:
-    """The reserved site_gate entry a ``share:`` block puts in front of the routed service."""
+def _share_entry(share: dict, *, gate_hosts: set[str], compose: dict, native: bool = False) -> dict:
+    """The reserved site_gate entry a ``share:`` block puts in front of the routed service.
+
+    A Compose gate reaches the service by its Compose name; a native gate runs on
+    the host and reaches it on loopback.
+    """
     if share["hostname"] not in gate_hosts:
         raise _invalid("share.hostname must be a served alias of this target, not its primary hostname")
     port = int(compose["container_port"])
+    if native and not 1 <= port <= 65535:
+        raise _invalid("a native target's routed port must be 1 to 65535")
+    host = "127.0.0.1" if native else compose["service"]
     return {"mode": "site_gate", "requires_email": False, "hostname": share["hostname"],
             "path": f"{SITE_PATH_PREFIX}{SHARE_ENTRY}", "ttl_seconds": DEFAULT_LINK_SECONDS,
-            "upstream": f"http://{compose['service']}:{port}", "landing_path": "/"}
+            "upstream": f"http://{host}:{port}", "landing_path": "/"}
 
 
 def enabled_until_epoch(declaration: dict) -> int:
@@ -638,7 +677,7 @@ def revision_keys(keys) -> tuple[str, ...]:
 
 
 def render_service(declaration: dict, gate_port: int | None = None, *, target_digest: str | None = None,
-                   source_revision_keys=()) -> str:
+                   source_revision_keys=(), runtime_kind: str = RUNTIME_COMPOSE) -> str:
     """Render the Compose service block; it joins the override's ``services:``.
 
     With ``gate_port`` the service publishes on that loopback port only, so the front
@@ -646,6 +685,9 @@ def render_service(declaration: dict, gate_port: int | None = None, *, target_di
     ``source_revision_keys`` is passed by reference from the apply's environment
     file, the same value the application's own services receive.
     """
+    if _runtime_kind(runtime_kind) != RUNTIME_COMPOSE:
+        raise LoginServiceError("login_service_runtime_mismatch",
+                                "a native target's gate is a systemd unit (native_login_unit), not a Compose service")
     keys = revision_keys(source_revision_keys)
     source = _runtime_source()
     config = _b64(json.dumps(runtime_config(declaration, target_digest=target_digest), sort_keys=True, separators=(",", ":")).encode())
@@ -723,12 +765,16 @@ exec(_VERSION_SOURCE, _version_rules)  # noqa: S102 -- fixed module text, also s
 
 
 def preflight_command(prefix: str, capture_service: str | None, upstreams: list[str] = (),
-                      gate_port: int | None = None) -> str:
+                      gate_port: int | None = None, *, runtime_kind: str = RUNTIME_COMPOSE) -> str:
     """A read-only remote probe; its output is counts, never Compose values.
 
     ``login_ports`` counts every published port of the login service except the one
-    managed loopback mapping ``127.0.0.1:<gate_port>:8080``.
+    managed loopback mapping ``127.0.0.1:<gate_port>:8080``. It runs ``docker``, so
+    a native target refuses it: its gate has no Compose topology to probe.
     """
+    if _runtime_kind(runtime_kind) != RUNTIME_COMPOSE:
+        raise LoginServiceError("login_service_runtime_mismatch",
+                                "a native target has no Compose topology; its gate needs no Docker probe")
     program = "\n".join((
         "import json,subprocess,sys",
         "command,capture,login,upstreams,gate=sys.argv[1:6]",
@@ -757,7 +803,14 @@ def preflight_command(prefix: str, capture_service: str | None, upstreams: list[
                        json.dumps(sorted(upstreams)), str(int(gate_port)) if gate_port else ""])
 
 
-def check_preflight(output: object) -> None:
+def check_preflight(output: object, *, runtime_kind: str = RUNTIME_COMPOSE) -> None:
+    """Refuse a Compose gate on a too-old Docker or with a published port.
+
+    A native gate (``runtime_kind="native"``) skips it: no Docker version rule
+    applies, and the unit binds loopback only by construction.
+    """
+    if _runtime_kind(runtime_kind) == RUNTIME_NATIVE:
+        return
     try:
         observed = json.loads(str(output))
     except ValueError:
@@ -788,6 +841,40 @@ def check_preflight(output: object) -> None:
                                 "target) may publish ports only on loopback")
     if login_ports:
         raise LoginServiceError("login_port_published", f"{SERVICE_NAME} must not publish a port")
+
+
+def native_login_unit(declaration: dict, *, target_name: str, target_port: int,
+                      secrets: dict | None = None, target_digest: str | None = None,
+                      controller=None, start: bool = True) -> dict:
+    """Install (and start) ``sandbox-login@<target>.service`` for a native target.
+
+    The unit listens on ``127.0.0.1:<target_port + 3000>`` (``gate_loopback_port``)
+    and runs the same runtime file and config as the Compose gate. ``secrets``
+    holds values by ``SANDBOX_LOGIN_*`` name; they go to the unit's 0600
+    environment file over stdin, never argv. No container engine is involved.
+    """
+    from sandbox.hosting.native.login_unit import LoginUnitController
+    if declaration.get("capture") or any(
+            name != SHARE_ENTRY for name in (declaration.get("entries") or {})):
+        raise LoginServiceError("login_service_invalid",
+                                "a native target's gate serves only the share block")
+    secrets = dict(secrets or {})
+    if declaration.get("vouch_secret") and not secrets.get("SANDBOX_LOGIN_VOUCH_KEY"):
+        raise LoginServiceError("login_service_secret_missing",
+                                "share.vouch_secret is declared but SANDBOX_LOGIN_VOUCH_KEY was not given")
+    if not declaration.get("vouch_secret"):
+        secrets.pop("SANDBOX_LOGIN_VOUCH_KEY", None)
+    controller = controller or LoginUnitController()
+    port = gate_loopback_port(target_port)
+    installed = controller.install_or_update(
+        target_name, port, runtime_config(declaration, target_digest=target_digest), secrets)
+    result = {"ok": True, "runtime_kind": RUNTIME_NATIVE, "unit": installed["unit"],
+              "login_port": port, "installed": True}
+    if start:
+        status = controller.start(target_name)
+        result["state"] = status.get("state")
+        result["ok"] = status.get("state") == "active"
+    return result
 
 
 def render_token_record(entry: str, token_hash: str, issued_at: int, expires_at: int,

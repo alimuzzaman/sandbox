@@ -353,6 +353,242 @@ def _target_dns_records(record: dict | None) -> list[dict]:
     return records
 
 
+def _dns_plan_rows(state: dict, key: str, record: dict | None, project: str,
+                   environment: str) -> tuple[list[dict], list[dict] | None]:
+    """(DNS rows destroy would act on, shared coverage rows it keeps or None)."""
+    held = _records_held_elsewhere(state, key)
+    dns = []
+    shared_coverage_retained = None
+    claims = _coverage_claims(record)
+    if claims:
+        shared_coverage_retained = [
+            {"hostname": claim.get("hostname") or f"{project}-{environment}.{claim['zone']}", "zone": claim["zone"]}
+            for claim in claims
+        ]
+    for item in _target_dns_records(record):
+        if item.get("created_id") or item.get("previous"):
+            shared = bool(_record_identities(item) & held)
+            action = ("keep_shared" if shared else
+                      "keep_unverifiable" if _snapshot_untrusted(item) else
+                      "restore_previous" if item.get("previous") else "delete")
+            dns.append({"zone_id": item["zone_id"], "action": action,
+                        "record_id": (item.get("previous") or {}).get("id") or item.get("created_id"),
+                        "verifiable": isinstance(item.get("applied"), dict) and not _snapshot_untrusted(item)})
+    return dns, shared_coverage_retained
+
+
+def _record_fences(record: dict | None) -> list[str]:
+    fences = [field for field in ("active_operation", "recovery_uncertainty")
+              if record is not None and record.get(field) is not None]
+    activation = (record or {}).get("image_activation")
+    if isinstance(activation, dict) and activation.get("active") is not None:
+        fences.append("image_activation")
+    return fences
+
+
+# -- native targets (docs/research/rexenv-runtime.md section 7) ----------------------
+#
+# A native target runs RexEnv sites, external loopback upstreams and the login
+# gate as ``sandbox-login@<target>.service``; it has no Compose project. Its host
+# state record says so with ``runtime_kind: "native"`` and a ``native_target``
+# block (``sandbox.hosting.native.models.NativeTargetRecord``). A record without
+# either stays on the Compose path, unchanged. The native path never runs
+# ``docker``: it removes the incarnation-bound front-door route, the login unit
+# and the Sandbox-owned sites (on a ``site_id`` match), and leaves every
+# ``upstream`` service alone.
+
+NATIVE_RUNTIME_KIND = "native"
+# ``sudo -n`` unless the remote shell already runs as root.
+_SUDO_N = 'if [ "$(id -u)" = 0 ]; then SUDO=; else SUDO="sudo -n"; fi; '
+
+
+def is_native_record(record) -> bool:
+    """Whether a target record declares the native runtime (never true for a Compose record)."""
+    return isinstance(record, dict) and (
+        record.get("runtime_kind") == NATIVE_RUNTIME_KIND or isinstance(record.get("native_target"), dict))
+
+
+def native_target(record, project: str, environment: str):
+    """The validated ``NativeTargetRecord`` of a native record; None for a Compose one.
+
+    Fails closed: a native record with no block, a block that does not parse,
+    a conflicting ``runtime_kind`` or a block naming another target refuses
+    before anything is removed.
+    """
+    if not is_native_record(record):
+        return None
+    kind = record.get("runtime_kind")
+    if kind not in (None, NATIVE_RUNTIME_KIND):
+        raise DestroyError(f"the target record declares runtime_kind {kind!r} next to a native_target block",
+                           "native_target_invalid")
+    block = record.get("native_target")
+    if not isinstance(block, dict):
+        raise DestroyError("the target record is native but has no native_target block; nothing removed",
+                           "native_target_missing")
+    from sandbox.hosting.native.models import NativeHostingError, NativeTargetRecord
+    try:
+        parsed = NativeTargetRecord.from_json(block)
+    except NativeHostingError as exc:
+        raise DestroyError(f"native_target is invalid: {exc.message}", exc.code) from None
+    if (parsed.project, parsed.environment) != (project, environment):
+        raise DestroyError("native_target names another target", "state_mismatch")
+    return parsed
+
+
+def _argv_over_shell(run):
+    """An argv runner (``LoginUnitController``/``RexClient`` shape) over ``run(command, timeout, input)``.
+
+    A leading ``sudo -n`` becomes ``$SUDO``, empty when the shell is already root.
+    """
+    def runner(argv, *args, timeout, input=None, **_ignored):
+        argv = [str(item) for item in argv]
+        prefix = ""
+        if argv[:2] == ["sudo", "-n"]:
+            argv, prefix = argv[2:], _SUDO_N + "$SUDO "
+        return run(prefix + shlex.join(argv), max(1, int(timeout)), input)
+    return runner
+
+
+def native_wp_dir_command(path: str) -> str:
+    """Shell that removes one Sandbox-owned ``wp_dir``; a symlink or moved path is refused (exit 3)."""
+    from sandbox.hosting.native.models import validate_wp_dir
+    target = shlex.quote(validate_wp_dir(path))
+    return (
+        "set -u; " + _SUDO_N +
+        f"if [ ! -e {target} ] && [ ! -L {target} ]; then echo wp_dir=absent; exit 0; fi; "
+        f'if [ -L {target} ] || [ ! -d {target} ] || [ "$(readlink -f -- {target})" != {target} ]; then '
+        "echo wp_dir=unsafe; exit 3; fi; "
+        f"$SUDO rm -rf -- {target} || exit 1; "
+        f"if [ -e {target} ] || [ -L {target} ]; then exit 4; fi; echo wp_dir=removed"
+    )
+
+
+def native_collaborators(run):
+    """``(rex_client, login_controller, wp_dir_remover)`` that act through ``run``.
+
+    ``run(command, timeout, input)`` runs one shell command where the target
+    lives (SSH from a controller, ``sh -c`` on the host) and returns a
+    ``CompletedProcess``. Nothing here starts a container engine.
+    """
+    from sandbox.hosting.native.login_unit import LoginUnitController
+    from sandbox.hosting.native.models import NativeHostingError
+    from sandbox.runtimes.rexenv.client import RexClient
+    argv_runner = _argv_over_shell(run)
+
+    def remove_wp_dir(path: str) -> dict:
+        result = run(native_wp_dir_command(path), 300, None)
+        words = (getattr(result, "stdout", "") or "").split()
+        if result.returncode == 3:
+            raise NativeHostingError("wp_dir_unsafe", f"{path} is not a plain directory; left in place")
+        if result.returncode != 0 or not {"wp_dir=removed", "wp_dir=absent"} & set(words):
+            raise NativeHostingError("wp_dir_still_present", f"{path} was not removed (exit {result.returncode})")
+        removed = "wp_dir=removed" in words
+        return {"path": path, "removed": removed, "state": "absent"}
+
+    return (RexClient(runner=argv_runner),
+            LoginUnitController(argv_runner, privileged=("sudo", "-n")),
+            remove_wp_dir)
+
+
+def native_route_name(native) -> str:
+    """The incarnation-bound nginx route owner name (``sandbox-inst-<incarnation>.conf``)."""
+    from sandbox.hosting.front_door import nginx as nginx_edge
+    return nginx_edge.instance_route_name(native.incarnation_id)
+
+
+def ssh_shell(entry: dict):
+    def run(command: str, timeout: int, input=None):
+        return remote.ssh_run(entry, command, timeout=timeout, input_data=input)
+    return run
+
+
+def _native_plan(state: dict, entry: dict, remote_name: str, key: str, name: str, record: dict,
+                 native, front_door: str) -> dict:
+    """``plan`` for a native target: read from the record alone, no remote probe."""
+    from sandbox.hosting.native.models import KIND_REXENV_SITE, KIND_UPSTREAM
+    if native.routes and front_door != "nginx":
+        raise DestroyError("native targets route through the nginx front door; this target records "
+                           f"{front_door}", "front_door_capability_unavailable")
+    dns, shared_coverage_retained = _dns_plan_rows(state, key, record, native.project, native.environment)
+    certificate = record.get("certificate")
+    paths = _paths(remote.resolve_sandbox_home(entry), native.project, native.environment)
+    res = {
+        "target": key, "compose_project": name, "runtime_kind": NATIVE_RUNTIME_KIND,
+        "front_door": front_door, "state_entry": True, "fences": _record_fences(record),
+        "native": {
+            "target_name": native.target_name, "incarnation_id": native.incarnation_id,
+            "route": native_route_name(native) if native.routes else None,
+            "routes": [route.name for route in native.routes],
+            "login_unit": native.login_unit,
+            "sites": [{"name": service.name, "native_name": service.native_name,
+                       "site_id": service.site_id, "wp_dir": service.wp_dir}
+                      for service in native.services_of(KIND_REXENV_SITE)],
+            "upstream_preserved": [service.name for service in native.services_of(KIND_UPSTREAM)],
+            "runtime_dir": paths["runtime"],
+        },
+        "remote": {},
+        "other_environments": _other_environments(state, remote_name, native.project, native.environment),
+        "dns_records": dns,
+        "origin_certificate": certificate.get("id") if isinstance(certificate, dict) else None,
+        "found": True,
+    }
+    if shared_coverage_retained is not None:
+        res["shared_coverage_retained"] = shared_coverage_retained
+    external = _dns_external(record)
+    if external:
+        res["dns_external"] = external
+    return res
+
+
+def native_runtime_dir_command(paths: dict) -> str:
+    """Remove the target's ``runtime/hosts/<project>/<environment>`` without any engine."""
+    runtime = shlex.quote(paths["runtime"])
+    proj_rt = shlex.quote(paths["project_runtime"])
+    return ("set -u; " + _dir_removal_functions(paths["home"])
+            + f"runtime_id=$(dir_identity {runtime}) || exit 6; "
+            + f"project_id=$(dir_identity {proj_rt}) || exit 6; "
+            + _runtime_dir_removal_shell(paths) + "echo runtime=absent")
+
+
+def execute_native_destroy(native, *, run, front_door: str, paths: dict | None,
+                           route_remover=None, collaborators=None) -> dict:
+    """Tear down one native target through ``run``; raises ``DestroyError`` with state kept.
+
+    Order: front-door route, login unit, owned sites (``destroy_native_target``),
+    then the runtime directory. ``upstream`` services are reported, never touched.
+    """
+    from sandbox.hosting.native.services import destroy_native_target
+    if native.routes and front_door != "nginx":
+        raise DestroyError("native targets route through the nginx front door; this target records "
+                           f"{front_door}", "front_door_capability_unavailable")
+    rex_client, login_controller, wp_dir_remover = collaborators or native_collaborators(run)
+    outcome = destroy_native_target(native, rex_client=rex_client, login_controller=login_controller,
+                                    route_remover=route_remover if native.routes else None,
+                                    wp_dir_remover=wp_dir_remover)
+    if not outcome.get("ok"):
+        code = outcome.get("code") or "native_teardown_incomplete"
+        raise DestroyError(f"native teardown incomplete: {outcome.get('error') or code}; state kept", code)
+    if paths is not None:
+        result = run(native_runtime_dir_command(paths), 120, None)
+        if result.returncode != 0 or "runtime=absent" not in (result.stdout or "").split():
+            raise DestroyError(f"runtime directory removal failed (exit {result.returncode}); state kept",
+                               "remote_teardown_incomplete")
+        outcome["runtime_dir"] = "absent"
+    return outcome
+
+
+def _native_teardown(entry: dict, native, found: dict) -> dict:
+    from sandbox.hosting.front_door import nginx as nginx_edge
+    route = native_route_name(native) if native.routes else None
+
+    def remove_route(record):
+        return nginx_edge.remove_route(entry, route)
+
+    paths = _paths(remote.resolve_sandbox_home(entry), native.project, native.environment)
+    return execute_native_destroy(native, run=ssh_shell(entry), front_door=found["front_door"],
+                                  paths=paths, route_remover=remove_route)
+
+
 def plan(state: dict, entry: dict, remote_name: str, project: str, environment: str, *,
          probe=None) -> dict:
     """What destroy would remove. Reads only; ``probe`` is injectable for tests."""
@@ -378,6 +614,9 @@ def plan(state: dict, entry: dict, remote_name: str, project: str, environment: 
     if front_door not in ("nginx", "caddy"):
         raise DestroyError(f"host destroy supports the nginx and caddy front doors; this target uses "
                            f"{front_door}", "front_door_capability_unavailable")
+    native = native_target(record, project, environment)
+    if native is not None:
+        return _native_plan(state, entry, remote_name, key, name, record, native, front_door)
     home = remote.resolve_sandbox_home(entry)
     paths = _paths(home, project, environment)
     route = _route_file(name, front_door)
@@ -389,31 +628,10 @@ def plan(state: dict, entry: dict, remote_name: str, project: str, environment: 
                                "remote_probe_failed")
         probe = parse_probe(result.stdout)
     others = _other_environments(state, remote_name, project, environment)
-    held = _records_held_elsewhere(state, key)
-    dns = []
-    shared_coverage_retained = None
-    claims = _coverage_claims(record)
-    if claims:
-        shared_coverage_retained = [
-            {"hostname": claim.get("hostname") or f"{project}-{environment}.{claim['zone']}", "zone": claim["zone"]}
-            for claim in claims
-        ]
-    for item in _target_dns_records(record):
-        if item.get("created_id") or item.get("previous"):
-            shared = bool(_record_identities(item) & held)
-            action = ("keep_shared" if shared else
-                      "keep_unverifiable" if _snapshot_untrusted(item) else
-                      "restore_previous" if item.get("previous") else "delete")
-            dns.append({"zone_id": item["zone_id"], "action": action,
-                        "record_id": (item.get("previous") or {}).get("id") or item.get("created_id"),
-                        "verifiable": isinstance(item.get("applied"), dict) and not _snapshot_untrusted(item)})
+    dns, shared_coverage_retained = _dns_plan_rows(state, key, record, project, environment)
     certificate = (record or {}).get("certificate")
     origin_cert = certificate.get("id") if isinstance(certificate, dict) else None
-    fences = [field for field in ("active_operation", "recovery_uncertainty")
-              if record is not None and record.get(field) is not None]
-    activation = (record or {}).get("image_activation")
-    if isinstance(activation, dict) and activation.get("active") is not None:
-        fences.append("image_activation")
+    fences = _record_fences(record)
     remote_present = any(probe[k] for k in ("containers", "volumes", "networks", "images", "route", "certs")) \
         or bool(probe["runtime_kb"])
     res = {
@@ -434,6 +652,50 @@ def plan(state: dict, entry: dict, remote_name: str, project: str, environment: 
     return res
 
 
+def _dir_removal_functions(home: str) -> str:
+    """Shell functions ``dir_identity`` and ``remove_dir`` (the guarded walker under ``home``)."""
+    from sandbox.resources.workspace_teardown import privileged_remover_source
+
+    q_home = shlex.quote(json.dumps(home))
+    snapshot = shlex.quote(
+        "import json, os, stat, sys\n"
+        "try:\n"
+        "    info = os.lstat(sys.argv[1])\n"
+        "except FileNotFoundError:\n"
+        "    sys.exit(0)\n"
+        "if not stat.S_ISDIR(info.st_mode):\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps((info.st_dev, info.st_ino)))\n"
+    )
+    walker = shlex.quote(privileged_remover_source())
+    return (
+        f'dir_identity() {{ if [ -e "$1" ] || [ -L "$1" ]; then python3 -I -c {snapshot} "$1"; fi; }}; '
+        'remove_dir() { '
+        f'spec=$(printf \'{{"root":%s,"components":%s,"expected":%s,"empty_only":%s}}\' '
+        f'{q_home} "$1" "$2" "${{3:-false}}"); '
+        f'python3 -I -c {walker} "$spec"; rc=$?; '
+        f'if [ "$rc" = 7 ]; then sudo -n python3 -I -c {walker} "$spec"; else return "$rc"; fi; }}; '
+    )
+
+
+def _runtime_dir_removal_shell(paths: dict) -> str:
+    """Remove ``runtime/hosts/<project>/<environment>`` (and an empty project dir).
+
+    Needs ``_dir_removal_functions`` and the ``runtime_id``/``project_id``
+    identities taken before; fails (exit 6) unless the runtime dir is gone.
+    """
+    home = paths["home"]
+    runtime = shlex.quote(paths["runtime"])
+    runtime_parts = shlex.quote(json.dumps(paths["runtime"][len(home.rstrip("/")) + 1:].split("/")))
+    project_parts = shlex.quote(json.dumps(paths["project_runtime"][len(home.rstrip("/")) + 1:].split("/")))
+    return (
+        'if [ -n "$runtime_id" ]; then '
+        f'remove_dir {runtime_parts} "$runtime_id"; rc=$?; [ "$rc" = 0 ] || [ "$rc" = 6 ] || exit 6; fi; '
+        f'if [ -n "$project_id" ]; then remove_dir {project_parts} "$project_id" true || true; fi; '
+        f"[ ! -e {runtime} ] && [ ! -L {runtime} ] || exit 6; "
+    )
+
+
 def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = False) -> str:
     """Remove the stack and directories; exit non-zero unless all of it is gone.
 
@@ -452,26 +714,10 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
     verifying on the remote host that ``runtime/hosts/<project>`` is empty/gone
     and no remaining container has a Compose working dir inside that source dir.
     """
-    from sandbox.resources.workspace_teardown import privileged_remover_source
-
     label = shlex.quote(f"label=com.docker.compose.project={name}")
     tags, own = _image_tag_filter(name)
     runtime = shlex.quote(paths["runtime"])
     home = paths["home"]
-    q_home = shlex.quote(json.dumps(home))
-    snapshot = shlex.quote(
-        "import json, os, stat, sys\n"
-        "try:\n"
-        "    info = os.lstat(sys.argv[1])\n"
-        "except FileNotFoundError:\n"
-        "    sys.exit(0)\n"
-        "if not stat.S_ISDIR(info.st_mode):\n"
-        "    sys.exit(1)\n"
-        "print(json.dumps((info.st_dev, info.st_ino)))\n"
-    )
-    walker = shlex.quote(privileged_remover_source())
-    runtime_parts = shlex.quote(json.dumps(paths["runtime"][len(home.rstrip("/")) + 1:].split("/")))
-    project_parts = shlex.quote(json.dumps(paths["project_runtime"][len(home.rstrip("/")) + 1:].split("/")))
     proj_rt = shlex.quote(paths["project_runtime"])
     # A blue-green side project a failed apply left serving (sandbox/hosting/blue_green.py):
     # its containers and its Sandbox-labelled network; it owns no volumes.
@@ -519,12 +765,7 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
         )
     return (
         "set -u; docker info >/dev/null 2>&1 || exit 3; "
-        f'dir_identity() {{ if [ -e "$1" ] || [ -L "$1" ]; then python3 -I -c {snapshot} "$1"; fi; }}; '
-        'remove_dir() { '
-        f'spec=$(printf \'{{"root":%s,"components":%s,"expected":%s,"empty_only":%s}}\' '
-        f'{q_home} "$1" "$2" "${{3:-false}}"); '
-        f'python3 -I -c {walker} "$spec"; rc=$?; '
-        f'if [ "$rc" = 7 ]; then sudo -n python3 -I -c {walker} "$spec"; else return "$rc"; fi; }}; '
+        f"{_dir_removal_functions(home)}"
         f'runtime_id=$(dir_identity {runtime}) || exit 6; '
         f'project_id=$(dir_identity {proj_rt}) || exit 6; '
         f"docker ps -aq --filter {side} | xargs -r docker rm -f -v >/dev/null || exit 4; "
@@ -535,10 +776,7 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
         f"t=$({tags}) || exit 3; "
         f"printf '%s\\n' \"$t\" | grep -E {own} | xargs -r docker rmi >/dev/null || exit 5; "
         f"{_named_images_shell(own)}"
-        'if [ -n "$runtime_id" ]; then '
-        f'remove_dir {runtime_parts} "$runtime_id"; rc=$?; [ "$rc" = 0 ] || [ "$rc" = 6 ] || exit 6; fi; '
-        f'if [ -n "$project_id" ]; then remove_dir {project_parts} "$project_id" true || true; fi; '
-        f"[ ! -e {runtime} ] && [ ! -L {runtime} ] || exit 6; "
+        f"{_runtime_dir_removal_shell(paths)}"
         f"{source_cleanup}"
         f"c=$(docker ps -aq --filter {label}; docker ps -aq --filter {side}) || exit 3; "
         f"v=$(docker volume ls -q --filter {label}) || exit 3; "
@@ -906,27 +1144,32 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                 fenced = state.setdefault("hosts", {}).setdefault(owned_key, {"compose_project": name})
                 fenced["active_operation"] = dict(fence)
             repository._write(state)
-        paths = _paths(remote.resolve_sandbox_home(entry), project, environment)
-        _remove_edge(entry, name, found["front_door"], bool(found["remote"]["route"]))
-        remove_source = not found["other_environments"] and not _other_lifetime_source_owner(
-            entry, project, name,
-        )
-        result = remote.ssh_run(
-            entry, _remote_teardown_command(name, paths, remove_source=remove_source), timeout=600,
-        )
-        output = (result.stdout or "").split()
-        if result.returncode != 0 or "removed" not in output:
-            raise DestroyError(f"remote teardown incomplete (exit {result.returncode}); state kept",
-                               "remote_teardown_incomplete")
-        found["named_images"] = parse_named_images((result.stdout or "").splitlines())
-        found["deploy_source_cleanup"] = next(
-            (line.removeprefix("source=") for line in output if line in {
-                "source=removed", "source=absent", "source=kept:shared_or_unverified",
-                "source=kept:lock_unavailable", "source=kept:other_runtime", "source=kept:unsafe_path",
-                "source=kept:active_apply", "source=kept:container", "source=kept:mount",
-            }),
-            "unknown",
-        )
+        native = native_target(record, project, environment)
+        if native is not None:
+            # No Compose project: route, login unit, owned sites, runtime dir; never docker.
+            found["native_teardown"] = _native_teardown(entry, native, found)
+        else:
+            paths = _paths(remote.resolve_sandbox_home(entry), project, environment)
+            _remove_edge(entry, name, found["front_door"], bool(found["remote"]["route"]))
+            remove_source = not found["other_environments"] and not _other_lifetime_source_owner(
+                entry, project, name,
+            )
+            result = remote.ssh_run(
+                entry, _remote_teardown_command(name, paths, remove_source=remove_source), timeout=600,
+            )
+            output = (result.stdout or "").split()
+            if result.returncode != 0 or "removed" not in output:
+                raise DestroyError(f"remote teardown incomplete (exit {result.returncode}); state kept",
+                                   "remote_teardown_incomplete")
+            found["named_images"] = parse_named_images((result.stdout or "").splitlines())
+            found["deploy_source_cleanup"] = next(
+                (line.removeprefix("source=") for line in output if line in {
+                    "source=removed", "source=absent", "source=kept:shared_or_unverified",
+                    "source=kept:lock_unavailable", "source=kept:other_runtime", "source=kept:unsafe_path",
+                    "source=kept:active_apply", "source=kept:container", "source=kept:mount",
+                }),
+                "unknown",
+            )
         client, client_error = None, None
         if found["_records"] or found["origin_certificate"]:
             try:
@@ -1078,6 +1321,8 @@ def render(result: dict, *, confirmed: bool) -> str:
         kept = _kept_text(result.get("remote") or {})
         text = f"{result['target']}: nothing to remove" + (f"; {kept}" if kept else "")
         return "\n".join([text, *(f"  {line}" for line in _forgotten_lines(result))])
+    if result.get("runtime_kind") == NATIVE_RUNTIME_KIND:
+        return _render_native(result, confirmed=confirmed)
     r = result["remote"]
     lines = [f"{result['target']} ({result['compose_project']}, {result['front_door']} front door)"]
     lines.append(f"  containers {r['containers']}, volumes {r['volumes']}, images {r['images']}")
@@ -1123,6 +1368,33 @@ def render(result: dict, *, confirmed: bool) -> str:
     else:
         lines.append("removed")
         lines.extend(f"  {line}" for line in _named_result_lines(result))
+        lines.extend(f"  {line}" for line in _forgotten_lines(result))
+    return "\n".join(lines)
+
+
+def _render_native(result: dict, *, confirmed: bool) -> str:
+    native = result.get("native") or {}
+    lines = [f"{result['target']} (native, {native.get('incarnation_id')}, {result['front_door']} front door)"]
+    lines.append(f"  front-door route {native.get('route') or 'none'}")
+    lines.append(f"  login gate {native.get('login_unit') or 'none'}")
+    for site in native.get("sites") or ():
+        lines.append(f"  RexEnv site {site['native_name']} (site_id {site.get('site_id') or 'unrecorded'}), "
+                     f"wp_dir {site['wp_dir']}")
+    for name in native.get("upstream_preserved") or ():
+        lines.append(f"  upstream {name} is run by someone else; left untouched")
+    lines.append(f"  runtime dir {native.get('runtime_dir')}")
+    for row in result.get("dns_records") or ():
+        note = "" if row.get("verifiable") else " (applied before verification; check it by hand)"
+        lines.append(f"  DNS {row['action']} {row['record_id']}{note}")
+    for hostname in result.get("dns_external") or []:
+        lines.append(f"  DNS for {hostname} is managed outside Sandbox; left untouched")
+    lines.append(f"  origin certificate {'yes' if result.get('origin_certificate') else 'none recorded'}")
+    if result.get("fences"):
+        lines.append("  fenced by " + ", ".join(result["fences"]) + " (needs --clear-fenced)")
+    if not confirmed:
+        lines.append("dry run; re-run with --confirm to remove")
+    else:
+        lines.append("removed")
         lines.extend(f"  {line}" for line in _forgotten_lines(result))
     return "\n".join(lines)
 

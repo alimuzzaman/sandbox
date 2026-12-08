@@ -7,6 +7,11 @@ The steady state never changes: one base project on loopback port P. During an
 apply the new revision's colored services run as the side project on
 P + SIDE_OFFSET, the route moves there, the base is recreated, and the route
 moves back.
+
+Side-loading needs a Compose model. A native target (``runtime_kind: "native"``
+or a ``native_target`` block, docs/research/rexenv-runtime.md section 7) has
+none: every rule here classifies it as :class:`Ineligible` before reading any
+Compose key, so ``auto`` applies it in place.
 """
 from __future__ import annotations
 
@@ -23,12 +28,33 @@ class Ineligible(ValueError):
     """This apply cannot side-load; `auto` falls back to in-place."""
 
 
-def validate(deploy: dict, compose: dict) -> dict:
+NATIVE_RUNTIME_KIND = "native"
+NATIVE_INELIGIBLE = "native targets manage blue-green via systemd socket proxies / upstream"
+
+
+def is_native(validated: object) -> bool:
+    """Whether a validated target (or its record) declares the native runtime."""
+    return isinstance(validated, dict) and (
+        validated.get("runtime_kind") == NATIVE_RUNTIME_KIND
+        or isinstance(validated.get("native_target"), dict))
+
+
+def require_compose(validated: object) -> None:
+    """Raise :class:`Ineligible` for a native target, before any Compose key is read."""
+    if is_native(validated):
+        raise Ineligible(NATIVE_INELIGIBLE)
+
+
+def validate(deploy: dict, compose: dict | None, *, runtime_kind: str = "compose") -> dict:
     """Return {"strategy", "shared", "colored"} from deploy.strategy / deploy.blue_green.
 
     shared: stateful services that stay single. colored: side-loaded services
     allowed to mount data (a named volume or writable bind) beside the running
     revision, e.g. WordPress on its docroot; any other data mount refuses.
+
+    A native target always applies in place: ``auto`` and ``in-place`` give an
+    empty in-place plan, and an explicit ``blue-green`` or ``deploy.blue_green``
+    block raises :class:`Ineligible`.
     """
     strategy = deploy.get("strategy", "auto")
     if strategy not in STRATEGIES:
@@ -36,6 +62,12 @@ def validate(deploy: dict, compose: dict) -> dict:
     block = deploy.get("blue_green", {})
     if not isinstance(block, dict) or set(block) - {"shared", "colored"}:
         raise ValueError("deploy.blue_green accepts only shared and colored")
+    if runtime_kind == NATIVE_RUNTIME_KIND:
+        if strategy == "blue-green" or block:
+            raise Ineligible(NATIVE_INELIGIBLE)
+        return {"strategy": "in-place", "shared": [], "colored": []}
+    if runtime_kind != "compose":
+        raise ValueError("runtime_kind must be compose or native")
     declared = [compose["service"], *compose.get("background_services", []),
                 *compose.get("init_services", [])]
     lists = {}
@@ -80,6 +112,7 @@ def side_port(loopback_port: int) -> int:
 
 def split(model: dict, validated: dict, *, gate_service: str | None = None) -> dict:
     """{"colored": [...], "shared": [...]} over the services apply starts."""
+    require_compose(validated)
     compose = validated["compose"]
     services = model.get("services")
     if not isinstance(services, dict):
@@ -154,6 +187,7 @@ def _data_mounts(service: dict) -> list[str]:
 def render_side(model: dict, validated: dict, *, base_project: str, colored: list[str],
                 shared: list[str], port: int) -> dict:
     """The side project's whole Compose model (written as JSON, which Compose reads)."""
+    require_compose(validated)
     compose = validated["compose"]
     services = {}
     for name in colored:

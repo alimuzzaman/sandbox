@@ -21,6 +21,13 @@ Order for each target, every step re-runnable:
 A ``reaped`` record is pruned once its teardown is ``REAPED_RETENTION_SECONDS``
 old and it left no DNS behind (``hoststore.prunable``). Hosted, permanent,
 unclassified and invalid targets are never touched.
+
+A native target (``runtime_kind: "native"`` with a ``native_target`` block in the
+record, docs/research/rexenv-runtime.md section 7) has no Compose project: step
+3 removes its incarnation-bound route, ``sandbox-login@<target>.service``, its
+Sandbox-owned RexEnv sites (on a ``site_id`` match) and its runtime directory
+through ``host destroy``'s native path, never runs ``docker``, and leaves every
+``upstream`` service alone.
 """
 from __future__ import annotations
 
@@ -302,6 +309,67 @@ def _prune(store: hs.Store, manifest: Manifest, now: int, keys: list[str], run_i
     return pruned
 
 
+def _native_target(record: hs.TargetRecord):
+    """The native target a lifetime record carries (``runtime_kind: "native"``), or None.
+
+    Both fields live in the record's ``extra``; a Compose record has neither.
+    """
+    from sandbox.hosting import destroy
+    try:
+        return destroy.native_target(record.extra, record.project, record.environment)
+    except destroy.DestroyError as exc:
+        raise RuntimeError(exc.code) from None
+
+
+def _native_teardown(home: Path, record: hs.TargetRecord, native, manifest: Manifest,
+                     runner: Runner) -> dict:
+    """Reap a native target: route, login unit, owned sites, runtime dir; never ``docker``.
+
+    ``upstream`` services belong to someone else and are only reported.
+    """
+    from sandbox.hosting import destroy
+    from sandbox.hosting.front_door import nginx as nginx_edge
+    from sandbox.hosting.native.models import KIND_REXENV_SITE
+    name = record.compose_project
+    if native.routes and record.front_door != "nginx":
+        raise RuntimeError("front_door_capability_unavailable")
+    paths = destroy._paths(str(home), record.project, record.environment)
+    route = nginx_edge.instance_route_file(native.incarnation_id) if native.routes else None
+    reason = record.reap_run.reason if record.reap_run else None
+    sites = native.services_of(KIND_REXENV_SITE)
+    intents = ([("route", route)] if route else []) \
+        + ([("login_unit", native.login_unit)] if native.login_unit else []) \
+        + [("rexenv_site", f"{service.native_name}#{service.site_id}") for service in sites] \
+        + [("wp_dir", service.wp_dir) for service in sites] \
+        + ([("runtime", paths["runtime"])] if Path(paths["runtime"]).exists() else [])
+    for kind, item in intents:
+        manifest.append({"phase": "intent", "kind": kind, "path": item, "compose_project": name,
+                         "incarnation_id": native.incarnation_id, "reason": reason})
+
+    def run(command: str, timeout: int, input=None):
+        if input is not None:
+            raise RuntimeError("the reaper never writes through stdin")
+        return runner(command, timeout)
+
+    def remove_route(_record):
+        result = runner(nginx_edge.transaction_command(route, None, "absent", operation="reap", remove=True),
+                        nginx_edge.TRANSACTION_TIMEOUT_SECONDS + 30)
+        if result.returncode != 0:
+            raise RuntimeError(f"route removal failed (exit {result.returncode})")
+        return {"state": "removed", "file": route}
+
+    try:
+        outcome = destroy.execute_native_destroy(native, run=run, front_door=record.front_door,
+                                                 paths=paths, route_remover=remove_route)
+    except destroy.DestroyError as exc:
+        raise RuntimeError(f"native teardown incomplete ({exc.code})") from None
+    removed = {kind: sum(1 for item_kind, _item in intents if item_kind == kind)
+               for kind in ("route", "login_unit", "rexenv_site", "wp_dir", "runtime")}
+    return {"removed": removed, "source_removed": False, "source": "kept:native",
+            "named_images": {"removed": [], "kept": []}, "runtime_kind": "native",
+            "upstream_preserved": outcome.get("upstream_preserved", [])}
+
+
 def _teardown(home: Path, record: hs.TargetRecord, store: hs.Store, manifest: Manifest,
               runner: Runner) -> dict:
     # A legacy deletion path cannot substitute for the original live gate
@@ -313,6 +381,9 @@ def _teardown(home: Path, record: hs.TargetRecord, store: hs.Store, manifest: Ma
     name = record.compose_project
     if name != destroy.compose_name(record.project, record.environment):
         raise RuntimeError("record identity does not match its compose project")
+    native = _native_target(record)
+    if native is not None:
+        return _native_teardown(home, record, native, manifest, runner)
     front_door = record.front_door
     paths = destroy._paths(str(home), record.project, record.environment)
     route = destroy._route_file(name, front_door)

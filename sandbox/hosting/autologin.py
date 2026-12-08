@@ -1,4 +1,11 @@
-"""Bounded WordPress sign-ins using a database pool and connection-scoped lock."""
+"""Bounded WordPress sign-ins using a database pool and connection-scoped lock.
+
+A Compose target installs the mu-plugin through ``docker compose exec`` (the
+caller in ``sandbox.commands.hosting``). A native ``rexenv-site`` target
+(docs/research/rexenv-runtime.md section 7) has no container: ``native_install``
+writes the plugin into the site's ``wp_dir`` and registers a sign-in through
+``RexClient.run``, inside the RexEnv instance.
+"""
 from __future__ import annotations
 
 import base64
@@ -6,7 +13,26 @@ import hashlib
 import json
 import re
 
+NATIVE_PLUGIN_PATH = "wp-content/mu-plugins/sandbox-host-autologin.php"
+NATIVE_MEMORY_LIMIT = "1024M"
+NATIVE_TIMEOUT_SECONDS = 120
+_RELATIVE_PHP = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*\.php\Z")
+
+
+class AutologinError(RuntimeError):
+    """A native install or registration failed; ``code`` is stable for callers."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+
+
 _SCRIPT = """(function(){var token=location.hash.slice(1);history.replaceState(null,'',location.pathname+location.search);if(/^[A-Za-z0-9_-]{43}$/.test(token)){var f=document.forms[0];f.elements.sandbox_autologin.value=token;f.submit();}else{document.getElementById('note').textContent='Open a fresh sign-in link from the stack page.';}})();"""
+
+
+def _php_literal(value: str) -> str:
+    """A single-quoted PHP string literal (only backslash and quote are special there)."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
 def render_plugin() -> str:
@@ -24,9 +50,7 @@ def register_script(container_path: str, token_hash: str, user: str, issued_at: 
     """PHP CLI program; bootstrap this site's WordPress, then register only a hash."""
     if not re.fullmatch(r"[0-9a-f]{64}", token_hash):
         raise ValueError("autologin hash must be SHA-256 hex")
-    # JSON uses the same quoting rules needed for these PHP string literals, except '$'.
-    def literal(value: str) -> str:
-        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    literal = _php_literal
     return (f"$directory = dirname({literal(container_path)}); "
             "while (!is_file($directory . '/wp-load.php')) { "
             "$parent = dirname($directory); if ($parent === $directory) { exit(71); } $directory = $parent; } "
@@ -152,3 +176,61 @@ add_action('init', static function () {
     exit;
 }, 1);
 '''
+
+
+def native_plugin_path(wp_dir: str, relative: str = NATIVE_PLUGIN_PATH) -> str:
+    """The plugin's absolute path inside a native site's ``wp_dir``; never outside it."""
+    from sandbox.hosting.native.models import validate_wp_dir
+    root = validate_wp_dir(wp_dir)
+    if not isinstance(relative, str) or not _RELATIVE_PHP.fullmatch(relative) \
+            or any(part in (".", "..") for part in relative.split("/")):
+        raise AutologinError("autologin_path_invalid", "the plugin path must be a relative .php path")
+    return f"{root}/{relative}"
+
+
+def native_install_script(target: str, plugin: str) -> str:
+    """PHP CLI program: write ``plugin`` to ``target`` atomically, then prove it landed."""
+    digest = hashlib.sha256(plugin.encode()).hexdigest()
+    payload = base64.b64encode(plugin.encode()).decode()
+    return ("umask(0022); "
+            f"$t={_php_literal(target)}; $d=dirname($t); "
+            "if (!is_dir($d) && !mkdir($d,0755,true)) exit(74); "
+            f"$bytes=base64_decode({_php_literal(payload)}, true); if ($bytes===false) exit(76); "
+            "$tmp=$t.'.tmp.'.getmypid(); "
+            "if (file_put_contents($tmp,$bytes)!==strlen($bytes) || !chmod($tmp,0644) || !rename($tmp,$t)) "
+            "{ @unlink($tmp); exit(75); } "
+            f"if (!is_file($t) || hash_file('sha256',$t)!=={_php_literal(digest)}) exit(77);")
+
+
+def native_install(service, *, rex_client, key: str, registration: dict | None = None,
+                   relative: str = NATIVE_PLUGIN_PATH,
+                   timeout: int = NATIVE_TIMEOUT_SECONDS) -> dict:
+    """Install the autologin mu-plugin into a native ``rexenv-site`` and optionally register a sign-in.
+
+    ``registration`` is ``{"token_hash", "user", "issued_at", "expires_at"}``; only
+    the hash reaches the site. Both steps run as PHP through ``rex_client.run``
+    with ``cwd`` set to the site's ``wp_dir``; nothing runs ``docker``.
+    """
+    from sandbox.hosting.native.models import KIND_REXENV_SITE
+    if getattr(service, "kind", None) != KIND_REXENV_SITE:
+        raise AutologinError("autologin_unsupported_service",
+                             "autologin installs only into a Sandbox-owned rexenv-site")
+    if rex_client is None:
+        raise AutologinError("autologin_runtime_unavailable", "a RexEnv client is required")
+    target = native_plugin_path(service.wp_dir, relative)
+    steps = [("install", native_install_script(target, render_plugin()))]
+    if registration is not None:
+        steps.append(("register", register_script(
+            target, registration["token_hash"], registration["user"],
+            registration["issued_at"], registration["expires_at"])))
+    done = []
+    for step, program in steps:
+        result = rex_client.run(f"{key}-autologin-{step}",
+                                ["php", "-d", f"memory_limit={NATIVE_MEMORY_LIMIT}", "-r", program],
+                                cwd=service.wp_dir, timeout=timeout)
+        if result.returncode != 0:
+            raise AutologinError(f"autologin_{step}_failed",
+                                 f"{service.native_name}: {step} exited {result.returncode}")
+        done.append(step)
+    return {"ok": True, "service": service.name, "native_name": service.native_name,
+            "plugin": target, "steps": done}

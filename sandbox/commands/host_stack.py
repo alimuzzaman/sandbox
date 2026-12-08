@@ -1452,6 +1452,8 @@ def _list_unfiltered(args) -> tuple[dict, dict]:
         # The remote record cannot be read: show this controller's stacks only.
         listing = None
         payload["remote_error"] = {"code": exc.code, "error": exc.detail}
+    server_stacks = (listing or {}).get("server_stacks") if isinstance(listing, dict) else None
+    server_stacks = server_stacks if isinstance(server_stacks, dict) else {}
     stacks, targets, seen = [], [], set()
     for item in (listing or {}).get("records") or []:
         key = (item.get("project"), item.get("environment"))
@@ -1459,10 +1461,22 @@ def _list_unfiltered(args) -> tuple[dict, dict]:
             seen.add(key)
             row = _list_row(local.get(key), item, "present")
             if joined and not row["mine"]:
-                # The server records a joined remote's applies; this direct store
-                # read has only the claim, so `commit` is the claim-time commit.
-                row["commit_source"] = "claim"
-                row["last_apply_source"] = "unavailable_joined"
+                srv = server_stacks.get(item.get("compose_project"))
+                if (isinstance(srv, dict) and srv.get("copy_id") == item.get("copy_id")
+                        and isinstance(srv.get("last_apply"), dict)):
+                    row["commit"] = srv.get("commit")
+                    row["last_apply"] = dict(srv["last_apply"])
+                    if srv.get("manifest") is not None:
+                        row["manifest"] = srv["manifest"]
+                    if isinstance(srv.get("uses"), list):
+                        row["uses"] = list(srv["uses"])
+                    row["commit_source"] = "server"
+                    row["last_apply_source"] = "server"
+                else:
+                    # The server records a joined remote's applies; this direct store
+                    # read has only the claim, so `commit` is the claim-time commit.
+                    row["commit_source"] = "claim"
+                    row["last_apply_source"] = "unavailable_joined"
             stacks.append(row)
         else:
             targets.append({key: item.get(key) for key in RECORD_FIELDS})

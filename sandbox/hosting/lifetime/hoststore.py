@@ -1015,13 +1015,96 @@ def view(record, now):
     return record_to_dict(record, now)
 
 
+def _server_stack_delivery(home, records):
+    """Read-only delivery view from this host's stack registry and job ledger.
+
+    Joined controllers list directly through this store without starting a
+    server-CLI job, so they do not hold ``runtime/stacks/registry.json`` or
+    ``runtime/jobs/registry.sqlite3``. Returning the delivered commit and
+    ``last_apply`` view for each server-held stack copy lets joined clients
+    report the same delivery state as the server-side path.
+    """
+    registry_path = Path(home) / "runtime" / "stacks" / "registry.json"
+    if not registry_path.is_file():
+        return {}
+    try:
+        raw = json.loads(registry_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    stacks = raw.get("stacks") if isinstance(raw, dict) else None
+    if not isinstance(stacks, dict):
+        return {}
+    matched = {}
+    job_ids = set()
+    for rec in stacks.values():
+        if not isinstance(rec, dict):
+            continue
+        project, environment = rec.get("project"), rec.get("environment")
+        if not isinstance(project, str) or not isinstance(environment, str) or not project or not environment:
+            continue
+        compose = compose_project_for(project, environment)
+        record = records.get(compose)
+        if record is None or record.stack is None:
+            continue
+        if rec.get("copy_id") != record.stack.copy_id:
+            continue
+        matched[compose] = rec
+        last = rec.get("last_apply")
+        if isinstance(last, dict) and isinstance(last.get("job_id"), str) and last["job_id"]:
+            job_ids.add(last["job_id"])
+    if not matched:
+        return {}
+    jobs = {}
+    db_path = Path(home) / "runtime" / "jobs" / "registry.sqlite3"
+    if job_ids and db_path.is_file():
+        try:
+            import sqlite3
+            conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+            try:
+                ordered = sorted(job_ids)
+                for offset in range(0, len(ordered), 500):
+                    batch = ordered[offset:offset + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    for job_id, lifecycle, finished_at in conn.execute(
+                        "SELECT job_id, lifecycle, finished_at FROM jobs WHERE job_id IN (%s)" % placeholders,
+                        batch,
+                    ):
+                        jobs[job_id] = {"lifecycle": lifecycle, "finished_at": finished_at}
+            finally:
+                conn.close()
+        except Exception:
+            jobs = {}
+    result = {}
+    for compose, rec in sorted(matched.items()):
+        last = dict(rec.get("last_apply") or {})
+        job = jobs.get(last.get("job_id")) if isinstance(last.get("job_id"), str) else None
+        if job and job.get("lifecycle"):
+            last["status"] = job["lifecycle"]
+            last["finished_at"] = job.get("finished_at")
+        last["at"] = (job or {}).get("finished_at") or last.get("submitted_at")
+        requested = last.get("commit")
+        commit = requested if last.get("status") == "succeeded" and requested else rec.get("commit")
+        result[compose] = {
+            "copy_id": rec.get("copy_id"),
+            "commit": commit,
+            "last_apply": last,
+            "manifest": rec.get("manifest"),
+            "uses": list(rec.get("uses") or []),
+        }
+    return result
+
+
 def _list(store, request, now):
     records, invalid = store.load()
     deployed = store.deployed()
-    return {"records": [view(records[key], now) for key in sorted(records)],
-            "invalid": [{"compose_project": key, "reason": invalid[key]} for key in sorted(invalid)],
-            "unclassified": sorted(deployed - set(records) - set(invalid)),
-            "policy": record_to_policy(store.policy()), "free_bytes": store.free_bytes()}
+    payload = {"records": [view(records[key], now) for key in sorted(records)],
+               "invalid": [{"compose_project": key, "reason": invalid[key]} for key in sorted(invalid)],
+               "unclassified": sorted(deployed - set(records) - set(invalid)),
+               "policy": record_to_policy(store.policy()), "free_bytes": store.free_bytes()}
+    server_stacks = _server_stack_delivery(store.home, records)
+    if server_stacks:
+        payload["server_stacks"] = server_stacks
+    return payload
 
 
 def record_to_policy(policy):

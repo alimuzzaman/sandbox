@@ -470,6 +470,79 @@ class StackSubmissionReleaseTests(unittest.TestCase):
         self.assertEqual(row["commit_source"], "claim")
         self.assertEqual(row["last_apply_source"], "unavailable_joined")
 
+    def test_joined_list_reads_server_delivered_commit_and_last_apply(self):
+        import sqlite3
+        with patch.object(host_stack, "_submit", return_value="job-1"):
+            host_stack._up(self.args("up", confirm=True))
+        records = self.remote_records()
+        compose, record = next(iter(records.items()))
+        copy_id = record.stack.copy_id
+        delivered = "1" * 40
+        failed_claim = "2" * 40
+        # Populate the remote host's server-side stack registry and job ledger.
+        stacks_dir = self.remote_home / "runtime" / "stacks"
+        stacks_dir.mkdir(parents=True, exist_ok=True)
+        key = f"r/{record.stack.slug}"
+        (stacks_dir / "registry.json").write_text(json.dumps({
+            "version": 1,
+            "stacks": {
+                key: {
+                    "remote": "r", "slug": record.stack.slug,
+                    "project": record.project, "environment": record.environment,
+                    "copy_id": copy_id, "commit": delivered,
+                    "manifest": "/srv/stacks/demo/sandbox.hosting.yml",
+                    "uses": ["companion-a"],
+                    "last_apply": {
+                        "job_id": "job-failed-2", "request_id": "req-2",
+                        "commit": failed_claim, "status": "submitted", "submitted_at": 1700000000,
+                    },
+                }
+            },
+        }), encoding="utf-8")
+        jobs_dir = self.remote_home / "runtime" / "jobs"
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(jobs_dir / "registry.sqlite3"))
+        try:
+            conn.execute("CREATE TABLE jobs (job_id TEXT PRIMARY KEY, lifecycle TEXT, finished_at TEXT)")
+            conn.execute("INSERT INTO jobs VALUES (?, ?, ?)",
+                         ("job-failed-2", "failed", "2026-12-08T08:00:00Z"))
+            conn.commit()
+        finally:
+            conn.close()
+
+        self.second_controller()
+        self.entry["joined"] = True
+        row = host_stack._list(self.args("list"))["stacks"][0]
+        self.assertFalse(row["mine"])
+        self.assertEqual(row["commit"], delivered)
+        self.assertEqual(row["commit_source"], "server")
+        self.assertEqual(row["last_apply_source"], "server")
+        self.assertEqual(row["manifest"], "/srv/stacks/demo/sandbox.hosting.yml")
+        self.assertEqual(row["uses"], ["companion-a"])
+        self.assertEqual(row["last_apply"]["status"], "failed")
+        self.assertEqual(row["last_apply"]["commit"], failed_claim)
+        self.assertEqual(row["last_apply"]["at"], "2026-12-08T08:00:00Z")
+
+        # When the job succeeded, delivered_commit prefers last_apply.commit.
+        conn = sqlite3.connect(str(jobs_dir / "registry.sqlite3"))
+        try:
+            conn.execute("UPDATE jobs SET lifecycle='succeeded', finished_at='2026-12-08T08:05:00Z' WHERE job_id='job-failed-2'")
+            conn.commit()
+        finally:
+            conn.close()
+        row2 = host_stack._list(self.args("list"))["stacks"][0]
+        self.assertEqual(row2["commit"], failed_claim)
+        self.assertEqual(row2["last_apply"]["status"], "succeeded")
+
+        # A stale server registry record for a different copy_id is ignored.
+        reg = json.loads((stacks_dir / "registry.json").read_text(encoding="utf-8"))
+        reg["stacks"][key]["copy_id"] = "deadbeef"
+        (stacks_dir / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+        row3 = host_stack._list(self.args("list"))["stacks"][0]
+        self.assertIsNone(row3["last_apply"])
+        self.assertEqual(row3["commit_source"], "claim")
+        self.assertEqual(row3["last_apply_source"], "unavailable_joined")
+
 
 class StackPortAndSubmitTests(unittest.TestCase):
     def test_reserved_ports_span_every_remote_name_and_superseded_claims(self):

@@ -214,7 +214,7 @@ Requires=sandbox-rexenv-netns.service
 After=sandbox-rexenv-netns.service network-online.target
 [Service]
 Type=simple
-ExecStart=$PASTA --runas 0 --foreground --config-net --quiet --no-map-gw --dns-forward $NS_DNS -D $UPSTREAM_DNS -T none -U none -u none -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
+ExecStart=$PASTA --runas 0 --foreground --config-net --quiet --no-map-gw -D $UPSTREAM_DNS -T none -U none -u none -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target"
@@ -225,8 +225,11 @@ WantedBy=multi-user.target"
 # is enough; if not, the fork gets a "caller owns ingress" switch.
 run install -d -o root -g root -m 0755 "$ETC_ROOT/etc-rexenv/dns.d"
 write_file "$ETC_ROOT/etc-rexenv/dns.d/rex" 0644 "# Sandbox RexEnv: resolver owned by the caller, not installed"
-write_file "$ETC_ROOT/resolv.conf" 0644 "# pasta forwards DNS from the namespace's gateway to the host resolver
-nameserver $NS_DNS"
+write_file "$ETC_ROOT/resolv.conf" 0644 "# Host upstream resolver reached via pasta outbound NAT
+nameserver $UPSTREAM_DNS"
+run install -d -o root -g root -m 0755 "/etc/netns/$NETNS"
+write_file "/etc/netns/$NETNS/resolv.conf" 0644 "# Host upstream resolver reached via pasta outbound NAT
+nameserver $UPSTREAM_DNS"
 
 say "service sandbox-rexenv.service (edge ports $EDGE_HTTP/$EDGE_HTTPS)"
 write_file "$UNIT_DIR/sandbox-rexenv.service" 0644 "[Unit]

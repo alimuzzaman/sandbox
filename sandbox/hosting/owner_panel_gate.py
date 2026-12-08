@@ -7,6 +7,7 @@ together issue the non-serializable action-specific grant.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import os
@@ -221,9 +222,14 @@ class GateGrant:
         for key in keys:
             if not isinstance(state["hosts"][key], dict) or busy_reason(state["hosts"][key], None):
                 raise _refuse("owner_share_target_changed")
-        if _running_services(self.owner, compose_project) != {row[2] for row in self.containers if row[4] == "False"}:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            running_future = pool.submit(_running_services, self.owner, compose_project)
+            observed_future = pool.submit(_observe_bound, self.owner, self.snapshot)
+            running = running_future.result()
+            observed = observed_future.result()
+        if running != {row[2] for row in self.containers if row[4] == "False"}:
             raise _refuse("owner_share_target_changed")
-        if _observe_bound(self.owner, self.snapshot) != self.containers:
+        if observed != self.containers:
             raise _refuse("owner_share_gate_changed")
 
 
@@ -339,8 +345,11 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
             program = ("if (fread(STDIN,1)!==chr(1)) exit(73); umask(0022); "
                 f"$t={literal(target)}; $d=dirname($t); "
                 "if (!is_dir($d) && !mkdir($d,0755,true)) exit(74); "
-                "$tmp=$t.'.tmp.'.getmypid(); $bytes=stream_get_contents(STDIN); "
+                "$bytes=stream_get_contents(STDIN); "
+                "if (!is_file($t) || file_get_contents($t)!==$bytes) { "
+                "$tmp=$t.'.tmp.'.getmypid(); "
                 "if (file_put_contents($tmp,$bytes)!==strlen($bytes) || !chmod($tmp,0644) || !rename($tmp,$t)) exit(75); "
+                "} "
                 + autologin.register_script(target, wordpress["token_hash"], wp["user"],
                     wordpress["issued_at"], wordpress["expires_at"]))
             data = autologin.render_plugin().encode()

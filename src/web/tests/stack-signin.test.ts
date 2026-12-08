@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { stackSignInAction } from "../src/ui/stack-signin.ts";
+import { stackSignInAction, signInPendingPage } from "../src/ui/stack-signin.ts";
 
 test("available stack access renders one safe one-time WordPress admin action", () => {
   const html = stackSignInAction({
@@ -33,4 +33,12 @@ test("unknown stack access remains visibly disabled with refresh guidance", () =
 
   assert.match(html, /<button[^>]*disabled/);
   assert.match(html, /Refresh this stack page on its controller/);
+});
+
+test("signInPendingPage renders a safe escaped loading page for the pending tab", () => {
+  const html = signInPendingPage("demo<stack>");
+
+  assert.match(html, /Opening WordPress admin for demo&lt;stack&gt;/);
+  assert.match(html, /Preparing a one-time login link\./);
+  assert.doesNotMatch(html, /<script|https?:|autologin|login_url/i);
 });

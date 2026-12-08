@@ -47,14 +47,16 @@ def render_plugin() -> str:
 
 
 def register_script(container_path: str, token_hash: str, user: str, issued_at: int, expires_at: int) -> str:
-    """PHP CLI program; bootstrap this site's WordPress, then register only a hash."""
+    """PHP CLI program; bootstrap WordPress with SHORTINIT, then register only a hash."""
     if not re.fullmatch(r"[0-9a-f]{64}", token_hash):
         raise ValueError("autologin hash must be SHA-256 hex")
     literal = _php_literal
     return (f"$directory = dirname({literal(container_path)}); "
             "while (!is_file($directory . '/wp-load.php')) { "
             "$parent = dirname($directory); if ($parent === $directory) { exit(71); } $directory = $parent; } "
+            "if (!defined('SHORTINIT')) { define('SHORTINIT', true); } "
             "require $directory . '/wp-load.php'; "
+            f"if (!function_exists('sandbox_host_autologin_register')) {{ require_once {literal(container_path)}; }} "
             "if (!function_exists('sandbox_host_autologin_register')) { exit(72); } "
             f"sandbox_host_autologin_register({literal(token_hash)}, {literal(user)}, "
             f"{int(issued_at)}, {int(expires_at)});")
@@ -143,7 +145,7 @@ function sandbox_host_autologin_same_origin($origin) {
            strtolower($source['host']) === strtolower($site['host']) && $source_port === $site_port;
 }
 
-add_action('init', static function () {
+$sandbox_host_autologin_handle = static function () {
     if (!isset($_GET['sandbox_autologin']) && !isset($_POST['sandbox_autologin'])) { return; }
     header('Cache-Control: no-store');
     header('Referrer-Policy: same-origin');
@@ -152,6 +154,23 @@ add_action('init', static function () {
         header("Content-Security-Policy: default-src 'none'; script-src 'sha256-__SCRIPT_HASH__'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
         echo __PAGE__;
         exit;
+    }
+    if (is_multisite() && function_exists('ms_cookie_constants')) {
+        ms_cookie_constants();
+    }
+    if (function_exists('wp_cookie_constants')) {
+        wp_cookie_constants();
+    }
+    if (function_exists('wp_ssl_constants')) {
+        wp_ssl_constants();
+    }
+    if (defined('WPINC')) {
+        if (is_file(ABSPATH . WPINC . '/vars.php')) {
+            require_once ABSPATH . WPINC . '/vars.php';
+        }
+        if (!function_exists('wp_set_auth_cookie') && is_file(ABSPATH . WPINC . '/pluggable.php')) {
+            require_once ABSPATH . WPINC . '/pluggable.php';
+        }
     }
     if (!sandbox_host_autologin_same_origin($_SERVER['HTTP_ORIGIN'] ?? null) ||
         (isset($_SERVER['HTTP_SEC_FETCH_SITE']) && $_SERVER['HTTP_SEC_FETCH_SITE'] !== 'same-origin')) {
@@ -174,7 +193,11 @@ add_action('init', static function () {
     wp_set_auth_cookie($user->ID, false, is_ssl());
     wp_safe_redirect(is_multisite() ? network_admin_url() : admin_url());
     exit;
-}, 1);
+};
+if (PHP_SAPI !== 'cli') {
+    add_action('muplugins_loaded', $sandbox_host_autologin_handle, 1);
+}
+add_action('init', $sandbox_host_autologin_handle, 1);
 '''
 
 

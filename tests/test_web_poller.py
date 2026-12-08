@@ -71,6 +71,10 @@ class WebPollerTests(unittest.TestCase):
         self.assertRegex(bundle, r'sb\.refreshRemote\(\$\{[A-Za-z0-9_$]+\},true\)')
         self.assertNotIn('JSON.stringify(name)', (ROOT / "src" / "web" / "src" / "pages" / "remote.ts").read_text(encoding="utf-8").replace('esc(JSON.stringify(name))', ''))
 
+    def test_vendored_bundle_contains_sign_in_pending_tab_page(self):
+        bundle = (ROOT / "config" / "sandbox-web.js").read_text(encoding="utf-8")
+        self.assertIn("Opening WordPress admin for ", bundle)
+
 
 if __name__ == "__main__":
     unittest.main()

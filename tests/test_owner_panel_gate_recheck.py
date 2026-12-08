@@ -300,6 +300,29 @@ class GateRecheckTests(unittest.TestCase):
         self.assertFalse(grant.gate_verbs)
         self.assertEqual(grant.wordpress_id, WP_ID)
 
+    def test_wp_admin_effect_skips_redundant_plugin_rewrite_and_uses_shortinit(self):
+        grant = gate.bind(self.request, gate_verbs=False)
+        store = SimpleNamespace(save=lambda row: None)
+        seen = []
+
+        def capture_popen(argv, **_):
+            seen.append(argv)
+            child = SimpleNamespace(pid=4242, returncode=0)
+            child.communicate = lambda data=b"", timeout=None: (b"", b"")
+            child.poll = lambda: child.returncode
+            return child
+
+        with patch.object(gate.subprocess, "Popen", side_effect=capture_popen):
+            reply = gate._execute(
+                grant, "wp_admin", {"id": "a-1", "phase": "prepared"}, store,
+                grant_id="l-" + "0" * 32,
+                wordpress={"token_hash": "0" * 64, "issued_at": 1, "expires_at": 2},
+            )
+        self.assertEqual(reply, {"ok": True})
+        program = seen[0][6]
+        self.assertIn("file_get_contents($t)!==$bytes", program)
+        self.assertIn("define('SHORTINIT', true)", program)
+
 
 
 class _Store:

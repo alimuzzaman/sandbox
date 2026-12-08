@@ -150,6 +150,32 @@ if ($input['op'] === 'request') {
         self.assertEqual(len({origin['message'], bad_format['message'], unknown['message']}), 3)
         self.assertEqual(self.consume(token), 'admin')
 
+    def test_register_script_works_under_shortinit_without_auto_loaded_muplugins(self):
+        wp_root = self.root / "wp"
+        mu_plugin = wp_root / "wp-content" / "mu-plugins" / "sandbox-host-autologin.php"
+        mu_plugin.parent.mkdir(parents=True)
+        mu_plugin.write_text(autologin.render_plugin())
+        runner_head = self.runner.read_text().split("require __DIR__")[0]
+        # Emulate WordPress SHORTINIT: requires SHORTINIT=true and does NOT auto-load mu-plugins.
+        (wp_root / "wp-load.php").write_text(
+            "<?php\nif (!defined('SHORTINIT') || SHORTINIT !== true) { exit(80); }\n"
+        )
+        token = "d" * 43
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        now = int(time.time())
+        script = autologin.register_script(str(mu_plugin), token_hash, "admin", now, now + 120)
+        harness = self.root / "shortinit-register.php"
+        harness.write_text(
+            "<?php\n"
+            + runner_head.replace("<?php\n", "")
+            + "\n"
+            + script + "\n"
+        )
+        result = run_test_process([shutil.which("php"), str(harness)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual(self.consume(token), "admin")
+        self.assertFalse(self.consume(token))
+
 
 class AutologinRefusalTextTest(unittest.TestCase):
     """Runs without PHP: every refusal in the plugin passes the 403 response arg."""
@@ -162,6 +188,22 @@ class AutologinRefusalTextTest(unittest.TestCase):
         # The same-origin guard itself is unchanged.
         self.assertIn('sandbox_host_autologin_same_origin($_SERVER', plugin)
         self.assertIn("$_SERVER['HTTP_SEC_FETCH_SITE'] !== 'same-origin'", plugin)
+
+    def test_register_script_bootstraps_shortinit_and_loads_plugin_directly(self):
+        path = "/var/www/html/wp-content/mu-plugins/x.php"
+        script = autologin.register_script(path, "0" * 64, "admin", 100, 200)
+        shortinit_idx = script.find("define('SHORTINIT', true)")
+        load_idx = script.find("require $directory . '/wp-load.php'")
+        req_idx = script.find(f"require_once '{path}'")
+        self.assertGreater(shortinit_idx, 0)
+        self.assertGreater(load_idx, shortinit_idx)
+        self.assertGreater(req_idx, load_idx)
+
+    def test_rendered_plugin_registers_early_muplugins_loaded_hook(self):
+        plugin = autologin.render_plugin()
+        self.assertIn("add_action('muplugins_loaded', $sandbox_host_autologin_handle, 1)", plugin)
+        for symbol in ("ms_cookie_constants()", "wp_cookie_constants()", "wp_ssl_constants()", "pluggable.php"):
+            self.assertIn(symbol, plugin)
 
 
 @unittest.skipUnless(shutil.which('php') and shutil.which('node') and

@@ -50,6 +50,23 @@ class RuntimeBackendRegistry:
         return tuple(sorted(unique.values(), key=lambda item: (item.order, item.adapter_id)))
 
 
+def register_rexenv_backend(backends: RuntimeBackendRegistry, backend, *, order=25):
+    """Register Sandbox's RexEnv backend for ``owned_native`` WordPress sites.
+
+    The declaration stays as the manifest states it (``implemented_unproven``
+    until the live suite passes); registering only makes the selection
+    resolvable, it does not make the backend adoptable.
+    """
+    from .manifest import RUNTIME_DECLARATIONS
+
+    declaration = next(item for item in RUNTIME_DECLARATIONS
+                       if item["adapter_id"] == "rexenv")
+    return backends.register(
+        "rexenv", backend, project_kinds=("wordpress",), modes=("owned_native",),
+        owner="sandbox.runtimes.rexenv.adapter", order=order, declaration=declaration,
+    )
+
+
 def wordpress_registry(operations, *, capabilities=()) -> AdapterRegistry:
     registry = AdapterRegistry()
     registry.register(

@@ -60,6 +60,7 @@ SCRATCH_ROOT = Path(os.environ.get("SANDBOX_LIVE_REXENV_ROOT")
                     or Path.home() / "sandbox-live-rexenv")
 HELPER = "/usr/local/libexec/sandbox-rexenv-helper"
 FORWARD_PORT = 28088
+MAIL_API_PORT = 28025
 SLICE = "sandbox-rexenv.slice"
 NETNS = "sandbox-rexenv"
 MEMORY_MAX = 4 * 1024 ** 3
@@ -400,7 +401,7 @@ print(json.dumps(result))
 EGRESS_NAME = "api.wordpress.org"
 EGRESS_URL = "https://api.wordpress.org/core/version-check/1.7/"
 METADATA = ("169.254.169.254", 80)
-# Decision 0008: these ports are refused on every address, including public ones.
+# Decision 0010: these ports are refused on every address, including public ones.
 EGRESS_DENIED_PORTS = (2375, 3306, 5432, 6379, 13306, 13307)
 
 
@@ -438,7 +439,7 @@ def wildcard_tcp_ports() -> list[int]:
 
 @unittest.skipUnless(LIVE, LIVE_REASON)
 class NamespaceEgressTest(unittest.TestCase):
-    """Decision 0008: the namespace's egress table, seen from inside it.
+    """Decision 0010: the namespace's egress table, seen from inside it.
 
     Negative: every address the host can reach on a port the host listens on
     for all addresses (the Docker bridge gateway, tailnet and private addresses,
@@ -464,7 +465,9 @@ class NamespaceEgressTest(unittest.TestCase):
         self.assertIn("10.89.1.2", pasta.get("ExecStart", ""))
         self.assertEqual(pasta.get("ActiveState"), "active")
         service = systemctl_show("sandbox-rexenv.service", "NoNewPrivileges", "ProtectHome",
-                                 "ProtectSystem", "ExecStartPre")
+                                 "ProtectSystem", "ExecStartPre", "ActiveState")
+        # Its ExecStartPre=+ check runs inside the namespace; it must still pass.
+        self.assertEqual(service.get("ActiveState"), "active", service)
         self.assertEqual(service.get("NoNewPrivileges"), "yes")
         self.assertEqual(service.get("ProtectHome"), "tmpfs")
         self.assertEqual(service.get("ProtectSystem"), "full")
@@ -509,7 +512,7 @@ class NamespaceEgressTest(unittest.TestCase):
             self.skipTest(f"the host itself reaches none of {candidates}")
         probe = self.probe(targets)
         reached = [key for key, ok in probe["reach"].items() if ok]
-        self.assertEqual(reached, [], f"reachable from {NETNS} though decision 0008 refuses it: {probe}")
+        self.assertEqual(reached, [], f"reachable from {NETNS} though decision 0010 refuses it: {probe}")
 
     def test_dns_https_self_web_and_forwards_work(self):
         serves_443 = 443 in wildcard_tcp_ports()
@@ -522,8 +525,12 @@ class NamespaceEgressTest(unittest.TestCase):
         self.assertEqual(probe["https"], 200, probe)
         for key in probe["reach"]:
             self.assertTrue(probe["reach"][key], f"{key} (the box's public 443) refused: {probe}")
-        for port in (FORWARD_PORT, 28025):
-            self.assertTrue(host_reaches("127.0.0.1", port), f"forward 127.0.0.1:{port} is down")
+        # A TCP connect is not enough: pasta accepts on the host side and resets
+        # when the namespace side refuses. Ask both services for a real answer.
+        self.assertLess(http_status("sb-acc-forward-probe.localhost"), 500,
+                        f"nginx through 127.0.0.1:{FORWARD_PORT}")
+        self.assertEqual(http_status("127.0.0.1", port=MAIL_API_PORT, path="/api/v1/messages?limit=1"), 200,
+                         f"Mailpit API through 127.0.0.1:{MAIL_API_PORT}")
 
 
 @unittest.skipUnless(LIVE, LIVE_REASON)

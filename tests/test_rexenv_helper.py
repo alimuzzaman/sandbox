@@ -92,6 +92,16 @@ class TestRunVerb(unittest.TestCase):
             self.assertIn(expected, argv)
         self.assertEqual(argv[-6:], ["--", "php", "wp-cli.phar", "option", "get", "home"])
 
+    def test_run_binds_a_symlinked_root_at_both_paths_and_hides_host_sockets(self):
+        config = {**CONFIG, "allowed_roots": ["/home/alim/sandbox"]}
+        real = {"/home/alim/sandbox": "/data/sandbox"}
+        with mock.patch.object(helper.os.path, "realpath", side_effect=lambda p: real.get(p, p)):
+            argv = helper.bind_properties(config)
+        self.assertIn("--property=BindPaths=/data/sandbox:/home/alim/sandbox", argv)
+        hidden = next(item for item in argv if item.startswith("--property=InaccessiblePaths="))
+        self.assertIn("-/run/tailscale", hidden)
+        self.assertIn("-/run/docker.sock", hidden)
+
     def test_run_refuses_an_allowed_root_that_cannot_be_bound(self):
         config = {**CONFIG, "allowed_roots": ["/home/alim/my sandbox"]}
         with mock.patch.object(helper.os.path, "realpath", side_effect=lambda p: p):

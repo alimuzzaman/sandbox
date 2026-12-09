@@ -1,4 +1,4 @@
-"""The RexEnv namespace's egress table (docs/decisions/0008-rexenv-namespace-egress.md).
+"""The RexEnv namespace's egress table (docs/decisions/0010-rexenv-namespace-egress.md).
 
 tools/rexenv-helper/sandbox-rexenv-fw.py builds the nft table that stops
 plugin PHP in the sandbox-rexenv namespace from reaching private, tailnet,
@@ -32,12 +32,17 @@ def load_fw():
 
 fw = load_fw()
 
+# `ip -4 -j route show table local type local` in the host's namespace.
 ADDR_JSON = json.dumps([
-    {"ifname": "eth0", "addr_info": [{"family": "inet", "local": "203.0.113.7"}]},
-    {"ifname": "docker0", "addr_info": [{"family": "inet", "local": "172.17.0.1"}]},
-    {"ifname": "tailscale0", "addr_info": [{"family": "inet", "local": "100.101.102.103"}]},
-    {"ifname": "odd", "addr_info": [{"local": "not-an-ip"}, {}]},
+    {"type": "local", "dst": "127.0.0.0/8", "dev": "lo", "scope": "host"},
+    {"type": "local", "dst": "127.0.0.1", "dev": "lo", "scope": "host"},
+    {"type": "local", "dst": "203.0.113.7", "dev": "eth0", "scope": "host"},
+    {"type": "local", "dst": "172.17.0.1", "dev": "docker0", "scope": "host"},
+    {"type": "local", "dst": "100.101.102.103", "dev": "tailscale0", "scope": "host"},
+    {"type": "local", "dst": "not-an-ip"}, {},
 ])
+# The same command without nsenter, from inside the namespace (pasta's address).
+NAMESPACE_JSON = json.dumps([{"type": "local", "dst": "10.89.1.2", "dev": "eth0"}])
 
 
 def rule_lines(text):
@@ -88,7 +93,13 @@ class TestRuleset(unittest.TestCase):
             self.assertIn(port, ports)
         self.assertNotRegex(ports, r"\b(53|80|443)\b")
 
-    def test_self_ips_are_every_global_ipv4_address(self):
+    def test_self_ips_cover_any_scope_and_anyip_prefixes_but_not_loopback(self):
+        routes = json.dumps([{"dst": "127.0.0.0/8"}, {"dst": "198.51.100.0/24"},
+                             {"dst": "198.51.100.9"}, {"dst": "192.0.2.5"}])
+        self.assertEqual(fw.self_ips(routes), ["192.0.2.5", "198.51.100.0/24"])
+        self.assertIn("flags interval; auto-merge;", fw.ruleset(["192.0.2.5"], None))
+
+    def test_self_ips_are_every_local_ipv4_address(self):
         self.assertEqual(fw.self_ips(ADDR_JSON), ["100.101.102.103", "172.17.0.1", "203.0.113.7"])
         self.assertTrue(self.text.rstrip().endswith(
             "add element inet sandbox_rexenv self_ips { 100.101.102.103, 172.17.0.1, 203.0.113.7 }"))
@@ -99,8 +110,18 @@ class TestRuleset(unittest.TestCase):
     def test_a_loaded_listing_with_every_piece_passes_the_check(self):
         self.assertEqual(fw.missing_from(self.text), [])
         trimmed = self.text.replace("100.64.0.0/10, ", "")
-        self.assertEqual(fw.missing_from(trimmed), ["100.64.0.0/10"])
+        self.assertEqual(fw.missing_from(trimmed), ["the denied ranges " + ", ".join(fw.DENY_NETS)])
+        # Whole elements, not substrings: 3306 alone must not pass as 13306-13307.
+        no_3306 = self.text.replace("3306, ", "")
+        self.assertEqual(fw.missing_from(no_3306), ["the denied ports " + ", ".join(fw.DENY_PORTS)])
         self.assertIn("hook output", fw.missing_from(""))
+
+    def test_check_refuses_rules_out_of_order(self):
+        lines = self.text.splitlines()
+        web = next(i for i, line in enumerate(lines) if "@self_ips tcp dport { 80, 443 } accept" in line)
+        ports = next(i for i, line in enumerate(lines) if line.strip().startswith("tcp dport {"))
+        lines.insert(ports, lines.pop(web))
+        self.assertEqual(fw.missing_from("\n".join(lines)), ["the rule order"])
 
 
 LISTING = """table inet sandbox_rexenv {
@@ -118,13 +139,18 @@ class TestCheck(unittest.TestCase):
 
     def listing(self):
         return fw.ruleset(fw.self_ips(ADDR_JSON), "198.51.100.53").replace(
-            "set self_ips { type ipv4_addr; }",
+            "set self_ips { type ipv4_addr; flags interval; auto-merge; }",
             "set self_ips {\n\t\ttype ipv4_addr\n\t\telements = { 100.101.102.103, 172.17.0.1,\n"
             "\t\t\t     203.0.113.7 }\n\t}")
 
     def run_check(self, listing, addr_json):
         def fake_run(argv, **_kwargs):
-            out = listing if "list" in argv else addr_json
+            if "list" in argv:
+                out = listing
+            elif argv[:3] == ["/usr/bin/nsenter", "--net=/proc/1/ns/net", "--"]:
+                out = addr_json
+            else:  # what plain `ip` sees from sandbox-rexenv.service's ExecStartPre=+
+                out = NAMESPACE_JSON
             return subprocess.CompletedProcess(argv, 0, out, "")
         with mock.patch.object(fw.subprocess, "run", side_effect=fake_run), \
                 mock.patch("sys.stdout"), mock.patch("sys.stderr"):
@@ -140,6 +166,12 @@ class TestCheck(unittest.TestCase):
 
     def test_passes_when_the_table_and_addresses_match(self):
         self.assertEqual(self.run_check(self.listing(), ADDR_JSON), 0)
+
+    def test_reads_the_host_addresses_even_inside_the_namespace(self):
+        """ExecStartPre=+ keeps NetworkNamespacePath=; check must not compare pasta's address."""
+        self.assertEqual(self.run_check(self.listing(), ADDR_JSON), 0)
+        with mock.patch.object(fw, "NSENTER", "/nonexistent/nsenter"):
+            self.assertEqual(self.run_check(self.listing(), ADDR_JSON), 1)
 
     def test_fails_closed_when_the_host_address_changed(self):
         changed = ADDR_JSON.replace("203.0.113.7", "203.0.113.8")
@@ -207,7 +239,35 @@ class TestInstallerWiring(unittest.TestCase):
             self.assertIn(f"\n{line}\n", unit)
         # KillMode=process children outlive a restart; a private /tmp would be deleted under them.
         self.assertNotIn("\nPrivateTmp=", unit)
-        self.assertIn('[[ $resolved =~ ^/[A-Za-z0-9._/@+-]*$ ]]', self.text)
+        self.assertIn('[[ $path =~ ^/[A-Za-z0-9._/@+-]*$ ]]', self.text)
+        self.assertIn('bind="$resolved:${root%/}"', self.text)
+        self.assertIn("\nInaccessiblePaths=$INACCESSIBLE\n", unit)
+        for path in ("-/run/tailscale", "-/run/docker.sock", "-/run/containerd"):
+            self.assertIn(path, self.text)
+
+    def test_socket_list_matches_the_helper(self):
+        helper = (TOOLS / "sandbox-rexenv-helper.py").read_text()
+        line = next(x for x in self.text.splitlines() if x.startswith("INACCESSIBLE="))
+        listed = line.split("=", 1)[1].strip('"').split()
+        for path in listed:
+            self.assertIn(f'"{path}"', helper)
+
+    def test_netns_unit_reloads_the_table_without_deleting_the_namespace(self):
+        unit = self.unit("sandbox-rexenv-netns.service")
+        self.assertIn("ExecReload=$FW_DEST load", unit)
+        fw_text = FW.read_text()
+        self.assertIn("systemctl reload sandbox-rexenv-netns.service", fw_text)
+        self.assertNotIn("systemctl restart sandbox-rexenv-netns.service", fw_text)
+
+    def test_pasta_keeps_forwards_on_the_namespace_loopback(self):
+        self.assertIn('if "$PASTA" --host-lo-to-ns-lo --version >/dev/null 2>&1; then', self.text)
+        self.assertIn("${PASTA_LO:+ $PASTA_LO}", self.unit("sandbox-rexenv-pasta.service"))
+
+    def test_kill_reads_the_cgroup_content_not_its_size_or_state(self):
+        self.assertIn('grep -q . "/sys/fs/cgroup$cgroup/cgroup.procs"', self.text)
+        self.assertNotIn("! -s /sys/fs/cgroup", self.text)
+        self.assertIn("|| instance_has_processes; then", self.text)
+        self.assertNotIn("is-active --quiet sandbox-rexenv.service", self.text)
 
     def test_pasta_refuses_to_start_without_the_table(self):
         unit = self.unit("sandbox-rexenv-pasta.service")

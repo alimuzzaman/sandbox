@@ -10,7 +10,7 @@
 # rexenv-headless/rexenv-edge units, no /etc/sudoers.d/rexenv-headless, no
 # other user's data.
 # The namespace's egress table (sandbox-rexenv-fw) loads before pasta starts
-# (docs/decisions/0008-rexenv-namespace-egress.md).
+# (docs/decisions/0010-rexenv-namespace-egress.md).
 #
 # Rollback: --uninstall --apply removes the units, helper, sudoers line and
 # /opt and /etc trees. It keeps the data root, the sandbox-rex user and group,
@@ -129,10 +129,15 @@ if [[ $UNINSTALL == 1 ]]; then uninstall; exit 0; fi
 BIND_ROOTS=
 for root in "${ALLOWED_ROOTS[@]}"; do
   [[ $root == /* && -d $root ]] || die "allowed root $root must be an existing absolute directory"
-  # Its real path goes into BindPaths=, which splits on whitespace.
+  # It goes into BindPaths=, which splits on whitespace and on ':'. A
+  # symlinked root is bound at its real path and at the path Sandbox records.
   resolved=$(realpath -e "$root")
-  [[ $resolved =~ ^/[A-Za-z0-9._/@+-]*$ ]] || die "allowed root $resolved may hold only letters, digits and ._/@+-"
-  BIND_ROOTS+="${BIND_ROOTS:+ }$resolved"
+  for path in "$root" "$resolved"; do
+    [[ $path =~ ^/[A-Za-z0-9._/@+-]*$ ]] || die "allowed root $path may hold only letters, digits and ._/@+-"
+  done
+  bind=$resolved
+  [[ $resolved == "${root%/}" ]] || bind="$resolved:${root%/}"
+  BIND_ROOTS+="${BIND_ROOTS:+ }$bind"
 done
 actual=$(sha256sum "$DEB" | cut -d' ' -f1)
 [[ $actual == "$DEB_SHA" ]] || die "package hash $actual does not match --deb-sha256"
@@ -151,11 +156,20 @@ for port in "$HTTP_FORWARD" "$MAIL_FORWARD"; do
 done
 
 BUILD=${DEB_SHA:0:16}
+# Host daemon sockets plugin code must not reach ('-': skip a missing one).
+# Keep in step with INACCESSIBLE in sandbox-rexenv-helper.py.
+INACCESSIBLE="-/run/tailscale -/run/docker.sock -/run/docker -/run/containerd -/run/podman -/var/lib/tailscale"
 INSTALL_DIR=$OPT_ROOT/$BUILD
 REX=$OPT_ROOT/current/usr/bin/rex
 REXENV=$OPT_ROOT/current/usr/bin/rexenv
 CLI_SOCKET=$DATA_ROOT/.local/share/rexenv/config/rexenv-cli.sock
 PASTA=$(command -v pasta || echo /usr/bin/pasta)
+# Newer passt splices a forward from the host's loopback to the namespace's
+# own address unless told otherwise; RexEnv's nginx and Mailpit listen on
+# 127.0.0.1 only. Older passt has no such option and splices to loopback.
+# --help does not list it, so ask pasta whether it accepts it.
+PASTA_LO=
+if "$PASTA" --host-lo-to-ns-lo --version >/dev/null 2>&1; then PASTA_LO=--host-lo-to-ns-lo; fi
 CONTROLLER_HOME=$(getent passwd "$CONTROLLER" | cut -d: -f6)
 UPSTREAM_DNS=$(
   for f in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
@@ -207,7 +221,7 @@ MemoryMax=$MEMORY_MAX
 TasksMax=$TASKS_MAX"
 
 say "network namespace $NETNS, its egress table and pasta forwards"
-# The egress table (sandbox-rexenv-fw, decision 0008) loads here, before pasta
+# The egress table (sandbox-rexenv-fw, decision 0010) loads here, before pasta
 # can carry a packet out. It needs the host's global addresses, hence
 # network-online, and load waits up to 60s for one; a DHCP box that is slower
 # still gets another try through Restart=.
@@ -221,6 +235,9 @@ RemainAfterExit=yes
 ExecStart=-/usr/sbin/ip netns add $NETNS
 ExecStart=/usr/sbin/ip -n $NETNS link set lo up
 ExecStart=$FW_DEST load
+# Reload replaces the table only. A restart would delete the namespace under
+# RexEnv's nginx, PHP-FPM and MariaDB, which outlive their unit (KillMode=process).
+ExecReload=$FW_DEST load
 ExecStop=/usr/sbin/ip netns delete $NETNS
 Restart=on-failure
 RestartSec=5
@@ -239,7 +256,7 @@ After=sandbox-rexenv-netns.service network-online.target
 [Service]
 Type=simple
 ExecStartPre=$FW_DEST check
-ExecStart=$PASTA --runas 0 --foreground --config-net --quiet -4 --no-map-gw -a $NS_ADDR -n 24 -g $NS_GW -D $UPSTREAM_DNS -T none -U none -u none -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
+ExecStart=$PASTA --runas 0 --foreground --config-net --quiet -4 --no-map-gw -a $NS_ADDR -n 24 -g $NS_GW -D $UPSTREAM_DNS -T none -U none -u none${PASTA_LO:+ $PASTA_LO} -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target"
@@ -305,7 +322,7 @@ RuntimeDirectoryMode=0750
 Environment=HOME=$DATA_ROOT XDG_RUNTIME_DIR=/run/sandbox-rexenv
 UMask=0002
 KillMode=process
-# Filesystem sandbox (decision 0008): no privilege gain through setuid, /usr
+# Filesystem sandbox (decision 0010): no privilege gain through setuid, /usr
 # and /etc read-only, and no home directory but the allowed roots, where the
 # site trees live. No PrivateTmp: with KillMode=process, nginx, PHP-FPM and
 # MariaDB outlive a restart, and systemd would delete their /tmp under them.
@@ -313,6 +330,8 @@ NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=tmpfs
 BindPaths=$BIND_ROOTS
+# The network namespace does not cover Unix sockets: hide the host daemons'.
+InaccessiblePaths=$INACCESSIBLE
 # As root, before RexEnv: the namespace's egress table is loaded.
 ExecStartPre=+$FW_DEST check
 ExecStart=$REXENV --headless
@@ -365,17 +384,23 @@ run "$FW_DEST" load
 # KillMode=process, RexEnv's nginx, PHP-FPM and MariaDB outlive a restart and
 # would keep the old unit's filesystem view; Start all below brings the sites
 # back under the current one.
-if [[ $APPLY != 1 ]] || systemctl is-active --quiet sandbox-rexenv.service; then
-  say "stopping every process of the running instance"
+# The unit's cgroup decides, not ActiveState: a failed or restarting unit can
+# still hold them. cgroupfs files report size 0, so read their content.
+instance_has_processes() {
+  local cgroup
+  cgroup=$(systemctl show -P ControlGroup sandbox-rexenv.service 2>/dev/null)
+  [[ -n $cgroup ]] && grep -q . "/sys/fs/cgroup$cgroup/cgroup.procs" 2>/dev/null
+}
+if [[ $APPLY != 1 ]] || instance_has_processes; then
+  say "stopping every process of the instance"
   run systemctl kill --signal=SIGTERM sandbox-rexenv.service
   if [[ $APPLY == 1 ]]; then
-    for _ in $(seq 1 30); do
-      cgroup=$(systemctl show -P ControlGroup sandbox-rexenv.service)
-      [[ -z $cgroup || ! -s /sys/fs/cgroup$cgroup/cgroup.procs ]] && break
-      sleep 1
-    done
-    systemctl kill --signal=SIGKILL sandbox-rexenv.service 2>/dev/null || true
-    systemctl stop sandbox-rexenv.service
+    for _ in $(seq 1 30); do instance_has_processes || break; sleep 1; done
+    if instance_has_processes; then
+      say "still running after 30s: SIGKILL"
+      systemctl kill --signal=SIGKILL sandbox-rexenv.service || true
+    fi
+    systemctl stop sandbox-rexenv.service || true
   fi
 fi
 # Restart pasta so it takes the current flags and drops every flow it carried

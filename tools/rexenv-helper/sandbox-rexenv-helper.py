@@ -39,8 +39,12 @@ import sys
 CONFIG = Path("/etc/sandbox-rexenv/helper.json")
 UNIT_RE = re.compile(r"sandbox-rexenv-run-[a-z0-9][a-z0-9-]{0,62}")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
-# An allowed root goes into a BindPaths= property, which splits on whitespace.
+# An allowed root goes into a BindPaths= property, which splits on whitespace and ':'.
 BIND_PATH_RE = re.compile(r"/[A-Za-z0-9._/@+-]*")
+# Host daemon sockets the network namespace does not cover. Keep in step with
+# INACCESSIBLE in install-sandbox-rexenv.sh.
+INACCESSIBLE = ("-/run/tailscale", "-/run/docker.sock", "-/run/docker", "-/run/containerd",
+                "-/run/podman", "-/var/lib/tailscale")
 # Instance-wide rex commands the `rex` verb refuses. Advisory only: it stops a
 # workspace from acting on the shared instance by mistake, but `run` can start
 # the same rex binary as the same user, so it does not isolate anything.
@@ -161,13 +165,19 @@ def parse_run(args: list[str]) -> dict:
 
 
 def bind_properties(config: dict) -> list[str]:
-    """BindPaths= for each allowed root, so ProtectHome=tmpfs keeps them visible."""
+    """BindPaths= for each allowed root, so ProtectHome=tmpfs keeps them visible.
+
+    A symlinked root is bound at its real path and at the path Sandbox records.
+    """
     out = []
     for root in config["allowed_roots"]:
+        given = root.rstrip("/") or "/"
         resolved = os.path.realpath(root)
-        if not BIND_PATH_RE.fullmatch(resolved):
+        if not (BIND_PATH_RE.fullmatch(resolved) and BIND_PATH_RE.fullmatch(given)):
             raise HelperError(f"allowed root {root!r} cannot go into BindPaths=", EXIT_CONFIG)
-        out.append(f"--property=BindPaths={resolved}")
+        bind = resolved if resolved == given else f"{resolved}:{given}"
+        out.append(f"--property=BindPaths={bind}")
+    out.append("--property=InaccessiblePaths=" + " ".join(INACCESSIBLE))
     return out
 
 
@@ -188,7 +198,7 @@ def run_argv(config: dict, parsed: dict) -> list[str]:
         f"--property=RuntimeMaxSec={parsed['timeout']}",
         "--property=UMask=0002", "--property=PrivateTmp=yes",
         # Project PHP runs here: setuid binaries must not raise its privileges,
-        # and it sees no home directory but the allowed roots (decision 0008).
+        # and it sees no home directory but the allowed roots (decision 0010).
         "--property=NoNewPrivileges=yes",
         "--property=ProtectSystem=full", "--property=ProtectHome=tmpfs",
         *bind_properties(config),

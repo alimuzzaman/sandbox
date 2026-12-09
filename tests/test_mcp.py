@@ -110,6 +110,11 @@ print("HERMES", int({
     'hermes_repo_sync', 'hermes_authorization_sync', 'hermes_authorization_list', 'hermes_authorization_show',
     'hermes_authorization_request', 'hermes_authorization_approve',
 } <= names))
+import tools.recovery as recovery_tools
+from unittest import mock as _mock
+with _mock.patch("sandbox.services.launcher.scheduler_launcher", return_value=None):
+    _plan = recovery_tools.recovery_schedule_plan(profiles=["fixture"])
+assert _plan["ok"] is False and _plan["error"]["code"] == "schedule_launcher_unavailable", _plan
 import tools.hermes as hermes
 calls = []
 original_run_sb = hermes._run_sb

@@ -158,11 +158,36 @@ class TestStorageMonitorSchedule(unittest.TestCase):
             shim.symlink_to(real)
             with patch.dict(os.environ, {"PATH": str(shim.parent)}):
                 self.assertEqual(schedule._launcher(), str(shim))
+            own = Path(launcher.__file__).resolve().parents[2] / "sb"
             with patch.dict(os.environ, {"PATH": root}):
-                own = Path(launcher.__file__).resolve().parents[2] / "sb"
                 self.assertEqual(schedule._launcher(), str(own))
                 plan = build_schedule_plan(POLICY, TARGET, "systemd")
                 self.assertTrue(plan["command"][0].startswith("/"))
+            # A relative PATH entry is never used: it would pin the current directory.
+            with patch.dict(os.environ, {"PATH": "bin"}), patch("os.getcwd", return_value=root):
+                self.assertEqual(schedule._launcher(), str(own))
+            # systemd would expand %d; such a launcher is skipped.
+            odd = Path(root, "odd%dir")
+            odd.mkdir()
+            Path(odd, "sb").symlink_to(real)
+            with patch.dict(os.environ, {"PATH": str(odd)}):
+                self.assertEqual(schedule._launcher(), str(own))
+            with patch.dict(os.environ, {"PATH": root}), \
+                    patch.object(launcher, "__file__", str(odd / "sandbox" / "services" / "launcher.py")):
+                self.assertIsNone(launcher.scheduler_launcher())
+            for program in ("/odd%dir/sb", "/a b/sb", "/x/sb\n"):
+                self.assertFalse(launcher.is_launcher(program))
+
+    def test_activation_installs_only_this_machines_launcher(self):
+        args = ["resources", "monitor", "--scheduled", "--json", "--remote", "remote-a"]
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            plan = build_schedule_plan(POLICY, TARGET, "systemd", command=["/tmp/other/sb", *args])
+            with patch("sandbox.resources.schedule._run_bounded") as transition:
+                result = activate(plan, confirm=True)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"]["code"], "invalid_schedule_plan")
+            transition.assert_not_called()
+            self.assertFalse(list(Path(home).rglob("*.service")))
 
     def test_activation_and_deactivation_need_confirmation(self):
         plan = build_schedule_plan(POLICY, TARGET, "systemd")

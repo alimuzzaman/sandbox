@@ -597,6 +597,12 @@ def activate(plan: Mapping[str, Any], confirm: bool = False) -> dict[str, Any]:
         return _protected(plan, "activating")
     try:
         canonical = _canonical_plan(plan)
+        # Receipts may name an older launcher; a new install names exactly this one.
+        if canonical["command"][0] != _launcher():
+            raise ScheduleError(
+                "schedule plan names a different sb launcher than this machine's",
+                "invalid_schedule_plan",
+            )
         if not canonical["activation_supported"]:
             raise ScheduleError(
                 "schedule activation cannot enforce the configured timeout on this platform",

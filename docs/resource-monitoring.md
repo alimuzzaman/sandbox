@@ -46,9 +46,11 @@ timer; macOS renders a review-only launchd user plist. Both use the fixed comman
 `<sb> resources monitor --scheduled --json` (plus `--remote NAME` for a named
 target), where `<sb>` is the absolute path of the `sb` found on PATH when the plan
 is made (a symlink such as `~/.local/bin/sb` is kept as is), or this checkout's
-own `sb` when PATH has none. Schedulers do not search the shell PATH, so units from
-older releases that ran a bare `sb` never started; deactivate and activate them
-again. The monitor runner owns overlap and returns
+own `sb` when PATH has none. Only absolute PATH entries count, and a path with
+characters a unit file would reinterpret (such as `%` or a space) is refused with
+`schedule_launcher_unavailable`. Activation installs exactly that launcher. Older
+releases ran a bare `sb`: launchd never finds it, and systemd finds it only when
+`sb` is on the user manager's PATH. Deactivate and activate such units again. The monitor runner owns overlap and returns
 `status=skipped, reason=lock_held`, so systemd does not hide that result behind an outer
 `flock`. Launchd reports missing native jitter and refuses activation because it cannot
 enforce `schedule_timeout`. The plist label is `dev.sandbox.storage-monitor.<digest>`.

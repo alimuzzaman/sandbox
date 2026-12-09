@@ -1252,15 +1252,26 @@ REGISTRY = {
 
 
 def _fake_core():
+    # Only names the real sandbox_core module defines: a name it lacks here would
+    # hide an AttributeError the CLI hits (resolve_registered_instance did).
     return SimpleNamespace(
         registry_find_instance=REGISTRY.get,
-        resolve_registered_instance=lambda root, label=None: next((
-            record for record in REGISTRY.values()
-            if record["root"] == str(root) and label in (None, record["label"])), None),
         load_project_config=lambda _root, label="default": {"kind": "wordpress"},
     )
 
 
+def _fake_resolve(root, label=None):
+    return next((record for record in REGISTRY.values()
+                 if record["root"] == str(root) and label in (None, record["label"])), None)
+
+
+
+
+class FakeCoreMatchesTheRealModule(unittest.TestCase):
+    def test_every_fake_core_name_exists_on_sandbox_core(self):
+        import sandbox_core
+        missing = [name for name in vars(_fake_core()) if not hasattr(sandbox_core, name)]
+        self.assertEqual(missing, [])
 
 
 class ExecInstanceOwnershipTests(unittest.TestCase):
@@ -1283,6 +1294,7 @@ class ExecInstanceOwnershipTests(unittest.TestCase):
         }
         for fixture in (
             mock.patch.object(runtime, "_core", return_value=_fake_core()),
+            mock.patch.object(runtime, "resolve_registered_instance", side_effect=_fake_resolve),
             mock.patch.object(runtime, "runtime_service", return_value=self.service),
             mock.patch.object(runtime, "preflight_instance_capability", return_value=None),
             mock.patch("sandbox.application.context.durable_job_dependencies",
@@ -1428,6 +1440,7 @@ class CliSelectorTests(unittest.TestCase):
                 mock.patch.object(cli, "write_env_for_compose"), \
                 mock.patch("sandbox.controller_update.hook.maybe_auto_update"), \
                 mock.patch.object(runtime, "_core", return_value=_fake_core()), \
+                mock.patch.object(runtime, "resolve_registered_instance", side_effect=_fake_resolve), \
                 mock.patch.object(runtime, "runtime_service", return_value=service), \
                 mock.patch.object(runtime, "preflight_instance_capability", return_value=None), \
                 mock.patch("sandbox.application.context.durable_job_dependencies", return_value={

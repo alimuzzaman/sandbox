@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 from sandbox.application.context import preflight_instance_capability, runtime_service
-from sandbox.core import _core, die
+from sandbox.core import _core, die, resolve_registered_instance
 from sandbox.registry import CommandSpec, register_specs
 from sandbox.runtimes.base import ExecutionRequest, OperationError, OperationRequest
 
@@ -607,7 +607,8 @@ def _resolve_local_exec_owner(args, project_root: str) -> dict:
             raise ExecRefused(f"unknown instance '{requested}'")
     else:
         try:
-            owner = sc.resolve_registered_instance(project_root, label=label)
+            # The resolver lives in sandbox.core, not in the legacy sandbox_core module.
+            owner = resolve_registered_instance(project_root, label=label)
         except Exception as exc:
             raise ExecRefused(str(exc)) from None
         if not owner or not owner.get("instance"):

@@ -63,6 +63,17 @@ class HostForgetTests(unittest.TestCase):
         self.assertEqual((self.root / "hosts.json").read_bytes(), before)
         self.assertIn("would forget", destroy.render_forget(result, confirmed=False))
 
+    def test_rows_saved_before_snapshots_report_their_previous_value(self):
+        old = {"zone_id": "z1", "created_id": "rec-2",
+               "previous": {"id": "rec-0", "name": "old.example.test", "type": "CNAME", "content": "origin.example.test"}}
+        self.write(**{"gone/site/prod": {"compose_project": "sandbox-host-site-prod", "records": [old]}})
+        row = destroy.forget("gone", "site", "prod", registered=False)["dns_records"][0]
+        self.assertEqual((row["name"], row["type"], row["content"], row["previous_content"]),
+                         ("old.example.test", "CNAME", None, "origin.example.test"))
+        self.assertEqual(row["record_id"], "rec-2")
+        text = destroy.render_forget(destroy.forget("gone", "site", "prod", registered=False), confirmed=False)
+        self.assertIn("CNAME old.example.test -> unrecorded, last saved origin.example.test", text)
+
     def test_confirm_drops_only_that_target_and_its_markers(self):
         keep = {"compose_project": "sandbox-host-other-prod", "records": [ROW]}
         self.write(**{"gone/site/prod": {"compose_project": "sandbox-host-site-prod", "records": [ROW]},

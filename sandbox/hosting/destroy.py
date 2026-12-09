@@ -1257,14 +1257,17 @@ def _forget_dns_rows(state: dict, key: str, record: dict | None) -> list[dict]:
     rows = []
     for item in _target_dns_records(record):
         applied = item.get("applied") if isinstance(item.get("applied"), dict) else {}
+        previous = item.get("previous") if isinstance(item.get("previous"), dict) else {}
         rows.append({
             "zone_id": item.get("zone_id"),
-            "record_id": item.get("created_id") or (item.get("previous") or {}).get("id") or applied.get("id"),
-            "name": applied.get("name"),
-            "type": applied.get("type"),
+            "record_id": item.get("created_id") or previous.get("id") or applied.get("id"),
+            # Rows saved before snapshots existed keep only ``previous``.
+            "name": applied.get("name") or previous.get("name"),
+            "type": applied.get("type") or previous.get("type"),
             "content": applied.get("content"),
+            "previous_content": previous.get("content"),
             "created_by_sandbox": bool(item.get("created_id")),
-            "had_previous": bool(item.get("previous")),
+            "had_previous": bool(previous),
             "shared_with_other_target": bool(_record_identities(item) & held),
         })
     return rows
@@ -1320,7 +1323,9 @@ def render_forget(result: dict, *, confirmed: bool) -> str:
     else:
         lines = [f"{result['target']}: {verb} {', '.join(result['keys'])} (local state only)"]
     for row in result["dns_records"]:
-        lines.append(f"  dns {row.get('type') or '?'} {row.get('name') or '?'} -> {row.get('content') or '?'} "
+        target = row.get("content") or (f"unrecorded, last saved {row['previous_content']}"
+                                         if row.get("previous_content") else "?")
+        lines.append(f"  dns {row.get('type') or '?'} {row.get('name') or '?'} -> {target} "
                      f"(zone {row.get('zone_id')}, record {row.get('record_id')}"
                      + (", shared with another target" if row["shared_with_other_target"] else "") + ")")
     if result["dns_records"]:

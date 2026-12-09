@@ -184,29 +184,87 @@ def describe_holder(runtime: Path | None = None, *, now: float | None = None) ->
             f"for {record['age_seconds']}s")
 
 
+def _held_exclusive(path: str | os.PathLike, *, owner_only: bool = False) -> bool:
+    """True when ``path`` is flocked exclusively right now; never creates it.
+
+    Probed with ``LOCK_SH | LOCK_NB`` and released immediately. A missing file,
+    or one this user cannot open, is reported as not held. ``owner_only`` also
+    skips a file that is not a regular file this user owns.
+    """
+    try:
+        descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        if owner_only:
+            state = os.fstat(descriptor)
+            if not stat.S_ISREG(state.st_mode) or state.st_uid != os.getuid():
+                return False
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as exc:
+        return exc.errno in {errno.EWOULDBLOCK, errno.EAGAIN}
+    else:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(descriptor)
+
+
 def apply_transaction_active(paths: Sequence[str | os.PathLike] = RECLAIM_BLOCKING_LOCKS) -> bool:
     """Return True when any host-apply transaction lock is currently held.
 
-    Probed with ``LOCK_SH | LOCK_NB`` and released immediately.  A missing
-    file means no transaction has run since boot.  A file this user cannot
-    open cannot be probed and is reported as not held; apply transactions
-    create these files world-readable.
+    A missing file means no transaction has run since boot. A file this user
+    cannot open cannot be probed and is reported as not held; apply
+    transactions create these files world-readable.
     """
-    for path in paths:
-        try:
-            descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
-        except OSError:
+    return any(_held_exclusive(path) for path in paths)
+
+
+COMPOSE_PUBLISH_LOCK = RECLAIM_BLOCKING_LOCKS[-1]
+# One file per hosted target while an apply, edge recovery or destroy runs
+# (sandbox/hosting/target_lease.py lease_path); released by deleting it.
+_TARGET_LEASE = re.compile(r"host-apply-(?P<target>[A-Za-z0-9][A-Za-z0-9._-]{0,200})\.lease\Z")
+
+
+def _target_leases(sandbox_home: Path) -> list[dict]:
+    try:
+        entries = sorted(os.scandir(sandbox_home / ".sandbox"), key=lambda entry: entry.name)
+    except OSError:
+        return []
+    leases = []
+    for entry in entries:
+        match = _TARGET_LEASE.fullmatch(entry.name)
+        if not match or not entry.is_file(follow_symlinks=False):
             continue
+        since = None
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in {errno.EWOULDBLOCK, errno.EAGAIN}:
-                return True
-        else:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(descriptor)
-    return False
+            with open(entry.path, encoding="utf-8", errors="replace") as handle:
+                fields = handle.readline(256).split()
+            if len(fields) >= 3 and fields[2].isdigit():
+                since = int(fields[2])
+        except OSError:
+            pass
+        leases.append({"target": match.group("target"), "since": since})
+    return leases
+
+
+def host_activity(runtime: Path | None = None) -> dict:
+    """A read-only snapshot of the Sandbox work running on this host now.
+
+    ``apply_in_progress``: an apply transaction lock is held, or a target lease
+    exists (an apply, edge recovery or destroy holds one for its whole run).
+    ``recreate_in_progress``: the compose-publish lock is held.
+    ``reclaim_in_progress``: a reclaim holds the host reclaim guard exclusively.
+    Nothing is created, taken or waited for; the answer can change at once.
+    """
+    runtime = Path(runtime or host_runtime())
+    leases = _target_leases(runtime.parent)
+    apply = apply_transaction_active(APPLY_TRANSACTION_LOCKS) or bool(leases)
+    recreate = _held_exclusive(COMPOSE_PUBLISH_LOCK)
+    reclaim = _held_exclusive(reclaim_guard_path(runtime), owner_only=True)
+    return {"busy": apply or recreate or reclaim, "apply_in_progress": apply,
+            "recreate_in_progress": recreate, "reclaim_in_progress": reclaim,
+            "target_leases": leases}
 
 
 __all__ = [
@@ -216,6 +274,7 @@ __all__ = [
     "apply_transaction_active",
     "clear_holder_record",
     "describe_holder",
+    "host_activity",
     "host_runtime",
     "read_holder",
     "reclaim_guard_path",

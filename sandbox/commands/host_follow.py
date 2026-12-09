@@ -215,7 +215,15 @@ def _remove(args) -> dict:
     # Same lock order as `add`: the follow's lock, then the units lock, held
     # together from the record's removal to the unused-key deletion.
     with store.lock(name):
-        record = _read(store, name)
+        record = store.read(name)
+        if record is None:
+            if not getattr(args, "missing_ok", None):
+                raise FollowError("follow_not_found", f"no follow named {name} on this remote")
+            # Clones a crash left behind are still this follow's to remove.
+            work = store.remove_work(name)
+            store.audit("remove", name, actor=_actor(context), work_dir=work, record="absent")
+            return {"ok": True, "action": "follow-remove", "name": name, "follow": "absent",
+                    "work_dir": work}
         attempt = record["state"].get("attempt") or {}
         if attempt.get("status") in ("submitting", "running") or store.apply_running(name):
             raise FollowError("follow_attempt_running",
@@ -330,6 +338,8 @@ def cmd_host_follow(args) -> None:
     action = getattr(args, "image_action", None)
     if action not in HANDLERS:
         die("use `sb host follow add|status|pause|resume|remove|run-now|key`")
+    if getattr(args, "missing_ok", None) and action != "remove":
+        die("--missing-ok is only accepted by `host follow remove`")
     try:
         payload = HANDLERS[action](args)
     except Exception as exc:  # noqa: BLE001 -- every refusal is one JSON line, never a traceback

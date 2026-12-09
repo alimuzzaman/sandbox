@@ -76,7 +76,8 @@ Bounds, all checked before submission (`sandbox/hosting/server_cli_here.py`):
 - Commands: `host stack up|list|down|ttl|sweep|limits`, `host apply --confirm`
   and `host follow add|status|pause|resume|remove|run-now|key`. Anything else
   with `--here` refuses `host_here_unsupported`. The older meanings of `--here`
-  (`login-url`, `stack reap`, `follow tick|apply`) are unchanged.
+  (`login-url`, `stack reap`, `follow tick|apply`) are unchanged, and `host busy
+  --here` reads this host's state directly (below).
 - Caller: `read_current_server_owner()` must succeed, the real and effective
   UID must both be that owner's, and `$HOME` and the Sandbox home must be the
   owner's (`host_here_owner_unavailable`; use `sudo -H -u <owner>`, not `-E`).
@@ -148,8 +149,45 @@ authority. Such a rule must:
   `sb host *`. A worker that only manages follows needs
   `host follow add|status|pause|resume|remove` and `host stack down`; it should
   not get `host stack up` or `host apply`, which build and run project code.
-  The Miu PR-stack worker goes through one fixed wrapper that validates every
-  argument itself; the rule should admit only that wrapper.
+  A worker that goes through one fixed wrapper validating every argument itself
+  should be admitted to that wrapper only.
+
+**The installed `sb` path.** On a host, `$SANDBOX_HOME/sb-src/sb` (default
+`~/sandbox/sb-src/sb`) is the stable entry point: `sb-src` points at the current
+release, and a confirmed `remote service migrate` moves it. Sandbox's own systemd
+units, the follow timer and the controller call it by that path, so another
+tool on the host may too. Paths under `releases/`, `runtime/` and lock files under
+`/run/lock` are internal and can change between releases.
+
+### Is Sandbox busy on this host? (`host busy --here`)
+
+```
+sb host busy --here [--json]
+```
+
+A read-only snapshot for another tenant of the server that should not start heavy
+work during a Sandbox change. It submits no job, takes and creates no lock, and
+waits for nothing, so the answer can change right after it is read; it is not a
+lease and holds Sandbox to nothing.
+
+```json
+{"ok": true, "action": "host-busy", "busy": false,
+ "apply_in_progress": false, "recreate_in_progress": false,
+ "reclaim_in_progress": false, "target_leases": []}
+```
+
+- `apply_in_progress`: a host apply transaction lock (Caddy, nginx edge, Docker
+  address pool) is held, or a hosted target's apply lease exists. A lease is held
+  for a whole apply, edge recovery or destroy; `target_leases` lists them as
+  `{"target": "<project>-<environment>", "since": <epoch seconds or null>}`. A lease a
+  crashed controller left behind keeps this true until it is cleared, as it also
+  blocks the next apply of that target.
+- `recreate_in_progress`: the compose-publish lock is held.
+- `reclaim_in_progress`: a storage reclaim holds the host reclaim guard exclusively.
+- `busy`: any of the three.
+
+Text mode prints `idle` or `busy: <apply, recreate, reclaim> in progress`. Without
+`--here` it refuses: it reads only the host it runs on.
 
 The owner panel reads the same record as a label only: controller records on the
 server under the recorded name use this server's lifetime records instead of a

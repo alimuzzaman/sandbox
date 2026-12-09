@@ -13,8 +13,7 @@ curl -fsSL https://sandbox.xc1.app/install.sh | sh
 ```
 
 This is the sandbox-infra release flow. It is NOT a plugin release — for a
-WordPress plugin (xspeed, embedpress, …) use that plugin's own dist/share-build
-flow instead.
+WordPress plugin, use that plugin's own release flow instead.
 
 > **Dev-only.** This is a maintainer skill for releasing *this* box. It is
 > stripped from the public install tarball by `scripts/make-release.sh` (in the
@@ -172,5 +171,5 @@ be rebuilt. Confirm with the user — it recreates the container (brief blip).
   container's fs; nginx serves the new file immediately, no restart.
 - **Forgetting to drop the old pinned `sandbox-<old>.tar.gz`** → it 200s forever
   alongside the new one. Remove it in the deploy step.
-- **Treating this as a plugin release** → it's not. Plugins ship via their own
-  dist/share-build flow; this only touches the sandbox install site.
+- **Treating this as a plugin release** → it's not. Plugins ship through their
+  own release flow; this only touches the sandbox install site.

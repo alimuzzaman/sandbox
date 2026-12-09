@@ -15,6 +15,7 @@ from .hosting_images import (
     machine_image_policy_provider,
     project_image_intent_provider,
 )
+from .host_guards import HostGuardConfigError, machine_forbidden_roots, machine_guard_check
 from .php_extensions import normalize_php_extensions
 from .runtime import normalize_runtime_policy
 from .secrets import normalize_secret_config
@@ -82,6 +83,10 @@ MACHINE_CONFIG_PROVIDERS = (
      "sandbox.config.server_config", 50),
     ("server_config.authorities", machine_enabled_authorities,
      "sandbox.config.server_config", 60),
+    ("hosting.native.forbidden_roots", machine_forbidden_roots,
+     "sandbox.config.host_guards", 70),
+    ("hosting.site_baseline.guard_check", machine_guard_check,
+     "sandbox.config.host_guards", 80),
 )
 
 
@@ -193,6 +198,20 @@ def apply_machine_config(result: dict) -> dict:
             except ServerConfigPolicyError:
                 continue
             resolved["server_config"] = {**block, "authorities": sorted(granted)}
+        elif key in {"hosting.native.forbidden_roots", "hosting.site_baseline.guard_check"}:
+            # Inert when absent. The hosting code reads these from the host's own
+            # sandbox.local.yml and refuses on an invalid value; a typo here must
+            # not stop unrelated machine consumers such as the storage monitor.
+            section, field = key.split(".")[1:]
+            hosting = resolved.get("hosting")
+            block = hosting.get(section) if isinstance(hosting, dict) else None
+            if not isinstance(block, dict) or block.get(field) is None:
+                continue
+            try:
+                value = provider(resolved)
+            except HostGuardConfigError:
+                continue
+            resolved["hosting"] = {**hosting, section: {**block, field: list(value)}}
         else:
             resolved[key] = provider(resolved)
     return resolved

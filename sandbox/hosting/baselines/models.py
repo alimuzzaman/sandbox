@@ -1,9 +1,10 @@
 """Strict immutable value types for hosted site baseline contracts."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import json
+import posixpath
 import re
 from typing import Any, Mapping
 
@@ -11,6 +12,11 @@ from . import BaselineError
 from sandbox.hosting.names import TARGET_PART_RE
 
 DRIVER = "wordpress-mariadb-cold-v1"
+# Default readiness command. Apply compares a manifest's guard_check with the
+# host's ``hosting.site_baseline.guard_check`` (sandbox/config/host_guards.py);
+# stored targets keep the command they were created with.
+GUARD_CHECK = ("/usr/local/bin/miu-site", "guard-status", "--json")
+_GUARD_ARG = re.compile(r"[A-Za-z0-9._/=:,@+-]{1,256}\Z")
 BASELINE_SCOPE = ("database", "wp-content", "wp-config.php")
 MAX_GENERATION = 9007199254740991
 _NAME = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
@@ -20,14 +26,6 @@ _COPY_ID = re.compile(r"^[0-9a-f]{8}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _COMPOSE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
 _STACK_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
-
-
-def _host_guard_check() -> tuple[str, ...]:
-    from sandbox.config.host_guards import HostGuardConfigError, host_guard_check
-    try:
-        return host_guard_check()
-    except HostGuardConfigError as exc:
-        _fail(str(exc))
 
 
 def _fail(message: str) -> None:
@@ -103,7 +101,7 @@ class Capability:
     database_service: str
     database_volume: str
     writers: tuple[str, ...]
-    guard_check: tuple[str, ...] = field(default_factory=lambda: _host_guard_check())
+    guard_check: tuple[str, ...] = GUARD_CHECK
 
     def __post_init__(self) -> None:
         if type(self.writers) is not tuple or type(self.guard_check) is not tuple:
@@ -130,10 +128,13 @@ class Capability:
             _compose_name(writer, "writer service")
         if len(set(writers)) != len(writers) or ws == ds or wv == dv or ws not in writers:
             _fail("services and volumes must be distinct and writers must include wordpress")
-        guard_check = _host_guard_check()
-        if not isinstance(doc["guard_check"], (list, tuple)) or tuple(doc["guard_check"]) != guard_check:
-            _fail("guard_check does not match this host's readiness command")
-        return (1, DRIVER, ws, wv, ds, dv, tuple(writers), guard_check)
+        guard = doc["guard_check"]
+        if (not isinstance(guard, (list, tuple)) or not 1 <= len(guard) <= 16
+                or any(not isinstance(arg, str) or not _GUARD_ARG.fullmatch(arg) for arg in guard)
+                or not guard[0].startswith("/") or guard[0] == "/"
+                or posixpath.normpath(guard[0]) != guard[0]):
+            _fail("guard_check must be an argv list that starts with an absolute program path")
+        return (1, DRIVER, ws, wv, ds, dv, tuple(writers), tuple(guard))
 
     def as_mapping(self) -> dict[str, Any]:
         return {"version": self.version, "driver": self.driver,

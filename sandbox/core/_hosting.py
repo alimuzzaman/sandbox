@@ -699,6 +699,22 @@ def validate_manifest(project_dir: str | Path, environment: str | None = None, *
     return validate_loaded(root, manifest, environment, git_root_observer=git_root_observer)
 
 
+
+def require_host_guard_check(guard_check) -> None:
+    """A new site baseline may only declare this host's readiness command.
+
+    Stored targets keep the command they were created with; only apply and
+    claim validation, which reach here, compare it with the host setting.
+    """
+    from sandbox.config.host_guards import HostGuardConfigError, host_guard_check
+    try:
+        allowed = host_guard_check()
+    except HostGuardConfigError as exc:
+        raise HostingRefusal("site_baseline_invalid", str(exc)) from None
+    if tuple(guard_check) != allowed:
+        raise HostingRefusal("site_baseline_invalid",
+                             "guard_check does not match this host's hosting.site_baseline.guard_check")
+
 def validate_loaded(root: Path, manifest: dict, environment: str | None = None, *,
                     require_checkout: bool = True, git_root_observer=None) -> dict:
     """Validate an already-loaded manifest.
@@ -969,6 +985,7 @@ def validate_loaded(root: Path, manifest: dict, environment: str | None = None, 
             site_baseline = baseline.as_mapping()
         except BaselineError as exc:
             raise HostingRefusal("site_baseline_invalid", str(exc)) from None
+        require_host_guard_check(baseline.guard_check)
         services = {compose["service"], *background_services, *init_services}
         if (baseline.wordpress_service != compose["service"]
                 or baseline.database_service not in background_services

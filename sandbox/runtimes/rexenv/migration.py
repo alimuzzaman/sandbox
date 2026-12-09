@@ -56,6 +56,20 @@ def _inside(child: str, parent: str) -> bool:
     return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
 
 
+def _require_reachable(export_dir: Path | str) -> None:
+    """Refuse an export the run units cannot see (outside the helper's allowed roots).
+
+    The import reads the dump inside the namespace; outside those roots it
+    would fail only after ``wp db reset``.
+    """
+    roots = allowed_roots()
+    resolved = os.path.realpath(str(export_dir))
+    if roots is not None and not any(_inside(resolved, os.path.realpath(root)) for root in roots):
+        raise MigrationError("export_dir_unreachable",
+                             f"{export_dir} is outside the RexEnv allowed roots "
+                             f"({', '.join(roots) or 'none'}); export under one of them")
+
+
 def validate_export_dir(export_dir: Path | str, forbidden_roots: Iterable[Path | str]) -> Path:
     """The export directory, if it is strictly outside every instance state root.
 
@@ -82,6 +96,7 @@ def validate_export_dir(export_dir: Path | str, forbidden_roots: Iterable[Path |
             raise MigrationError("export_dir_unsafe", "the export path is not a plain directory")
         if any(path.iterdir()):
             raise MigrationError("export_dir_not_empty", "the export directory is not empty")
+    _require_reachable(path)
     return path
 
 
@@ -171,11 +186,6 @@ def load_export(export_dir: Path) -> dict:
 # ---------------------------------------------------------------- step 4
 
 
-def _inside(path: Path, root: str) -> bool:
-    resolved, root = os.path.realpath(path), os.path.realpath(root)
-    return resolved == root or resolved.startswith(root.rstrip("/") + "/")
-
-
 def import_into_rexenv(client: RexClient, binding: Mapping[str, Any], wp_dir: Path,
                        export_dir: Path, *, old_url: str, new_url: str | None = None,
                        key: str | None = None, timeout: int = 1800) -> dict:
@@ -191,12 +201,7 @@ def import_into_rexenv(client: RexClient, binding: Mapping[str, Any], wp_dir: Pa
     for url in (old_url, new_url):
         if not url.startswith(("http://", "https://")):
             raise MigrationError("url_invalid", "both URLs must be http or https")
-    roots = allowed_roots()
-    if roots is not None and not any(_inside(Path(export_dir), root) for root in roots):
-        # The run unit would not see the dump, and would fail after the reset.
-        raise MigrationError("export_dir_unreachable",
-                             f"{export_dir} is outside the RexEnv allowed roots "
-                             f"({', '.join(roots) or 'none'}); export under one of them")
+    _require_reachable(export_dir)
     manifest = load_export(export_dir)
     data.check_archive(Path(export_dir) / UPLOADS_FILE)
     content = wp_dir / "wp-content"

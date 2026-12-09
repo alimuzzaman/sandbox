@@ -437,10 +437,12 @@ def _emit_generic_up_failure(
         code if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
         else "compose_up_failed"
     )
-    raw_message = message if isinstance(message, str) else "generic Compose instance failed to start"
+    fallback = ("RexEnv instance failed to start" if runtime == "rexenv"
+                else "generic Compose instance failed to start")
+    raw_message = message if isinstance(message, str) else fallback
     safe_message = " ".join(redact_text(raw_message).split())[:500]
     if not safe_message:
-        safe_message = "generic Compose instance failed to start"
+        safe_message = fallback
     payload = {
         "ok": False,
         "mutated": mutated,
@@ -458,7 +460,7 @@ def _emit_generic_up_failure(
             "mutated": False,
             "command": "up",
             "instance": instance,
-            "runtime": "compose",
+            "runtime": runtime,
             "error": {
                 "code": "redaction_failed",
                 "message": "startup failure could not be rendered safely",

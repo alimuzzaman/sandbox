@@ -205,7 +205,7 @@ def _absolute(path: Path | str, what: str) -> Path:
 
 
 def sha256_file(path: Path) -> str:
-    """SHA-256 of a regular file; a symlink or FIFO put in its place is refused."""
+    """SHA-256 of a regular file; a FIFO is refused, a symlink fails with OSError."""
     digest = hashlib.sha256()
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -435,6 +435,9 @@ def snapshot(client: RexClient, binding: Mapping[str, Any], wp_dir: Path, snapsh
         # Writing is done: nothing else may land in the snapshot.
         _share_with_instance(staging, 0o2750)
         db_path = staging / DB_FILE
+        if os.listdir(staging) != [DB_FILE] or os.lstat(db_path).st_nlink != 1:
+            raise DataError("snapshot_staging_unsafe",
+                            "the snapshot staging folder holds more than the database export")
         if not db_path.is_file() or db_path.is_symlink() or db_path.stat().st_size == 0:
             raise DataError("snapshot_db_export_failed", "wp db export wrote no database file")
         manifest: dict[str, Any] = {
@@ -485,12 +488,35 @@ def _publish(staging: Path, final: Path) -> None:
         os.rename(staging, final)
 
 
+def _no_group_write(path: Path) -> None:
+    """Take group and other write off a Sandbox-owned folder, without following symlinks.
+
+    Snapshots from 7874c315e were 2770 to the instance group; once write is
+    gone, site code can no longer swap files between the checks and the reads.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid():
+            raise DataError("snapshot_unsafe", f"{path} is not owned by the Sandbox user")
+        if info.st_mode & 0o022:
+            os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o022)
+    finally:
+        os.close(fd)
+
+
 def load_manifest(snapshot_dir: Path, name: str) -> tuple[Path, dict]:
-    """Read and check one snapshot's manifest and checksums, without mutating."""
+    """Read and check one snapshot's manifest and checksums.
+
+    The only change it makes is taking group write off the snapshot root and
+    folder before reading them.
+    """
     name = _snapshot_name(name)
     folder = _absolute(snapshot_dir, "snapshot_dir") / name
     if not _real_dir(folder, "snapshot_unsafe", f"snapshot {name}"):
         raise DataError("snapshot_missing", f"no snapshot named {name}")
+    _no_group_write(Path(snapshot_dir))
+    _no_group_write(folder)
     path = folder / MANIFEST
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)

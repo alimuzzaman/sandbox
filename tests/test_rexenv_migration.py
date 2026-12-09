@@ -159,6 +159,12 @@ class TestExportImportVerify(Base):
         self.assertEqual(fchowns, [4242])
         self.assertEqual(oct(os.stat(self.export).st_mode & 0o7777), "0o2750")
 
+    def test_validation_refuses_an_export_the_run_unit_cannot_see(self):
+        with mock.patch.object(migration, "allowed_roots", return_value=(str(self.home),)), \
+                self.assertRaises(MigrationError) as caught:
+            migration.validate_export_dir(self.export, self.roots)
+        self.assertEqual(caught.exception.code, "export_dir_unreachable")
+
     def test_import_refuses_an_export_the_run_unit_cannot_see(self):
         self.export_fn(self.export)
         client = FakeClient(self.target_wp)

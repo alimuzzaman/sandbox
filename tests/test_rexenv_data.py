@@ -140,6 +140,29 @@ class TestSnapshotRestore(Base):
         for folder in (self.snapshots, self.snapshots / "s1"):
             self.assertEqual(oct(os.stat(folder).st_mode & 0o7777), "0o2750")
 
+    def test_reading_a_snapshot_takes_group_write_off_older_ones(self):
+        # 7874c315e published snapshots at 2770 to the instance group.
+        data.snapshot(self.client(), self.binding, self.wp_dir, self.snapshots, "old")
+        for folder in (self.snapshots, self.snapshots / "old"):
+            os.chmod(folder, 0o2770)
+        data.load_manifest(self.snapshots, "old")
+        for folder in (self.snapshots, self.snapshots / "old"):
+            self.assertEqual(oct(os.stat(folder).st_mode & 0o7777), "0o2750")
+
+    def test_a_file_planted_in_staging_stops_the_snapshot(self):
+        client = self.client()
+        real_run = client.run
+
+        def run(key, argv, **kwargs):
+            result = real_run(key, argv, **kwargs)
+            (Path(argv[argv.index("export") + 1]).parent / "planted.php").write_text("x")
+            return result
+        client.run = run
+        with self.assertRaises(DataError) as caught:
+            data.snapshot(client, self.binding, self.wp_dir, self.snapshots, "s1")
+        self.assertEqual(caught.exception.code, "snapshot_staging_unsafe")
+        self.assertEqual(os.listdir(self.snapshots), [])
+
     def test_folder_sharing_never_follows_a_symlink(self):
         target = Path(self.tmp.name) / "sandbox.local.yml"
         target.write_text("x")

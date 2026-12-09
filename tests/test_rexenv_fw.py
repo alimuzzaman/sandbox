@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -294,10 +295,38 @@ class TestInstallerWiring(unittest.TestCase):
         self.assertIn('say "pasta has no --host-lo-to-ns-lo', self.text)
 
     def test_kill_reads_the_cgroup_content_not_its_size_or_state(self):
-        self.assertIn('grep -q . "/sys/fs/cgroup$cgroup/cgroup.procs"', self.text)
+        self.assertIn('grep -q . "$INSTANCE_CGROUP/cgroup.procs"', self.text)
         self.assertNotIn("! -s /sys/fs/cgroup", self.text)
         self.assertIn("|| instance_has_processes; then", self.text)
         self.assertNotIn("is-active --quiet sandbox-rexenv.service", self.text)
+
+    def test_kill_waits_on_a_fixed_cgroup_path(self):
+        # ControlGroup reads empty once SIGTERM ends the main process and the
+        # unit goes inactive while its children still run (seen on xspeed-dev).
+        self.assertNotIn("show -P ControlGroup", self.text)
+        self.assertIn('SLICE=sandbox-rexenv.slice', self.text)
+        self.assertIn(
+            "INSTANCE_CGROUP=/sys/fs/cgroup/sandbox.slice/sandbox-rexenv.slice/sandbox-rexenv.service",
+            self.text,
+        )
+        start = self.text.index("instance_has_processes() {")
+        func = self.text[start:self.text.index("\n}\n", start) + 3]
+        with tempfile.TemporaryDirectory() as tmp:
+            procs = Path(tmp, "cgroup.procs")
+            probe = f'INSTANCE_CGROUP={tmp}\n{func}instance_has_processes'
+            procs.write_text("")
+            self.assertNotEqual(subprocess.run(["bash", "-c", probe]).returncode, 0)
+            procs.write_text("1234\n")
+            self.assertEqual(subprocess.run(["bash", "-c", probe]).returncode, 0)
+            procs.unlink()
+            self.assertNotEqual(subprocess.run(["bash", "-c", probe]).returncode, 0)
+
+    def test_start_all_waits_for_an_answer_not_the_socket_file(self):
+        self.assertNotIn("[[ -S $CLI_SOCKET ]]", self.text)
+        wait = self.text.index("for _ in $(seq 1 60); do rex_answers && break; sleep 1; done")
+        self.assertLess(self.text.index("rex_answers() {"), wait)
+        self.assertLess(self.text.index("run systemctl enable --now sandbox-rexenv.service"), wait)
+        self.assertLess(wait, self.text.index("as_rex config set edge_http_port"))
 
     def test_pasta_refuses_to_start_without_the_table(self):
         unit = self.unit("sandbox-rexenv-pasta.service")

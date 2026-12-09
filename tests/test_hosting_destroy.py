@@ -88,6 +88,10 @@ def destroy_dispatch(project, environment, probe, store=None, events=None, *, fa
         return result
     return dispatch
 
+
+def _timed_out(repository):
+    raise subprocess.TimeoutExpired(["ssh"], 600)
+
 class GuardedCaseUnwinding(unittest.TestCase):
     def test_patch_cleaned_up_after_a_guarded_case_does_not_restore_the_guard(self):
         real = destroy.remote.ssh_run
@@ -415,22 +419,31 @@ class Execution(unittest.TestCase):
         with self.assertRaises(destroy.DestroyError) as caught:
             self._run(_record(), [self.PROBE, "", (3, "", "Error: No such container: abc\n")], FakeClient())
         self.assertIn("exit 3: Error: No such container: abc", str(caught.exception))
-        fence = self._last_state()["hosts"][KEY]["active_operation"]
-        self.assertEqual((fence["action"], fence["code"]), ("destroy", "remote_teardown_incomplete"))
-        self.assertIsInstance(fence["finished_at"], int)
+        failed = self._last_state()
+        for owned in destroy.namesakes("r1", "site", "sandbox"):
+            fence = failed["hosts"][owned]["active_operation"]
+            self.assertEqual((fence["action"], fence["code"]), ("destroy", "remote_teardown_incomplete"))
+            self.assertIsInstance(fence["finished_at"], int)
+        found = destroy.plan(failed, ENTRY, "r1", "site", "sandbox", probe=dict(EMPTY_PROBE))
+        self.assertEqual(found["fences"], [])
+        text = destroy.render(found, confirmed=False)
+        self.assertIn("an earlier destroy ended with remote_teardown_incomplete; this run continues it", text)
+        self.assertNotIn("--clear-fenced", text)
         retry, _, state = self._run(self._last_state()["hosts"][KEY], [self.PROBE, "", "removed\n"],
                                     FakeClient())
         self.assertEqual(retry["state"], "destroyed")
         self.assertNotIn(KEY, state["hosts"])
 
-    def test_an_ssh_failure_keeps_the_fence_blocking(self):
-        with self.assertRaises(destroy.DestroyError):
-            self._run(_record(), [self.PROBE, "", (255, "")], FakeClient())
-        fence = self._last_state()["hosts"][KEY]["active_operation"]
-        self.assertNotIn("finished_at", fence)
-        with self.assertRaises(destroy.DestroyError) as caught:
-            self._run(self._last_state()["hosts"][KEY], [self.PROBE], FakeClient())
-        self.assertEqual(caught.exception.code, "target_fenced")
+    def test_an_ssh_failure_or_a_killed_client_keeps_the_fence_blocking(self):
+        for code in (255, -9):
+            with self.subTest(code=code):
+                with self.assertRaises(destroy.DestroyError):
+                    self._run(_record(), [self.PROBE, "", (code, "")], FakeClient())
+                fence = self._last_state()["hosts"][KEY]["active_operation"]
+                self.assertNotIn("finished_at", fence)
+                with self.assertRaises(destroy.DestroyError) as caught:
+                    self._run(self._last_state()["hosts"][KEY], [self.PROBE], FakeClient())
+                self.assertEqual(caught.exception.code, "target_fenced")
 
     def test_an_unfinished_destroy_fence_still_refuses(self):
         with self.assertRaises(destroy.DestroyError) as caught:
@@ -439,16 +452,21 @@ class Execution(unittest.TestCase):
         self.assertEqual(caught.exception.code, "target_fenced")
 
     def test_interrupted_teardown_leaves_a_durable_fence(self):
-        with self.assertRaises(destroy.DestroyError):
-            self._run(_record(), [self.PROBE, "", (124, "")], FakeClient())
+        # A local timeout: the remote script may still be running.
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self._run(_record(), [self.PROBE, "", _timed_out], FakeClient())
         state = self._last_state()
         self.assertEqual(state["hosts"][KEY]["active_operation"]["action"], "destroy")
+        self.assertNotIn("finished_at", state["hosts"][KEY]["active_operation"])
         found = destroy.plan(state, ENTRY, "r1", "site", "sandbox", probe=dict(EMPTY_PROBE))
         self.assertIn("active_operation", found["fences"])
+        with self.assertRaises(destroy.DestroyError) as caught:
+            self._run(state["hosts"][KEY], [self.PROBE], FakeClient())
+        self.assertEqual(caught.exception.code, "target_fenced")
 
     def test_interrupted_teardown_fences_every_colliding_name_and_retry_clears_them(self):
-        with self.assertRaises(destroy.DestroyError):
-            self._run(_record(), [self.PROBE, "", (124, "")], FakeClient())
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self._run(_record(), [self.PROBE, "", _timed_out], FakeClient())
         state = self._last_state()
         for owned in destroy.namesakes("r1", "site", "sandbox"):
             self.assertEqual(state["hosts"][owned]["active_operation"]["action"], "destroy")

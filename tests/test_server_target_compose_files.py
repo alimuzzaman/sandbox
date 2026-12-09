@@ -46,6 +46,13 @@ class ComposeFilesThroughTheRealRunnerTests(unittest.TestCase):
         selection._verify_compose_files(self.run_git, self.source, self.files)
         self.assertGreater(len(self.calls), 2)
 
+    def test_a_drifted_quoted_path_is_refused_by_the_per_file_check(self):
+        (self.source / self.files[2]).write_text("changed\n")
+        with self.assertRaises(TargetRefusal) as caught:
+            selection._verify_compose_files(self.run_git, self.source, self.files)
+        self.assertEqual((caught.exception.reason, caught.exception.locator),
+                         ("compose_file_drift", self.files[2]))
+
     def test_a_changed_second_file_is_still_refused(self):
         (self.source / self.files[1]).write_text("changed\n")
         with self.assertRaises(TargetRefusal) as caught:

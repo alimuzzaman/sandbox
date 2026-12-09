@@ -894,11 +894,21 @@ receipt bound to the registered machine and Docker daemon.
 Digest-pinned external images are verified in place and never pulled.
 
 The receipt records the builder engine's observed store ID separately from the
-portable image ID extracted from the saved archive configuration. Remote
-verification requires the remote reference's Docker `.Id` to equal that exact
-portable ID; the builder-only store ID, a tag, or a manifest digest is never an
-accepted substitute. This supports Docker 29 containerd-store builders without
-silently weakening the destination comparison.
+portable image ID extracted from the saved archive configuration. Classic-store
+and unproven remotes still require the remote reference's Docker `.Id` to equal
+that exact portable configuration ID (`image_id`); a tag, manifest digest, or
+`builder_image_id` is refused. On a remote whose read-only probe proves the
+Docker containerd image store (`driver-type`: `io.containerd.snapshotter.v1`),
+`push-local` and `host apply --local-images` accept a `v2` artifact's
+`manifest_digest` only after `bundle_identities()` (or the verified published
+remote `v2` receipt) proves that manifest digest binds the recorded
+configuration digest, layers, platform, and references. `builder_image_id` is
+never accepted, and `v1` receipts remain `config_digest`-only. This supports
+Docker 29 containerd-store builders and remotes without weakening classic or
+unproven destination verification. An older controller (protocol `< 35`) that
+attempts `host apply` from a remote `v2` receipt published on a containerd-store
+remote fails closed in `read_receipt` with `local_images_receipt_invalid` and
+requires upgrading to a protocol `35+` controller.
 
 This remote receipt digest is the Linux-to-Mac handoff: the applying controller
 does not need the archives. `--local-images` is valid only with

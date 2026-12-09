@@ -54,13 +54,119 @@ class LocalImageReceiptTests(unittest.TestCase):
         self.assertEqual(verified["app:test"]["id"], "sha256:" + "1" * 64)
 
     def test_manifest_or_config_alias_does_not_replace_exact_engine_id(self):
-        receipt = _receipt()
-        for observed_id in ("sha256:" + "2" * 64, "sha256:" + "3" * 64):
-            observation = {"images": {"app:test": {"present": True,
-                "id": observed_id, "platform": "linux/amd64",
-                "layers_digest": "sha256:" + "4" * 64, "repo_digests": []}}}
-            mismatches, _ = local_images.compare_images(receipt, observation)
-            self.assertEqual(mismatches[0]["code"], "image_id_mismatch")
+        v1_receipt = _receipt()
+        v2_receipt = SharedBundleReceiptTests.receipt()
+        manifest_id = "sha256:" + "2" * 64
+        builder_id = "sha256:" + "3" * 64
+        config_id = "sha256:" + "1" * 64
+        layers_id = "sha256:" + "4" * 64
+
+        # V1 remains config_digest-only on every image store regardless of flags.
+        for store in (None, "classic", "containerd", "other"):
+            for verified_flag in (False, True):
+                for observed_id in (manifest_id, builder_id):
+                    observation = {"image_store": store, "images": {"app:test": {
+                        "present": True, "id": observed_id, "platform": "linux/amd64",
+                        "layers_digest": layers_id, "repo_digests": []}}}
+                    mismatches, _ = local_images.compare_images(
+                        v1_receipt, observation, manifest_binding_verified=verified_flag)
+                    self.assertEqual(mismatches[0]["code"], "image_id_mismatch")
+
+        # V2 refuses manifest_digest & builder_image_id on classic/unproven stores, and
+        # refuses unverified manifest_digest or builder_image_id on containerd.
+        for store, verified_flag, observed_id, expected_code in (
+            ("classic", True, manifest_id, "image_id_mismatch"),
+            ("classic", True, builder_id, "image_id_mismatch"),
+            (None, True, manifest_id, "image_id_mismatch"),
+            ("other", True, manifest_id, "image_id_mismatch"),
+            ("containerd", False, manifest_id, "image_id_mismatch"),
+            ("containerd", True, builder_id, "image_id_mismatch"),
+        ):
+            observation = {"image_store": store, "images": {"app:test": {
+                "present": True, "id": observed_id, "platform": "linux/amd64",
+                "layers_digest": layers_id, "repo_digests": []}}}
+            mismatches, _ = local_images.compare_images(
+                v2_receipt, observation, manifest_binding_verified=verified_flag)
+            self.assertEqual(mismatches[0]["code"], expected_code)
+
+        # Containerd accepts v2 manifest_digest only when binding is verified and
+        # platform + layers_digest also match.
+        good_obs = {"image_store": "containerd", "images": {"app:test": {
+            "present": True, "id": manifest_id, "platform": "linux/amd64",
+            "layers_digest": layers_id, "repo_digests": []}}}
+        mismatches, verified = local_images.compare_images(
+            v2_receipt, good_obs, manifest_binding_verified=True)
+        self.assertEqual(mismatches, [])
+        self.assertEqual(verified["app:test"]["id"], manifest_id)
+
+        # Classic store still accepts config_digest.
+        classic_obs = {"image_store": "classic", "images": {"app:test": {
+            "present": True, "id": config_id, "platform": "linux/amd64",
+            "layers_digest": layers_id, "repo_digests": []}}}
+        mismatches, verified = local_images.compare_images(
+            v2_receipt, classic_obs, manifest_binding_verified=True)
+        self.assertEqual(mismatches, [])
+        self.assertEqual(verified["app:test"]["id"], config_id)
+
+        # Missing manifest_digest cannot be bypassed by containerd flag.
+        no_manifest = json.loads(json.dumps(v2_receipt))
+        no_manifest["artifacts"]["image-1"]["manifest_digest"] = None
+        mismatches, _ = local_images.compare_images(
+            no_manifest, good_obs, manifest_binding_verified=True)
+        self.assertEqual(mismatches[0]["code"], "image_id_mismatch")
+
+        # Mismatched platform or layers still refuse even with verified manifest_digest.
+        bad_layers = json.loads(json.dumps(good_obs))
+        bad_layers["images"]["app:test"]["layers_digest"] = "sha256:" + "9" * 64
+        self.assertEqual(local_images.compare_images(
+            v2_receipt, bad_layers, manifest_binding_verified=True)[0][0]["code"], "image_layers_mismatch")
+
+    def test_probe_image_store_detection_and_local_model_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir = Path(directory, "bin")
+            bin_dir.mkdir()
+            mode_file = Path(directory, "mode.txt")
+            docker_bin = bin_dir / "docker"
+            docker_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                f"mode = open({str(mode_file)!r}).read().strip()\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['version', '--format']:\n"
+                "    print('linux/amd64')\n"
+                "elif args[:2] == ['info', '--format']:\n"
+                "    if mode == 'forbid': sys.exit(99)\n"
+                "    if mode == 'containerd': print('[[\"driver-type\",\"io.containerd.snapshotter.v1\"]]')\n"
+                "    elif mode == 'classic': print('[[\"Backing Filesystem\",\"extfs\"]]')\n"
+                "    elif mode == 'empty': print('[]')\n"
+                "    elif mode == 'bad_json': print('{not-json')\n"
+                "    else: sys.exit(1)\n"
+                "elif args[:2] == ['image', 'inspect']:\n"
+                "    sys.exit(1)\n"
+            )
+            docker_bin.chmod(0o755)
+            env = synthetic_environment({"PATH": f"{bin_dir}:{local_images.local_environment({})['PATH']}"})
+
+            for mode, kwargs, expected_store in (
+                ("containerd", {"engine": True}, "containerd"),
+                ("classic", {"refs": ["app:test"]}, "classic"),
+                ("empty", {"engine": True}, None),
+                ("bad_json", {"engine": True}, None),
+                ("fail", {"engine": True}, None),
+            ):
+                mode_file.write_text(mode)
+                obs = local_images.parse_probe_output(
+                    local_images._probe_local(local_images.probe_argv(**kwargs), env))
+                self.assertEqual(obs["image_store"], expected_store, mode)
+
+            # observe_local_model (engine=False, refs=[]) must never invoke docker info.
+            mode_file.write_text("forbid")
+            config = {"services": {"web": {"image": "app:test", "build": {"context": "."}}}}
+            local_obs = local_images.observe_local_model(
+                config_command="printf %s " + shlex.quote(json.dumps(config)),
+                services=["web"], roots={}, environment=env)
+            self.assertIsNone(local_obs["image_store"])
+            self.assertIsNone(local_obs["config_error"])
 
     def test_receipt_retains_distinct_store_specific_builder_id(self):
         receipt = _receipt()
@@ -339,9 +445,35 @@ class SharedBundleReceiptTests(unittest.TestCase):
         self.assertEqual(local_images.validate_receipt(value), value)
         self.assertEqual(local_images.accepted_ids(value['artifacts']['image-1']),
                          {'sha256:' + '1' * 64})
+        self.assertEqual(local_images.accepted_ids(value['artifacts']['image-1'], allow_verified_manifest=True),
+                         {'sha256:' + '1' * 64, 'sha256:' + '2' * 64})
         remote = local_images.remote_receipt_document(value, {}, verified_at='synthetic')
         self.assertEqual(remote['schema'], local_images.REMOTE_RECEIPT_SCHEMA_V2)
         self.assertEqual(remote['local_receipt'], value)
+
+    def test_validate_remote_v2_and_compare_remote_receipt_containerd_policy(self):
+        value = self.receipt()
+        manifest_id = 'sha256:' + '2' * 64
+        builder_id = 'sha256:' + '3' * 64
+        manifest_doc = local_images.remote_receipt_document(
+            value, {'app:test': {'id': manifest_id, 'artifact': 'image-1'}}, verified_at='synthetic')
+        builder_doc = local_images.remote_receipt_document(
+            value, {'app:test': {'id': builder_id, 'artifact': 'image-1'}}, verified_at='synthetic')
+        with self.assertRaises(local_images.LocalImageError):
+            local_images.validate_remote_v2(manifest_doc)
+        local_images.validate_remote_v2(manifest_doc, allow_verified_manifest=True)
+        with self.assertRaises(local_images.LocalImageError):
+            local_images.validate_remote_v2(builder_doc, allow_verified_manifest=True)
+
+        self.assertEqual(local_images.compare_remote_receipt(
+            value, {'image_store': 'containerd', 'remote_receipt': {'state': 'present', 'document': manifest_doc}}), [])
+        for store in ('classic', None, 'other'):
+            self.assertEqual(local_images.compare_remote_receipt(
+                value, {'image_store': store, 'remote_receipt': {'state': 'present', 'document': manifest_doc}}),
+                [{'code': 'remote_receipt_mismatch'}])
+        self.assertEqual(local_images.compare_remote_receipt(
+            value, {'image_store': 'containerd', 'remote_receipt': {'state': 'present', 'document': builder_doc}}),
+            [{'code': 'remote_receipt_mismatch'}])
 
     def test_v2_rejects_incomplete_duplicate_extra_or_unbounded_members(self):
         import copy

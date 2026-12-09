@@ -47,7 +47,10 @@ timer; macOS renders a review-only launchd user plist. Both use the fixed comman
 target). The monitor runner owns overlap and returns
 `status=skipped, reason=lock_held`, so systemd does not hide that result behind an outer
 `flock`. Launchd reports missing native jitter and refuses activation because it cannot
-enforce `schedule_timeout`.
+enforce `schedule_timeout`. The plist label is `dev.sandbox.storage-monitor.<digest>`.
+Older releases installed `com.wpdeveloper.sandbox.storage-monitor.<digest>.plist`
+without a receipt; `--deactivate --confirm` unloads and deletes that file when its
+label and command are exactly the ones Sandbox wrote, and refuses otherwise.
 
 Installing or removing a timer is a protected local operation. It requires an
 explicit confirmation and is never part of a render-only plan:

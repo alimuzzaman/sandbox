@@ -49,7 +49,7 @@ ok()   { printf '  %s✓%s %s\n' "$G" "$N" "$*"; }
 warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; }
 die()  { printf '\n  %s✗ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
 
-printf '\n%sWPDeveloper Sandbox — installer%s\n' "$B" "$N"
+printf '\n%sSandbox — installer%s\n' "$B" "$N"
 printf '%sA real local WordPress for Claude. Paste-and-go setup.%s\n' "$DIM" "$N"
 
 # Refuse the obvious misconfig so users get a clear message, not a 404 blob.

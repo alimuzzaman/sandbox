@@ -275,7 +275,7 @@ footer {{ margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--borde
     </div>
   </section>
   <footer>
-    Generated locally via <span class="mono">./sb plugin-check</span> against the WPDeveloper Sandbox &mdash; not a CI workflow. {_esc(exclude_note)}
+    Generated locally via <span class="mono">./sb plugin-check</span> against the Sandbox &mdash; not a CI workflow. {_esc(exclude_note)}
   </footer>
 </div>
 <script id="findings-data" type="application/json">{findings_json}</script>

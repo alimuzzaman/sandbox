@@ -62,6 +62,62 @@ class TestStorageMonitorSchedule(unittest.TestCase):
             self.assertFalse(plan["activation_supported"])
             self.assertFalse(plan["timeout_enforced"])
 
+    def test_launchd_label_is_product_neutral(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            plan = build_schedule_plan(POLICY, TARGET, "launchd")
+            name = next(iter(plan["units"]))
+            self.assertTrue(name.startswith("dev.sandbox.storage-monitor."), name)
+            self.assertEqual(plistlib.loads(plan["units"][name].encode())["Label"], name[:-6])
+
+    def _legacy_plist(self, home: str, label_suffix: str = "", argv=None) -> Path:
+        from sandbox.resources.schedule import _command, _digest
+        root = Path(home) / "Library" / "LaunchAgents"
+        root.mkdir(parents=True, mode=0o700)
+        (Path(home) / "Library").chmod(0o700)
+        label = f"com.wpdeveloper.sandbox.storage-monitor.{_digest(TARGET)}"
+        path = root / f"{label}.plist"
+        path.write_bytes(plistlib.dumps({"Label": label + label_suffix,
+                                         "ProgramArguments": argv or _command(TARGET)}))
+        path.chmod(0o600)
+        return path
+
+    def test_deactivate_removes_a_pre_rename_launchd_plist(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            path = self._legacy_plist(home)
+            with patch("sandbox.resources.schedule._launchd_loaded", return_value=True), \
+                    patch("sandbox.resources.schedule._run_bounded") as transition:
+                result = deactivate_installed(TARGET, "launchd", confirm=True)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["data"]["paths_removed"], [str(path)])
+            self.assertTrue(result["data"]["legacy"])
+            self.assertFalse(path.exists())
+            self.assertEqual(transition.call_args.args[0][:2], ["launchctl", "bootout"])
+            self.assertTrue(transition.call_args.args[0][2].endswith(path.name[:-6]))
+
+    def test_deactivate_skips_bootout_when_the_old_plist_is_not_loaded(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            path = self._legacy_plist(home)
+            with patch("sandbox.resources.schedule._launchd_loaded", return_value=False), \
+                    patch("sandbox.resources.schedule._run_bounded") as transition:
+                result = deactivate_installed(TARGET, "launchd", confirm=True)
+            self.assertTrue(result["ok"], result)
+            transition.assert_not_called()
+            self.assertFalse(path.exists())
+
+    def test_deactivate_keeps_a_legacy_plist_it_did_not_write(self):
+        for kwargs in ({"label_suffix": ".other"}, {"argv": ["sh", "-c", "true"]}):
+            with self.subTest(**kwargs), tempfile.TemporaryDirectory() as home, \
+                    patch.dict(os.environ, {"HOME": home}):
+                path = self._legacy_plist(home, **kwargs)
+                with patch("sandbox.resources.schedule._launchd_loaded") as loaded, \
+                        patch("sandbox.resources.schedule._run_bounded") as transition:
+                    result = deactivate_installed(TARGET, "launchd", confirm=True)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], "schedule_content_mismatch")
+                loaded.assert_not_called()
+                transition.assert_not_called()
+                self.assertTrue(path.exists())
+
     def test_renderer_rejects_non_monitor_argv(self):
         with self.assertRaises(ScheduleError) as raised:
             build_schedule_plan(POLICY, TARGET, "systemd", command=["rm", "-rf", "/"])

@@ -49,6 +49,9 @@ _LAUNCHD_CALENDARS = {
     "monthly": {"Day": 1, "Hour": 0, "Minute": 0},
 }
 _COMMAND_PREFIX = ("sb", "resources", "monitor", "--scheduled", "--json")
+_LAUNCHD_LABEL = "dev.sandbox.storage-monitor"
+# Plists written before the rename; `--deactivate --confirm` removes them.
+_LEGACY_LAUNCHD_LABEL = "com.wpdeveloper.sandbox.storage-monitor"
 
 
 def _mapping(value: Any, field: str) -> dict[str, Any]:
@@ -129,7 +132,7 @@ def _paths(target: Mapping[str, str], platform: str, digest: str) -> tuple[dict[
         }
     else:
         directory = Path.home() / "Library" / "LaunchAgents"
-        names = {"plist": f"com.wpdeveloper.sandbox.storage-monitor.{digest}.plist"}
+        names = {"plist": f"{_LAUNCHD_LABEL}.{digest}.plist"}
     return names, {key: str(directory / name) for key, name in names.items()}
 
 
@@ -722,10 +725,65 @@ def deactivate_installed(
                 "unsupported_platform",
             ) from None
         display = {"target": target_value, "platform": platform_value}
-        canonical, _receipt = _load_receipt(target_value, platform_value)
+        try:
+            canonical, _receipt = _load_receipt(target_value, platform_value)
+        except ScheduleError as missing:
+            if platform_value != "launchd" or missing.code != "schedule_evidence_unknown":
+                raise
+            legacy = _remove_legacy_launchd(target_value)
+            if legacy is None:
+                raise
+            return _result(display, ok=True, status="deactivated", enabled=False,
+                           paths_removed=[legacy], legacy=True)
         return _deactivate_canonical(canonical)
     except ScheduleError as exc:
         return _result(display, ok=False, status="failed", error=exc)
+
+
+def _remove_legacy_launchd(target: Mapping[str, str]) -> str | None:
+    """Unload and delete a pre-rename plist for ``target``; None when there is none.
+
+    Older releases installed it without a receipt, so the evidence is the file
+    itself: an owner-only plist whose Label and argv are exactly what they wrote.
+    """
+    root = _scheduler_root("launchd", create=False)
+    label = f"{_LEGACY_LAUNCHD_LABEL}.{_digest(target)}"
+    path = root / f"{label}.plist"
+    content = _bounded_file_bytes(path, _UNIT_MODE["launchd"])
+    if content is None:
+        return None
+    try:
+        payload = plistlib.loads(content)
+    except Exception:
+        payload = None
+    if (not isinstance(payload, dict) or payload.get("Label") != label
+            or payload.get("ProgramArguments") != _command(target)):
+        raise ScheduleError(
+            "legacy schedule unit content does not match what Sandbox wrote",
+            "schedule_content_mismatch",
+        )
+    service = f"gui/{os.getuid()}/{label}"
+    if _launchd_loaded(service):
+        _run_bounded(["launchctl", "bootout", service])
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ScheduleError(
+            "schedule unit could not be removed", "schedule_remove_failed", retryable=True,
+        ) from exc
+    return str(path)
+
+
+def _launchd_loaded(service: str) -> bool:
+    try:
+        completed = subprocess.run(["launchctl", "print", service], capture_output=True,
+                                   text=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ScheduleError("scheduler state could not be read", "schedule_transition_failed",
+                            retryable=True) from exc
+    return completed.returncode == 0
 
 
 

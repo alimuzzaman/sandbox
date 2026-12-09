@@ -9,8 +9,7 @@
     "claude",
     "phpunit",
     "docker",
-    "sandbox",
-    "templately"
+    "sandbox"
   ],
   "homepage": "https://sandbox.xc1.app/",
   "bugs": {

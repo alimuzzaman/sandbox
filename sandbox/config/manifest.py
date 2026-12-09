@@ -66,6 +66,12 @@ def _machine_storage_monitor(result: Mapping) -> dict:
     return normalize_storage_monitor(raw)
 
 
+def _machine_secret_organizer(config):
+    # Imported here: the secrets package must not load with every config read.
+    from sandbox.secrets.organizer import machine_secret_organizer
+    return machine_secret_organizer(config)
+
+
 # Machine configuration has a different raw shape from project descriptors:
 # the provider reads ``resources.monitor`` and apply_machine_config writes the
 # normalized value back into that same nested block.  Keep this sibling tuple
@@ -87,6 +93,8 @@ MACHINE_CONFIG_PROVIDERS = (
      "sandbox.config.host_guards", 70),
     ("hosting.site_baseline.guard_check", machine_guard_check,
      "sandbox.config.host_guards", 80),
+    ("secret_organizer", _machine_secret_organizer,
+     "sandbox.secrets.organizer", 90),
 )
 
 
@@ -212,6 +220,16 @@ def apply_machine_config(result: dict) -> dict:
             except HostGuardConfigError:
                 continue
             resolved["hosting"] = {**hosting, section: {**block, field: list(value)}}
+        elif key == "secret_organizer":
+            # Inert when absent. `sb secrets organize` and `migrate` read the
+            # local file themselves and refuse on an invalid block.
+            if resolved.get(key) is None:
+                continue
+            from sandbox.secrets.organizer import SecretOrganizerConfigError
+            try:
+                resolved[key] = provider(resolved)
+            except SecretOrganizerConfigError:
+                continue
         else:
             resolved[key] = provider(resolved)
     return resolved

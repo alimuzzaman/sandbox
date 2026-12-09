@@ -1,0 +1,27 @@
+# Example $SANDBOX_HOME/sandbox.local.yml (this machine only, never committed).
+# Copy the parts you need. See docs/sandbox-config-reference.md.
+
+defaults:
+  # Where your plugin checkouts live.
+  plugins_home: "$HOME/Sites"
+  # GitHub org or user used when a plugin entry has no `github:` field.
+  github_org: "my-org"
+
+# `sb secrets organize` files keys under these groups before the built-in ones.
+# `sb secrets migrate` also moves these exports out of ~/.zshrc.
+secret_organizer:
+  groups:
+    - identifier: my-plugin-api
+      title: My plugin API keys
+      blurb:
+        - "Dev and production keys; never cross them."
+      keys: [MY_PLUGIN_LICENSE_KEY]
+      prefixes: [MY_PLUGIN_API_KEY]
+  zshrc_migrate: [MY_PLUGIN_API_KEY, MY_PLUGIN_API_KEY_DEV]
+
+# Only on a server shared with another tenant.
+hosting:
+  native:
+    forbidden_roots: [/srv/tenant-a-data]
+  site_baseline:
+    guard_check: [/usr/local/bin/tenant-a-site, guard-status, --json]

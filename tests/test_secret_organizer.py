@@ -3,10 +3,14 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from sandbox.secrets.audit import SecretAudit
 from sandbox.secrets.models import SecretBrokerError
-from sandbox.secrets.organizer import classify, organize
+from sandbox.secrets.organizer import (
+    GROUPS, SecretOrganizerConfigError, classify, configured_groups, machine_groups,
+    machine_zshrc_migrate, organize,
+)
 from sandbox.secrets.parser import SecretParseError, parse_document
 from sandbox.secrets.service import SecretService
 from sandbox.secrets.sources import SourceRegistry
@@ -20,6 +24,18 @@ FIXTURE = (
     "export TEMPLATELY_API_KEY='prod-key'\n"
     "export SOME_UNKNOWN_THING='unknown'\n"
 )
+
+
+_NO_LOCAL_CONFIG = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    # organize() reads this machine's sandbox.local.yml; keep the developer's own out.
+    patcher = mock.patch("sandbox.core._paths.CONFIG_LOCAL",
+                         Path(_NO_LOCAL_CONFIG.name) / "sandbox.local.yml")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+    unittest.addModuleCleanup(_NO_LOCAL_CONFIG.cleanup)
 
 
 def _organize(text: str):
@@ -72,6 +88,78 @@ class TestOrganizer(unittest.TestCase):
         self.assertEqual(classify("LENZORA_PRODUCTION_NEXTAUTH_SECRET").identifier,
                          "lenzora-production")
         self.assertIsNone(classify("SOME_UNKNOWN_THING"))
+
+
+ACME = {"identifier": "acme-api", "title": "Acme API keys",
+        "blurb": ["Dev and production keys."], "keys": ["ACME_TOKEN"], "prefixes": ["ACME_API_"]}
+
+
+class TestConfiguredGroups(unittest.TestCase):
+    def test_machine_group_files_its_keys_before_built_in_groups(self):
+        groups = (*machine_groups({"secret_organizer": {"groups": [ACME]}}), *GROUPS)
+        report = organize(parse_document(
+            (FIXTURE + "export ACME_API_SECRET='a'\nexport ACME_TOKEN='b'\n").encode()), groups)
+        listed = dict(report.groups)
+        self.assertEqual(report.groups[0][0], "Acme API keys")
+        self.assertEqual(listed["Acme API keys"], ["ACME_API_SECRET", "ACME_TOKEN"])
+        rendered = report.content.decode()
+        self.assertIn("# Acme API keys", rendered)
+        self.assertIn("# Dev and production keys.", rendered)
+        self.assertNotIn("'a'", repr(report.groups))
+
+    def test_machine_group_wins_a_tie_with_a_built_in_prefix(self):
+        group = dict(ACME, keys=[], prefixes=["TEMPLATELY_API_KEY"])
+        groups = (*machine_groups({"secret_organizer": {"groups": [group]}}), *GROUPS)
+        self.assertEqual(classify("TEMPLATELY_API_KEY_DEV", groups).identifier, "acme-api")
+
+    def test_unset_config_adds_nothing(self):
+        for config in (None, {}, {"secret_organizer": {}}):
+            self.assertEqual(machine_groups(config), ())
+            self.assertEqual(machine_zshrc_migrate(config), frozenset())
+
+    def test_invalid_groups_refuse(self):
+        bad = [
+            {"secret_organizer": []},
+            {"secret_organizer": {"groups": {}}},
+            {"secret_organizer": {"groups": [dict(ACME, identifier="Acme")]}},
+            {"secret_organizer": {"groups": [dict(ACME, identifier="edge")]}},
+            {"secret_organizer": {"groups": [ACME, ACME]}},
+            {"secret_organizer": {"groups": [dict(ACME, title="two\nlines")]}},
+            {"secret_organizer": {"groups": [dict(ACME, title="Ungrouped")]}},
+            {"secret_organizer": {"groups": [ACME, dict(ACME, identifier="other")]}},
+            {"secret_organizer": {"groups": [dict(ACME, keys=["lower"])]}},
+            {"secret_organizer": {"groups": [dict(ACME, keys=[], prefixes=[])]}},
+            {"secret_organizer": {"groups": [dict(ACME, extra=1)]}},
+            {"secret_organizer": {"groups": [dict(ACME, blurb="not a list")]}},
+        ]
+        for config in bad:
+            with self.subTest(config=config), self.assertRaises(SecretOrganizerConfigError):
+                machine_groups(config)
+        with self.assertRaises(SecretOrganizerConfigError):
+            machine_zshrc_migrate({"secret_organizer": {"zshrc_migrate": ["bad name"]}})
+
+    def test_setting_is_registered_and_inert(self):
+        from sandbox.config.manifest import MACHINE_CONFIG_PROVIDERS, apply_machine_config
+        owners = {item[0]: item[2] for item in MACHINE_CONFIG_PROVIDERS}
+        self.assertEqual(owners["secret_organizer"], "sandbox.secrets.organizer")
+        self.assertNotIn("secret_organizer", apply_machine_config({}))
+        resolved = apply_machine_config({"secret_organizer": {"groups": [ACME],
+                                                              "zshrc_migrate": ["B_KEY", "A_KEY"]}})
+        self.assertEqual(resolved["secret_organizer"]["groups"][0]["identifier"], "acme-api")
+        self.assertEqual(resolved["secret_organizer"]["zshrc_migrate"], ["A_KEY", "B_KEY"])
+        bad = {"secret_organizer": {"groups": "bad"}}
+        self.assertEqual(apply_machine_config(bad)["secret_organizer"], {"groups": "bad"})
+
+    def test_configured_groups_read_the_local_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sandbox.local.yml"
+            path.write_text("secret_organizer:\n  groups:\n    - identifier: acme-api\n"
+                            "      title: Acme\n      keys: [ACME_TOKEN]\n")
+            with mock.patch("sandbox.core._paths.CONFIG_LOCAL", path):
+                self.assertEqual(configured_groups()[0].identifier, "acme-api")
+                path.write_text("secret_organizer: [\n")
+                with self.assertRaises(SecretOrganizerConfigError):
+                    configured_groups()
 
 
 class TestOrganizeService(unittest.TestCase):
@@ -128,6 +216,16 @@ class TestOrganizeService(unittest.TestCase):
         with self.assertRaises(SecretBrokerError) as caught:
             self.service.organize("personal", surface="mcp")
         self.assertEqual(caught.exception.code, "organize_denied")
+
+    def test_invalid_machine_config_refuses_with_a_bounded_code(self):
+        path = self.root / "sandbox.local.yml"
+        path.write_text("secret_organizer:\n  groups: [{identifier: edge, title: x, keys: [A]}]\n")
+        before = self.personal.read_bytes()
+        with mock.patch("sandbox.core._paths.CONFIG_LOCAL", path), \
+                self.assertRaises(SecretBrokerError) as caught:
+            self.service.organize("personal", apply=True)
+        self.assertEqual(caught.exception.code, "organizer_config_invalid")
+        self.assertEqual(self.personal.read_bytes(), before)
 
     def test_targeted_set_preserves_group_structure(self):
         from sandbox.core import _secrets

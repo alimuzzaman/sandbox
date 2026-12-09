@@ -5125,10 +5125,26 @@ class TestPersonalSecretFile(unittest.TestCase):
             zshrc = directory / ".zshrc"
             target = directory / ".zshrc.secrets"
             zshrc.write_text("export OPENAI_API_KEY='key'\nexport PATH=/bin\n")
-            self.assertEqual(personal_secrets.migrate_zshrc(target, zshrc), ["OPENAI_API_KEY"])
+            with patch("sandbox.core._paths.CONFIG_LOCAL", directory / "sandbox.local.yml"):
+                self.assertEqual(personal_secrets.migrate_zshrc(target, zshrc), ["OPENAI_API_KEY"])
             self.assertEqual(personal_secrets.read_secret_file(target)["OPENAI_API_KEY"], "key")
             self.assertNotIn("OPENAI_API_KEY", zshrc.read_text())
             self.assertIn("PATH=/bin", zshrc.read_text())
+
+    def test_migrates_configured_zshrc_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            zshrc = directory / ".zshrc"
+            target = directory / ".zshrc.secrets"
+            local = directory / "sandbox.local.yml"
+            local.write_text("secret_organizer:\n  zshrc_migrate: [ACME_TOKEN]\n")
+            zshrc.write_text("export ACME_TOKEN='key'\nexport OTHER_TOKEN='kept'\n")
+            with patch("sandbox.core._paths.CONFIG_LOCAL", local):
+                self.assertEqual(personal_secrets.migrate_zshrc(target, zshrc), ["ACME_TOKEN"])
+                local.write_text("secret_organizer:\n  zshrc_migrate: [bad name]\n")
+                with self.assertRaises(personal_secrets.SecretError):
+                    personal_secrets.migrate_zshrc(target, zshrc)
+            self.assertIn("OTHER_TOKEN", zshrc.read_text())
 
 
 class TestHostingSecrets(unittest.TestCase):

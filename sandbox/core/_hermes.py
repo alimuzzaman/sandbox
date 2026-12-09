@@ -59,7 +59,7 @@ HERMES_OPENROUTER_MODEL = "stealth/ox-alpha"
 HERMES_OPENROUTER_REASONING_EFFORT = "max"
 HERMES_AGENT_MAX_TURNS = 1_000_000
 _SANDBOX_SKILL_MARKERS = ("sandbox-cli", "fix", "snapshot", "secret-inspection", "wp-debug")
-_SANDBOX_AGENT_SKILL_MARKERS = ("design-fidelity-diff", "elementor-ea", "gutenberg-eb")
+_SANDBOX_AGENT_SKILL_MARKERS = ("design-fidelity-diff",)
 HERMES_ROUTING_POLICY_START = "<!-- SANDBOX_ROUTING_BEGIN -->"
 HERMES_ROUTING_POLICY_END = "<!-- SANDBOX_ROUTING_END -->"
 HERMES_STATE_REPO_KEY = "hermes_state_repo"
@@ -3786,7 +3786,7 @@ if len(sources) != 2:
 core, shared = (Path(source) for source in sources)
 if not core.is_dir() or not (core / "sandbox-cli" / "SKILL.md").is_file():
     raise SystemExit(3)
-if not shared.is_dir() or not (shared / "elementor-ea" / "SKILL.md").is_file():
+if not shared.is_dir() or not (shared / "design-fidelity-diff" / "SKILL.md").is_file():
     raise SystemExit(4)
 config = read_raw_config()
 skills = config.setdefault("skills", {})

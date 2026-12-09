@@ -17,7 +17,7 @@ from .policy import fixed_mask, length_bucket, metadata, validate, validate_key
 from .runner import refuse_escalation, run_with_secret, run_with_secrets
 from .session import run_session, validate_lifetime
 from .sources import SourceRegistry
-from .organizer import organize as organize_document
+from .organizer import SecretOrganizerConfigError, organize as organize_document
 from .writer import load_revision_key, opaque_revision, rewrite_source, update_source
 
 
@@ -839,6 +839,11 @@ class SecretService:
             safe, document = self._document(source)
             try:
                 report = organize_document(document)
+            except SecretOrganizerConfigError as exc:
+                raise SecretBrokerError(
+                    "organizer_config_invalid", str(exc),
+                    remedy="fix secret_organizer in $SANDBOX_HOME/sandbox.local.yml",
+                ) from None
             except SecretParseError as exc:
                 code = exc.code if exc.code in {"mixed_newlines", "round_trip_failed"} else "syntax_unsupported"
                 raise SecretBrokerError(

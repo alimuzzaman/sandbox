@@ -9,6 +9,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -70,7 +71,9 @@ class _Fake(unittest.TestCase):
         self.record = Path(self.paths["runtime"]) / destroy.BUILT_IMAGES_FILE
 
     def env(self):
-        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE": str(self.fake)}
+        # A synthetic environment: the fakes, this interpreter, and the system tools.
+        python = os.path.dirname(sys.executable)
+        return {"PATH": f"{self.bin}:{python}:/usr/bin:/bin", "FAKE": str(self.fake)}
 
     def tags(self, **refs):
         (self.fake / "tags").write_text("".join(f"{ref} {image}\n" for ref, image in refs.items()))

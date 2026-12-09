@@ -184,6 +184,34 @@ class FollowControlSourceTests(unittest.TestCase):
         self.assertIsNotNone(commits[0])
         self.assertEqual(commits[0], commits[1])
 
+    def test_an_exported_git_dir_never_reaches_the_callers_repository(self):
+        import os
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as runtime, tempfile.TemporaryDirectory() as caller:
+            subprocess.run(["git", "init", "-q", caller], check=True)
+            env = {"GIT_DIR": os.path.join(caller, ".git"), "GIT_WORK_TREE": caller,
+                   "GIT_INDEX_FILE": os.path.join(caller, ".git", "index")}
+            with patch("sandbox.core._paths.RUNTIME_DIR", runtime), patch.dict(os.environ, env):
+                target = dispatch.control_source_checkout()
+            self.assertTrue((target / ".git").is_dir())
+            self.assertIsNotNone(dispatch._head_commit(target))
+            log = subprocess.run(["git", "-C", caller, "rev-parse", "--verify", "-q", "HEAD"],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(log.returncode, 0)  # the caller's repository got no commit
+            self.assertFalse(Path(caller, ".git", "index").exists())
+
+    def test_a_broken_leftover_control_source_is_replaced(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as runtime:
+            leftover = Path(runtime) / "server-cli" / dispatch.CONTROL_SOURCE_DIR
+            leftover.mkdir(parents=True)
+            (leftover / "README").write_text("left by an older release")
+            with patch("sandbox.core._paths.RUNTIME_DIR", runtime):
+                target = dispatch.control_source_checkout()
+            self.assertEqual(target, leftover)
+            self.assertIsNotNone(dispatch._head_commit(target))
+
 
 class HandlerTests(unittest.TestCase):
     def test_limits_show_reads_policy_without_a_caller_or_checkout(self):

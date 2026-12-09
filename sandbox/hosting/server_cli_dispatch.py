@@ -413,6 +413,7 @@ def control_source_checkout() -> Path:
     import os
     import shutil
     import tempfile
+    from sandbox.core import _remote
     from sandbox.core._paths import RUNTIME_DIR
     parent = Path(RUNTIME_DIR) / "server-cli"
     target = parent / CONTROL_SOURCE_DIR
@@ -422,13 +423,26 @@ def control_source_checkout() -> Path:
     staging = Path(tempfile.mkdtemp(prefix=".control-source-", dir=parent))
     try:
         (staging / "README").write_text(_CONTROL_SOURCE_README)
-        env = {**os.environ, "GIT_AUTHOR_NAME": "Sandbox", "GIT_AUTHOR_EMAIL": "sandbox@localhost",
-               "GIT_COMMITTER_NAME": "Sandbox", "GIT_COMMITTER_EMAIL": "sandbox@localhost",
-               "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
-               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
-        for argv in (["git", "init", "-q", "-b", "main"], ["git", "add", "README"],
+        # No inherited GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE: they would
+        # point these commands at the caller's own repository.
+        env = _remote.git_environment(overrides={
+            "GIT_AUTHOR_NAME": "Sandbox", "GIT_AUTHOR_EMAIL": "sandbox@localhost",
+            "GIT_COMMITTER_NAME": "Sandbox", "GIT_COMMITTER_EMAIL": "sandbox@localhost",
+            "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+        # `git init -b` needs Git 2.28; symbolic-ref names the branch on any version.
+        for argv in (["git", "init", "-q"], ["git", "symbolic-ref", "HEAD", "refs/heads/main"],
+                     ["git", "add", "README"],
                      ["git", "commit", "-q", "--no-gpg-sign", "-m", "control source"]):
             subprocess.run(argv, cwd=staging, env=env, check=True, capture_output=True, timeout=30)
+        if not ((staging / ".git").is_dir() and _head_commit(staging)):
+            raise RuntimeError("control source checkout could not be created")
+        if target.is_symlink() or (target.exists() and not (target / ".git").is_dir()):
+            # Left by an older release that could commit elsewhere; it is ours.
+            if target.is_symlink():
+                target.unlink()
+            else:
+                shutil.rmtree(target)
         try:
             staging.rename(target)
         except OSError:

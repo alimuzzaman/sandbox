@@ -5357,6 +5357,7 @@ class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
         self.assertEqual(caught.exception.code, ports.LOCK_BUSY_EXIT)
         payload = json.loads(output.getvalue().strip().splitlines()[-1])
         self.assertEqual(payload["code"], "remote_registration_busy")
+        self.assertFalse(payload["message"].startswith("remote_registration_busy"))
         self.assertEqual(payload["admission_state"], "not_admitted")
         self.assertEqual(waits, [hosting_cmd._COMPOSE_PUBLISH_MAX_WAIT_SECONDS])
         apply_host.assert_not_called()

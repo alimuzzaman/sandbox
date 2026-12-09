@@ -10430,8 +10430,10 @@ def _cmd_host(cfg, args) -> None:
             from sandbox.hosting import ports
             status = ports.LOCK_BUSY_EXIT
             payload['code'] = 'remote_registration_busy'
-            payload['message'] = ('remote_registration_busy: another apply on this remote held its '
-                                  'registration lock for the whole wait; nothing ran, retry the apply')
+            payload['message'] = ('another apply on this remote held its registration lock for the '
+                                  'whole wait; nothing ran, retry the apply')
+            if isinstance(getattr(exc, 'holder', None), dict):
+                payload['holder'] = exc.holder
         if args.json:
             print(json.dumps(payload, sort_keys=True))
             raise SystemExit(status)

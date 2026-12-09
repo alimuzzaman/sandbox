@@ -1678,17 +1678,34 @@ Sandbox creates it under `umask 022`; a directory made earlier by an SSH login w
 umask 002 is `0775` and needs `chmod g-w` on that one directory. Containers, volumes and networks are selected by the Compose project label,
 never through `docker compose down`, so a Compose file elsewhere on the host cannot
 widen what is removed. Images are owned when they carry the project label and a
-`<compose-name>-` tag; those must go, or the teardown fails with state kept. Other
-images with the project label, such as one built under an explicit `image:` name
-(`xspeed-ocp/web`, `pr-hub-api`), go after the stack's containers when no remaining
-container uses them, with a non-forced `docker rmi`; one another container uses (a
-sibling target with `compose.build: false`) is kept and reported as shared, and a
-refused removal is reported, never an error. JSON output lists them in
-`named_images` (`removed`, `kept` with `shared|refused|unverified`). Untagged labelled
-images are kept. A target whose stack is otherwise gone still reads `nothing to remove`
-and keeps such images (`kept ... not proven ours`). Count fields in `--json`: `images`
-is owned tags; `retained_images`, `retained_untagged` and `retained_refs` (at most 20
-references with safe characters) are the other labelled images. After a confirmed
+`<compose-name>-` tag; those must go, or the teardown fails with state kept. The
+label alone does not prove who owns a tag under another name (a build-cache hit gives
+two targets one image id), so an image built under an explicit `image:` name
+(`xspeed-hub-sandbox/hub:pr-hub-710`) goes only when the target's own build recorded
+it (decision 0009). Apply keeps a `built-images` file in the target's runtime
+directory: before each `compose build` it claims the tags the build will write as
+`<tag> pending`, after the build it records `<tag> <image id>`, and a
+`compose.build: false` target claims the images it uses. Destroy, `host stack down`
+and the server reaper remove a recorded tag after the stack's containers, with a
+non-forced `docker rmi` of the tag, only when the tag still names the recorded id, no
+container (running or stopped) uses that id, and no other target's record names the
+tag or the id. They hold the host-wide `runtime/hosts/.built-images.lock` while they
+check and remove, and the claims take the same lock; a `compose.build: false` apply
+whose claim cannot take the lock within 60s refuses, so retry it. Otherwise the tag is kept and
+reported: `moved` (the tag now names another image), `claimed` (another target
+recorded it), `shared` (a container uses it), `refused` (Docker refused), `unlisted`
+(the lock, the container listing or another target's record could not be read), or
+`unverified` (nothing recorded the tag). Removing a tag deletes the image only when
+no other tag names it. Stacks applied before this change have no record, so their
+tags stay; the server reaper and owner applies run this code only after
+`sb remote service migrate`. JSON output lists them in `named_images` (`removed`,
+`kept` with a reason). Untagged labelled images are kept. A target whose stack is
+otherwise gone still reads `nothing to remove` and keeps such images
+(`kept ... not proven ours`). Count fields in `--json`: `images` is owned tags;
+`retained_images`, `retained_untagged` and `retained_refs` (at most 20 references
+with safe characters) are the other labelled images, recorded ones included;
+`recorded_images` counts the recorded tags that still name their recorded id,
+`recorded_refs` lists up to 20 of them, and the dry run shows them as removable. After a confirmed
 destroy, the target's lifetime record on the remote is released (forced, recorded as an
 override) while destroy still holds the target lease, so a new apply's claim on the same
 target can never be the record released; `host stack down` releases under the lease the

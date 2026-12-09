@@ -134,6 +134,8 @@ def _inventory(name: str, paths: dict, route: str, certs: list[str], runner: Run
         f"printf '%s\\n' \"$t\" | sort -u | grep -E {own} | sed 's/^/image=/'; "
         f"printf '%s\\n' \"$t\" | sort -u | grep -Ev {own} | grep -Fxv '<none>:<none>' "
         f"| grep -E {destroy._SAFE_REF} | sed 's/^/named_image=/'; "
+        # Recorded tags may carry another project's label (decision 0009); list them too.
+        f"{destroy._recorded_probe_shell(paths, own)}"
         f"if $SUDO test -f {shlex.quote(route)}; then echo route={shlex.quote(route)}; fi; "
         + "".join(f"if $SUDO test -e {shlex.quote(path)}; then echo cert={shlex.quote(path)}; fi; "
                   for path in certs)
@@ -147,7 +149,9 @@ def _inventory(name: str, paths: dict, route: str, certs: list[str], runner: Run
         raise RuntimeError(f"inventory failed (exit {result.returncode})")
     for line in lines:
         kind, _sep, value = line.partition("=")
-        if kind in found and value:
+        if kind == "recorded_image":
+            kind = "named_image"
+        if kind in found and value and value not in found[kind]:
             found[kind].append(value)
     return found
 

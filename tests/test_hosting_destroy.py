@@ -263,16 +263,27 @@ class Planning(unittest.TestCase):
         self.assertIn("(+2 more)", rendered)
 
     def test_dry_run_prints_kept_before_the_dry_run_line(self):
-        probe = {**EMPTY_PROBE, "containers": 1, "retained_images": 1,
-                 "retained_refs": ["shared/base:1"]}
+        probe = {**EMPTY_PROBE, "containers": 1, "retained_images": 2,
+                 "retained_refs": ["shared/base:1", "built/web:1"], "recorded_refs": ["built/web:1"],
+                 "recorded_images": 1, "recorded_labelled": 1}
         found = destroy.plan({"hosts": {KEY: _record()}}, ENTRY, "r1", "site", "sandbox", probe=probe)
         rendered = destroy.render(found, confirmed=False)
         lines = rendered.splitlines()
+        built_idx = next(i for i, line in enumerate(lines)
+                         if "1 image tags this target built, removed unless a container uses them or "
+                            "another target recorded them: built/web:1" in line)
         kept_idx = next(i for i, line in enumerate(lines)
-                        if "1 labelled images with other names, removed unless another container uses them: "
-                           "shared/base:1" in line)
+                        if "kept 1 labelled images with other names (not proven ours): shared/base:1" in line)
         dry_idx = next(i for i, line in enumerate(lines) if "dry run; re-run with --confirm to remove" in line)
+        self.assertLess(built_idx, dry_idx)
         self.assertLess(kept_idx, dry_idx)
+
+    def test_probe_reads_recorded_refs(self):
+        found = destroy.parse_probe(
+            "containers=0\nvolumes=0\nnetworks=0\nimages=0\nretained_images=1\nretained_untagged=0\n"
+            "runtime_kb=0\nsource_kb=0\nroute=0\ncerts=0\nretained_image=built/web:1\n"
+            "recorded_image=built/web:1\n")
+        self.assertEqual(found["recorded_refs"], ["built/web:1"])
 
 
 class FakeClient:
@@ -1031,9 +1042,9 @@ class Execution(unittest.TestCase):
         lines = rendered.splitlines()
         removed_idx = next(i for i, line in enumerate(lines) if line == "removed")
         named_idx = next(i for i, line in enumerate(lines)
-                         if "removed 1 labelled images with other names: named/web:1" in line)
+                         if "removed 1 image tags this target built: named/web:1" in line)
         kept_idx = next(i for i, line in enumerate(lines)
-                        if "kept 1 labelled images (another container uses them): shared/base:1" in line)
+                        if "kept 1 image tags (another container uses them): shared/base:1" in line)
         self.assertLess(removed_idx, named_idx)
         self.assertLess(removed_idx, kept_idx)
 

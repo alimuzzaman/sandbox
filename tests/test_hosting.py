@@ -1185,6 +1185,17 @@ class TestHostingManifest(unittest.TestCase):
             if command.endswith("run --rm --pull never setup")
         )
         self.assertLess(build_index, run_index)
+        init_pending = next(
+            i for i, command in enumerate(commands)
+            if "/built-images" in command and "' pending '" in command and " setup; }" in command
+        )
+        init_record = next(
+            i for i, command in enumerate(commands)
+            if "/built-images" in command and "' record '" in command and " setup; }" in command
+        )
+        self.assertLess(init_pending, build_index)
+        self.assertLess(build_index, init_record)
+        self.assertLess(init_record, run_index)
 
     @patch("sandbox.commands.hosting._write_remote_text")
     @patch("sandbox.commands.hosting._remote_checked")
@@ -1462,7 +1473,10 @@ class TestHostingManifest(unittest.TestCase):
             validated = hosting.validate_manifest(directory)
         runtime = _observed_runtime()
         hosting_cmd._run_compose({}, validated, "/srv/example", "/srv/runtime", runtime)
-        commands = [call.args[1] for call in remote_checked.call_args_list]
+        everything = [call.args[1] for call in remote_checked.call_args_list]
+        self.assertIn(" record ", everything[2])
+        self.assertTrue(everything[2].endswith(" web worker; } 2>/dev/null || echo 'built image record skipped'"))
+        commands = [command for command in everything if "/built-images" not in command]
         self.assertTrue(commands[0].endswith(" build --with-dependencies web worker"))
         self.assertIn("up -d --no-build --force-recreate --always-recreate-deps --renew-anon-volumes --remove-orphans web worker", commands[1])
         # The recreating up runs under the compose-publish lock, never the edge locks.
@@ -1527,7 +1541,11 @@ class TestHostingManifest(unittest.TestCase):
                 {}, validated, "/srv/example", "/srv/runtime", runtime,
             )
 
-        remote_checked.assert_not_called()
+        # Only the image claim ran, and it ran before the preflight (decision 0009).
+        commands = [call.args[1] for call in remote_checked.call_args_list]
+        self.assertEqual(len(commands), 1)
+        self.assertIn(" claim ", commands[0])
+        self.assertIn("/srv/runtime/built-images", commands[0])
 
     @patch("sandbox.commands.hosting._write_remote_text")
     @patch("sandbox.commands.hosting._preflight_no_build_images")
@@ -1556,10 +1574,10 @@ class TestHostingManifest(unittest.TestCase):
         )
 
         preflight.assert_called_once()
-        self.assertTrue(all("--no-build" in call.args[1]
-                            for call in remote_checked.call_args_list))
-        self.assertFalse(any("--build" in call.args[1]
-                             for call in remote_checked.call_args_list))
+        compose_calls = [call for call in remote_checked.call_args_list
+                         if "/built-images" not in call.args[1]]
+        self.assertTrue(all("--no-build" in call.args[1] for call in compose_calls))
+        self.assertFalse(any("--build" in call.args[1] for call in compose_calls))
 
     def test_no_build_image_preflight_checks_explicit_images_for_all_services(self):
         command = hosting_cmd._no_build_image_preflight_command(
@@ -1670,7 +1688,8 @@ class TestHostingManifest(unittest.TestCase):
             validated = hosting.validate_manifest(directory)
         runtime = _observed_runtime()
         hosting_cmd._run_compose({}, validated, "/srv/example", "/srv/runtime", runtime)
-        build_command = remote_checked.call_args_list[0].args[1]
+        build_command = next(call.args[1] for call in remote_checked.call_args_list
+                             if "/built-images" not in call.args[1])
         probe = hosting_cmd._build_context_probe_command("/srv/example")
         self.assertTrue(build_command.startswith(probe + "; "))
         self.assertTrue(build_command.endswith(" build --with-dependencies web"))
@@ -1682,9 +1701,16 @@ class TestHostingManifest(unittest.TestCase):
             validated = hosting.validate_manifest(directory)
         runtime = _observed_runtime()
         hosting_cmd._run_compose({}, validated, "/srv/example", "/srv/runtime", runtime)
-        commands = [call.args[1] for call in remote_checked.call_args_list]
+        everything = [call.args[1] for call in remote_checked.call_args_list]
+        # The build is preceded by claiming its tags and followed by recording its image ids.
+        self.assertIn(" pending ", everything[0])
+        self.assertIn("/srv/runtime/built-images", everything[0])
+        self.assertTrue(everything[0].endswith(" web; } 2>/dev/null || echo 'built image record skipped'"))
+        self.assertTrue(everything[1].endswith(" build --with-dependencies web"))
+        self.assertIn(" record ", everything[2])
+        self.assertEqual(remote_checked.call_args_list[1].kwargs["log_phase"], "compose_build")
+        commands = [command for command in everything if "/built-images" not in command]
         self.assertTrue(commands[0].endswith(" build --with-dependencies web"))
-        self.assertEqual(remote_checked.call_args_list[0].kwargs["log_phase"], "compose_build")
         self.assertIn("up -d --no-build --force-recreate", commands[1])
 
     @patch("sandbox.commands.hosting._write_remote_text")

@@ -1789,6 +1789,122 @@ def _build_context_probe_command(source_dir: str, *,
     return f"{{ {probe}; }} 2>/dev/null || true"
 
 
+def _built_images_record_command(prefix: str, services: list[str], runtime_dir: str, *,
+                                 mode: str = "record") -> str:
+    """Write this target's ``built-images`` record on the host (decision 0009).
+
+    ``mode``:
+
+    - ``pending``, before a ``compose build``: claim every ``image`` in the
+      closure of ``services`` (built or used) as ``<tag> pending`` unless already
+      recorded, so another target's destroy keeps it until this target's
+      containers use it.
+    - ``record``, after a successful build: give the built tags (services with
+      both ``build`` and ``image``) their ``<tag> <image id>``; a tag that does
+      not resolve stays ``pending``, still a claim but never removed as ours.
+    - ``claim``, for ``compose.build: false``: claim each ``image`` the services
+      use as ``pending``; this target built none of them, so its own destroy
+      never removes them.
+
+    Writes take the host-wide ``.built-images.lock`` that destroy's image step
+    holds, waiting up to 60s. After that ``pending`` and ``record`` write anyway
+    (the build that follows recreates the tag); ``claim`` refuses instead, since
+    an unlocked claim could land after a running destroy read the records. The file is 0600 and replaced
+    atomically; this run's tags are kept first within 64 rows. Best effort: it
+    always exits 0 and prints ``skipped`` when a tag was not recorded.
+    """
+    from sandbox.hosting.destroy import BUILT_IMAGES_FILE, BUILT_IMAGES_LOCK
+    if mode not in {"pending", "record", "claim"}:
+        raise ValueError(f"unknown built image record mode {mode!r}")
+    program = "\n".join((
+        "import fcntl,json,os,re,subprocess,sys,tempfile,time",
+        "mode,command,path,lock=sys.argv[1:5];wanted=sys.argv[5:]",
+        "SAFE=re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/:@-]*$');ID=re.compile(r'^(sha256:[0-9a-f]{64}|pending)$')",
+        "def tagged(ref):",
+        " for head in ('docker.io/','index.docker.io/'):",
+        "  if ref.startswith(head):ref=ref[len(head):];break",
+        " if ref.startswith('library/') and ref.count('/')==1:ref=ref[len('library/'):]",
+        " return ref if '@' in ref or ':' in ref.rsplit('/',1)[-1] else ref+':latest'",
+        "try:",
+        " out=subprocess.run(command,shell=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=60,check=True).stdout",
+        " services=json.loads(out.decode('utf-8'))['services']",
+        " assert isinstance(services,dict)",
+        "except Exception:",
+        " print('built image record skipped: the Compose model is unavailable');raise SystemExit(0)",
+        "seen=set();todo=list(wanted)",
+        "while todo:",
+        " name=todo.pop()",
+        " if name in seen or not isinstance(services.get(name),dict):continue",
+        " seen.add(name);deps=services[name].get('depends_on') or ()",
+        " todo.extend(deps if isinstance(deps,(dict,list)) else ())",
+        "refs=sorted({tagged(services[n]['image']) for n in seen",
+        "             if (mode!='record' or services[n].get('build') is not None)",
+        "             and isinstance(services[n].get('image'),str)} )",
+        "notes=[]",
+        "if any(not SAFE.match(ref) for ref in refs):notes.append('unsafe tag names')",
+        "refs=[ref for ref in refs if SAFE.match(ref)]",
+        "held=open(lock,'a');end=time.monotonic()+60;written=''",
+        "while True:",
+        " try:fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB);break",
+        " except OSError:",
+        "  if time.monotonic()<=end:time.sleep(0.5);continue",
+        "  if mode=='claim':print('claim refused: the image lock stayed busy');raise SystemExit(0)",
+        "  written='; written without the lock';break",
+        "rows={}",
+        "try:",
+        " with open(path) as handle:",
+        "  for line in handle:",
+        "   parts=line.split()",
+        "   if len(parts)==2 and SAFE.match(parts[0]) and ID.match(parts[1]):rows[parts[0]]=parts[1]",
+        "except OSError:pass",
+        "recorded=0",
+        "for ref in refs:",
+        " if mode!='record':",
+        "  rows.setdefault(ref,'pending');continue",
+        " r=subprocess.run(['docker','image','inspect','--format','{{.Id}}','--',ref],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=30)",
+        " image=r.stdout.decode('utf-8','replace').strip()",
+        " if r.returncode==0 and ID.match(image) and image!='pending':rows[ref]=image;recorded+=1",
+        " else:rows[ref]='pending';notes.append(ref+' not inspectable')",
+        "ordered=[(k,rows[k]) for k in refs if k in rows]+[(k,v) for k,v in sorted(rows.items()) if k not in refs]",
+        "if len(ordered)>64:notes.append(str(len(ordered)-64)+' rows over the limit')",
+        "fd,tmp=tempfile.mkstemp(dir=os.path.dirname(path),prefix='.built-images-')",
+        "try:",
+        " with os.fdopen(fd,'w') as handle:handle.write(''.join(k+' '+v+'\\n' for k,v in ordered[:64]))",
+        " os.chmod(tmp,0o600);os.replace(tmp,path)",
+        "except OSError:",
+        " os.unlink(tmp);print('built image record skipped: the record could not be written');raise SystemExit(0)",
+        "count=recorded if mode=='record' else len(refs)",
+        "print(mode+' '+str(count)+' image tags'+written+('; skipped: '+', '.join(notes)[:150] if notes else ''))",
+    ))
+    hosts = runtime_dir.rsplit("/", 2)[0]
+    probe = shlex.join(["timeout", "-k", "5", "120", "python3", "-c", program, mode,
+                        f"{prefix} --profile '*' config --format json",
+                        f"{runtime_dir}/{BUILT_IMAGES_FILE}", f"{hosts}/{BUILT_IMAGES_LOCK}", *services])
+    return f"{{ {probe}; }} 2>/dev/null || echo 'built image record skipped'"
+
+
+def _record_built_images(entry: dict, prefix: str, services: list[str], runtime_dir: str,
+                         progress=None, *, mode: str = "record") -> None:
+    """Best effort: a failed record only leaves those tags unproven for destroy.
+
+    One exception: a ``claim`` that could not take the image lock refuses the
+    apply, because the preflight that follows cannot prove the image survives a
+    destroy that is running now.
+    """
+    try:
+        note = _remote_checked(entry, _built_images_record_command(prefix, services, runtime_dir, mode=mode),
+                               timeout=150)
+    except RuntimeError:
+        note = "built image record skipped"
+    note = note.strip().splitlines()[-1][:200] if isinstance(note, str) and note.strip() else ""
+    if note.startswith("claim refused"):
+        raise RuntimeError(
+            "image claim refused: another target's destroy held the image lock for 60s; retry the apply"
+        )
+    if progress is not None and ("skipped" in note or "without the lock" in note):
+        progress(note + "; destroy will keep the images it could not record")
+
+
 def _no_build_image_preflight_command(prefix: str, services: list[str]) -> str:
     """Render one bounded, read-only check for explicit local service images."""
     config_command = f"{prefix} --profile '*' config --format json"
@@ -2564,6 +2680,7 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
         *(shlex.quote(service) for service in validated["compose"].get("background_services", [])),
     ]
     service_args = " ".join(runtime_services)
+    built_services = [validated["compose"]["service"], *validated["compose"].get("background_services", [])]
     build = validated["compose"].get("build", True)
     build_timeout = validated["compose"].get("build_timeout_seconds", 900)
     if not build:
@@ -2572,6 +2689,9 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
             *validated["compose"].get("background_services", []),
             *validated["compose"].get("init_services", []),
         ]
+        # Another target built these images; claim them before the preflight checks
+        # they exist, so that target's destroy can no longer remove them after it.
+        _record_built_images(entry, prefix, declared_services, runtime_dir, progress, mode="claim")
         _preflight_no_build_images(
             entry, prefix, declared_services, progress=progress,
         )
@@ -2589,11 +2709,13 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
         init_args = " ".join(shlex.quote(service) for service in init_services)
         if progress is not None:
             progress("Initializer image build started")
+        _record_built_images(entry, prefix, list(init_services), runtime_dir, progress, mode="pending")
         _build_checked(
             entry, prefix, f"{prefix} build --with-dependencies {init_args}", init_args,
             timeout=build_timeout, progress=progress, log_path=apply_log,
             log_phase="initializer_build",
         )
+        _record_built_images(entry, prefix, list(init_services), runtime_dir, progress)
         if progress is not None:
             progress("Initializer image build completed")
     build_flag = " --build" if force_recreate and build else " --no-build"
@@ -2616,6 +2738,7 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
         # uncertain one buried in interleaved `up --build` output.
         # --with-dependencies: `up --no-build` below starts depends_on services
         # too, and on a fresh host their images do not exist yet.
+        _record_built_images(entry, prefix, built_services, runtime_dir, progress, mode="pending")
         _build_checked(
             entry, prefix,
             f"{_build_context_probe_command(source_dir)}; "
@@ -2623,6 +2746,7 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
             timeout=build_timeout, progress=progress, log_path=apply_log,
             log_phase="compose_build",
         )
+        _record_built_images(entry, prefix, built_services, runtime_dir, progress)
         converge_flags = " --no-build --force-recreate --always-recreate-deps --renew-anon-volumes"
     pull_flag = " --pull never" if local_images_verified else ""
     command = f"{prefix} up -d{pull_flag}{converge_flags} --remove-orphans {service_args}"

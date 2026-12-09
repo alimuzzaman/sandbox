@@ -87,11 +87,78 @@ def _image_tag_filter(name: str) -> tuple[str, str]:
 _SAFE_REF = shlex.quote("^[A-Za-z0-9._/:@-]+$")
 
 
+BUILT_IMAGES_FILE = "built-images"
+BUILT_IMAGES_LOCK = ".built-images.lock"
+_IMAGE_ID = shlex.quote("^sha256:[0-9a-f]{64}$")
+# A recorded tag must not start with "-", so it is never read as a docker option.
+_RECORD_REF = shlex.quote("^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
+
+
+def _record_row_shell() -> str:
+    """Skip a malformed record row; otherwise mark its tag as judged here."""
+    return (
+        f"printf '%s\\n' \"$ref\" | grep -Eq {_RECORD_REF} || continue; "
+        f"printf '%s\\n' \"$id\" | grep -Eq {_IMAGE_ID} || continue; "
+        "handled=\"$handled $ref \"; "
+    )
+
+
+def _recorded_images_shell(paths: dict) -> str:
+    """Remove the image tags this target's own builds recorded, only when proven.
+
+    Apply writes ``<tag> <image id>`` per explicitly named image its ``compose
+    build`` produced, and ``<tag> pending`` claims before a build or for images a
+    ``compose.build: false`` target uses (``hosting._built_images_record_command``,
+    decision 0009). Under the host-wide ``.built-images.lock`` that those writes
+    take, a recorded tag is removed (``docker rmi`` of the tag, never forced) only
+    when it still resolves to the recorded id, no container (running or stopped)
+    uses that id, and no other target's record names the tag or the id. Otherwise
+    it is kept with a reason: ``moved``, ``claimed``, ``shared``, ``refused``, or
+    ``unlisted`` when the lock, the container listing or any other target's record
+    could not be read. A tag that no longer exists needs nothing. Runs after this
+    target's containers are gone; sets ``handled`` to the tags it judged so the
+    unproven report skips them.
+    """
+    record = shlex.quote(f"{paths['runtime']}/{BUILT_IMAGES_FILE}")
+    hosts = shlex.quote(f"{paths['home']}/runtime/hosts")
+    lock = shlex.quote(f"{paths['home']}/runtime/hosts/{BUILT_IMAGES_LOCK}")
+    others = f"find {hosts} -mindepth 3 -maxdepth 3 -name {BUILT_IMAGES_FILE} ! -path {record}"
+    judge = (
+        "used=''; listed=0; for try in 1 2 3; do ids=$(docker ps -aq) || { sleep 1; continue; }; "
+        "if [ -n \"$ids\" ]; then used=$(docker inspect --type container --format '{{.Image}}' $ids) "
+        "|| { sleep 1; continue; }; fi; listed=1; break; done; "
+        # Any other record that cannot be read, or is not a regular file, is an unknown claim.
+        f"others_ok=1; others=$({others} -type f -exec awk 1 {{}} +) || others_ok=0; "
+        f"odd=$({others} ! -type f) || others_ok=0; [ -z \"$odd\" ] || others_ok=0; "
+        "while read -r ref id rest; do "
+        + _record_row_shell() +
+        "cur=$(docker image inspect --format '{{.Id}}' \"$ref\" 2>/dev/null </dev/null) || continue; "
+        "if [ \"$cur\" != \"$id\" ]; then echo \"image_kept=moved:$ref\"; continue; fi; "
+        "if [ \"$locked$listed$others_ok\" != 111 ]; then echo \"image_kept=unlisted:$ref\"; continue; fi; "
+        "if printf '%s\\n' \"$others\" | awk -v r=\"$ref\" -v i=\"$id\" "
+        "'$1 == r || $2 == i { f = 1 } END { exit !f }'; then echo \"image_kept=claimed:$ref\"; continue; fi; "
+        "if printf '%s\\n' \"$used\" | grep -Fxq -- \"$id\"; then echo \"image_kept=shared:$ref\"; continue; fi; "
+        "if docker rmi \"$ref\" >/dev/null 2>&1 </dev/null; then echo \"image_removed=$ref\"; "
+        "else echo \"image_kept=refused:$ref\"; fi; "
+        f"done < {record}; "
+    )
+    return (
+        "handled=''; "
+        f"if [ -f {record} ] && [ ! -L {record} ]; then ran=0; locked=0; "
+        # The brace group runs in this shell, so handled survives; fd 9 holds the lock.
+        f"{{ if flock -w 60 9; then locked=1; fi; {judge}ran=1; }} 2>/dev/null 9>>{lock}; "
+        f"if [ \"$ran\" != 1 ]; then while read -r ref id rest; do {_record_row_shell()}"
+        f"echo \"image_kept=unlisted:$ref\"; done < {record}; fi; "
+        "fi; "
+    )
+
+
 def _named_images_shell(own: str) -> str:
-    """Report tags whose ownership cannot be established from the image label."""
+    """Report tags whose ownership cannot be established (not in this target's record)."""
     return (
         f"printf '%s\\n' \"$t\" | sort -u | grep -Ev {own} | grep -Fxv '<none>:<none>' "
-        f"| grep -E {_SAFE_REF} | sed 's/^/image_kept=unverified:/'; "
+        f"| grep -E {_SAFE_REF} | while read -r ref; do case \"$handled\" in "
+        "*\" $ref \"*) ;; *) echo \"image_kept=unverified:$ref\" ;; esac; done; "
     )
 
 
@@ -128,6 +195,7 @@ def _probe_command(name: str, paths: dict, route: str, certs: list[str]) -> str:
         "echo retained_untagged=$(printf '%s\\n' \"$t\" | grep -Fxc '<none>:<none>'); "
         f"printf '%s\\n' \"$t\" | sort -u | grep -Ev {own} | grep -Fxv '<none>:<none>' "
         "| grep -E '^[A-Za-z0-9._/:@-]+$' | head -20 | sed 's/^/retained_image=/'; "
+        f"{_recorded_probe_shell(paths, own)}"
         f"echo runtime_kb=$(du -sk {shlex.quote(paths['runtime'])} 2>/dev/null | cut -f1); "
         f"echo source_kb=$(du -sk {shlex.quote(paths['source'])} 2>/dev/null | cut -f1); "
         f"if $SUDO test -f {shlex.quote(route)}; then echo route=1; else echo route=0; fi; "
@@ -135,13 +203,40 @@ def _probe_command(name: str, paths: dict, route: str, certs: list[str]) -> str:
     )
 
 
+def _recorded_probe_shell(paths: dict, own: str) -> str:
+    """Dry run: name the recorded tags that still resolve to their recorded id.
+
+    Tags matching ``own`` (the target's default names) are skipped: the owned
+    step already lists and removes them. ``recorded_labelled`` marks the ones
+    also in the labelled list ``$t``, so the plan does not count them again as
+    unproven.
+    """
+    record = shlex.quote(f"{paths['runtime']}/{BUILT_IMAGES_FILE}")
+    return (
+        f"if [ -f {record} ] && [ ! -L {record} ]; then while read -r ref id rest; do "
+        f"printf '%s\\n' \"$ref\" | grep -Eq {_RECORD_REF} || continue; "
+        f"! printf '%s\\n' \"$ref\" | grep -Eq {own} || continue; "
+        f"printf '%s\\n' \"$id\" | grep -Eq {_IMAGE_ID} || continue; "
+        "cur=$(docker image inspect --format '{{.Id}}' \"$ref\" 2>/dev/null </dev/null) || continue; "
+        "[ \"$cur\" = \"$id\" ] || continue; echo \"recorded_image=$ref\"; "
+        "if printf '%s\\n' \"$t\" | grep -Fxq -- \"$ref\"; then echo \"recorded_labelled=$ref\"; fi; "
+        f"done < {record}; fi; "
+    )
+
+
 def parse_probe(text: str) -> dict:
     found = {}
     refs = []
+    recorded = []
+    labelled = 0
     for line in (text or "").splitlines():
         key, _, value = line.strip().partition("=")
         if key == "retained_image":
             refs.append(value.strip())
+        elif key == "recorded_image":
+            recorded.append(value.strip())
+        elif key == "recorded_labelled":
+            labelled += 1
         elif key in _PROBE_KEYS:
             value = value.strip()
             found[key] = int(value) if value.isdigit() else 0
@@ -150,6 +245,9 @@ def parse_probe(text: str) -> dict:
         raise DestroyError("remote probe was incomplete: missing " + ", ".join(missing),
                            "remote_probe_failed")
     found["retained_refs"] = refs[:20]
+    found["recorded_refs"] = recorded[:20]
+    found["recorded_images"] = len(recorded)
+    found["recorded_labelled"] = labelled
     return found
 
 
@@ -707,8 +805,10 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
     Images are removed by this project's own tags (``<project>-<service>``) and
     never forced: another tag keeps a shared image, and an image a remaining
     container still uses makes the command fail with state kept. Labelled images
-    with other names (an explicit ``image:`` next to ``build:``) stay because
-    the shared image label cannot establish ownership of each tag. Containers go
+    with other names (an explicit ``image:`` next to ``build:``) go only when this
+    target's own build recorded their exact id (:func:`_recorded_images_shell`);
+    the rest stay, because the shared image label cannot establish ownership of
+    each tag. Containers go
     with ``-v``, so their anonymous volumes go too. Everything is
     selected by the project label, never through ``docker compose down``, which
     would read whatever Compose file sits in the login directory and could
@@ -784,6 +884,7 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
         f"docker network ls -q --filter {label} | xargs -r docker network rm >/dev/null || exit 4; "
         f"t=$({tags}) || exit 3; "
         f"printf '%s\\n' \"$t\" | grep -E {own} | xargs -r docker rmi >/dev/null || exit 5; "
+        f"{_recorded_images_shell(paths)}"
         f"{_named_images_shell(own)}"
         f"{_runtime_dir_removal_shell(paths)}"
         f"{source_cleanup}"
@@ -957,7 +1058,8 @@ def _remove_cloudflare(found: dict, client) -> list[dict]:
     return results
 
 
-_RETAINED_KEYS = ("retained_images", "retained_untagged", "retained_refs")
+_RETAINED_KEYS = ("retained_images", "retained_untagged", "retained_refs", "recorded_refs",
+                  "recorded_images", "recorded_labelled")
 
 
 def _retained(remote: dict) -> dict:
@@ -1483,13 +1585,19 @@ def _refs_text(refs: list, total: int) -> str:
 
 
 def _named_plan_text(remote: dict) -> str:
-    """Dry run of a found target: its other labelled images go unless shared."""
-    named = int(remote.get("retained_images") or 0)
+    """Dry run of a found target: recorded builds go unless shared; the rest stay."""
     untagged = int(remote.get("retained_untagged") or 0)
+    recorded = list(remote.get("recorded_refs") or [])
+    total = max(int(remote.get("recorded_images") or 0), len(recorded))
+    unproven = [ref for ref in remote.get("retained_refs") or [] if ref not in recorded]
+    named = max(0, int(remote.get("retained_images") or 0) - int(remote.get("recorded_labelled") or 0))
     lines = []
+    if total:
+        lines.append(f"{total} image tags this target built, removed unless a container uses them "
+                     "or another target recorded them" + _refs_text(recorded, total))
     if named:
-        lines.append(f"{named} labelled images with other names, removed unless another container "
-                     "uses them" + _refs_text(list(remote.get("retained_refs") or []), named))
+        lines.append(f"kept {named} labelled images with other names (not proven ours)"
+                     + _refs_text(unproven, named))
     if untagged:
         lines.append(f"kept {untagged} untagged labelled images")
     return "; ".join(lines)
@@ -1500,13 +1608,16 @@ def _named_result_lines(result: dict) -> list[str]:
     lines = []
     removed = list(images.get("removed") or [])
     if removed:
-        lines.append(f"removed {len(removed)} labelled images with other names: " + ", ".join(removed))
-    for reason in ("shared", "refused", "unverified"):
+        lines.append(f"removed {len(removed)} image tags this target built: " + ", ".join(removed))
+    for reason in ("moved", "claimed", "shared", "refused", "unlisted", "unverified"):
         refs = [row["ref"] for row in images.get("kept") or () if row.get("reason") == reason]
         if refs:
-            why = {"shared": "another container uses them", "refused": "docker refused to remove them",
-                   "unverified": "their users could not be checked"}[reason]
-            lines.append(f"kept {len(refs)} labelled images ({why}): " + ", ".join(refs))
+            why = {"moved": "their tag now names another image",
+                   "claimed": "another target recorded them",
+                   "shared": "another container uses them", "refused": "docker refused to remove them",
+                   "unlisted": "their users could not be checked",
+                   "unverified": "not proven ours"}[reason]
+            lines.append(f"kept {len(refs)} image tags ({why}): " + ", ".join(refs))
     untagged = int((result.get("remote") or {}).get("retained_untagged") or 0)
     if untagged:
         lines.append(f"kept {untagged} untagged labelled images")

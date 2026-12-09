@@ -368,10 +368,10 @@ class SourceSnapshotTests(unittest.TestCase):
     def test_staged_tree_keeps_the_repo_identity_without_the_token(self):
         from sandbox.hosting import here_source
         from sandbox.hosting.lifetime import naming
-        _git(self.repo, "remote", "add", "origin", "https://user:secret-token@github.com/WPDevelopers/demo.git")
+        _git(self.repo, "remote", "add", "origin", "https://user:secret-token@github.com/Example-Org/demo.git")
         with here_source.snapshot(self.owner.sandbox_home, self.repo, self.head) as staged:
             self.assertEqual(naming.repo_identity(staged), naming.repo_identity(self.repo))
-            self.assertEqual(naming.repo_identity(staged), "github.com/wpdevelopers/demo")
+            self.assertEqual(naming.repo_identity(staged), "github.com/example-org/demo")
             self.assertNotIn("secret-token", _git(staged, "config", "--list"))
 
     def test_a_shallow_source_is_staged(self):

@@ -442,6 +442,46 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
             self.assertFalse(Path(paths["runtime"]).exists())
             self.assertTrue(Path(paths["source"]).exists())
 
+    def _run_with_flaky_inspect(self, failures):
+        """A container another job removes between `docker ps -aq` and `docker inspect`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = destroy._paths(tmp, "site", "sandbox")
+            fake = root / "bin" / "docker"
+            fake.parent.mkdir()
+            count = root / "inspect-count"
+            count.write_text("0")
+            fake.write_text(
+                "#!/bin/sh\n"
+                "case \"$1\" in\n"
+                "  ps) case \"$*\" in *filter*|*format*) ;; *) echo gone1 ;; esac ;;\n"
+                "  inspect)\n"
+                f"    n=$(cat {count}); echo $((n + 1)) > {count}\n"
+                f"    if [ \"$n\" -lt {failures} ]; then echo 'Error: No such container: gone1' >&2; exit 1; fi ;;\n"
+                "esac\n"
+                "exit 0\n"
+            )
+            fake.chmod(0o755)
+            Path(paths["runtime"]).mkdir(parents=True)
+            Path(paths["source"]).mkdir(parents=True)
+            cmd = destroy._remote_teardown_command("sandbox-host-site-sandbox", paths, remove_source=True)
+            result = run_test_process(["bash", "-c", cmd], env={"PATH": f"{fake.parent}:/usr/bin:/bin"},
+                                      capture_output=True, text=True, timeout=60)
+            return result, Path(paths["source"]).exists(), int(count.read_text())
+
+    def test_a_container_removed_during_the_listing_is_listed_again(self):
+        result, source_exists, inspects = self._run_with_flaky_inspect(failures=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("source=removed", result.stdout)
+        self.assertFalse(source_exists)
+        self.assertEqual(inspects, 2)
+
+    def test_a_listing_that_keeps_failing_still_exits_3_and_keeps_the_source(self):
+        result, source_exists, inspects = self._run_with_flaky_inspect(failures=99)
+        self.assertEqual(result.returncode, 3)
+        self.assertTrue(source_exists)
+        self.assertEqual(inspects, 3)
+
     def test_preserves_deploy_src_when_remove_source_is_false(self):
         result, runtime_exists, source_exists, _ = self._run_teardown(remove_source=False)
         self.assertEqual(result.returncode, 0, result.stderr)

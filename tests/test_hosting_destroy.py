@@ -330,8 +330,8 @@ class Execution(unittest.TestCase):
             reply = next(replies)
             if callable(reply):
                 reply = reply(repository)
-            code, out = reply if isinstance(reply, tuple) else (0, reply)
-            return subprocess.CompletedProcess([], code, out, "")
+            code, out, err = (reply + ("",))[:3] if isinstance(reply, tuple) else (0, reply, "")
+            return subprocess.CompletedProcess([], code, out, err)
 
         real_state_lock = repository.state_lock
 
@@ -410,6 +410,33 @@ class Execution(unittest.TestCase):
             self._run(_record(), [self.PROBE, "", (3, "")], client)
         self.assertEqual(caught.exception.code, "remote_teardown_incomplete")
         self.assertEqual(client.calls, [])
+
+    def test_a_failed_teardown_reports_stderr_and_lets_a_destroy_retry(self):
+        with self.assertRaises(destroy.DestroyError) as caught:
+            self._run(_record(), [self.PROBE, "", (3, "", "Error: No such container: abc\n")], FakeClient())
+        self.assertIn("exit 3: Error: No such container: abc", str(caught.exception))
+        fence = self._last_state()["hosts"][KEY]["active_operation"]
+        self.assertEqual((fence["action"], fence["code"]), ("destroy", "remote_teardown_incomplete"))
+        self.assertIsInstance(fence["finished_at"], int)
+        retry, _, state = self._run(self._last_state()["hosts"][KEY], [self.PROBE, "", "removed\n"],
+                                    FakeClient())
+        self.assertEqual(retry["state"], "destroyed")
+        self.assertNotIn(KEY, state["hosts"])
+
+    def test_an_ssh_failure_keeps_the_fence_blocking(self):
+        with self.assertRaises(destroy.DestroyError):
+            self._run(_record(), [self.PROBE, "", (255, "")], FakeClient())
+        fence = self._last_state()["hosts"][KEY]["active_operation"]
+        self.assertNotIn("finished_at", fence)
+        with self.assertRaises(destroy.DestroyError) as caught:
+            self._run(self._last_state()["hosts"][KEY], [self.PROBE], FakeClient())
+        self.assertEqual(caught.exception.code, "target_fenced")
+
+    def test_an_unfinished_destroy_fence_still_refuses(self):
+        with self.assertRaises(destroy.DestroyError) as caught:
+            self._run(_record(active_operation={"action": "destroy", "started_at": 1}), [self.PROBE],
+                      FakeClient())
+        self.assertEqual(caught.exception.code, "target_fenced")
 
     def test_interrupted_teardown_leaves_a_durable_fence(self):
         with self.assertRaises(destroy.DestroyError):
@@ -1649,7 +1676,10 @@ class Execution(unittest.TestCase):
         self.assertEqual(written_record["active_operation"]["action"], "destroy")
 
         load_indices = [i for i, ev in enumerate(self.events) if ev == "load"]
-        self.assertEqual(len(load_indices), 2)
+        # The third load marks the fence finished: the teardown script exited (124).
+        self.assertEqual(len(load_indices), 3)
+        self.assertEqual(self.events[load_indices[2] - 1], "lock")
+        self.assertIsInstance(written_record["active_operation"]["finished_at"], int)
         second_load_idx = load_indices[1]
         self.assertEqual(self.events[second_load_idx - 1], "lock")
         self.assertEqual(self.events[second_load_idx + 1], "write")

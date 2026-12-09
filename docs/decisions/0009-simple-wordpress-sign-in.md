@@ -71,7 +71,8 @@ container (no stack uses one; sign-in refuses them as not running).
   terminal.
 - **Chosen: refusals carry their code.** The panel answers 409 with the code
   and fixed guidance, logs the detail to its journal and writes the code into
-  the audit row. `login-url --here` returns the code from `magic_login`
+  the audit row (an unexpected error is audited as `exception_<Type>`, never its
+  text). `login-url --here` returns the code from `magic_login`
   instead of rewriting it to `login_url_failed_after_install`.
 - **Rejected: keep the share gate and relax single checks.** Each earlier fix
   did that, and the next unrelated check broke sign-in again.

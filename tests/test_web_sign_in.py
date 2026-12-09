@@ -106,4 +106,4 @@ class OwnerSignInTest(unittest.TestCase):
         status, body, audits, _ = self.sign_in(side_effect=RuntimeError("planted-secret"))
         self.assertEqual((status, body["code"]), (409, "sign_in_failed"))
         self.assertNotIn("planted-secret", repr(body) + repr(audits))
-        self.assertEqual((audits[-1]["outcome"], audits[-1]["code"]), ("failed", "sign_in_failed"))
+        self.assertEqual((audits[-1]["outcome"], audits[-1]["code"]), ("failed", "exception_RuntimeError"))

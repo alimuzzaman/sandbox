@@ -797,12 +797,12 @@ def _web_sign_in(payload, *, owner_request=None) -> tuple[int, dict]:
         append_audit(audit_record('sign_in', remote=remote_name, target=stack, entry=None,
                                  outcome=outcome, code=code, controller='panel', owner='panel'))
 
-    def refused(outcome, code, message, detail=None):
+    def refused(outcome, code, message, detail=None, audit_code=None):
         # The journal gets the detail (no token or hash reaches it); the page gets the code.
-        print(f"sign-in {outcome}: {remote_name}/{stack}: {code}: {detail or message}",
+        print(f"sign-in {outcome}: {remote_name}/{stack}: {audit_code or code}: {detail or message}",
               file=sys.stderr, flush=True)
         try:
-            audit(outcome, code)
+            audit(outcome, audit_code or code)
         except Exception:
             pass
         return 409, {'ok': False, 'code': code, 'message': message}
@@ -832,9 +832,11 @@ def _web_sign_in(payload, *, owner_request=None) -> tuple[int, dict]:
             # Pruned while this request ran.
             refused('failed', 'panel_release_missing', PANEL_RELEASE_MISSING['message'])
             return 409, dict(PANEL_RELEASE_MISSING)
+        # The type name only, never the text: the audit tells unexpected errors apart.
+        kind = re.sub(r"[^A-Za-z0-9_]", "", type(exc).__name__)[:40]
         return refused('failed', 'sign_in_failed',
                        'Sign-in failed unexpectedly. The panel journal names the error.',
-                       detail=f"unexpected {type(exc).__name__}")
+                       detail=f"unexpected {kind}", audit_code=f"exception_{kind}")
 
 
 def _hosting_view(*, bound_host: str | None = None) -> tuple[int, dict]:

@@ -1,7 +1,7 @@
 ---
 id: 0010
 title: An nft table inside the sandbox-rexenv namespace limits what plugin code can reach, and its units get a filesystem sandbox
-status: proposed
+status: accepted
 updated: 2026-12-09
 paths:
   - tools/rexenv-helper/install-sandbox-rexenv.sh
@@ -255,3 +255,9 @@ This changes a security control: it needs human review before release.
   socket file existed, but that file outlives the old process; it now waits
   until `rex` answers. The old processes had exited before the new instance
   started, and Start all was run again by hand.
+- 2026-12-09: accepted. The owner signed off ("Yes, merge + roll out") after the
+  independent review and two re-checks, recorded outside the repository in
+  `.scratch/sandbox/rexenv-egress/REVIEW.md`, `RECHECK.md` and `RECHECK-2.md`.
+  Live on xspeed-dev, `NamespaceEgressTest` passes. The site-level live tests
+  cannot create a RexEnv site yet, because the CLI never registers the rexenv
+  backend; that is a separate bug.

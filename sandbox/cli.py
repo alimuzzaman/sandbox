@@ -1175,7 +1175,7 @@ Per-project (each plugin carries its own sandbox.config.json):
         help="print the result as JSON (for the MCP server)")
 
     host_p = sub.add_parser("host", help="Validate, plan, stage, activate immutable images, apply, recover, refresh only the front-door route (`host refresh-front-door`), sync, diagnose, read logs, or issue a one-time hosting login URL, destroy a hosted target, heal hosted services that exhausted their restarts, run per-slug stacks from a template, run one command in a hosted service (`host exec ... -- ARGV`), publish an app under a tailnet-only HTTPS name (`host tailnet-name add|list|renew|remove`), or make share links (`host share create|list|revoke`)")
-    host_p.add_argument("action", choices=["validate", "plan", "status", "diagnose", "stage", "image", "apply", "recover", "retire-delivery", "refresh-front-door", "sync", "logs", "secrets", "login-url", "destroy", "heal", "stack", "exec", "tailnet-name", "classify", "share", "follow"])
+    host_p.add_argument("action", choices=["validate", "plan", "status", "diagnose", "stage", "image", "apply", "recover", "retire-delivery", "refresh-front-door", "sync", "logs", "secrets", "login-url", "destroy", "heal", "stack", "exec", "tailnet-name", "classify", "share", "follow", "busy"])
     host_p.add_argument("image_action", nargs="?",
         choices=["authority", "forward-review", "provision", "verify", "status", "activate", "adopt", "rollback", "recover", "settle", "build-local", "push-local", "storage-admission", "up", "list", "down", "add", "renew", "remove", "ttl", "sweep", "reap", "limits", "create", "revoke", "repair-source", "pause", "resume", "run-now", "key", "tick", "apply"],
         help="immutable image action, `host stack up|list|down|ttl|sweep|reap|limits`, `host tailnet-name add|list|renew|remove`, `host share create|list|revoke ID|all`, or `host follow add|status|pause|resume|remove|run-now|key`; `host image recover` is distinct from failed-apply `host recover`")
@@ -1230,7 +1230,7 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--force-owner", dest="force_owner", action="store_true",
         help="host stack down/ttl, host classify: act on a stack or target another owner holds (recorded)")
     host_p.add_argument("--here", action="store_true",
-        help="host stack reap, host login-url, host share, host follow tick: run on this host itself (the remote side of the --remote form). "
+        help="host stack reap, host login-url, host share, host follow tick, host busy: run on this host itself (the remote side of the --remote form). "
              "host stack up|list|down|ttl|sweep|limits, host apply --confirm, host follow owner commands: "
              "as this host's installed owner, run the server CLI job locally (needs the owner origin record)")
     host_p.add_argument("--trigger", default=None, choices=["scheduled_routine", "stack_reap", "safe_tier"],
@@ -1250,6 +1250,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--prepare-timeout", dest="prepare_timeout", type=int, default=None, metavar="SECONDS",
         help="host follow add: time limit for --prepare (60-7200, default 1200)")
     host_p.add_argument("--attempt", default=None, help=argparse.SUPPRESS)
+    host_p.add_argument("--missing-ok", dest="missing_ok", action="store_const", const=True, default=None,
+        help="host follow remove: succeed when the follow is already gone, and still remove its clones")
     host_p.add_argument("--checkout", action="append", default=None, metavar="PATH",
         help="host stack sweep: a local checkout to check merges in (repeatable; recorded stacks' checkouts are used too)")
     host_p.add_argument("--per-owner", dest="per_owner", type=int, default=None, metavar="N",

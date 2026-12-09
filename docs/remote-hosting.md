@@ -2248,7 +2248,7 @@ sb host follow pause   --remote R --name NAME
 sb host follow resume  --remote R --name NAME
 sb host follow run-now --remote R --name NAME
 sb host follow key     --remote R --name NAME
-sb host follow remove  --remote R --name NAME
+sb host follow remove  --remote R --name NAME [--missing-ok]
 ```
 
 Each command runs on the remote as a server CLI durable job (like `host stack up`). It
@@ -2371,8 +2371,12 @@ refused for a paused follow (`follow_paused`). `remove` is refused while an atte
 (`follow_attempt_running`), deletes the declaration and, with the last follow, the
 timer, removes the follow's clones (`work/<name>`; the stack renders its own worktrees)
 and the deploy keys of its repositories that no remaining follow uses, and keeps the
-stack. The key added in GitHub stays there. A follow that pauses itself as
-`stack_removed` or `stack_reaped` also removes its clones; `resume` fetches them again.
+stack. The key added in GitHub stays there. With `--missing-ok`, `remove` of a follow
+that is already gone succeeds and still removes any clones left under `work/<name>`:
+`{"ok": true, "action": "follow-remove", "name": ..., "follow": "absent", "work_dir":
+"removed" | "absent" | "kept:<why>"}`. Without it, a missing follow is `follow_not_found`.
+A follow that pauses itself as `stack_removed` or `stack_reaped` also removes its clones;
+`resume` fetches them again.
 `status` shows the tracked branches, key fingerprints, applied and failed heads,
 the last attempt with its job ids, and the last poll's reason.
 

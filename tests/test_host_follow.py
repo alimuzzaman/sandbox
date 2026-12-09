@@ -299,6 +299,27 @@ class OwnerCommandTests(FollowCase):
         self.assertEqual(payload["work_dir"], "kept:unsafe_path")
         self.assertTrue((outside / "keep.txt").exists())
 
+    def test_remove_missing_ok_cleans_clones_left_without_a_record(self):
+        with self.assertRaises(FollowError) as raised:
+            host_follow._remove(owner_args("remove"))
+        self.assertEqual(raised.exception.code, "follow_not_found")
+        clone = self.store.repo_dir("dev", "hub")
+        (clone / ".git").mkdir(parents=True)
+        payload = host_follow._remove(owner_args("remove", missing_ok=True))
+        self.assertEqual(payload, {"ok": True, "action": "follow-remove", "name": "dev",
+                                   "follow": "absent", "work_dir": "removed"})
+        self.assertFalse(self.store.work_dir("dev").exists())
+        again = host_follow._remove(owner_args("remove", missing_ok=True))
+        self.assertEqual(again["work_dir"], "absent")
+        self.assertEqual(self.audit_events(), ["remove", "remove"])
+
+    def test_remove_missing_ok_still_removes_an_existing_follow(self):
+        self.add()
+        payload = host_follow._remove(owner_args("remove", missing_ok=True))
+        self.assertEqual(self.store.names(), [])
+        self.assertEqual(payload["work_dir"], "absent")
+        self.assertIn("deploy_keys_removed", payload)
+
     def test_remove_keeps_the_timer_while_another_follow_exists(self):
         self.add()
         self.add(name="staging")

@@ -9728,6 +9728,10 @@ def _cmd_host(cfg, args) -> None:
         from sandbox.commands.host_exec import cmd_host_exec
         cmd_host_exec(args)
         return
+    if args.action == "busy":
+        from sandbox.commands.host_busy import cmd_host_busy
+        cmd_host_busy(args)
+        return
     if args.action == "tailnet-name":
         from sandbox.commands.host_tailnet_name import cmd_host_tailnet_name
         cmd_host_tailnet_name(args)
@@ -9741,8 +9745,9 @@ def _cmd_host(cfg, args) -> None:
         cmd_host_follow(args)
         return
     if any(getattr(args, field, None) is not None
-           for field in ("follow_repo", "stack_template", "prepare", "prepare_timeout", "attempt")):
-        die("--repo, --stack-template, --prepare, --prepare-timeout and --attempt are only accepted by `host follow`")
+           for field in ("follow_repo", "stack_template", "prepare", "prepare_timeout", "attempt", "missing_ok")):
+        die("--repo, --stack-template, --prepare, --prepare-timeout, --attempt and --missing-ok "
+            "are only accepted by `host follow`")
     if args.action == "login-url" and getattr(args, "remote", None):
         # A joined remote records its targets on the server: mint there.
         from sandbox.hosting import server_login_url

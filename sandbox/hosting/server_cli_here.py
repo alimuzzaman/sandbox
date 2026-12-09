@@ -45,7 +45,8 @@ _TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "interru
 STACK_ACTIONS = frozenset({"up", "list", "down", "ttl", "sweep", "limits"})
 FOLLOW_ACTIONS = frozenset({"add", "status", "pause", "resume", "remove", "run-now", "key"})
 # `--here` already means something else for these: they run on the host directly.
-_EXISTING_HERE = {("login-url", None), ("stack", "reap"), ("follow", "tick"), ("follow", "apply")}
+_EXISTING_HERE = {("login-url", None), ("busy", None), ("stack", "reap"), ("follow", "tick"),
+                  ("follow", "apply")}
 _CREDENTIAL_FIELDS = ("credential_scope", "credential_project", "credential_source",
                       "credential_source_revision", "credential_profile", "credential_profile_revision")
 # Options --here rewrites or adds; argparse would accept any unique prefix of them.

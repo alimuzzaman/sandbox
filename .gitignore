@@ -87,3 +87,6 @@ deploy/install-image/sandbox-latest.tar.gz
 # scratch artifacts
 tmp/
 .phpunit.result.cache
+
+# This checkout's own plugin map is per machine (keep it in $SANDBOX_HOME/config.json).
+/sandbox.config.json

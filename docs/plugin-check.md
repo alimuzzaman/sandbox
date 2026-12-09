@@ -13,7 +13,7 @@ findings beyond that baseline fail the run. Every run also renders a self-contai
 searchable HTML report.
 
 This brings first-class support for a pattern that started as a one-off ~700-line Node
-script in a single plugin repo (`templately-modular-rewrite/scripts/plugin-check.js` +
+script in a single plugin repo (`scripts/plugin-check.js` +
 `scripts/lib/plugin-check-report.js`) — that implementation was already ~95% generic
 (baseline-diff logic, `wp plugin check --format=json` parsing, and the HTML report
 renderer had no project-specific content beyond a decorative font). This module ports
@@ -205,12 +205,12 @@ separate blocked item until it has its own runtime smoke proof.
   the same Python process already handling `ensure_instance`, so it calls the existing
   `wpcli()` helper directly — one fewer subprocess hop than the pattern it's based on.
 - **Report de-branding** (spec FR-013): the reference's masthead/title hardcode
-  `"Templately"`; this port uses the checked plugin's own slug from run metadata. The
+  that plugin's name; this port uses the checked plugin's own slug from run metadata. The
   reference's footer hardcodes a sentence naming specific excluded directories; this
   port generates that sentence from the actually-configured `excludeDirectories` list.
   A regression test (`tests/test_plugin_check.py`'s
-  `test_report_never_hardcodes_a_specific_plugin_name`) asserts the literal string
-  `"Templately"` never appears in a rendered report.
+  `test_report_never_hardcodes_a_specific_plugin_name`) asserts the reference's
+  plugin name never appears in a rendered report.
 - **Font asset dropped**: the reference inlines a base64 WOFF2 font for the headline
   typeface. This port uses the system UI sans-serif stack instead — purely cosmetic,
   changes nothing functional (the report is still one self-contained file, zero
@@ -220,8 +220,8 @@ separate blocked item until it has its own runtime smoke proof.
   review — see spec.md's FR-002 amendment and research.md for the full history): the
   first version required a dedicated `pluginCheck.slug` setting with no default.
   Review caught that most projects already declare a root-level `slug` for unrelated
-  reasons (spec 010's plugin map) — real example, `templately-modular-rewrite`'s own
-  `sandbox.config.json` already has `"slug": "templately"` — making a second, separate
+  reasons (spec 010's plugin map), and the reference repo's own `sandbox.config.json`
+  already had one, making a second, separate
   slug setting pure duplication for the common case. A follow-up question went
   further: the reference implementation has no concept of checking a plugin other
   than its own at all (it hardcodes its own plugin's name as a literal). Kept adding
@@ -239,7 +239,7 @@ separate blocked item until it has its own runtime smoke proof.
 
 ## 6. Live verification — real bugs found via a real run
 
-A live run against `templately-modular-rewrite` (a real plugin repo, via the MCP tool
+A live run against the reference plugin repo (via the MCP tool
 after the sandbox-side merge/restart) surfaced two real gaps unit tests couldn't have
 caught, both now fixed:
 

@@ -6,8 +6,7 @@ creates/boots an instance on demand and runs the plugin's **`WP_UnitTestCase` /
 phpunit** tests — the one capability Sandbox lacks today that the team relies on from
 `wp-env`/Herd.
 
-- **Implementation steps:** [`sandbox-mcp-tasks.md`](sandbox-mcp-tasks.md) (follow this to build it).
-- **Background + out-of-scope ideas:** [`sandbox-notes.md`](sandbox-notes.md).
+- The step-by-step task list and background notes moved out of this repository.
 
 ---
 
@@ -114,7 +113,7 @@ is out of scope.
 
 ---
 
-## Out of scope (moved to [`sandbox-notes.md`](sandbox-notes.md) → Backlog)
+## Out of scope
 
 Herd as a 4th `server:` option · Xdebug mode selection (coverage/profile/trace) ·
 multisite knob · `.wp-env-port` file for host-run Playwright. All real, none required

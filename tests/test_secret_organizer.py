@@ -8,7 +8,7 @@ from unittest import mock
 from sandbox.secrets.audit import SecretAudit
 from sandbox.secrets.models import SecretBrokerError
 from sandbox.secrets.organizer import (
-    GROUPS, SecretOrganizerConfigError, classify, configured_groups, machine_groups,
+    GROUPS, SecretGroup, SecretOrganizerConfigError, classify, configured_groups, machine_groups,
     machine_zshrc_migrate, organize,
 )
 from sandbox.secrets.parser import SecretParseError, parse_document
@@ -18,10 +18,10 @@ from sandbox.secrets.sources import SourceRegistry
 
 FIXTURE = (
     "export CLOUDFLARE_API_TOKEN='cf-token'\n"
-    "export TEMPLATELY_API_KEY_DEV='dev-key'\n"
+    "export ANTHROPIC_API_KEY='dev-key'\n"
     "# keeps its own note\n"
     "export WP_ORG_SVN_PASS='svn-pass'\n"
-    "export TEMPLATELY_API_KEY='prod-key'\n"
+    "export OPENAI_API_KEY='prod-key'\n"
     "export SOME_UNKNOWN_THING='unknown'\n"
 )
 
@@ -47,8 +47,8 @@ class TestOrganizer(unittest.TestCase):
         report = _organize(FIXTURE)
         titles = [title for title, _ in report.groups]
         self.assertEqual(titles, [
-            "Templately API keys", "Cloudflare and tunnels",
-            "Code and package publishing", "Ungrouped",
+            "Cloudflare and tunnels", "Code and package publishing",
+            "Third-party service credentials", "Ungrouped",
         ])
         self.assertEqual(dict(report.groups)["Ungrouped"], ["SOME_UNKNOWN_THING"])
         self.assertEqual(report.count, 5)
@@ -84,9 +84,10 @@ class TestOrganizer(unittest.TestCase):
         self.assertNotIn("prod-key", repr(report.groups))
 
     def test_exact_key_wins_over_prefix(self):
-        self.assertEqual(classify("BASIC_AUTH_PASSWORD").identifier, "personal-sites")
-        self.assertEqual(classify("LENZORA_PRODUCTION_NEXTAUTH_SECRET").identifier,
-                         "lenzora-production")
+        exact = (*GROUPS, SecretGroup(identifier="x", title="X", keys=("CLOUDFLARE_ACCOUNT_ID",)))
+        self.assertEqual(classify("CLOUDFLARE_ACCOUNT_ID", exact).identifier, "x")
+        self.assertEqual(classify("CLOUDFLARE_API_TOKEN", exact).identifier, "edge")
+        self.assertEqual(classify("GH_FINE_GRAINED_TOKEN").identifier, "publishing")
         self.assertIsNone(classify("SOME_UNKNOWN_THING"))
 
 
@@ -108,9 +109,9 @@ class TestConfiguredGroups(unittest.TestCase):
         self.assertNotIn("'a'", repr(report.groups))
 
     def test_machine_group_wins_a_tie_with_a_built_in_prefix(self):
-        group = dict(ACME, keys=[], prefixes=["TEMPLATELY_API_KEY"])
+        group = dict(ACME, keys=[], prefixes=["CLOUDFLARE_"])
         groups = (*machine_groups({"secret_organizer": {"groups": [group]}}), *GROUPS)
-        self.assertEqual(classify("TEMPLATELY_API_KEY_DEV", groups).identifier, "acme-api")
+        self.assertEqual(classify("CLOUDFLARE_API_TOKEN", groups).identifier, "acme-api")
 
     def test_unset_config_adds_nothing(self):
         for config in (None, {}, {"secret_organizer": {}}):
@@ -196,7 +197,7 @@ class TestOrganizeService(unittest.TestCase):
         self.assertTrue(result["applied"])
         content = self.personal.read_text()
         self.assertIn("# Cloudflare and tunnels", content)
-        self.assertIn("export TEMPLATELY_API_KEY='prod-key'", content)
+        self.assertIn("export OPENAI_API_KEY='prod-key'", content)
         self.assertEqual(self.personal.stat().st_mode & 0o777, 0o600)
         again = self.service.organize("personal", apply=True)
         self.assertFalse(again["changed"])
@@ -232,10 +233,10 @@ class TestOrganizeService(unittest.TestCase):
 
         self.service.organize("personal", apply=True)
         _secrets.write_secret("CLOUDFLARE_ACCOUNT_ID", "account-id", self.personal)
-        _secrets.write_secret("TEMPLATELY_API_KEY", "rotated", self.personal)
+        _secrets.write_secret("OPENAI_API_KEY", "rotated", self.personal)
         content = self.personal.read_text()
         self.assertIn("# Cloudflare and tunnels", content)
-        self.assertIn("export TEMPLATELY_API_KEY=rotated", content)
+        self.assertIn("export OPENAI_API_KEY=rotated", content)
         self.assertEqual(_secrets.read_secret_file(self.personal)["CLOUDFLARE_ACCOUNT_ID"],
                          "account-id")
 

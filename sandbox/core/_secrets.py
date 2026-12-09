@@ -135,11 +135,7 @@ def migrate_zshrc(path: Path | None = None, zshrc: Path | None = None) -> list[s
         extra = configured_zshrc_migrate()
     except SecretOrganizerConfigError as exc:
         raise SecretError(f"secret_organizer.zshrc_migrate: {exc}") from None
-    names = {
-        "TEMPLATELY_API_KEY", "TEMPLATELY_API_KEY_DEV", "TEMPLATELY_API_KEY_FREE",
-        "TEMPLATELY_API_KEY_FREE_DEV", "TEMPLATELY_API_KEY_UNVERIFIED_DEV",
-        "WORKOS_CLIENT_ID", "WORKOS_API_KEY", "WORKOS_REDIRECT_URI", "OPENAI_API_KEY",
-    } | extra
+    names = {"OPENAI_API_KEY"} | extra
     source = f'[[ -r "$HOME/{path.name}" ]] && source "$HOME/{path.name}"'
     existing = read_secret_file(path)
     kept: list[str] = []

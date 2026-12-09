@@ -550,10 +550,10 @@ promote the unproven native adapter, or authorize a provider deployment.
 
 ## Legacy backlog notes
 
-- [ ] Reconcile or explicitly retire the still-open follow-ups in
-  `docs/sandbox-mcp-tasks.md` (arbitrary-root bind/config mapping, automatic MCP
-  registration, mounted phpunit/WP-version probe, disable-comments/Templately
-  validation, nginx/LiteSpeed boot proof, and Homebrew/README cleanup). Keep
+- [ ] Reconcile or explicitly retire the still-open legacy follow-ups
+  (arbitrary-root bind/config mapping, automatic MCP registration, mounted
+  phpunit/WP-version probe, nginx/LiteSpeed boot proof, and Homebrew/README
+  cleanup). Keep
   legacy/scoped-out items separate from P0 release work.
 
 ## Remaining blockers

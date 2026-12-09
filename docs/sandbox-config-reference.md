@@ -746,7 +746,7 @@ list every local checkout once.
 ```jsonc
 // $SANDBOX_HOME/config.json
 "plugins": {
-  "templately":    "~/Sites/git/templately",      // source only → on-demand; NOT auto-enabled
+  "my-plugin":     "~/Sites/git/my-plugin",       // source only → on-demand; NOT auto-enabled
   "elementor-pro": "~/dev/elementor-pro",
   "query-monitor": { "active": true }             // explicit active → force-on in EVERY instance
 }
@@ -760,7 +760,7 @@ declares its slug (then its source resolves from the catalog), it's pulled
 ### On-demand (lazy local plugins)
 
 `{ "path": "…", "onDemand": true }` (or a catalog-only path) is **not installed**
-at provision. When Templately Full Site Import, `wp plugin install <slug>`, or the
+at provision. When a plugin's own dependency installer, `wp plugin install <slug>`, or the
 wp-admin "Add Plugin" flow requests that slug, the sandbox serves your **local
 copy** (no download) via a mu-plugin (`plugins_api` + `upgrader_pre_download`,
 zipping the local dir to a throwaway temp copy). A wp-admin screen — **Plugins →
@@ -831,7 +831,7 @@ mutation and directs the operator to `sb apply` to reconcile it.
 
 The local runtime also sets WordPress `FS_METHOD` to `direct` and repairs the
 parent `wp-content` directory during bootstrap. This prevents wp-admin and
-Templately dependency installs from falling back to unavailable FTP/SSH
+plugin dependency installs from falling back to unavailable FTP/SSH
 credentials when the bind mount starts with host-owned directories.
 
 ### Legacy keys (deprecated sugar)
@@ -852,7 +852,7 @@ in a later release once the map is proven.
 
 > Per-plugin example configs live in each plugin repo
 > (`sandbox.config.override.example.json`); migrate those to the map form, e.g.
-> `{ "plugins": { "templately": "/Users/you/Sites/git/templately" } }`.
+> `{ "plugins": { "my-plugin": "/Users/you/Sites/git/my-plugin" } }`.
 
 ### Version pins — pin PHP freely, pin WordPress deliberately
 
@@ -1462,7 +1462,7 @@ preserving an existing `.yml`).
 `./sb apply --project-dir <DIR>` (MCP tool `apply_config`) reconciles a
 **running** instance with its current `sandbox.config.*` **without dropping the
 database or uploads**. Use it after editing config — toggling a constant
-(`TEMPLATELY_DEV_API`, `WP_DEBUG`), adding a plugin/theme, or enabling
+(`WP_DEBUG`, `SCRIPT_DEBUG`), adding a plugin/theme, or enabling
 multisite. It:
 
 The CLI shortcut `./sb apply --instance NAME` resolves both the instance's

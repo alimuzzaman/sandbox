@@ -152,6 +152,12 @@ def instance_names(project: Path) -> list[str]:
     return [row["name"] for row in rows if isinstance(row, dict) and isinstance(row.get("name"), str)]
 
 
+def create_argv(project: Path, runtime: str) -> tuple:
+    """A fresh project has no instance: `up` refuses it, and `ensure` without
+    --runtime creates a Docker one whatever wordpressRuntime says."""
+    return (project, "ensure", "--project-dir", project, "--runtime", runtime, "--json")
+
+
 def delete_instances(project: Path) -> list[str]:
     failures = []
     for name in instance_names(project):
@@ -236,7 +242,7 @@ class TwoSiteIsolationTest(unittest.TestCase):
         cls.run_root = SCRATCH_ROOT / ("run-" + time.strftime("%Y%m%d%H%M%S") + "-" + secrets.token_hex(3))
         cls.projects = {name: write_project(name, REXENV_CONFIG, cls.run_root) for name in SITES}
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(SITES)) as pool:
-            futures = {name: pool.submit(sb, project, "up", "--json", timeout=CREATE_TIMEOUT)
+            futures = {name: pool.submit(sb, *create_argv(project, "rexenv"), timeout=CREATE_TIMEOUT)
                        for name, project in cls.projects.items()}
             results = {name: future.result() for name, future in futures.items()}
         failed = {name: _detail(result) for name, result in results.items() if result.returncode != 0}
@@ -345,10 +351,11 @@ class RunUnitTimeoutTest(unittest.TestCase):
 @unittest.skipUnless(LIVE, LIVE_REASON)
 class SliceLimitsTest(unittest.TestCase):
     def test_memory_max_and_high_are_set_and_hold(self):
-        values = systemctl_show(SLICE, "MemoryMax", "MemoryHigh", "ActiveState")
+        values = systemctl_show(SLICE, "MemoryMax", "MemoryHigh", "ActiveState", "ControlGroup")
         self.assertEqual(values.get("MemoryMax"), str(MEMORY_MAX))
         self.assertEqual(values.get("MemoryHigh"), str(MEMORY_HIGH))
-        cgroup = Path("/sys/fs/cgroup") / SLICE
+        # A dash in a slice name nests it: sandbox.slice/sandbox-rexenv.slice.
+        cgroup = Path("/sys/fs/cgroup" + values["ControlGroup"])
         self.assertEqual((cgroup / "memory.max").read_text().strip(), str(MEMORY_MAX))
         peak = cgroup / "memory.peak"
         current = int((cgroup / "memory.current").read_text())
@@ -603,8 +610,8 @@ class CrossRuntimeMigrationTest(unittest.TestCase):
 
     def test_docker_site_moves_to_rexenv_under_a_new_project(self):
         marker = "sb-acc-mig-" + secrets.token_hex(4)
-        sb_ok(self, self.source, "up", "--json", timeout=CREATE_TIMEOUT)
-        sb_ok(self, self.target, "up", "--json", timeout=CREATE_TIMEOUT)
+        sb_ok(self, *create_argv(self.source, "docker"), timeout=CREATE_TIMEOUT)
+        sb_ok(self, *create_argv(self.target, "rexenv"), timeout=CREATE_TIMEOUT)
         wp(self, self.source, "option", "update", "sb_acc_migration", marker)
         post_id = wp(self, self.source, "post", "create", "--post_status=publish",
                      f"--post_title={marker}", "--porcelain").splitlines()[-1].strip()

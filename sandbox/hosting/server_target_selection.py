@@ -243,11 +243,15 @@ def _verify_compose_files(run, source, relatives):
     The first file in order that is uncommitted or drifted is refused, as the
     per-file check does. If either batch command fails, the per-file check
     runs so the refusal names the exact file.
+
+    The listing is split on newlines, not ``-z`` NULs: a redacting runner
+    strips NUL, which ran every entry into one. A path Git still quotes
+    misses the lookup and is refused as uncommitted.
     """
     if not relatives:
         return
-    tree = run(_git_metadata(source, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', 'HEAD',
-                             '--', *relatives))
+    tree = run(_git_metadata(source, '-c', 'core.quotePath=false', '--literal-pathspecs', 'ls-tree',
+                             '--full-tree', 'HEAD', '--', *relatives))
     hashed = run(_git_metadata(source, '--literal-pathspecs', 'hash-object', '--no-filters', '--',
                                *relatives))
     if (tree.returncode or tree.stderr or hashed.returncode or hashed.stderr
@@ -256,7 +260,7 @@ def _verify_compose_files(run, source, relatives):
             _verify_compose_file(run, source, relative)
         _refuse(reason="probe_failed")
     committed = {}
-    for entry in (tree.stdout or "").split("\0"):
+    for entry in (tree.stdout or "").split("\n"):
         meta, tab, path = entry.partition("\t")
         fields = meta.split(" ")
         if tab and len(fields) == 3:
@@ -319,7 +323,10 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
         env = {**server_cli.owner_environment(owner), "GIT_OPTIONAL_LOCKS": "0",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
-        result = BoundedProcessRunner(max_output=65536, terminate_on_output_limit=True).run(
+        # Parsed in memory and never shown; redaction would strip NUL and
+        # rewrite paths before they are compared.
+        result = BoundedProcessRunner(max_output=65536, terminate_on_output_limit=True,
+                                      redact=False).run(
             tuple(argv), cwd=owner.home, env=env, timeout=max(0.001, deadline - time.monotonic()))
         check()
         if result.termination_reason is not None or result.stdout_truncated or result.stderr_truncated:

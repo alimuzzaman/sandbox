@@ -407,7 +407,7 @@ class ServerSelectionTests(OwnerTargetTests):
             elif 'cat-file' in argv:
                 value = 'blob'
             elif 'ls-tree' in argv:
-                value = "".join(f"100644 blob {'a' * 40}\t{path}\0"
+                value = "".join(f"100644 blob {'a' * 40}\t{path}\n"
                                 for path in argv[argv.index('--') + 1:])
             elif 'hash-object' in argv:
                 value = "\n".join('a' * 40 for _ in argv[argv.index('--') + 1:])
@@ -1035,7 +1035,7 @@ class ServerSelectionTests(OwnerTargetTests):
                 out = "\n".join("b" * 40 if path == "compose.yml" else "a" * 40
                                 for path in argv[argv.index("--") + 1:])
             elif "ls-tree" in argv:
-                out = f"100644 blob {'a' * 40}\tcompose.yml\0"
+                out = f"100644 blob {'a' * 40}\tcompose.yml\n"
             else:
                 result = self.process.side_effect(self.owner, shlex.join(argv))
                 out = result.stdout
@@ -1052,7 +1052,7 @@ class ServerSelectionTests(OwnerTargetTests):
         # A later file that is not committed names that file.
         def uncommitted_run(argv, **kwargs):
             if "ls-tree" in argv:
-                return ProcessResult(tuple(argv), 0, f"100644 blob {'a' * 40}\tcompose.yml\0", "")
+                return ProcessResult(tuple(argv), 0, f"100644 blob {'a' * 40}\tcompose.yml\n", "")
             result = self.process.side_effect(self.owner, shlex.join(argv))
             return ProcessResult(tuple(argv), result.returncode, result.stdout, result.stderr)
 
@@ -1064,6 +1064,42 @@ class ServerSelectionTests(OwnerTargetTests):
         self.assertEqual(caught.exception.reason, "compose_file_uncommitted")
         self.assertEqual(caught.exception.locator, "compose.extra.yml")
 
+
+class ComposeFileVerificationTests(unittest.TestCase):
+    def test_committed_compose_files_pass_through_the_real_runner(self):
+        # Feedback 5e2e2fe4: the redacting runner strips NUL, so a ``-z``
+        # listing of two or more files ran together and the first committed
+        # file was refused as uncommitted. Both runner modes must agree.
+        from sandbox.services.process import BoundedProcessRunner
+        from tests.subprocess_support import run_test_process, synthetic_environment
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            files = ["compose.yml", "deploy/compose.native.yml", "deploy/compose.full.native.yml"]
+            for index, relative in enumerate(files):
+                (source / relative).parent.mkdir(parents=True, exist_ok=True)
+                (source / relative).write_text(f"services: {{}}\n# {index}\n")
+            env = dict(synthetic_environment({"GIT_CONFIG_NOSYSTEM": "1",
+                                              "GIT_CONFIG_GLOBAL": "/dev/null"}))
+            for argv in (["init", "-q"], ["add", "--", *files],
+                         ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                          "commit", "-qm", "compose"]):
+                run_test_process(["git", "-C", tmp, *argv], env=env, check=True, capture_output=True)
+
+            def runner(redact):
+                bounded = BoundedProcessRunner(max_output=65536, terminate_on_output_limit=True,
+                                               redact=redact)
+                return lambda argv: bounded.run(tuple(argv), cwd=tmp, env=env, timeout=30)
+
+            for redact in (True, False):
+                with self.subTest(redact=redact):
+                    selection._verify_compose_files(runner(redact), source, files)
+
+            (source / files[1]).write_text("services: {changed: {}}\n")
+            for redact in (True, False):
+                with self.subTest(redact=redact), self.assertRaises(TargetRefusal) as caught:
+                    selection._verify_compose_files(runner(redact), source, files)
+                self.assertEqual((caught.exception.reason, caught.exception.locator),
+                                 ("compose_file_drift", files[1]))
 
 class SubmissionBoundaryTests(unittest.TestCase):
     def test_missing_job_outcome_fences_original_request_and_no_new_stack_effects(self):

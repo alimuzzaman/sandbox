@@ -121,14 +121,28 @@ class BaselineGuardTests(unittest.TestCase):
             with self.assertRaises(HostingRefusal):
                 require_host_guard_check(GUARD)
 
-    def test_a_host_without_a_guard_setting_refuses_every_baseline(self):
+    def test_a_host_without_a_guard_setting_creates_no_baseline(self):
         from sandbox.core._hosting import HostingRefusal, require_host_guard_check
+        from sandbox.hosting.baselines import targets
         for config in (None, {"hosting": {"site_baseline": {}}}):
             with self.subTest(config=config), host(config):
                 with self.assertRaises(HostingRefusal) as refused:
-                    require_host_guard_check(GUARD)
+                    require_host_guard_check(GUARD, creating=True)
                 self.assertEqual(refused.exception.code, "site_baseline_invalid")
                 self.assertIn("sets no hosting.site_baseline.guard_check", str(refused.exception))
+                with self.assertRaises(BaselineError):
+                    targets.target_from_apply(None, {"site_baseline": capability_doc(GUARD)},
+                                              {}, incarnation="", copy_id="", request_id="", job_id="",
+                                              source_revision="", manifest_digest="")
+
+    def test_revalidating_an_existing_manifest_needs_no_guard_setting(self):
+        from sandbox.core._hosting import HostingRefusal, require_host_guard_check
+        with host(None):
+            require_host_guard_check(GUARD)
+        # A set key is still compared on every validation.
+        with host({"hosting": {"site_baseline": {"guard_check": ["/usr/local/bin/other", "status"]}}}):
+            with self.assertRaises(HostingRefusal):
+                require_host_guard_check(GUARD)
 
 
 class CopyParityTests(unittest.TestCase):

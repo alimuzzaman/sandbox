@@ -710,6 +710,9 @@ def require_host_guard_check(guard_check) -> None:
         allowed = host_guard_check()
     except HostGuardConfigError as exc:
         raise HostingRefusal("site_baseline_invalid", str(exc)) from None
+    if allowed is None:
+        raise HostingRefusal("site_baseline_invalid",
+                             "this host sets no hosting.site_baseline.guard_check in sandbox.local.yml")
     if tuple(guard_check) != allowed:
         raise HostingRefusal("site_baseline_invalid",
                              "guard_check does not match this host's hosting.site_baseline.guard_check")

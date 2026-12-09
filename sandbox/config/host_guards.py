@@ -8,21 +8,16 @@ read from its own ``$SANDBOX_HOME/sandbox.local.yml``:
 * ``hosting.site_baseline.guard_check``: the one readiness command (an argv list)
   a ``site_baseline`` capability may declare.
 
-An unset key, or no ``sandbox.local.yml`` at all, gives the built-in fallback.
-A file that exists but cannot be read or parsed, or a value that is present but
-invalid, raises :class:`HostGuardConfigError`: an operator's setting is never
-silently replaced by the fallback.
+An unset ``forbidden_roots`` forbids no root. An unset ``guard_check`` allows
+no readiness command, so apply refuses every new site baseline on that host
+until its operator sets one. A file that exists but cannot be read or parsed,
+or a value that is present but invalid, raises :class:`HostGuardConfigError`.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 import posixpath
 import re
-
-# Built-in fallbacks. They hold the values the first co-tenant needed, so a host
-# that sets nothing behaves as before these settings existed.
-DEFAULT_FORBIDDEN_ROOTS = ("/srv/miu-data", "/etc/xs-rexenv")
-DEFAULT_GUARD_CHECK = ("/usr/local/bin/miu-site", "guard-status", "--json")
 
 _PATH = re.compile(r"/[A-Za-z0-9._/-]*\Z")
 _ARG = re.compile(r"[A-Za-z0-9._/=:,@+-]{1,256}\Z")
@@ -78,14 +73,14 @@ def normalize_guard_check(value: object) -> tuple[str, ...]:
 def machine_forbidden_roots(config: Mapping | None) -> tuple[str, ...]:
     block = _block(config, "native")
     if block is None or block.get("forbidden_roots") is None:
-        return DEFAULT_FORBIDDEN_ROOTS
+        return ()
     return normalize_forbidden_roots(block["forbidden_roots"])
 
 
-def machine_guard_check(config: Mapping | None) -> tuple[str, ...]:
+def machine_guard_check(config: Mapping | None) -> tuple[str, ...] | None:
     block = _block(config, "site_baseline")
     if block is None or block.get("guard_check") is None:
-        return DEFAULT_GUARD_CHECK
+        return None
     return normalize_guard_check(block["guard_check"])
 
 
@@ -103,6 +98,6 @@ def host_forbidden_roots() -> tuple[str, ...]:
     return machine_forbidden_roots(_host_config())
 
 
-def host_guard_check() -> tuple[str, ...]:
-    """``hosting.site_baseline.guard_check`` from this host's machine config."""
+def host_guard_check() -> tuple[str, ...] | None:
+    """``hosting.site_baseline.guard_check`` from this host's machine config; None when unset."""
     return machine_guard_check(_host_config())

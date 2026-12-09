@@ -213,11 +213,13 @@ class RecordTests(unittest.TestCase):
         for health in ("api/healthz", "/api/../x", "/a//b", "/x;id", "/x$(id)", "/x y"):
             with self.subTest(health=health):
                 self.assertInvalid(lambda: upstream(health_path=health))
-        for wp_dir in ("relative/wp", "/srv/wp", "/home/sb/../etc/wp", "/home/sb/wp/",
-                       "/srv/miu-data/sites/x", "/etc/xs-rexenv/disposable/x", "/home/sb/w p",
-                       "/home/sb/wp;rm"):
-            with self.subTest(wp_dir=wp_dir):
-                self.assertInvalid(lambda: site(wp_dir=wp_dir))
+        from sandbox.config import host_guards
+        with mock.patch.object(host_guards, "_host_config", return_value={"hosting": {"native": {"forbidden_roots": ["/srv/tenant-data", "/etc/tenant-env"]}}}):
+            for wp_dir in ("relative/wp", "/srv/wp", "/home/sb/../etc/wp", "/home/sb/wp/",
+                           "/srv/tenant-data/sites/x", "/etc/tenant-env/disposable/x", "/home/sb/w p",
+                           "/home/sb/wp;rm"):
+                with self.subTest(wp_dir=wp_dir):
+                    self.assertInvalid(lambda: site(wp_dir=wp_dir))
         for native in ("hub.rex", "sb-hub", "sb-Hub.rex", "sb-hub.rex;x", "miu-hub.rex"):
             with self.subTest(native=native):
                 self.assertInvalid(lambda: site(native_name=native))

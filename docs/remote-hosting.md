@@ -1756,6 +1756,24 @@ an apply's read and its write. Local state also cannot see uses of a record outs
 planned fix for concurrent writers. A reused nginx Origin CA certificate keeps its recorded ID so destroy can
 revoke it.
 
+#### Forgetting a target whose server is gone
+
+`host destroy` needs the server. When the server no longer exists, first `sb remote remove`
+it, then drop each of its targets from local state:
+
+```bash
+./sb host forget --remote oldvps --target my-site/production            # dry run
+./sb host forget --remote oldvps --target my-site/production --confirm
+```
+
+`host forget` contacts nothing: no SSH, no Cloudflare and no lifetime store. It refuses
+(`remote_still_registered`) while the remote is still registered, so a live server's target
+always goes through `host destroy`. Under the local state lock it removes the target's entry
+(and the entries of targets with the same Compose name), its `dns_cleanup_pending` rows and
+its `coverage_release_pending` marker. The output lists the DNS rows the entry held (zone,
+record id, name, type, content, and whether another target saved the same record), because
+nothing records them afterwards: those Cloudflare records stay until removed there.
+
 ### Stack templates (`sb host stack`, spec 071)
 
 One committed `sandbox.hosting.yml` can serve any number of short-lived stacks (one

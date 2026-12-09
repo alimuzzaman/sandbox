@@ -9644,6 +9644,30 @@ def _host_apply_lock_wait(args) -> int:
     return value
 
 
+def _cmd_host_forget(args) -> None:
+    """Drop the local state entry of a target whose server is gone; dry run without --confirm."""
+    from sandbox.hosting import destroy
+    if not getattr(args, "remote", None):
+        die("host forget requires --remote and --target <project>/<environment>")
+    try:
+        project, environment = destroy.parse_target(getattr(args, "target", None) or "")
+        result = destroy.forget(args.remote, project, environment,
+                                registered=bool(remote.get_remote(args.remote, adopt_joined=False)),
+                                confirm=bool(args.confirm))
+    except TimeoutError:
+        die("another host operation holds the local state lock")
+    except hosting.HostingError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "code": getattr(exc, "code", "host_forget_failed"),
+                              "error": str(exc)}, sort_keys=True))
+            raise SystemExit(1)
+        die(str(exc))
+    if args.json:
+        print(json.dumps({"ok": True, "confirmed": bool(args.confirm), **result}, sort_keys=True))
+    else:
+        print(destroy.render_forget(result, confirmed=bool(args.confirm)))
+
+
 def _cmd_host_destroy(args) -> None:
     """Remove one hosted target from recorded state; dry run without --confirm."""
     from sandbox.hosting import destroy
@@ -9812,6 +9836,9 @@ def _cmd_host(cfg, args) -> None:
         return
     if args.action == "destroy":
         _cmd_host_destroy(args)
+        return
+    if args.action == "forget":
+        _cmd_host_forget(args)
         return
     if args.action == "heal":
         _cmd_host_heal(args)

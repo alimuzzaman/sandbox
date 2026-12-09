@@ -534,6 +534,8 @@ def _native_plan(state: dict, entry: dict, remote_name: str, key: str, name: str
     }
     if shared_coverage_retained is not None:
         res["shared_coverage_retained"] = shared_coverage_retained
+    if _finished_destroy(record):
+        res["finished_destroy"] = dict(record["active_operation"])
     external = _dns_external(record)
     if external:
         res["dns_external"] = external
@@ -631,7 +633,8 @@ def plan(state: dict, entry: dict, remote_name: str, project: str, environment: 
     dns, shared_coverage_retained = _dns_plan_rows(state, key, record, project, environment)
     certificate = (record or {}).get("certificate")
     origin_cert = certificate.get("id") if isinstance(certificate, dict) else None
-    fences = _record_fences(record)
+    fences = [fence for fence in _record_fences(record)
+              if not (fence == "active_operation" and _finished_destroy(record))]
     remote_present = any(probe[k] for k in ("containers", "volumes", "networks", "images", "route", "certs")) \
         or bool(probe["runtime_kb"])
     res = {
@@ -646,6 +649,8 @@ def plan(state: dict, entry: dict, remote_name: str, project: str, environment: 
     }
     if shared_coverage_retained is not None:
         res["shared_coverage_retained"] = shared_coverage_retained
+    if _finished_destroy(record):
+        res["finished_destroy"] = dict(record["active_operation"])
     external = _dns_external(record)
     if external:
         res["dns_external"] = external
@@ -1074,8 +1079,9 @@ def _teardown(entry: dict, record, found: dict, name: str, project: str, environ
             error = DestroyError(f"remote teardown incomplete (exit {result.returncode}"
                                  + (f": {detail}" if detail else "") + "); state kept",
                                  "remote_teardown_incomplete")
-            # The script itself exited; 255 is SSH's own failure, after which it may still run.
-            error.remote_returned = result.returncode != 255
+            # 255 is SSH's own failure and a negative code a signal that killed the local
+            # client; the script may still run after either.
+            error.remote_returned = 0 <= result.returncode < 255
             raise error
         found["named_images"] = parse_named_images((result.stdout or "").splitlines())
         found["deploy_source_cleanup"] = next(
@@ -1199,11 +1205,9 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                     "coverage_release": "unknown" if remaining else "released", **cleanup_fields})
             return _after(after_removal, {"state": "absent", "target": key,
                                           "remote": _retained(found["remote"]), **cleanup_fields})
-        blocking = [fence for fence in found["fences"]
-                    if not (fence == "active_operation" and _finished_destroy(record))]
-        if blocking and not clear_fenced:
+        if found["fences"] and not clear_fenced:
             raise DestroyError(
-                "target is fenced by " + ", ".join(blocking) +
+                "target is fenced by " + ", ".join(found["fences"]) +
                 "; check no apply or recovery is still running, then pass --clear-fenced",
                 "target_fenced")
         name = found["compose_project"]
@@ -1557,6 +1561,9 @@ def render(result: dict, *, confirmed: bool) -> str:
         lines.append("  keeps deploy source for " + ", ".join(result["other_environments"]))
     if result["fences"]:
         lines.append("  fenced by " + ", ".join(result["fences"]) + " (needs --clear-fenced)")
+    if result.get("finished_destroy"):
+        lines.append(f"  an earlier destroy ended with {result['finished_destroy'].get('code')}; "
+                     "this run continues it")
     for row in result.get("cloudflare") or []:
         if row.get("state") == "kept_changed":
             lines.append(f"  DNS record {row['record_id']} in zone {row['zone_id']} changed since the last apply; left in place")

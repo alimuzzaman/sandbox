@@ -29,18 +29,21 @@ fence. It does not change what `--clear-fenced` does.
 
 - The fence exists because an interrupted run's remote shell may still be
   working. A retry must never start while that can be true.
-- `ssh_run` raises `TimeoutExpired` on a local timeout, and exit 255 is SSH's
-  own failure: in both cases the remote command may still run.
+- `ssh_run` raises `TimeoutExpired` on a local timeout, exit 255 is SSH's own
+  failure, and a negative code means a signal killed the local client: in each
+  case the remote command may still run. Owner (`here`) targets raise
+  `ServerCLIEffectUnknown` instead of returning a code.
 - State writes follow decision 0001: `state.lock` only, a fresh read, change only
   the records this run owns.
 
 ## Decisions & Rejected Alternatives
 
 - **Chosen:** when the Compose teardown script returns its own non-zero exit
-  (any code but 255), destroy records `finished_at` and `code` on the fence it
+  (1 to 254), destroy records `finished_at` and `code` on the fence it
   wrote, if the fence is still exactly its own. A later destroy does not count
-  such a fence as blocking. The retry writes a fresh fence before its own remote
-  step.
+  such a fence as blocking, and its dry run says the next run continues the
+  earlier one instead of asking for `--clear-fenced`. The retry writes a fresh
+  fence before its own remote step.
 - **Rejected:** clearing the fence on failure, because apply and recovery would
   then run against a half-removed stack.
 - **Rejected:** ignoring destroy fences older than some age, because no age
@@ -52,15 +55,17 @@ fence. It does not change what `--clear-fenced` does.
 
 ## Invariants / Traps
 
-- Only a `DestroyError` with `remote_returned` set marks the fence. Never mark it
-  on `TimeoutExpired`, `OSError`, exit 255, or a failure before the remote step.
+- Only a `DestroyError` with `remote_returned` set marks the fence, and only an
+  exit code from 1 to 254 sets it. Never mark it on `TimeoutExpired`, `OSError`,
+  exit 255, a negative code, or a failure before the remote step.
 - `_mark_destroy_finished` changes a fence only when it equals this run's
   fence, so it never touches a newer run's fence.
 - Every reader other than destroy keeps treating any `active_operation` as
   blocking. Do not teach them about `finished_at`.
 - Tests: `tests/test_hosting_destroy.py`
   (`test_a_failed_teardown_reports_stderr_and_lets_a_destroy_retry`,
-  `test_an_ssh_failure_keeps_the_fence_blocking`,
+  `test_an_ssh_failure_or_a_killed_client_keeps_the_fence_blocking`,
+  `test_interrupted_teardown_leaves_a_durable_fence` (a real `TimeoutExpired`),
   `test_an_unfinished_destroy_fence_still_refuses`,
   `test_fence_write_reloads_state_under_the_lock`).
 
@@ -68,6 +73,9 @@ fence. It does not change what `--clear-fenced` does.
 
 - Code: `sandbox/hosting/destroy.py:execute`, `_teardown`, `_finished_destroy`,
   `_mark_destroy_finished`
+- The host-side reaper (`sandbox/hosting/lifetime/reaper.py`) uses the same
+  teardown command, so the listing retry reaches it only after
+  `sb remote service migrate`.
 - Related: `docs/decisions/0001-hosting-state-lock-reservation.md`,
   `docs/remote-hosting.md` (host destroy)
 
@@ -76,3 +84,5 @@ fence. It does not change what `--clear-fenced` does.
 - 2026-12-09: Proposed, with a retry in the teardown's source cleanup when a
   container disappears between `docker ps` and `docker inspect` (the exit 3
   behind pr-hub-710).
+- 2026-12-09: Review: a negative exit code (signal) no longer marks the fence;
+  the dry run no longer lists a finished fence as needing `--clear-fenced`.

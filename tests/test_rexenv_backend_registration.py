@@ -472,6 +472,21 @@ class RexEnvThroughTheRealCli(unittest.TestCase):
                                  "--runtime", "rexenv", "--json")
         self.assertEqual(result.returncode, 0, output)
 
+    def test_down_and_up_stop_and_start_the_rexenv_site(self):
+        self.create()
+        result, output = self.sb("down")
+        self.assertEqual(result.returncode, 0, output)
+        result, output = self.sb("up", "--json")
+        self.assertEqual(result.returncode, 0, output)
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual((payload["ok"], payload["runtime"], payload["url"]),
+                         (True, "rexenv", "http://demo.localhost:28088"))
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        rex = [call[call.index("--") + 1:] for call in calls if "rex" in call and "--" in call]
+        self.assertIn(["site", "stop", "sb-demo.rex"], rex)
+        self.assertIn(["site", "start", "sb-demo.rex"], rex)
+        self.assertNotIn("docker", self.log.read_text())
+
     def test_human_ensure_reports_the_rexenv_instance_and_succeeds(self):
         self.configure({"plugins": {}})
         result, output = self.sb("ensure", "--local", "--project-dir", str(self.project),

@@ -15,7 +15,7 @@ NEW_URL = "http://demo-rex.localhost:28088"
 OLD_URL = "https://demo.tst"
 
 
-_NO_REXENV = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+_NO_REXENV = mock.patch("sandbox.runtimes.rexenv.client._installed_config", return_value=None)
 
 
 def setUpModule():

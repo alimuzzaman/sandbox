@@ -18,7 +18,7 @@ from sandbox.runtimes.rexenv.client import RunResult
 from tests.subprocess_support import run_test_process
 
 
-_NO_REXENV = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+_NO_REXENV = mock.patch("sandbox.runtimes.rexenv.client._installed_config", return_value=None)
 
 
 def setUpModule():

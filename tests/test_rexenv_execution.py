@@ -18,7 +18,7 @@ BOUND = RexEnvBinding(native_name="sb-demo.rex", canonical_url=URL, php_version=
                       site_id="42")
 
 
-_NO_REXENV = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+_NO_REXENV = mock.patch("sandbox.runtimes.rexenv.client._installed_config", return_value=None)
 
 
 def setUpModule():

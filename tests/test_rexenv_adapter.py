@@ -100,7 +100,7 @@ class BackendCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
         # Independent of any RexEnv installed on the machine running the tests.
-        no_rexenv = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+        no_rexenv = mock.patch("sandbox.runtimes.rexenv.client._installed_config", return_value=None)
         no_rexenv.start()
         self.addCleanup(no_rexenv.stop)
         self.wp_dir = str(self.tmp / "instances" / "demo" / "wp")

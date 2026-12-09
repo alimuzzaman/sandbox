@@ -30,7 +30,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from sandbox.runtimes.rexenv.client import RexClient, RexError, RunResult, php_paths
+from sandbox.runtimes.rexenv.client import (RexClient, RexError, RunResult, instance_gid,
+                                            php_paths)
 
 MANIFEST = "manifest.json"
 DB_FILE = "db.sql"
@@ -144,6 +145,18 @@ def _run_key(binding: Mapping[str, Any], operation: str, key: str | None) -> str
     if key:
         return key
     return f"{operation}-{binding.get('native_name', 'site')}-{uuid.uuid4().hex[:8]}"
+
+
+def _share_with_instance(path: Path) -> None:
+    """Let WP-CLI in the namespace write here: the instance group, setgid, 2770.
+
+    The run unit is the instance user, not the Sandbox user, so a folder the
+    Sandbox user made under its own group is not writable to it.
+    """
+    gid = instance_gid()
+    if gid is not None and os.stat(path).st_gid != gid:
+        os.chown(path, -1, gid)
+    os.chmod(path, 0o2770)
 
 
 def _wp(client: RexClient, wp_dir: Path, key: str, args: Sequence[str], *,
@@ -389,9 +402,10 @@ def snapshot(client: RexClient, binding: Mapping[str, Any], wp_dir: Path, snapsh
     site = verify_site(client, binding, wp_dir)
     run_key = _run_key(binding, "snapshot", key)
     os.makedirs(snapshot_dir, mode=0o2770, exist_ok=True)
+    _share_with_instance(snapshot_dir)
     staging = snapshot_dir / f".{name}.partial-{uuid.uuid4().hex[:8]}"
     os.mkdir(staging, 0o2770)
-    os.chmod(staging, 0o2770)
+    _share_with_instance(staging)
     try:
         _wp(client, wp_dir, f"{run_key}-export", ["db", "export", str(staging / DB_FILE)],
             timeout=timeout, code="snapshot_db_export_failed", action="wp db export",

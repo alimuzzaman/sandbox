@@ -19,6 +19,7 @@ from typing import Callable, Mapping, Sequence
 DEFAULT_HELPER = "/usr/local/libexec/sandbox-rexenv-helper"
 HELPER_CONFIG = "/etc/sandbox-rexenv/helper.json"
 DEFAULT_HOME = "/var/lib/sandbox-rexenv"
+DEFAULT_GROUP = "sandbox-rex"
 # RexEnv's own PHP builds under the instance home, one folder per version
 # (php-8.3.36/php). The host's /usr/bin/php may lack mysqli, so WP-CLI must run
 # on one of these.
@@ -36,16 +37,38 @@ class RexError(RuntimeError):
         self.returncode = returncode
 
 
-def _installed_home() -> str | None:
-    """The instance home from the helper config, or None when not installed."""
+def _installed_config() -> dict | None:
+    """The helper config, {} when unreadable, or None when RexEnv is not installed."""
     try:
         with open(HELPER_CONFIG, encoding="utf-8") as handle:
-            home = json.load(handle).get("home")
+            config = json.load(handle)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, AttributeError):
-        return DEFAULT_HOME
+    except (OSError, ValueError):
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def _installed_home() -> str | None:
+    """The instance home from the helper config, or None when not installed."""
+    config = _installed_config()
+    if config is None:
+        return None
+    home = config.get("home")
     return home if isinstance(home, str) and os.path.isabs(home) else DEFAULT_HOME
+
+
+def instance_gid() -> int | None:
+    """The instance user's group id, or None when RexEnv is not installed here."""
+    config = _installed_config()
+    if config is None:
+        return None
+    import grp
+    group = config.get("group") if isinstance(config.get("group"), str) else DEFAULT_GROUP
+    try:
+        return grp.getgrnam(group).gr_gid
+    except KeyError as exc:
+        raise RexError("rexenv_not_installed", f"group {group} does not exist") from exc
 
 
 def php_paths(version: str, *, root: str | None = None) -> tuple[str, ...]:

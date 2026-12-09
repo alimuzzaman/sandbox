@@ -54,7 +54,7 @@ class FakeClient:
 
 class Base(unittest.TestCase):
     def setUp(self):
-        no_rexenv = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+        no_rexenv = mock.patch("sandbox.runtimes.rexenv.client._installed_config", return_value=None)
         no_rexenv.start()
         self.addCleanup(no_rexenv.stop)
         self.tmp = tempfile.TemporaryDirectory()
@@ -118,6 +118,18 @@ class TestSnapshotRestore(Base):
         self.assertEqual(export[:4], ["wp", f"--path={self.wp_dir}", "db", "export"])
         self.assertEqual(client.runs[0]["cwd"], str(self.wp_dir))
         self.assertEqual([p.name for p in self.snapshots.iterdir()], ["one"])
+
+    def test_snapshot_folders_belong_to_the_instance_group(self):
+        # mysqldump runs as the instance user: it writes through the group.
+        others = [g for g in os.getgroups() if g != os.getgid()]
+        if not others:
+            self.skipTest("needs a second group to tell the folders' group apart")
+        gid = others[0]
+        with mock.patch.object(data, "instance_gid", return_value=gid):
+            data.snapshot(self.client(), self.binding, self.wp_dir, self.snapshots, "s1")
+        for folder in (self.snapshots, self.snapshots / "s1"):
+            info = os.stat(folder)
+            self.assertEqual((info.st_gid, oct(info.st_mode & 0o7777)), (gid, "0o2770"))
 
     def test_db_only_snapshot_is_never_labelled_complete(self):
         data.snapshot(self.client(), self.binding, self.wp_dir, self.snapshots, "db",

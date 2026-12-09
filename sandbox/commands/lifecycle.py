@@ -479,10 +479,36 @@ def _suppress_progress_stdout(json_output: bool):
         yield
 
 
+def _rexenv_start_stop(owner: Mapping, inst: str, operation: str) -> dict:
+    """Start or stop a RexEnv instance's site through its backend, by the record."""
+    from sandbox.application.context import rexenv_backend
+    from sandbox.project_registry.lifecycle import project_writer
+    with project_writer(owner["root"]):
+        result = rexenv_backend().invoke(OperationRequest(
+            owner["root"], operation, label=owner.get("label", "default"),
+        ))
+    if not result.ok:
+        reason = result.data.get("reason") if isinstance(result.data.get("reason"), Mapping) else {}
+        die(f"could not {operation} RexEnv instance '{inst}': "
+            f"{reason.get('code') or result.data.get('state')}: {reason.get('message') or ''}")
+    return dict(result.data)
+
+
 def cmd_up(cfg: dict, args) -> None:
     inst = args.resolved_instance
     json_output = bool(getattr(args, "json", False))
     owner = _core().registry_find_instance(inst)
+    from sandbox.runtimes.rexenv.composition import is_rexenv_record
+    if owner and is_rexenv_record(owner):
+        _rexenv_start_stop(owner, inst, "start")
+        binding = owner.get("rexenv") if isinstance(owner.get("rexenv"), Mapping) else {}
+        url = owner.get("url") or binding.get("canonical_url") or ""
+        if json_output:
+            print(json.dumps({"ok": True, "command": "up", "instance": inst,
+                              "runtime": "rexenv", "url": url}, sort_keys=True))
+        else:
+            ok(f"RexEnv: {url}")
+        return
     if owner and owner.get("kind") == "compose":
         with proxy_start_lease(), _suppress_progress_stdout(json_output):
             result = runtime_service(cfg).invoke(OperationRequest(
@@ -673,6 +699,11 @@ def _prepare_mu_plugin_directory(instance: str, *, capture: bool = False) -> Non
 
 def cmd_down(cfg, args) -> None:
     owner = _core().registry_find_instance(args.resolved_instance)
+    from sandbox.runtimes.rexenv.composition import is_rexenv_record
+    if owner and is_rexenv_record(owner):
+        _rexenv_start_stop(owner, args.resolved_instance, "stop")
+        ok(f"stopped RexEnv instance '{args.resolved_instance}'")
+        return
     if owner and owner.get("kind") == "compose":
         result = runtime_service(cfg).invoke(OperationRequest(owner["root"], "stop", label=owner.get("label", "default")))
         if isinstance(result, OperationError):

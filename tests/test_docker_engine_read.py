@@ -314,7 +314,7 @@ class DockerEngineReadTests(unittest.TestCase):
             elif "cat-file" in argv:
                 out = "blob"
             elif "ls-tree" in argv:
-                out = "".join(f"100644 blob {blob}\t{path}\0" for path in argv[argv.index("--") + 1:])
+                out = "".join(f"100644 blob {blob}\t{path}\n" for path in argv[argv.index("--") + 1:])
             elif "hash-object" in argv:
                 out = "\n".join(blob for _ in argv[argv.index("--") + 1:])
             else:

@@ -243,10 +243,15 @@ def _verify_compose_files(run, source, relatives):
     The first file in order that is uncommitted or drifted is refused, as the
     per-file check does. If either batch command fails, the per-file check
     runs so the refusal names the exact file.
+
+    ``ls-tree`` output is read line by line, not with ``-z``: the process
+    runners redact their output, which strips NUL bytes (feedback 5e2e2fe4).
+    A path Git quotes (control or non-ASCII characters) cannot be matched by
+    line, so the per-file check decides those files.
     """
     if not relatives:
         return
-    tree = run(_git_metadata(source, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', 'HEAD',
+    tree = run(_git_metadata(source, '--literal-pathspecs', 'ls-tree', '--full-tree', 'HEAD',
                              '--', *relatives))
     hashed = run(_git_metadata(source, '--literal-pathspecs', 'hash-object', '--no-filters', '--',
                                *relatives))
@@ -256,9 +261,13 @@ def _verify_compose_files(run, source, relatives):
             _verify_compose_file(run, source, relative)
         _refuse(reason="probe_failed")
     committed = {}
-    for entry in (tree.stdout or "").split("\0"):
+    for entry in (tree.stdout or "").split("\n"):
         meta, tab, path = entry.partition("\t")
         fields = meta.split(" ")
+        if tab and path.startswith('"'):
+            for relative in relatives:
+                _verify_compose_file(run, source, relative)
+            return
         if tab and len(fields) == 3:
             committed[path] = (fields[1], fields[2])
     hashes = (hashed.stdout or "").split()

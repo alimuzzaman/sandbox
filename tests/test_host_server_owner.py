@@ -407,7 +407,7 @@ class ServerSelectionTests(OwnerTargetTests):
             elif 'cat-file' in argv:
                 value = 'blob'
             elif 'ls-tree' in argv:
-                value = "".join(f"100644 blob {'a' * 40}\t{path}\0"
+                value = "".join(f"100644 blob {'a' * 40}\t{path}\n"
                                 for path in argv[argv.index('--') + 1:])
             elif 'hash-object' in argv:
                 value = "\n".join('a' * 40 for _ in argv[argv.index('--') + 1:])
@@ -1035,7 +1035,7 @@ class ServerSelectionTests(OwnerTargetTests):
                 out = "\n".join("b" * 40 if path == "compose.yml" else "a" * 40
                                 for path in argv[argv.index("--") + 1:])
             elif "ls-tree" in argv:
-                out = f"100644 blob {'a' * 40}\tcompose.yml\0"
+                out = f"100644 blob {'a' * 40}\tcompose.yml\n"
             else:
                 result = self.process.side_effect(self.owner, shlex.join(argv))
                 out = result.stdout
@@ -1052,7 +1052,7 @@ class ServerSelectionTests(OwnerTargetTests):
         # A later file that is not committed names that file.
         def uncommitted_run(argv, **kwargs):
             if "ls-tree" in argv:
-                return ProcessResult(tuple(argv), 0, f"100644 blob {'a' * 40}\tcompose.yml\0", "")
+                return ProcessResult(tuple(argv), 0, f"100644 blob {'a' * 40}\tcompose.yml\n", "")
             result = self.process.side_effect(self.owner, shlex.join(argv))
             return ProcessResult(tuple(argv), result.returncode, result.stdout, result.stderr)
 

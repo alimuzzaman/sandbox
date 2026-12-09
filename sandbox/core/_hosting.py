@@ -699,7 +699,6 @@ def validate_manifest(project_dir: str | Path, environment: str | None = None, *
     return validate_loaded(root, manifest, environment, git_root_observer=git_root_observer)
 
 
-
 def require_host_guard_check(guard_check) -> None:
     """A new site baseline may only declare this host's readiness command.
 

@@ -708,6 +708,10 @@ def cmd_ensure(cfg, args) -> None:
                 # box without Sandbox DNS the name would not resolve at all.
                 print(f"  note:    {alternative} also answers on this machine and keeps "
                       "the configured name; use it where a localhost URL is refused.")
+        runtime = entry.get("runtime") if isinstance(entry.get("runtime"), Mapping) else {}
+        if runtime.get("adapter") == "rexenv":
+            print(f"  runtime: RexEnv ({(entry.get('binding') or {}).get('native_name')})")
+            return
         print(f"  project: {entry['root']}")
         if entry.get("kind") == "compose":
             print(f"  kind:    compose  service={entry.get('service')} http={entry.get('http_port')}")
@@ -1157,6 +1161,42 @@ def _cmd_instance(cfg, args) -> None:
         info(f"deregistered '{name}' after complete native cleanup")
         _refresh_caddy_routes_after_instance_delete()
         ok(f"Native instance '{name}' deleted.")
+        return
+
+    from sandbox.runtimes.rexenv.composition import is_rexenv_record
+    if owner and is_rexenv_record(owner):
+        binding = owner.get("rexenv") if isinstance(owner.get("rexenv"), Mapping) else {}
+        if dry_run:
+            _emit_delete_preview(args, _local_delete_preview(owner, "rexenv", {
+                "rexenv_site": binding.get("native_name"), "wp_dir": str(wp_dir(name)),
+                "registry_entry": registry_entry}))
+            return
+        if not args.yes:
+            print(f"\n  This deletes RexEnv site {binding.get('native_name') or '(not created)'}, "
+                  f"its database and {wp_dir(name)}.\n")
+            if input(f"  Type the instance name '{name}' to confirm: ").strip() != name:
+                info("cancelled")
+                return
+        # Straight to the backend by the record: a changed or deleted project
+        # directory must not strand the site.
+        from sandbox.application.context import rexenv_backend
+        from sandbox.project_registry.lifecycle import project_writer
+        with project_writer(owner["root"]):
+            result = rexenv_backend().invoke(OperationRequest(
+                owner["root"], "destroy", label=owner.get("label", "default"),
+            ))
+        if not result.ok:
+            reason = result.data.get("reason") if isinstance(result.data.get("reason"), Mapping) else {}
+            die(f"could not delete RexEnv instance '{name}': "
+                f"{reason.get('code') or result.data.get('state')}: {reason.get('message') or ''}")
+        # A record reserved by a create that never got a binding has no site to
+        # delete, so the backend leaves it; it is removed here.
+        _core().registry_remove(owner["root"], label=owner.get("label", "default"))
+        # Per-instance state a later instance could inherit under the same name.
+        shutil.rmtree(snapshots_dir(name), ignore_errors=True)
+        for path in (focus_file(name), active_project_file(name)):
+            path.unlink(missing_ok=True)
+        ok(f"RexEnv instance '{name}' deleted.")
         return
 
     if owner and owner.get("kind") == "compose":

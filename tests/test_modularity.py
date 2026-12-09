@@ -167,6 +167,8 @@ class TestModularityInventory(unittest.TestCase):
                 # 4th: the `--runtime docker|rexenv` override check (7c37b2819).
                 ("sandbox/application/runtime_service.py", "_invoke_coordinated"): 4,
                 ("sandbox/application/runtime_service.py", "check"): 1,
+                # A generic Compose record is not a WordPress runtime selection.
+                ("sandbox/application/context.py", "persisted_selection"): 1,
                 ("mcp/wp-server/tools/instances.py", "destroy_instance"): 1,
                 ("mcp/wp-server/tools/instances.py", "recreate_instance"): 1,
                 ("mcp/wp-server/tools/instances.py", "secure_instance"): 1,

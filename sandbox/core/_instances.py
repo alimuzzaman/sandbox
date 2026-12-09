@@ -1523,10 +1523,16 @@ def _refresh_registered_url(sc, root: str, label: str, existing: dict,
 def ensure_instance(cfg: dict, project_dir: str, label: str = "default",
                     create: bool = False, php_version=None, wp_version=None,
                     config_label=None, config_file=None, creation_context=None,
-                    expected_incarnation=None) -> dict:
-    """Ensure once; covered same-request calls return retained ownership only."""
+                    expected_incarnation=None, runtime_selected=False) -> dict:
+    """Ensure once; covered same-request calls return retained ownership only.
+
+    ``runtime_selected`` is the runtime service saying it already chose
+    Compose for this request (``--runtime docker`` included). Other callers
+    (init, plugin-check, CI fan-out) get the native-runtime refusal below.
+    """
     kwargs = dict(label=label, create=create, php_version=php_version,
-                  wp_version=wp_version, config_label=config_label, config_file=config_file)
+                  wp_version=wp_version, config_label=config_label, config_file=config_file,
+                  runtime_selected=runtime_selected)
     if creation_context is None:
         return _ensure_instance_impl(cfg, project_dir, **kwargs)
     from sandbox.server_config.creation_requests import (
@@ -1570,13 +1576,47 @@ def ensure_instance(cfg: dict, project_dir: str, label: str = "default",
     return dict(result, creation_receipt=receipt)
 
 
+def _refuse_unselected_native_runtime(sc, root, label, pconf) -> None:
+    """Never build a Docker site for an instance or request that is not Compose.
+
+    The runtime service selects the backend for ``sb ensure``; this guards the
+    callers that reach this Compose path directly.
+    """
+    runtime = pconf.get("wordpressRuntime")
+    runtime = runtime if isinstance(runtime, dict) else {}
+    recorded = sc.registry_get(root, label=label) or {}
+    recorded_runtime = recorded.get("wordpress_runtime")
+    recorded_mode = (recorded_runtime.get("mode", "compose")
+                     if isinstance(recorded_runtime, dict) else "compose")
+    if recorded.get("instance"):
+        if recorded_mode == "compose":
+            return
+        code, message = "runtime_mode_change", (
+            f"instance '{recorded['instance']}' runs on the {recorded_mode} runtime, "
+            "not Docker Compose; use ./sb ensure for it")
+    elif runtime.get("reason") == "explicit_selection_required":
+        code, message = "explicit_selection_required", (
+            f"the project asks for the {runtime.get('requestedMode') or 'native'} "
+            "WordPress runtime, which needs an explicit choice on this machine; run "
+            "./sb ensure --runtime rexenv or --runtime docker. Nothing was created")
+    elif runtime.get("mode", "compose") != "compose":
+        code, message = "runtime_requires_ensure", (
+            f"this project selects the {runtime.get('mode')} WordPress runtime; create "
+            "it with ./sb ensure. Nothing was created")
+    else:
+        return
+    error = sc.ConfigError(message)
+    error.code = code
+    raise error
+
+
 def _ensure_instance_impl(cfg: dict, project_dir: str, label: str = "default",
                     create: bool = False, php_version: str | None = None,
                     wp_version: str | None = None,
                     config_label: str | None = None,
                     config_file: str | Path | None = None,
                     creation_context=None, expected_incarnation=None,
-                    creation_attempt=None) -> dict:
+                    creation_attempt=None, runtime_selected=False) -> dict:
     from sandbox.commands.lifecycle import cmd_up, cmd_install
     """Create-if-missing: boot a per-directory instance for the project at
     `project_dir`, keyed by its canonical root + `label` in the registry.
@@ -1619,6 +1659,8 @@ def _ensure_instance_impl(cfg: dict, project_dir: str, label: str = "default",
     if wp_version:
         pconf = {**pconf, "wpVersion": wp_version}
     root = pconf["root"]
+    if not runtime_selected:
+        _refuse_unselected_native_runtime(sc, root, label, pconf)
 
     # Instance names are project-scoped, but published ports and the rendered
     # runtime config are host-scoped. Matrix cells use distinct workspace roots

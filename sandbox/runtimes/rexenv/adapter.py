@@ -423,6 +423,7 @@ class RexEnvBackend:
         if binding is not None and binding.pending_operation_id is None:
             raise RexEnvRefusal("binding_exists", f"{binding.native_name} already exists; "
                                 "use ensure or apply")
+        fresh = binding is None
         if binding is None:
             binding = pending_binding(site.instance, php_version=site.php_version,
                                       canonical=site.canonical_url,
@@ -435,7 +436,14 @@ class RexEnvBackend:
         key = f"create-{site.instance}-{self.operation_id()}"
         created = False
         if binding.pending:
-            binding = reconcile_pending_binding(self.client, binding)
+            try:
+                binding = reconcile_pending_binding(self.client, binding)
+            except (RexError, BindingError):
+                if fresh:
+                    # Nothing reached RexEnv yet (an unreachable or missing
+                    # instance), so the reservation would only lock the project.
+                    self._save(site.instance, None)
+                raise
             if binding.pending:
                 self.prepare_dir(site.wp_dir)
                 trace.mutated = True
@@ -608,6 +616,9 @@ class RexEnvBackend:
             operation = request.operation
             if operation == "ensure":
                 data = self.ensure(site, trace=trace)
+                # The ensure contract callers parse: which instance, at which URL.
+                data.update(instance=site.instance,
+                            url=(data.get("binding") or {}).get("canonical_url"))
             elif operation in {"start", "resume"}:
                 data = self.start(site, trace=trace)
             elif operation in {"stop", "suspend"}:
@@ -655,5 +666,5 @@ def _site_name(binding: RexEnvBinding) -> str:
 def _result(request: OperationRequest, ok: bool, state: str, *, mutated: bool,
             **data) -> OperationResult:
     return OperationResult(ok, request.operation, request.project_root, "wordpress", {
-        "runtime": dict(RUNTIME), "state": state, "mutated": mutated, **data,
+        "ok": ok, "runtime": dict(RUNTIME), "state": state, "mutated": mutated, **data,
     })

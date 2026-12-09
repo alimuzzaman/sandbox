@@ -59,8 +59,8 @@ def register_rexenv_backend(backends: RuntimeBackendRegistry, backend, *, order=
     """
     from .manifest import RUNTIME_DECLARATIONS
 
-    declaration = next(item for item in RUNTIME_DECLARATIONS
-                       if item["adapter_id"] == "rexenv")
+    declaration = next((item for item in RUNTIME_DECLARATIONS
+                        if item["adapter_id"] == "rexenv"), None)
     return backends.register(
         "rexenv", backend, project_kinds=("wordpress",), modes=("owned_native",),
         owner="sandbox.runtimes.rexenv.adapter", order=order, declaration=declaration,

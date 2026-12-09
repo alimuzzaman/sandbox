@@ -154,7 +154,7 @@ def instance_names(project: Path) -> list[str]:
 
 def create_argv(project: Path, runtime: str) -> tuple:
     """A fresh project has no instance: `up` refuses it, and `ensure` without
-    --runtime creates a Docker one whatever wordpressRuntime says."""
+    --runtime refuses an owned-native request on a machine with no default."""
     return (project, "ensure", "--project-dir", project, "--runtime", runtime, "--json")
 
 

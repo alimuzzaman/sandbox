@@ -1162,8 +1162,11 @@ def cmd_exec(cfg, args) -> None:
             owner["root"], owner.get("label", "default"), "exec", tuple(command),
             args.timeout if args.timeout is not None else 900,
         )
+    from sandbox.runtimes.rexenv.composition import is_rexenv_record
+    # RexEnv runs argv through its own helper unit, not a Compose container.
+    native_exec = managed or is_rexenv_record(owner)
     capability_error = preflight_instance_capability(
-        cfg, args.resolved_instance, "exec" if managed else "compose.exec",
+        cfg, args.resolved_instance, "exec" if native_exec else "compose.exec",
     )
     if capability_error is not None:
         die(capability_error.message)

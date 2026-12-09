@@ -576,6 +576,13 @@ class RuntimeService:
         adapter_id = runtime.get("adapter", "compose")
         persisted = self._resolve_persisted(request.project_root, request.label) \
             if self._resolve_persisted else None
+        requested_compose = (runtime.get("projectRequirements") or {}).get("mode") == "compose" \
+            if isinstance(runtime.get("projectRequirements"), Mapping) else False
+        if persisted and persisted.get("populated") and persisted.get("mode") == "owned_native" \
+                and not runtime.get("explicit") and not requested_compose:
+            # An existing RexEnv instance keeps its runtime; only an explicit
+            # choice can ask for another one, and that is refused below.
+            mode, adapter_id = persisted["mode"], persisted.get("adapter") or "rexenv"
         if persisted and persisted.get("populated") and (
             persisted.get("mode") != mode or persisted.get("adapter") != adapter_id
         ):
@@ -585,7 +592,21 @@ class RuntimeService:
                 "wordpress", request.operation,
                 suggestion="Export, recreate in the explicit mode, then import.",
             )
-        if mode != "compose" and not runtime.get("explicit"):
+        if runtime.get("reason") == "explicit_selection_required" \
+                and not (persisted and persisted.get("populated")):
+            # The project asks for a native runtime this machine has not opted
+            # into. Creating a Docker site instead would be a silent fallback.
+            requested = runtime.get("requestedMode") or "native"
+            return None, OperationError(
+                "explicit_selection_required",
+                f"the project asks for the {requested} WordPress runtime, which needs an "
+                "explicit choice on this machine; nothing was created",
+                "wordpress", request.operation,
+                suggestion="Pass --runtime rexenv or --runtime docker to ensure, or set "
+                           "wordpressRuntime in the gitignored machine override.",
+            )
+        if mode != "compose" and not runtime.get("explicit") and not (
+                persisted and persisted.get("mode") == mode):
             return None, OperationError(
                 "explicit_selection_required",
                 "native runtime requires an explicit machine-local selection",

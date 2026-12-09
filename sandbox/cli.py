@@ -37,6 +37,8 @@ load_builtin_commands()
 # Capability gates for historical handlers whose parsers remain in the
 # compatibility bridge. New feature-owned commands should put equivalent
 # metadata on their CommandSpec instead of extending this table.
+# CLI commands with a RexEnv path in sandbox.runtimes.rexenv.dispatch.
+REXENV_DISPATCHED = frozenset({"wp", "snapshot", "restore", "reset"})
 CLI_CAPABILITIES = {
     "install": "wordpress.cli", "shell": "wordpress.exec",
     "doctor": "wordpress.cli", "server": "wordpress.cli",
@@ -2251,6 +2253,13 @@ Per-project (each plugin carries its own sandbox.config.json):
     # therefore receive a structured unsupported-capability error instead of a
     # late KeyError or an accidental WP mutation.
     required = CLI_CAPABILITIES.get(args.cmd)
+    if required and chosen is not None and args.cmd not in REXENV_DISPATCHED:
+        # Only these reach RexEnv (sandbox.runtimes.rexenv.dispatch); the rest
+        # of the wordpress.cli commands are Docker-only.
+        from sandbox.runtimes.rexenv.composition import is_rexenv_record
+        if is_rexenv_record(_core().registry_find_instance(chosen)):
+            die(f"`sb {args.cmd}` is not supported on RexEnv instance '{chosen}' yet; "
+                f"supported: {', '.join(sorted(REXENV_DISPATCHED))}, exec, status.")
     if required and chosen is not None:
         capability_error = preflight_instance_capability(cfg, chosen, required)
         if capability_error is not None:

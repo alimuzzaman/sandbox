@@ -895,6 +895,48 @@ def managed_native_dependencies(cfg, *, registry, allowed_roots,
     )
 
 
+def rexenv_backend():
+    """Sandbox's RexEnv backend, wired to the instance registry.
+
+    The runtime service registers this for ``owned_native``/``rexenv``. Delete
+    and status call it directly for a recorded RexEnv instance, so a changed or
+    missing project directory never strands the instance.
+    """
+    import sandbox.core as core
+    import sandbox_core as sc
+
+    from sandbox.runtimes.rexenv.adapter import RexEnvBackend
+    from sandbox.runtimes.rexenv.client import RexClient
+    from sandbox.runtimes.rexenv.composition import RegistryBindingStore, SiteResolver
+
+    rexenv_store = RegistryBindingStore(find_instance=sc.registry_find_instance,
+                                        put=sc.registry_put, remove=sc.registry_remove)
+    rexenv = RexEnvBackend(
+        RexClient(),
+        store=rexenv_store,
+        resolve_site=SiteResolver(
+            load_descriptor=sc.load_project_config,
+            registry_get=sc.registry_get,
+            put=sc.registry_put,
+            load_binding=rexenv_store.load,
+            taken_names=lambda: set(core.resolve_instances(core.load_config())) | {
+                entry.get("instance") for entry in sc.registry_all().values()
+                if entry.get("instance")},
+            derive_name=core._derive_instance_name,
+            wp_dir=core.wp_dir,
+            name_lock=lambda: sc.project_lock(core.RUNTIME_DIR / ".instance-ports"),
+        ),
+    )
+    # The CLI commands behind these run through the operation-boundary
+    # dispatch (sandbox.runtimes.rexenv.dispatch), not through invoke(). The
+    # CLI refuses the other commands that need wordpress.cli (REXENV_DISPATCHED).
+    rexenv.capabilities = frozenset({
+        *rexenv.capabilities,
+        "wordpress.cli", "wordpress.snapshot", "wordpress.restore", "wordpress.reset",
+    })
+    return rexenv
+
+
 def runtime_service(cfg):
     """Compose WordPress compatibility and the framework-neutral Compose adapter."""
     import sandbox.core as core
@@ -916,6 +958,7 @@ def runtime_service(cfg):
     from sandbox.runtimes.incumbent import version_from
     from sandbox.runtimes.incumbent.herd import HerdAdapter
     from sandbox.runtimes.incumbent.valet import ValetAdapter
+    from sandbox.runtimes.registry import register_rexenv_backend
 
     def resolve_descriptor(root, label=None, config_file=None):
         return sc.load_project_config(root, label=label, config_file=config_file)
@@ -932,6 +975,7 @@ def runtime_service(cfg):
             config_file=request.arguments.get("config_file"),
             creation_context=request.arguments.get("creation_context"),
             expected_incarnation=request.arguments.get("expected_incarnation"),
+            runtime_selected=True,
         )
 
     def apply(request: OperationRequest):
@@ -1404,6 +1448,8 @@ def runtime_service(cfg):
         "valet", valet, project_kinds=("wordpress",),
         modes=("incumbent_native",), owner="sandbox.runtimes.incumbent.valet", order=40,
     )
+    register_rexenv_backend(backends, rexenv_backend())
+
     def persisted_selection(root, label):
         owner = f"{Path(root).expanduser().resolve()}::{label}"
         state = native_repository.snapshot()
@@ -1411,8 +1457,24 @@ def runtime_service(cfg):
         if selected: return selected
         backend = next((value for value in state["backends"].values()
                         if value.get("owner") == owner), None)
-        return {"mode": backend.get("mode"), "adapter": backend.get("adapter"),
-                "populated": True} if backend else None
+        if backend:
+            return {"mode": backend.get("mode"), "adapter": backend.get("adapter"),
+                    "populated": True}
+        # The runtime an existing instance was created with (Compose unless
+        # its record says otherwise); it keeps that runtime.
+        entry = sc.registry_get(root, label=label)
+        if not isinstance(entry, dict) or not entry.get("instance") \
+                or entry.get("kind") == "compose" or entry.get("runtime_mode"):
+            # Generic Compose projects and managed-native records are not
+            # WordPress runtime selections; the native repository owns the latter.
+            return None
+        runtime = entry.get("wordpress_runtime")
+        if isinstance(runtime, dict) and runtime.get("mode"):
+            return {"mode": runtime["mode"],
+                    "adapter": runtime.get("adapter")
+                    or ("compose" if runtime["mode"] == "compose" else None),
+                    "populated": True}
+        return {"mode": "compose", "adapter": "compose", "populated": True}
 
     return RuntimeService(resolve_descriptor=resolve_descriptor, adapters=adapters,
                           backends=backends, resolve_persisted=persisted_selection)

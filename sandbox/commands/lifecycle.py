@@ -758,6 +758,18 @@ def cmd_status(cfg, args) -> None:
         return
     owner = _core().registry_find_instance(inst)
     runtime_data = None
+    from sandbox.runtimes.rexenv.composition import is_rexenv_record
+    if is_rexenv_record(owner):
+        payload = _status_json_payload(cfg, inst, refresh=bool(getattr(args, "refresh", False)))
+        error = payload.get("error") if isinstance(payload.get("error"), Mapping) else None
+        if error:
+            die(str(error.get("message")))
+        reason = payload.get("reason") if isinstance(payload.get("reason"), Mapping) else {}
+        ok(f"RexEnv instance: {inst} ({payload.get('state')}) at {payload.get('url') or ''}"
+           + (f" -- {reason.get('code')}: {reason.get('message')}" if reason else ""))
+        if _status_exit_code(payload):
+            raise SystemExit(_status_exit_code(payload))
+        return
     if owner and owner.get("kind") == "compose":
         result = runtime_service(cfg).invoke(OperationRequest(
             owner["root"], "status", label=owner.get("label", "default"),
@@ -918,6 +930,17 @@ def _status_json_payload(cfg, inst: str, *, refresh: bool = False,
     and bridge reconciliation can never corrupt a parser's single document.
     """
     owner = _core().registry_find_instance(inst) or {}
+    from sandbox.runtimes.rexenv.composition import is_rexenv_record
+    if is_rexenv_record(owner):
+        # No containers to list: the RexEnv backend observes its own site, by
+        # the record, so a changed project still reports what exists.
+        from sandbox.application.context import rexenv_backend
+        result = rexenv_backend().invoke(OperationRequest(
+            owner.get("root", ""), "status", label=owner.get("label", "default"),
+            arguments={"refresh": refresh},
+        ))
+        return {"ok": bool(result.ok), "instance": inst, "kind": "wordpress",
+                **dict(result.data)}
     if owner.get("kind") == "compose":
         result = runtime_service(cfg).invoke(OperationRequest(
             owner.get("root", ""), "status", label=owner.get("label", "default"),

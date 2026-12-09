@@ -1716,9 +1716,25 @@ A committed native request that differs from the machine default still needs the
 override, as before. `sb status` shows the chosen mode and its `source`
 (`machine_override`, `project_requirement`, `persisted`, `machine_default`, `default`).
 
-The RexEnv backend is `implemented_unproven` and not yet registered: a selection that
-resolves to `owned-native` refuses with `unsupported_runtime` before any effect, and
-never falls back to Docker. `compose()` refuses an instance recorded as `owned_native`.
+Without a machine default, `./sb ensure --runtime rexenv` (or `--runtime docker`) is
+the explicit choice for a new instance. A project that asks for `owned-native` with no
+such choice is refused with `explicit_selection_required` and nothing is created; it
+never gets a Docker site instead. An existing instance keeps its runtime: a RexEnv
+instance stays RexEnv for later commands without the flag, and an existing Docker
+instance is not blocked by the project's request.
+
+The RexEnv backend is registered but stays `implemented_unproven` until the live suite
+(`tests/live_rexenv_acceptance.py`) passes. It keeps the site binding in the instance's
+registry record (`wordpress_runtime`, `rexenv`), serves the docroot from
+`$SANDBOX_HOME/runtime/wp-<instance>` at `http://<instance>.localhost:28088`, and links
+local plugin paths only: an active WordPress.org or zip plugin is refused, an inactive one
+is reported as not installed, and on-demand catalog entries are left out. A RexEnv outage
+refuses and never falls back to Docker; a create that cannot reach RexEnv at all leaves
+no record behind. `compose()` refuses an instance recorded as `owned_native`, and so do
+the paths that build a Docker site directly (`sb init`, `sb plugin-check`, the CI
+fan-out). `sb status` and `sb instance delete` act on the recorded instance even after
+the project file changes or its directory is gone. `sb wp`, `snapshot`, `restore`,
+`reset`, `exec` and `status` work on a RexEnv instance; other WordPress commands refuse.
 
 Mode/adapter changes are refused once an instance contains data. Export/recreate/import is a
 separate future workflow; ordinary `ensure` and `apply` never migrate between runtimes.

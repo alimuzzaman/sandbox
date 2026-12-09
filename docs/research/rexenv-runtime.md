@@ -333,17 +333,20 @@ Slice 1 touches `core/_instances.py`, `_docker.py` and `application/context.py`,
 `fix/exec-wordpress-kind` and `feat/qa-testing-parity` also edit. The edits there stay
 to one check per entry point.
 
-### Implementation status (2026-12-08)
+### Implementation status (2026-12-09)
 
-- **Code with unit and integration tests:** slices 1 to 6 and the native hosting
-  foundation (models, login unit, services) are on `origin/latest` (`249872353`).
-  The CLI wiring, operation-boundary dispatch and nginx instance routes
-  (`7c37b2819`) are on feature branches and not yet merged to `latest`.
-- **Slice 6 is code only.** `tests/live_rexenv_acceptance.py` exists, but it has
-  not run on a Linux host.
-- **Pending the owner's host go-ahead:** slice 0 (installing the instance on
-  xspeed-dev) and live Linux acceptance (`SANDBOX_LIVE_REXENV=1`). Until both
-  pass, the adapter is not qualified on Linux and is not marked adoptable.
+- **Code with unit and integration tests:** slices 1 to 6, the native hosting
+  foundation (models, login unit, services), and the CLI wiring, operation-boundary
+  dispatch and nginx instance routes (`7c37b2819`) are on `origin/latest`.
+- **Backend registration** (`feat/rexenv-backend-registration`): the composition root
+  registers the backend with a registry binding store and a site resolver
+  (`sandbox/runtimes/rexenv/composition.py`); an existing instance keeps its runtime;
+  a native request without an explicit choice and without an instance is refused
+  (`explicit_selection_required`) instead of becoming a Docker site; `sb status` and
+  `sb instance delete` route RexEnv instances to the backend.
+- **Slice 6 has not run on a Linux host yet.** `tests/live_rexenv_acceptance.py` runs
+  on xspeed-dev after a runtime migrate that includes the registration. Until it
+  passes, the adapter is not qualified on Linux and is not marked adoptable.
 - **Not started:** slice 7 (installer default and docs).
 
 ## 9. For the owner

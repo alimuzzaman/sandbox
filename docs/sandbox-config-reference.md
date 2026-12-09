@@ -49,8 +49,8 @@ so update every checkout and controller that reads this file first. See
 ## Co-tenant guards for hosting (machine config)
 
 A server that also runs another tenant's sites names that tenant's paths and
-readiness command in its own `$SANDBOX_HOME/sandbox.local.yml` (or
-`sandbox.yml`). The hosting code reads them on the host that runs it:
+readiness command in its own `$SANDBOX_HOME/sandbox.local.yml`. The hosting
+code reads that file directly, on the machine that runs it:
 
 ```yaml
 hosting:
@@ -68,13 +68,25 @@ hosting:
   starts with an absolute program path and has at most 16 plain arguments.
   Sandbox runs it in the site's WordPress service.
 
-An unset key, or a host config that cannot be read, gives the built-in
-fallback: `[/srv/miu-data, /etc/xs-rexenv]` and
-`[/usr/local/bin/miu-site, guard-status, --json]`. A key that is set but
-invalid refuses every native target or site baseline on that host; it never
-widens the guard. A manifest's `site_baseline` is checked wherever the
-manifest is validated, so a controller that validates it locally needs the
-same `guard_check` as the server.
+An unset key, or no `sandbox.local.yml` at all, gives the built-in fallback:
+`[/srv/miu-data, /etc/xs-rexenv]` and
+`[/usr/local/bin/miu-site, guard-status, --json]`. A `sandbox.local.yml` that
+cannot be read or parsed, or a key that is set but invalid, refuses every
+native target or new site baseline on that machine; an operator's value is
+never silently replaced by the fallback.
+
+Where each one is read:
+
+- `guard_check` is compared when a manifest is validated (apply and target
+  claim). A target keeps the command it was created with, so changing the
+  setting later does not make existing site-baseline targets unreadable; only
+  new applies must match. A controller that validates a manifest locally needs
+  the same value as the server.
+- `forbidden_roots` is checked wherever a native `wp_dir` is validated. On a
+  joined remote that is the server. A controller that runs `host destroy`,
+  `heal` or a login over SSH to a non-joined remote builds the removal command
+  itself and checks the roots from its own `sandbox.local.yml`, so give such
+  controllers the same `forbidden_roots` as the server.
 
 A plugin repo becomes a **sandbox project** by carrying a `sandbox.config.json`
 (or `.yml`) at its root. This is the per-project source of truth in the

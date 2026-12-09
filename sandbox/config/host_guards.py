@@ -1,20 +1,22 @@
 """Host settings for paths and commands that belong to another tenant of the server.
 
 Both settings are machine configuration of the host that runs the hosting code,
-read from its own ``sandbox.yml`` / ``sandbox.local.yml``:
+read from its own ``$SANDBOX_HOME/sandbox.local.yml``:
 
 * ``hosting.native.forbidden_roots``: absolute directories a native target's
   ``wp_dir`` may never be in or under.
 * ``hosting.site_baseline.guard_check``: the one readiness command (an argv list)
   a ``site_baseline`` capability may declare.
 
-An unset key, or a config the host cannot read, gives the built-in fallback. A
-value that is present but invalid raises :class:`HostGuardConfigError`; it never
-widens the guard.
+An unset key, or no ``sandbox.local.yml`` at all, gives the built-in fallback.
+A file that exists but cannot be read or parsed, or a value that is present but
+invalid, raises :class:`HostGuardConfigError`: an operator's setting is never
+silently replaced by the fallback.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 import posixpath
 import re
 
@@ -89,11 +91,32 @@ def machine_guard_check(config: Mapping | None) -> tuple[str, ...]:
 
 
 def _host_config() -> Mapping | None:
-    from sandbox.core._config import ConfigParseError, load_config
+    """This host's ``sandbox.local.yml`` as a mapping; None when the file does not exist.
+
+    Read directly, without ``load_config``: that can print, install PyYAML and
+    re-exec, and it treats a parse error as fatal elsewhere.
+    """
+    from sandbox.core._paths import CONFIG_LOCAL
+    path = Path(CONFIG_LOCAL)
     try:
-        return load_config()
-    except (SystemExit, OSError, ConfigParseError):  # die() exits on a missing sandbox.yml.
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise HostGuardConfigError(f"{path.name} could not be read ({type(exc).__name__})") from None
+    try:
+        import yaml
+    except ImportError:
+        raise HostGuardConfigError(f"PyYAML is needed to read {path.name}") from None
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise HostGuardConfigError(f"{path.name} is not valid YAML") from None
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise HostGuardConfigError(f"{path.name} must hold a mapping")
+    return data
 
 
 def host_forbidden_roots() -> tuple[str, ...]:

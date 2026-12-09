@@ -1,6 +1,8 @@
 """Host settings for another tenant's paths and readiness command."""
 from __future__ import annotations
 
+from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 
@@ -23,7 +25,7 @@ def host(config):
 def capability_doc(guard_check):
     return {"version": 1, "driver": DRIVER, "wordpress": {"service": "web", "volume": "wordpress"},
             "database": {"service": "db", "volume": "database"}, "writers": ["web"],
-            "guard_check": list(guard_check)}
+            "guard_check": guard_check if isinstance(guard_check, str) else list(guard_check)}
 
 
 class ProviderTests(unittest.TestCase):
@@ -54,10 +56,26 @@ class ProviderTests(unittest.TestCase):
             with self.subTest(config=config), self.assertRaises(HostGuardConfigError):
                 machine_forbidden_roots(config)
 
-    def test_unreadable_host_config_gives_fallback(self):
-        with mock.patch("sandbox.core._config.load_config", side_effect=SystemExit(1)):
+    def test_missing_local_file_gives_fallback(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("sandbox.core._paths.CONFIG_LOCAL", Path(directory) / "sandbox.local.yml"):
             self.assertEqual(host_guards.host_forbidden_roots(), DEFAULT_FORBIDDEN_ROOTS)
             self.assertEqual(host_guards.host_guard_check(), DEFAULT_GUARD_CHECK)
+
+    def test_local_file_is_read_and_a_corrupt_one_refuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sandbox.local.yml"
+            with mock.patch("sandbox.core._paths.CONFIG_LOCAL", path):
+                path.write_text("hosting:\n  native:\n    forbidden_roots: [/srv/tenant-b]\n")
+                self.assertEqual(host_guards.host_forbidden_roots(), ("/srv/tenant-b",))
+                path.write_text("hosting:\n  native:\n    forbidden_roots: [/srv/tenant-b]\nother: [\n")
+                with self.assertRaises(HostGuardConfigError):
+                    host_guards.host_forbidden_roots()
+                with self.assertRaises(NativeHostingError):
+                    validate_wp_dir("/srv/tenant-b/sites/x")
+                path.write_text("- a list\n")
+                with self.assertRaises(HostGuardConfigError):
+                    host_guards.host_guard_check()
 
 
 class NativeWpDirTests(unittest.TestCase):
@@ -82,24 +100,40 @@ class NativeWpDirTests(unittest.TestCase):
 
 
 class BaselineGuardTests(unittest.TestCase):
-    def test_fallback_command_accepted(self):
-        with host(None):
-            cap = Capability.parse(capability_doc(DEFAULT_GUARD_CHECK))
-        self.assertEqual(cap.guard_check, DEFAULT_GUARD_CHECK)
+    def test_capability_checks_shape_only(self):
+        argv = ("/usr/local/bin/site-guard", "status")
+        self.assertEqual(Capability.parse(capability_doc(argv)).guard_check, argv)
+        self.assertEqual(Capability.parse(capability_doc(DEFAULT_GUARD_CHECK)).guard_check, DEFAULT_GUARD_CHECK)
+        for bad in ([], ["guard"], ["/bin/x", "a;b"], ["/bin/x", "$(id)"], ["/bin/../x"], ["/"], ["/bin/x/"], "/bin/x"):
+            with self.subTest(bad=bad), self.assertRaises(BaselineError):
+                Capability.parse(capability_doc(bad))
 
-    def test_configured_command_replaces_fallback(self):
-        argv = ("/usr/local/bin/site-guard", "status", "--json")
+    def test_apply_validation_compares_with_the_host_setting(self):
+        from sandbox.core._hosting import HostingRefusal, require_host_guard_check
+        argv = ("/usr/local/bin/site-guard", "status")
         with host({"hosting": {"site_baseline": {"guard_check": list(argv)}}}):
-            self.assertEqual(Capability.parse(capability_doc(argv)).guard_check, argv)
-            self.assertEqual(Capability(1, DRIVER, "web", "wordpress", "db", "database", ("web",)).guard_check,
-                             argv)
-            with self.assertRaises(BaselineError):
-                Capability.parse(capability_doc(DEFAULT_GUARD_CHECK))
-
-    def test_invalid_setting_refuses(self):
+            require_host_guard_check(argv)
+            with self.assertRaises(HostingRefusal) as refused:
+                require_host_guard_check(DEFAULT_GUARD_CHECK)
+        self.assertEqual(refused.exception.code, "site_baseline_invalid")
+        with host(None):
+            require_host_guard_check(DEFAULT_GUARD_CHECK)
         with host({"hosting": {"site_baseline": {"guard_check": ["guard"]}}}):
-            with self.assertRaises(BaselineError):
-                Capability.parse(capability_doc(DEFAULT_GUARD_CHECK))
+            with self.assertRaises(HostingRefusal):
+                require_host_guard_check(DEFAULT_GUARD_CHECK)
+
+
+class ManifestTests(unittest.TestCase):
+    def test_settings_are_registered_and_inert(self):
+        from sandbox.config.manifest import MACHINE_CONFIG_PROVIDERS, apply_machine_config
+        owners = {item[0]: item[2] for item in MACHINE_CONFIG_PROVIDERS}
+        self.assertEqual(owners["hosting.native.forbidden_roots"], "sandbox.config.host_guards")
+        self.assertEqual(owners["hosting.site_baseline.guard_check"], "sandbox.config.host_guards")
+        self.assertNotIn("hosting", apply_machine_config({}))
+        resolved = apply_machine_config({"hosting": {"native": {"forbidden_roots": ["/srv/a", "/srv/a"]},
+                                                     "site_baseline": {"guard_check": "bad"}}})
+        self.assertEqual(resolved["hosting"]["native"]["forbidden_roots"], ["/srv/a"])
+        self.assertEqual(resolved["hosting"]["site_baseline"]["guard_check"], "bad")
 
 
 if __name__ == "__main__":

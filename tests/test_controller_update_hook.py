@@ -277,7 +277,7 @@ class OutcomeTests(HookCase):
 class CliWiringTests(unittest.TestCase):
     def test_cli_calls_the_hook_right_after_parsing(self):
         source = (ROOT / "sandbox" / "cli.py").read_text(encoding="utf-8")
-        parse_at = source.index("args = p.parse_args(raw_argv)")
+        parse_at = source.index("args = p.parse_args(host_positionals_first(p, raw_argv))")
         hook_at = source.index("maybe_auto_update(args")
         migrate_at = source.index("maybe_auto_migrate()")
         feedback_at = source.index('COMMANDS["feedback"]({}, args)')

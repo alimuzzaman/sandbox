@@ -1244,7 +1244,8 @@ def _builder_identity(environment: dict, engine: str | None) -> dict:
 def stream_archive(ssh_argv: list[str], archive: Path, *, timeout: int, progress=None,
                    label: str = "", cancelled=None, ready_frame=None, on_started=None,
                    resume_frame: dict | None = None, range_start: int = 0,
-                   range_bytes: int | None = None, complete_frame=None, on_progress=None) -> dict:
+                   range_bytes: int | None = None, complete_frame=None, on_progress=None,
+                   source_ranges: list[tuple[int, int]] | None = None) -> dict:
     """Stream one archive into a remote command's stdin with a hard deadline.
 
     The archive is hashed while it is sent; the caller compares the digest with
@@ -1252,9 +1253,25 @@ def stream_archive(ssh_argv: list[str], archive: Path, *, timeout: int, progress
     is then unknown and is decided only by the following observation.
     """
     archive_size = archive.stat().st_size
-    total = archive_size if range_bytes is None else range_bytes
-    if type(range_start) is not int or type(total) is not int or range_start < 0 or total < 0 or range_start + total > archive_size:
-        raise ValueError("invalid archive range")
+    if source_ranges is not None:
+        if resume_frame is not None or range_start != 0 or not isinstance(source_ranges, list) or not source_ranges:
+            raise ValueError("invalid archive source_ranges")
+        spans_total = 0
+        for item in source_ranges:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError("invalid archive source_ranges")
+            span_off, span_len = item
+            if (type(span_off) is not int or type(span_len) is not int
+                    or span_off < 0 or span_len <= 0 or span_off + span_len > archive_size):
+                raise ValueError("invalid archive range")
+            spans_total += span_len
+        if range_bytes is not None and (type(range_bytes) is not int or range_bytes != spans_total):
+            raise ValueError("invalid archive range")
+        total = spans_total
+    else:
+        total = archive_size if range_bytes is None else range_bytes
+        if type(range_start) is not int or type(total) is not int or range_start < 0 or total < 0 or range_start + total > archive_size:
+            raise ValueError("invalid archive range")
     digest = hashlib.sha256()
     sent = 0
     offset = 0
@@ -1367,29 +1384,60 @@ def stream_archive(ssh_argv: list[str], archive: Path, *, timeout: int, progress
                 if process.poll() is None:
                     process.kill()
             with open(archive, "rb") as handle:
-                handle.seek(range_start + offset)
-                while acknowledged:
-                    if cancelled is not None and cancelled():
-                        cancelled_state["value"] = True
-                        process.kill()
-                        break
-                    chunk = handle.read(min(1 << 20, total - offset - sent))
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                    try:
-                        process.stdin.write(chunk)
-                    except (BrokenPipeError, OSError):
-                        broken = True
-                        break
-                    sent += len(chunk)
-                    if on_progress is not None: on_progress(sent)
-                    if progress is not None and (sent >= next_report or sent == total):
-                        elapsed = max(time.monotonic() - started, 0.001)
-                        progress(f"{label}{(offset + sent) // 1048576}/{total // 1048576} MiB "
-                                 f"({(offset + sent) * 100 // max(total, 1)}%, "
-                                 f"{sent / 1048576 / elapsed:.1f} MiB/s)")
-                        next_report = sent + max(total // 20, 64 << 20)
+                if source_ranges is not None:
+                    for span_off, span_len in source_ranges:
+                        if not acknowledged or broken or cancelled_state["value"]:
+                            break
+                        handle.seek(span_off)
+                        span_remaining = span_len
+                        while span_remaining and acknowledged:
+                            if cancelled is not None and cancelled():
+                                cancelled_state["value"] = True
+                                process.kill()
+                                break
+                            chunk = handle.read(min(1 << 20, span_remaining))
+                            if not chunk:
+                                broken = True
+                                break
+                            digest.update(chunk)
+                            try:
+                                process.stdin.write(chunk)
+                            except (BrokenPipeError, OSError):
+                                broken = True
+                                break
+                            sent += len(chunk)
+                            span_remaining -= len(chunk)
+                            if on_progress is not None: on_progress(sent)
+                            if progress is not None and (sent >= next_report or sent == total):
+                                elapsed = max(time.monotonic() - started, 0.001)
+                                progress(f"{label}{(offset + sent) // 1048576}/{total // 1048576} MiB "
+                                         f"({(offset + sent) * 100 // max(total, 1)}%, "
+                                         f"{sent / 1048576 / elapsed:.1f} MiB/s)")
+                                next_report = sent + max(total // 20, 64 << 20)
+                else:
+                    handle.seek(range_start + offset)
+                    while acknowledged:
+                        if cancelled is not None and cancelled():
+                            cancelled_state["value"] = True
+                            process.kill()
+                            break
+                        chunk = handle.read(min(1 << 20, total - offset - sent))
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        try:
+                            process.stdin.write(chunk)
+                        except (BrokenPipeError, OSError):
+                            broken = True
+                            break
+                        sent += len(chunk)
+                        if on_progress is not None: on_progress(sent)
+                        if progress is not None and (sent >= next_report or sent == total):
+                            elapsed = max(time.monotonic() - started, 0.001)
+                            progress(f"{label}{(offset + sent) // 1048576}/{total // 1048576} MiB "
+                                     f"({(offset + sent) * 100 // max(total, 1)}%, "
+                                     f"{sent / 1048576 / elapsed:.1f} MiB/s)")
+                            next_report = sent + max(total // 20, 64 << 20)
             try:
                 process.stdin.close()
             except (BrokenPipeError, OSError):

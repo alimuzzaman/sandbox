@@ -13,10 +13,8 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import posixpath
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -24,6 +22,7 @@ import tempfile
 from typing import Any
 
 from sandbox.config.storage_monitor import normalize_storage_monitor
+from sandbox.services.launcher import BARE as _BARE_LAUNCHER, is_launcher, scheduler_launcher
 
 
 class ScheduleError(ValueError):
@@ -51,10 +50,8 @@ _LAUNCHD_CALENDARS = {
     "monthly": {"Day": 1, "Hour": 0, "Minute": 0},
 }
 _MONITOR_ARGS = ("resources", "monitor", "--scheduled", "--json")
-# Older releases wrote a bare "sb"; launchd and systemd do not search the
-# user's shell PATH, so such a unit can never start. Receipts and legacy plists
-# that carry it stay readable so they can be removed.
-_BARE_LAUNCHER = "sb"
+# Older releases wrote a bare "sb", which a scheduler cannot start. Receipts and
+# legacy plists that carry it stay readable so they can be removed.
 _LAUNCHD_LABEL = "dev.sandbox.storage-monitor"
 # Plists written before the rename; `--deactivate --confirm` removes them.
 _LEGACY_LAUNCHD_LABEL = "com.wpdeveloper.sandbox.storage-monitor"
@@ -113,19 +110,10 @@ def _digest(target: Mapping[str, str]) -> str:
 
 
 def _launcher() -> str:
-    """Absolute path of the ``sb`` a scheduler should run.
-
-    The ``sb`` found on PATH is kept unresolved, so a stable shim such as
-    ``~/.local/bin/sb`` survives client updates. Without one, this checkout's
-    own launcher is used.
-    """
-    found = shutil.which(_BARE_LAUNCHER)
-    if found:
-        return os.path.abspath(found)
-    own = Path(__file__).resolve().parents[2] / _BARE_LAUNCHER
-    if own.is_file() and os.access(own, os.X_OK):
-        return str(own)
-    raise ScheduleError("no sb launcher was found for the schedule", "schedule_launcher_unavailable")
+    launcher = scheduler_launcher()
+    if launcher is None:
+        raise ScheduleError("no sb launcher was found for the schedule", "schedule_launcher_unavailable")
+    return launcher
 
 
 def _monitor_args(target: Mapping[str, str]) -> list[str]:
@@ -139,12 +127,6 @@ def _legacy_command(target: Mapping[str, str]) -> list[str]:
     return [_BARE_LAUNCHER, *_monitor_args(target)]
 
 
-def _is_launcher(program: str) -> bool:
-    return program == _BARE_LAUNCHER or (
-        program.startswith("/") and posixpath.normpath(program) == program
-        and posixpath.basename(program) == _BARE_LAUNCHER)
-
-
 def _command(target: Mapping[str, str], command: Sequence[str] | None = None) -> list[str]:
     """The monitor argv: an ``sb`` launcher followed by the fixed arguments."""
     if command is None:
@@ -156,7 +138,7 @@ def _command(target: Mapping[str, str], command: Sequence[str] | None = None) ->
     except TypeError:
         raise ScheduleError("schedule command must use the fixed monitor argv", "invalid_schedule_command") from None
     if (any(not isinstance(item, str) for item in supplied) or not supplied
-            or not _is_launcher(supplied[0]) or supplied[1:] != _monitor_args(target)):
+            or not is_launcher(supplied[0]) or supplied[1:] != _monitor_args(target)):
         raise ScheduleError("schedule command must use the fixed monitor argv", "invalid_schedule_command")
     return supplied
 

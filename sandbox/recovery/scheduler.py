@@ -45,7 +45,11 @@ def build_schedule_policy(policy_id: str, profiles: tuple[str, ...], calendar: s
 def render_systemd_units(policy: SchedulePolicy, command: str = "sb recovery create") -> dict[str, str]:
     if any(char in command for char in "\r\n\0") or command != "sb recovery create":
         raise RecoveryError("recovery schedule command is invalid", "invalid_schedule_command")
-    arguments = ["sb", "recovery", "create", "--scheduled", "--confirm"]
+    from sandbox.services.launcher import scheduler_launcher
+    launcher = scheduler_launcher()
+    if launcher is None:
+        raise RecoveryError("no sb launcher was found for the schedule", "schedule_launcher_unavailable")
+    arguments = [launcher, "recovery", "create", "--scheduled", "--confirm"]
     for profile in policy.profiles:
         arguments.extend(("--profile", profile))
     if policy.remote is not None:

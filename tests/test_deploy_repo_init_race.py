@@ -38,7 +38,7 @@ class DeployRepoInitRaceTests(unittest.TestCase):
                 # Hide any real flock so the fallback branch runs.
                 kept = [part for part in path.split(os.pathsep)
                         if not Path(part, "flock").exists()]
-                return {**os.environ, "PATH": os.pathsep.join(kept)}
+                return {"HOME": _root, "PATH": os.pathsep.join(kept)}
             self.parent_repo_case(env_for)
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores the read-only folder")
@@ -47,7 +47,7 @@ class DeployRepoInitRaceTests(unittest.TestCase):
             fake = Path(tools, "flock")
             fake.write_text("#!/bin/sh\nexit 0\n")
             fake.chmod(0o755)
-            self.parent_repo_case(lambda _root: {**os.environ,
+            self.parent_repo_case(lambda _root: {"HOME": _root,
                                                  "PATH": tools + os.pathsep + os.environ["PATH"]})
 
     def test_concurrent_inits_of_one_new_repo_all_succeed(self):

@@ -1,6 +1,6 @@
 ---
 id: 0009
-title: Destroy removes a named image only when the target's own build recorded its exact id
+title: Destroy removes a named image only when the target's own build or verified delivery recorded its exact id
 status: proposed
 updated: 2026-12-09
 paths:
@@ -10,7 +10,7 @@ paths:
   - tests/test_destroy_recorded_images.py
 ---
 
-# 0009: Destroy removes a named image only when the target's own build recorded its exact id
+# 0009: Destroy removes a named image only when the target's own build or verified delivery recorded its exact id
 
 ## Scope & Non-Goals
 
@@ -147,3 +147,4 @@ receipt) and untagged images are out of scope and stay.
 - 2026-12-09: Extend `mode="claim"` to record `<tag> <verified id>` for verified
   `--local-images` built/shared artifacts after re-inspecting `.Id` under `.built-images.lock`
   so `host destroy` and the reaper remove them safely.
+- 2026-12-09: Office Opus 5.5 review (no blocking findings); malformed delivered-image payloads fall back to pending claims instead of exiting before claim write.

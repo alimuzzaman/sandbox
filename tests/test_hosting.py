@@ -5714,46 +5714,50 @@ class TestLocalImageReviewFixes(unittest.TestCase):
             {name: svc["build_digest"] for name, svc in receipt["services"].items()})
         receipt = local_images.seal_receipt({k: v for k, v in receipt.items() if k != "receipt_digest"})
 
-        manifest_id = receipt["artifacts"]["image-1"]["manifest_digest"]
-        initial = self._observation()
-        initial["image_store"] = "containerd"
-        initial["images"]["app:test"]["id"] = manifest_id
-        initial["images"][pinned_ref] = {
-            "present": True, "id": "sha256:" + "d" * 64,
-            "platform": "linux/amd64", "layers_digest": "sha256:" + "f" * 64,
-            "repo_digests": ["redis@sha256:" + "e" * 64],
-        }
-        local_model = self._observation()
-        local_model["services"]["web"]["build_digest"] = receipt["services"]["web"]["build_digest"]
-        local_model["services"]["cache"] = {"present": True, "image": pinned_ref, "build_digest": pinned_digest}
-        remote_model = json.loads(json.dumps(initial))
-        remote_model["services"]["cache"] = {"present": True, "image": pinned_ref, "pull_policy": None}
-        document = local_images.remote_receipt_document(
-            receipt, {
-                "app:test": {"id": manifest_id, "artifact": "image-1"},
-                pinned_ref: {"id": "sha256:" + "d" * 64, "artifact": None},
-            }, verified_at="synthetic")
-        document.update(machine_identity="machine", registered_host_digest="host", daemon_identity="daemon")
-        initial["remote_receipt"] = {"state": "present", "document": document}
-        validated = {**self._validated(), "compose": {
-            **self._validated()["compose"], "background_services": ["cache"]}}
+        for store, expected_id in (
+            ("containerd", receipt["artifacts"]["image-1"]["manifest_digest"]),
+            ("classic", receipt["artifacts"]["image-1"]["config_digest"]),
+        ):
+            with self.subTest(store=store):
+                initial = self._observation()
+                initial["image_store"] = store
+                initial["images"]["app:test"]["id"] = expected_id
+                initial["images"][pinned_ref] = {
+                    "present": True, "id": "sha256:" + "d" * 64,
+                    "platform": "linux/amd64", "layers_digest": "sha256:" + "f" * 64,
+                    "repo_digests": ["redis@sha256:" + "e" * 64],
+                }
+                local_model = self._observation()
+                local_model["services"]["web"]["build_digest"] = receipt["services"]["web"]["build_digest"]
+                local_model["services"]["cache"] = {"present": True, "image": pinned_ref, "build_digest": pinned_digest}
+                remote_model = json.loads(json.dumps(initial))
+                remote_model["services"]["cache"] = {"present": True, "image": pinned_ref, "pull_policy": None}
+                document = local_images.remote_receipt_document(
+                    receipt, {
+                        "app:test": {"id": expected_id, "artifact": "image-1"},
+                        pinned_ref: {"id": "sha256:" + "d" * 64, "artifact": None},
+                    }, verified_at="synthetic")
+                document.update(machine_identity="machine", registered_host_digest="host", daemon_identity="daemon")
+                initial["remote_receipt"] = {"state": "present", "document": document}
+                validated = {**self._validated(), "compose": {
+                    **self._validated()["compose"], "background_services": ["cache"]}}
 
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(remote_local_images, "read_receipt", return_value=document))
-            stack.enter_context(patch.object(remote_local_images, "observe", return_value=initial))
-            stack.enter_context(patch.object(local_images, "observe_local_model", return_value=local_model))
-            stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
-            stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
-            stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
-            stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
-            stack.enter_context(patch.object(
-                hosting_cmd, "_remote_checked", side_effect=["daemon", json.dumps(remote_model)]))
-            verified = hosting_cmd._verify_receipt_bound_local_images(
-                validated, {}, "target", "sha256:" + "a" * 64,
-                receipt["commit"], receipt["source_revision"], "machine", {},
-                source_dir="/remote/source", runtime_dir="/remote/runtime",
-                runtime={"environment": "", "compose_override": ""})
-        self.assertEqual(verified["delivered_images"], {"app:test": manifest_id})
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(remote_local_images, "read_receipt", return_value=document))
+                    stack.enter_context(patch.object(remote_local_images, "observe", return_value=initial))
+                    stack.enter_context(patch.object(local_images, "observe_local_model", return_value=local_model))
+                    stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
+                    stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
+                    stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
+                    stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
+                    stack.enter_context(patch.object(
+                        hosting_cmd, "_remote_checked", side_effect=["daemon", json.dumps(remote_model)]))
+                    verified = hosting_cmd._verify_receipt_bound_local_images(
+                        validated, {}, "target", "sha256:" + "a" * 64,
+                        receipt["commit"], receipt["source_revision"], "machine", {},
+                        source_dir="/remote/source", runtime_dir="/remote/runtime",
+                        runtime={"environment": "", "compose_override": ""})
+                self.assertEqual(verified["delivered_images"], {"app:test": expected_id})
 
     @staticmethod
     def _push_args():

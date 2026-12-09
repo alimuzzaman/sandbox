@@ -541,6 +541,39 @@ class ApplyRecord(_Fake):
                          {"removed": [], "kept": [{"ref": "app/web:pr-1", "reason": "claimed"}]})
         self.assertEqual(self.removed(), [])
 
+    def test_local_images_claim_drops_ambiguous_spellings_and_handles_invalid_payload_and_mode_guard(self):
+        config = self.root / "config.json"
+        config.write_text('{"services": {"web": {"image": "app/web:pr-1"}}}')
+        prefix = f"cat {shlex.quote(str(config))} && true"
+        self.tags(**{"app/web:pr-1": ID_A})
+
+        for bad_mode in ("record", "pending"):
+            with self.subTest(bad_mode=bad_mode), self.assertRaises(ValueError):
+                hosting_cmd._built_images_record_command(
+                    prefix, ["web"], self.paths["runtime"],
+                    mode=bad_mode, recorded_images={"app/web:pr-1": ID_A})
+
+        command = hosting_cmd._built_images_record_command(
+            prefix, ["web"], self.paths["runtime"],
+            mode="claim", recorded_images={"app/web:pr-1": ID_A, "docker.io/app/web:pr-1": ID_B})
+        ambiguous = subprocess.run(["sh", "-c", command], env=self.env(), capture_output=True,
+                                   text=True, timeout=60)
+        self.assertEqual(ambiguous.returncode, 0, ambiguous.stderr)
+        self.assertEqual(self.record.read_text(), "app/web:pr-1 pending\n")
+
+        self.record.unlink()
+        command = hosting_cmd._built_images_record_command(
+            prefix, ["web"], self.paths["runtime"],
+            mode="claim", recorded_images={"placeholder": "x"})
+        placeholder_arg = shlex.quote('{"placeholder":"x"}')
+        self.assertEqual(command.count(placeholder_arg), 1)
+        malformed = command.replace(placeholder_arg, shlex.quote("not-json"))
+        fallback = subprocess.run(["sh", "-c", malformed], env=self.env(), capture_output=True,
+                                  text=True, timeout=60)
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn("invalid delivered image map", fallback.stdout)
+        self.assertEqual(self.record.read_text(), "app/web:pr-1 pending\n")
+
     def test_an_unavailable_model_changes_nothing_and_succeeds(self):
         self.record.write_text(f"app/web:pr-1 {ID_A}\n")
         output = self.run_record("not json", ["web"])

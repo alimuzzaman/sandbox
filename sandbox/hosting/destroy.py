@@ -1245,6 +1245,91 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
         return _after(after_removal, result)
 
 
+class ForgetError(hosting.HostingError):
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _forget_dns_rows(state: dict, key: str, record: dict | None) -> list[dict]:
+    """What the record knew about its DNS: the rows a later cleanup would act on."""
+    held = _records_held_elsewhere(state, key)
+    rows = []
+    for item in _target_dns_records(record):
+        applied = item.get("applied") if isinstance(item.get("applied"), dict) else {}
+        rows.append({
+            "zone_id": item.get("zone_id"),
+            "record_id": item.get("created_id") or (item.get("previous") or {}).get("id") or applied.get("id"),
+            "name": applied.get("name"),
+            "type": applied.get("type"),
+            "content": applied.get("content"),
+            "created_by_sandbox": bool(item.get("created_id")),
+            "had_previous": bool(item.get("previous")),
+            "shared_with_other_target": bool(_record_identities(item) & held),
+        })
+    return rows
+
+
+def forget(remote_name: str, project: str, environment: str, *, registered: bool,
+           confirm: bool = False, lock_wait: float = 60) -> dict:
+    """Drop a hosted target's local state entry without contacting anything.
+
+    For a target whose server is gone. Refuses while ``remote_name`` is still a
+    registered remote: a live server's target goes through ``destroy``, which
+    tears it down first. The result lists the DNS rows the record held, because
+    after this nothing else records them; Cloudflare itself is never called.
+    Without ``confirm`` it only reports.
+    """
+    from sandbox.hosting.recovery.repository import RecoveryRepository
+    key = f"{remote_name}/{project}/{environment}"
+    if registered:
+        raise ForgetError(
+            f"{remote_name} is still a registered remote; use `sb host destroy` for its targets, "
+            "or `sb remote remove` it first if the server is gone", "remote_still_registered")
+    repository = RecoveryRepository()
+    keys = namesakes(remote_name, project, environment)
+    with repository.state_lock(timeout_seconds=lock_wait):
+        state = hosting.load_host_state()
+        hosts = state.get("hosts", {})
+        present = [owned for owned in keys if owned in hosts]
+        record = hosts.get(key)
+        result = {
+            "target": key, "state": "found" if present else "absent", "keys": present,
+            "dns_records": _forget_dns_rows(state, key, record),
+            "dns_cleanup_pending": _dns_cleanup_rows(state, key),
+            "coverage_release_pending": state.get("coverage_release_pending", {}).get(key) or [],
+        }
+        if not confirm or not (present or result["dns_cleanup_pending"]
+                               or result["coverage_release_pending"]):
+            return result
+        for owned in present:
+            hosts.pop(owned, None)
+        _set_dns_cleanup(state, key, [])
+        markers = state.get("coverage_release_pending")
+        if isinstance(markers, dict):
+            markers.pop(key, None)
+        repository._write(state)
+    result["state"] = "forgotten" if present else "absent"
+    return result
+
+
+def render_forget(result: dict, *, confirmed: bool) -> str:
+    verb = "forgot" if confirmed and result["state"] == "forgotten" else "would forget"
+    if result["state"] == "absent":
+        lines = [f"{result['target']}: no local state entry"]
+    else:
+        lines = [f"{result['target']}: {verb} {', '.join(result['keys'])} (local state only)"]
+    for row in result["dns_records"]:
+        lines.append(f"  dns {row.get('type') or '?'} {row.get('name') or '?'} -> {row.get('content') or '?'} "
+                     f"(zone {row.get('zone_id')}, record {row.get('record_id')}"
+                     + (", shared with another target" if row["shared_with_other_target"] else "") + ")")
+    if result["dns_records"]:
+        lines.append("  Cloudflare was not changed; these records remain until removed there.")
+    if not confirmed and result["state"] != "absent":
+        lines.append("  re-run with --confirm to drop the entry")
+    return "\n".join(lines)
+
+
 def _after(after_removal, result: dict) -> dict:
     """Run ``execute``'s ``after_removal`` (locks still held) and report it."""
     if after_removal is not None:

@@ -1864,19 +1864,24 @@ def deploy_repo_init_command(target: str) -> str:
     Two job starts from one project at the same moment both saw no ``.git``
     and both ran ``git init``; the loser failed copying the hook templates
     (feedback 6e9eb390). A per-repo ``flock`` serializes the check and init
-    where flock exists; elsewhere a failed init still passes once the winner's
-    repository is readable.
+    where flock exists, and there a failed init is a failure. Without flock a
+    failed init still passes once the winner's ``.git`` is there. Every check and
+    write names ``.git`` itself, so a repository in a parent folder (a dotfiles
+    ``$HOME``) is never read or changed.
     """
     quoted_target = shlex.quote(target)
     lock = shlex.quote(f"{posixpath.dirname(target)}/.{posixpath.basename(target)}.init.lock")
+    git = "git --git-dir=.git"
+    deny = f'[ "$({git} config --get receive.denyCurrentBranch)" = ignore ]'
     return (
         f"mkdir -p {quoted_target} && cd {quoted_target} && "
-        f"{{ if command -v flock >/dev/null 2>&1; then exec 9>>{lock} && flock -w 60 9; fi; }} && "
-        f"{{ [ -d .git ] || git init -q 2>/dev/null || "
-        f"{{ sleep 1; git rev-parse --git-dir >/dev/null; }}; }} && "
-        f"{{ [ \"$(git config --get receive.denyCurrentBranch)\" = ignore ] || "
-        f"git config receive.denyCurrentBranch ignore 2>/dev/null || "
-        f"{{ sleep 1; [ \"$(git config --get receive.denyCurrentBranch)\" = ignore ]; }}; }}"
+        f"if command -v flock >/dev/null 2>&1; then "
+        f"exec 9>>{lock} && flock -w 60 9 && {{ [ -d .git ] || git init -q; }} && "
+        f"{{ {deny} || {git} config receive.denyCurrentBranch ignore; }}; "
+        f"else {{ [ -d .git ] || git init -q 2>/dev/null || "
+        f"{{ sleep 1; [ -d .git ] && {git} rev-parse --git-dir >/dev/null; }}; }} && "
+        f"{{ {deny} || {git} config receive.denyCurrentBranch ignore 2>/dev/null || "
+        f"{{ sleep 1; {deny}; }}; }}; fi"
     )
 
 

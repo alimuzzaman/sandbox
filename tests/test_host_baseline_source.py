@@ -23,7 +23,7 @@ from sandbox.hosting.baselines import wordpress, worker
 from tests.subprocess_support import run_test_process
 
 
-@unittest.skip('owner-local CLI/MCP wiring is deferred; see docs/plans/miu-baselines-and-owner-runtime.md')
+@unittest.skip('owner-local CLI/MCP wiring is not built')
 class CliUnavailableTests(unittest.TestCase):
     def test_owner_local_status_refuses_before_bootstrap_or_network(self):
         with tempfile.TemporaryDirectory(prefix='cli-guard-') as temporary:

@@ -16,9 +16,8 @@ durable jobs and command wiring remain tracked in the feature task list.
 This revision does not wire the package into the CLI or MCP. `host status
 --here` keeps its existing `host_here_unsupported` refusal, `host stack reap
 --here` keeps its supported path, and no `--here` lifecycle, baseline action or
-MCP tool is registered. The planned `host_local_unavailable` CLI refusal and
-the owner-local stack/delivery wiring are listed in
-`docs/plans/miu-baselines-and-owner-runtime.md`.
+MCP tool is registered. The `host_local_unavailable` CLI refusal and the
+owner-local stack/delivery wiring are not built.
 
 On the source branch, stack routines carry endpoint records through lifecycle
 metadata and finite durable child argv; that wiring is not ported here. It is

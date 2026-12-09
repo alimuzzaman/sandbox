@@ -97,7 +97,7 @@ sb host stack ttl --remote <R> --name <slug> --ttl 14d --confirm
   `sb job-output <id> --remote <R>` (`not_accepted` is safe to rerun). `host stack list`
   and `host status --all` read the server directly: no job, no receipt. Default TTL 3 days.
 - Front door, zones, lifetimes, sharing: [remote hosting](../../docs/remote-hosting.md),
-  [login service](../../docs/login-service.md), [Tailnet-only operations](../../docs/tailnet-only-operations.md).
+  [login service](../../docs/login-service.md).
 - Failed apply recovery: `sb delivery inspect --project-dir DIR --remote <R> --environment ENV
   --request-id ORIGINAL --json`, then `sb host retire-delivery ... --confirm` only when inspect
   says so. Never repeat `effect_unknown` ([delivery outcomes](../../docs/delivery-outcomes.md)).

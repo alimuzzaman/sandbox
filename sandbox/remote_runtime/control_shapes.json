@@ -3191,12 +3191,10 @@
    "_require_capability:read[ok]",
    "_require_capability:read[ownership_marker]",
    "_require_capability:read[target_identity]",
-   "autologin",
    "code",
    "contract",
    "control_identity",
    "control_transport",
-   "environment",
    "error",
    "issue_from_controller:read[code]",
    "issue_from_controller:read[contract]",
@@ -3209,10 +3207,6 @@
    "issue_from_controller:read[target_identity]",
    "issue_from_controller:read[token_sha256]",
    "issue_from_controller:return={url}",
-   "issue_here:read[autologin]",
-   "issue_here:read[environment]",
-   "issue_here:read[login_base]",
-   "issue_here:read[project]",
    "issue_here:return={contract,name,ownership_marker,target,target_identity,token_sha256}",
    "joined",
    "login_base",
@@ -3220,14 +3214,12 @@
    "name",
    "ok",
    "ownership_marker",
-   "project",
    "run_from_controller:json.dumps(0)={ok}",
    "run_from_controller:read[code]",
    "run_from_controller:read[error]",
    "run_from_controller:read[url]",
    "run_here:payload#2={code,error,ok}",
    "run_here:payload={ok}",
-   "run_here:payload[code]=",
    "run_here:payload[error]=",
    "run_here:read[error]",
    "run_here:read[ok]",
@@ -6107,5 +6099,5 @@
    "content_digest.head:subprocess.run(env=)={GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM,GIT_NO_REPLACE_OBJECTS,GIT_OPTIONAL_LOCKS,HOME,PATH}"
   ]
  },
- "spoken": 32
+ "spoken": 33
 }

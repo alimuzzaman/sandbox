@@ -404,11 +404,13 @@ run "$FW_DEST" load
 # would keep the old unit's filesystem view; Start all below brings the sites
 # back under the current one.
 # The unit's cgroup decides, not ActiveState: a failed or restarting unit can
-# still hold them. cgroupfs files report size 0, so read their content.
+# still hold them. The path is fixed by the slice name: ControlGroup reads
+# empty once the unit is inactive, which happens as soon as SIGTERM ends the
+# main process while its children still run. cgroupfs files report size 0,
+# so read their content.
+INSTANCE_CGROUP=/sys/fs/cgroup/sandbox.slice/sandbox-rexenv.slice/sandbox-rexenv.service
 instance_has_processes() {
-  local cgroup
-  cgroup=$(systemctl show -P ControlGroup sandbox-rexenv.service 2>/dev/null)
-  [[ -n $cgroup ]] && grep -q . "/sys/fs/cgroup$cgroup/cgroup.procs" 2>/dev/null
+  grep -q . "$INSTANCE_CGROUP/cgroup.procs" 2>/dev/null
 }
 if [[ $APPLY != 1 ]] || instance_has_processes; then
   say "stopping every process of the instance"
@@ -434,9 +436,17 @@ as_rex() {  # rex as the instance user, in the namespace (never through the help
     env -i "HOME=$DATA_ROOT" "USER=$USER_NAME" PATH=/usr/bin:/bin \
     XDG_RUNTIME_DIR=/run/sandbox-rexenv "$REX" --json "$@"
 }
+# Wait for an answer, not for the socket file: it lives in the data root and
+# outlives the previous process, so on a rerun it exists before anything listens.
+rex_answers() {
+  nsenter "--net=/run/netns/$NETNS" -- runuser -u "$USER_NAME" -- \
+    env -i "HOME=$DATA_ROOT" "USER=$USER_NAME" PATH=/usr/bin:/bin \
+    XDG_RUNTIME_DIR=/run/sandbox-rexenv "$REX" --json config get app_update_auto_check \
+    >/dev/null 2>&1
+}
 if [[ $APPLY == 1 ]]; then
-  for _ in $(seq 1 60); do [[ -S $CLI_SOCKET ]] && break; sleep 1; done
-  [[ -S $CLI_SOCKET ]] || die "RexEnv did not open $CLI_SOCKET in 60s (journalctl -u sandbox-rexenv)"
+  for _ in $(seq 1 60); do rex_answers && break; sleep 1; done
+  rex_answers || die "RexEnv did not answer on $CLI_SOCKET in 60s (journalctl -u sandbox-rexenv)"
 fi
 # Edge ports are read at Start all and can change only while no site exists;
 # the first headless launch skips the edge because the default 443 needs root.

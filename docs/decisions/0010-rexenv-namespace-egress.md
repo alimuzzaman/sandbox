@@ -248,3 +248,10 @@ This changes a security control: it needs human review before release.
   back, a private `/run` replaces per-path socket hides, `ip`/`nft` run in the
   host's mount namespace too (found in the systemd test), symlinked roots are
   bound at both paths, and the plugin-source claim is corrected.
+- 2026-12-09: rollout on xspeed-dev (merge `e8ef8f157`) found two installer
+  faults on a rerun. The kill wait read `ControlGroup`, which is empty once
+  SIGTERM ends the main process, so it stopped the unit without waiting; it
+  now reads the slice's fixed cgroup path. Start all checked that the CLI
+  socket file existed, but that file outlives the old process; it now waits
+  until `rex` answers. The old processes had exited before the new instance
+  started, and Start all was run again by hand.

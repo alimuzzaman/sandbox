@@ -58,6 +58,16 @@ def _installed_home() -> str | None:
     return home if isinstance(home, str) and os.path.isabs(home) else DEFAULT_HOME
 
 
+def allowed_roots() -> tuple[str, ...] | None:
+    """Host folders the run units can see, or None when RexEnv is not installed."""
+    config = _installed_config()
+    if config is None:
+        return None
+    roots = config.get("allowed_roots")
+    return tuple(root for root in roots if isinstance(root, str) and os.path.isabs(root)) \
+        if isinstance(roots, list) else ()
+
+
 def instance_gid() -> int | None:
     """The instance user's group id, or None when RexEnv is not installed here."""
     config = _installed_config()

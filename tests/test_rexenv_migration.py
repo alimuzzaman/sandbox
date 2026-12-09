@@ -1,6 +1,7 @@
 """Docker to RexEnv migration: export outside instance state, new label, no source deletion."""
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -147,6 +148,26 @@ class TestExportImportVerify(Base):
         self.assertEqual(manifest["uploads_files"], 2)
         self.assertEqual(manifest["source_url"], OLD_URL)
         self.assertEqual(self.snapshot_tree(self.source_state), self.source_files_before)
+
+    def test_export_is_readable_to_the_instance_group(self):
+        # The import runs as the instance user: it reads the dump through the group.
+        fchowns = []
+        with mock.patch.object(data, "instance_gid", return_value=4242), \
+                mock.patch.object(data.os, "getgroups", return_value=[4242]), \
+                mock.patch.object(data.os, "fchown", side_effect=lambda fd, uid, gid: fchowns.append(gid)):
+            self.export_fn(self.export)
+        self.assertEqual(fchowns, [4242])
+        self.assertEqual(oct(os.stat(self.export).st_mode & 0o7777), "0o2750")
+
+    def test_import_refuses_an_export_the_run_unit_cannot_see(self):
+        self.export_fn(self.export)
+        client = FakeClient(self.target_wp)
+        with mock.patch.object(migration, "allowed_roots", return_value=(str(self.home),)), \
+                self.assertRaises(MigrationError) as caught:
+            migration.import_into_rexenv(client, self.binding, self.target_wp, self.export,
+                                         old_url=OLD_URL)
+        self.assertEqual(caught.exception.code, "export_dir_unreachable")
+        self.assertEqual(client.runs, [])
 
     def test_tampered_export_is_refused(self):
         self.export_fn(self.export)

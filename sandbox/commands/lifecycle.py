@@ -479,7 +479,8 @@ def _suppress_progress_stdout(json_output: bool):
         yield
 
 
-def _rexenv_start_stop(owner: Mapping, inst: str, operation: str) -> dict:
+def _rexenv_start_stop(owner: Mapping, inst: str, operation: str, *,
+                       json_output: bool = False) -> dict:
     """Start or stop a RexEnv instance's site through its backend, by the record."""
     from sandbox.application.context import rexenv_backend
     from sandbox.project_registry.lifecycle import project_writer
@@ -489,8 +490,12 @@ def _rexenv_start_stop(owner: Mapping, inst: str, operation: str) -> dict:
         ))
     if not result.ok:
         reason = result.data.get("reason") if isinstance(result.data.get("reason"), Mapping) else {}
+        code = reason.get("code") or result.data.get("state")
+        if json_output:
+            _emit_generic_up_failure(inst, code, reason.get("message"), runtime="rexenv",
+                                     mutated=result.data.get("mutated") is True)
         die(f"could not {operation} RexEnv instance '{inst}': "
-            f"{reason.get('code') or result.data.get('state')}: {reason.get('message') or ''}")
+            f"{code}: {reason.get('message') or ''}")
     return dict(result.data)
 
 
@@ -500,9 +505,12 @@ def cmd_up(cfg: dict, args) -> None:
     owner = _core().registry_find_instance(inst)
     from sandbox.runtimes.rexenv.composition import is_rexenv_record
     if owner and is_rexenv_record(owner):
-        _rexenv_start_stop(owner, inst, "start")
-        binding = owner.get("rexenv") if isinstance(owner.get("rexenv"), Mapping) else {}
-        url = owner.get("url") or binding.get("canonical_url") or ""
+        data = _rexenv_start_stop(owner, inst, "start", json_output=json_output)
+        # The start may have settled the binding; prefer what it returned.
+        binding = data.get("binding") if isinstance(data.get("binding"), Mapping) else {}
+        stored = owner.get("rexenv") if isinstance(owner.get("rexenv"), Mapping) else {}
+        url = (binding.get("canonical_url") or owner.get("url")
+               or stored.get("canonical_url") or "")
         if json_output:
             print(json.dumps({"ok": True, "command": "up", "instance": inst,
                               "runtime": "rexenv", "url": url}, sort_keys=True))

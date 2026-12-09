@@ -32,7 +32,7 @@ import uuid
 from typing import Any, Callable, Iterable, Mapping
 
 from sandbox.runtimes.rexenv import data
-from sandbox.runtimes.rexenv.client import RexClient, RexError
+from sandbox.runtimes.rexenv.client import RexClient, RexError, allowed_roots
 from sandbox.runtimes.rexenv.data import DataError
 
 EXPORT_MANIFEST = "export.json"
@@ -115,8 +115,10 @@ def export_docker_source(source_wp_dir: Path, export_dir: Path, *,
     """
     if not isinstance(source_url, str) or not source_url.startswith(("http://", "https://")):
         raise MigrationError("source_url_invalid", "the source URL must be http or https")
-    os.makedirs(export_dir, mode=0o2770, exist_ok=True)
-    os.chmod(export_dir, 0o2770)
+    os.makedirs(export_dir, mode=0o2750, exist_ok=True)
+    # The import runs as the instance user: it reads this folder through the
+    # instance group. Files made here inherit that group (setgid).
+    data._share_with_instance(Path(export_dir), 0o2750)
     db_path = export_dir / DB_FILE
     dump_db(db_path)
     if db_path.is_symlink() or not db_path.is_file() or db_path.stat().st_size == 0:
@@ -169,6 +171,11 @@ def load_export(export_dir: Path) -> dict:
 # ---------------------------------------------------------------- step 4
 
 
+def _inside(path: Path, root: str) -> bool:
+    resolved, root = os.path.realpath(path), os.path.realpath(root)
+    return resolved == root or resolved.startswith(root.rstrip("/") + "/")
+
+
 def import_into_rexenv(client: RexClient, binding: Mapping[str, Any], wp_dir: Path,
                        export_dir: Path, *, old_url: str, new_url: str | None = None,
                        key: str | None = None, timeout: int = 1800) -> dict:
@@ -184,6 +191,12 @@ def import_into_rexenv(client: RexClient, binding: Mapping[str, Any], wp_dir: Pa
     for url in (old_url, new_url):
         if not url.startswith(("http://", "https://")):
             raise MigrationError("url_invalid", "both URLs must be http or https")
+    roots = allowed_roots()
+    if roots is not None and not any(_inside(Path(export_dir), root) for root in roots):
+        # The run unit would not see the dump, and would fail after the reset.
+        raise MigrationError("export_dir_unreachable",
+                             f"{export_dir} is outside the RexEnv allowed roots "
+                             f"({', '.join(roots) or 'none'}); export under one of them")
     manifest = load_export(export_dir)
     data.check_archive(Path(export_dir) / UPLOADS_FILE)
     content = wp_dir / "wp-content"

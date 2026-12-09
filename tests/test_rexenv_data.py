@@ -120,16 +120,49 @@ class TestSnapshotRestore(Base):
         self.assertEqual([p.name for p in self.snapshots.iterdir()], ["one"])
 
     def test_snapshot_folders_belong_to_the_instance_group(self):
-        # mysqldump runs as the instance user: it writes through the group.
-        others = [g for g in os.getgroups() if g != os.getgid()]
-        if not others:
-            self.skipTest("needs a second group to tell the folders' group apart")
-        gid = others[0]
-        with mock.patch.object(data, "instance_gid", return_value=gid):
-            data.snapshot(self.client(), self.binding, self.wp_dir, self.snapshots, "s1")
+        # mysqldump runs as the instance user: it writes staging through the
+        # group, and may only pass through the root and read a finished one.
+        groups, fchowns = [], []
+        with mock.patch.object(data, "instance_gid", return_value=4242), \
+                mock.patch.object(data.os, "getgroups", return_value=[4242]), \
+                mock.patch.object(data.os, "fchown", side_effect=lambda fd, uid, gid: fchowns.append(gid)):
+            client = self.client()
+            real_run = client.run
+
+            def run(key, argv, **kwargs):
+                staging = Path(argv[argv.index("export") + 1]).parent
+                groups.append(oct(os.stat(staging).st_mode & 0o7777))
+                return real_run(key, argv, **kwargs)
+            client.run = run
+            data.snapshot(client, self.binding, self.wp_dir, self.snapshots, "s1")
+        self.assertEqual(groups, ["0o2770"])
+        self.assertEqual(set(fchowns), {4242})  # the mock never changes the group
         for folder in (self.snapshots, self.snapshots / "s1"):
-            info = os.stat(folder)
-            self.assertEqual((info.st_gid, oct(info.st_mode & 0o7777)), (gid, "0o2770"))
+            self.assertEqual(oct(os.stat(folder).st_mode & 0o7777), "0o2750")
+
+    def test_folder_sharing_never_follows_a_symlink(self):
+        target = Path(self.tmp.name) / "sandbox.local.yml"
+        target.write_text("x")
+        os.chmod(target, 0o600)
+        link = Path(self.tmp.name) / "swapped"
+        link.symlink_to(target)
+        with self.assertRaises(OSError):
+            data._share_with_instance(link)
+        self.assertEqual(oct(os.stat(target).st_mode & 0o7777), "0o600")
+
+    def test_a_group_this_process_lacks_is_named(self):
+        with mock.patch.object(data, "instance_gid", return_value=4242), \
+                mock.patch.object(data.os, "getgroups", return_value=[]), \
+                self.assertRaises(DataError) as caught:
+            data.snapshot(self.client(), self.binding, self.wp_dir, self.snapshots, "s1")
+        self.assertEqual(caught.exception.code, "rexenv_group_not_active")
+
+    def test_hashing_refuses_a_fifo(self):
+        fifo = Path(self.tmp.name) / "db.sql"
+        os.mkfifo(fifo)
+        with self.assertRaises(DataError) as caught:
+            data.sha256_file(fifo)
+        self.assertEqual(caught.exception.code, "file_unsafe")
 
     def test_db_only_snapshot_is_never_labelled_complete(self):
         data.snapshot(self.client(), self.binding, self.wp_dir, self.snapshots, "db",

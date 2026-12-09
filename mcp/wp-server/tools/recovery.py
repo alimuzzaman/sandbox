@@ -113,11 +113,15 @@ def recovery_restore_apply(backup_id: str, remote: str | None = None, confirm: b
 @mcp.tool()
 def recovery_schedule_plan(remote: str | None = None, profiles: list[str] | None = None) -> dict:
     """Render disabled systemd recovery units; this never installs or enables them."""
-    from sandbox.recovery.errors import result
+    from sandbox.recovery.errors import RecoveryError, result
     from sandbox.recovery.scheduler import build_schedule_policy, render_systemd_units
     chosen = tuple(profiles or ()) or tuple(profile.profile_id for profile in _service().catalog.profiles)
-    return result(True, "schedule", remote=remote, status="planned", data={
-        "units": render_systemd_units(build_schedule_policy("recovery-daily", chosen, "daily", remote=remote))})
+    policy = build_schedule_policy("recovery-daily", chosen, "daily", remote=remote)
+    try:
+        units = render_systemd_units(policy)
+    except RecoveryError as exc:
+        return result(False, "schedule", remote=remote, error=exc)
+    return result(True, "schedule", remote=remote, status="planned", data={"units": units})
 
 
 @mcp.tool()

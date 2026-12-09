@@ -78,6 +78,14 @@ def receipt_path(entry: dict, digest: str) -> str:
 
 def read_receipt(remote_name: str, digest: str, *, timeout: int = 60,
                  entry: dict | None = None) -> dict:
+    """Read and structurally validate a remote local-images receipt by digest.
+
+    Note: for v2 receipts, structural validation permits a manifest digest in
+    ``images`` before live engine inspection; callers MUST enforce
+    ``image_store == "containerd"`` against the live remote probe via
+    ``local_images.compare_remote_receipt()`` and ``local_images.compare_images()``
+    before trusting image identities.
+    """
     entry = _entry(remote_name) if entry is None else entry
     path = receipt_path(entry, digest)
     program = r'''import json,os,stat,sys

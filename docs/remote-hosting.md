@@ -905,7 +905,10 @@ remote `v2` receipt) proves that manifest digest binds the recorded
 configuration digest, layers, platform, and references. `builder_image_id` is
 never accepted, and `v1` receipts remain `config_digest`-only. This supports
 Docker 29 containerd-store builders and remotes without weakening classic or
-unproven destination verification.
+unproven destination verification. An older controller (protocol `< 35`) that
+attempts `host apply` from a remote `v2` receipt published on a containerd-store
+remote fails closed in `read_receipt` with `local_images_receipt_invalid` and
+requires upgrading to a protocol `35+` controller.
 
 This remote receipt digest is the Linux-to-Mac handoff: the applying controller
 does not need the archives. `--local-images` is valid only with

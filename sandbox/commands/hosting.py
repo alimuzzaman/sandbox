@@ -10195,7 +10195,12 @@ def _cmd_host(cfg, args) -> None:
         # taking any of the others.
         with recovery_repository.target_mutation_port(
                 "apply").target_mutation_transaction(target_key):
-            with remote.registered_remote_lock(remote.registration_lock_name(args.remote)):
+            # Every apply on this remote holds its registration lock to the
+            # end, so applies started together (a follow tick) queue here for
+            # as long as one may wait for the compose-publish lock.
+            with remote.registered_remote_lock(
+                    remote.registration_lock_name(args.remote),
+                    timeout_seconds=min(lock_wait, _COMPOSE_PUBLISH_MAX_WAIT_SECONDS)):
                 # Resolve registration only after target ownership. Supported
                 # re-registration cannot repoint it before durable authority
                 # and effects finish.
@@ -10419,6 +10424,14 @@ def _cmd_host(cfg, args) -> None:
         if isinstance(exc, HostComposePublishBusy) and not record_incomplete:
             from sandbox.hosting import ports
             status = ports.LOCK_BUSY_EXIT
+        elif isinstance(exc, remote.RemoteRegistrationBusy) and attempt is None:
+            # Another apply held the remote's registration lock for the whole
+            # wait, before admission: nothing ran, so this is busy, not failed.
+            from sandbox.hosting import ports
+            status = ports.LOCK_BUSY_EXIT
+            payload['code'] = 'remote_registration_busy'
+            payload['message'] = ('remote_registration_busy: another apply on this remote held its '
+                                  'registration lock for the whole wait; nothing ran, retry the apply')
         if args.json:
             print(json.dumps(payload, sort_keys=True))
             raise SystemExit(status)

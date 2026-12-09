@@ -5326,6 +5326,41 @@ class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
         self.assertNotIn("/home/alim/sandbox/runtime/stacks", die_msg)
         self.assertIn("--original-request-id req-prev-12345", die_msg)
 
+    def test_a_registration_lock_held_through_the_wait_exits_busy_before_admission(self):
+        # Feedback 5fe22743: follows started together collided on the remote's
+        # registration lock; the apply must exit LOCK_BUSY_EXIT so the follow
+        # retries on its next poll instead of parking the heads as failed.
+        from sandbox.hosting import ports
+        waits = []
+
+        def lock(*_args, **kwargs):
+            if "timeout_seconds" in kwargs:
+                waits.append(kwargs["timeout_seconds"])
+                raise hosting_cmd.remote.RemoteRegistrationBusy(None)
+            return contextlib.nullcontext()
+
+        validated = {"project_root": "/tmp/proj", "project": "proj", "environment": "production"}
+        args = types.SimpleNamespace(remote="remote1", json=True, action="apply", project_dir="/tmp/proj",
+                                     environment="production", confirm=True, lock_wait=600)
+        output = io.StringIO()
+        with patch.object(hosting_cmd.remote, "get_remote", return_value={"host": "1.2.3.4"}), \
+             patch.object(hosting_cmd.remote, "registered_remote_lock", side_effect=lock), \
+             patch.object(hosting_cmd, "_host_recovery_eligibility", return_value={"eligible": True}), \
+             patch.object(hosting_cmd.hosting, "validate_manifest", return_value=validated), \
+             patch.object(hosting_cmd, "_validate_apply_source", return_value="main"), \
+             patch.object(hosting_cmd, "RecoveryRepository"), \
+             patch.object(hosting_cmd, "_guarded_host_apply_plan", return_value={"records": []}), \
+             patch.object(hosting_cmd, "_apply_host") as apply_host, \
+             redirect_stdout(output):
+            with self.assertRaises(SystemExit) as caught:
+                hosting_cmd.cmd_host({}, args)
+        self.assertEqual(caught.exception.code, ports.LOCK_BUSY_EXIT)
+        payload = json.loads(output.getvalue().strip().splitlines()[-1])
+        self.assertEqual(payload["code"], "remote_registration_busy")
+        self.assertEqual(payload["admission_state"], "not_admitted")
+        self.assertEqual(waits, [hosting_cmd._COMPOSE_PUBLISH_MAX_WAIT_SECONDS])
+        apply_host.assert_not_called()
+
     def _required_evidence_advice(self, validated):
         exc = hosting_cmd.DeliveryError("required_evidence_missing")
         args = types.SimpleNamespace(remote="remote1", json=False, action="apply", project_dir="/tmp/proj", environment="production", confirm=True)

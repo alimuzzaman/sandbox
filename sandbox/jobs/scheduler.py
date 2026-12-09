@@ -100,6 +100,14 @@ FAST_LANE_MAX_DEADLINE_SECONDS = 120
 _FAST_LANE_KIND = "server-cli"
 _FAST_LANE_LABEL = "server-exec"
 _FAST_LANE_MARKER = "server_cli.exec_service"
+# Short owner control commands: ``host follow`` commands that only read or flag
+# the server's follow store. They wait behind follow builds otherwise. The
+# command is the stored fixed argv (installed ``sb``, then the command), and
+# the marker is the binding only the fixed server CLI contract records.
+_FAST_LANE_CONTROL_LABEL = "server-cli"
+_FAST_LANE_CONTROL_MARKER = "server_cli.target_identity"
+FAST_LANE_CONTROL_COMMANDS = frozenset(
+    ("host", "follow", action) for action in ("status", "pause", "resume", "run-now", "key"))
 
 
 def _held_slots(connection, *, reserved: bool) -> int:
@@ -110,7 +118,8 @@ def _held_slots(connection, *, reserved: bool) -> int:
 
 
 def fast_lane_eligible(connection, job_id: str) -> bool:
-    """The stored job record is a short top-level original server exec.
+    """The stored job record is a short top-level original server exec, or a
+    short top-level server CLI ``host follow`` control command.
 
     Reads the accepted row, never caller metadata: the deadline is the one the
     supervisor enforces, so a job admitted here holds its slot for at most
@@ -118,11 +127,12 @@ def fast_lane_eligible(connection, job_id: str) -> bool:
     """
     row = connection.execute(
         "SELECT kind, workspace_label, target_kind, parent_job_id, deadline_seconds, "
-        "execution_policy_provenance_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        "execution_policy_provenance_json, command_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
     if row is None:
         return False
-    kind, label, target_kind, parent, deadline, provenance = tuple(row)
-    if (kind != _FAST_LANE_KIND or label != _FAST_LANE_LABEL or target_kind != "local"
+    kind, label, target_kind, parent, deadline, provenance, command = tuple(row)
+    if (kind != _FAST_LANE_KIND or label not in (_FAST_LANE_LABEL, _FAST_LANE_CONTROL_LABEL)
+            or target_kind != "local"
             or parent is not None or isinstance(deadline, bool) or not isinstance(deadline, int)
             or not 1 <= deadline <= FAST_LANE_MAX_DEADLINE_SECONDS):
         return False
@@ -130,7 +140,16 @@ def fast_lane_eligible(connection, job_id: str) -> bool:
         values = json.loads(provenance or "{}")
     except (TypeError, ValueError):
         return False
-    return isinstance(values, dict) and isinstance(values.get(_FAST_LANE_MARKER), str)
+    if not isinstance(values, dict):
+        return False
+    if label == _FAST_LANE_LABEL:
+        return isinstance(values.get(_FAST_LANE_MARKER), str)
+    try:
+        argv = json.loads(command or "[]")
+    except (TypeError, ValueError):
+        return False
+    return (isinstance(values.get(_FAST_LANE_CONTROL_MARKER), str) and isinstance(argv, list)
+            and tuple(argv[1:4]) in FAST_LANE_CONTROL_COMMANDS)
 
 
 def capacity_view(connection, policy: JobSchedulerPolicy,

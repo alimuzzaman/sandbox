@@ -406,8 +406,11 @@ class ServerSelectionTests(OwnerTargetTests):
                 value = self.published_commit if argv[-1] == 'HEAD' else 'a' * 40
             elif 'cat-file' in argv:
                 value = 'blob'
+            elif 'ls-tree' in argv:
+                value = "".join(f"100644 blob {'a' * 40}\t{path}\0"
+                                for path in argv[argv.index('--') + 1:])
             elif 'hash-object' in argv:
-                value = 'a' * 40
+                value = "\n".join('a' * 40 for _ in argv[argv.index('--') + 1:])
             elif argv[:2] == ["docker", "ps"]:
                 value = "f" * 12
             elif argv[:2] == ["docker", "inspect"]:
@@ -995,9 +998,7 @@ class ServerSelectionTests(OwnerTargetTests):
         with self.assertRaises(targets.OwnerTargetUnavailable):
             targets.require_owner_target(result)
 
-    def test_multiple_compose_files_verify_in_parallel_with_deterministic_refusal_order(self):
-        from concurrent.futures import ThreadPoolExecutor
-        import threading
+    def test_multiple_compose_files_verify_in_two_git_processes_with_deterministic_refusal_order(self):
         from sandbox.services.process import ProcessResult
 
         extra = self.source / "compose.extra.yml"
@@ -1009,42 +1010,32 @@ class ServerSelectionTests(OwnerTargetTests):
             "web",
             "1",
         ]
-        # Prove concurrent workers enter git checks simultaneously for multiple files.
-        barrier = threading.Barrier(2, timeout=2)
-        executors = []
-
-        class SpyExecutor(ThreadPoolExecutor):
-            def __init__(self, *args, **kwargs):
-                executors.append(kwargs.get("max_workers"))
-                super().__init__(*args, **kwargs)
-
-        def parallel_output(owner, command, **kwargs):
-            argv = shlex.split(command)
-            if argv[:2] == ["docker", "ps"] or argv[:2] == ["docker", "inspect"]:
-                return self.process.side_effect(owner, command, **kwargs)
-            if "rev-parse" in argv and argv[-1].startswith("HEAD:"):
-                barrier.wait()
-            return self.process.side_effect(owner, command, **kwargs)
+        git_calls = []
 
         def run_ok(argv, **kwargs):
-            result = parallel_output(self.owner, shlex.join(argv))
+            if argv[0] == "git" and argv[-1] != "HEAD":
+                git_calls.append(argv)
+            result = self.process.side_effect(self.owner, shlex.join(argv))
             return ProcessResult(tuple(argv), result.returncode, result.stdout, result.stderr)
 
         with patch.object(sdk, "read_current_server_owner", return_value=self.owner), \
                 patch.object(sdk, "owner_environment", return_value={"PATH": "/usr/bin:/bin"}), \
-                patch.object(selection, "ThreadPoolExecutor", SpyExecutor), \
                 patch("sandbox.services.process.BoundedProcessRunner.run", side_effect=run_ok):
             result = selection.inspect_server_exec_target(origin_remote_name="box", name="named")
-        self.assertEqual(executors, [2])
         self.assertEqual(result["compose_files"], [str(self.compose), str(extra), str(self.override)])
+        # Two Git processes check every compose file (three per file before).
+        self.assertEqual([call[call.index("--") - 1] for call in git_calls
+                          if "--" in call and ("ls-tree" in call or "hash-object" in call)],
+                         ["HEAD", "--no-filters"])
+        self.assertEqual(len([call for call in git_calls if "--" in call]), 2)
 
         # When both compose files fail, the first file in paths order determines the refusal.
         def both_fail_run(argv, **kwargs):
             if "hash-object" in argv:
-                target = argv[-1]
-                out = "b" * 40 if target == "compose.yml" else "a" * 40
-            elif "rev-parse" in argv and argv[-1] == "HEAD:compose.extra.yml":
-                out = "not-a-sha"
+                out = "\n".join("b" * 40 if path == "compose.yml" else "a" * 40
+                                for path in argv[argv.index("--") + 1:])
+            elif "ls-tree" in argv:
+                out = f"100644 blob {'a' * 40}\tcompose.yml\0"
             else:
                 result = self.process.side_effect(self.owner, shlex.join(argv))
                 out = result.stdout
@@ -1057,6 +1048,21 @@ class ServerSelectionTests(OwnerTargetTests):
             selection.inspect_server_exec_target(origin_remote_name="box", name="named")
         self.assertEqual(caught.exception.reason, "compose_file_drift")
         self.assertEqual(caught.exception.locator, "compose.yml")
+
+        # A later file that is not committed names that file.
+        def uncommitted_run(argv, **kwargs):
+            if "ls-tree" in argv:
+                return ProcessResult(tuple(argv), 0, f"100644 blob {'a' * 40}\tcompose.yml\0", "")
+            result = self.process.side_effect(self.owner, shlex.join(argv))
+            return ProcessResult(tuple(argv), result.returncode, result.stdout, result.stderr)
+
+        with patch.object(sdk, "read_current_server_owner", return_value=self.owner), \
+                patch.object(sdk, "owner_environment", return_value={"PATH": "/usr/bin:/bin"}), \
+                patch("sandbox.services.process.BoundedProcessRunner.run", side_effect=uncommitted_run), \
+                self.assertRaises(TargetRefusal) as caught:
+            selection.inspect_server_exec_target(origin_remote_name="box", name="named")
+        self.assertEqual(caught.exception.reason, "compose_file_uncommitted")
+        self.assertEqual(caught.exception.locator, "compose.extra.yml")
 
 
 class SubmissionBoundaryTests(unittest.TestCase):

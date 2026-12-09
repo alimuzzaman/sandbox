@@ -378,6 +378,69 @@ def source_independent_read(args) -> bool:
     return sub == "reap" and bool(getattr(args, "plan", False))
 
 
+def controller_lifetime_write(args) -> bool:
+    """Lifetime store writes that need neither a checkout nor the server owner:
+    ``host stack ttl`` and ``host stack limits --confirm``.
+
+    Both are one ``update``/``policy`` call to the remote's lifetime store,
+    which matches the owner by label. Run on the controller they return their
+    result in one call, take the owner from the local ``git config user.name``
+    and work from any directory. Through a server CLI job they uploaded the
+    current checkout, returned only a receipt and read the owner from the
+    staged copy, which has no git identity (feedback 5194a10f, f84f3cd8).
+    """
+    if getattr(args, "action", None) != "stack":
+        return False
+    sub = getattr(args, "image_action", None)
+    return sub == "ttl" or (sub == "limits" and bool(getattr(args, "confirm", False)))
+
+
+CONTROL_SOURCE_DIR = "control-source"
+_CONTROL_SOURCE_README = (
+    "Placeholder source for Sandbox server CLI commands that read no checkout\n"
+    "(host follow). Created by sb; safe to delete.\n")
+
+
+def control_source_checkout() -> Path:
+    """A one-file Git checkout staged in place of the caller's directory.
+
+    ``host follow`` owner commands act on the server's own follow store and
+    read nothing from the staged source, yet uploading the current checkout
+    cost each call 13-66 s and failed outside a Git checkout. The commit is
+    fixed (same content, author and date), so every controller stages the
+    same tiny tree. Created once under ``$SANDBOX_HOME/runtime/server-cli``.
+    """
+    import os
+    import shutil
+    import tempfile
+    from sandbox.core._paths import RUNTIME_DIR
+    parent = Path(RUNTIME_DIR) / "server-cli"
+    target = parent / CONTROL_SOURCE_DIR
+    if (target / ".git").is_dir() and _head_commit(target):
+        return target
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staging = Path(tempfile.mkdtemp(prefix=".control-source-", dir=parent))
+    try:
+        (staging / "README").write_text(_CONTROL_SOURCE_README)
+        env = {**os.environ, "GIT_AUTHOR_NAME": "Sandbox", "GIT_AUTHOR_EMAIL": "sandbox@localhost",
+               "GIT_COMMITTER_NAME": "Sandbox", "GIT_COMMITTER_EMAIL": "sandbox@localhost",
+               "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        for argv in (["git", "init", "-q", "-b", "main"], ["git", "add", "README"],
+                     ["git", "commit", "-q", "--no-gpg-sign", "-m", "control source"]):
+            subprocess.run(argv, cwd=staging, env=env, check=True, capture_output=True, timeout=30)
+        try:
+            staging.rename(target)
+        except OSError:
+            # Another process created it first; use theirs.
+            if not ((target / ".git").is_dir() and _head_commit(target)):
+                raise
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    return target
+
+
 def _dispatch_host_if_selected(args) -> bool:
     original = getattr(args, "_server_cli_argv", None)
     remote_name = getattr(args, "remote", None)
@@ -390,10 +453,11 @@ def _dispatch_host_if_selected(args) -> bool:
         from sandbox.hosting.server_cli_exec_client import dispatch_exec_if_selected
         return dispatch_exec_if_selected(args)
     stack_action = getattr(args, "image_action", None)
-    if source_independent_read(args):
-        # A bounded read of the remote's lifetime store or reap plan over the
-        # registered transport (host_stack._list/_limits/_reap); no source is
-        # staged and no job runs, so it works from any directory.
+    if source_independent_read(args) or controller_lifetime_write(args):
+        # A bounded read or one write of the remote's lifetime store, or the
+        # reap plan, over the registered transport (host_stack._list/_ttl/
+        # _limits/_reap); no source is staged and no job runs, so it works
+        # from any directory.
         return False
     # Tailnet names retain controller-owned DNS records, ACME state and broker
     # authority; their fixed remote runner already uses the registered transport.
@@ -443,7 +507,11 @@ def _dispatch_host_if_selected(args) -> bool:
         raise RuntimeError("server_cli_unavailable: installed server execution adapter is unavailable") from None
     project_dir = getattr(args, "project_dir", None)
     template = getattr(args, "template", None)
-    if project_dir is None and template:
+    if action == "follow":
+        # Owner follow commands read no checkout: stage the fixed one-file
+        # source instead, so they run from any directory and upload nothing.
+        root = control_source_checkout()
+    elif project_dir is None and template:
         from sandbox.commands.host_stack import template_checkout
         root, _ = template_checkout(Path(template).expanduser().resolve(strict=True))
     else:
@@ -526,8 +594,15 @@ def _dispatch_host_if_selected(args) -> bool:
         index += 1
     request_id = args._server_cli_request_id
     args._server_cli_submission_started = True
+    timeout = getattr(args, "timeout", None)
+    if not timeout:
+        from sandbox.jobs.scheduler import FAST_LANE_CONTROL_COMMANDS, FAST_LANE_MAX_DEADLINE_SECONDS
+        # A follow control command fits the server's reserved fast lane
+        # (decision 0002), so it never waits behind follow builds.
+        timeout = (FAST_LANE_MAX_DEADLINE_SECONDS
+                   if ("host", action, stack_action) in FAST_LANE_CONTROL_COMMANDS else 900)
     receipt = dispatch_server_cli(remote_name, argv, project_dir=str(root),
-        request_id=request_id, timeout_seconds=getattr(args, "timeout", None) or 900,
+        request_id=request_id, timeout_seconds=timeout,
         **({'source_ref': source_ref} if source_ref is not None else {}),
         **({'source_branch_bound': True} if source_branch_bound else {}),
         **({'nested_apply': True} if source_branch_bound and action == 'apply' else {}))

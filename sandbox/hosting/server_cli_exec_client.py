@@ -250,6 +250,14 @@ def _render(args, result, receipt, request_id):
             sys.stderr.write(payload.get("stderr", ""))
         if not payload.get("ok") and "error" in payload:
             print(payload["error"], file=sys.stderr)
+        cut = [name for name in ("stdout", "stderr") if payload.get(f"{name}_truncated") is True]
+        if cut:
+            # Feedback 49285d31: a cut stream must never pass for the whole output.
+            print(f"sb host exec: {host_exec.OUTPUT_TRUNCATED}: {' and '.join(cut)} stopped at "
+                  f"{host_exec.CAPTURE_LIMIT >> 20} MiB; read large output in parts "
+                  "(dd bs=700000 skip=N count=1) or copy it out with a file", file=sys.stderr)
+            if not result["exit_code"]:
+                raise SystemExit(host_exec.EXIT_OUTPUT_TRUNCATED)
     if result["exit_code"]:
         raise SystemExit(result["exit_code"])
 

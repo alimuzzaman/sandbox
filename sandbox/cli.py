@@ -1224,7 +1224,7 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--entry", dest="entry", default=None, metavar="NAME",
         help="host share: the site_gate entry (default: the share block's, or the only one)")
     host_p.add_argument("--owner", default=None, metavar="LABEL",
-        help="host stack: the owner label recorded on the remote (default: git user.email)")
+        help="host stack: the owner label recorded on the remote (default: git config user.name; never an email)")
     host_p.add_argument("--copy", default=None, metavar="COPY_ID",
         help="host stack up: target your own existing copy of this stack from another controller")
     host_p.add_argument("--force-owner", dest="force_owner", action="store_true",
@@ -1796,6 +1796,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     # newer published revision a remote reported, then re-run once.
     from sandbox.controller_update.hook import maybe_auto_update
     maybe_auto_update(args, sys.argv)
+    from sandbox.remote_runtime.stale_release import warn_if_stale_release
+    warn_if_stale_release(ROOT, sys.stderr)
 
     if args.cmd == "client-update":
         from sandbox.controller_update.daily import run

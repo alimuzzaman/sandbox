@@ -2251,8 +2251,10 @@ sb host follow key     --remote R --name NAME
 sb host follow remove  --remote R --name NAME
 ```
 
-Each command runs on the remote as a server CLI durable job (like `host stack up`), and
-each one, `status` included, appends a line to the remote's follow audit
+Each command runs on the remote as a server CLI durable job (like `host stack up`). It
+reads no local checkout, so it stages a fixed one-file source
+(`$SANDBOX_HOME/runtime/server-cli/control-source`) instead of the current directory and
+works from any directory. Each one, `status` included, appends a line to the remote's follow audit
 (`$SANDBOX_HOME/runtime/hosting/follow/audit.jsonl`); a command refused after its job
 context is known appends a `refused` line with its code. Every refusal or error prints
 one `{"ok": false, "code": ..., "error": ...}` line (`--json`, `tick`, `apply`) or one
@@ -2331,7 +2333,11 @@ after it and again right before `--confirm`, the attempt re-reads its target. If
 target became busy, the attempt ends as `busy`: that is not a failure, and the next poll
 tries the same heads again (a `run-now` retry stays requested). The same happens when
 `host stack up` refuses because another apply is running or its outcome is unknown, and
-when the nested apply fails while the target is busy (a lease taken in between). If the
+when the nested apply fails while the target is busy (a lease taken in between), and when
+it exits 75 because another apply held the server's compose-publish lock or the remote's
+registration lock for the whole wait (`server_lock_busy`; nothing ran). An apply waits up
+to 300 s for the registration lock, so follows started by one push queue instead of
+failing `remote_registration_busy`. If the
 stack was removed or reaped meanwhile, the attempt ends as `removed` and pauses the
 follow. Cancelling or stopping the attempt job stops the prepare step's process group
 first (SIGTERM, then SIGKILL 10 s later; `follow_prepare_cancelled`), also when the
@@ -2439,7 +2445,10 @@ working-directory or environment option, and none is added.
   An SSH failure, or an `ssh` that cannot start, is 255
   (`host_exec_transport_failed`; a command that itself exits 255 reads the same). `--json` prints one object with `ok`, `code`, `exit_code`, `remote`,
   `target`, `service`, `duration_ms` and the captured `stdout`/`stderr` (1 MiB each,
-  with `stdout_truncated`/`stderr_truncated`); `ok` is true only for exit 0.
+  with `stdout_truncated`/`stderr_truncated`); `ok` is true only for exit 0. On a
+  joined remote the output is captured too, with the same 1 MiB cap per stream: without
+  `--json` a cut stream prints `host_exec_output_truncated` on stderr, and a command
+  that exited 0 exits 3. Read larger output in parts (`dd bs=700000 skip=N count=1`).
 - **Busy targets are refused, never waited for.** `host_target_busy` when the
   stack's apply job is accepted, queued, running or cancelling, when the hosting
   record holds an active apply, recovery, destroy or image activation, or when the

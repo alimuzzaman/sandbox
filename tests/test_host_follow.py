@@ -748,7 +748,7 @@ class AttemptTests(FollowCase):
         self.lifecycles, self.exit_code = ["failed"], LOCK_BUSY_EXIT
         result = self.run_attempt()
         self.assertEqual(result["status"], "busy")
-        self.assertTrue(result["reason"].startswith("hosting_compose_publish_busy"), result["reason"])
+        self.assertTrue(result["reason"].startswith("server_lock_busy"), result["reason"])
         state = self.store.read("dev")["state"]
         self.assertIsNone(state["failed_heads"])
         self.assertIsNone(state["applied"])
@@ -811,6 +811,21 @@ class AttemptTests(FollowCase):
         state = self.store.read("dev")["state"]
         self.assertIsNone(state["failed_heads"])
         self.assertTrue(state["retry"], "the owner's run-now is still owed")
+
+    def test_a_registration_lock_timeout_from_stack_up_is_a_skip_not_a_failure(self):
+        # Feedback 5fe22743: a remote_registration_busy refusal parked the heads.
+        from sandbox.core._remote import RemoteRegistrationBusy
+
+        def busy_registration(namespace):
+            self.calls.append(namespace)
+            if namespace.plan:
+                return {"slug": "dev", "hostnames": ["dev.xspeedcdn.online"]}
+            raise RemoteRegistrationBusy(None)
+        self.stack_up = busy_registration
+        result = self.run_attempt()
+        self.assertEqual(result["status"], "busy")
+        self.assertTrue(result["reason"].startswith("remote_registration_busy"), result["reason"])
+        self.assertIsNone(self.store.read("dev")["state"]["failed_heads"])
 
     def test_a_nested_apply_that_fails_while_the_target_is_busy_is_a_skip(self):
         self.lifecycles = ["failed"]

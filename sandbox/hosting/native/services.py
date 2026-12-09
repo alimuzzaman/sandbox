@@ -202,8 +202,11 @@ def site_php_paths(service) -> tuple[str, ...]:
     The host's ``php`` may lack mysqli, and ``wp`` is a phar run by whichever
     ``php`` PATH finds first.
     """
-    from sandbox.runtimes.rexenv.client import php_paths
-    return php_paths(service.php_version)
+    from sandbox.runtimes.rexenv.client import RexError, php_paths
+    try:
+        return php_paths(service.php_version)
+    except RexError as exc:
+        raise NativeHostingError(exc.code, str(exc)) from exc
 
 
 def _failure(result: dict, code: str, message: str) -> dict:

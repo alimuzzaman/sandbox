@@ -45,12 +45,22 @@ class RemoveInstanceTree(unittest.TestCase):
     def test_files_the_user_cannot_unlink_go_through_non_interactive_sudo(self):
         removed, calls = self.remove(sudo_removes=True)
         self.assertTrue(removed)
-        self.assertEqual(calls, [["sudo", "-n", "timeout", "-k", "1", "120", "rm", "-rf", "--", str(self.path)]])
+        self.assertEqual(calls, [["sudo", "-n", "timeout", "-k", "1", "120", "rm", "-rf",
+                                  "--one-file-system", "--", str(self.path)]])
 
     def test_a_tree_left_behind_is_reported(self):
         removed, _calls = self.remove(sudo_removes=False)
         self.assertFalse(removed)
         self.assertTrue(self.path.exists())
+
+    def test_a_symlinked_parent_still_gets_the_sudo_retry(self):
+        home = self.root / "home-link"
+        home.symlink_to(self.root)
+        real = self.path
+        self.path = home / "wp-x"
+        removed, calls = self.remove(sudo_removes=True)
+        self.assertTrue(removed)
+        self.assertEqual(calls[0][-1], str(real))
 
     def test_no_sudo_off_linux_or_for_a_symlink(self):
         removed, calls = self.remove(platform="darwin")

@@ -1323,9 +1323,10 @@ def _cmd_instance(cfg, args) -> None:
 
     if leftover:
         die(f"instance '{name}' is deleted, but Sandbox could not remove "
-            f"{', '.join(leftover)}. Remove it as its owner, for example "
-            f"`sudo rm -rf -- {leftover[0]}`.")
+            f"{', '.join(leftover)}. Remove them as their owner, for example "
+            f"`sudo rm -rf -- {' '.join(leftover)}`.")
     ok(f"Instance '{name}' deleted.")
+
 
 def _remove_instance_tree(path: Path) -> bool:
     """Remove an instance's own directory; True when it is gone.
@@ -1341,13 +1342,15 @@ def _remove_instance_tree(path: Path) -> bool:
         pass
     if not os.path.lexists(path):
         return True
+    # The folder itself must not be a symlink; a symlinked $SANDBOX_HOME is fine.
+    resolved = os.path.join(os.path.realpath(path.parent), path.name)
     if (sys.platform.startswith("linux") and shutil.which("sudo")
             and not path.is_symlink() and path.is_dir()
-            and os.path.realpath(path) == str(path)):
+            and os.path.realpath(path) == resolved):
         try:
             # timeout inside sudo: killing sudo would leave a root rm running.
             subprocess.run(["sudo", "-n", "timeout", "-k", "1", "120",
-                            "rm", "-rf", "--", str(path)],
+                            "rm", "-rf", "--one-file-system", "--", resolved],
                            capture_output=True, text=True, timeout=130,
                            check=False, start_new_session=True)
         except (OSError, subprocess.TimeoutExpired):

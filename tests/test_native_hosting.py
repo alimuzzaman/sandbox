@@ -529,6 +529,12 @@ class ServiceTests(unittest.TestCase):
                                          rex_client=self.rex, key="job-1")
         self.assertEqual(self.rex.run_paths, [(php_dir,)])
 
+    def test_a_missing_php_build_is_a_native_hosting_error(self):
+        with rexenv_php("8.2"), no_processes(), self.assertRaises(NativeHostingError) as caught:
+            services.exec_native_service(record(), "wordpress", ["wp"], rex_client=self.rex, key="k")
+        self.assertEqual(caught.exception.code, "rexenv_php_unavailable")
+        self.assertEqual(self.rex.runs, [])
+
     def test_destroy_removes_owned_parts_and_preserves_upstream(self):
         removed_routes, removed_dirs = [], []
         with no_processes():

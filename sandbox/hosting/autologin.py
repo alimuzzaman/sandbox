@@ -528,8 +528,12 @@ def native_install(service, *, rex_client, key: str, registration: dict | None =
         steps.append(("register", register_script(
             target, registration["token_hash"], registration["user"],
             registration["issued_at"], registration["expires_at"])))
+    from sandbox.hosting.native.models import NativeHostingError
     from sandbox.hosting.native.services import site_php_paths
-    paths = site_php_paths(service)
+    try:
+        paths = site_php_paths(service)
+    except NativeHostingError as exc:
+        raise AutologinError(exc.code, str(exc)) from exc
     done = []
     for step, program in steps:
         result = rex_client.run(f"{key}-autologin-{step}",

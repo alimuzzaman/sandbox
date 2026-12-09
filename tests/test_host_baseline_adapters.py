@@ -33,7 +33,7 @@ class LegacyWriterRefusalTests(unittest.TestCase):
                 callback.assert_not_called()
 
 
-@unittest.skip('owner-local CLI/MCP wiring is deferred; see docs/plans/miu-baselines-and-owner-runtime.md')
+@unittest.skip('owner-local CLI/MCP wiring is not built')
 class BaselineAdapterTests(unittest.TestCase):
     def setUp(self):
         from dependencies import ToolDependencies
@@ -138,7 +138,7 @@ class BaselineAdapterTests(unittest.TestCase):
             request_id='original-request', here=True, remote=None)
 
 
-@unittest.skip('owner-local CLI/MCP wiring is deferred; see docs/plans/miu-baselines-and-owner-runtime.md')
+@unittest.skip('owner-local CLI/MCP wiring is not built')
 class DestroyEvidenceTests(unittest.TestCase):
     def test_unproven_destruction_keeps_copy_ports_and_source(self):
         from sandbox.commands import host_stack

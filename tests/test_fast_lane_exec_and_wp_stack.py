@@ -95,7 +95,7 @@ class FastLaneTests(unittest.TestCase):
             execution_policy_provenance=provenance))[0]
 
     def test_short_follow_control_command_takes_a_reserved_slot(self):
-        # A follow status queued behind follow builds (position 4) on xspeed-dev.
+        # A follow status queued behind follow builds (position 4) on a busy server.
         _, waiting = self.saturate_with_older_waiter()
         for action in ("status", "pause", "resume", "run-now", "key"):
             with self.subTest(action):

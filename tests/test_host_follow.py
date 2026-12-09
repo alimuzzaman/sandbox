@@ -819,7 +819,7 @@ class AttemptTests(FollowCase):
         def busy_registration(namespace):
             self.calls.append(namespace)
             if namespace.plan:
-                return {"slug": "dev", "hostnames": ["dev.xspeedcdn.online"]}
+                return {"slug": "dev", "hostnames": ["dev.example.test"]}
             raise RemoteRegistrationBusy(None)
         self.stack_up = busy_registration
         result = self.run_attempt()

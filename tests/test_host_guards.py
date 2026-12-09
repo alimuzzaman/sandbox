@@ -123,6 +123,31 @@ class BaselineGuardTests(unittest.TestCase):
                 require_host_guard_check(DEFAULT_GUARD_CHECK)
 
 
+class CopyParityTests(unittest.TestCase):
+    """models.py keeps its own copies so the worker bundle imports nothing new."""
+
+    def test_default_command_and_argument_rule_match(self):
+        from sandbox.hosting.baselines import models
+        self.assertEqual(models.GUARD_CHECK, DEFAULT_GUARD_CHECK)
+        self.assertEqual(models._GUARD_ARG.pattern, host_guards._ARG.pattern)
+
+    def test_new_target_checks_the_host_command(self):
+        from sandbox.hosting.baselines import targets
+        argv = ("/usr/local/bin/site-guard", "status")
+        with host({"hosting": {"site_baseline": {"guard_check": list(argv)}}}):
+            with self.assertRaises(BaselineError):
+                targets.target_from_apply(None, {"site_baseline": capability_doc(DEFAULT_GUARD_CHECK)},
+                                          {}, incarnation="", copy_id="", request_id="", job_id="",
+                                          source_revision="", manifest_digest="")
+
+    def test_dangling_local_file_link_refuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sandbox.local.yml"
+            path.symlink_to(Path(directory) / "gone.yml")
+            with mock.patch("sandbox.core._paths.CONFIG_LOCAL", path), self.assertRaises(HostGuardConfigError):
+                host_guards.host_forbidden_roots()
+
+
 class ManifestTests(unittest.TestCase):
     def test_settings_are_registered_and_inert(self):
         from sandbox.config.manifest import MACHINE_CONFIG_PROVIDERS, apply_machine_config

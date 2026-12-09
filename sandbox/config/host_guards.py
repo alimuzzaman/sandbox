@@ -101,6 +101,9 @@ def _host_config() -> Mapping | None:
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
+        if path.is_symlink():
+            # A link whose target is gone (an unmounted volume) is not "no file".
+            raise HostGuardConfigError(f"{path.name} is a link to a missing file") from None
         return None
     except (OSError, UnicodeDecodeError) as exc:
         raise HostGuardConfigError(f"{path.name} could not be read ({type(exc).__name__})") from None

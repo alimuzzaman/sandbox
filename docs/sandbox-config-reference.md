@@ -78,10 +78,11 @@ never silently replaced by the fallback.
 Where each one is read:
 
 - `guard_check` is compared when a manifest is validated (apply and target
-  claim). A target keeps the command it was created with, so changing the
-  setting later does not make existing site-baseline targets unreadable; only
-  new applies must match. A controller that validates a manifest locally needs
-  the same value as the server.
+  claim) and when a site-baseline target is created. A stored target keeps the
+  command it was created with, so changing the setting later does not make it
+  unreadable, but any later step that validates its manifest again refuses
+  until the manifest matches the new value. A controller that validates a
+  manifest locally needs the same value as the server.
 - `forbidden_roots` is checked wherever a native `wp_dir` is validated. On a
   joined remote that is the server. A controller that runs `host destroy`,
   `heal` or a login over SSH to a non-joined remote builds the removal command

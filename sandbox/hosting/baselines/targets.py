@@ -235,6 +235,13 @@ def target_from_apply(owner: OwnerLocal, validated: dict, runtime: dict, *,
                       incarnation: str, copy_id: str, request_id: str, job_id: str,
                       source_revision: str, manifest_digest: str) -> HostedSiteTarget:
     capability = Capability.parse(validated.get("site_baseline"))
+    # A new target may only carry this host's readiness command, whatever built
+    # ``validated``; stored targets keep theirs (HostedSiteTarget.parse).
+    from sandbox.core._hosting import HostingRefusal, require_host_guard_check
+    try:
+        require_host_guard_check(capability.guard_check)
+    except HostingRefusal as exc:
+        _fail(exc.detail)
     compose = validated["compose"]
     login = validated.get("autologin")
     if login is not None:

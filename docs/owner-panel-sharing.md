@@ -122,30 +122,29 @@ the original ids and exact bindings, including after gate state loss; it never
 cleans a same-name replacement. Link/session listing uses the existing response
 allow-list. Named-person attribution and URLs never enter audit records.
 
-WordPress admin clicks run under the same target lease and mutation lock as
-owner sharing. When a local Docker Engine Unix socket is available for the
-admitted Linux owner (`sandbox/hosting/docker_engine_read.py`, verified via
-`SO_PEERCRED`), `bind`, `require_current`, and `inspect_server_exec_target`
-read `/containers/json` and bounded non-secret container inspect fields over one
+The WordPress admin click does not use the share gate (decision 0011). After
+the panel admits the request, `sandbox.hosting.magic_login` reads the stack
+record, the `autologin` block of its rendered manifest and the running container
+of that service, and nothing else: no Git or compose-file check, no
+`sandbox-login` runtime match, no share row, lease, lifetime record or share
+window. The approved policy still applies: the manifest must set
+`share.agent_mint: true`, or the panel refuses `sign_in_not_enabled`. One
+`docker exec` that loads no WordPress code writes the current
+`sandbox-host-autologin.php` when it is missing or different; a second, run as
+the docroot owner, registers the SHA-256 of a token the panel made, valid 120
+seconds. The link goes back in the one-shot response only. When a
+local Docker Engine Unix socket is available for the admitted Linux owner
+(`sandbox/hosting/docker_engine_read.py`, verified via `SO_PEERCRED`), share
+`bind`, `require_current`, and `inspect_server_exec_target` read
+`/containers/json` and bounded non-secret container inspect fields over one
 keep-alive `AF_UNIX` HTTP connection instead of spawning repeated `docker` CLI
-processes. Multi-file Compose Git blob checks run concurrently for local server
-target reads, and warm `Store` opens skip no-op `synchronous=FULL` commits.
+processes.
 
-For fast warm clicks without sacrificing one-time use or container binding,
-`wordpress_admin` lazily provisions a 24-hour per-copy HMAC-SHA256 v2 key into
-the bound WordPress container (`wp_admin_key`, writing
-`sandbox-host-autologin.php` and `.sandbox-autologin-keys/<kid>.php` directly
-without booting WordPress or MySQL) and caches that key in owner-private
-`0700`/`0600` JSON under `runtime/share-links/owner-panel/wp-keys/<binding_id>.json`
-(bound to `project`, `environment`, `copy_id`, `wordpress_id`, `user`,
-`container_path`, and `plugin_sha256`; never written to `operations.sqlite` or
-`audit.jsonl`). Subsequent clicks for the unchanged running container prove
-currentness via `parent.require_current()` under lock and mint an 87-character v2
-signed token in Python with zero `docker exec`; any container restart or plugin
-update rotates cleanly to a new random 24-hex `kid`. WordPress verifies the v2
-MAC and claims the 16-byte nonce once atomically via `INSERT IGNORE` on
-`{$wpdb->base_prefix}options`, while `src/web/src/api.ts` accepts both
-43-character pool tokens and 87-character signed v2 tokens.
+The plugin still verifies 87-character v2 signed tokens (HMAC key files under
+`.sandbox-autologin-keys/`, nonce claimed once via `INSERT IGNORE`), so links an
+earlier panel minted stay valid until they expire; nothing mints them now.
+`src/web/src/api.ts` accepts both 43-character pool tokens and 87-character
+v2 tokens.
 
 For zero-PHP `GET <request_path>?sandbox_autologin=1` opener rendering, Caddy
 and Nginx host templates emit a static CSP-hashed HTML opener directly behind
@@ -195,14 +194,12 @@ expiry format and do not acquire a stack parent.
 
 The WordPress sign-in client accepts at most 8 KiB of response data and cancels
 the reader on overflow before accumulating the oversized chunk. HTTP 409 and
-successful HTTP replies containing `ok:false` expose only fixed local guidance
-for known manifest, target, declaration, private-route, remote and upgrade refusal
-codes. `sign_in_upgrade_required` is the owner path's `owner_share_upgrade_required`: the
-running sandbox-login was started by an older login runtime than the installed
-server's (after an update that changes it), and the stack needs a reapply.
-`remote service migrate NAME --plan` lists those stacks before the update
-(`login_reapply.needs_reapply`, docs/remote-service-cli.md).
-Unknown or malformed replies use generic guidance; server text and error URLs
+successful HTTP replies containing `ok:false` show fixed local guidance for the
+refusal code followed by the code itself, for example
+`sign_in_wordpress_not_running`; an unknown code still shows its code. The
+panel journal (`journalctl --user -u sandbox-web`) holds the detail, and the
+audit row records the code.
+Malformed replies use generic guidance; server text and error URLs
 are never reflected. Success requires an unexpired integer timestamp, the one-time
 flag, a bounded user, and an HTTPS URL without credentials, whitespace or
 backslashes, with the exact autologin query and 43- or 87-character token fragment.

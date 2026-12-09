@@ -154,45 +154,9 @@ class GateRecheckTests(unittest.TestCase):
         grant = self.bind()
         grant.require_current()
 
-    def test_wordpress_admin_click_takes_one_full_snapshot(self):
-        store = SimpleNamespace(root=self.owner.home, rows=lambda *_: [], save=lambda row: None)
-
-        with patch.object(share, "Store", return_value=contextlib.nullcontext(store)), \
-                patch.object(share, "_held", return_value=contextlib.nullcontext()), \
-                patch.object(share, "_audit"), \
-                patch.object(share.login, "is_private", return_value=False), \
-                patch.object(share.login, "enabled_until_epoch", return_value=4_000_000_000), \
-                patch("sandbox.core._hosting.autologin_url", return_value="redacted"):
-            result = share.wordpress_admin(self.request)
-        self.assertTrue(result["ok"])
-        self.assertEqual(self.full, 1)
-        self.assertEqual(self.docker.effects, [["docker", "exec", "-i", WP_ID, "php"]])
-        # The admin effect runs only in WordPress; the gate config query is skipped.
-        self.assertEqual(self.docker.queries, 0)
-        # The binding at bind, then the one re-check right before the effect.
-        self.assertEqual(self.docker.inspects, 2)
-
     def test_share_bind_queries_the_running_gate_once(self):
         self.bind()
         self.assertEqual(self.docker.queries, 1)
-
-    def test_a_wordpress_only_grant_cannot_run_gate_verbs(self):
-        store = SimpleNamespace(save=lambda value: None)
-        # Each verb under an action its own validation admits, so only the fence refuses.
-        for verb, action in (("mint", "create"), ("list", "list"), ("revoke", "revoke")):
-            with self.subTest(verb=verb):
-                fenced = gate.bind(self.admitted(action), gate_verbs=False)
-                before = len(self.docker.effects)
-                with self.assertRaises(ShareRefusal):
-                    gate._execute(fenced, verb, {}, store, payload={}, grant_id="l-" + "0" * 32)
-                self.assertEqual(len(self.docker.effects), before)
-                # Control: a full grant passes the same validation and reaches the
-                # gate (the fake reply is empty, so the effect itself is unknown).
-                full = gate.bind(self.admitted(action))
-                with self.assertRaises(ShareRefusal):
-                    gate._execute(full, verb, {}, store, payload={"link": {}}, grant_id="l-" + "0" * 32)
-                self.assertEqual(self.docker.effects[-1][:2], ["docker", "exec"])
-                self.assertEqual(len(self.docker.effects), before + 1)
 
     def test_a_container_swapped_after_bind_refuses_before_the_effect(self):
         grant = self.bind()
@@ -200,8 +164,7 @@ class GateRecheckTests(unittest.TestCase):
         row = {}
         store = SimpleNamespace(save=lambda value: None)
         with self.assertRaises(ShareRefusal):
-            gate._execute(grant, "wp_admin", row, store, grant_id="l-" + "0" * 32,
-                          wordpress={"token_hash": "0" * 64, "issued_at": 1, "expires_at": 2})
+            gate._execute(grant, "wp_remove", row, store, grant_id="l-" + "0" * 32)
         self.assertEqual(self.docker.effects, [])
         self.assertEqual(row, {})
 
@@ -285,43 +248,6 @@ class GateRecheckTests(unittest.TestCase):
         with self.assertRaises(ShareRefusal) as raised:
             self.bind()
         self.assertEqual(raised.exception.code, "owner_share_upgrade_required")
-        with self.assertRaises(ShareRefusal) as raised_wp:
-            gate.bind(self.request, gate_verbs=False)
-        self.assertEqual(raised_wp.exception.code, "owner_share_upgrade_required")
-
-    def test_wp_sign_in_bind_tolerates_older_runtime_source_while_share_still_refuses(self):
-        self.docker.containers[GATE_ID[:12]][5] = ["python3", "-c", gate.login._LOADER, "b2xkLXJ1bnRpbWU="]
-        # Owner-panel sharing (gate_verbs=True) still requires the matching login runtime.
-        with self.assertRaises(ShareRefusal) as raised:
-            self.bind()
-        self.assertEqual(raised.exception.code, "owner_share_upgrade_required")
-        # WordPress admin sign-in (gate_verbs=False) runs only in the WordPress container.
-        grant = gate.bind(self.request, gate_verbs=False)
-        self.assertFalse(grant.gate_verbs)
-        self.assertEqual(grant.wordpress_id, WP_ID)
-
-    def test_wp_admin_effect_skips_redundant_plugin_rewrite_and_uses_shortinit(self):
-        grant = gate.bind(self.request, gate_verbs=False)
-        store = SimpleNamespace(save=lambda row: None)
-        seen = []
-
-        def capture_popen(argv, **_):
-            seen.append(argv)
-            child = SimpleNamespace(pid=4242, returncode=0)
-            child.communicate = lambda data=b"", timeout=None: (b"", b"")
-            child.poll = lambda: child.returncode
-            return child
-
-        with patch.object(gate.subprocess, "Popen", side_effect=capture_popen):
-            reply = gate._execute(
-                grant, "wp_admin", {"id": "a-1", "phase": "prepared"}, store,
-                grant_id="l-" + "0" * 32,
-                wordpress={"token_hash": "0" * 64, "issued_at": 1, "expires_at": 2},
-            )
-        self.assertEqual(reply, {"ok": True})
-        program = seen[0][6]
-        self.assertIn("file_get_contents($t)!==$bytes", program)
-        self.assertIn("define('SHORTINIT', true)", program)
 
 
 
@@ -534,13 +460,22 @@ class WordpressAdminSettlementTests(SettleTests):
         return owner_share_store.Store, lease
 
     def _sign_in(self):
-        with patch.object(share.login, "is_private", return_value=False), \
-                patch.object(share.login, "enabled_until_epoch", return_value=4_000_000_000), \
-                patch("sandbox.core._hosting.autologin_url", return_value="redacted"):
-            return share.wordpress_admin(self.request)
+        """What a share create runs first: settle pending non-grant rows or refuse.
 
-    def test_wordpress_admin_settles_same_binding_pending_row_and_releases_lease(self):
-        parent = gate.bind(self.request, gate_verbs=False)
+        WordPress sign-in no longer comes here (decision 0011), but rows of
+        kind wordpress-admin it left behind still have to settle.
+        """
+        from sandbox.hosting import owner_share_store
+        parent = gate.bind(self.request)
+        with owner_share_store.Store(self.owner.sandbox_home) as store:
+            for row in store.rows(self.request.remote, self.request.stack):
+                if (row["phase"] in ("prepared", "minting", "revoking", "cleanup_pending")
+                        and not share._settle_pending_non_grant(store, self.request, parent, row)):
+                    raise gate._refuse("owner_share_effect_unknown")
+        return {"ok": True}
+
+    def test_a_legacy_wordpress_admin_row_settles_same_binding_pending_row_and_releases_lease(self):
+        parent = gate.bind(self.request)
         row_id = "a-" + "a" * 32
         row = self._admin_row(
             row_id, parent, expires_at=int(self.clock[0]) + 600,
@@ -556,8 +491,8 @@ class WordpressAdminSettlementTests(SettleTests):
             rows = {item["id"]: item for item in store.rows(self.request.remote, self.request.stack)}
         self.assertEqual(rows[row_id]["phase"], "admin-unreported")
 
-    def test_wordpress_admin_settles_expired_row_after_stack_reapply(self):
-        parent = gate.bind(self.request, gate_verbs=False)
+    def test_a_legacy_wordpress_admin_row_settles_expired_row_after_stack_reapply(self):
+        parent = gate.bind(self.request)
         row_id = "a-" + "b" * 32
         row = self._admin_row(
             row_id, parent, expires_at=int(self.clock[0]) - 10,
@@ -576,8 +511,8 @@ class WordpressAdminSettlementTests(SettleTests):
             ids = {item["id"] for item in store.rows(self.request.remote, self.request.stack)}
         self.assertNotIn(row_id, ids)
 
-    def test_wordpress_admin_still_refuses_live_undrained_unexpired_or_grant_rows(self):
-        parent = gate.bind(self.request, gate_verbs=False)
+    def test_a_legacy_wordpress_admin_row_still_refuses_live_undrained_unexpired_or_grant_rows(self):
+        parent = gate.bind(self.request)
         cases = (
             ("live_process", lambda r: None, False, False),
             ("undrained", lambda r: r["operation"].update({"exited_at": self.clock[0] - 5}), True, False),
@@ -587,7 +522,7 @@ class WordpressAdminSettlementTests(SettleTests):
         for name, mutate, absent, reapply in cases:
             with self.subTest(case=name):
                 self.setUp()
-                parent = gate.bind(self.request, gate_verbs=False)
+                parent = gate.bind(self.request)
                 row = self._admin_row("a-" + "d" * 32, parent, expires_at=int(self.clock[0]) + 600)
                 mutate(row)
                 self._seed_store_and_lease(row)
@@ -650,116 +585,6 @@ class StorePruneCommitTests(unittest.TestCase):
                 with owner_share_store.Store(home) as store:
                     self.assertEqual(store.rows("fixture", "demo"), [])
                 self.assertEqual(len(commits), 1)
-
-
-class LazySignedKeyTests(GateRecheckTests):
-    def setUp(self):
-        super().setUp()
-        resolved = str(gate.Path(self.owner.sandbox_home).resolve())
-        self.owner = SimpleNamespace(sandbox_home=resolved, home=resolved, uid=gate.os.geteuid())
-        self.current_owner = self.owner
-        self.summary["owner_share"]["validated"]["routes"] = [
-            {"hostname": "wp.example.test", "mode": "serve", "primary": True},
-        ]
-
-    def test_wordpress_admin_lazy_key_install_and_zero_exec_warm_cache_hit(self):
-        import struct
-        from sandbox.hosting import autologin
-
-        written_payloads = []
-        original_popen = self.docker.popen
-
-        def capture_popen(argv, **kwargs):
-            child = original_popen(argv, **kwargs)
-            orig_comm = child.communicate
-            def capture_comm(data=b"", timeout=None):
-                written_payloads.append(data)
-                return orig_comm(data=data, timeout=timeout)
-            child.communicate = capture_comm
-            return child
-
-        self.docker.popen = capture_popen
-        with patch.object(gate.subprocess, "Popen", side_effect=capture_popen), \
-                patch.object(share.login, "is_private", return_value=False), \
-                patch.object(share.login, "enabled_until_epoch", return_value=4_000_000_000):
-            # Click 1 (cold): installs plugin + per-copy key once via wp_admin_key.
-            res1 = share.wordpress_admin(self.request)
-            self.assertTrue(res1["ok"])
-            token1 = res1["url"].split("#", 1)[1]
-            self.assertEqual(len(token1), 87)
-            self.assertEqual(len(self.docker.effects), 1)
-            self.assertEqual(self.docker.effects[0], ["docker", "exec", "-i", WP_ID, "php"])
-            raw1 = written_payloads[0]
-            self.assertEqual(raw1[:1], b"\x01")
-            plen = struct.unpack(">I", raw1[1:5])[0]
-            self.assertEqual(raw1[5:5 + plen], autologin.render_plugin().encode())
-            self.assertIn(b"return array('kid' =>", raw1[5 + plen:])
-
-            # Click 2 (warm): zero docker exec, still re-checks currentness under _held.
-            inspects_before = self.docker.inspects
-            res2 = share.wordpress_admin(self.request)
-            self.assertTrue(res2["ok"])
-            token2 = res2["url"].split("#", 1)[1]
-            self.assertEqual(len(token2), 87)
-            self.assertNotEqual(token1, token2)
-            self.assertEqual(len(self.docker.effects), 1)
-            self.assertEqual(self.docker.inspects - inspects_before, 2)
-
-            # Container replacement invalidates the bound cache and installs a rotated key.
-            new_wp = WP_ID[:12] + "9" * 52
-            self.docker.containers[WP_ID[:12]][0] = new_wp
-            res3 = share.wordpress_admin(self.request)
-            self.assertTrue(res3["ok"])
-            self.assertEqual(len(self.docker.effects), 2)
-            self.assertEqual(self.docker.effects[1], ["docker", "exec", "-i", new_wp, "php"])
-
-            # A symlinked key file is refused on load and forces a clean rotation.
-            key_dir = share._wp_key_dir(self.owner.sandbox_home)
-            key_files = list(key_dir.glob("*.json"))
-            self.assertTrue(key_files)
-            target_file = key_files[0]
-            decoy = key_dir / "decoy.txt"
-            decoy.write_text("{}")
-            target_file.unlink()
-            target_file.symlink_to(decoy)
-            res4 = share.wordpress_admin(self.request)
-            self.assertTrue(res4["ok"])
-            self.assertEqual(len(self.docker.effects), 3)
-
-    def test_cache_miss_does_not_create_empty_key_file_and_prune_ignores_nondict_json(self):
-        import hashlib
-        import time as _time
-        from sandbox.hosting import autologin
-
-        key_dir = share._wp_key_dir(self.owner.sandbox_home)
-        binding_id = "0" * 24
-        plugin_sha = hashlib.sha256(autologin.render_plugin().encode()).hexdigest()
-
-        # Cache miss on non-existent wp-keys dir/file must leave nothing behind.
-        loaded = share._load_wp_key(
-            self.owner.sandbox_home, binding_id=binding_id,
-            project=PROJECT, environment=ENV, copy_id="0123abcd",
-            wordpress_id=WP_ID, user="admin",
-            container_path="/var/www/html/wp-content/mu-plugins/x.php",
-            plugin_sha256=plugin_sha, now=int(_time.time()),
-        )
-        self.assertIsNone(loaded)
-        self.assertFalse((key_dir / f"{binding_id}.json").exists())
-
-        # A non-dict JSON file in wp-keys must not crash pruning inside _save_wp_key.
-        key_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        junk = key_dir / "junk.json"
-        junk.write_text("[]", encoding="utf-8")
-        share._save_wp_key(
-            self.owner.sandbox_home, binding_id=binding_id,
-            kid="a" * 24, key_hex="f" * 64, expires_at=int(_time.time()) + 3600,
-            project=PROJECT, environment=ENV, copy_id="0123abcd",
-            wordpress_id=WP_ID, user="admin",
-            container_path="/var/www/html/wp-content/mu-plugins/x.php",
-            plugin_sha256=plugin_sha, now=int(_time.time()),
-        )
-        self.assertTrue((key_dir / f"{binding_id}.json").is_file())
-        self.assertTrue(junk.exists())
 
 
 if __name__ == "__main__":

@@ -41,17 +41,20 @@ def _sign_in_manifest(remote_name: str, slug: str, **recorded):
 
 
 def sign_in_availability(stack, stack_data, host_state, *, server_records=None) -> panel_view.SignInAvailability:
+    if stack['source'] == 'this-server':
+        # The same read the button runs (decision 0011): record and manifest only.
+        from sandbox.hosting import magic_login
+        try:
+            site = magic_login.resolve(stack['remote'], name=stack['slug'], registry=stack_data)
+        except magic_login.SignInError as exc:
+            return {'available': False, 'code': exc.code, 'message': exc.detail}
+        refusal = magic_login.panel_refusal(site)
+        if refusal is not None:
+            return {'available': False, 'code': refusal.code, 'message': refusal.detail}
+        return {'available': True, 'code': 'sign_in_available', 'message': 'Sign in to WordPress admin'}
     if stack['source'] != 'controller':
-        for summary in (server_records or {}).get('targets', []):
-            if ((summary['project'], summary['environment']) == (stack['project'], stack['environment'])
-                    and summary.get('owner_share') and summary['last_apply']['status'] == 'succeeded'):
-                facts = summary['owner_share']['validated']
-                if (facts.get('autologin') and facts['login_service']['share'].get('agent_mint') is True
-                        and not facts['login_service']['share'].get('private')):
-                    return {'available': True, 'code': 'sign_in_available',
-                            'message': 'Sign in to WordPress admin'}
         return {'available': False, 'code': 'sign_in_controller_required',
-                'message': 'This stack needs current applied owner-sharing and WordPress sign-in declarations.'}
+                'message': 'Sign in from the panel of the server that runs this stack.'}
     try:
         _sign_in_manifest(stack['remote'], stack['slug'], registry=stack_data, state=host_state)
         return {'available': True, 'code': 'sign_in_available', 'message': 'Sign in to WordPress admin'}

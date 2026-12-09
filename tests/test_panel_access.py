@@ -155,12 +155,28 @@ class RecordedSignInTests(unittest.TestCase):
         self.assertIs(mint.call_args.args[3], state)
         self.assertIs(mint.call_args.kwargs['save_state'], save)
 
+    def test_server_stack_availability_is_the_sign_in_read(self):
+        from types import SimpleNamespace
+        from sandbox.hosting import magic_login
+        stack = {'source': 'this-server', 'remote': 'r', 'slug': 'demo'}
+        for agent_mint, private, code in ((True, False, 'sign_in_available'),
+                                          (True, True, 'sign_in_private_route'),
+                                          (False, False, 'sign_in_not_enabled')):
+            site = SimpleNamespace(slug='demo', private=private, agent_mint=agent_mint)
+            with self.subTest(code=code), \
+                    patch.object(magic_login, 'resolve', return_value=site) as read:
+                status = panel_access.sign_in_availability(stack, {'stacks': {}}, {})
+            self.assertEqual((status['available'], status['code']), (code == 'sign_in_available', code))
+            read.assert_called_once_with('r', name='demo', registry={'stacks': {}})
+
     def test_availability_explains_server_missing_and_undeclared_states(self):
         from sandbox.hosting import target_resolution
         import sandbox.core._hosting as hosting
         stack = {'source': 'this-server', 'remote': 'r', 'slug': 'demo'}
         status = panel_access.sign_in_availability(stack, {}, {})
         self.assertFalse(status['available'])
+        self.assertEqual(status['code'], 'sign_in_stack_unknown')
+        status = panel_access.sign_in_availability({**stack, 'source': 'other-server'}, {}, {})
         self.assertEqual(status['code'], 'sign_in_controller_required')
         stack['source'] = 'controller'
         with patch.object(target_resolution, 'resolve', side_effect=OSError('private path')):

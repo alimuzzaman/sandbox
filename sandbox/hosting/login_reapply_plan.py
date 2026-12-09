@@ -1,7 +1,7 @@
 """Which hosted stacks' sandbox-login a runtime migrate leaves stale (read-only).
 
-The owner panel gate signs in only when the running sandbox-login container's
-command is exactly the one this checkout renders (owner_panel_gate.bind:
+The owner panel gate shares a stack only when the running sandbox-login
+container's command is exactly the one this checkout renders (owner_panel_gate.bind:
 ``owner_share_upgrade_required``). A migrate that changes
 ``login_service/runtime.py`` therefore needs every stack with that service
 reapplied. ``remote service migrate --plan`` lists them by comparing the
@@ -59,7 +59,7 @@ def plan(remote: dict, ssh_run, *, timeout: int = 60) -> dict:
     except Exception:  # noqa: BLE001 - evidence only
         return {"state": "unavailable",
                 "note": "could not read running sandbox-login containers; reapply stacks "
-                        "that use login_service if owner-panel sign-in is refused"}
+                        "that use login_service if owner-panel sharing is refused"}
     return {"state": "complete", "needs_reapply": sorted(stale), "current": sorted(current - stale),
             "note": ("after this migrate, owner-panel sharing refuses "
                      "owner_share_upgrade_required on these stacks until each is reapplied"

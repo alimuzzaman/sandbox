@@ -5,8 +5,8 @@ server, so the stack record, its rendered manifest and the hosting state live
 there. The controller first reads the installed runtime's ``job-capabilities``
 (its owner identity and whether it serves :data:`CONTRACT`), then makes one
 control call, ``sb host login-url --here --token-sha256 H``. The installed
-owner resolves the recorded stack, installs ``H`` and records the user and
-expiry under the target's writer lock, and prints one JSON line with the link
+owner resolves the recorded stack, installs ``H`` in its WordPress container
+(sandbox.hosting.magic_login), and prints one JSON line with the link
 *without* its ``#token`` fragment. The token is made on the controller and
 never leaves it: it is appended to the server's ``login_base`` only for this
 terminal. Re-sending the same hash after a timeout installs the same entry,
@@ -49,11 +49,9 @@ _SB = '"${SANDBOX_HOME:-$HOME/sandbox}/sb-src/sb" '
 UNAVAILABLE = "login_url_server_unavailable"
 JOB_REFUSED = "job_output_refused"
 UNSUPPORTED = "login_url_server_unsupported"
-NOT_DECLARED = "autologin_not_declared"
 NOT_STACK = "login_url_target_not_stack"
 REMOTE_MISMATCH = "login_url_remote_not_this_host"
 FAILED = "login_url_failed"
-AFTER_INSTALL = "login_url_failed_after_install"
 
 
 def selected(args, entry) -> bool:
@@ -238,18 +236,6 @@ def issue_from_controller(args, entry, *, ssh_run=None) -> dict:
                if key in payload}}
 
 
-def _local_runner(command: str, timeout: int) -> str:
-    try:
-        result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False,
-                                timeout=timeout, start_new_session=True, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"command timed out after {timeout} seconds") from None
-    if result.returncode:
-        from sandbox.commands.hosting import _remote_failure_message
-        raise RuntimeError(_remote_failure_message((result.stderr or "") + "\n" + (result.stdout or ""), 500))
-    return result.stdout
-
-
 def _require_this_host(remote_name: str, *, command: str = "login-url") -> None:
     """``--remote`` must name this host, the origin its controllers registered it under.
 
@@ -280,10 +266,13 @@ def _require_stack(remote_name: str, args, *, command: str = "login-url") -> dic
     return registry
 
 
-def issue_here(args, *, owner=None, runner=None) -> dict:
-    """Server side: install the controller's token hash for a stack this host records."""
-    from sandbox.hosting import target_resolution
-    from sandbox.commands import hosting as hosting_cmd
+def issue_here(args, *, owner=None, run=None) -> dict:
+    """Server side: install the controller's token hash for a stack this host records.
+
+    Sign-in reads only the stack record and its WordPress container
+    (sandbox.hosting.magic_login, decision 0011); apply evidence plays no part.
+    """
+    from sandbox.hosting import magic_login
     _check_request(args)
     token_hash = getattr(args, "token_sha256", None)
     if not isinstance(token_hash, str) or not _HASH_RE.fullmatch(token_hash):
@@ -295,31 +284,14 @@ def issue_here(args, *, owner=None, runner=None) -> dict:
         except ServerCLIUnavailable:
             raise HostingRefusal(UNAVAILABLE, "--here runs only on a remote's installed Sandbox owner") from None
     _require_this_host(args.remote)
-    registry = _require_stack(args.remote, args)
-    resolved = target_resolution.resolve(
-        args.remote, target=getattr(args, "target", None), name=getattr(args, "name", None),
-        environment=getattr(args, "environment", None), registry=registry)
-    if resolved.kind != "stack":
-        raise HostingRefusal(NOT_STACK, f"{resolved.label} is not a stack this server records")
-    validated = hosting.validate_manifest(resolved.project_dir, resolved.environment)
-    if (validated["project"], validated["environment"]) != (resolved.project, resolved.environment):
-        raise HostingRefusal("host_target_invalid", "recorded stack manifest no longer matches the selected target")
-    if not validated.get("autologin"):
-        raise HostingRefusal(NOT_DECLARED, f"{resolved.label} declares no WordPress autologin; "
-                             "a share gate link comes from `sb host share create`")
-    try:
-        result = hosting_cmd._with_host_writer_lock(
-            validated, args.remote,
-            lambda current, durable_save: hosting_cmd._issue_host_autologin(
-                validated, None, args.remote, current, getattr(args, "ttl_seconds", None),
-                save_state=durable_save, run=runner or _local_runner, home=owner.sandbox_home,
-                token_hash=token_hash))
-    except TimeoutError:
-        raise HostingRefusal("host_target_busy", "another host apply or recovery owns this target") from None
-    if "url" in result or not isinstance(result.get("login_base"), str):
-        raise RuntimeError("the issuer returned an unexpected result")
-    return {**result, "contract": CONTRACT, "target": resolved.label, "name": resolved.slug,
-            "token_sha256": token_hash, "target_identity": owner.target_identity,
+    site = magic_login.resolve(args.remote, name=getattr(args, "name", None),
+                               target=getattr(args, "target", None),
+                               environment=getattr(args, "environment", None))
+    ttl = getattr(args, "ttl_seconds", None)
+    result = magic_login.issue(site, token_hash, ttl_seconds=site.ttl_seconds if ttl is None else ttl,
+                               env=magic_login.owner_env(owner), run=run)
+    return {**result, "contract": CONTRACT, "target": f"{site.project}/{site.environment}",
+            "name": site.slug, "token_sha256": token_hash, "target_identity": owner.target_identity,
             "ownership_marker": owner.ownership_marker}
 
 
@@ -340,26 +312,13 @@ def run_here(args) -> None:
     No token exists on this side, and an unexpected error's text is never
     printed (it could carry anything); its type alone is named.
     """
-    started = []
-
-    def runner(command, timeout):
-        started.append(True)
-        return _local_runner(command, timeout)
     try:
-        payload = {"ok": True, **issue_here(args, runner=runner)}
+        payload = {"ok": True, **issue_here(args)}
     except Exception as exc:  # noqa: BLE001 - the contract is one JSON line, whatever failed
-        known = isinstance(exc, _KNOWN)
-        payload = _refusal(exc) if known else {
+        payload = _refusal(exc) if isinstance(exc, _KNOWN) else {
             "ok": False, "code": FAILED, "error": f"unexpected {type(exc).__name__} while issuing"}
-        if started:
-            payload["code"] = AFTER_INSTALL
-            payload["error"] = ("the sign-in hash may be installed, but issuing did not finish ("
-                                + (getattr(exc, "code", None) if known and isinstance(getattr(exc, "code", None), str)
-                                   else type(exc).__name__)
-                                + "); no link was shown and that entry expires unused; run the command again"
-                                # The failing command can echo the hash; keep only the reason.
-                                + (": " + re.sub(r"[0-9a-fA-F]{32,}", "<hash>", _refusal(exc)["error"])[:300]
-                                   if known and str(exc) else ""))
+        # A failing command can echo the hash; keep only the reason.
+        payload["error"] = re.sub(r"[0-9a-fA-F]{32,}", "<hash>", payload["error"])
     print(json.dumps(payload, sort_keys=True))
     if not payload["ok"]:
         raise SystemExit(1)

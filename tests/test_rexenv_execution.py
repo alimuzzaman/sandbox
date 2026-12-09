@@ -18,6 +18,18 @@ BOUND = RexEnvBinding(native_name="sb-demo.rex", canonical_url=URL, php_version=
                       site_id="42")
 
 
+_NO_REXENV = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+
+
+def setUpModule():
+    # Independent of any RexEnv installed on the machine running the tests.
+    _NO_REXENV.start()
+
+
+def tearDownModule():
+    _NO_REXENV.stop()
+
+
 class RecordingClient:
     def __init__(self, *, db_name="wp_site", returncode=0, raises=None):
         self.runs = []

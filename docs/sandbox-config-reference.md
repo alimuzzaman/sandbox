@@ -1726,20 +1726,23 @@ instance is not blocked by the project's request.
 The RexEnv backend is registered but stays `implemented_unproven` until the live suite
 (`tests/live_rexenv_acceptance.py`) passes. It keeps the site binding in the instance's
 registry record (`wordpress_runtime`, `rexenv`, including the `docroot`), serves the
-site at `http://<instance>.localhost:28088`, and links local plugin paths only: an active WordPress.org or zip plugin is refused, an inactive one
-is reported as not installed, and on-demand catalog entries are left out. A RexEnv outage
-refuses and never falls back to Docker; a create that cannot reach RexEnv at all leaves
-no record behind. RexEnv creates the site without `--path`, so it installs WordPress and
-the database into a docroot it manages (`<RexEnv data>/rexenv/Sites/<site>`, group
-`sandbox-rex`), and deletes that docroot with the site; Sandbox makes and deletes no
-docroot of its own, and never uses `runtime/wp-<instance>`. WP-CLI, `exec` and the data
-commands run on RexEnv's own PHP build for the site's version (the host's PHP may lack
-`mysqli`). A plugin path must be under the helper's allowed roots, or the run unit
-cannot see it. `compose()` refuses an instance recorded as `owned_native`, and so do
-the paths that build a Docker site directly (`sb init`, `sb plugin-check`, the CI
-fan-out). `sb status` and `sb instance delete` act on the recorded instance even after
-the project file changes or its directory is gone. `sb wp`, `snapshot`, `restore`,
-`reset`, `exec` and `status` work on a RexEnv instance; other WordPress commands refuse.
+site at `http://<instance>.localhost:28088`, and links local plugin paths only: an
+active WordPress.org or zip plugin is refused, an inactive one is reported as not
+installed, and on-demand catalog entries are left out. A RexEnv outage refuses and never
+falls back to Docker; a create that cannot reach RexEnv at all leaves no record behind.
+RexEnv creates the site without `--path`, so it installs WordPress and the database into
+a docroot it manages (`<RexEnv data>/rexenv/Sites/<site>`, group `sandbox-rex`) and
+deletes that docroot with the site. The binding records that docroot only when RexEnv
+reports it as managed; Sandbox makes and deletes no docroot of its own and never writes
+into `runtime/wp-<instance>`. A site RexEnv does not manage (one made with `--path`) is
+refused with `site_docroot_missing` and can still be deleted. WP-CLI, `exec` and the
+data commands run on RexEnv's own PHP build for the site's version (the host's PHP may
+lack `mysqli`). A plugin path must be under the helper's allowed roots, or the run unit
+cannot see it. `compose()` refuses an instance recorded as `owned_native`, and so do the
+paths that build a Docker site directly (`sb init`, `sb plugin-check`, the CI fan-out).
+`sb status` and `sb instance delete` act on the recorded instance even after the project
+file changes or its directory is gone. `sb wp`, `snapshot`, `restore`, `reset`, `exec`
+and `status` work on a RexEnv instance; other WordPress commands refuse.
 
 Mode/adapter changes are refused once an instance contains data. Export/recreate/import is a
 separate future workflow; ordinary `ensure` and `apply` never migrate between runtimes.

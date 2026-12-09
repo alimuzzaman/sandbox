@@ -54,6 +54,9 @@ class FakeClient:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        no_rexenv = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+        no_rexenv.start()
+        self.addCleanup(no_rexenv.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
@@ -64,7 +67,7 @@ class Base(unittest.TestCase):
         (self.uploads / "b.txt").write_text("b")
         self.snapshots = root / "snapshots"
         self.binding = {"native_name": NATIVE, "site_id": "site-1",
-                        "canonical_url": "http://demo.localhost:28088", "php_version": "8.3.4"}
+                        "canonical_url": "http://demo.localhost:28088", "php_version": "8.3"}
 
     def client(self, **kwargs):
         return FakeClient(self.wp_dir, **kwargs)
@@ -304,7 +307,7 @@ class TestDbQuery(Base):
             data.db_query(client, self.binding, self.wp_dir, "SELECT 1")
             data.apply_wp_constants(client, self.binding, self.wp_dir, {"WP_DEBUG": True})
             data.snapshot(client, self.binding, self.wp_dir, self.snapshots, "s1")
-        php.assert_called_with("8.3.4")
+        php.assert_called_with("8.3")
         self.assertEqual({run["paths"] for run in client.runs}, {("/rex/php-8.3.36",)})
 
     def test_strings_do_not_trigger_the_write_guard(self):

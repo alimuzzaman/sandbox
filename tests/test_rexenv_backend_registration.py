@@ -347,7 +347,8 @@ if verb == "rex":
         assert "--path" not in cmd, cmd
         docroot = os.path.join(os.environ["FAKE_REX_SITES"], cmd[2])
         os.makedirs(os.path.join(docroot, "wp-content", "plugins"))
-        state["sites"].append({"id": state["next"], "name": cmd[2], "path": docroot})
+        state["sites"].append({"id": state["next"], "name": cmd[2], "path": docroot,
+                               "docrootManaged": True})
         state["next"] += 1
     elif cmd[:2] == ["site", "delete"]:
         if "--yes" not in cmd:
@@ -455,6 +456,10 @@ class RexEnvThroughTheRealCli(unittest.TestCase):
                          ("demo", "rexenv"), output)
         self.assertIn(payload["state"], {"running", "unreachable"})
 
+        result, output = self.sb("instance", "delete", "demo", "--dry-run", "--json")
+        preview = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual((preview["would_remove"]["wp_dir"],
+                          preview["would_remove"]["rexenv_site"]), (str(wp_dir), "sb-demo.rex"))
         result, output = self.sb("instance", "delete", "demo", "--yes")
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual((self.records(), self.sites()), ({}, []))

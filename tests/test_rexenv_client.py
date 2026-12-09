@@ -1,5 +1,6 @@
 """The RexEnv client talks only to the fixed helper, through sudo -n."""
 
+import json
 import subprocess
 import unittest
 from unittest import mock
@@ -26,7 +27,23 @@ class TestPhpPaths(unittest.TestCase):
             with self.assertRaises(RexError) as caught:
                 php_paths("7.4", root=root)
             self.assertEqual(caught.exception.code, "rexenv_php_unavailable")
-            self.assertEqual(php_paths("8.3", root=str(Path(root, "missing"))), ())
+            with self.assertRaises(RexError):
+                php_paths("8.3", root=str(Path(root, "missing")))
+            # No RexEnv installed here: nothing to add, the host's PATH stays.
+            with mock.patch("sandbox.runtimes.rexenv.client.HELPER_CONFIG",
+                            str(Path(root, "no-helper.json"))):
+                self.assertEqual(php_paths("8.3"), ())
+            # Installed: the builds are found under the configured home.
+            config = Path(root, "helper.json")
+            config.write_text(json.dumps({"home": root}))
+            Path(root, ".local", "share", "rexenv", "bin", "php-8.3.1").mkdir(parents=True)
+            Path(root, ".local", "share", "rexenv", "bin", "php-8.3.1", "php").write_text("")
+            with mock.patch("sandbox.runtimes.rexenv.client.HELPER_CONFIG", str(config)):
+                self.assertEqual(php_paths("8.3"),
+                                 (str(Path(root, ".local", "share", "rexenv", "bin", "php-8.3.1")),))
+                with self.assertRaises(RexError) as caught:
+                    php_paths("8.1")
+                self.assertEqual(caught.exception.code, "rexenv_php_unavailable")
 
 
 class TestRexClient(unittest.TestCase):

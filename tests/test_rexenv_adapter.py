@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from sandbox.runtimes.base import OperationRequest, OperationResult
 from sandbox.runtimes.rexenv import adapter as rexenv_adapter
@@ -51,7 +52,7 @@ class FakeRex:
             row = {"id": self.next_id, "name": argv[2]}
             if self.docroot is not None:
                 Path(self.docroot, "wp-content", "plugins").mkdir(parents=True, exist_ok=True)
-                row["path"] = self.docroot
+                row.update(path=self.docroot, docrootManaged=True)
             self.sites.append(row)
             return {"id": self.next_id}
         if argv[:2] == ("site", "delete"):
@@ -98,6 +99,10 @@ class BackendCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        # Independent of any RexEnv installed on the machine running the tests.
+        no_rexenv = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+        no_rexenv.start()
+        self.addCleanup(no_rexenv.stop)
         self.wp_dir = str(self.tmp / "instances" / "demo" / "wp")
         self.plugin_src = str(self.tmp / "src" / "my-plugin")
         Path(self.plugin_src).mkdir(parents=True)
@@ -118,7 +123,7 @@ class BackendCase(unittest.TestCase):
 
     def bound(self, site_id="42", **overrides):
         values = {"native_name": NATIVE, "canonical_url": URL, "php_version": "8.2",
-                  "site_id": site_id}
+                  "site_id": site_id, "docroot": self.wp_dir}
         values.update(overrides)
         return RexEnvBinding(**values).to_dict()
 
@@ -128,17 +133,25 @@ class BackendCase(unittest.TestCase):
 
 
 class TestBindingHelpers(unittest.TestCase):
-    def test_reconcile_records_the_docroot_rex_chose_and_refuses_a_bad_one(self):
+    def test_reconcile_records_only_a_managed_docroot_and_always_binds(self):
         pending = pending_binding("demo", php_version="8.3", canonical=URL, operation_id="op")
         docroot = "/var/lib/sandbox-rexenv/rexenv/Sites/sb-demo.rex"
-        client = FakeRex([{"id": 7, "name": NATIVE, "path": docroot}])
-        bound = reconcile_pending_binding(client, pending)
+
+        def reconcile(**row):
+            return reconcile_pending_binding(FakeRex([{"id": 7, "name": NATIVE, **row}]), pending)
+        bound = reconcile(path=docroot, docrootManaged=True)
         self.assertEqual((bound.site_id, bound.docroot), ("7", docroot))
         self.assertEqual(RexEnvBinding.from_dict(bound.to_dict()), bound)
-        for bad in ("relative/wp", "/a/../b", "/", "/a\x00b", 5):
-            with self.subTest(bad=bad), self.assertRaises(BindingError):
-                reconcile_pending_binding(FakeRex([{"id": 7, "name": NATIVE, "path": bad}]),
-                                          pending)
+        self.assertEqual(reconcile(path=docroot + "/", docrootManaged=True).docroot, docroot)
+        # A --path site, or a path Sandbox will not write into: bound, no docroot.
+        for row in ({"path": docroot, "docrootManaged": False}, {"path": docroot},
+                    {"path": "relative/wp", "docrootManaged": True},
+                    {"path": "/a/../b", "docrootManaged": True},
+                    {"path": "/", "docrootManaged": True},
+                    {"path": "/a\x00b", "docrootManaged": True},
+                    {"path": 5, "docrootManaged": True}):
+            with self.subTest(row=row):
+                self.assertEqual((reconcile(**row).site_id, reconcile(**row).docroot), ("7", None))
 
     def test_native_names_are_strict(self):
         self.assertEqual(native_name("demo-1"), "sb-demo-1.rex")
@@ -246,7 +259,7 @@ class TestCreate(BackendCase):
     def test_crash_after_create_is_reconciled_without_a_second_create(self):
         pending = pending_binding("demo", php_version="8.2", canonical=URL,
                                   operation_id="opX").to_dict()
-        client = FakeRex([{"id": 77, "name": NATIVE, "path": self.wp_dir}])
+        client = FakeRex([{"id": 77, "name": NATIVE, "path": self.wp_dir, "docrootManaged": True}])
         store = MemoryStore(pending)
         result = self.backend(client, store).invoke(self.request("ensure"))
         self.assertTrue(result.ok, result.data)
@@ -275,7 +288,7 @@ class TestCreate(BackendCase):
     def test_interrupted_provisioning_resumes_on_ensure(self):
         # Bound before its docroot was recorded: ensure reads it from the list.
         store = MemoryStore(self.bound("42", pending_operation_id="op9"))
-        client = FakeRex([{"id": 42, "name": NATIVE, "path": self.wp_dir}])
+        client = FakeRex([{"id": 42, "name": NATIVE, "path": self.wp_dir, "docrootManaged": True}])
         result = self.backend(client, store).invoke(self.request("ensure"))
         self.assertTrue(result.ok, result.data)
         self.assertEqual(store.value["docroot"], self.wp_dir)
@@ -327,6 +340,21 @@ class TestCreate(BackendCase):
         # Bound but unfinished: a later ensure reconciles it.
         self.assertEqual((store.value["site_id"], store.value["docroot"]), ("42", None))
 
+    def test_a_site_rex_does_not_manage_is_refused_and_can_still_be_deleted(self):
+        # A stale --path site with this name: bound, but never written into.
+        stale = str(self.tmp / "sandbox-runtime" / "wp-demo")
+        client = FakeRex([{"id": 9, "name": NATIVE, "path": stale, "docrootManaged": False}])
+        store = MemoryStore()
+        result = self.backend(client, store).invoke(self.request("ensure"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.data["reason"]["code"], "site_docroot_missing")
+        self.assertEqual((store.value["site_id"], store.value["docroot"]), ("9", None))
+        self.assertEqual((client.runs, Path(stale).exists()), ([], False))
+        deleted = self.backend(client, store).invoke(self.request("destroy"))
+        self.assertTrue(deleted.ok, deleted.data)
+        self.assertEqual((deleted.data["removed_wp_dir"], store.value, client.sites),
+                         (None, None, []))
+
 
 class TestStartStop(BackendCase):
     def test_start_and_stop_name_only_this_site(self):
@@ -367,7 +395,7 @@ class TestDelete(BackendCase):
 
     def test_delete_checks_site_id_relists_and_rex_removes_its_docroot(self):
         self.make_wp_dir()
-        client = FakeRex([{"id": 42, "name": NATIVE, "path": self.wp_dir},
+        client = FakeRex([{"id": 42, "name": NATIVE, "path": self.wp_dir, "docrootManaged": True},
                           {"id": 5, "name": "sb-other.rex"}])
         store = MemoryStore(self.bound(docroot=self.wp_dir))
         result = self.backend(client, store).invoke(self.request("destroy"))
@@ -436,6 +464,35 @@ class TestDelete(BackendCase):
         self.assertEqual(client.calls, [])
         self.assertTrue(Path(self.wp_dir).exists())
 
+
+
+class TestSettledWithoutDocroot(BackendCase):
+    """A binding settled before docroots were recorded."""
+
+    def store(self):
+        return MemoryStore(self.bound(docroot=None))
+
+    def test_apply_adopts_the_listed_docroot_before_writing(self):
+        docroot = str(self.tmp / "rex" / "Sites" / NATIVE)
+        Path(docroot, "wp-content", "plugins").mkdir(parents=True)
+        client = FakeRex([{"id": 42, "name": NATIVE, "path": docroot, "docrootManaged": True}])
+        store = self.store()
+        result = self.backend(client, store).invoke(self.request("apply"))
+        self.assertTrue(result.ok, result.data)
+        self.assertEqual(store.value["docroot"], docroot)
+        self.assertTrue(Path(docroot, "wp-content", "plugins", "my-plugin").is_symlink())
+        self.assertFalse(Path(self.wp_dir).exists())
+
+    def test_without_a_managed_docroot_apply_refuses_but_status_and_delete_work(self):
+        client = FakeRex([{"id": 42, "name": NATIVE}])
+        store = self.store()
+        result = self.backend(client, store).invoke(self.request("apply"))
+        self.assertEqual((result.ok, result.data["reason"]["code"]),
+                         (False, "site_docroot_missing"))
+        self.assertFalse(Path(self.wp_dir).exists())
+        self.assertTrue(self.backend(client, store).invoke(self.request("status")).ok)
+        self.assertTrue(self.backend(client, store).invoke(self.request("destroy")).ok)
+        self.assertIsNone(store.value)
 
 
 class TestApply(BackendCase):

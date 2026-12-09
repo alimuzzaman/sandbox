@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from sandbox.runtimes.rexenv import data, migration
 from sandbox.runtimes.rexenv.client import RunResult
@@ -12,6 +13,18 @@ from sandbox.runtimes.rexenv.migration import MigrationError
 NATIVE = "sb-demo-rex.rex"
 NEW_URL = "http://demo-rex.localhost:28088"
 OLD_URL = "https://demo.tst"
+
+
+_NO_REXENV = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+
+
+def setUpModule():
+    # Independent of any RexEnv installed on the machine running the tests.
+    _NO_REXENV.start()
+
+
+def tearDownModule():
+    _NO_REXENV.stop()
 
 
 class FakeClient:

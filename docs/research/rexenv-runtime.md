@@ -355,7 +355,9 @@ to one check per entry point.
   `sb instance delete` route RexEnv instances to the backend.
 - **Managed docroot** (`feat/rexenv-managed-docroot`): the first live runs showed
   `--path` creates no WordPress site, so sites are created without it; the binding
-  records RexEnv's docroot and WP-CLI runs on RexEnv's PHP.
+  records RexEnv's docroot (only a managed one) and WP-CLI runs on RexEnv's PHP. A
+  stored binding with `docroot` is refused as `invalid_binding` by a controller from
+  before this change, which is acceptable while the backend is `implemented_unproven`.
 - **Slice 6 has not passed on a Linux host yet.** `tests/live_rexenv_acceptance.py` runs
   on xspeed-dev after a runtime migrate that includes the registration. Until it
   passes, the adapter is not qualified on Linux and is not marked adoptable.

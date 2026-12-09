@@ -168,7 +168,10 @@ def rexenv_read_logs(instance: str, *, source: str = "nginx", lines: int = 200,
                      log_root: Path | None = None,
                      wp_dir_path: Path | None = None) -> dict[str, Any]:
     raw_binding = dict(binding) if isinstance(binding, Mapping) else rexenv_binding_for_instance(instance)
-    target_wp = wp_dir_path if wp_dir_path is not None else _wp_dir_for_instance(instance)
+    target_wp = wp_dir_path
+    if target_wp is None and source == "wp-debug":
+        # Only this source reads the docroot; the instance-wide logs need none.
+        target_wp = _wp_dir_for_instance(instance)
     return rex_data.read_logs(
         raw_binding,
         log_root=log_root,

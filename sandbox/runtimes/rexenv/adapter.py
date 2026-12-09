@@ -27,7 +27,7 @@ import uuid
 from ..base import OperationRequest, OperationResult
 from . import execution
 from .binding import (BindingError, RexEnvBinding, is_native_name, list_sites,
-                      matching_sites, native_name, pending_binding,
+                      managed_docroot, matching_sites, native_name, pending_binding,
                       reconcile_pending_binding, site_with_id, url_host)
 from .client import RexError
 
@@ -416,8 +416,7 @@ class RexEnvBackend:
             if binding.docroot is not None:
                 self._save(site.instance, binding)
         if binding.docroot is None:
-            raise RexError("site_docroot_missing", f"RexEnv did not report a docroot for "
-                           f"{binding.native_name}; ensure again to reconcile")
+            raise RexError("site_docroot_missing", _docroot_missing(binding, site.instance))
         site = replace(site, wp_dir=binding.docroot)
         trace.mutated = True
         finished = self._finish_site(binding, site, key=key)
@@ -431,10 +430,30 @@ class RexEnvBackend:
         rows = matching_sites(list_sites(self.client), binding.native_name)
         if len(rows) != 1 or rows[0]["site_id"] != binding.site_id:
             return binding
-        path = rows[0]["row"].get("path")
-        if path is None:
-            return binding
-        return replace(binding, docroot=path)
+        docroot = managed_docroot(rows[0]["row"])
+        return binding if docroot is None else replace(binding, docroot=docroot)
+
+    def _in_docroot(self, site: RexEnvSite, operation: str,
+                    trace: _Trace) -> RexEnvSite:
+        """Point a bound site at its recorded docroot, adopting a missing one.
+
+        Before a site id exists the resolver's path is only a placeholder
+        that create replaces. Delete and status still work without a docroot,
+        so a site RexEnv does not manage can be removed.
+        """
+        binding = self.load_binding(site.instance)
+        if binding is None or binding.site_id is None:
+            return site
+        if binding.docroot is None:
+            adopted = self._adopt_docroot(binding)
+            if adopted.docroot is None:
+                if operation in {"destroy", "status", "ensure"}:
+                    return site
+                raise RexError("site_docroot_missing", _docroot_missing(binding, site.instance))
+            self._save(site.instance, adopted)
+            trace.mutated = True
+            binding = adopted
+        return replace(site, wp_dir=binding.docroot)
 
     def _bound(self, instance: str, *, trace: _Trace | None = None) -> RexEnvBinding:
         binding = self.load_binding(instance)
@@ -509,7 +528,8 @@ class RexEnvBackend:
         # rex deleted the docroot with the site: it created and manages it.
         trace.mutated = True
         self._save(site.instance, None)
-        return {"state": "deleted", "removed_wp_dir": not os.path.exists(site.wp_dir),
+        removed = None if binding.docroot is None else not os.path.exists(binding.docroot)
+        return {"state": "deleted", "removed_wp_dir": removed,
                 "site_id": binding.site_id}
 
     def apply(self, site: RexEnvSite, *, trace: _Trace | None = None) -> dict:
@@ -584,8 +604,8 @@ class RexEnvBackend:
         try:
             if self.resolve_site is None:
                 raise RexEnvRefusal("rexenv_unconfigured", "no RexEnv site resolver is wired")
-            site = self.resolve_site(request)
             operation = request.operation
+            site = self._in_docroot(self.resolve_site(request), operation, trace)
             if operation == "ensure":
                 data = self.ensure(site, trace=trace)
                 # The ensure contract callers parse: which instance, at which URL.
@@ -627,6 +647,12 @@ class RexEnvBackend:
                            reason={"code": exc.code, "message": str(exc)},
                            suggestion=DOCKER_ALTERNATIVE)
         return _result(request, True, data.pop("state"), mutated=trace.mutated, **data)
+
+
+def _docroot_missing(binding: RexEnvBinding, instance: str) -> str:
+    return (f"RexEnv reports no managed docroot for {binding.native_name} (a site created "
+            f"with --path, or an unexpected path); delete it with `sb instance delete "
+            f"{instance}` and ensure again")
 
 
 def _site_name(binding: RexEnvBinding) -> str:

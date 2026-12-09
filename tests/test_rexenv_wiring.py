@@ -18,6 +18,18 @@ from sandbox.runtimes.rexenv.client import RunResult
 from tests.subprocess_support import run_test_process
 
 
+_NO_REXENV = mock.patch("sandbox.runtimes.rexenv.client._installed_home", return_value=None)
+
+
+def setUpModule():
+    # Independent of any RexEnv installed on the machine running the tests.
+    _NO_REXENV.start()
+
+
+def tearDownModule():
+    _NO_REXENV.stop()
+
+
 class _FakeAdapter:
     kind = "wordpress"
     capabilities = frozenset({"ensure", "status"})

@@ -94,6 +94,23 @@ def _docroot(value: object) -> str | None:
     return value
 
 
+def managed_docroot(row: Mapping) -> str | None:
+    """The docroot of a listed site when RexEnv manages it, else None.
+
+    A ``--path`` site (``docrootManaged`` false) points at a folder RexEnv
+    neither installed into nor deletes, so it is never adopted. Never raises:
+    a malformed path must not keep a created site from being bound or deleted.
+    """
+    path = row.get("path")
+    if row.get("docrootManaged") is not True or not isinstance(path, str):
+        return None
+    trimmed = path.rstrip("/") or path
+    try:
+        return _docroot(trimmed)
+    except BindingError:
+        return None
+
+
 @dataclass(frozen=True)
 class RexEnvBinding:
     native_name: str
@@ -217,7 +234,7 @@ def reconcile_pending_binding(client, binding: RexEnvBinding, *,
     A bound binding is returned unchanged. A pending one is bound when exactly
     one site has its native name, stays pending when none does (create has not
     happened), and refuses when several do or the match has no id. The match's
-    ``path`` is recorded as the docroot, since RexEnv chose it.
+    managed docroot is recorded, since RexEnv chose it (see ``managed_docroot``).
     """
     if not binding.pending:
         return binding
@@ -231,7 +248,6 @@ def reconcile_pending_binding(client, binding: RexEnvBinding, *,
     if rows[0]["site_id"] is None:
         raise BindingError("rexenv_bad_reply", f"RexEnv site {binding.native_name} has no id")
     bound = binding.bound(rows[0]["site_id"])
-    path = rows[0]["row"].get("path")
-    if bound.docroot is None and path is not None:
-        bound = replace(bound, docroot=_docroot(path))
+    if bound.docroot is None:
+        bound = replace(bound, docroot=managed_docroot(rows[0]["row"]))
     return bound

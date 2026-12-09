@@ -17,9 +17,12 @@ import subprocess
 from typing import Callable, Mapping, Sequence
 
 DEFAULT_HELPER = "/usr/local/libexec/sandbox-rexenv-helper"
-# RexEnv's own PHP builds, one folder per version (php-8.3.36/php). The host's
-# /usr/bin/php may lack mysqli, so WP-CLI must run on one of these.
-PHP_BIN_ROOT = "/var/lib/sandbox-rexenv/.local/share/rexenv/bin"
+HELPER_CONFIG = "/etc/sandbox-rexenv/helper.json"
+DEFAULT_HOME = "/var/lib/sandbox-rexenv"
+# RexEnv's own PHP builds under the instance home, one folder per version
+# (php-8.3.36/php). The host's /usr/bin/php may lack mysqli, so WP-CLI must run
+# on one of these.
+PHP_BIN_SUBDIR = ".local/share/rexenv/bin"
 _UNIT_TOKEN = re.compile(r"[^a-z0-9-]+")
 _PHP_DIR = re.compile(r"php-(\d+)\.(\d+)\.(\d+)")
 
@@ -33,17 +36,34 @@ class RexError(RuntimeError):
         self.returncode = returncode
 
 
+def _installed_home() -> str | None:
+    """The instance home from the helper config, or None when not installed."""
+    try:
+        with open(HELPER_CONFIG, encoding="utf-8") as handle:
+            home = json.load(handle).get("home")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError):
+        return DEFAULT_HOME
+    return home if isinstance(home, str) and os.path.isabs(home) else DEFAULT_HOME
+
+
 def php_paths(version: str, *, root: str | None = None) -> tuple[str, ...]:
     """The run-unit PATH entry holding RexEnv's newest PHP ``version`` build.
 
-    Returns nothing when ``root`` does not exist (not a RexEnv host); refuses
-    when it exists but holds no build of that version.
+    Without ``root`` it is found under the installed instance's home; on a
+    machine with no RexEnv installed (developer machines, tests) there is
+    nothing to add. Refuses when RexEnv is there but has no such build.
     """
-    root = root or PHP_BIN_ROOT
+    if root is None:
+        home = _installed_home()
+        if home is None:
+            return ()
+        root = os.path.join(home, PHP_BIN_SUBDIR)
     try:
         names = os.listdir(root)
     except FileNotFoundError:
-        return ()
+        raise RexError("rexenv_php_unavailable", f"RexEnv's PHP builds are missing: {root}")
     except OSError as exc:
         raise RexError("rexenv_php_unavailable", f"cannot list {root}: "
                        f"{exc.strerror or exc}") from exc

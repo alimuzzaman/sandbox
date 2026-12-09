@@ -332,7 +332,11 @@ def cmd_recovery(_cfg, args) -> None:
             from sandbox.recovery.scheduler import build_schedule_policy, render_systemd_units
             profiles = tuple(args.profile) or tuple(profile.profile_id for profile in service.catalog.profiles)
             policy = build_schedule_policy("recovery-daily", profiles, "daily", remote=args.remote)
-            payload = result(True, "schedule", remote=args.remote, status="planned", data={"units": render_systemd_units(policy)})
+            try:
+                payload = result(True, "schedule", remote=args.remote, status="planned",
+                                 data={"units": render_systemd_units(policy)})
+            except RecoveryError as exc:
+                payload = result(False, "schedule", remote=args.remote, error=exc)
     elif args.action == "retention":
         from sandbox.recovery.errors import RecoveryError, result
         if getattr(args, "prune", False):

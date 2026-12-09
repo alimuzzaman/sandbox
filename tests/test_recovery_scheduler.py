@@ -1,17 +1,25 @@
 import unittest
+from unittest import mock
 
 from sandbox.recovery.scheduler import build_schedule_policy, render_systemd_units, run_with_lock
 from tests.fakes.recovery import RecordingLock
 
 
+LAUNCHER = "/opt/sandbox/bin/sb"
+
+
 class TestRecoveryScheduler(unittest.TestCase):
+    def setUp(self):
+        launcher = mock.patch("sandbox.services.launcher.scheduler_launcher", return_value=LAUNCHER)
+        launcher.start()
+        self.addCleanup(launcher.stop)
+
     def test_units_are_disabled_separate_and_use_lock_and_random_delay(self):
         policy = build_schedule_policy("daily", ("fixture",), "daily")
         units = render_systemd_units(policy)
         self.assertIn("ExecStart=/usr/bin/flock -n", units["service"])
-        self.assertIn("sb recovery create --scheduled --confirm --profile fixture", units["service"])
-        self.assertIn("--scheduled", units["service"])
-        self.assertIn("/usr/bin/env sb", units["service"])
+        self.assertIn(f"/usr/bin/env {LAUNCHER} recovery create --scheduled --confirm --profile fixture",
+                      units["service"])
         self.assertNotIn("ExecStart", units["timer"])
         self.assertIn("RandomizedDelaySec", units["timer"])
         self.assertEqual(units["enabled"], "false")
@@ -44,6 +52,14 @@ class TestRecoveryScheduler(unittest.TestCase):
                                        "daily", remote="scaleway-sandbox")
         service = render_systemd_units(policy)["service"]
         self.assertIn("--profile control-plane --profile lenzora-prod --remote scaleway-sandbox", service)
+
+    def test_without_a_launcher_nothing_is_rendered(self):
+        from sandbox.recovery.errors import RecoveryError
+        policy = build_schedule_policy("daily", ("fixture",), "daily")
+        with mock.patch("sandbox.services.launcher.scheduler_launcher", return_value=None), \
+                self.assertRaises(RecoveryError) as refused:
+            render_systemd_units(policy)
+        self.assertEqual(refused.exception.code, "schedule_launcher_unavailable")
 
     def test_lock_and_resource_gates_skip_without_running_action(self):
         lock = RecordingLock(); lock.acquire(); called = []

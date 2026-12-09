@@ -145,6 +145,7 @@ class TestStorageMonitorSchedule(unittest.TestCase):
 
     def test_launcher_is_the_unresolved_sb_on_path(self):
         from sandbox.resources import schedule
+        from sandbox.services import launcher
         _launcher_patch.stop()
         self.addCleanup(_launcher_patch.start)
         with tempfile.TemporaryDirectory() as root:
@@ -158,7 +159,7 @@ class TestStorageMonitorSchedule(unittest.TestCase):
             with patch.dict(os.environ, {"PATH": str(shim.parent)}):
                 self.assertEqual(schedule._launcher(), str(shim))
             with patch.dict(os.environ, {"PATH": root}):
-                own = Path(schedule.__file__).resolve().parents[2] / "sb"
+                own = Path(launcher.__file__).resolve().parents[2] / "sb"
                 self.assertEqual(schedule._launcher(), str(own))
                 plan = build_schedule_plan(POLICY, TARGET, "systemd")
                 self.assertTrue(plan["command"][0].startswith("/"))

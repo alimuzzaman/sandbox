@@ -453,6 +453,94 @@ class ApplyRecord(_Fake):
         self.assertEqual(self.record.read_text(),
                          "bar:2 pending\nbaz:latest pending\nfoo:latest pending\nlibrary/x/y:1 pending\n")
 
+    def test_local_images_claim_records_verified_delivered_ids_and_destroy_removes_them(self):
+        self.record.write_text("app/web:pr-1 pending\n")
+        model = ('{"services": {"web": {"image": "app/web:pr-1"},'
+                 '"db": {"image": "docker.io/library/mysql:8@' + ID_B + '"}}}')
+        self.tags(**{"app/web:pr-1": ID_A, "mysql:8@" + ID_B: ID_B})
+        config = self.root / "config.json"
+        config.write_text(model)
+        prefix = f"cat {shlex.quote(str(config))} && true"
+        command = hosting_cmd._built_images_record_command(
+            prefix, ["web", "db"], self.paths["runtime"],
+            mode="claim", recorded_images={"app/web:pr-1": ID_A})
+        result = subprocess.run(["sh", "-c", command], env=self.env(), capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.record.read_text(), f"app/web:pr-1 {ID_A}\nmysql:8@{ID_B} pending\n")
+
+        own = shlex.quote("^sandbox-host-site-sandbox-[^:]*:")
+        script = ("set -u; t=" + shlex.quote(f"app/web:pr-1\nmysql:8@{ID_B}") + "; "
+                  + destroy._recorded_images_shell(self.paths) + destroy._named_images_shell(own))
+        teardown = subprocess.run(["sh", "-c", script], env=self.env(), capture_output=True,
+                                  text=True, timeout=60)
+        self.assertEqual(teardown.returncode, 0, teardown.stderr)
+        found = destroy.parse_named_images(teardown.stdout.splitlines())
+        self.assertEqual(found, {"removed": ["app/web:pr-1"],
+                                 "kept": [{"ref": f"mysql:8@{ID_B}", "reason": "unverified"}]})
+        self.assertEqual(self.removed(), ["app/web:pr-1"])
+
+    def test_local_images_claim_downgrades_to_pending_on_id_mismatch_or_missing_image(self):
+        config = self.root / "config.json"
+        config.write_text('{"services": {"web": {"image": "app/web:pr-1"}}}')
+        prefix = f"cat {shlex.quote(str(config))} && true"
+        for case, live_tags, fragment in (
+            ("mismatch", {"app/web:pr-1": ID_B}, "id mismatch"),
+            ("missing", {}, "not inspectable"),
+        ):
+            with self.subTest(case=case):
+                self.record.write_text(f"app/web:pr-1 {ID_C}\n")
+                self.tags(**live_tags)
+                command = hosting_cmd._built_images_record_command(
+                    prefix, ["web"], self.paths["runtime"],
+                    mode="claim", recorded_images={"app/web:pr-1": ID_A})
+                result = subprocess.run(["sh", "-c", command], env=self.env(), capture_output=True,
+                                        text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(fragment, result.stdout)
+                self.assertEqual(self.record.read_text(), "app/web:pr-1 pending\n")
+
+    def test_local_images_claim_refuses_busy_lock_ignores_extra_refs_and_respects_other_claim(self):
+        import fcntl
+        lock = self.home / "runtime" / "hosts" / destroy.BUILT_IMAGES_LOCK
+        config = self.root / "config.json"
+        config.write_text('{"services": {"web": {"image": "app/web:pr-1"}}}')
+        prefix = f"cat {shlex.quote(str(config))} && true"
+        self.tags(**{"app/web:pr-1": ID_A, "unrelated/img:1": ID_B})
+
+        # Busy lock still refuses claim even with recorded_images.
+        with open(lock, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            command = hosting_cmd._built_images_record_command(
+                prefix, ["web"], self.paths["runtime"],
+                mode="claim", recorded_images={"app/web:pr-1": ID_A})
+            command = command.replace("time.monotonic()+60", "time.monotonic()+1")
+            refused = subprocess.run(["sh", "-c", command], env=self.env(), capture_output=True,
+                                     text=True, timeout=60)
+            self.assertIn("claim refused", refused.stdout)
+            self.assertFalse(self.record.exists())
+
+        # Extra ref outside Compose closure is never written; shared image claimed elsewhere stays kept.
+        command = hosting_cmd._built_images_record_command(
+            prefix, ["web"], self.paths["runtime"],
+            mode="claim", recorded_images={"app/web:pr-1": ID_A, "unrelated/img:1": ID_B})
+        ok = subprocess.run(["sh", "-c", command], env=self.env(), capture_output=True,
+                            text=True, timeout=60)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(self.record.read_text(), f"app/web:pr-1 {ID_A}\n")
+
+        other = self.home / "runtime" / "hosts" / "other" / "sandbox"
+        other.mkdir(parents=True)
+        (other / destroy.BUILT_IMAGES_FILE).write_text("app/web:pr-1 pending\n")
+        own = shlex.quote("^sandbox-host-site-sandbox-[^:]*:")
+        script = ("set -u; t='app/web:pr-1'; "
+                  + destroy._recorded_images_shell(self.paths) + destroy._named_images_shell(own))
+        teardown = subprocess.run(["sh", "-c", script], env=self.env(), capture_output=True,
+                                  text=True, timeout=60)
+        self.assertEqual(destroy.parse_named_images(teardown.stdout.splitlines()),
+                         {"removed": [], "kept": [{"ref": "app/web:pr-1", "reason": "claimed"}]})
+        self.assertEqual(self.removed(), [])
+
     def test_an_unavailable_model_changes_nothing_and_succeeds(self):
         self.record.write_text(f"app/web:pr-1 {ID_A}\n")
         output = self.run_record("not json", ["web"])

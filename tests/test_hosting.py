@@ -1547,6 +1547,33 @@ class TestHostingManifest(unittest.TestCase):
         self.assertIn(" claim ", commands[0])
         self.assertIn("/srv/runtime/built-images", commands[0])
 
+    @patch("sandbox.commands.hosting._remote_checked")
+    @patch("sandbox.commands.hosting._write_remote_text")
+    @patch("sandbox.commands.hosting._preflight_no_build_images")
+    @patch("sandbox.commands.hosting._record_built_images")
+    def test_build_false_local_images_forwards_delivered_ids_to_claim(
+            self, record_built, _preflight, _write, _remote):
+        with self._write(_manifest().replace(
+            "container_port: 8080", "container_port: 8080\n      build: false",
+        )) as directory:
+            validated = hosting.validate_manifest(directory)
+        runtime = _observed_runtime()
+        delivered = {"app/web:1": "sha256:" + "a" * 64}
+
+        with patch("sandbox.commands.hosting._run_locked_compose_up"):
+            hosting_cmd._run_compose(
+                {}, validated, "/srv/example", "/srv/runtime", runtime,
+                local_images_verified=True, local_images_delivered=delivered,
+            )
+            hosting_cmd._run_compose(
+                {}, validated, "/srv/example", "/srv/runtime", runtime,
+            )
+
+        self.assertEqual(record_built.call_args_list[0].kwargs["mode"], "claim")
+        self.assertEqual(record_built.call_args_list[0].kwargs["recorded_images"], delivered)
+        self.assertEqual(record_built.call_args_list[1].kwargs["mode"], "claim")
+        self.assertIsNone(record_built.call_args_list[1].kwargs["recorded_images"])
+
     @patch("sandbox.commands.hosting._write_remote_text")
     @patch("sandbox.commands.hosting._preflight_no_build_images")
     @patch("sandbox.commands.hosting._remote_checked")
@@ -3677,6 +3704,26 @@ class TestHostingManifest(unittest.TestCase):
                          [digest])
         self.assertGreaterEqual(lease.require.call_count, 3)
 
+    def test_local_image_apply_forwards_delivered_images_without_polluting_hosts_json(self):
+        manifest = _public_acme_manifest().replace(
+            "      container_port: 8080\n",
+            "      container_port: 8080\n      build: false\n")
+        fixture = _HostingOwnerFixture(self, manifest)
+        digest = "sha256:" + "a" * 64
+        local_digest = "sha256:" + "b" * 64
+        delivered = {"app:test": "sha256:" + "1" * 64}
+        lease = MagicMock()
+        fixture.patch.object(
+            hosting_cmd, "_verify_receipt_bound_local_images",
+            return_value={"remote_receipt_digest": digest,
+                          "local_receipt_digest": local_digest,
+                          "delivered_images": delivered})
+        fixture.apply(local_images_digest=digest, active_image_lease=lease)
+        self.assertEqual(fixture.compose.call_args.kwargs["local_images_delivered"], delivered)
+        saved = fixture.repository.load()["hosts"][fixture.key]["local_images"]
+        self.assertEqual(saved, {"remote_receipt_digest": digest,
+                                 "local_receipt_digest": local_digest})
+
     def test_invalid_derived_push_sha_fails_before_reset_compose_or_state(self):
         fixture = _HostingOwnerFixture(self, _manifest_with_derived_revision())
         fixture.push.return_value = "abc123"
@@ -5650,6 +5697,63 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                             receipt["commit"], receipt["source_revision"], "machine", {},
                             source_dir="/remote/source", runtime_dir="/remote/runtime",
                             runtime={"environment": "", "compose_override": ""})
+
+    def test_receipt_verifier_returns_delivered_images_excluding_pinned_refs(self):
+        from sandbox.hosting import local_images
+        from sandbox.transports import remote_local_images
+        from tests.test_hosting_local_images import SharedBundleReceiptTests
+
+        receipt = json.loads(json.dumps(SharedBundleReceiptTests.receipt()))
+        pinned_ref = "docker.io/library/redis:7@sha256:" + "e" * 64
+        pinned_digest = local_images.canonical_digest({"image": pinned_ref, "build": None})
+        receipt["services"]["cache"] = {
+            "role": "background", "image": pinned_ref,
+            "build_digest": pinned_digest, "source": "pinned", "artifact": None,
+        }
+        receipt["build_config_digest"] = local_images.canonical_digest(
+            {name: svc["build_digest"] for name, svc in receipt["services"].items()})
+        receipt = local_images.seal_receipt({k: v for k, v in receipt.items() if k != "receipt_digest"})
+
+        manifest_id = receipt["artifacts"]["image-1"]["manifest_digest"]
+        initial = self._observation()
+        initial["image_store"] = "containerd"
+        initial["images"]["app:test"]["id"] = manifest_id
+        initial["images"][pinned_ref] = {
+            "present": True, "id": "sha256:" + "d" * 64,
+            "platform": "linux/amd64", "layers_digest": "sha256:" + "f" * 64,
+            "repo_digests": ["redis@sha256:" + "e" * 64],
+        }
+        local_model = self._observation()
+        local_model["services"]["web"]["build_digest"] = receipt["services"]["web"]["build_digest"]
+        local_model["services"]["cache"] = {"present": True, "image": pinned_ref, "build_digest": pinned_digest}
+        remote_model = json.loads(json.dumps(initial))
+        remote_model["services"]["cache"] = {"present": True, "image": pinned_ref, "pull_policy": None}
+        document = local_images.remote_receipt_document(
+            receipt, {
+                "app:test": {"id": manifest_id, "artifact": "image-1"},
+                pinned_ref: {"id": "sha256:" + "d" * 64, "artifact": None},
+            }, verified_at="synthetic")
+        document.update(machine_identity="machine", registered_host_digest="host", daemon_identity="daemon")
+        initial["remote_receipt"] = {"state": "present", "document": document}
+        validated = {**self._validated(), "compose": {
+            **self._validated()["compose"], "background_services": ["cache"]}}
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(remote_local_images, "read_receipt", return_value=document))
+            stack.enter_context(patch.object(remote_local_images, "observe", return_value=initial))
+            stack.enter_context(patch.object(local_images, "observe_local_model", return_value=local_model))
+            stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
+            stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
+            stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
+            stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
+            stack.enter_context(patch.object(
+                hosting_cmd, "_remote_checked", side_effect=["daemon", json.dumps(remote_model)]))
+            verified = hosting_cmd._verify_receipt_bound_local_images(
+                validated, {}, "target", "sha256:" + "a" * 64,
+                receipt["commit"], receipt["source_revision"], "machine", {},
+                source_dir="/remote/source", runtime_dir="/remote/runtime",
+                runtime={"environment": "", "compose_override": ""})
+        self.assertEqual(verified["delivered_images"], {"app:test": manifest_id})
 
     @staticmethod
     def _push_args():

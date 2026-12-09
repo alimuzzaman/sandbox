@@ -1790,7 +1790,8 @@ def _build_context_probe_command(source_dir: str, *,
 
 
 def _built_images_record_command(prefix: str, services: list[str], runtime_dir: str, *,
-                                 mode: str = "record") -> str:
+                                 mode: str = "record",
+                                 recorded_images: dict[str, str] | None = None) -> str:
     """Write this target's ``built-images`` record on the host (decision 0009).
 
     ``mode``:
@@ -1803,8 +1804,9 @@ def _built_images_record_command(prefix: str, services: list[str], runtime_dir: 
       both ``build`` and ``image``) their ``<tag> <image id>``; a tag that does
       not resolve stays ``pending``, still a claim but never removed as ours.
     - ``claim``, for ``compose.build: false``: claim each ``image`` the services
-      use as ``pending``; this target built none of them, so its own destroy
-      never removes them.
+      use as ``pending`` unless ``recorded_images`` supplies a verified
+      delivered ``<tag>: <image id>`` mapping (from ``--local-images``) that
+      matches ``docker image inspect --format '{{.Id}}'`` under the lock.
 
     Writes take the host-wide ``.built-images.lock`` that destroy's image step
     holds, waiting up to 60s. After that ``pending`` and ``record`` write anyway
@@ -1816,15 +1818,31 @@ def _built_images_record_command(prefix: str, services: list[str], runtime_dir: 
     from sandbox.hosting.destroy import BUILT_IMAGES_FILE, BUILT_IMAGES_LOCK
     if mode not in {"pending", "record", "claim"}:
         raise ValueError(f"unknown built image record mode {mode!r}")
+    if recorded_images and mode != "claim":
+        raise ValueError("recorded_images is only supported with mode='claim'")
+    delivered_json = json.dumps(recorded_images or {}, sort_keys=True, separators=(",", ":"))
     program = "\n".join((
         "import fcntl,json,os,re,subprocess,sys,tempfile,time",
-        "mode,command,path,lock=sys.argv[1:5];wanted=sys.argv[5:]",
-        "SAFE=re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/:@-]*$');ID=re.compile(r'^(sha256:[0-9a-f]{64}|pending)$')",
+        "mode,command,path,lock,delivered_raw=sys.argv[1:6];wanted=sys.argv[6:]",
+        "SAFE=re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/:@-]*$');SHA=re.compile(r'^sha256:[0-9a-f]{64}$');ID=re.compile(r'^(sha256:[0-9a-f]{64}|pending)$')",
         "def tagged(ref):",
         " for head in ('docker.io/','index.docker.io/'):",
         "  if ref.startswith(head):ref=ref[len(head):];break",
         " if ref.startswith('library/') and ref.count('/')==1:ref=ref[len('library/'):]",
         " return ref if '@' in ref or ':' in ref.rsplit('/',1)[-1] else ref+':latest'",
+        "delivered={};ambiguous=set()",
+        "try:",
+        " raw_delivered=json.loads(delivered_raw)",
+        " if not isinstance(raw_delivered,dict):raise ValueError('bad')",
+        " for k,v in raw_delivered.items():",
+        "  if isinstance(k,str) and isinstance(v,str) and SHA.match(v):",
+        "   nk=tagged(k)",
+        "   if SAFE.match(nk):",
+        "    if nk in delivered and delivered[nk]!=v:ambiguous.add(nk)",
+        "    else:delivered[nk]=v",
+        " for nk in ambiguous:delivered.pop(nk,None)",
+        "except Exception:",
+        " print('built image record skipped: invalid delivered image map');raise SystemExit(0)",
         "try:",
         " out=subprocess.run(command,shell=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=60,check=True).stdout",
         " services=json.loads(out.decode('utf-8'))['services']",
@@ -1859,12 +1877,15 @@ def _built_images_record_command(prefix: str, services: list[str], runtime_dir: 
         "except OSError:pass",
         "recorded=0",
         "for ref in refs:",
-        " if mode!='record':",
+        " if mode=='pending':",
+        "  rows.setdefault(ref,'pending');continue",
+        " if mode=='claim' and ref not in delivered:",
         "  rows.setdefault(ref,'pending');continue",
         " r=subprocess.run(['docker','image','inspect','--format','{{.Id}}','--',ref],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=30)",
         " image=r.stdout.decode('utf-8','replace').strip()",
-        " if r.returncode==0 and ID.match(image) and image!='pending':rows[ref]=image;recorded+=1",
-        " else:rows[ref]='pending';notes.append(ref+' not inspectable')",
+        " expected=delivered.get(ref) if mode=='claim' else None",
+        " if r.returncode==0 and SHA.match(image) and (expected is None or image==expected):rows[ref]=image;recorded+=1",
+        " else:rows[ref]='pending';notes.append(ref+(' id mismatch' if expected is not None and r.returncode==0 and image else ' not inspectable'))",
         "ordered=[(k,rows[k]) for k in refs if k in rows]+[(k,v) for k,v in sorted(rows.items()) if k not in refs]",
         "if len(ordered)>64:notes.append(str(len(ordered)-64)+' rows over the limit')",
         "fd,tmp=tempfile.mkstemp(dir=os.path.dirname(path),prefix='.built-images-')",
@@ -1879,12 +1900,14 @@ def _built_images_record_command(prefix: str, services: list[str], runtime_dir: 
     hosts = runtime_dir.rsplit("/", 2)[0]
     probe = shlex.join(["timeout", "-k", "5", "120", "python3", "-c", program, mode,
                         f"{prefix} --profile '*' config --format json",
-                        f"{runtime_dir}/{BUILT_IMAGES_FILE}", f"{hosts}/{BUILT_IMAGES_LOCK}", *services])
+                        f"{runtime_dir}/{BUILT_IMAGES_FILE}", f"{hosts}/{BUILT_IMAGES_LOCK}",
+                        delivered_json, *services])
     return f"{{ {probe}; }} 2>/dev/null || echo 'built image record skipped'"
 
 
 def _record_built_images(entry: dict, prefix: str, services: list[str], runtime_dir: str,
-                         progress=None, *, mode: str = "record") -> None:
+                         progress=None, *, mode: str = "record",
+                         recorded_images: dict[str, str] | None = None) -> None:
     """Best effort: a failed record only leaves those tags unproven for destroy.
 
     One exception: a ``claim`` that could not take the image lock refuses the
@@ -1892,7 +1915,8 @@ def _record_built_images(entry: dict, prefix: str, services: list[str], runtime_
     destroy that is running now.
     """
     try:
-        note = _remote_checked(entry, _built_images_record_command(prefix, services, runtime_dir, mode=mode),
+        note = _remote_checked(entry, _built_images_record_command(
+            prefix, services, runtime_dir, mode=mode, recorded_images=recorded_images),
                                timeout=150)
     except RuntimeError:
         note = "built image record skipped"
@@ -2641,6 +2665,7 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
                  *, force_recreate: bool = True,
                  runtime_convergence_proof: dict | None = None,
                  local_images_verified: bool = False,
+                 local_images_delivered: dict[str, str] | None = None,
                  side_load: "_SideLoad | None" = None) -> None:
     _assert_login_service_applicable(validated)
     proof = runtime_convergence_proof or {}
@@ -2689,9 +2714,10 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
             *validated["compose"].get("background_services", []),
             *validated["compose"].get("init_services", []),
         ]
-        # Another target built these images; claim them before the preflight checks
-        # they exist, so that target's destroy can no longer remove them after it.
-        _record_built_images(entry, prefix, declared_services, runtime_dir, progress, mode="claim")
+        # Claim used images before preflight (decision 0009); for --local-images,
+        # record verified delivered artifact IDs so destroy can safely remove them.
+        _record_built_images(entry, prefix, declared_services, runtime_dir, progress,
+                             mode="claim", recorded_images=local_images_delivered)
         _preflight_no_build_images(
             entry, prefix, declared_services, progress=progress,
         )
@@ -6598,8 +6624,14 @@ def _verify_receipt_bound_local_images(validated: dict, entry: dict,
         validated, entry, receipt, source_dir, runtime_dir, runtime,
         manifest_binding_verified=manifest_binding_verified,
         published_images=published_images)
+    delivered_images = {
+        ref: item["id"]
+        for ref, item in sorted(verified.items())
+        if item.get("artifact") is not None and isinstance(item.get("id"), str)
+    }
     return {"remote_receipt_digest": receipt_digest,
-            "local_receipt_digest": receipt["receipt_digest"]}
+            "local_receipt_digest": receipt["receipt_digest"],
+            "delivered_images": delivered_images}
 
 
 @contextmanager
@@ -7023,12 +7055,18 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                     str(evidence_error))[:500]
             raise HostRuntimeApplyRefused(reason)
         local_image_evidence = None
+        local_images_delivered = None
         if local_images_digest is not None:
             local_image_evidence = _verify_receipt_bound_local_images(
                 validated, entry, remote_name, local_images_digest,
                 base_commit, sha, machine_identity, secret_values,
                 source_dir=target, runtime_dir=runtime_dir, runtime=runtime)
-            state["hosts"][key]["local_images"] = local_image_evidence
+            local_images_delivered = local_image_evidence.get("delivered_images") or None
+            state["hosts"][key]["local_images"] = {
+                field: local_image_evidence[field]
+                for field in ("remote_receipt_digest", "local_receipt_digest")
+                if field in local_image_evidence
+            }
             durable_save(state)
             active_image_lease.require()
         else:
@@ -7048,6 +7086,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                 stream_progress, apply_log,
                 force_recreate=True,
                 local_images_verified=local_image_evidence is not None,
+                local_images_delivered=local_images_delivered,
                 side_load=side_load,
             )
             if active_image_lease is not None:

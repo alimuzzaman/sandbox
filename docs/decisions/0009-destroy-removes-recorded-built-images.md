@@ -23,10 +23,11 @@ carries the first builder's label. Every removed PR stack therefore left its
 images on the host, with no Sandbox path to remove them (xspeed-dev,
 2026-12-09: 19 tags of 9 removed stacks).
 
-This record covers images a target built itself. Owned default names
+This record covers images a target built itself (including images built locally
+and delivered via `--local-images`). Owned default names
 (`<compose project>-<service>`) keep their existing removal. Images pulled
-rather than built, images built by `--local-images`, and untagged images are
-out of scope and stay.
+rather than built (including pinned external images in a `--local-images`
+receipt) and untagged images are out of scope and stay.
 
 ## Hard Constraints
 
@@ -45,7 +46,12 @@ out of scope and stay.
   tags first within 64 rows). Before each `compose build` in `_run_compose` it
   claims the tags of the built closure (services with both `build` and `image`)
   as `<tag> pending`; after the build it records `<tag> <image id>`; a
-  `compose.build: false` target claims the images its services use. The
+  `compose.build: false` target claims the images its services use as `pending`,
+  except a `--local-images` apply which records `<tag> <verified id>` for its
+  verified built/shared artifact images after re-checking
+  `docker image inspect --format '{{.Id}}'` under `.built-images.lock` (falling
+  back to `pending` on mismatch or inspection failure, while pinned external
+  images stay `pending`). The
   teardown removes a recorded tag with a non-forced `docker rmi <tag>` only when
   the tag still resolves to the recorded id, no container, running or stopped,
   uses that id, and no other target's `built-images` names the tag or the id.
@@ -70,6 +76,12 @@ out of scope and stay.
 
 ## Invariants / Traps
 
+- `--local-images` applies record only verified built/shared artifact image
+  references (`artifact is not None`) inside the target's Compose service
+  closure, and re-check the live `docker image inspect` ID equals the receipt's
+  verified ID under `.built-images.lock` (matching `.Id` on both classic
+  `config_digest` and containerd `manifest_digest` remotes). Pinned images and
+  plain `compose.build: false` applies remain `pending` claims.
 - The record is read only from a regular file (not a symlink) inside the
   target's own runtime dir, and only lines matching the safe-reference and
   `sha256:<64 hex>` patterns count.
@@ -132,3 +144,6 @@ out of scope and stay.
 - 2026-12-09: Re-check: a `claim` refuses instead of writing without the lock; Docker Hub
   spellings normalized; one home per Docker daemon stated; owned default names skipped in
   the dry-run probe.
+- 2026-12-09: Extend `mode="claim"` to record `<tag> <verified id>` for verified
+  `--local-images` built/shared artifacts after re-inspecting `.Id` under `.built-images.lock`
+  so `host destroy` and the reaper remove them safely.

@@ -47,7 +47,9 @@ class TestInstallerDryRun(unittest.TestCase):
                          "would write /etc/systemd/system/sandbox-rexenv.service",
                          "would write /etc/sandbox-rexenv/helper.json",
                          "would write /etc/sudoers.d/sandbox-rexenv",
-                         "NOPASSWD: /usr/local/libexec/sandbox-rexenv-helper"):
+                         "NOPASSWD: /usr/local/libexec/sandbox-rexenv-helper",
+                         "sandbox-rexenv-fw.py /usr/local/libexec/sandbox-rexenv-fw",
+                         "would run: /usr/local/libexec/sandbox-rexenv-fw load"):
             self.assertIn(expected, out)
         self.assertIn("config set edge_http_port 28180", out)
         self.assertIn("config set edge_https_port 28543", out)
@@ -64,6 +66,20 @@ class TestInstallerDryRun(unittest.TestCase):
                 capture_output=True, text=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match", result.stderr)
+
+    def test_allowed_root_that_cannot_go_into_bindpaths_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            deb = Path(directory, "rexenv.deb")
+            deb.write_bytes(b"x")
+            root = Path(directory, "has space")
+            root.mkdir()
+            result = subprocess.run(
+                ["bash", str(SCRIPT), "--deb", str(deb),
+                 "--deb-sha256", hashlib.sha256(b"x").hexdigest(),
+                 "--controller-user", getpass.getuser(), "--allowed-root", str(root)],
+                capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("may hold only", result.stderr)
 
     def test_uninstall_dry_run_keeps_data_unless_purged(self):
         result = subprocess.run(["bash", str(SCRIPT), "--uninstall"],

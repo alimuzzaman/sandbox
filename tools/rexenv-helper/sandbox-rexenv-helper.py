@@ -39,6 +39,8 @@ import sys
 CONFIG = Path("/etc/sandbox-rexenv/helper.json")
 UNIT_RE = re.compile(r"sandbox-rexenv-run-[a-z0-9][a-z0-9-]{0,62}")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
+# An allowed root goes into a BindPaths= property, which splits on whitespace.
+BIND_PATH_RE = re.compile(r"/[A-Za-z0-9._/@+-]*")
 # Instance-wide rex commands the `rex` verb refuses. Advisory only: it stops a
 # workspace from acting on the shared instance by mistake, but `run` can start
 # the same rex binary as the same user, so it does not isolate anything.
@@ -158,6 +160,17 @@ def parse_run(args: list[str]) -> dict:
     return parsed
 
 
+def bind_properties(config: dict) -> list[str]:
+    """BindPaths= for each allowed root, so ProtectHome=tmpfs keeps them visible."""
+    out = []
+    for root in config["allowed_roots"]:
+        resolved = os.path.realpath(root)
+        if not BIND_PATH_RE.fullmatch(resolved):
+            raise HelperError(f"allowed root {root!r} cannot go into BindPaths=", EXIT_CONFIG)
+        out.append(f"--property=BindPaths={resolved}")
+    return out
+
+
 def run_argv(config: dict, parsed: dict) -> list[str]:
     roots = [config["home"], *config["allowed_roots"]]
     cwd = _inside(parsed["cwd"], roots)
@@ -174,8 +187,11 @@ def run_argv(config: dict, parsed: dict) -> list[str]:
         f"--property=BindReadOnlyPaths={config['resolv_conf']}:/etc/resolv.conf",
         f"--property=RuntimeMaxSec={parsed['timeout']}",
         "--property=UMask=0002", "--property=PrivateTmp=yes",
-        # Project PHP runs here: setuid binaries must not raise its privileges.
+        # Project PHP runs here: setuid binaries must not raise its privileges,
+        # and it sees no home directory but the allowed roots (decision 0008).
         "--property=NoNewPrivileges=yes",
+        "--property=ProtectSystem=full", "--property=ProtectHome=tmpfs",
+        *bind_properties(config),
         "--property=KillMode=control-group",
         f"--working-directory={cwd}",
         f"--setenv=HOME={home}", f"--setenv=USER={config['user']}",

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -373,6 +374,156 @@ for host in [h for h in (gateway,) if h]:
         pass
 print(json.dumps(result))
 """
+
+
+_EGRESS_PROBE = r"""
+import json, os, socket, ssl, sys, urllib.request
+spec = json.loads(sys.argv[1])
+result = {"reach": {}, "dns": None, "https": None, "home": sorted(os.listdir("/home"))}
+for host, port in spec["targets"]:
+    try:
+        with socket.create_connection((host, port), timeout=3):
+            result["reach"]["%s:%d" % (host, port)] = True
+    except OSError:
+        result["reach"]["%s:%d" % (host, port)] = False
+try:
+    result["dns"] = sorted({row[4][0] for row in socket.getaddrinfo(spec["name"], 443, socket.AF_INET)})
+except OSError as exc:
+    result["dns"] = "error: %s" % exc
+try:
+    with urllib.request.urlopen(spec["url"], timeout=15, context=ssl.create_default_context()) as response:
+        result["https"] = response.status
+except Exception as exc:
+    result["https"] = "error: %s" % exc
+print(json.dumps(result))
+"""
+EGRESS_NAME = "api.wordpress.org"
+EGRESS_URL = "https://api.wordpress.org/core/version-check/1.7/"
+METADATA = ("169.254.169.254", 80)
+# Decision 0008: these ports are refused on every address, including public ones.
+EGRESS_DENIED_PORTS = (2375, 3306, 5432, 6379, 13306, 13307)
+
+
+def host_reaches(host: str, port: int) -> bool:
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=3):
+            return True
+    except OSError:
+        return False
+
+
+def host_addresses() -> list[str]:
+    result = run(["ip", "-4", "-j", "addr", "show", "scope", "global"], timeout=30)
+    out = []
+    for link in json.loads(result.stdout or "[]"):
+        for addr in link.get("addr_info") or []:
+            if isinstance(addr.get("local"), str):
+                out.append(addr["local"])
+    return out
+
+
+def wildcard_tcp_ports() -> list[int]:
+    """TCP ports the host listens on for every IPv4 address (0.0.0.0 or *)."""
+    result = run(["ss", "-H", "-ltn"], timeout=30)
+    ports = set()
+    for line in (result.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 4:
+            address, _, port = fields[3].rpartition(":")
+            if address in ("0.0.0.0", "*") and port.isdigit():
+                ports.add(int(port))
+    return sorted(ports)
+
+
+@unittest.skipUnless(LIVE, LIVE_REASON)
+class NamespaceEgressTest(unittest.TestCase):
+    """Decision 0008: the namespace's egress table, seen from inside it.
+
+    Negative: every address the host can reach on a port the host listens on
+    for all addresses (the Docker bridge gateway, tailnet and private addresses,
+    the box's own addresses off 80/443) and cloud metadata stay unreachable.
+    Positive: DNS through the upstream resolver, public HTTPS, the box's own
+    address on 443 when it serves there, and the two loopback forwards.
+    """
+
+    def probe(self, targets):
+        spec = {"targets": targets, "name": EGRESS_NAME, "url": EGRESS_URL}
+        result = rex_client().run("sb-acc-egress-" + secrets.token_hex(4),
+                                  ["python3", "-I", "-c", _EGRESS_PROBE, json.dumps(spec)],
+                                  cwd=DATA_ROOT, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stderr[-MAX_DETAIL:])
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def test_units_load_and_require_the_table(self):
+        netns = systemctl_show("sandbox-rexenv-netns.service", "ExecStart", "ActiveState")
+        self.assertIn("sandbox-rexenv-fw", netns.get("ExecStart", ""))
+        self.assertEqual(netns.get("ActiveState"), "active")
+        pasta = systemctl_show("sandbox-rexenv-pasta.service", "ExecStartPre", "ExecStart", "ActiveState")
+        self.assertIn("sandbox-rexenv-fw", pasta.get("ExecStartPre", ""))
+        self.assertIn("10.89.1.2", pasta.get("ExecStart", ""))
+        self.assertEqual(pasta.get("ActiveState"), "active")
+        service = systemctl_show("sandbox-rexenv.service", "NoNewPrivileges", "ProtectHome",
+                                 "ProtectSystem", "ExecStartPre")
+        self.assertEqual(service.get("NoNewPrivileges"), "yes")
+        self.assertEqual(service.get("ProtectHome"), "tmpfs")
+        self.assertEqual(service.get("ProtectSystem"), "full")
+        self.assertIn("sandbox-rexenv-fw", service.get("ExecStartPre", ""))
+
+    def test_no_instance_process_predates_the_current_unit(self):
+        """Every process carries the unit's current sandbox: none survived a restart (KillMode=process)."""
+        values = systemctl_show("sandbox-rexenv.service", "MainPID", "ControlGroup")
+        main = values.get("MainPID", "0")
+        self.assertNotEqual(main, "0", values)
+        procs = Path("/sys/fs/cgroup" + values.get("ControlGroup", ""), "cgroup.procs")
+        def started(pid):
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            return int(stat.rsplit(")", 1)[1].split()[19])
+        main_start = started(main)
+        older = []
+        for pid in procs.read_text().split():
+            try:
+                if started(pid) < main_start:
+                    older.append(pid)
+            except (OSError, ValueError, IndexError):
+                continue
+        self.assertEqual(older, [], f"processes older than MainPID {main} keep an earlier sandbox")
+
+    def test_run_units_see_no_home_but_the_allowed_roots(self):
+        roots = json.loads(Path("/etc/sandbox-rexenv/helper.json").read_text())["allowed_roots"]
+        visible = {Path(os.path.realpath(root)).relative_to("/home").parts[0]
+                   for root in roots if os.path.realpath(root).startswith("/home/")}
+        probe = self.probe([])
+        self.assertEqual(set(probe["home"]), visible, probe)
+
+    def test_private_tailnet_metadata_and_self_ports_are_refused(self):
+        ports = [port for port in wildcard_tcp_ports() if port not in (80, 443)]
+        if not ports:
+            self.skipTest("the host listens on no wildcard TCP port to probe")
+        port = ports[0]
+        candidates = [(address, port) for address in host_addresses()] + [METADATA]
+        denied_ports = [(address, item) for address in host_addresses()
+                        for item in EGRESS_DENIED_PORTS if host_reaches(address, item)]
+        targets = [target for target in candidates if host_reaches(*target)] + denied_ports
+        if not targets:
+            self.skipTest(f"the host itself reaches none of {candidates}")
+        probe = self.probe(targets)
+        reached = [key for key, ok in probe["reach"].items() if ok]
+        self.assertEqual(reached, [], f"reachable from {NETNS} though decision 0008 refuses it: {probe}")
+
+    def test_dns_https_self_web_and_forwards_work(self):
+        serves_443 = 443 in wildcard_tcp_ports()
+        targets = [(address, 443) for address in host_addresses()
+                   if serves_443 and ipaddress.IPv4Address(address).is_global
+                   and host_reaches(address, 443)]
+        probe = self.probe(targets)
+        self.assertIsInstance(probe["dns"], list, probe)
+        self.assertTrue(probe["dns"], probe)
+        self.assertEqual(probe["https"], 200, probe)
+        for key in probe["reach"]:
+            self.assertTrue(probe["reach"][key], f"{key} (the box's public 443) refused: {probe}")
+        for port in (FORWARD_PORT, 28025):
+            self.assertTrue(host_reaches("127.0.0.1", port), f"forward 127.0.0.1:{port} is down")
 
 
 @unittest.skipUnless(LIVE, LIVE_REASON)

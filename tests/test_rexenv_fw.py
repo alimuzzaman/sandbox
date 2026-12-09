@@ -1,0 +1,253 @@
+"""The RexEnv namespace's egress table (docs/decisions/0008-rexenv-namespace-egress.md).
+
+tools/rexenv-helper/sandbox-rexenv-fw.py builds the nft table that stops
+plugin PHP in the sandbox-rexenv namespace from reaching private, tailnet,
+link-local and metadata addresses, the listed service ports, and the box's own
+addresses except 80 and 443. These tests check the ruleset text and the
+installer wiring; tests/live_rexenv_acceptance.py checks the behaviour on a host.
+"""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools" / "rexenv-helper"
+FW = TOOLS / "sandbox-rexenv-fw.py"
+INSTALLER = TOOLS / "install-sandbox-rexenv.sh"
+
+
+def load_fw():
+    spec = importlib.util.spec_from_file_location("sandbox_rexenv_fw", FW)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+fw = load_fw()
+
+ADDR_JSON = json.dumps([
+    {"ifname": "eth0", "addr_info": [{"family": "inet", "local": "203.0.113.7"}]},
+    {"ifname": "docker0", "addr_info": [{"family": "inet", "local": "172.17.0.1"}]},
+    {"ifname": "tailscale0", "addr_info": [{"family": "inet", "local": "100.101.102.103"}]},
+    {"ifname": "odd", "addr_info": [{"local": "not-an-ip"}, {}]},
+])
+
+
+def rule_lines(text):
+    return [line.strip() for line in text.splitlines()]
+
+
+def index_of(lines, fragment):
+    return next(i for i, line in enumerate(lines) if fragment in line)
+
+
+class TestRuleset(unittest.TestCase):
+    def setUp(self):
+        self.text = fw.ruleset(fw.self_ips(ADDR_JSON), "198.51.100.53")
+        self.lines = rule_lines(self.text)
+
+    def test_replaces_the_table_in_one_transaction(self):
+        self.assertEqual(self.lines[:3], ["table inet sandbox_rexenv", "delete table inet sandbox_rexenv",
+                                          "table inet sandbox_rexenv {"])
+        self.assertIn("type filter hook output priority filter; policy accept;", self.lines)
+
+    def test_denies_private_tailnet_link_local_and_metadata_ranges(self):
+        nets = next(line for line in self.lines if line.startswith("ip daddr {") and line.endswith("reject"))
+        for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+                    "169.254.0.0/16", "127.0.0.0/8"):
+            self.assertIn(net, nets)
+
+    def test_order_lo_then_dns_then_denies_then_self_web(self):
+        lo = index_of(self.lines, 'oifname "lo" accept')
+        v6 = index_of(self.lines, "meta nfproto ipv6 reject")
+        dns = index_of(self.lines, "ip daddr 198.51.100.53 udp dport 53 accept")
+        ports = index_of(self.lines, "tcp dport { 2375-2376")
+        nets = index_of(self.lines, "ip daddr { 0.0.0.0/8")
+        self_web = index_of(self.lines, "ip daddr @self_ips tcp dport { 80, 443 } accept")
+        self_rest = index_of(self.lines, "ip daddr @self_ips reject")
+        self.assertLess(lo, v6)
+        self.assertLess(v6, dns)
+        self.assertLess(dns, ports)
+        self.assertLess(ports, nets)
+        # A private self address (docker0, tailscale0) is refused before the
+        # 80/443 exception for the box's own addresses applies.
+        self.assertLess(nets, self_web)
+        self.assertLess(self_web, self_rest)
+        self.assertIn("tcp dport 53 accept", self.lines[dns + 1])
+
+    def test_sensitive_ports_are_refused_on_any_address(self):
+        ports = next(line for line in self.lines if line.startswith("tcp dport {"))
+        for port in ("2375-2376", "3306", "5432", "6379", "13306-13307", "18100-18199", "23000-23999"):
+            self.assertIn(port, ports)
+        self.assertNotRegex(ports, r"\b(53|80|443)\b")
+
+    def test_self_ips_are_every_global_ipv4_address(self):
+        self.assertEqual(fw.self_ips(ADDR_JSON), ["100.101.102.103", "172.17.0.1", "203.0.113.7"])
+        self.assertTrue(self.text.rstrip().endswith(
+            "add element inet sandbox_rexenv self_ips { 100.101.102.103, 172.17.0.1, 203.0.113.7 }"))
+
+    def test_without_dns_there_is_no_port_53_exception(self):
+        self.assertNotIn("dport 53", fw.ruleset(["203.0.113.7"], None))
+
+    def test_a_loaded_listing_with_every_piece_passes_the_check(self):
+        self.assertEqual(fw.missing_from(self.text), [])
+        trimmed = self.text.replace("100.64.0.0/10, ", "")
+        self.assertEqual(fw.missing_from(trimmed), ["100.64.0.0/10"])
+        self.assertIn("hook output", fw.missing_from(""))
+
+
+LISTING = """table inet sandbox_rexenv {
+\tset self_ips {
+\t\ttype ipv4_addr
+\t\telements = { 100.101.102.103, 172.17.0.1,
+\t\t\t     203.0.113.7 }
+\t}
+}
+"""
+
+
+class TestCheck(unittest.TestCase):
+    """check() refuses a stale or partial table, including when the host's addresses changed."""
+
+    def listing(self):
+        return fw.ruleset(fw.self_ips(ADDR_JSON), "198.51.100.53").replace(
+            "set self_ips { type ipv4_addr; }",
+            "set self_ips {\n\t\ttype ipv4_addr\n\t\telements = { 100.101.102.103, 172.17.0.1,\n"
+            "\t\t\t     203.0.113.7 }\n\t}")
+
+    def run_check(self, listing, addr_json):
+        def fake_run(argv, **_kwargs):
+            out = listing if "list" in argv else addr_json
+            return subprocess.CompletedProcess(argv, 0, out, "")
+        with mock.patch.object(fw.subprocess, "run", side_effect=fake_run), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            try:
+                fw.check()
+            except SystemExit as exc:
+                return exc.code
+        return 0
+
+    def test_loaded_self_ips_reads_a_wrapped_element_list(self):
+        self.assertEqual(fw.loaded_self_ips(LISTING), ["100.101.102.103", "172.17.0.1", "203.0.113.7"])
+        self.assertEqual(fw.loaded_self_ips("table inet sandbox_rexenv {}"), [])
+
+    def test_passes_when_the_table_and_addresses_match(self):
+        self.assertEqual(self.run_check(self.listing(), ADDR_JSON), 0)
+
+    def test_fails_closed_when_the_host_address_changed(self):
+        changed = ADDR_JSON.replace("203.0.113.7", "203.0.113.8")
+        self.assertEqual(self.run_check(self.listing(), changed), 1)
+
+    def test_fails_on_a_table_from_an_older_ruleset(self):
+        old = self.listing().replace(f' comment "{fw.MARKER}"', "")
+        self.assertEqual(self.run_check(old, ADDR_JSON), 1)
+
+
+class TestUpstreamDns(unittest.TestCase):
+    def test_first_ipv4_nameserver(self):
+        text = "# comment\nnameserver 2001:db8::1\nnameserver 192.0.2.10\nnameserver 192.0.2.11\n"
+        self.assertEqual(fw.upstream_dns(text), "192.0.2.10")
+
+    def test_none_without_an_ipv4_nameserver(self):
+        self.assertIsNone(fw.upstream_dns("nameserver ::1\nsearch example\n"))
+        self.assertIsNone(fw.upstream_dns(""))
+
+
+class TestCommand(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "posix only")
+    def test_refuses_without_root_or_with_an_unknown_verb(self):
+        result = subprocess.run([sys.executable, "-I", str(FW), "flush"],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        expected = "usage:" if os.geteuid() == 0 else "run as root"
+        self.assertIn(expected, result.stderr)
+
+    def test_constants_match_the_installer(self):
+        text = INSTALLER.read_text()
+        self.assertIn(f"NETNS={fw.NETNS}\n", text)
+        self.assertIn('write_file "$ETC_ROOT/resolv.conf"', text)
+        self.assertEqual(fw.RESOLV, "/etc/sandbox-rexenv/resolv.conf")
+        self.assertIn("ETC_ROOT=/etc/sandbox-rexenv\n", text)
+
+    @unittest.skipUnless(shutil.which("nft"), "nft is not installed")
+    def test_nft_parses_the_ruleset(self):
+        result = subprocess.run(["nft", "-c", "-f", "-"], input=fw.ruleset(["203.0.113.7"], "192.0.2.10"),
+                                capture_output=True, text=True, timeout=30)
+        if result.returncode != 0 and re.search(r"Operation not permitted|cache initialization", result.stderr):
+            self.skipTest("nft -c needs CAP_NET_ADMIN here")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class TestInstallerWiring(unittest.TestCase):
+    def setUp(self):
+        self.text = INSTALLER.read_text()
+
+    def unit(self, name):
+        start = self.text.index(f'write_file "$UNIT_DIR/{name}"')
+        return self.text[start:self.text.index('"\n', self.text.index("[Install]", start))]
+
+    def test_netns_unit_loads_the_table_after_lo(self):
+        unit = self.unit("sandbox-rexenv-netns.service")
+        self.assertLess(unit.index("link set lo up"), unit.index("ExecStart=$FW_DEST load"))
+        for line in ("Wants=network-online.target", "After=network-online.target",
+                     "Restart=on-failure", "RestartSec=5"):
+            self.assertIn(line, unit)
+
+    def test_instance_service_has_a_filesystem_sandbox(self):
+        unit = self.unit("sandbox-rexenv.service")
+        for line in ("NoNewPrivileges=yes", "ProtectSystem=full", "ProtectHome=tmpfs",
+                     "BindPaths=$BIND_ROOTS"):
+            self.assertIn(f"\n{line}\n", unit)
+        # KillMode=process children outlive a restart; a private /tmp would be deleted under them.
+        self.assertNotIn("\nPrivateTmp=", unit)
+        self.assertIn('[[ $resolved =~ ^/[A-Za-z0-9._/@+-]*$ ]]', self.text)
+
+    def test_pasta_refuses_to_start_without_the_table(self):
+        unit = self.unit("sandbox-rexenv-pasta.service")
+        self.assertIn("ExecStartPre=$FW_DEST check", unit)
+        self.assertLess(unit.index("ExecStartPre="), unit.index("ExecStart=$PASTA"))
+        pasta = next(line for line in unit.splitlines() if line.startswith("ExecStart=$PASTA"))
+        for flag in ("-4", "-a $NS_ADDR", "-n 24", "-g $NS_GW", "--no-map-gw", "-D $UPSTREAM_DNS"):
+            self.assertIn(f" {flag} ", pasta)
+        self.assertIn("NS_ADDR=10.89.1.2 ", self.text)
+        self.assertIn("NS_GW=10.89.1.1 ", self.text)
+
+    def test_instance_service_checks_the_table_as_root(self):
+        self.assertIn("ExecStartPre=+$FW_DEST check", self.unit("sandbox-rexenv.service"))
+
+    def test_fw_is_installed_root_only_and_never_in_sudoers(self):
+        self.assertIn('install -D -o root -g root -m 0755 "$HERE/sandbox-rexenv-fw.py" "$FW_DEST"', self.text)
+        sudoers = next(line for line in self.text.splitlines() if line.startswith('line="$CONTROLLER'))
+        self.assertNotIn("FW_DEST", sudoers)
+        self.assertIn('"$HELPER_DEST" "$FW_DEST"', self.text)  # uninstall removes it
+
+    def test_rerun_loads_the_table_before_restarting_pasta(self):
+        load = self.text.index('run "$FW_DEST" load')
+        install = self.text.index('"$HERE/sandbox-rexenv-fw.py" "$FW_DEST"')
+        restart = self.text.index("run systemctl restart sandbox-rexenv-pasta.service")
+        self.assertLess(install, load)
+        self.assertLess(load, restart)
+
+    def test_rerun_stops_instance_processes_before_pasta_restarts(self):
+        kill = self.text.index("run systemctl kill --signal=SIGTERM sandbox-rexenv.service")
+        load = self.text.index('run "$FW_DEST" load')
+        restart = self.text.index("run systemctl restart sandbox-rexenv-pasta.service")
+        start = self.text.index("run systemctl enable --now sandbox-rexenv.service")
+        self.assertLess(load, kill)
+        self.assertLess(kill, restart)
+        self.assertLess(restart, start)
+
+    def test_upstream_dns_is_ipv4_and_not_loopback(self):
+        self.assertIn('$2 ~ /^[0-9.]+$/ && $2 !~ /^127\\./', self.text)
+        self.assertIn("nft:nftables", self.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

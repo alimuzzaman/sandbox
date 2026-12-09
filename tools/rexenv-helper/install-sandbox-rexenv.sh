@@ -9,6 +9,8 @@
 # safe to rerun. It never touches another RexEnv instance: no host-wide
 # rexenv-headless/rexenv-edge units, no /etc/sudoers.d/rexenv-headless, no
 # other user's data.
+# The namespace's egress table (sandbox-rexenv-fw) loads before pasta starts
+# (docs/decisions/0008-rexenv-namespace-egress.md).
 #
 # Rollback: --uninstall --apply removes the units, helper, sudoers line and
 # /opt and /etc trees. It keeps the data root, the sandbox-rex user and group,
@@ -24,6 +26,7 @@ ETC_ROOT=/etc/sandbox-rexenv
 NETNS=sandbox-rexenv
 SLICE=sandbox-rexenv.slice
 HELPER_DEST=/usr/local/libexec/sandbox-rexenv-helper
+FW_DEST=/usr/local/libexec/sandbox-rexenv-fw
 SUDOERS=/etc/sudoers.d/sandbox-rexenv
 UNIT_DIR=/etc/systemd/system
 HTTP_FORWARD=28088   # host 127.0.0.1 -> namespace nginx 18088
@@ -34,6 +37,8 @@ MEMORY_HIGH=3G
 MEMORY_MAX=4G
 TASKS_MAX=4096
 NS_DNS=169.254.1.1   # pasta answers DNS here with the host's resolver
+NS_ADDR=10.89.1.2    # the namespace's own private address (pasta -a), so the
+NS_GW=10.89.1.1      # box's public address is a remote one inside it
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEB= DEB_SHA= CONTROLLER= SET_DEFAULT=0 APPLY=0 UNINSTALL=0 PURGE=0
@@ -63,7 +68,7 @@ while [[ $# -gt 0 ]]; do
     --apply) APPLY=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) die "unknown option $1" ;;
   esac
 done
@@ -94,7 +99,7 @@ uninstall() {
     run systemctl disable --now "$unit" || true
   done
   run rm -f "$UNIT_DIR/sandbox-rexenv.service" "$UNIT_DIR/sandbox-rexenv-pasta.service" \
-    "$UNIT_DIR/sandbox-rexenv-netns.service" "$UNIT_DIR/$SLICE" "$SUDOERS" "$HELPER_DEST"
+    "$UNIT_DIR/sandbox-rexenv-netns.service" "$UNIT_DIR/$SLICE" "$SUDOERS" "$HELPER_DEST" "$FW_DEST"
   run systemctl daemon-reload
   run rm -rf "$OPT_ROOT" "$ETC_ROOT"
   if [[ $PURGE == 1 ]]; then
@@ -121,11 +126,18 @@ if [[ $UNINSTALL == 1 ]]; then uninstall; exit 0; fi
 [[ $DEB_SHA =~ ^[0-9a-f]{64}$ ]] || die "--deb-sha256 must be the package's SHA-256"
 [[ -n $CONTROLLER ]] && id "$CONTROLLER" >/dev/null 2>&1 || die "--controller-user must be an existing user"
 [[ ${#ALLOWED_ROOTS[@]} -gt 0 ]] || die "--allowed-root is required (the controller's SANDBOX_HOME)"
-for root in "${ALLOWED_ROOTS[@]}"; do [[ $root == /* && -d $root ]] || die "allowed root $root must be an existing absolute directory"; done
+BIND_ROOTS=
+for root in "${ALLOWED_ROOTS[@]}"; do
+  [[ $root == /* && -d $root ]] || die "allowed root $root must be an existing absolute directory"
+  # Its real path goes into BindPaths=, which splits on whitespace.
+  resolved=$(realpath -e "$root")
+  [[ $resolved =~ ^/[A-Za-z0-9._/@+-]*$ ]] || die "allowed root $resolved may hold only letters, digits and ._/@+-"
+  BIND_ROOTS+="${BIND_ROOTS:+ }$resolved"
+done
 actual=$(sha256sum "$DEB" | cut -d' ' -f1)
 [[ $actual == "$DEB_SHA" ]] || die "package hash $actual does not match --deb-sha256"
 # pasta (passt package) for the namespace; Xvfb and xauth for `rexenv --headless`.
-for tool in pasta:passt Xvfb:xvfb xauth:xauth nsenter:util-linux; do
+for tool in pasta:passt nft:nftables Xvfb:xvfb xauth:xauth nsenter:util-linux; do
   if ! command -v "${tool%%:*}" >/dev/null; then
     [[ $APPLY != 1 ]] || die "${tool%%:*} is required (package ${tool#*:})"
     say "${tool%%:*} is missing: install package ${tool#*:} before --apply"
@@ -148,7 +160,7 @@ CONTROLLER_HOME=$(getent passwd "$CONTROLLER" | cut -d: -f6)
 UPSTREAM_DNS=$(
   for f in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
     [[ -r $f ]] || continue
-    awk '/^nameserver[[:space:]]+/ { if ($2 !~ /^127\./ && $2 != "::1") { print $2; exit } }' "$f"
+    awk '/^nameserver[[:space:]]+/ { if ($2 ~ /^[0-9.]+$/ && $2 !~ /^127\./) { print $2; exit } }' "$f"
   done | head -n 1
 )
 UPSTREAM_DNS=${UPSTREAM_DNS:-1.1.1.1}
@@ -194,27 +206,40 @@ MemoryHigh=$MEMORY_HIGH
 MemoryMax=$MEMORY_MAX
 TasksMax=$TASKS_MAX"
 
-say "network namespace $NETNS and pasta forwards"
+say "network namespace $NETNS, its egress table and pasta forwards"
+# The egress table (sandbox-rexenv-fw, decision 0008) loads here, before pasta
+# can carry a packet out. It needs the host's global addresses, hence
+# network-online, and load waits up to 60s for one; a DHCP box that is slower
+# still gets another try through Restart=.
 write_file "$UNIT_DIR/sandbox-rexenv-netns.service" 0644 "[Unit]
-Description=Sandbox RexEnv network namespace
+Description=Sandbox RexEnv network namespace and egress table
+Wants=network-online.target
+After=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=-/usr/sbin/ip netns add $NETNS
 ExecStart=/usr/sbin/ip -n $NETNS link set lo up
+ExecStart=$FW_DEST load
 ExecStop=/usr/sbin/ip netns delete $NETNS
+Restart=on-failure
+RestartSec=5
 [Install]
 WantedBy=multi-user.target"
 # -T/-U none: nothing in the namespace reaches the host's loopback, where
 # 127.0.0.1:13306/13307 belong to other RexEnv instances. --no-map-gw keeps the
-# gateway address from mapping to the host either.
+# gateway address from mapping to the host either. -a/-n/-g: a private
+# address of its own, so the box's public address is a remote one inside the
+# namespace. pasta runs as root, so host rules that match by uid see root:
+# the namespace's table is the boundary, and pasta refuses to start without it.
 write_file "$UNIT_DIR/sandbox-rexenv-pasta.service" 0644 "[Unit]
 Description=Sandbox RexEnv namespace networking (pasta)
 Requires=sandbox-rexenv-netns.service
 After=sandbox-rexenv-netns.service network-online.target
 [Service]
 Type=simple
-ExecStart=$PASTA --runas 0 --foreground --config-net --quiet --no-map-gw -D $UPSTREAM_DNS -T none -U none -u none -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
+ExecStartPre=$FW_DEST check
+ExecStart=$PASTA --runas 0 --foreground --config-net --quiet -4 --no-map-gw -a $NS_ADDR -n 24 -g $NS_GW -D $UPSTREAM_DNS -T none -U none -u none -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target"
@@ -280,13 +305,25 @@ RuntimeDirectoryMode=0750
 Environment=HOME=$DATA_ROOT XDG_RUNTIME_DIR=/run/sandbox-rexenv
 UMask=0002
 KillMode=process
+# Filesystem sandbox (decision 0008): no privilege gain through setuid, /usr
+# and /etc read-only, and no home directory but the allowed roots, where the
+# site trees live. No PrivateTmp: with KillMode=process, nginx, PHP-FPM and
+# MariaDB outlive a restart, and systemd would delete their /tmp under them.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=tmpfs
+BindPaths=$BIND_ROOTS
+# As root, before RexEnv: the namespace's egress table is loaded.
+ExecStartPre=+$FW_DEST check
 ExecStart=$REXENV --headless
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target"
 
-say "helper $HELPER_DEST and sudoers $SUDOERS"
+say "helper $HELPER_DEST, egress table $FW_DEST and sudoers $SUDOERS"
 run install -D -o root -g root -m 0755 "$HERE/sandbox-rexenv-helper.py" "$HELPER_DEST"
+# Root only: no sudoers line names it.
+run install -D -o root -g root -m 0755 "$HERE/sandbox-rexenv-fw.py" "$FW_DEST"
 # Values go in as argv and come out through json.dumps, so a quote, backslash
 # or newline in a user name or path cannot change the JSON.
 helper_json=$(python3 -I - "$USER_NAME" "$DATA_ROOT" "$REX" "$NETNS" "$SLICE" \
@@ -320,7 +357,31 @@ else
 fi
 
 run systemctl daemon-reload
-run systemctl enable --now sandbox-rexenv-netns.service sandbox-rexenv-pasta.service
+run systemctl enable --now sandbox-rexenv-netns.service
+# On a rerun the netns unit is already active and does not run again: load the
+# table here too (one nft transaction, safe to repeat).
+run "$FW_DEST" load
+# A rerun also stops every process of the running instance. With
+# KillMode=process, RexEnv's nginx, PHP-FPM and MariaDB outlive a restart and
+# would keep the old unit's filesystem view; Start all below brings the sites
+# back under the current one.
+if [[ $APPLY != 1 ]] || systemctl is-active --quiet sandbox-rexenv.service; then
+  say "stopping every process of the running instance"
+  run systemctl kill --signal=SIGTERM sandbox-rexenv.service
+  if [[ $APPLY == 1 ]]; then
+    for _ in $(seq 1 30); do
+      cgroup=$(systemctl show -P ControlGroup sandbox-rexenv.service)
+      [[ -z $cgroup || ! -s /sys/fs/cgroup$cgroup/cgroup.procs ]] && break
+      sleep 1
+    done
+    systemctl kill --signal=SIGKILL sandbox-rexenv.service 2>/dev/null || true
+    systemctl stop sandbox-rexenv.service
+  fi
+fi
+# Restart pasta so it takes the current flags and drops every flow it carried
+# before the table.
+run systemctl enable sandbox-rexenv-pasta.service
+run systemctl restart sandbox-rexenv-pasta.service
 run systemctl enable --now sandbox-rexenv.service
 
 as_rex() {  # rex as the instance user, in the namespace (never through the helper:

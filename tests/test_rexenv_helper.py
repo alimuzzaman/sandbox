@@ -86,9 +86,18 @@ class TestRunVerb(unittest.TestCase):
                          "--property=NetworkNamespacePath=/run/netns/sandbox-rexenv",
                          "--property=RuntimeMaxSec=600",
                          "--property=NoNewPrivileges=yes",
+                         "--property=ProtectSystem=full", "--property=ProtectHome=tmpfs",
+                         "--property=BindPaths=/home/alim/sandbox",
                          "--working-directory=/home/alim/sandbox/wp/demo"):
             self.assertIn(expected, argv)
         self.assertEqual(argv[-6:], ["--", "php", "wp-cli.phar", "option", "get", "home"])
+
+    def test_run_refuses_an_allowed_root_that_cannot_be_bound(self):
+        config = {**CONFIG, "allowed_roots": ["/home/alim/my sandbox"]}
+        with mock.patch.object(helper.os.path, "realpath", side_effect=lambda p: p):
+            with self.assertRaises(helper.HelperError) as caught:
+                helper.build(self.run_args(cwd="/home/alim/my sandbox/wp"), config)
+        self.assertEqual(caught.exception.code, helper.EXIT_CONFIG)
 
     def test_run_refuses_paths_outside_the_allowed_roots(self):
         with self.assertRaises(helper.HelperError):

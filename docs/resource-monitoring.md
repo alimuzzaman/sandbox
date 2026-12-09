@@ -43,14 +43,19 @@ on the monitored remote. Render it first:
 The plan is always `enabled: false` and contains the exact command, unit
 contents, paths, and reverse commands. Linux renders a systemd user service and
 timer; macOS renders a review-only launchd user plist. Both use the fixed command
-`sb resources monitor --scheduled --json` (plus `--remote NAME` for a named
-target). The monitor runner owns overlap and returns
+`<sb> resources monitor --scheduled --json` (plus `--remote NAME` for a named
+target), where `<sb>` is the absolute path of the `sb` found on PATH when the plan
+is made (a symlink such as `~/.local/bin/sb` is kept as is), or this checkout's
+own `sb` when PATH has none. Schedulers do not search the shell PATH, so units from
+older releases that ran a bare `sb` never started; deactivate and activate them
+again. The monitor runner owns overlap and returns
 `status=skipped, reason=lock_held`, so systemd does not hide that result behind an outer
 `flock`. Launchd reports missing native jitter and refuses activation because it cannot
 enforce `schedule_timeout`. The plist label is `dev.sandbox.storage-monitor.<digest>`.
 Older releases installed `com.wpdeveloper.sandbox.storage-monitor.<digest>.plist`
-without a receipt; `--deactivate --confirm` unloads and deletes that file when its
-label and command are exactly the ones Sandbox wrote, and refuses otherwise.
+without a receipt. The plan reports it as `legacy_installed` (and a `legacy unit:`
+line) without touching it; `--deactivate --confirm` unloads and deletes that file
+when its label and command are exactly the ones Sandbox wrote, and refuses otherwise.
 
 Installing or removing a timer is a protected local operation. It requires an
 explicit confirmation and is never part of a render-only plan:

@@ -250,6 +250,7 @@ def _run_schedule(args) -> dict:
         activate,
         build_schedule_plan,
         deactivate_installed,
+        legacy_launchd_plist,
     )
 
     invalid = _schedule_invalid_mode(args)
@@ -283,7 +284,12 @@ def _run_schedule(args) -> dict:
         return _schedule_envelope(remote, ok=False, status="refused", error=exc)
     if activating:
         return activate(plan, confirm=True)
-    return _schedule_envelope(remote, ok=True, status="planned", data=plan)
+    data = dict(plan)
+    legacy = legacy_launchd_plist(plan["target"]) if plan["platform"] == "launchd" else None
+    if legacy is not None:
+        # Reported here, never in the plan: plans become install receipts.
+        data["legacy_installed"] = [legacy]
+    return _schedule_envelope(remote, ok=True, status="planned", data=data)
 
 
 def _run_monitor(args) -> dict:
@@ -1038,6 +1044,9 @@ def _emit_schedule(payload: dict, as_json: bool) -> None:
             if isinstance(value, str):
                 label = "would write" if payload.get("status") == "planned" else key
                 print(f"  {label}: {value}")
+    for value in data.get("legacy_installed") or ():
+        remote = f" --remote {shlex.quote(name)}" if target.get("kind") == "remote" else ""
+        print(f"  legacy unit: {value} (remove: sb resources schedule{remote} --deactivate --confirm)")
     for label, key in (("activate", "activate_command"), ("deactivate", "deactivate_command")):
         if label == "activate" and data.get("activation_supported") is False:
             print("  activate: unsupported on this platform")

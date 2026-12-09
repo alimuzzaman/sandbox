@@ -28,6 +28,16 @@ POLICY = {
     "schedule_timeout": "30min",
 }
 TARGET = {"kind": "remote", "name": "remote-a"}
+LAUNCHER = "/opt/sandbox/bin/sb"
+_launcher_patch = patch("sandbox.resources.schedule._launcher", return_value=LAUNCHER)
+
+
+def setUpModule():
+    _launcher_patch.start()
+
+
+def tearDownModule():
+    _launcher_patch.stop()
 
 
 class TestStorageMonitorSchedule(unittest.TestCase):
@@ -37,14 +47,14 @@ class TestStorageMonitorSchedule(unittest.TestCase):
             self.assertFalse(plan["enabled"])
             self.assertEqual(
                 plan["command"],
-                ["sb", "resources", "monitor", "--scheduled", "--json", "--remote", "remote-a"],
+                [LAUNCHER, "resources", "monitor", "--scheduled", "--json", "--remote", "remote-a"],
             )
             self.assertEqual(set(plan["units"]), set(Path(path).name for path in plan["paths"].values()))
             service_name = next(name for name in plan["units"] if name.endswith(".service"))
             timer_name = next(name for name in plan["units"] if name.endswith(".timer"))
             self.assertNotIn("flock", plan["units"][service_name])
             self.assertIn(
-                "ExecStart=/usr/bin/env sb resources monitor --scheduled --json --remote remote-a",
+                f"ExecStart=/usr/bin/env {LAUNCHER} resources monitor --scheduled --json --remote remote-a",
                 plan["units"][service_name],
             )
             self.assertIn("OnCalendar=hourly", plan["units"][timer_name])
@@ -56,7 +66,7 @@ class TestStorageMonitorSchedule(unittest.TestCase):
             plist_name = next(name for name in plan["units"] if name.endswith(".plist"))
             payload = plistlib.loads(plan["units"][plist_name].encode("utf-8"))
             self.assertFalse(plan["enabled"])
-            self.assertEqual(payload["ProgramArguments"], ["sb", "resources", "monitor", "--scheduled", "--json"])
+            self.assertEqual(payload["ProgramArguments"], [LAUNCHER, "resources", "monitor", "--scheduled", "--json"])
             self.assertEqual(payload["StartCalendarInterval"], {"Minute": 0})
             self.assertIn("no native randomized-delay", plan["limitations"][0])
             self.assertFalse(plan["activation_supported"])
@@ -70,14 +80,14 @@ class TestStorageMonitorSchedule(unittest.TestCase):
             self.assertEqual(plistlib.loads(plan["units"][name].encode())["Label"], name[:-6])
 
     def _legacy_plist(self, home: str, label_suffix: str = "", argv=None) -> Path:
-        from sandbox.resources.schedule import _command, _digest
+        from sandbox.resources.schedule import _digest, _legacy_command
         root = Path(home) / "Library" / "LaunchAgents"
         root.mkdir(parents=True, mode=0o700)
         (Path(home) / "Library").chmod(0o700)
         label = f"com.wpdeveloper.sandbox.storage-monitor.{_digest(TARGET)}"
         path = root / f"{label}.plist"
         path.write_bytes(plistlib.dumps({"Label": label + label_suffix,
-                                         "ProgramArguments": argv or _command(TARGET)}))
+                                         "ProgramArguments": argv or _legacy_command(TARGET)}))
         path.chmod(0o600)
         return path
 
@@ -119,9 +129,39 @@ class TestStorageMonitorSchedule(unittest.TestCase):
                 self.assertTrue(path.exists())
 
     def test_renderer_rejects_non_monitor_argv(self):
-        with self.assertRaises(ScheduleError) as raised:
-            build_schedule_plan(POLICY, TARGET, "systemd", command=["rm", "-rf", "/"])
-        self.assertEqual(raised.exception.code, "invalid_schedule_command")
+        args = ["resources", "monitor", "--scheduled", "--json", "--remote", "remote-a"]
+        for command in (["rm", "-rf", "/"], ["/usr/bin/rm", *args], ["/opt/../sb", *args],
+                        ["bin/sb", *args], [LAUNCHER, *args[:-1], "remote-b"], [LAUNCHER]):
+            with self.subTest(command=command), self.assertRaises(ScheduleError) as raised:
+                build_schedule_plan(POLICY, TARGET, "systemd", command=command)
+            self.assertEqual(raised.exception.code, "invalid_schedule_command")
+
+    def test_older_and_relocated_launchers_stay_readable(self):
+        args = ["resources", "monitor", "--scheduled", "--json", "--remote", "remote-a"]
+        for program in ("sb", "/home/u/.local/bin/sb"):
+            with self.subTest(program=program):
+                plan = build_schedule_plan(POLICY, TARGET, "systemd", command=[program, *args])
+                self.assertEqual(plan["command"], [program, *args])
+
+    def test_launcher_is_the_unresolved_sb_on_path(self):
+        from sandbox.resources import schedule
+        _launcher_patch.stop()
+        self.addCleanup(_launcher_patch.start)
+        with tempfile.TemporaryDirectory() as root:
+            real = Path(root, "client", "sb")
+            real.parent.mkdir()
+            real.write_text("#!/bin/sh\n")
+            real.chmod(0o755)
+            shim = Path(root, "bin", "sb")
+            shim.parent.mkdir()
+            shim.symlink_to(real)
+            with patch.dict(os.environ, {"PATH": str(shim.parent)}):
+                self.assertEqual(schedule._launcher(), str(shim))
+            with patch.dict(os.environ, {"PATH": root}):
+                own = Path(schedule.__file__).resolve().parents[2] / "sb"
+                self.assertEqual(schedule._launcher(), str(own))
+                plan = build_schedule_plan(POLICY, TARGET, "systemd")
+                self.assertTrue(plan["command"][0].startswith("/"))
 
     def test_activation_and_deactivation_need_confirmation(self):
         plan = build_schedule_plan(POLICY, TARGET, "systemd")
@@ -474,6 +514,7 @@ class TestStorageMonitorSchedule(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["status"], "planned")
             self.assertFalse(payload["data"]["enabled"])
+            self.assertNotIn("legacy_installed", payload["data"])
 
             output = io.StringIO()
             with redirect_stdout(output), self.assertRaises(SystemExit) as raised:
@@ -481,6 +522,31 @@ class TestStorageMonitorSchedule(unittest.TestCase):
             refused = json.loads(output.getvalue())
             self.assertEqual(raised.exception.code, 1)
             self.assertEqual(refused["error"]["code"], "protected_operation")
+
+    def test_cli_status_reports_a_pre_rename_plist_without_touching_it(self):
+        from sandbox.commands import resources
+
+        parser = argparse.ArgumentParser()
+        resources.configure_parser(parser)
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}), \
+                patch.object(resources, "resolve_policy", return_value=POLICY), \
+                patch("sandbox.resources.schedule.normalize_platform", return_value="launchd"), \
+                patch("sandbox.resources.schedule._run_bounded") as transition:
+            path = self._legacy_plist(home)
+            before = path.read_bytes()
+            for as_json in (True, False):
+                output = io.StringIO()
+                argv = ["schedule", "--remote", "remote-a"] + (["--json"] if as_json else [])
+                with redirect_stdout(output):
+                    resources.cmd_resources({}, parser.parse_args(argv))
+                if as_json:
+                    payload = json.loads(output.getvalue())
+                    self.assertEqual(payload["data"]["legacy_installed"], [str(path)])
+                else:
+                    self.assertIn(f"legacy unit: {path}", output.getvalue())
+                    self.assertIn("--remote remote-a --deactivate --confirm", output.getvalue())
+            transition.assert_not_called()
+            self.assertEqual(path.read_bytes(), before)
 
     def test_cli_confirmation_gate_precedes_policy_and_remote_resolution(self):
         from sandbox.commands import resources

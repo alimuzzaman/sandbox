@@ -6459,7 +6459,9 @@ def _hold_controller_awake():
 
 def _verify_remote_local_image_model(validated: dict, entry: dict, receipt: dict,
                                      source_dir: str, runtime_dir: str,
-                                     runtime: dict) -> None:
+                                     runtime: dict, *,
+                                     manifest_binding_verified: bool = False,
+                                     published_images: dict | None = None) -> None:
     """Prove the references Compose will use under the actual remote apply inputs."""
     from sandbox.hosting import local_images
 
@@ -6485,8 +6487,13 @@ def _verify_remote_local_image_model(validated: dict, entry: dict, receipt: dict
         if item.get("present") is not True or item.get("image") != service["image"] \
                 or item.get("pull_policy") == "build":
             mismatches.append({"code": "remote_compose_image_mismatch", "service": name})
-    image_mismatches, _verified = local_images.compare_images(receipt, observation)
+    image_mismatches, verified = local_images.compare_images(
+        receipt, observation, manifest_binding_verified=manifest_binding_verified)
     mismatches.extend(image_mismatches)
+    if not image_mismatches and published_images is not None:
+        for ref, item in sorted(verified.items()):
+            if (published_images.get(ref) or {}).get("id") != item.get("id"):
+                mismatches.append({"code": "remote_receipt_image_id_mismatch", "ref": ref})
     if mismatches:
         raise hosting.HostingError(
             "local image receipt remote Compose verification refused: "
@@ -6567,14 +6574,30 @@ def _verify_receipt_bound_local_images(validated: dict, entry: dict,
         raise hosting.HostingError("local image receipt Docker daemon identity changed")
     mismatches = [*local_images.compare_engine(receipt, observation),
                   *local_images.compare_remote_receipt(receipt, observation)]
-    image_mismatches, _verified = local_images.compare_images(receipt, observation)
+    manifest_binding_verified = (
+        receipt.get("schema") == local_images.RECEIPT_SCHEMA_V2
+        and not any(m["code"].startswith("remote_receipt_") for m in mismatches)
+    )
+    image_mismatches, verified = local_images.compare_images(
+        receipt, observation, manifest_binding_verified=manifest_binding_verified)
     mismatches.extend(image_mismatches)
+    published_images = (
+        document.get("images")
+        if receipt.get("schema") == local_images.RECEIPT_SCHEMA_V2
+        else None
+    )
+    if not image_mismatches and published_images is not None:
+        for ref, item in sorted(verified.items()):
+            if (published_images.get(ref) or {}).get("id") != item.get("id"):
+                mismatches.append({"code": "remote_receipt_image_id_mismatch", "ref": ref})
     if mismatches:
         raise hosting.HostingError(
             "local image receipt verification refused: "
             + local_images.mismatch_summary(mismatches))
     _verify_remote_local_image_model(
-        validated, entry, receipt, source_dir, runtime_dir, runtime)
+        validated, entry, receipt, source_dir, runtime_dir, runtime,
+        manifest_binding_verified=manifest_binding_verified,
+        published_images=published_images)
     return {"remote_receipt_digest": receipt_digest,
             "local_receipt_digest": receipt["receipt_digest"]}
 

@@ -1,11 +1,13 @@
 """Focused fixed-transport regressions for hosted local images."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import shlex
 import subprocess
 import sys
+import tarfile
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import tempfile
 import unittest
@@ -2056,3 +2058,185 @@ with patch.object(transport._remote,'resolve_sandbox_home',return_value=str(home
                 self.assertTrue(remote_local_images._reconcile_reservations({},receipt))
                 self.assertFalse(plan.exists())
         self.assertFalse(self.f.loaded.exists())
+
+
+class ContainerdRemoteVerificationTests(unittest.TestCase):
+    @staticmethod
+    def _build_v2_bundle(directory: Path):
+        layer_bytes = b"layer-content-for-containerd-verify"
+        layer_digest = "sha256:" + hashlib.sha256(layer_bytes).hexdigest()
+        config_bytes = json.dumps({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": [layer_digest]},
+        }, sort_keys=True, separators=(",", ":")).encode()
+        config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+        manifest_bytes = json.dumps({
+            "schemaVersion": 2,
+            "config": {"digest": config_digest, "size": len(config_bytes)},
+            "layers": [{"digest": layer_digest, "size": len(layer_bytes)}],
+        }, sort_keys=True, separators=(",", ":")).encode()
+        manifest_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+        index_bytes = json.dumps({
+            "schemaVersion": 2,
+            "manifests": [{
+                "digest": manifest_digest,
+                "size": len(manifest_bytes),
+                "platform": {"os": "linux", "architecture": "amd64"},
+                "annotations": {"io.containerd.image.name": "app:test"},
+            }],
+        }, sort_keys=True, separators=(",", ":")).encode()
+        manifest_json = json.dumps([{
+            "Config": "blobs/sha256/" + config_digest.split(":", 1)[1],
+            "RepoTags": ["app:test"],
+            "Layers": ["blobs/sha256/" + layer_digest.split(":", 1)[1]],
+        }]).encode()
+        entries = {
+            "manifest.json": manifest_json,
+            "index.json": index_bytes,
+            "oci-layout": b'{"imageLayoutVersion":"1.0.0"}\n',
+            "blobs/sha256/" + config_digest.split(":", 1)[1]: config_bytes,
+            "blobs/sha256/" + layer_digest.split(":", 1)[1]: layer_bytes,
+            "blobs/sha256/" + manifest_digest.split(":", 1)[1]: manifest_bytes,
+        }
+        bundle_path = Path(directory, "bundle-1.tar")
+        with tarfile.open(bundle_path, "w") as archive:
+            for name, data in entries.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        bundle_path.chmod(0o600)
+        bundle_sha, bundle_bytes = local_images.file_sha256(bundle_path)
+        layers_digest = local_images.canonical_digest([layer_digest])
+        service_digest = local_images.canonical_digest({"image": "app:test", "build": {}})
+        receipt = local_images.seal_receipt({
+            "schema": local_images.RECEIPT_SCHEMA_V2,
+            "project": "app", "environment": "development",
+            "compose_project": "sandbox-host-app-development",
+            "commit": "a" * 40, "source_revision": "a" * 40,
+            "source_root_relative": ".", "platform": "linux/amd64",
+            "built_at": "2026-12-09T00:00:00Z",
+            "builder": {"engine_platform": "linux/amd64", "engine_version": "29.0", "compose_version": "2.0"},
+            "build_config_digest": local_images.canonical_digest({"web": service_digest}),
+            "services": {"web": {"role": "primary", "image": "app:test", "build_digest": service_digest,
+                                 "source": "built", "artifact": "image-1"}},
+            "artifacts": {"image-1": {
+                "refs": ["app:test"],
+                "image_id": config_digest,
+                "builder_image_id": "sha256:" + "3" * 64,
+                "manifest_digest": manifest_digest,
+                "config_digest": config_digest,
+                "layers_digest": layers_digest,
+                "platform": "linux/amd64",
+            }},
+            "bundles": {"bundle-1": {
+                "archive": "bundle-1.tar",
+                "archive_sha256": bundle_sha,
+                "archive_bytes": bundle_bytes,
+                "members": ["image-1"],
+            }},
+        })
+        receipt_path = Path(directory, "receipt.json")
+        receipt_path.write_text(json.dumps(receipt))
+        receipt_path.chmod(0o600)
+        return receipt, receipt_path, bundle_path, manifest_digest, layers_digest
+
+    def _run_push(self, receipt_path: Path, observations: list[dict], *, loaded: int = 0):
+        lease = MagicMock()
+        lease.__enter__.return_value = lease
+        published = []
+        def fake_publish(_remote, document, **_kwargs):
+            published.append(document)
+            body = {k: v for k, v in document.items() if k != "remote_receipt_digest"}
+            return local_images.canonical_digest(body)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(remote_local_images, "observe", side_effect=observations))
+            stack.enter_context(patch.object(remote_local_images, "_storage_admission", return_value=None))
+            stack.enter_context(patch.object(remote_local_images, "_reconcile_reservations", return_value=True))
+            stack.enter_context(patch.object(remote_local_images, "target_image_lease", return_value=lease))
+            stack.enter_context(patch.object(remote_local_images, "_checked", return_value="same-daemon"))
+            load = stack.enter_context(patch.object(remote_local_images, "load_archive", return_value={"state": "loaded"}))
+            stack.enter_context(patch.object(remote_local_images, "publish", side_effect=fake_publish))
+            stack.enter_context(patch.object(remote_local_images, "_commit_blob_cache_target", return_value={"state": "blob-cache-committed"}))
+            result = remote_local_images.push_receipt(
+                "synthetic", receipt_path, timeout=60, artifact_timeout=60,
+                machine_identity="synthetic", registered_host_digest="synthetic", entry={})
+        return result, load, published
+
+    def test_containerd_v2_cold_push_publishes_verified_manifest_digest_and_read_receipt_accepts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt, receipt_path, _bundle_path, manifest_digest, layers_digest = self._build_v2_bundle(Path(directory))
+            initial = {"schema": 1, "engine": "linux/amd64", "image_store": "containerd", "images": {}}
+            post_load = {
+                "schema": 1, "engine": "linux/amd64", "image_store": "containerd",
+                "images": {"app:test": {"present": True, "id": manifest_digest,
+                                        "platform": "linux/amd64", "layers_digest": layers_digest, "repo_digests": []}},
+            }
+            result, load, published = self._run_push(receipt_path, [initial, initial, post_load])
+            self.assertEqual(load.call_count, 1)
+            self.assertEqual(result["loaded"], ["image-1"])
+            self.assertEqual(published[0]["images"]["app:test"]["id"], manifest_digest)
+            doc = dict(published[0], remote_receipt_digest=result["remote_receipt_digest"])
+            with patch.object(remote_local_images, "_checked", return_value=json.dumps(doc)), \
+                 patch.object(remote_local_images._remote, "resolve_sandbox_home", return_value="/srv/sandbox"):
+                self.assertEqual(remote_local_images.read_receipt("synthetic", result["remote_receipt_digest"], entry={}), doc)
+
+    def test_containerd_v2_warm_skip_requires_unmodified_verified_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _receipt, receipt_path, bundle_path, manifest_digest, layers_digest = self._build_v2_bundle(Path(directory))
+            present = {
+                "schema": 1, "engine": "linux/amd64", "image_store": "containerd",
+                "images": {"app:test": {"present": True, "id": manifest_digest,
+                                        "platform": "linux/amd64", "layers_digest": layers_digest, "repo_digests": []}},
+            }
+            result, load, published = self._run_push(receipt_path, [present, present])
+            self.assertEqual(load.call_count, 0)
+            self.assertEqual(result["skipped"], ["image-1"])
+            self.assertEqual(published[0]["images"]["app:test"]["id"], manifest_digest)
+
+            # Wrong permissions must refuse before skipping.
+            bundle_path.chmod(0o644)
+            with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError, "archive_unsafe"):
+                self._run_push(receipt_path, [present, present])
+            bundle_path.chmod(0o600)
+
+            # Corrupt/tampered tar must refuse before skipping.
+            raw = bundle_path.read_bytes()
+            bundle_path.write_bytes(raw + b"\x00" * 512)
+            bundle_path.chmod(0o600)
+            with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError, "archive_changed"):
+                self._run_push(receipt_path, [present, present])
+
+            # Symlinked bundle must refuse before skipping.
+            other = Path(directory, "real-bundle.tar")
+            other.write_bytes(raw)
+            other.chmod(0o600)
+            bundle_path.unlink()
+            bundle_path.symlink_to(other)
+            with self.assertRaisesRegex(remote_local_images.RemoteLocalImageError, "archive_unsafe"):
+                self._run_push(receipt_path, [present, present])
+
+            # Bundle missing index.json must fail bundle_identities before skipping.
+            bundle_path.unlink()
+            with tarfile.open(other, "r:") as src, tarfile.open(bundle_path, "w") as dst:
+                for member in src.getmembers():
+                    if member.name in {"index.json", "oci-layout"}:
+                        continue
+                    dst.addfile(member, src.extractfile(member))
+            bundle_path.chmod(0o600)
+            with self.assertRaises(local_images.LocalImageError):
+                self._run_push(receipt_path, [present, present])
+
+    def test_classic_and_unproven_store_refuse_manifest_digest_in_push_receipt(self):
+        for store in ("classic", None):
+            with tempfile.TemporaryDirectory() as directory:
+                _receipt, receipt_path, _bundle_path, manifest_digest, layers_digest = self._build_v2_bundle(Path(directory))
+                initial = {"schema": 1, "engine": "linux/amd64", "image_store": store, "images": {}}
+                post_load = {
+                    "schema": 1, "engine": "linux/amd64", "image_store": store,
+                    "images": {"app:test": {"present": True, "id": manifest_digest,
+                                            "platform": "linux/amd64", "layers_digest": layers_digest, "repo_digests": []}},
+                }
+                with self.subTest(store=store), \
+                     self.assertRaisesRegex(remote_local_images.RemoteLocalImageError, "image_mismatch"):
+                    self._run_push(receipt_path, [initial, initial, post_load])

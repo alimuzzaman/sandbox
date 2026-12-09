@@ -116,8 +116,22 @@ except Exception: sys.exit(53)
             or local_images.canonical_digest(body) != digest \
             or document.get("schema") != local_images.remote_schema(document.get("local_receipt") or {}):
         raise RemoteLocalImageError("local_images_receipt_invalid")
-    local_images.validate_remote_v2(document)
+    # read_receipt() checks structural validity before live engine observation;
+    # compare_remote_receipt() enforces image_store == "containerd" against the live probe.
+    local_images.validate_remote_v2(document, allow_verified_manifest=True)
     return document
+
+
+def _require_safe_archive_file(archive: Path) -> None:
+    """Verify a local archive path is an owner-only regular non-symlink file."""
+    try:
+        info = archive.lstat()
+    except OSError:
+        raise RemoteLocalImageError("local_images_archive_unavailable") from None
+    if (archive.is_symlink() or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise RemoteLocalImageError("local_images_archive_unsafe")
 
 
 def observe(remote_name: str, receipt: dict, *, remote_receipt_digest: str | None = None,
@@ -786,14 +800,27 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
             upload_stats = None
             delta_commit_blobs = None
             fallback_reason = None
+            verified_v2_bundles = False
             if receipt["schema"] == local_images.RECEIPT_SCHEMA_V2:
+                if observation.get("image_store") == "containerd" and receipt["artifacts"]:
+                    for _bundle_key, bundle in sorted(receipt["bundles"].items()):
+                        bundle_path = path.parent / bundle["archive"]
+                        _require_safe_archive_file(bundle_path)
+                        local_images.bundle_identities(bundle_path, receipt["artifacts"])
+                        cur_digest, cur_size = local_images.file_sha256(bundle_path)
+                        if cur_size != bundle["archive_bytes"] or cur_digest != bundle["archive_sha256"]:
+                            raise RemoteLocalImageError("local_images_archive_changed")
+                    verified_v2_bundles = True
                 for key in sorted(receipt["artifacts"]):
-                    mismatch, _ = local_images.compare_images(receipt, observation, artifacts={key})
+                    mismatch, _ = local_images.compare_images(
+                        receipt, observation, artifacts={key},
+                        manifest_binding_verified=verified_v2_bundles)
                     (loaded if mismatch else skipped).append(key)
                 if loaded:
                     for key, bundle in receipt["bundles"].items():
                         bundle_path = path.parent / bundle["archive"]
-                        local_images.bundle_identities(bundle_path, receipt["artifacts"])
+                        if not verified_v2_bundles:
+                            local_images.bundle_identities(bundle_path, receipt["artifacts"])
                         resume_context = {
                             "schema": 1, "machine_identity": machine_identity,
                             "registered_host_digest": registered_host_digest,
@@ -908,6 +935,7 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
                             upload_stats["fallback_reason"] = fallback_reason
                         transferred_bundles.append(key)
                         transferred_bytes += bundle["archive_bytes"]
+                    verified_v2_bundles = True
                     remaining(120)
                     lease.require()
                     observation = observe(remote_name, receipt, timeout=remaining(120), entry=entry)
@@ -933,7 +961,8 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
                         raise RemoteLocalImageError("local_images_image_mismatch")
                     loaded.append(key)
                     transferred_bytes += artifact["archive_bytes"]
-            mismatches, verified = local_images.compare_images(receipt, observation)
+            mismatches, verified = local_images.compare_images(
+                receipt, observation, manifest_binding_verified=verified_v2_bundles)
             if mismatches:
                 raise RemoteLocalImageError("local_images_image_mismatch")
             engine_id = _checked(entry, "docker info --format '{{.ID}}'",

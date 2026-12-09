@@ -1251,87 +1251,120 @@ class ForgetError(hosting.HostingError):
         self.code = code
 
 
-def _forget_dns_rows(state: dict, key: str, record: dict | None) -> list[dict]:
-    """What the record knew about its DNS: the rows a later cleanup would act on."""
-    held = _records_held_elsewhere(state, key)
-    rows = []
-    for item in _target_dns_records(record):
-        applied = item.get("applied") if isinstance(item.get("applied"), dict) else {}
-        previous = item.get("previous") if isinstance(item.get("previous"), dict) else {}
-        rows.append({
-            "zone_id": item.get("zone_id"),
-            "record_id": item.get("created_id") or previous.get("id") or applied.get("id"),
-            # Rows saved before snapshots existed keep only ``previous``.
-            "name": applied.get("name") or previous.get("name"),
-            "type": applied.get("type") or previous.get("type"),
-            "content": applied.get("content"),
-            "previous_content": previous.get("content"),
-            "created_by_sandbox": bool(item.get("created_id")),
-            "had_previous": bool(previous),
-            "shared_with_other_target": bool(_record_identities(item) & held),
-        })
-    return rows
+def _forget_row(item: dict, held: set) -> dict:
+    """One saved DNS row as ``forget`` reports it."""
+    applied = item.get("applied") if isinstance(item.get("applied"), dict) else {}
+    previous = item.get("previous") if isinstance(item.get("previous"), dict) else {}
+    return {
+        "zone_id": item.get("zone_id"),
+        "record_id": item.get("created_id") or previous.get("id") or applied.get("id"),
+        # Rows saved before snapshots existed keep only ``previous``.
+        "name": applied.get("name") or previous.get("name"),
+        "type": applied.get("type") or previous.get("type"),
+        "content": applied.get("content"),
+        "previous_content": previous.get("content"),
+        "created_by_sandbox": bool(item.get("created_id")),
+        "had_previous": bool(previous),
+        "shared_with_other_target": bool(_record_identities(item) & held),
+    }
 
 
-def forget(remote_name: str, project: str, environment: str, *, registered: bool,
-           confirm: bool = False, lock_wait: float = 60) -> dict:
+def forget(remote_name: str, project: str, environment: str, *, confirm: bool = False,
+           lock_wait: float = 60, stacks=None) -> dict:
     """Drop a hosted target's local state entry without contacting anything.
 
-    For a target whose server is gone. Refuses while ``remote_name`` is still a
-    registered remote: a live server's target goes through ``destroy``, which
-    tears it down first. The result lists the DNS rows the record held, because
+    For a target whose server is gone. Under the remote's registration lock it
+    refuses while ``remote_name`` is still registered: a live server's target
+    goes through ``destroy``, which tears it down first. Only this target's
+    entry goes, with any colliding-name placeholder an interrupted destroy left
+    (it holds nothing else); a real target with a colliding name is kept. The
+    result lists every DNS row the entry and its cleanup markers held, because
     after this nothing else records them; Cloudflare itself is never called.
-    Without ``confirm`` it only reports.
+    ``stacks(confirm)`` runs under the same locks and reports (and with
+    ``confirm`` forgets) this machine's stack records for the target. Without
+    ``confirm`` nothing changes.
     """
     from sandbox.hosting.recovery.repository import RecoveryRepository
     key = f"{remote_name}/{project}/{environment}"
-    if registered:
-        raise ForgetError(
-            f"{remote_name} is still a registered remote; use `sb host destroy` for its targets, "
-            "or `sb remote remove` it first if the server is gone", "remote_still_registered")
     repository = RecoveryRepository()
-    keys = namesakes(remote_name, project, environment)
-    with repository.state_lock(timeout_seconds=lock_wait):
-        state = hosting.load_host_state()
-        hosts = state.get("hosts", {})
-        present = [owned for owned in keys if owned in hosts]
-        record = hosts.get(key)
-        result = {
-            "target": key, "state": "found" if present else "absent", "keys": present,
-            "dns_records": _forget_dns_rows(state, key, record),
-            "dns_cleanup_pending": _dns_cleanup_rows(state, key),
-            "coverage_release_pending": state.get("coverage_release_pending", {}).get(key) or [],
-        }
-        if not confirm or not (present or result["dns_cleanup_pending"]
-                               or result["coverage_release_pending"]):
-            return result
-        for owned in present:
-            hosts.pop(owned, None)
-        _set_dns_cleanup(state, key, [])
-        markers = state.get("coverage_release_pending")
-        if isinstance(markers, dict):
-            markers.pop(key, None)
-        repository._write(state)
-    result["state"] = "forgotten" if present else "absent"
+    deadline = time.monotonic() + lock_wait
+    with contextlib.ExitStack() as owned:
+        owned.enter_context(remote.registered_remote_lock(
+            remote.registration_lock_name(remote_name), timeout_seconds=lock_wait))
+        if remote.get_remote(remote_name, adopt_joined=False):
+            raise ForgetError(
+                f"{remote_name} is still a registered remote; use `sb host destroy` for its targets, "
+                "or `sb remote remove` it first if the server is gone", "remote_still_registered")
+        for owned_key in namesakes(remote_name, project, environment):
+            owned.enter_context(_bounded_lock(
+                lambda timeout, owned_key=owned_key: repository.target_mutation_port(
+                    "destroy", timeout_seconds=timeout).target_mutation_transaction(owned_key),
+                f"the target lock of {owned_key} (an apply, recovery or retire of this target holds it)",
+                deadline))
+        with _bounded_lock(lambda timeout: repository.state_lock(timeout_seconds=timeout),
+                           STATE_LOCK_LABEL, deadline):
+            state = hosting.load_host_state()
+            hosts = state.get("hosts", {})
+            drop = [owned for owned in namesakes(remote_name, project, environment)
+                    if owned == key and owned in hosts
+                    or owned != key and _fence_only(hosts.get(owned))]
+            held = _records_held_elsewhere(state, key)
+            coverage = state.get("coverage_release_pending", {}).get(key) or []
+            result = {
+                "target": key, "keys": drop,
+                "dns_records": [_forget_row(item, held) for item in _target_dns_records(hosts.get(key))],
+                "dns_cleanup_pending": [_forget_row(item, held) for item in _dns_cleanup_rows(state, key)],
+                "coverage_release_pending": coverage if isinstance(coverage, list) else [coverage],
+            }
+            markers = bool(result["dns_cleanup_pending"] or result["coverage_release_pending"])
+            result["state"] = "found" if key in drop else "markers_only" if markers else "absent"
+            result["stacks"] = stacks(False) if stacks is not None else []
+            if not confirm or result["state"] == "absent" and not result["stacks"]:
+                return result
+            for owned in drop:
+                hosts.pop(owned, None)
+            _set_dns_cleanup(state, key, [])
+            pending = state.get("coverage_release_pending")
+            if isinstance(pending, dict):
+                pending.pop(key, None)
+                if not pending:
+                    state.pop("coverage_release_pending")
+            repository._write(state)
+            if stacks is not None:
+                result["stacks"] = stacks(True)
+    result["state"] = {"found": "forgotten", "markers_only": "markers_cleared"}.get(
+        result["state"], result["state"])
     return result
 
 
+def _dns_line(row: dict, label: str) -> str:
+    target = row.get("content") or (f"unrecorded, last saved {row['previous_content']}"
+                                     if row.get("previous_content") else "?")
+    return (f"  {label} {row.get('type') or '?'} {row.get('name') or '?'} -> {target} "
+            f"(zone {row.get('zone_id')}, record {row.get('record_id')}"
+            + (", shared with another target" if row.get("shared_with_other_target") else "") + ")")
+
+
 def render_forget(result: dict, *, confirmed: bool) -> str:
-    verb = "forgot" if confirmed and result["state"] == "forgotten" else "would forget"
-    if result["state"] == "absent":
-        lines = [f"{result['target']}: no local state entry"]
+    done = result["state"] in {"forgotten", "markers_cleared"}
+    verb = "forgot" if done else "would forget"
+    lines = []
+    if result["keys"]:
+        lines.append(f"{result['target']}: {verb} {', '.join(result['keys'])} (local state only)")
+    elif result["state"] in {"markers_only", "markers_cleared"}:
+        lines.append(f"{result['target']}: no state entry; {verb} its cleanup markers")
     else:
-        lines = [f"{result['target']}: {verb} {', '.join(result['keys'])} (local state only)"]
-    for row in result["dns_records"]:
-        target = row.get("content") or (f"unrecorded, last saved {row['previous_content']}"
-                                         if row.get("previous_content") else "?")
-        lines.append(f"  dns {row.get('type') or '?'} {row.get('name') or '?'} -> {target} "
-                     f"(zone {row.get('zone_id')}, record {row.get('record_id')}"
-                     + (", shared with another target" if row["shared_with_other_target"] else "") + ")")
-    if result["dns_records"]:
+        lines.append(f"{result['target']}: nothing to forget")
+    lines += [_dns_line(row, "dns") for row in result["dns_records"]]
+    lines += [_dns_line(row, "dns cleanup pending") for row in result["dns_cleanup_pending"]]
+    lines += [f"  shared coverage release pending in zone {zone}" for zone in result["coverage_release_pending"]]
+    for stack in result.get("stacks") or []:
+        lines.append(f"  stack record {stack.get('slug')}: {stack.get('status')}"
+                     + (f" ({stack['reason']})" if stack.get("reason") else ""))
+    if result["dns_records"] or result["dns_cleanup_pending"]:
         lines.append("  Cloudflare was not changed; these records remain until removed there.")
-    if not confirmed and result["state"] != "absent":
-        lines.append("  re-run with --confirm to drop the entry")
+    if not confirmed and (result["state"] != "absent" or result.get("stacks")):
+        lines.append("  re-run with --confirm to drop them")
     return "\n".join(lines)
 
 

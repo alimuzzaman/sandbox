@@ -1577,6 +1577,36 @@ def forget_stack(registry: stack_registry.Registry, record: dict, *, guarded: bo
     return {"stack_dir": "kept_shared" if others else "removed"}
 
 
+def forget_unreachable_target_stacks(remote_name: str, project: str, environment: str,
+                                     confirm: bool) -> list[dict]:
+    """For ``sb host forget``: this machine's stack records of a target whose server is gone.
+
+    Without ``confirm`` it only lists them. With it, each record and its local
+    files go as in ``stack down`` (guarded); the remote lifetime record lived on
+    the dead server, so nothing remote is released, and stack mail names are
+    left for the next apply on this machine to sweep (releasing them would
+    contact the tailnet). Never raises.
+    """
+    out: list[dict] = []
+    try:
+        with stack_registry.locked(timeout_seconds=60) as registry:
+            for record in list(stack_registry.records_for_remote(registry.data, remote_name)):
+                if (record.get("project"), record.get("environment")) != (project, environment):
+                    continue
+                if not confirm:
+                    out.append({"slug": record.get("slug"), "status": "would_remove"})
+                    continue
+                try:
+                    forget_stack(registry, record, guarded=True)
+                    out.append({"slug": record["slug"], "status": "removed"})
+                except (OSError, RuntimeError) as exc:
+                    out.append({"slug": record.get("slug"), "status": "kept",
+                                "reason": type(exc).__name__})
+    except (TimeoutError, OSError, stack_registry.StackRegistryError) as exc:
+        out.append({"status": "kept", "reason": type(exc).__name__})
+    return out
+
+
 def forget_destroyed_target(entry: dict, remote_name: str, project: str, environment: str) -> dict:
     """After ``sb host destroy``: release the target's lifetime record and local stacks.
 

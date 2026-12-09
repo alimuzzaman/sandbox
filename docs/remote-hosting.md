@@ -4765,3 +4765,35 @@ budget is claimed. Saved read-only host evidence reports MaxStartups 10:30:100,
 MaxSessions 10 per TCP connection, LoginGraceTime 120 s and MaxAuthTries 6.
 The serial authentication budget stays below ten; unrelated logins can still
 reach the shared threshold. No host configuration was changed.
+
+### Layer-delta v2 transfer and remote blob cache (protocol 33)
+
+For `sandbox.host.local-images.v2` bundles (`bundle-1.tar`), `push-local` inspects
+the local tar layout (`blobs/sha256/*` spans `>= 64 KiB` plus exact tar framing)
+and probes `$SANDBOX_HOME/runtime/host-local-images/blobs/sha256/` under
+read-only permissions checks before uploading:
+
+- **Cold cache / first push:** Uploads full tar bytes through `schema: 2` sparse
+  chunks, verifies end-to-end SHA-256 against the receipt before `docker image
+  load`, atomically stages new blobs (`0o600`) under `blobs/staging/` after
+  Docker exits `0`, and promotes/pins them into `blobs/sha256/` and
+  `blobs/targets/` only after remote receipt publication succeeds.
+- **Warm cache / repeat pushes:** Streams only tar headers, metadata, and blobs
+  missing from the remote cache over the same parallel chunk transport. The
+  remote coordinator reassembles and verifies every cached blob's SHA-256 and
+  the full reconstructed archive SHA-256 (`bundle_digest`) before quarantine and
+  `docker image load`.
+- **Retention & reclamation:** Keeps blobs referenced by the newest two
+  published receipts per `(project, environment)` target, enforces a 14-day TTL
+  and a 4 GiB cap, and reclaims unreferenced/expired blobs during fenced
+  reconciliation before storage admission.
+- **Explicit fallbacks & closed security:** Permission/symlink/hardlink defects in
+  `blobs/` refuse closed (`local_images_unsafe_blob_cache`). Pre-load cached
+  blob or reassembly mismatches (`load == "not_started"`), un-analyzable local
+  archives, oversized delta manifests, or older unsupported runtimes at the
+  transport layer fall back once to a full `schema: 1` chunk upload (note CLI
+  readiness gates enforce `CONTROL_PROTOCOL_SPOKEN >= 33` before invoking the
+  transport unless migrated, while older `<= 32` controllers continue working
+  with protocol-33 hosts via `schema: 1`) and report
+  `upload.transfer_mode = "full_fallback"` with `upload.fallback_reason` plus
+  `cached_bytes`, `delta_saved_bytes`, and `uploaded_bytes` in `--json` output.

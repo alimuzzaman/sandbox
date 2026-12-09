@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 from sandbox.core import _remote
-from sandbox.hosting import local_images, resumable_upload, chunk_upload
+from sandbox.hosting import local_images, resumable_upload, chunk_upload, blob_delta
 from sandbox.resources.storage_floor import RESERVATION_RELEASE_PROGRAM
 
 _REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -200,7 +200,8 @@ _RESUMABLE_STAGE_PROGRAM = RESERVATION_RELEASE_PROGRAM + resumable_upload.STAGE_
 def load_archive(remote_name: str, archive: Path, artifact: dict, *, timeout: int,
                  progress=None, cancelled=None, entry: dict | None = None,
                  reservation_id: str | None = None, on_started=None,
-                 resume_context: dict | None = None, upload_streams: int = 8) -> dict:
+                 resume_context: dict | None = None, upload_streams: int = 8,
+                 delta_plan: dict | None = None) -> dict:
     """V2 uses independent chunks; the legacy path remains for unbound callers."""
     if type(upload_streams) is not int or not 1 <= upload_streams <= 8:
         raise RemoteLocalImageError("local_images_upload_streams_invalid", "--upload-streams must be 1–8; default 8, explicit serial fallback 1.")
@@ -216,8 +217,10 @@ def load_archive(remote_name: str, archive: Path, artifact: dict, *, timeout: in
             or resume_context.get("archive_bytes") != artifact["archive_bytes"]):
         raise RemoteLocalImageError("local_images_receipt_invalid")
     from sandbox.transports.chunk_local_images import load_chunks
-    return load_chunks(_entry(remote_name) if entry is None else entry, archive, resume_context, reservation_id,
-        timeout=timeout, streams=upload_streams, progress=progress, cancelled=cancelled, on_started=on_started)
+    chunk_kwargs = dict(timeout=timeout, streams=upload_streams, progress=progress, cancelled=cancelled, on_started=on_started)
+    if delta_plan is not None:
+        chunk_kwargs["delta_plan"] = delta_plan
+    return load_chunks(_entry(remote_name) if entry is None else entry, archive, resume_context, reservation_id, **chunk_kwargs)
 
 
 def _prefix_load_archive(remote_name: str, archive: Path, artifact: dict, *, timeout: int,
@@ -497,7 +500,7 @@ def target_image_lease(remote_name: str, project: str, environment: str,
     return _TransferLease(entry, timeout=timeout)
 
 
-_RECONCILE_PROGRAM = RESERVATION_RELEASE_PROGRAM + resumable_upload.UPLOAD_HELPERS_PROGRAM + chunk_upload.CLEANUP_PROGRAM + r"""
+_RECONCILE_PROGRAM = RESERVATION_RELEASE_PROGRAM + resumable_upload.UPLOAD_HELPERS_PROGRAM + chunk_upload.CLEANUP_PROGRAM + blob_delta.BLOB_CACHE_CLEANUP_PROGRAM + r"""
 import fcntl,json,os,stat,sys
 root,target=sys.argv[1:3]
 keep=sys.argv[3] if len(sys.argv)>3 and sys.argv[3]!='-' else None
@@ -520,6 +523,13 @@ try:
   # an attributable cache remains untouched.
   if os.path.exists(store):release_storage_reservation(store,None,orphan_target=os.path.normpath(os.path.join(os.path.dirname(os.path.dirname(root)),'deploy-src',project)))
  cleanup_chunk_plans(root+'/chunks',keep_receipt=keep,evict_other=True,release=release)
+ try:
+  cleanup_blob_cache(root+'/blobs')
+ except ValueError as err:
+  if err.args and err.args[0]=='unsafe_blob_cache':
+   print(json.dumps({'safe':False,'code':'unsafe_blob_cache'},separators=(',',':')))
+   sys.exit(0)
+  raise
  if os.path.exists(store):release_storage_reservation(store,None,orphan_target=target)
  done(True)
 finally: os.close(fd)
@@ -531,7 +541,97 @@ def _reconcile_reservations(entry: dict, receipt: dict, *, timeout: float = 30) 
     root = _local_image_root(entry)
     target = posixpath.normpath(posixpath.join(_remote.resolve_sandbox_home(entry), "deploy-src", receipt["project"]))
     output = _checked(entry, shlex.join(["python3", "-c", _RECONCILE_PROGRAM, root, target, receipt["receipt_digest"] if receipt.get("schema") == local_images.RECEIPT_SCHEMA_V2 else "-"]), timeout=timeout)
-    return json.loads(output) == {"safe": True}
+    parsed = json.loads(output)
+    if isinstance(parsed, dict) and parsed.get("code") == "unsafe_blob_cache":
+        raise RemoteLocalImageError(
+            "local_images_unsafe_blob_cache",
+            "remote blob cache directory or entry failed permission verification",
+        )
+    return parsed == {"safe": True}
+
+
+def _parse_json_line(stdout: str | bytes | None):
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", errors="replace")
+    if not isinstance(stdout, str):
+        return None
+    for line in reversed(stdout.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            return local_images._json_loads_closed(stripped)
+        except (ValueError, UnicodeError):
+            return None
+    return None
+
+
+def _probe_remote_blobs(entry: dict, blobs: list[dict], *, timeout: float = 60) -> set[str]:
+    """Ask the remote host which content-addressed blobs exist in its verified cache."""
+    from sandbox.transports.chunk_failures import worker_failure
+    root = _local_image_root(entry)
+    command = shlex.join(["python3", "-c", blob_delta.PROBE_BLOBS_PROGRAM, root])
+    stdin_payload = json.dumps({"schema": 1, "blobs": blobs}, sort_keys=True, separators=(",", ":")) + "\n"
+    try:
+        result = _remote.ssh_run(entry, command, timeout=max(1, int(timeout)), input_data=stdin_payload)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise
+        raise RemoteLocalImageError(
+            "local_images_delta_protocol_unsupported",
+            "remote blob inventory probe unavailable",
+            failure={"phase": "blob_probe", "values": {}, "effects": {"cache": "unchanged", "load": "not_started", "reservation": "retained"}},
+        ) from None
+    parsed = _parse_json_line(result.stdout)
+    detail = worker_failure(parsed)
+    if detail is not None:
+        if parsed.get("code") == "unsafe_blob_cache":
+            raise RemoteLocalImageError(
+                "local_images_unsafe_blob_cache",
+                "remote blob cache directory or entry failed permission verification",
+                failure=detail,
+            )
+        raise RemoteLocalImageError("local_images_" + parsed["code"], failure=detail)
+    if (result.returncode != 0 or not isinstance(parsed, dict)
+            or parsed.get("state") != "blob-inventory"
+            or not isinstance(parsed.get("present"), list)
+            or any(not isinstance(item, str) or _DIGEST.fullmatch(item) is None for item in parsed["present"])):
+        raise RemoteLocalImageError(
+            "local_images_delta_protocol_unsupported",
+            "remote blob inventory probe did not return a valid inventory",
+            failure={"phase": "blob_probe", "values": {}, "effects": {"cache": "unchanged", "load": "not_started", "reservation": "retained"}},
+        )
+    return set(parsed["present"])
+
+
+def _commit_blob_cache_target(entry: dict, *, project: str, environment: str,
+                              receipt_digest: str, blob_digests: list[str],
+                              timeout: float = 60) -> dict | None:
+    """Record a published receipt's blob pins and apply bounded remote cache retention."""
+    from sandbox.transports.chunk_failures import worker_failure
+    root = _local_image_root(entry)
+    command = shlex.join(["python3", "-c", blob_delta.COMMIT_BLOBS_PROGRAM, root, str(max(1, int(timeout)))])
+    stdin_payload = json.dumps({
+        "schema": 1,
+        "project": project,
+        "environment": environment,
+        "receipt_digest": receipt_digest,
+        "blobs": blob_digests,
+    }, sort_keys=True, separators=(",", ":")) + "\n"
+    result = _remote.ssh_run(entry, command, timeout=max(1, int(timeout)), input_data=stdin_payload)
+    parsed = _parse_json_line(result.stdout)
+    detail = worker_failure(parsed)
+    if detail is not None:
+        if parsed.get("code") == "unsafe_blob_cache":
+            raise RemoteLocalImageError(
+                "local_images_unsafe_blob_cache",
+                "remote blob cache directory or entry failed permission verification",
+                failure=detail,
+            )
+        raise RemoteLocalImageError("local_images_" + parsed["code"], failure=detail)
+    if result.returncode != 0 or not isinstance(parsed, dict) or parsed.get("state") != "blob-cache-committed":
+        return None
+    return parsed
 
 
 def inspect_storage(remote_name: str, *, receipt_path_value=None, project=None, environment=None) -> dict:
@@ -626,13 +726,14 @@ def _release_reservation(entry: dict, receipt: dict, reservation_id: str) -> Non
 def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: int,
                  artifact_timeout: int, machine_identity: str,
                  registered_host_digest: str, progress=None, upload_streams: int | None = None,
-                 entry: dict | None = None) -> dict:
+                 entry: dict | None = None, remote_control_protocol: int | None = None) -> dict:
     deadline = time.monotonic() + timeout
     wrote = False
     reservation_id = None
     worker_may_run = False
     cleanup_pending = False
     bundle_receipt = False
+    failed_exc = None
 
     def mark_write():
         nonlocal wrote
@@ -683,23 +784,100 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
                 raise RemoteLocalImageError("local_images_daemon_unavailable")
             transferred_bundles, transferred_bytes = [], 0
             upload_stats = None
+            delta_commit_blobs = None
+            fallback_reason = None
             if receipt["schema"] == local_images.RECEIPT_SCHEMA_V2:
                 for key in sorted(receipt["artifacts"]):
                     mismatch, _ = local_images.compare_images(receipt, observation, artifacts={key})
                     (loaded if mismatch else skipped).append(key)
                 if loaded:
                     for key, bundle in receipt["bundles"].items():
-                        local_images.bundle_identities(path.parent / bundle["archive"], receipt["artifacts"])
+                        bundle_path = path.parent / bundle["archive"]
+                        local_images.bundle_identities(bundle_path, receipt["artifacts"])
+                        resume_context = {
+                            "schema": 1, "machine_identity": machine_identity,
+                            "registered_host_digest": registered_host_digest,
+                            "project": receipt["project"], "environment": receipt["environment"],
+                            "receipt_digest": receipt["receipt_digest"],
+                            "bundle_digest": bundle["archive_sha256"], "archive_bytes": bundle["archive_bytes"],
+                        }
+                        delta_plan = None
+                        analysis = None
+                        if remote_control_protocol is not None and remote_control_protocol < blob_delta.DELTA_MIN_CONTROL_PROTOCOL:
+                            fallback_reason = "remote_runtime_unsupported"
+                        elif bundle_path.is_file():
+                            try:
+                                analysis = blob_delta.analyze_bundle(bundle_path)
+                            except local_images.LocalImageError:
+                                cur_digest, cur_size = local_images.file_sha256(bundle_path)
+                                if cur_size != bundle["archive_bytes"] or cur_digest != bundle["archive_sha256"]:
+                                    raise RemoteLocalImageError("local_images_archive_changed") from None
+                                analysis = None
+                                fallback_reason = "bundle_analysis_unavailable"
+                            if analysis is not None:
+                                if (analysis["archive_bytes"] != bundle["archive_bytes"]
+                                        or analysis["archive_sha256"] != bundle["archive_sha256"]):
+                                    raise RemoteLocalImageError("local_images_archive_changed")
+                                if analysis["blobs"]:
+                                    probe_items = [{"digest": b["digest"], "bytes": b["bytes"]} for b in analysis["blobs"]]
+                                    try:
+                                        present = _probe_remote_blobs(entry, probe_items, timeout=remaining(60))
+                                    except RemoteLocalImageError as probe_err:
+                                        if probe_err.code == "local_images_delta_protocol_unsupported":
+                                            fallback_reason = "remote_runtime_unsupported"
+                                        else:
+                                            raise
+                                    else:
+                                        delta_plan = blob_delta.build_delta_plan(analysis, present)
+                                        delta_commit_blobs = delta_plan["all_blob_digests"]
+
+                        def _run_load(cur_reservation, cur_plan):
+                            load_kwargs = dict(
+                                timeout=remaining(artifact_timeout), progress=progress,
+                                cancelled=lease.lost, entry=entry, reservation_id=cur_reservation,
+                                on_started=worker_started, upload_streams=streams, resume_context=resume_context,
+                            )
+                            if cur_plan is not None:
+                                load_kwargs["delta_plan"] = cur_plan
+                            return load_archive(remote_name, bundle_path, bundle, **load_kwargs)
+
                         try:
-                            upload_stats = load_archive(remote_name, path.parent / bundle["archive"], bundle,
-                                         timeout=remaining(artifact_timeout), progress=progress,
-                                         cancelled=lease.lost, entry=entry, reservation_id=reservation_id,
-                                         on_started=worker_started, upload_streams=streams, resume_context={
-                                             "schema": 1, "machine_identity": machine_identity,
-                                             "registered_host_digest": registered_host_digest,
-                                             "project": receipt["project"], "environment": receipt["environment"],
-                                             "receipt_digest": receipt["receipt_digest"],
-                                             "bundle_digest": bundle["archive_sha256"], "archive_bytes": bundle["archive_bytes"]})
+                            try:
+                                upload_stats = _run_load(reservation_id, delta_plan)
+                            except RemoteLocalImageError as error:
+                                fallback_codes = {
+                                    "local_images_cached_blob_mismatch": "cached_blob_mismatch",
+                                    "local_images_reassembly_hash_mismatch": "reassembly_hash_mismatch",
+                                    "local_images_delta_protocol_unsupported": "remote_runtime_unsupported",
+                                }
+                                effects = (error.failure or {}).get("effects") or {}
+                                if (delta_plan is not None and error.code in fallback_codes
+                                        and effects.get("load") == "not_started"):
+                                    cause = ((error.failure or {}).get("values") or {}).get("cause")
+                                    fallback_reason = (
+                                        "delta_manifest_too_large"
+                                        if error.code == "local_images_delta_protocol_unsupported"
+                                        and cause == "delta_manifest_too_large"
+                                        else fallback_codes[error.code]
+                                    )
+                                    lease.require()
+                                    if effects.get("reservation") == "released":
+                                        reservation_id = None
+                                    elif effects.get("reservation") == "unknown" or worker_may_run:
+                                        if _reconcile_reservations(entry, receipt, timeout=remaining(30)):
+                                            reservation_id = None
+                                        else:
+                                            raise
+                                    worker_may_run = False
+                                    if reservation_id is None:
+                                        reservation_id = _storage_admission(
+                                            entry, receipt, observation, timeout=remaining(60), before_write=mark_write)
+                                    lease.require()
+                                    if progress is not None:
+                                        progress(f"Delta transfer fell back to full upload ({fallback_reason})")
+                                    upload_stats = _run_load(reservation_id, None)
+                                else:
+                                    raise
                         except Exception as error:
                             # Once the acknowledged worker exits before quarantine,
                             # a free fence proves these reservations are orphans.
@@ -713,6 +891,9 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
                                     pass  # Keep the original error and the pin.
                             raise
                         reservation_id = None  # Worker acknowledged load and durable release.
+                        if isinstance(upload_stats, dict) and fallback_reason is not None:
+                            upload_stats["transfer_mode"] = "full_fallback"
+                            upload_stats["fallback_reason"] = fallback_reason
                         transferred_bundles.append(key)
                         transferred_bytes += bundle["archive_bytes"]
                     remaining(120)
@@ -757,13 +938,33 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
             digest = publish(remote_name, document, timeout=remaining(60), entry=entry)
             remaining(60)
             lease.require()
+            if loaded and delta_commit_blobs and fallback_reason is None:
+                try:
+                    committed = _commit_blob_cache_target(
+                        entry, project=receipt["project"], environment=receipt["environment"],
+                        receipt_digest=receipt["receipt_digest"], blob_digests=delta_commit_blobs,
+                        timeout=remaining(60))
+                    if isinstance(upload_stats, dict):
+                        upload_stats["blob_cache_committed"] = committed is not None
+                except RemoteLocalImageError as commit_err:
+                    if commit_err.code == "local_images_unsafe_blob_cache":
+                        raise
+                    if isinstance(upload_stats, dict):
+                        upload_stats["blob_cache_committed"] = False
+                except (OSError, subprocess.SubprocessError):
+                    if isinstance(upload_stats, dict):
+                        upload_stats["blob_cache_committed"] = False
+            elif isinstance(upload_stats, dict):
+                upload_stats.setdefault("blob_cache_committed", False)
     except (RemoteLocalImageError, subprocess.TimeoutExpired) as exc:
         # Reclassify timeouts using the aggregate clock, including a step that
         # returns late or an admission helper that converts timeout to refusal.
         remaining(1)
         if isinstance(exc, subprocess.TimeoutExpired):
-            raise RemoteLocalImageError(
-                "local_images_transfer_unknown" if wrote else "local_images_transfer_timeout") from None
+            failed_exc = RemoteLocalImageError(
+                "local_images_transfer_unknown" if wrote else "local_images_transfer_timeout")
+            raise failed_exc from None
+        failed_exc = exc
         raise
     finally:
         if reservation_id is not None and not worker_may_run:
@@ -771,6 +972,10 @@ def push_receipt(remote_name: str, receipt_path_value: str | Path, *, timeout: i
             # an exhausted controller deadline; failure retains the reservation.
             try:
                 _release_reservation(entry, receipt, reservation_id)
+                if (isinstance(failed_exc, RemoteLocalImageError)
+                        and isinstance(failed_exc.failure, dict)
+                        and isinstance(failed_exc.failure.get("effects"), dict)):
+                    failed_exc.failure["effects"]["reservation"] = "released"
             except Exception:
                 cleanup_pending = True
                 if progress is not None:

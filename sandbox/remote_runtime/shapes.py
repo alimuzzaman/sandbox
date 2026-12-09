@@ -72,6 +72,7 @@ SHAPE_SOURCES = (
     "sandbox/hosting/local_images.py",
     "sandbox/hosting/resumable_upload.py",
     "sandbox/hosting/chunk_upload.py",
+    "sandbox/hosting/blob_delta.py",
     "sandbox/transports/chunk_local_images.py",
     "sandbox/transports/chunk_connections.py",
     "sandbox/transports/chunk_failures.py",

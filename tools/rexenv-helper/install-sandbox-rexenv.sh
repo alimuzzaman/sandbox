@@ -177,12 +177,19 @@ else
   say "pasta has no --host-lo-to-ns-lo: older passt already forwards to the namespace's loopback"
 fi
 CONTROLLER_HOME=$(getent passwd "$CONTROLLER" | cut -d: -f6)
-UPSTREAM_DNS=$(
-  for f in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
+# The first IPv4, non-loopback nameserver in the first file that has one. No
+# pipe into head: under pipefail a second writer's SIGPIPE would end the
+# installer with 141 and no message.
+first_upstream_dns() {
+  local f found
+  for f in "$@"; do
     [[ -r $f ]] || continue
-    awk '/^nameserver[[:space:]]+/ { if ($2 ~ /^[0-9.]+$/ && $2 !~ /^127\./) { print $2; exit } }' "$f"
-  done | head -n 1
-)
+    found=$(awk '/^nameserver[[:space:]]+/ { if ($2 ~ /^[0-9.]+$/ && $2 !~ /^127\./) { print $2; exit } }' "$f")
+    if [[ -n $found ]]; then echo "$found"; return 0; fi
+  done
+  return 0
+}
+UPSTREAM_DNS=$(first_upstream_dns /run/systemd/resolve/resolv.conf /etc/resolv.conf)
 UPSTREAM_DNS=${UPSTREAM_DNS:-1.1.1.1}
 
 say "user and group $USER_NAME"

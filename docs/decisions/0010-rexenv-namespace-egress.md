@@ -88,7 +88,7 @@ forwards, the Docker runtime or Miu's RexEnv.
   `ExecStartPre`, and `sandbox-rexenv.service` runs it as root
   (`ExecStartPre=+`), so neither starts without the current table, and an
   address that changed since boot is picked up at the next start instead of
-  refusing it. Under systemd 257, `ExecStartPre=+` drops `User=` but keeps the
+  refusing it. Under systemd 255 (xspeed-dev) and 257, `ExecStartPre=+` drops `User=` but keeps the
   unit's `NetworkNamespacePath=` and its mount namespace (the private `/run`,
   so no `/run/netns`). The program therefore runs every `ip` and `nft` call
   through `nsenter --mount=/proc/1/ns/mnt --net=/proc/1/ns/net`, never in the
@@ -113,9 +113,9 @@ forwards, the Docker runtime or Miu's RexEnv.
   helper's `run` already refuses a working directory outside them;
   `link_plugins` (`sandbox/runtimes/rexenv/adapter.py`) does not check its
   sources yet, and gets that check in the adapter-wiring change.
-- **Chosen:** a private `/run` (`TemporaryFileSystem=/run`, then
-  `BindPaths=/run/sandbox-rexenv` for the service's runtime directory) on the
-  service and the `run` units. The network namespace does not cover Unix
+- **Chosen:** a private `/run` (`TemporaryFileSystem=/run`) on the service and
+  the `run` units; the service also gets `BindPaths=/run/sandbox-rexenv`, its
+  runtime directory, which the `run` units do not need. The network namespace does not cover Unix
   sockets in the filesystem, and on xspeed-dev `/run` holds world-writable
   ones: `tailscaled.sock`, `mysqld.sock`, `.s.PGSQL.5432` (which bypass
   rule 5), systemd-resolved's varlink socket and dhcpcd's. Hiding single paths
@@ -125,7 +125,10 @@ forwards, the Docker runtime or Miu's RexEnv.
   namespace's `resolv.conf` bind still applies when the host's
   `/etc/resolv.conf` links into `/run`. `InaccessiblePaths=` keeps
   `/var/lib/tailscale`. Abstract sockets belong to the network namespace. The
-  `run` units already had `PrivateTmp=yes`.
+  `run` units already had `PrivateTmp=yes`. Side effect: `/dev/log` links to
+  `/run/systemd/journal/dev-log`, which is not there, so a `syslog()` call
+  from plugin PHP, nginx or MariaDB is dropped without an error; stdout and
+  stderr still reach the journal through descriptors systemd connects first.
 - **Rejected:** `PrivateTmp=yes` on `sandbox-rexenv.service`. With
   `KillMode=process`, nginx, PHP-FPM and MariaDB outlive a restart of
   `rexenv --headless`, and systemd deletes the old private `/tmp` under them.
@@ -218,7 +221,8 @@ forwards, the Docker runtime or Miu's RexEnv.
 - systemd 257 container test (`docker run --privileged` with systemd as PID 1)
   of the installer's generated units, the installed program and a stand-in
   `rexenv`: all three units start; the forward answers 200; inside the service
-  `/run` holds only its runtime directory, the tailscale and MySQL sockets stay
+  `/run` holds only its runtime directory and systemd's empty `systemd/` and
+  `user/` directories, the tailscale and MySQL sockets stay
   hidden after a delete and recreate, `/home` shows only the allowed root's
   parent and the private resolver applies; a new stack bridge and then a
   restart start cleanly; added adjacent addresses heal on the next start; the

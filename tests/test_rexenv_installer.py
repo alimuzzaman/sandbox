@@ -109,6 +109,43 @@ def helper_json_program():
     return "\n".join(lines[start + 1:end]) + "\n"
 
 
+def first_upstream_dns_function():
+    text = SCRIPT.read_text()
+    start = text.index("first_upstream_dns() {")
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+class TestUpstreamDns(unittest.TestCase):
+    """Under set -euo pipefail, two files that both name a server must not end the installer (exit 141)."""
+
+    def pick(self, *contents):
+        with tempfile.TemporaryDirectory() as directory:
+            files = []
+            for index, content in enumerate(contents):
+                path = Path(directory, f"resolv{index}.conf")
+                path.write_text(content)
+                files.append(str(path))
+            script = ("set -euo pipefail\n" + first_upstream_dns_function()
+                      + 'value=$(first_upstream_dns "$@")\necho "picked=${value:-none}"\n')
+            return subprocess.run(["bash", "-c", script, "bash", *files, "/nonexistent/resolv.conf"],
+                                  capture_output=True, text=True, timeout=30)
+
+    def test_both_files_with_a_server_take_the_first(self):
+        many = "".join(f"nameserver 192.0.2.{i}\n" for i in range(1, 200))
+        result = self.pick(many, "nameserver 198.51.100.1\n" * 5000)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "picked=192.0.2.1")
+
+    def test_loopback_and_ipv6_are_skipped_for_the_next_file(self):
+        result = self.pick("nameserver 127.0.0.53\nnameserver ::1\n", "nameserver 203.0.113.9\n")
+        self.assertEqual(result.stdout.strip(), "picked=203.0.113.9")
+
+    def test_none_found_falls_through_quietly(self):
+        result = self.pick("search example\n")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "picked=none"))
+        self.assertNotIn("| head -n 1", SCRIPT.read_text().split("first_upstream_dns() {", 1)[1][:600])
+
+
 class TestInstallerText(unittest.TestCase):
     def test_helper_json_is_serialised_not_interpolated(self):
         text = SCRIPT.read_text()

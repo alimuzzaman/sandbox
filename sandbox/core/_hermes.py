@@ -75,14 +75,12 @@ GATEWAY_STABILITY_TIMEOUT_MARGIN = 30
 GATEWAY_STABILITY_MAX_SAMPLES = 48
 _MANAGED_CATALOG_WORKTREES = {
     "sandbox-spec-backlog": ("sandbox", "hermes/autonomous-backlog"),
-    "lenzora-todo-task": ("lenzora", "hermes/lenzora-todo-task"),
 }
 DASHBOARD_UNIT = "hermes-dashboard-sandbox.service"
 DASHBOARD_LOOPBACK_HOST = "127.0.0.1"
 DASHBOARD_PORT = 9119
 DASHBOARD_AUTHORIZATION_PLUGIN = "sandbox-authorizations"
 DASHBOARD_AUTHORIZATION_VERSION = "1.0.6"
-PUBLIC_DASHBOARD_FQDN = "hermes.asb.bd"
 PUBLIC_PROXY_PORT = 9120
 PUBLIC_TUNNEL_UNIT = "hermes-cloudflared.service"
 PUBLIC_CADDY_FRAGMENT = "/etc/caddy/conf.d/hermes-dashboard.caddy"
@@ -4172,6 +4170,31 @@ def _public_config() -> dict:
     return {str(key): str(item).strip() for key, item in value.items() if item not in (None, "")}
 
 
+def _public_fqdn() -> str:
+    """The one dashboard hostname this machine may publish (`hermes.public_access.fqdn`)."""
+    configured = _public_config().get("fqdn")
+    if not configured:
+        raise HermesError("set hermes.public_access.fqdn in sandbox.local.yml to publish the dashboard",
+                          "public_exposure_unconfigured")
+    return validate_dashboard_fqdn(configured)
+
+
+def _public_zone(fqdn: str) -> str:
+    """The Cloudflare zone holding ``fqdn``: `hermes.public_access.zone`, else its parent domain."""
+    zone = validate_dashboard_fqdn(_public_config().get("zone") or fqdn.split(".", 1)[-1])
+    if not fqdn.endswith("." + zone):
+        raise HermesError("hermes.public_access.zone must contain the dashboard hostname",
+                          "public_exposure_unconfigured")
+    return zone
+
+
+def _require_public_fqdn(fqdn: str) -> str:
+    expected = _public_fqdn()
+    if fqdn != expected:
+        raise HermesError(f"only {expected} is configured for public dashboard access", "invalid_dashboard_fqdn")
+    return fqdn
+
+
 def _secret_reference(value: str | None, field: str) -> str:
     name = (value or "").strip()
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
@@ -4190,7 +4213,7 @@ def _public_adopt_existing(fqdn: str) -> dict:
     """Discover one existing, exact Cloudflare route without changing it."""
     try:
         zone_client = cloudflare_zone.Client()
-        zone = zone_client.zone("asb.bd")
+        zone = zone_client.zone(_public_zone(fqdn))
         account_id = str((zone.get("account") or {}).get("id") or "")
         zone_id = str(zone.get("id") or "")
         if not account_id or not zone_id:
@@ -4262,11 +4285,14 @@ def _public_adopt_existing(fqdn: str) -> dict:
 def _public_adopt_config(discovered: dict) -> None:
     local = _local_yaml()
     hermes = dict(local.get("hermes") or {})
+    previous = hermes.get("public_access") if isinstance(hermes.get("public_access"), dict) else {}
     hermes["public_access"] = {
-        key: discovered[key]
-        for key in ("account_id", "access_application_id", "access_policy_id", "tunnel_id", "zone_id",
-                    "dns_record_id", "access_token_secret", "tunnel_api_token_secret", "zone_token_secret",
-                    "connector_token_secret")
+        # The operator's hostname and zone choice survive re-adoption.
+        **{key: previous[key] for key in ("fqdn", "zone") if previous.get(key)},
+        **{key: discovered[key]
+           for key in ("account_id", "access_application_id", "access_policy_id", "tunnel_id", "zone_id",
+                       "dns_record_id", "access_token_secret", "tunnel_api_token_secret", "zone_token_secret",
+                       "connector_token_secret")},
     }
     local["hermes"] = hermes
     _write_local_yaml(local)
@@ -4344,8 +4370,7 @@ def _public_validate_cloudflare(config: dict, fqdn: str) -> dict:
 
 
 def _public_plan(entry: dict, paths: dict, state: dict, fqdn: str) -> dict:
-    if fqdn != PUBLIC_DASHBOARD_FQDN:
-        raise HermesError("only hermes.asb.bd is supported for public dashboard access", "invalid_dashboard_fqdn")
+    _require_public_fqdn(fqdn)
     config = _public_config()
     cloudflare = _public_validate_cloudflare(config, fqdn)
     dashboard = _dashboard_status(entry, paths, DASHBOARD_PORT)
@@ -4501,13 +4526,11 @@ def dashboard_action(remote_name: str, action: str, *, port: int | str | None = 
     dashboard = state.setdefault("dashboard", {})
     if action == "exposure-status":
         exposure = state.get("public_exposure") or {}
-        plan_data = _public_plan(entry, paths, state, exposure.get("fqdn", PUBLIC_DASHBOARD_FQDN))
+        plan_data = _public_plan(entry, paths, state, exposure.get("fqdn") or _public_fqdn())
         return result(True, "dashboard_exposure_status", remote_name, status=exposure.get("mode", "ssh-only"),
                       commit=gate["commit"], data=plan_data)
     if action == "adopt":
-        host = validate_dashboard_fqdn(fqdn or "")
-        if host != PUBLIC_DASHBOARD_FQDN:
-            raise HermesError("only hermes.asb.bd is supported for public dashboard access", "invalid_dashboard_fqdn")
+        host = _require_public_fqdn(validate_dashboard_fqdn(fqdn or ""))
         discovered = _public_adopt_existing(host)
         data = {
             "fqdn": host, "tunnel": discovered["route"], "policy": discovered["policy"],
@@ -4620,7 +4643,7 @@ def dashboard_action(remote_name: str, action: str, *, port: int | str | None = 
             raise HermesError("no integration-owned public route exists", "dashboard_not_exposed")
         _public_stop_connector(entry)
         _public_caddy_remove(entry)
-        state["public_exposure"] = {"fqdn": exposure.get("fqdn", PUBLIC_DASHBOARD_FQDN), "mode": "ssh-only", "attach_only": True}
+        state["public_exposure"] = {"fqdn": exposure.get("fqdn") or _public_fqdn(), "mode": "ssh-only", "attach_only": True}
         _remote_state_write(entry, paths, state)
         return result(True, "dashboard_unexpose", remote_name, status="ssh-only", commit=gate["commit"],
                       data={"ssh_forward": _dashboard_forward(remote_name, selected_port)})
@@ -4629,7 +4652,7 @@ def dashboard_action(remote_name: str, action: str, *, port: int | str | None = 
             raise HermesError("dashboard basic-auth action must be set or remove", "invalid_dashboard_basic_auth")
         if not confirm:
             raise HermesError("dashboard Basic Auth changes require --confirm", "confirmation_required")
-        exposure = state.setdefault("public_exposure", {"fqdn": PUBLIC_DASHBOARD_FQDN, "mode": "ssh-only", "attach_only": True})
+        exposure = state.get("public_exposure") or {"fqdn": _public_fqdn(), "mode": "ssh-only", "attach_only": True}
         if target == "remove":
             _ssh(entry, f"if [ \"$(id -u)\" = 0 ]; then SUDO=; else SUDO=sudo; fi; $SUDO rm -f {PUBLIC_BASIC_FRAGMENT}", timeout=30)
             exposure["basic_auth"] = {"enabled": False}
@@ -4645,7 +4668,7 @@ def dashboard_action(remote_name: str, action: str, *, port: int | str | None = 
             _public_remote_write(entry, PUBLIC_BASIC_FRAGMENT, f"{user} {(hashed.stdout or '').strip()}\n", "0640")
             exposure["basic_auth"] = {"enabled": True, "user": user}
         if exposure.get("mode") == "public":
-            _public_caddy_apply(entry, _public_caddy_fragment(exposure.get("fqdn", PUBLIC_DASHBOARD_FQDN), bool(exposure.get("basic_auth", {}).get("enabled"))))
+            _public_caddy_apply(entry, _public_caddy_fragment(exposure.get("fqdn") or _public_fqdn(), bool(exposure.get("basic_auth", {}).get("enabled"))))
         state["public_exposure"] = exposure
         _remote_state_write(entry, paths, state)
         return result(True, "dashboard_basic_auth", remote_name, status="configured", commit=gate["commit"],

@@ -50,9 +50,13 @@ class ActivationScheduler:
                  observe_state: Callable[[ActivationRoute], str],
                  activity_safe: Callable[[ActivationRoute], tuple[bool, str]],
                  suspend: Callable[[ActivationRoute, int], bool],
-                 clock: Callable[[], float] | None = None) -> None:
+                 clock: Callable[[], float] | None = None,
+                 ingress_gated: Callable[[ActivationRoute], bool] | None = None) -> None:
         self.catalog, self.service = catalog, service
         self.observe_state, self.activity_safe, self.suspend = observe_state, activity_safe, suspend
+        # Only a route whose front door sends requests through this gateway can
+        # be woken again, so only such a route may be suspended.
+        self.ingress_gated = ingress_gated
         self.clock = clock or time.monotonic
         self._routes = {route.route_id: route for route in catalog.routes()}
 
@@ -107,6 +111,10 @@ class ActivationScheduler:
                 )
                 results.append(ScanResult(claim.route_id, "pinned", "catalog_route_unavailable"))
                 continue
+            if self.ingress_gated is not None and not self.ingress_gated(route):
+                self.service.coordinator.touch(route.route_id, now=now)
+                results.append(ScanResult(route.route_id, "pinned", "ingress_not_gated"))
+                continue
             safe, reason = self.activity_safe(route)
             if not safe:
                 self.service.coordinator.touch(route.route_id, now=now)
@@ -137,10 +145,22 @@ class ActivationScheduler:
         return tuple(results)
 
     def run(self, *, interval_seconds: int = 15, stop: threading.Event | None = None,
-            catalog_provider: Callable[[], ActivationCatalog] | None = None) -> None:
+            catalog_provider: Callable[[], ActivationCatalog] | None = None,
+            reconcile_first: bool = False) -> None:
         if not 1 <= interval_seconds <= 300:
             raise ValueError("activation scan interval is invalid")
         stopper = stop or threading.Event()
+        if reconcile_first:
+            # Runs in this thread so serve() does not wait on it: observing
+            # every route asks Docker once per route. Routes stay registered
+            # asleep until then, and a request wakes an asleep route safely.
+            try:
+                self.reconcile()
+            except Exception as exc:
+                # Keep scanning: an unreconciled route is never ready, so it is
+                # never suspended.
+                print(f"activation: first reconcile failed ({type(exc).__name__})",
+                      file=sys.stderr)
         while not stopper.wait(interval_seconds):
             if catalog_provider is not None:
                 try:

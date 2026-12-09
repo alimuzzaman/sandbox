@@ -1192,20 +1192,32 @@ filesystem/process access to the renderer; see [docs/desktop-app.md](docs/deskto
 Request wake defaults on for newly resolved Docker instances. Set
 `instanceLifecycle.mode: "always_on"` to opt out and pin an instance on.
 Clean-URL setup installs and enables the per-user activation service before
-eligible Caddy routes authorize readiness through stock `forward_auth`. The
-same service scans idle routes and gracefully suspends them only after live
-runtime, established HTTP/WebSocket connection, durable-job, and WP-CLI lease
-checks pass. Missing evidence pins the route. Invalid catalogs or an unhealthy
-authority retain direct/previous Caddy routes. Existing registry rows adopt the
-default only on normal `ensure`/`apply`. Remote wake and function/FaaS adapters
-remain future work. The supervised authority refreshes its catalog from the
-current registry/config on authenticated activation requests and scheduler
-cycles, so it does not keep serving a stale route snapshot after an instance
-is created, changed, or removed. Liveness stays independent of registry I/O;
-a failed refresh revokes the previous route allowlist until the source is
-readable again. Caddy clears the original query from its cloned activation
-request; after activation, the instance proxy receives the original path and
-query unchanged.
+eligible Caddy routes authorize readiness through stock `forward_auth`. The same
+service scans idle routes and gracefully suspends them only after live runtime,
+established HTTP/WebSocket connection, durable-job, and WP-CLI lease checks
+pass. Missing evidence pins the route. A WordPress route is ready when Docker
+lists its `wp` container running, and asleep when it lists it exited or created.
+An engine that does not answer leaves the route unknown: it is never suspended,
+and a request still wakes it. A route is suspended only while the default Caddy
+proxy serves clean URLs and its Caddyfile entry passes through the gateway; an
+entry rendered while the gateway was down keeps the route running until the next
+`sb up` or `sb domains up` renders it again. A site that is running when the
+gateway starts is suspended after `idleAfterSeconds` (default 1800) with no
+activity. Requests through the gateway, durable jobs and `sb wp` commands count
+as activity; a direct `127.0.0.1:<port>` client counts only while a connection
+is open when the scan runs, and `sb test`, foreground `sb exec` and Xdebug
+sessions do not count, so set `instanceLifecycle.mode: "always_on"` for a site
+used that way. A ready site stopped outside the gateway (`sb stop`, `docker
+stop`) is not woken by requests; start it with `sb up`. Invalid catalogs or an
+unhealthy authority retain direct/previous Caddy routes. Existing registry rows
+adopt the default only on normal `ensure`/`apply`. Remote wake and function/FaaS
+adapters remain future work. The supervised authority refreshes its catalog from
+the current registry/config on authenticated activation requests and scheduler
+cycles, so it does not keep serving a stale route snapshot after an instance is
+created, changed, or removed. Liveness stays independent of registry I/O; a
+failed refresh revokes the previous route allowlist until the source is readable
+again. Caddy clears the original query from its cloned activation request; after
+activation, the instance proxy receives the original path and query unchanged.
 
 ```bash
 ./sb activation status

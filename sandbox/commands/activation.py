@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from sandbox.registry import CommandSpec, register_specs
 
 
@@ -12,6 +14,37 @@ def configure_parser(parser) -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true",
                         help="emit machine-readable status/scan output")
+
+
+def observe_wordpress_route(route) -> str:
+    """``ready``, ``asleep`` or ``unknown`` for a WordPress route's instance.
+
+    Only a Docker answer naming the `wp` container running or stopped counts;
+    an engine that did not answer stays ``unknown``, never ``asleep``.
+    """
+    from sandbox.core import _instance_web_state
+    if not route.instance:
+        return "unknown"
+    try:
+        state = _instance_web_state(route.instance)
+    except (Exception, SystemExit):
+        return "unknown"
+    return {"running": "ready", "stopped": "asleep"}.get(state, "unknown")
+
+
+def caddyfile_gates_route(caddyfile, route_id: str) -> bool:
+    """True when the generated Caddyfile sends this route through the gateway.
+
+    ``regen_caddyfile`` renders direct routes while the gateway is unhealthy
+    and nothing renders the gated ones back, so a route may be served without
+    ``forward_auth``; a request could never wake it once it is stopped. An
+    unreadable Caddyfile counts as not gated.
+    """
+    try:
+        text = Path(caddyfile).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return f'X-Sandbox-Route-ID "{route_id}"' in text
 
 
 def cmd_activation(cfg, args) -> None:
@@ -94,12 +127,7 @@ def cmd_activation(cfg, args) -> None:
 
     def observe(route) -> str:
         if route.kind == "wordpress":
-            if not route.instance:
-                return "unknown"
-            try:
-                return "ready" if sc._instance_running(route.instance) else "asleep"
-            except Exception:
-                return "unknown"
+            return observe_wordpress_route(route)
         try:
             result = generic.invoke(OperationRequest(route.project_root, "status", label=route.label))
             if not isinstance(result, OperationResult) or not result.ok:
@@ -127,12 +155,27 @@ def cmd_activation(cfg, args) -> None:
             return False, "active_job"
         return True, "idle"
 
+    from sandbox.core._paths import PROXY_CADDYFILE
+
+    def ingress_gated(route) -> bool:
+        # The Caddyfile is only the live front door with the default provider;
+        # an adopted ingress or disabled clean URLs leave a stale file behind.
+        try:
+            from sandbox.core import clean_url_selection
+            selection = clean_url_selection(cfg)
+            if selection.adoption or selection.disabled:
+                return False
+        except Exception:
+            return False
+        return caddyfile_gates_route(PROXY_CADDYFILE, route.route_id)
+
     scheduler = ActivationScheduler(
         catalog, service, observe_state=observe, activity_safe=activity_safe,
         suspend=lambda route, timeout: invoke(route, "suspend", timeout),
+        ingress_gated=ingress_gated,
     )
-    scheduler.reconcile()
     if args.action == "scan":
+        scheduler.reconcile()
         import json
         payload = {"ok": True, "results": [result.__dict__ for result in
                          scheduler.scan(dry_run=bool(args.dry_run))]}
@@ -142,7 +185,8 @@ def cmd_activation(cfg, args) -> None:
         return
     import threading
     threading.Thread(target=scheduler.run, kwargs={"interval_seconds": args.interval,
-                                                    "catalog_provider": catalog_provider},
+                                                    "catalog_provider": catalog_provider,
+                                                    "reconcile_first": True},
                      daemon=True, name="sandbox-activation-scheduler").start()
     serve(application, port=args.port)
 

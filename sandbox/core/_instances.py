@@ -2276,22 +2276,50 @@ def _instance_running(name: str) -> bool:
     # Inventory is observational.  A stopped/unreachable Docker daemon must
     # not hang registry-wide commands such as `sb instances`; report the
     # instance as not running and let the caller render the unavailable state.
-    # A remote-only controller (spec 082) has no engine to ask.
+    return _instance_web_state(name) == "running"
+
+
+def _instance_web_state(name: str) -> str | None:
+    """``running`` or ``stopped`` for the instance's `wp` container; None when unknown.
+
+    ``stopped`` means Docker answered and lists the `wp` container as exited or
+    created (`compose stop` leaves it there). An engine that does not answer,
+    a remote-only controller (spec 082, no engine to ask), an instance on a
+    non-Compose runtime such as RexEnv, or no `wp` container at all is None,
+    never ``stopped``.
+    """
     if local_runtime_remote_only():
-        return False
+        return None
     try:
-        ps = compose("ps", "--format", "json", instance=name,
+        runtime = (registry_find_instance(name) or {}).get("wordpress_runtime")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if isinstance(runtime, dict) and runtime.get("mode", "compose") != "compose":
+        return None  # not a Compose stack (RexEnv): Docker cannot answer for it
+    try:
+        ps = compose("ps", "-a", "--format", "json", instance=name,
                      check=False, capture=True, timeout=5.0)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    except (OSError, subprocess.TimeoutExpired, SystemExit):
+        # compose() refuses through die() (SystemExit) for runtimes it cannot run.
+        return None
+    if getattr(ps, "returncode", 1) != 0:
+        return None
+    rows = []
     for ln in (ps.stdout or "").splitlines():
         try:
             row = json.loads(ln)
         except ValueError:
             continue
-        if row.get("Service") == "wp" and row.get("State") == "running":
-            return True
-    return False
+        rows.extend(item for item in (row if isinstance(row, list) else [row])
+                    if isinstance(item, dict))
+    # `compose run wp ...` one-off containers are not the site's web container.
+    states = {row.get("State") for row in rows if row.get("Service") == "wp"
+              and "com.docker.compose.oneoff=True" not in str(row.get("Labels") or "")}
+    if "running" in states:
+        return "running"
+    if states and states <= {"exited", "created"}:
+        return "stopped"
+    return None
 
 
 def _instance_web_services_running(name: str, server: str = "nginx") -> tuple[bool, str]:

@@ -1730,7 +1730,9 @@ registry record (`wordpress_runtime`, `rexenv`), serves the docroot from
 local plugin paths only: an active WordPress.org or zip plugin is refused, an inactive one
 is reported as not installed, and on-demand catalog entries are left out. A RexEnv outage
 refuses and never falls back to Docker; a create that cannot reach RexEnv at all leaves
-no record behind. `compose()` refuses an instance recorded as `owned_native`, and so do
+no record behind. A create also refuses (`wp_dir_conflict`) when the docroot already
+exists and is not an empty directory owned by the Sandbox user, such as the tree a Docker
+instance of the same name left behind; it neither adopts nor deletes that tree. `compose()` refuses an instance recorded as `owned_native`, and so do
 the paths that build a Docker site directly (`sb init`, `sb plugin-check`, the CI
 fan-out). `sb status` and `sb instance delete` act on the recorded instance even after
 the project file changes or its directory is gone. `sb wp`, `snapshot`, `restore`,

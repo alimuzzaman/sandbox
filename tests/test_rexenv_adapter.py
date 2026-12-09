@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 from sandbox.runtimes.base import OperationRequest, OperationResult
 from sandbox.runtimes.rexenv import adapter as rexenv_adapter
@@ -284,6 +285,31 @@ class TestCreate(BackendCase):
             self.backend(client, MemoryStore(self.bound())).create(self.site())
 
 
+    def test_fresh_create_refuses_a_leftover_docroot_and_drops_the_reservation(self):
+        Path(self.wp_dir).mkdir(parents=True)
+        Path(self.wp_dir, "wp-activate.php").write_text("<?php\n")
+        client, store = FakeRex(), MemoryStore()
+        result = self.backend(client, store).invoke(self.request("ensure"))
+        self.assertFalse(result.ok)
+        self.assertEqual((result.data["reason"]["code"], result.data["mutated"]),
+                         ("wp_dir_conflict", False))
+        self.assertIn("is not empty", result.data["reason"]["message"])
+        self.assertEqual((client.calls, self.prepared, store.history), ([], [], [None]))
+        self.assertTrue(Path(self.wp_dir, "wp-activate.php").exists())
+
+    def test_prepare_failure_rolls_back_a_fresh_binding_with_a_stable_code(self):
+        def refuse(path):
+            raise PermissionError(1, "Operation not permitted", path)
+        client, store = FakeRex(), MemoryStore()
+        backend = RexEnvBackend(client, store=store, resolve_site=lambda request: self.site(),
+                                prepare_dir=refuse, operation_id=lambda: next(self.ids))
+        result = backend.invoke(self.request("ensure"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.data["reason"]["code"], "wp_dir_unwritable")
+        self.assertEqual(client.rex_calls("site", "create"), [])
+        self.assertIsNone(store.value)
+
+
 class TestStartStop(BackendCase):
     def test_start_and_stop_name_only_this_site(self):
         for operation, verb in (("start", "start"), ("resume", "start"),
@@ -400,6 +426,22 @@ class TestDelete(BackendCase):
         with self.assertRaises(RexEnvRefusal):
             remove_wp_dir(str(link))
         self.assertTrue(real.exists())
+
+
+    def test_unremovable_docroot_keeps_the_binding_for_a_retry(self):
+        def refuse(path):
+            raise PermissionError(13, "Permission denied", "wp-activate.php")
+        client, store = FakeRex([{"id": 42, "name": NATIVE}]), MemoryStore(self.bound())
+        backend = RexEnvBackend(client, store=store, resolve_site=lambda request: self.site(),
+                                remove_dir=refuse, operation_id=lambda: next(self.ids))
+        result = backend.invoke(self.request("destroy"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.data["reason"]["code"], "wp_dir_remove_failed")
+        self.assertEqual(store.value["site_id"], "42")
+        retry = self.backend(client, store).invoke(self.request("destroy"))
+        self.assertTrue(retry.ok, retry.data)
+        self.assertEqual(client.rex_calls("site", "delete"), [("site", "delete", NATIVE)])
+        self.assertIsNone(store.value)
 
 
 class TestApply(BackendCase):
@@ -521,6 +563,19 @@ class TestStatusAndInvoke(BackendCase):
 
 
 class TestFilesAndRegistration(BackendCase):
+
+    def test_wp_dir_conflict_names_why_a_docroot_cannot_be_adopted(self):
+        target = self.tmp / "docroot"
+        self.assertIsNone(rexenv_adapter.wp_dir_conflict(str(target)))
+        target.mkdir()
+        self.assertIsNone(rexenv_adapter.wp_dir_conflict(str(target)))
+        with unittest.mock.patch.object(rexenv_adapter.os, "getuid", return_value=-7):
+            self.assertIn("belongs to uid", rexenv_adapter.wp_dir_conflict(str(target)))
+        (target / "index.php").write_text("<?php\n")
+        self.assertEqual(rexenv_adapter.wp_dir_conflict(str(target)), "is not empty")
+        self.assertEqual(rexenv_adapter.wp_dir_conflict(str(target / "index.php")),
+                         "is not a directory")
+
     def test_link_plugins_refuses_a_real_directory_and_replaces_a_stale_link(self):
         plugins = Path(self.wp_dir) / "wp-content" / "plugins"
         (plugins / "my-plugin").mkdir(parents=True)

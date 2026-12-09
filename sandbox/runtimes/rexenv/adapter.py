@@ -571,7 +571,8 @@ class RexEnvBackend:
                                     "belongs to another site; refusing to delete")
             if rows:
                 trace.mutated = True
-                self.client.rex("site", "delete", _site_name(binding), timeout=300)
+                # Without --yes rex asks on stdin and aborts.
+                self.client.rex("site", "delete", _site_name(binding), "--yes", timeout=300)
                 if matching_sites(list_sites(self.client), binding.native_name):
                     raise RexError("site_delete_unconfirmed", f"{binding.native_name} is "
                                    "still listed after delete")

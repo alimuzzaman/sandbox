@@ -346,6 +346,9 @@ if verb == "rex":
         state["sites"].append({"id": state["next"], "name": cmd[2]})
         state["next"] += 1
     elif cmd[:2] == ["site", "delete"]:
+        if "--yes" not in cmd:
+            sys.stderr.write("rex: aborted (nothing deleted)\n")
+            sys.exit(1)
         state["sites"] = [site for site in state["sites"] if site["name"] != cmd[2]]
     elif cmd[:2] == ["site", "info"]:
         reply = {"status": "running", "php": "8.3"}

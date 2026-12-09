@@ -76,9 +76,12 @@ Facts for the installer and client (RexEnv `fc55cca6`, read for slice 2):
   Sandbox-owned `/etc/rexenv` holding `dns.d/rex`. Slice 0 checks this is enough.
 - `rex --json` prints only the reply's `data`. On failure stdout is empty, stderr
   reads `rex: <message>`, and it exits 1, or 2 when the app is not running.
-- `site create --path` needs an existing absolute folder, downloads WordPress into it
-  unless `wp-load.php` is there, refuses `--starter-db`, and `site delete` leaves such
-  a folder in place.
+- `site create --path` needs an existing absolute folder, refuses `--starter-db`, and
+  `site delete` leaves such a folder in place. Observed on xspeed-dev on 2026-12-09:
+  the installed `rex` adopts the folder as-is. It writes no files and creates no
+  database (`site info` shows `dbCreated: null`, `wp.isWordpress: false`), so the
+  RexEnv create path does not yet produce a WordPress site. `site delete` asks on
+  stdin and aborts unless given `--yes`.
 
 ## 1. Runtime abstraction
 

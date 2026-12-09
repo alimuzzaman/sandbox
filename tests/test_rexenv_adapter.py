@@ -51,6 +51,8 @@ class FakeRex:
             self.sites.append({"id": self.next_id, "name": argv[2]})
             return {"id": self.next_id}
         if argv[:2] == ("site", "delete"):
+            if "--yes" not in argv:
+                raise RexError("rexenv_failed", "aborted (nothing deleted)")
             if not self.keep_after_delete:
                 self.sites = [site for site in self.sites if site.get("name") != argv[2]]
             return {}
@@ -353,7 +355,7 @@ class TestDelete(BackendCase):
         store = MemoryStore(self.bound())
         result = self.backend(client, store).invoke(self.request("destroy"))
         self.assertTrue(result.ok, result.data)
-        self.assertEqual(client.calls, [("site", "list"), ("site", "delete", NATIVE),
+        self.assertEqual(client.calls, [("site", "list"), ("site", "delete", NATIVE, "--yes"),
                                         ("site", "list")])
         self.assertFalse(Path(self.wp_dir).exists())
         self.assertIsNone(store.value)
@@ -440,7 +442,7 @@ class TestDelete(BackendCase):
         self.assertEqual(store.value["site_id"], "42")
         retry = self.backend(client, store).invoke(self.request("destroy"))
         self.assertTrue(retry.ok, retry.data)
-        self.assertEqual(client.rex_calls("site", "delete"), [("site", "delete", NATIVE)])
+        self.assertEqual(client.rex_calls("site", "delete"), [("site", "delete", NATIVE, "--yes")])
         self.assertIsNone(store.value)
 
 

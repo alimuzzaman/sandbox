@@ -1730,7 +1730,7 @@ Per-project (each plugin carries its own sandbox.config.json):
         if not any(a.option_strings == ["--label"] for a in sp_parser._actions):
             sp_parser.add_argument("--label", default=argparse.SUPPRESS)
 
-    from sandbox.application.command_selection import bind_cli_command_parser
+    from sandbox.application.command_selection import bind_cli_command_parser, host_positionals_first
     bind_cli_command_parser(p, _selection_argv)
     normalized_argv = _normalize_test_routing_options(list(sys.argv[1:]))
     raw_argv = _consume_strict_runtime(normalized_argv)
@@ -1746,12 +1746,12 @@ Per-project (each plugin carries its own sandbox.config.json):
     if "host" in raw_argv and "--" in raw_argv:
         from sandbox.hosting.host_exec import split_passthrough
         head_argv, host_exec_argv = split_passthrough(raw_argv)
-    args = p.parse_args(head_argv)
+    args = p.parse_args(host_positionals_first(p, head_argv))
     if host_exec_argv is not None:
         if getattr(args, "cmd", None) == "host" and getattr(args, "action", None) == "exec":
             args.exec_argv = host_exec_argv
         else:
-            args = p.parse_args(raw_argv)
+            args = p.parse_args(host_positionals_first(p, raw_argv))
     args._server_cli_argv = forwarded_argv
     if getattr(args, "cmd", None) == "host" and getattr(args, "action", None) == "share":
         # `host share revoke ID|all` reuses the optional positional slot.

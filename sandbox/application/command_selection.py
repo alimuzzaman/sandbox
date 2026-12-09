@@ -1,6 +1,7 @@
 """Read the actual installed CLI grammar without dispatch, output or effects."""
 import argparse
 import copy
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -16,6 +17,79 @@ class ParsedCommandSelection:
 
 
 _SELECTOR = ContextVar('sandbox_cli_command_selector', default=None)
+
+
+_NEGATIVE_NUMBER = re.compile(r'^-\d+$|^-\d*\.\d+$')
+
+
+def _subparser(parser, name):
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return action.choices.get(name)
+    return None
+
+
+def _option_arity(parser, token):
+    """Tokens an option uses (itself excluded), or None when it is not known."""
+    if token.startswith('--') and '=' in token:
+        name, inline = token.split('=', 1)[0], True
+    elif token.startswith('--') or len(token) == 2:
+        name, inline = token, False
+    else:
+        return None  # combined short flags or -xVALUE: leave argv as written
+    action = parser._option_string_actions.get(name)
+    if action is None and parser.allow_abbrev and name.startswith('--'):
+        found = {id(item): item for option, item in parser._option_string_actions.items()
+                 if option.startswith(name)}
+        action = next(iter(found.values())) if len(found) == 1 else None
+    if action is None or action.nargs not in (None, 0):
+        return None
+    return 0 if inline or action.nargs == 0 else 1
+
+
+def _is_option(token):
+    return token.startswith('-') and token != '-' and not _NEGATIVE_NUMBER.match(token)
+
+
+def host_positionals_first(parser, argv):
+    """Move the ``host`` positionals ahead of its options.
+
+    Python before 3.12.7 (Ubuntu 24.04 ships 3.12.3) matches the optional
+    ``host`` positionals as empty once an option follows the action, so
+    ``host stack --remote R list`` is refused there although newer Pythons
+    parse it. Options keep their relative order, so the parsed namespace is the
+    same. Every top-level and ``host`` option takes zero or one value; a token
+    whose arity is not known leaves argv unchanged, and nothing after ``--``
+    moves.
+    """
+    values = list(argv)
+    host = _subparser(parser, 'host')
+    if host is None:
+        return values
+    end = values.index('--') if '--' in values else len(values)
+    index = 0
+    while index < end and values[index] != 'host':
+        if not _is_option(values[index]):
+            return values
+        arity = _option_arity(parser, values[index])
+        if arity is None:
+            return values
+        index += 1 + arity
+    if index >= end:
+        return values
+    positionals, options, cursor = [], [], index + 1
+    while cursor < end:
+        token = values[cursor]
+        if _is_option(token):
+            arity = _option_arity(host, token)
+            if arity is None or cursor + arity >= end:
+                return values
+            options.extend(values[cursor:cursor + 1 + arity])
+            cursor += 1 + arity
+        else:
+            positionals.append(token)
+            cursor += 1
+    return [*values[:index + 1], *positionals, *options, *values[end:]]
 
 
 def bind_cli_command_parser(parser, normalize):
@@ -53,7 +127,7 @@ def selected_invocation(argv):
                 for child in action.choices.values():
                     quiet(child)
     quiet(parser)
-    values = normalize(list(argv))
+    values = host_positionals_first(parser, normalize(list(argv)))
     try:
         args = parser.parse_args(values)
     except (argparse.ArgumentError, SystemExit, CommandSelectionUnavailable):

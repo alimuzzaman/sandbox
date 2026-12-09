@@ -1283,7 +1283,9 @@ def _cmd_instance(cfg, args) -> None:
                  RUNTIME_DIR / "herd-shims" / name):
         if path.exists():
             info(f"removing {path}")
-            if not _remove_instance_tree(path):
+            # Only the docroot may fall back to sudo: it is www-data's.
+            sudo_name = name if path == wp_dir(name) else None
+            if not _remove_instance_tree(path, sudo_name=sudo_name):
                 leftover.append(str(path))
 
     # 3. Remove state files
@@ -1328,11 +1330,41 @@ def _cmd_instance(cfg, args) -> None:
     ok(f"Instance '{name}' deleted.")
 
 
-def _remove_instance_tree(path: Path) -> bool:
+_SUDO_INSTANCE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")
+
+
+def _sudo_removable_wp_dir(path: Path, name: str | None) -> str | None:
+    """The path sudo may remove for instance ``name``, or None.
+
+    Only a registered instance's own docroot qualifies: written with no
+    ``..`` and no symlink in any component (it equals its realpath), directly
+    inside the runtime folder, named exactly ``wp-<name>``, a real directory,
+    and never the runtime folder itself.
+    """
+    if not name or not _SUDO_INSTANCE_NAME.fullmatch(name):
+        return None
+    candidate = str(path)
+    runtime = str(RUNTIME_DIR)
+    if (not os.path.isabs(candidate) or ".." in Path(candidate).parts
+            or os.path.realpath(candidate) != candidate
+            or os.path.realpath(runtime) != runtime):
+        return None
+    if candidate == runtime or os.path.dirname(candidate) != runtime \
+            or os.path.basename(candidate) != f"wp-{name}":
+        return None
+    try:
+        info = os.lstat(candidate)
+    except OSError:
+        return None
+    return candidate if stat.S_ISDIR(info.st_mode) else None
+
+
+def _remove_instance_tree(path: Path, *, sudo_name: str | None = None) -> bool:
     """Remove an instance's own directory; True when it is gone.
 
     On Linux the WordPress image writes the docroot as www-data, so the
-    Sandbox user cannot unlink it. A plain directory is then removed with
+    Sandbox user cannot unlink it. For ``wp-<sudo_name>`` only, and only when
+    ``_sudo_removable_wp_dir`` accepts the path, it is then removed with
     non-interactive sudo, as ``_ensure_muplugins_dir`` repairs ownership; a
     host that needs a password for sudo gets False, never a prompt.
     """
@@ -1342,15 +1374,12 @@ def _remove_instance_tree(path: Path) -> bool:
         pass
     if not os.path.lexists(path):
         return True
-    # The folder itself must not be a symlink; a symlinked $SANDBOX_HOME is fine.
-    resolved = os.path.join(os.path.realpath(path.parent), path.name)
-    if (sys.platform.startswith("linux") and shutil.which("sudo")
-            and not path.is_symlink() and path.is_dir()
-            and os.path.realpath(path) == resolved):
+    target = _sudo_removable_wp_dir(path, sudo_name)
+    if target is not None and sys.platform.startswith("linux") and shutil.which("sudo"):
         try:
             # timeout inside sudo: killing sudo would leave a root rm running.
             subprocess.run(["sudo", "-n", "timeout", "-k", "1", "120",
-                            "rm", "-rf", "--one-file-system", "--", resolved],
+                            "rm", "-rf", "--one-file-system", "--", target],
                            capture_output=True, text=True, timeout=130,
                            check=False, start_new_session=True)
         except (OSError, subprocess.TimeoutExpired):

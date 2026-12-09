@@ -32,7 +32,7 @@ import uuid
 from typing import Any, Callable, Iterable, Mapping
 
 from sandbox.runtimes.rexenv import data
-from sandbox.runtimes.rexenv.client import RexClient, RexError
+from sandbox.runtimes.rexenv.client import RexClient, RexError, allowed_roots
 from sandbox.runtimes.rexenv.data import DataError
 
 EXPORT_MANIFEST = "export.json"
@@ -54,6 +54,20 @@ class MigrationError(RuntimeError):
 
 def _inside(child: str, parent: str) -> bool:
     return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def _require_reachable(export_dir: Path | str) -> None:
+    """Refuse an export the run units cannot see (outside the helper's allowed roots).
+
+    The import reads the dump inside the namespace; outside those roots it
+    would fail only after ``wp db reset``.
+    """
+    roots = allowed_roots()
+    resolved = os.path.realpath(str(export_dir))
+    if roots is not None and not any(_inside(resolved, os.path.realpath(root)) for root in roots):
+        raise MigrationError("export_dir_unreachable",
+                             f"{export_dir} is outside the RexEnv allowed roots "
+                             f"({', '.join(roots) or 'none'}); export under one of them")
 
 
 def validate_export_dir(export_dir: Path | str, forbidden_roots: Iterable[Path | str]) -> Path:
@@ -82,6 +96,7 @@ def validate_export_dir(export_dir: Path | str, forbidden_roots: Iterable[Path |
             raise MigrationError("export_dir_unsafe", "the export path is not a plain directory")
         if any(path.iterdir()):
             raise MigrationError("export_dir_not_empty", "the export directory is not empty")
+    _require_reachable(path)
     return path
 
 
@@ -115,8 +130,10 @@ def export_docker_source(source_wp_dir: Path, export_dir: Path, *,
     """
     if not isinstance(source_url, str) or not source_url.startswith(("http://", "https://")):
         raise MigrationError("source_url_invalid", "the source URL must be http or https")
-    os.makedirs(export_dir, mode=0o2770, exist_ok=True)
-    os.chmod(export_dir, 0o2770)
+    os.makedirs(export_dir, mode=0o2750, exist_ok=True)
+    # The import runs as the instance user: it reads this folder through the
+    # instance group. Files made here inherit that group (setgid).
+    data._share_with_instance(Path(export_dir), 0o2750)
     db_path = export_dir / DB_FILE
     dump_db(db_path)
     if db_path.is_symlink() or not db_path.is_file() or db_path.stat().st_size == 0:
@@ -184,6 +201,7 @@ def import_into_rexenv(client: RexClient, binding: Mapping[str, Any], wp_dir: Pa
     for url in (old_url, new_url):
         if not url.startswith(("http://", "https://")):
             raise MigrationError("url_invalid", "both URLs must be http or https")
+    _require_reachable(export_dir)
     manifest = load_export(export_dir)
     data.check_archive(Path(export_dir) / UPLOADS_FILE)
     content = wp_dir / "wp-content"

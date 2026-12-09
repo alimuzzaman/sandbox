@@ -315,9 +315,9 @@ class CompositionRootTests(unittest.TestCase):
         self.assertIsInstance(spec.adapter, RexEnvBackend)
         self.assertIsInstance(spec.adapter.resolve_site, SiteResolver)
         self.assertIsInstance(spec.adapter.store, RegistryBindingStore)
-        # Registering does not qualify it: the live suite has not passed yet.
-        self.assertEqual(spec.declaration["support_tier"], "implemented_unproven")
-        self.assertFalse(spec.declaration["adoptable"])
+        # Adoptable on the live suite's evidence (job d333f849).
+        self.assertEqual(spec.declaration["support_tier"], "adoptable")
+        self.assertTrue(spec.declaration["adoptable"])
         # `sb wp`, snapshot, restore and reset reach RexEnv through the dispatch
         # module; the CLI refuses the other wordpress.cli commands.
         self.assertTrue({"wordpress.cli", "wordpress.snapshot", "wordpress.restore",
@@ -572,6 +572,27 @@ class RexEnvThroughTheRealCli(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(self.records(), {})
         self.assertFalse(self.log.exists(), output)
+
+
+class RexEnvUpFailure(unittest.TestCase):
+    def test_up_json_reports_a_failed_start_as_one_document(self):
+        import io
+        from types import SimpleNamespace
+        from unittest import mock
+        from sandbox.commands import lifecycle
+        backend = mock.Mock()
+        backend.invoke.return_value = SimpleNamespace(ok=False, data={
+            "state": "pending", "reason": {"code": "binding_pending", "message": "site is being created"}})
+        out = io.StringIO()
+        with mock.patch("sandbox.application.context.rexenv_backend", return_value=backend), \
+                mock.patch("sandbox.project_registry.lifecycle.project_writer",
+                           return_value=contextlib.nullcontext()), \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exited:
+            lifecycle._rexenv_start_stop({"root": "/p"}, "demo", "start", json_output=True)
+        self.assertEqual(exited.exception.code, 1)
+        payload = json.loads(out.getvalue())
+        self.assertEqual((payload["ok"], payload["runtime"], payload["error"]["code"]),
+                         (False, "rexenv", "binding_pending"))
 
 
 if __name__ == "__main__":

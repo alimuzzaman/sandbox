@@ -162,12 +162,14 @@ class TestRuntimeRefusals(unittest.TestCase):
             RuntimeSelection("/p", "default", "owned_native", "rexenv", "machine_default",
                              isolation_level="managed_container")
 
-    def test_rexenv_is_declared_but_not_adoptable(self):
+    def test_rexenv_is_adoptable_on_linux_with_its_evidence(self):
         from sandbox.runtimes.manifest import RUNTIME_DECLARATIONS
         declaration = next(item for item in RUNTIME_DECLARATIONS
                            if item["adapter_id"] == "rexenv")
         self.assertEqual(declaration["modes"], ("owned_native",))
-        self.assertFalse(declaration["adoptable"])
+        self.assertEqual(declaration["platforms"], ("linux",))
+        self.assertTrue(declaration["adoptable"])
+        self.assertTrue(declaration["evidence_id"])
 
     def test_unregistered_rexenv_backend_refuses_before_any_adapter(self):
         from sandbox.application.runtime_service import RuntimeService

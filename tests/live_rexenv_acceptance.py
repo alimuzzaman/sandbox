@@ -12,10 +12,16 @@ and reads host state (systemd, cgroups, loopback HTTP) read-only. It creates
 disposable projects named ``sb-acc-*`` under a scratch root and deletes their
 instances afterwards.
 
+The scratch root must be inside the helper's ``allowed_roots``
+(``/etc/sandbox-rexenv/helper.json``): run units only see those folders, so a
+project, plugin or SQL dump outside them is invisible to WP-CLI and the
+import, snapshot and migration checks fail. On xspeed-dev the allowed root is
+``/home/alim/sandbox``. The suite refuses to start when the root is outside.
+
 Optional settings:
 - ``SANDBOX_LIVE_REXENV_ROOT``: scratch root for the disposable projects
-  (default ``$HOME/sandbox-live-rexenv``; it must be inside the helper's
-  allowed roots);
+  (default ``<first allowed root>/live-rexenv``, or
+  ``$HOME/sandbox-live-rexenv`` when the helper config lists none);
 - ``SANDBOX_REXENV_DATA_ROOT``: the instance data root
   (default ``/var/lib/sandbox-rexenv``);
 - ``SANDBOX_LIVE_REXENV_NO_DOCKER=1``: the job runs under
@@ -56,8 +62,15 @@ NO_DOCKER = os.environ.get("SANDBOX_LIVE_REXENV_NO_DOCKER") == "1"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 SB = REPOSITORY_ROOT / "sb"
 DATA_ROOT = os.environ.get("SANDBOX_REXENV_DATA_ROOT") or "/var/lib/sandbox-rexenv"
-SCRATCH_ROOT = Path(os.environ.get("SANDBOX_LIVE_REXENV_ROOT")
-                    or Path.home() / "sandbox-live-rexenv")
+
+
+def _default_scratch_root() -> Path:
+    from sandbox.runtimes.rexenv.client import allowed_roots
+    roots = allowed_roots() or ()
+    return Path(roots[0]) / "live-rexenv" if roots else Path.home() / "sandbox-live-rexenv"
+
+
+SCRATCH_ROOT = Path(os.environ.get("SANDBOX_LIVE_REXENV_ROOT") or _default_scratch_root())
 HELPER = "/usr/local/libexec/sandbox-rexenv-helper"
 FORWARD_PORT = 28088
 MAIL_API_PORT = 28025
@@ -198,6 +211,13 @@ def _require_host() -> None:
     state = systemctl_show(SLICE, "LoadState").get("LoadState")
     if state != "loaded":
         raise AssertionError(f"{SLICE} is not loaded (LoadState={state!r})")
+    from sandbox.runtimes.rexenv.client import allowed_roots
+    roots = allowed_roots() or ()
+    scratch = os.path.realpath(SCRATCH_ROOT)
+    if not any(scratch == os.path.realpath(root)
+               or scratch.startswith(os.path.realpath(root).rstrip("/") + "/") for root in roots):
+        raise AssertionError(f"SANDBOX_LIVE_REXENV_ROOT={SCRATCH_ROOT} is outside the helper's "
+                             f"allowed roots ({', '.join(roots) or 'none'}); run units cannot see it")
 
 
 _COTENANT_BASELINE: dict = {}

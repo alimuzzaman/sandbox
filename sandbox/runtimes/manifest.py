@@ -25,10 +25,12 @@ RUNTIME_DECLARATIONS = (
     # Sandbox's own RexEnv instance: a dedicated Unix user, systemd slice and
     # network namespace on the host (docs/research/rexenv-runtime.md). Not a
     # container boundary; workspaces in it share one user and database root.
+    # Evidence: tests/live_rexenv_acceptance.py, durable job d333f849 on
+    # xspeed-dev, 2026-12-09 (17 passed, 3 co-tenant/no-Docker checks skipped).
     {"adapter_id": "rexenv", "modes": ("owned_native",),
      "platforms": ("linux",), "isolation": "dedicated_host_user",
-     "support_tier": "implemented_unproven", "evidence_id": None,
-     "adoptable": False},
+     "support_tier": "adoptable", "evidence_id": "rexenv-live-suite-2026-12-09-d333f849",
+     "adoptable": True},
     {"adapter_id": "declared-posix", "modes": ("incumbent_native",),
      "platforms": ("linux", "darwin"), "isolation": "trusted_shared_host",
      "support_tier": "conditional", "evidence_id": None,

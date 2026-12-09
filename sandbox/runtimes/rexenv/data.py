@@ -147,16 +147,31 @@ def _run_key(binding: Mapping[str, Any], operation: str, key: str | None) -> str
     return f"{operation}-{binding.get('native_name', 'site')}-{uuid.uuid4().hex[:8]}"
 
 
-def _share_with_instance(path: Path) -> None:
-    """Let WP-CLI in the namespace write here: the instance group, setgid, 2770.
+def _share_with_instance(path: Path, mode: int = 0o2770) -> None:
+    """Give a Sandbox-owned folder the instance group, setgid and ``mode``.
 
-    The run unit is the instance user, not the Sandbox user, so a folder the
-    Sandbox user made under its own group is not writable to it.
+    WP-CLI runs as the instance user, not the Sandbox user. 2770 lets it
+    write (snapshot staging), 2750 only read and traverse (the snapshot root,
+    a finished snapshot, a migration export). The change goes through a
+    descriptor opened without following symlinks, and only on a folder the
+    Sandbox user owns, so site code that can write the parent cannot point
+    it at another file.
     """
     gid = instance_gid()
-    if gid is not None and os.stat(path).st_gid != gid:
-        os.chown(path, -1, gid)
-    os.chmod(path, 0o2770)
+    if gid is not None and gid != os.getegid() and gid not in os.getgroups():
+        raise DataError("rexenv_group_not_active",
+                        f"this process is not in the RexEnv instance group (gid {gid}) yet; "
+                        "log in again or restart the Sandbox MCP server")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid():
+            raise DataError("snapshot_dir_unsafe", f"{path} is not owned by the Sandbox user")
+        if gid is not None and info.st_gid != gid:
+            os.fchown(fd, -1, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
 
 
 def _wp(client: RexClient, wp_dir: Path, key: str, args: Sequence[str], *,
@@ -190,8 +205,13 @@ def _absolute(path: Path | str, what: str) -> Path:
 
 
 def sha256_file(path: Path) -> str:
+    """SHA-256 of a regular file; a FIFO is refused, a symlink fails with OSError."""
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise DataError("file_unsafe", f"{path} is not a regular file")
+    with os.fdopen(fd, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -205,10 +225,10 @@ def _write_json(path: Path, data: Mapping[str, Any], mode: int = 0o640) -> None:
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "w") as handle:
             json.dump(data, handle, indent=2, sort_keys=True)
             handle.write("\n")
-        os.chmod(temporary, mode)
         os.replace(temporary, path)
     except BaseException:
         try:
@@ -401,16 +421,23 @@ def snapshot(client: RexClient, binding: Mapping[str, Any], wp_dir: Path, snapsh
         _real_dir(wp_dir / "wp-content" / "uploads", "uploads_unsafe", "wp-content/uploads")
     site = verify_site(client, binding, wp_dir)
     run_key = _run_key(binding, "snapshot", key)
-    os.makedirs(snapshot_dir, mode=0o2770, exist_ok=True)
-    _share_with_instance(snapshot_dir)
+    # The root only lets the instance user through: it cannot rename or
+    # replace a staging folder or a finished snapshot.
+    os.makedirs(snapshot_dir, mode=0o2750, exist_ok=True)
+    _share_with_instance(snapshot_dir, 0o2750)
     staging = snapshot_dir / f".{name}.partial-{uuid.uuid4().hex[:8]}"
     os.mkdir(staging, 0o2770)
-    _share_with_instance(staging)
     try:
+        _share_with_instance(staging)
         _wp(client, wp_dir, f"{run_key}-export", ["db", "export", str(staging / DB_FILE)],
             timeout=timeout, code="snapshot_db_export_failed", action="wp db export",
             paths=site_php(binding))
+        # Writing is done: nothing else may land in the snapshot.
+        _share_with_instance(staging, 0o2750)
         db_path = staging / DB_FILE
+        if os.listdir(staging) != [DB_FILE] or os.lstat(db_path).st_nlink != 1:
+            raise DataError("snapshot_staging_unsafe",
+                            "the snapshot staging folder holds more than the database export")
         if not db_path.is_file() or db_path.is_symlink() or db_path.stat().st_size == 0:
             raise DataError("snapshot_db_export_failed", "wp db export wrote no database file")
         manifest: dict[str, Any] = {
@@ -461,12 +488,35 @@ def _publish(staging: Path, final: Path) -> None:
         os.rename(staging, final)
 
 
+def _no_group_write(path: Path) -> None:
+    """Take group and other write off a Sandbox-owned folder, without following symlinks.
+
+    Snapshots from 7874c315e were 2770 to the instance group; once write is
+    gone, site code can no longer swap files between the checks and the reads.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid():
+            raise DataError("snapshot_unsafe", f"{path} is not owned by the Sandbox user")
+        if info.st_mode & 0o022:
+            os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o022)
+    finally:
+        os.close(fd)
+
+
 def load_manifest(snapshot_dir: Path, name: str) -> tuple[Path, dict]:
-    """Read and check one snapshot's manifest and checksums, without mutating."""
+    """Read and check one snapshot's manifest and checksums.
+
+    The only change it makes is taking group write off the snapshot root and
+    folder before reading them.
+    """
     name = _snapshot_name(name)
     folder = _absolute(snapshot_dir, "snapshot_dir") / name
     if not _real_dir(folder, "snapshot_unsafe", f"snapshot {name}"):
         raise DataError("snapshot_missing", f"no snapshot named {name}")
+    _no_group_write(Path(snapshot_dir))
+    _no_group_write(folder)
     path = folder / MANIFEST
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)

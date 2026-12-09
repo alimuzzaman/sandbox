@@ -1699,7 +1699,11 @@ two targets one image id), so an image built under an explicit `image:` name
 it (decision 0009). Apply keeps a `built-images` file in the target's runtime
 directory: before each `compose build` it claims the tags the build will write as
 `<tag> pending`, after the build it records `<tag> <image id>`, and a
-`compose.build: false` target claims the images it uses. Destroy, `host stack down`
+`compose.build: false` target claims the images it uses as `pending` — except a
+`--local-images` apply, which records `<tag> <verified id>` for each verified
+built/shared artifact image after confirming `docker image inspect` matches the
+receipt ID under `.built-images.lock` (while pinned non-artifact images remain
+`pending`). Destroy, `host stack down`
 and the server reaper remove a recorded tag after the stack's containers, with a
 non-forced `docker rmi` of the tag, only when the tag still names the recorded id, no
 container (running or stopped) uses that id, and no other target's record names the

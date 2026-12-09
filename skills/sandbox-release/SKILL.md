@@ -58,16 +58,15 @@ and wait. A release is public and outward-facing — never auto-run it.
 
 ## SSH to the box
 
-The public host is `45.63.18.41`. Use the SSH alias **`XSpeed-Nginx`** (user
-`akash`, has passwordless sudo, docker access). The `root@` and `SpeedPress`
-logins are denied — don't use them.
+The release host is not recorded here. Set `SANDBOX_RELEASE_HOST` in your own
+shell to the SSH destination of the install-site server (an alias from
+`~/.ssh/config` or `user@host`). The login needs Docker access on that server.
+If it is unset, stop and ask the user for it.
 
 ```bash
-ssh XSpeed-Nginx 'docker ps --format "{{.Names}}" | grep install-site'
+: "${SANDBOX_RELEASE_HOST:?set SANDBOX_RELEASE_HOST to the install-site SSH destination}"
+ssh "$SANDBOX_RELEASE_HOST" 'docker ps --format "{{.Names}}" | grep install-site'
 ```
-
-If `XSpeed-Nginx` ever stops resolving, the host blocks are in `~/.ssh/config`
-(two aliases point at `45.63.18.41`; `XSpeed-Nginx` is the working one).
 
 ---
 
@@ -122,8 +121,8 @@ ls -1 *.tar.gz                                                  # name == versio
 
 ```bash
 cd deploy/install-site/public
-scp -q index.html install.sh sandbox-latest.tar.gz sandbox-<ver>.tar.gz XSpeed-Nginx:/tmp/
-ssh XSpeed-Nginx 'set -e
+scp -q index.html install.sh sandbox-latest.tar.gz sandbox-<ver>.tar.gz "$SANDBOX_RELEASE_HOST":/tmp/
+ssh "$SANDBOX_RELEASE_HOST" 'set -e
   for f in index.html install.sh sandbox-latest.tar.gz sandbox-<ver>.tar.gz; do
     docker cp /tmp/$f sandbox-install-site:/usr/share/nginx/html/$f
   done
@@ -165,8 +164,8 @@ be rebuilt. Confirm with the user — it recreates the container (brief blip).
 ## Common mistakes (already hit — don't redo)
 
 - **Building before committing** → tarball ships stale code (`git archive HEAD`).
-- **Using `root@` or `SpeedPress`** for SSH → permission denied. Use
-  `XSpeed-Nginx`.
+- **Guessing the SSH login** → other logins on the box are denied. Use
+  `$SANDBOX_RELEASE_HOST`, and ask the user when it is unset.
 - **Looking for `publish.sh` on the box** → it isn't there; the box has no repo.
   Build locally, copy the files over.
 - **Expecting an nginx restart to matter** → `docker cp` writes into the running

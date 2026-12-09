@@ -49,7 +49,7 @@ def _write(home: Path, record, mode=0o600) -> Path:
 
 CAPABILITY = {"target_identity": TARGET, "runtime_revision": REVISION, "ownership_marker": MARKER,
               "executable": "/opt/sb-src/sb",
-              "target_metadata": {"origin_ipv4": "212.95.33.238", "tailscale_host": "100.64.181.113"}}
+              "target_metadata": {"origin_ipv4": "203.0.113.20", "tailscale_host": "100.64.0.20"}}
 
 
 def _args(argv: list[str], **values) -> SimpleNamespace:
@@ -169,8 +169,8 @@ class HereSubmissionTests(unittest.TestCase):
                           flags["--server-cli-marker"], flags["--server-cli-origin"]),
                          (TARGET, REVISION, MARKER, "xspeed-dev"))
         self.assertEqual(json.loads(flags["--server-cli-target-metadata"]), {
-            "front_door": "nginx", "mcp_port": 9174, "origin_ipv4": "212.95.33.238",
-            "tailscale_host": "100.64.181.113"})
+            "front_door": "nginx", "mcp_port": 9174, "origin_ipv4": "203.0.113.20",
+            "tailscale_host": "100.64.0.20"})
         self.assertEqual(flags["--project-dir"], str((self.home / "sandbox/runtime/hosting/here").resolve()))
         inner = job[job.index("--") + 1:]
         self.assertEqual(inner, ["host", "follow", "add", "--name", "pr-free-1", "--owner", "miu",

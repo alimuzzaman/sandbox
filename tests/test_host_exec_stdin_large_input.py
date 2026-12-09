@@ -41,7 +41,7 @@ CAPTURE = 'job.server-cli.capture-artifact.v1'
 
 def record():
     return {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',
-        'ssh': 'alim@212.95.33.238', 'tailscale_host': '100.64.1.2', 'front_door': 'nginx',
+        'ssh': 'deploy@203.0.113.20', 'tailscale_host': '100.64.1.2', 'front_door': 'nginx',
         'mcp_service': {'ownership_marker': OWNER.ownership_marker, 'runtime_revision': OWNER.runtime_revision}}
 
 

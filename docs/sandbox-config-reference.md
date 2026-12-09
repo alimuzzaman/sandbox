@@ -46,6 +46,36 @@ The key is new: a Sandbox checkout older than it refuses the whole block as
 so update every checkout and controller that reads this file first. See
 [remote-hosting.md](remote-hosting.md#tailnet-only-hostnames-sb-host-tailnet-name-spec-078).
 
+## Co-tenant guards for hosting (machine config)
+
+A server that also runs another tenant's sites names that tenant's paths and
+readiness command in its own `$SANDBOX_HOME/sandbox.local.yml` (or
+`sandbox.yml`). The hosting code reads them on the host that runs it:
+
+```yaml
+hosting:
+  native:
+    forbidden_roots: [/srv/tenant-a-data, /etc/tenant-a]  # wp_dir may not be in or under these
+  site_baseline:
+    guard_check: [/usr/local/bin/tenant-a-site, guard-status, --json]
+```
+
+- `hosting.native.forbidden_roots` lists normalised absolute directories other
+  than `/`, at most 32. A native target whose `wp_dir` is one of them or under
+  one is refused (`native_target_invalid`). `[]` forbids none.
+- `hosting.site_baseline.guard_check` is the one readiness command, as an argv
+  list, that a manifest's `site_baseline.guard_check` must match exactly. It
+  starts with an absolute program path and has at most 16 plain arguments.
+  Sandbox runs it in the site's WordPress service.
+
+An unset key, or a host config that cannot be read, gives the built-in
+fallback: `[/srv/miu-data, /etc/xs-rexenv]` and
+`[/usr/local/bin/miu-site, guard-status, --json]`. A key that is set but
+invalid refuses every native target or site baseline on that host; it never
+widens the guard. A manifest's `site_baseline` is checked wherever the
+manifest is validated, so a controller that validates it locally needs the
+same `guard_check` as the server.
+
 A plugin repo becomes a **sandbox project** by carrying a `sandbox.config.json`
 (or `.yml`) at its root. This is the per-project source of truth in the
 MCP-first model — `cd` into the plugin and the tools (or `sandbox init` /

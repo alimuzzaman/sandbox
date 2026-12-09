@@ -12,7 +12,8 @@ its incarnation) but names native services instead of containers:
 
 Parsing is strict and fails closed: unknown keys, wrong types, non-loopback
 upstreams, unsafe paths and duplicate names are all refused. The record lives in
-Sandbox's own target store only; Miu's data roots are refused outright.
+Sandbox's own target store only; the host's ``hosting.native.forbidden_roots``
+(another tenant's data) are refused outright.
 """
 from __future__ import annotations
 
@@ -36,8 +37,6 @@ LOGIN_PORT_OFFSET = 3000
 MIN_TARGET_PORT = 1024
 MAX_TARGET_PORT = 65535 - LOGIN_PORT_OFFSET
 PHP_VERSIONS = ("7.4", "8.0", "8.1", "8.2", "8.3", "8.4", "8.5")
-# Data that belongs to Miu's RexEnv setup; a Sandbox record never points there.
-FORBIDDEN_ROOTS = ("/srv/miu-data", "/etc/xs-rexenv")
 LOOPBACK_HOST = "127.0.0.1"
 
 _TARGET_PART = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
@@ -103,13 +102,18 @@ def validate_target_name(value: object) -> str:
 
 
 def validate_wp_dir(value: object) -> str:
-    """An absolute, normalised path at least three levels deep, outside Miu's roots."""
+    """An absolute, normalised path at least three levels deep, outside the forbidden roots."""
     path = _text(value, _PATH, "wp_dir")
     parts = path.split("/")[1:]
     if (posixpath.normpath(path) != path or any(part in ("", ".", "..") for part in parts)
             or len(parts) < 3):
         raise _invalid("wp_dir must be a normalised absolute path at least three levels deep")
-    for root in FORBIDDEN_ROOTS:
+    from sandbox.config.host_guards import HostGuardConfigError, host_forbidden_roots
+    try:
+        roots = host_forbidden_roots()
+    except HostGuardConfigError as exc:
+        raise _invalid(str(exc)) from None
+    for root in roots:
         if path == root or path.startswith(root + "/"):
             raise _invalid(f"wp_dir may not be under {root}")
     return path

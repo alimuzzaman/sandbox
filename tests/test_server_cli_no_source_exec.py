@@ -109,7 +109,7 @@ class NoSourceReceiverTests(unittest.TestCase):
 class NoSourceClientTests(unittest.TestCase):
     def invoke(self, *, payload=None, terminated=None, output_mode='utf8'):
         record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',
-            'ssh': 'alim@212.95.33.238', 'tailscale_host': '100.64.1.2', 'front_door': 'nginx',
+            'ssh': 'deploy@203.0.113.20', 'tailscale_host': '100.64.1.2', 'front_door': 'nginx',
             'mcp_service': {'ownership_marker': OWNER.ownership_marker, 'runtime_revision': OWNER.runtime_revision}}
         self.calls = []
         def run(argv, **kwargs):
@@ -160,8 +160,8 @@ class NoSourceClientTests(unittest.TestCase):
         self.assertEqual(receipt['job_id'], 'a' * 32)
         self.assertEqual(len(self.calls), 1)
         argv = self.calls[0][0]
-        self.assertIn('alim@100.64.1.2', argv)
-        self.assertNotIn('alim@212.95.33.238', argv)
+        self.assertIn('deploy@100.64.1.2', argv)
+        self.assertNotIn('deploy@203.0.113.20', argv)
         self.assertIn('/dev/null', argv)
         self.assertIn('PubkeyAuthentication=no', argv)
         self.assertIn('--server-cli-exec-selector', argv[-1])

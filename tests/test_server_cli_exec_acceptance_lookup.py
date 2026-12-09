@@ -20,7 +20,7 @@ PROOF = {
     'server_cli.stdin_sha256': 'e' * 64, 'server_cli.stdin_size': '0',
     'server_cli.absolute_deadline_at': '2026-11-13T12:19:23.000000+00:00'}
 RECORD = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',
-          'ssh': 'alim@212.95.33.238', 'tailscale_host': '100.64.1.2'}
+          'ssh': 'deploy@203.0.113.20', 'tailscale_host': '100.64.1.2'}
 
 
 def unknown(request_id='original-exec', **changes):

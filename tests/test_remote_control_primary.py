@@ -38,7 +38,7 @@ class PrimaryControlEndpointTests(unittest.TestCase):
             return server.server_port
         self.selected_port = serve('selected')
         self.other_port = serve('other')
-        self.host = '100.64.181.113'
+        self.host = '100.64.0.20'
         self.entry = {'joined': True, 'control_transport': 'tailscale', 'control_access': 'tailnet',
                       'tailscale_host': self.host,
                       'control_url': f'http://{self.host}:{self.selected_port}',

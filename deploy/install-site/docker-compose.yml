@@ -5,11 +5,11 @@
 # Deploy-ready, HTTP-only, behind Cloudflare (TLS terminates at the edge → this
 # origin). A tiny nginx container serving ./public (install.sh + the tarball).
 #
-# Deploy on the server (45.63.18.41):
+# Deploy on the release server:
 #   1) git pull / copy this deploy/install-site dir to the server
 #   2) SANDBOX_BASE_URL=https://sandbox.xc1.app ./publish.sh   # stage ./public
 #   3) docker compose up -d                                    # serve on :8088
-#   4) Cloudflare: DNS A `sandbox` → 45.63.18.41 (proxied), and route/origin
+#   4) Cloudflare: DNS A `sandbox` → <server IP> (proxied), and route/origin
 #      to this box's :8088 (or front it with the host nginx → proxy_pass :8088).
 #
 # To publish a new release later: re-run ./publish.sh (rebuilds the tarball +

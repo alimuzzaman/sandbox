@@ -1,7 +1,7 @@
 """Strict immutable value types for hosted site baseline contracts."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import re
@@ -11,7 +11,6 @@ from . import BaselineError
 from sandbox.hosting.names import TARGET_PART_RE
 
 DRIVER = "wordpress-mariadb-cold-v1"
-GUARD_CHECK = ("/usr/local/bin/miu-site", "guard-status", "--json")
 BASELINE_SCOPE = ("database", "wp-content", "wp-config.php")
 MAX_GENERATION = 9007199254740991
 _NAME = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
@@ -21,6 +20,14 @@ _COPY_ID = re.compile(r"^[0-9a-f]{8}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _COMPOSE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
 _STACK_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
+
+
+def _host_guard_check() -> tuple[str, ...]:
+    from sandbox.config.host_guards import HostGuardConfigError, host_guard_check
+    try:
+        return host_guard_check()
+    except HostGuardConfigError as exc:
+        _fail(str(exc))
 
 
 def _fail(message: str) -> None:
@@ -96,7 +103,7 @@ class Capability:
     database_service: str
     database_volume: str
     writers: tuple[str, ...]
-    guard_check: tuple[str, ...] = GUARD_CHECK
+    guard_check: tuple[str, ...] = field(default_factory=lambda: _host_guard_check())
 
     def __post_init__(self) -> None:
         if type(self.writers) is not tuple or type(self.guard_check) is not tuple:
@@ -123,9 +130,10 @@ class Capability:
             _compose_name(writer, "writer service")
         if len(set(writers)) != len(writers) or ws == ds or wv == dv or ws not in writers:
             _fail("services and volumes must be distinct and writers must include wordpress")
-        if not isinstance(doc["guard_check"], (list, tuple)) or tuple(doc["guard_check"]) != GUARD_CHECK:
-            _fail("guard_check does not match the fixed readiness command")
-        return (1, DRIVER, ws, wv, ds, dv, tuple(writers), GUARD_CHECK)
+        guard_check = _host_guard_check()
+        if not isinstance(doc["guard_check"], (list, tuple)) or tuple(doc["guard_check"]) != guard_check:
+            _fail("guard_check does not match this host's readiness command")
+        return (1, DRIVER, ws, wv, ds, dv, tuple(writers), guard_check)
 
     def as_mapping(self) -> dict[str, Any]:
         return {"version": self.version, "driver": self.driver,

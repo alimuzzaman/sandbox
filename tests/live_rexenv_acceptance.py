@@ -21,7 +21,14 @@ Optional settings:
 - ``SANDBOX_LIVE_REXENV_NO_DOCKER=1``: the job runs under
   ``InaccessiblePaths=/usr/bin/docker /run/docker.sock``; the no-Docker check
   then asserts the denial, and the cross-runtime migration skips;
-- ``SANDBOX_LIVE_MIU_URL``: one Miu site URL whose status must not change.
+- ``SANDBOX_LIVE_COTENANT_SLICE``: the systemd slice of another tenant on the
+  host; its state and memory events must not change during the suite;
+- ``SANDBOX_LIVE_COTENANT_DB_PORT``: a database port on the host loopback that
+  must stay unreachable from the instance's namespace;
+- ``SANDBOX_LIVE_COTENANT_URL``: one of that tenant's site URLs whose status
+  must not change.
+
+Each co-tenant check skips when its setting is unset.
 """
 
 from __future__ import annotations
@@ -56,8 +63,9 @@ SLICE = "sandbox-rexenv.slice"
 NETNS = "sandbox-rexenv"
 MEMORY_MAX = 4 * 1024 ** 3
 MEMORY_HIGH = 3 * 1024 ** 3
-MIU_SLICE = "miu.slice"
-MIU_DB_PORT = 13307
+COTENANT_SLICE = os.environ.get("SANDBOX_LIVE_COTENANT_SLICE") or None
+COTENANT_DB_PORT = int(os.environ.get("SANDBOX_LIVE_COTENANT_DB_PORT") or 0) or None
+COTENANT_URL = os.environ.get("SANDBOX_LIVE_COTENANT_URL") or None
 SITES = ("sb-acc-a", "sb-acc-b")
 DOCKER_PATHS = ("/usr/bin/docker", "/run/docker.sock")
 REXENV_CONFIG = {"plugins": {}, "wordpressRuntime": {"mode": "owned-native", "adapter": "rexenv"}}
@@ -183,19 +191,19 @@ def _require_host() -> None:
         raise AssertionError(f"{SLICE} is not loaded (LoadState={state!r})")
 
 
-_MIU_BASELINE: dict = {}
+_COTENANT_BASELINE: dict = {}
 
 
 def setUpModule():  # noqa: N802 - unittest hook
     if not LIVE:
         return
     _require_host()
-    _MIU_BASELINE["slice"] = systemctl_show(MIU_SLICE, "LoadState", "ActiveState",
-                                            "MemoryHigh", "MemoryMax")
-    _MIU_BASELINE["events"] = memory_events(MIU_SLICE)
-    url = os.environ.get("SANDBOX_LIVE_MIU_URL")
-    if url:
-        _MIU_BASELINE["site"] = _url_status(url)
+    if COTENANT_SLICE:
+        _COTENANT_BASELINE["slice"] = systemctl_show(COTENANT_SLICE, "LoadState", "ActiveState",
+                                                     "MemoryHigh", "MemoryMax")
+        _COTENANT_BASELINE["events"] = memory_events(COTENANT_SLICE)
+    if COTENANT_URL:
+        _COTENANT_BASELINE["site"] = _url_status(COTENANT_URL)
 
 
 def _url_status(url: str) -> int | None:
@@ -295,7 +303,7 @@ class TwoSiteIsolationTest(unittest.TestCase):
         host = "sb-acc-unknown-" + secrets.token_hex(4) + ".invalid"
         self.assertEqual(http_status(host), 421)
 
-    def test_07_database_is_the_instance_own_not_miu(self):
+    def test_07_database_is_the_instance_own(self):
         for name in SITES:
             datadir = wp(self, self.project(name), "db", "query", "SELECT @@datadir",
                          "--skip-column-names").splitlines()[-1].strip()
@@ -363,38 +371,43 @@ for host in [h for h in (gateway,) if h]:
     except OSError:
         pass
 print(json.dumps(result))
-""" % MIU_DB_PORT
+"""
 
 
 @unittest.skipUnless(LIVE, LIVE_REASON)
-class ZMiuUnaffectedTest(unittest.TestCase):
-    """Runs last (unittest orders classes by name): Miu before and after the suite."""
+class ZCotenantUnaffectedTest(unittest.TestCase):
+    """Runs last (unittest orders classes by name): the co-tenant before and after the suite."""
 
-    def test_miu_database_port_unreachable_from_the_namespace(self):
+    def test_cotenant_database_port_unreachable_from_the_namespace(self):
+        if not COTENANT_DB_PORT:
+            self.skipTest("set SANDBOX_LIVE_COTENANT_DB_PORT to probe a co-tenant database port")
         client = rex_client()
-        result = client.run("sb-acc-miu-" + secrets.token_hex(4), ["python3", "-c", _NAMESPACE_PROBE],
+        result = client.run("sb-acc-cotenant-" + secrets.token_hex(4),
+                            ["python3", "-c", _NAMESPACE_PROBE % COTENANT_DB_PORT],
                             cwd=DATA_ROOT, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr[-MAX_DETAIL:])
         probe = json.loads(result.stdout.strip().splitlines()[-1])
         self.assertEqual(probe["reached"], [],
-                         f"the host loopback's {MIU_DB_PORT} is reachable from {NETNS}: {probe}")
+                         f"the host loopback's {COTENANT_DB_PORT} is reachable from {NETNS}: {probe}")
 
-    def test_miu_slice_unchanged(self):
-        before = _MIU_BASELINE.get("slice") or {}
+    def test_cotenant_slice_unchanged(self):
+        if not COTENANT_SLICE:
+            self.skipTest("set SANDBOX_LIVE_COTENANT_SLICE to compare a co-tenant slice")
+        before = _COTENANT_BASELINE.get("slice") or {}
         if before.get("LoadState") != "loaded":
-            self.skipTest(f"{MIU_SLICE} is not loaded on this host")
-        after = systemctl_show(MIU_SLICE, "LoadState", "ActiveState", "MemoryHigh", "MemoryMax")
+            self.skipTest(f"{COTENANT_SLICE} is not loaded on this host")
+        after = systemctl_show(COTENANT_SLICE, "LoadState", "ActiveState", "MemoryHigh", "MemoryMax")
         self.assertEqual(after, before)
-        events_before, events_after = _MIU_BASELINE.get("events"), memory_events(MIU_SLICE)
+        events_before, events_after = _COTENANT_BASELINE.get("events"), memory_events(COTENANT_SLICE)
         if events_before is not None and events_after is not None:
             for key in ("oom_kill", "oom", "max"):
                 self.assertEqual(events_after.get(key, 0), events_before.get(key, 0),
-                                 f"{MIU_SLICE} memory.events {key} changed during the suite")
+                                 f"{COTENANT_SLICE} memory.events {key} changed during the suite")
 
-    def test_miu_site_status_unchanged(self):
-        if "site" not in _MIU_BASELINE:
-            self.skipTest("set SANDBOX_LIVE_MIU_URL to compare one Miu site")
-        self.assertEqual(_url_status(os.environ["SANDBOX_LIVE_MIU_URL"]), _MIU_BASELINE["site"])
+    def test_cotenant_site_status_unchanged(self):
+        if "site" not in _COTENANT_BASELINE:
+            self.skipTest("set SANDBOX_LIVE_COTENANT_URL to compare one co-tenant site")
+        self.assertEqual(_url_status(COTENANT_URL), _COTENANT_BASELINE["site"])
 
 
 @unittest.skipUnless(LIVE, LIVE_REASON)

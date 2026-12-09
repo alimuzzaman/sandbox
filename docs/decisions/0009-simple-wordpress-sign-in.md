@@ -103,7 +103,16 @@ container (no stack uses one; sign-in refuses them as not running).
   link at the plugin path or its directory (exit 77), and writes through a new
   file with a random name opened with `fopen(..., 'x')` (O_EXCL, so it never
   follows a planted name), under `umask(0022)` so no `chmod` follows a swapped
-  link, then `rename`s it into place. The content is fixed and public.
+  link, then `rename`s it into place. The content is fixed and public. It runs
+  `php -n`, so no php.ini or scan directory a site can write runs first.
+- Known gap (accepted): only the plugin path and its directory are checked for
+  links. A tenant that can write `wp-content` can link a parent directory, or
+  swap `mu-plugins` between the check and the open, and so choose the directory
+  where root writes the 0644 plugin file under its fixed name. It cannot choose
+  the content or the mode, or overwrite a file with another name. Writing as the
+  docroot owner too would close it.
+- A WordPress directory owned by uid 0 refuses `sign_in_wordpress_owner_root`
+  instead of running WordPress as root.
 - The plugin's hash pool key comes from its own absolute path (`__FILE__`). The
   installer container and the web server must see the docroot at the same
   path, as RexEnv's `xs-rexenv.yml` mounts it.

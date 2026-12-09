@@ -55,6 +55,7 @@ const signInGuidance: Record<string, string> = {
   sign_in_not_declared: "Declare WordPress autologin user, service, container_path and request_path, then reapply the stack.",
   sign_in_private_route: "WordPress is behind a private gate. Use the existing stack access link.",
   sign_in_not_enabled: "Panel sign-in is off for this stack. Set share.agent_mint: true in its template and reapply, or use sb host login-url.",
+  sign_in_wordpress_owner_root: "The stack's WordPress directory is owned by root, so sign-in will not run WordPress. Give it to the web server's user, then sign in again.",
   sign_in_owner_mismatch: "This panel does not run as the Sandbox server owner. Run the panel as the owner, then sign in again.",
   sign_in_remote_unavailable: "The recorded remote is unavailable. Restore its controller registration before signing in.",
   sign_in_wordpress_not_running: "The stack's WordPress container is not running. Start or reapply the stack, then sign in again.",

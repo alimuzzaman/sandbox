@@ -54,6 +54,7 @@ DOCKER_UNAVAILABLE = "sign_in_docker_unavailable"
 WORDPRESS_FAILED = "sign_in_wordpress_failed"
 INVALID = "sign_in_invalid"
 OWNER_MISMATCH = "sign_in_owner_mismatch"
+OWNER_ROOT = "sign_in_wordpress_owner_root"
 
 # Exit codes of the PHP program below.
 _EXIT_REASONS = {
@@ -250,11 +251,17 @@ def issue(site: Site, token_hash: str, *, ttl_seconds: int, env: dict, run=None)
     plugin = render_plugin().encode()
     php = ["php", "-d", f"memory_limit={MEMORY_LIMIT}", "-r"]
     for container in _containers(site, env, run):
-        stdout = _php(site, ["docker", "exec", "-i", container, *php, install_program(site)], plugin, env, run)
+        # -n: no php.ini or scan directory, so nothing site-writable runs before the program.
+        stdout = _php(site, ["docker", "exec", "-i", container, "php", "-n", "-r", install_program(site)],
+                      plugin, env, run)
         owner = _OWNER.fullmatch(stdout.strip().rsplit("\n", 1)[-1].strip())
         if owner is None:
             raise SignInError(WORDPRESS_FAILED, f"stack {site.slug} did not report its WordPress owner: "
                               f"{_tail(stdout)}")
+        if owner[1] == "0":
+            raise SignInError(OWNER_ROOT, f"the WordPress directory of stack {site.slug} is owned by root; "
+                              "sign-in does not run WordPress as root. Give it to the web server's user, "
+                              "then sign in again")
         issued_at = int(time.time())
         expires_at = issued_at + ttl_seconds
         stdout = _php(site, ["docker", "exec", "--user", f"{owner[1]}:{owner[2]}", container, *php,

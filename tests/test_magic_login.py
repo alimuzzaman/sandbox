@@ -115,7 +115,7 @@ class MagicLoginTests(unittest.TestCase):
         (ps, ps_options), (install, install_options), (register, register_options) = docker.calls
         self.assertIn("label=com.docker.compose.oneoff=False", ps)
         # The install exec loads no WordPress code and gets the plugin on stdin.
-        self.assertEqual(install[:8], ["docker", "exec", "-i", CONTAINER, "php", "-d", "memory_limit=1024M", "-r"])
+        self.assertEqual(install[:7], ["docker", "exec", "-i", CONTAINER, "php", "-n", "-r"])
         self.assertNotIn("wp-load.php';", install[-1])
         self.assertNotIn(token_hash, install[-1])
         self.assertEqual(install_options["input"], render_plugin().encode())
@@ -139,6 +139,9 @@ class MagicLoginTests(unittest.TestCase):
             # An install exec that names no owner never leads to a register exec.
             (Docker(ps=CONTAINER, install=subprocess.CompletedProcess([], 0, b"owner? root", b"")),
              magic_login.WORDPRESS_FAILED),
+            # A root-owned docroot never leads to WordPress running as root.
+            (Docker(ps=CONTAINER, install=subprocess.CompletedProcess([], 0, b"sandbox-sign-in-owner 0:33", b"")),
+             magic_login.OWNER_ROOT),
             # wp_die can exit 0 without registering; the marker is missing then.
             (Docker(ps=CONTAINER, register=subprocess.CompletedProcess([], 0, b"Error establishing", b"")),
              magic_login.WORDPRESS_FAILED),
@@ -147,6 +150,8 @@ class MagicLoginTests(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(magic_login.SignInError) as caught:
                 magic_login.issue(site, "a" * 64, ttl_seconds=120, env={}, run=docker)
             self.assertEqual(caught.exception.code, code)
+            if code == magic_login.OWNER_ROOT:
+                self.assertEqual(len(docker.calls), 2, "no register exec for a root owner")
         for exit_code, reason in ((75, "could not be written"), (77, "symbolic link")):
             docker = Docker(ps=CONTAINER, install=subprocess.CompletedProcess([], exit_code, b"", b""))
             with self.subTest(exit_code=exit_code), self.assertRaises(magic_login.SignInError) as caught:

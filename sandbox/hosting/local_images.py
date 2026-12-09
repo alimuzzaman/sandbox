@@ -19,9 +19,13 @@ lets an operator produce those images on a faster local engine instead:
 
 One read-only probe program runs both locally and on the remote, so the build
 definition digest is computed by identical code on both sides. Comparison is
-done by the controller. A built image must retain the exact local Docker image
-ID, platform, and layer diff-ID digest after loading; archive manifest and
-configuration digests are retained as independent evidence, not aliases.
+done by the controller. Classic-store and unproven remotes require the remote
+image ID to equal the archive configuration digest (``image_id``) along with
+matching platform and layer diff-ID digest. Remotes whose read-only probe proves
+``io.containerd.snapshotter.v1`` may match a v2 archive's ``manifest_digest``
+only after ``bundle_identities()`` (or the verified published remote v2
+receipt during apply) proves it binds ``config_digest``, layers, platform, and
+refs; ``builder_image_id`` is never accepted.
 """
 from __future__ import annotations
 
@@ -241,10 +245,16 @@ def run(argv,limit=1048576):
     except (OSError,subprocess.SubprocessError):return None
     if q.returncode or len(q.stdout)>limit:return None
     return q.stdout.decode("utf-8","replace")
-out={"schema":1,"engine":None,"services":{},"images":{},"config_error":None,"remote_receipt":None}
+out={"schema":1,"engine":None,"image_store":None,"services":{},"images":{},"config_error":None,"remote_receipt":None}
 if p.get("engine"):
     value=run(["docker","version","--format","{{.Server.Os}}/{{.Server.Arch}}"])
     out["engine"]=value.strip() if value else None
+if p.get("engine") or p.get("refs"):
+    value=run(["docker","info","--format","{{json .DriverStatus}}"])
+    try:driver_status=json.loads(value) if value else None
+    except ValueError:driver_status=None
+    if isinstance(driver_status,list) and driver_status and all(isinstance(item,list) and len(item)==2 for item in driver_status):
+        out["image_store"]="containerd" if ["driver-type","io.containerd.snapshotter.v1"] in driver_status else "classic"
 if p.get("config_command"):
     services,error=read_config(p["config_command"])
     # Config rendering needs no daemon. Refuse image interpolation that depends
@@ -417,9 +427,16 @@ def seal_receipt(body: dict) -> dict:
     return {**body, "receipt_digest": canonical_digest(body)}
 
 
-def accepted_ids(artifact: dict) -> set[str]:
+def accepted_ids(artifact: dict, *, allow_verified_manifest: bool = False) -> set[str]:
+    allowed: set[str] = set()
     value = artifact.get("image_id")
-    return {value} if isinstance(value, str) and _DIGEST_RE.fullmatch(value) else set()
+    if isinstance(value, str) and _DIGEST_RE.fullmatch(value):
+        allowed.add(value)
+    if allow_verified_manifest:
+        manifest = artifact.get("manifest_digest")
+        if isinstance(manifest, str) and _DIGEST_RE.fullmatch(manifest):
+            allowed.add(manifest)
+    return allowed
 
 
 def _validate_v1_receipt(document: object) -> dict:
@@ -589,7 +606,7 @@ def validate_receipt(document: object) -> dict:
     return document
 
 
-def validate_remote_v2(document: dict) -> None:
+def validate_remote_v2(document: dict, *, allow_verified_manifest: bool = False) -> None:
     """Check nested v2 continuity and the complete published identity inventory."""
     receipt = validate_receipt(document.get("local_receipt"))
     if receipt["schema"] != RECEIPT_SCHEMA_V2:
@@ -610,7 +627,7 @@ def validate_remote_v2(document: dict) -> None:
             fail()
         if not isinstance(item["id"],str) or not _DIGEST_RE.fullmatch(item["id"]):
             fail()
-        if image is not None and item["id"] not in accepted_ids(image):
+        if image is not None and item["id"] not in accepted_ids(image, allow_verified_manifest=allow_verified_manifest):
             fail()
 
 
@@ -807,15 +824,21 @@ def remote_receipt_document(receipt: dict, verified: dict[str, dict], *, verifie
 # Comparison (controller side; the probe only observes)
 # ------------------------------------------------------------------
 
-def compare_images(receipt: dict, observation: dict, *, artifacts=None) -> tuple[list[dict], dict]:
+def compare_images(receipt: dict, observation: dict, *, artifacts=None,
+                   manifest_binding_verified: bool = False) -> tuple[list[dict], dict]:
     """Return (mismatches, verified-by-ref) for receipt artifact references."""
     mismatches: list[dict] = []
     verified: dict[str, dict] = {}
     observed = observation.get("images") or {}
+    allow_verified_manifest = (
+        manifest_binding_verified is True
+        and receipt.get("schema") == RECEIPT_SCHEMA_V2
+        and observation.get("image_store") == "containerd"
+    )
     for key, artifact in sorted(receipt["artifacts"].items()):
         if artifacts is not None and key not in artifacts:
             continue
-        allowed = accepted_ids(artifact)
+        allowed = accepted_ids(artifact, allow_verified_manifest=allow_verified_manifest)
         for ref in artifact["refs"]:
             item = observed.get(ref) or {}
             if item.get("present") is not True:
@@ -900,7 +923,10 @@ def compare_remote_receipt(receipt: dict, observation: dict) -> list[dict]:
     document = state.get("document") or {}
     if receipt["schema"] == RECEIPT_SCHEMA_V2:
         try:
-            validate_remote_v2(document)
+            validate_remote_v2(
+                document,
+                allow_verified_manifest=(observation.get("image_store") == "containerd"),
+            )
         except LocalImageError:
             return [{"code": "remote_receipt_mismatch"}]
     if document.get("schema") != remote_schema(receipt) \

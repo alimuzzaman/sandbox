@@ -5578,6 +5578,79 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                     runtime={"environment": "", "compose_override": ""})
             self.assertEqual(checked.call_count, 2)
 
+    def test_receipt_verifier_containerd_v2_accepts_manifest_digest_only_when_proven_and_consistent(self):
+        from sandbox.hosting import local_images
+        from sandbox.transports import remote_local_images
+        from tests.test_hosting_local_images import SharedBundleReceiptTests
+
+        receipt = SharedBundleReceiptTests.receipt()
+        manifest_id = receipt["artifacts"]["image-1"]["manifest_digest"]
+        config_id = receipt["artifacts"]["image-1"]["image_id"]
+        builder_id = receipt["artifacts"]["image-1"]["builder_image_id"]
+
+        for case in (
+            "valid_containerd",
+            "initial_classic",
+            "initial_unproven",
+            "remote_model_classic",
+            "remote_model_unproven",
+            "initial_builder_id",
+            "remote_model_drifted_to_config_digest",
+            "remote_model_builder_id",
+        ):
+            initial = self._observation()
+            initial["image_store"] = "containerd"
+            initial["images"]["app:test"]["id"] = manifest_id
+            local_model = self._observation()
+            local_model["services"]["web"]["build_digest"] = receipt["services"]["web"]["build_digest"]
+            remote_model = self._observation()
+            remote_model["image_store"] = "containerd"
+            remote_model["images"]["app:test"]["id"] = manifest_id
+            document = local_images.remote_receipt_document(
+                receipt, {"app:test": {"id": manifest_id, "artifact": "image-1"}}, verified_at="synthetic")
+            document.update(machine_identity="machine", registered_host_digest="host", daemon_identity="daemon")
+            initial["remote_receipt"] = {"state": "present", "document": document}
+
+            if case == "initial_classic":
+                initial["image_store"] = "classic"
+            elif case == "initial_unproven":
+                initial["image_store"] = None
+            elif case == "remote_model_classic":
+                remote_model["image_store"] = "classic"
+            elif case == "remote_model_unproven":
+                remote_model["image_store"] = None
+            elif case == "initial_builder_id":
+                initial["images"]["app:test"]["id"] = builder_id
+            elif case == "remote_model_drifted_to_config_digest":
+                remote_model["images"]["app:test"]["id"] = config_id
+            elif case == "remote_model_builder_id":
+                remote_model["images"]["app:test"]["id"] = builder_id
+
+            with self.subTest(case=case), ExitStack() as stack:
+                stack.enter_context(patch.object(remote_local_images, "read_receipt", return_value=document))
+                stack.enter_context(patch.object(remote_local_images, "observe", return_value=initial))
+                stack.enter_context(patch.object(local_images, "observe_local_model", return_value=local_model))
+                stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
+                stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
+                stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
+                stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
+                stack.enter_context(patch.object(
+                    hosting_cmd, "_remote_checked", side_effect=["daemon", json.dumps(remote_model)]))
+                if case == "valid_containerd":
+                    verified = hosting_cmd._verify_receipt_bound_local_images(
+                        self._validated(), {}, "target", "sha256:" + "a" * 64,
+                        receipt["commit"], receipt["source_revision"], "machine", {},
+                        source_dir="/remote/source", runtime_dir="/remote/runtime",
+                        runtime={"environment": "", "compose_override": ""})
+                    self.assertEqual(verified["local_receipt_digest"], receipt["receipt_digest"])
+                else:
+                    with self.assertRaises(hosting.HostingError):
+                        hosting_cmd._verify_receipt_bound_local_images(
+                            self._validated(), {}, "target", "sha256:" + "a" * 64,
+                            receipt["commit"], receipt["source_revision"], "machine", {},
+                            source_dir="/remote/source", runtime_dir="/remote/runtime",
+                            runtime={"environment": "", "compose_override": ""})
+
     @staticmethod
     def _push_args():
         return types.SimpleNamespace(confirm=True, remote="target", receipt="/synthetic/receipt.json",

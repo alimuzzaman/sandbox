@@ -131,7 +131,7 @@ Non-goals:
   `server_cli.target_identity` (recorded only by the fixed server CLI
   contract in `job-start --server-cli`), and whose `deadline_seconds` is 1 to
   120 is fast-lane eligible on the same terms as a short server exec. These
-  commands only read or flag the follow store; on xspeed-dev a `follow
+  commands only read or flag the follow store; on a busy server a `follow
   status` sat at queue position 4 behind follow builds.
   `FAST_LANE_CONTROL_COMMANDS` in `sandbox/jobs/scheduler.py` is the list.
 - **Chosen:** the controller submits those commands with a 120-second

@@ -645,7 +645,8 @@ class TestFilesAndRegistration(BackendCase):
         declaration = next(item for item in RUNTIME_DECLARATIONS
                            if item["adapter_id"] == "rexenv")
         self.assertEqual((declaration["support_tier"], declaration["adoptable"],
-                          declaration["evidence_id"]), ("implemented_unproven", False, None))
+                          declaration["evidence_id"]),
+                         ("adoptable", True, "rexenv-live-suite-2026-12-09-d333f849"))
         self.assertIs(spec.declaration, declaration)
 
     def test_mu_plugins_are_valid_php(self):

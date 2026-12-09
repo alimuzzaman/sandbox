@@ -1723,8 +1723,13 @@ never gets a Docker site instead. An existing instance keeps its runtime: a RexE
 instance stays RexEnv for later commands without the flag, and an existing Docker
 instance is not blocked by the project's request.
 
-The RexEnv backend is registered but stays `implemented_unproven` until the live suite
-(`tests/live_rexenv_acceptance.py`) passes. It keeps the site binding in the instance's
+The RexEnv backend is `adoptable` (Linux only) on the evidence of the live suite
+(`tests/live_rexenv_acceptance.py`, job `d333f849` on xspeed-dev, 2026-12-09: 17 passed;
+the no-Docker job and two co-tenant checks were not configured and skipped). Run the
+suite with `SANDBOX_LIVE_REXENV=1` as a durable job; its scratch root
+(`SANDBOX_LIVE_REXENV_ROOT`, default `<first allowed root>/live-rexenv`) must be inside
+the helper's `allowed_roots`, or the run units cannot see the projects and SQL dumps.
+It keeps the site binding in the instance's
 registry record (`wordpress_runtime`, `rexenv`, including the `docroot`), serves the
 site at `http://<instance>.localhost:28088`, and links local plugin paths only: an
 active WordPress.org or zip plugin is refused, an inactive one is reported as not

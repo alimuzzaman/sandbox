@@ -357,10 +357,19 @@ to one check per entry point.
   `--path` creates no WordPress site, so sites are created without it; the binding
   records RexEnv's docroot (only a managed one) and WP-CLI runs on RexEnv's PHP. A
   stored binding with `docroot` is refused as `invalid_binding` by a controller from
-  before this change, which is acceptable while the backend is `implemented_unproven`.
-- **Slice 6 has not passed on a Linux host yet.** `tests/live_rexenv_acceptance.py` runs
-  on xspeed-dev after a runtime migrate that includes the registration. Until it
-  passes, the adapter is not qualified on Linux and is not marked adoptable.
+  before this change; xspeed-dev's runtime is migrated past it before use.
+- **Slice 6 passed on xspeed-dev** (durable job `d333f849`, 2026-12-09, from
+  `7874c315e`): 17 passed, 3 skipped. Passed: the two-site isolation checks (URLs,
+  per-site state, exec, snapshot/restore, down/up, unknown-Host 421, own database,
+  delete), the Docker-to-RexEnv migration, namespace egress, `MemoryMax`, the run-unit
+  timeout and the co-tenant slice. Skipped, because the run did not configure them: the
+  whole flow with Docker denied to the job (`SANDBOX_LIVE_REXENV_NO_DOCKER`), the
+  co-tenant database port and the co-tenant site URL. The manifest marks the adapter
+  `adoptable` with evidence id `rexenv-live-suite-2026-12-09-d333f849`; the skipped
+  checks are open evidence, not passes.
+- **Running the suite:** its scratch root must sit inside the helper's
+  `allowed_roots` (`/home/alim/sandbox` on xspeed-dev). The default is
+  `<first allowed root>/live-rexenv`, and the suite refuses to start outside them.
 - **Not started:** slice 7 (installer default and docs).
 
 ## 9. For the owner

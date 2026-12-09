@@ -315,9 +315,9 @@ class CompositionRootTests(unittest.TestCase):
         self.assertIsInstance(spec.adapter, RexEnvBackend)
         self.assertIsInstance(spec.adapter.resolve_site, SiteResolver)
         self.assertIsInstance(spec.adapter.store, RegistryBindingStore)
-        # Registering does not qualify it: the live suite has not passed yet.
-        self.assertEqual(spec.declaration["support_tier"], "implemented_unproven")
-        self.assertFalse(spec.declaration["adoptable"])
+        # Adoptable on the live suite's evidence (job d333f849).
+        self.assertEqual(spec.declaration["support_tier"], "adoptable")
+        self.assertTrue(spec.declaration["adoptable"])
         # `sb wp`, snapshot, restore and reset reach RexEnv through the dispatch
         # module; the CLI refuses the other wordpress.cli commands.
         self.assertTrue({"wordpress.cli", "wordpress.snapshot", "wordpress.restore",

@@ -291,7 +291,7 @@ CONTAINER = "c" * 64
 
 
 class FakeDocker:
-    """`docker ps` names one container; `docker exec` answers like the PHP program."""
+    """`docker ps` names one container; the install exec names the owner; the register exec answers."""
 
     def __init__(self, exec_result=None):
         self.calls = []
@@ -301,6 +301,8 @@ class FakeDocker:
         self.calls.append((list(argv), options))
         if argv[:2] == ["docker", "ps"]:
             return subprocess.CompletedProcess(argv, 0, CONTAINER + "\n", "")
+        if argv[2] == "-i":
+            return subprocess.CompletedProcess(argv, 0, b"sandbox-sign-in-owner 33:33", b"")
         return self.exec_result
 
 
@@ -343,12 +345,13 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((result["user"], result["contract"], result["target_identity"],
                           result["ownership_marker"], result["token_sha256"], result["name"]),
                          ("xsadmin", slu.CONTRACT, IDENTITY, MARKER, HASH, "cfe-expiry-1111"))
-        (ps, _), (exec_argv, options) = docker.calls
+        (ps, _), (install_argv, options), (register_argv, _) = docker.calls
         self.assertIn("label=com.docker.compose.project=sandbox-host-xspeed-hub-cfe-expiry-1111-sandbox", ps)
         self.assertIn("label=com.docker.compose.service=wordpress", ps)
-        self.assertEqual(exec_argv[:4], ["docker", "exec", "-i", CONTAINER])
-        self.assertIn(HASH, exec_argv[-1], "the registration carries the controller's hash")
+        self.assertEqual(install_argv[:4], ["docker", "exec", "-i", CONTAINER])
         self.assertIn(b"sandbox_host_autologin_register", options["input"], "the plugin goes over stdin")
+        self.assertEqual(register_argv[:5], ["docker", "exec", "--user", "33:33", CONTAINER])
+        self.assertIn(HASH, register_argv[-1], "the registration carries the controller's hash")
 
     def test_recorded_stack_target_is_accepted(self):
         result, _ = self._issue(

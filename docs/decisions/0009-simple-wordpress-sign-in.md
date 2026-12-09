@@ -37,7 +37,12 @@ container (no stack uses one; sign-in refuses them as not running).
   `login-url` still needs the controller's authenticated control call, the
   owner identity and marker check, and `--confirm`. The stack must be recorded
   on this server for that remote; any other name is `sign_in_stack_unknown`.
-  The panel still refuses a stack whose `share.private` is true.
+  The panel still refuses a stack whose `share.private` is true, and still
+  needs the stack's opt-in, `share.agent_mint: true`, because any Tailnet device
+  can reach the panel. It now reads that field from the rendered manifest, not
+  from applied share state; without it the panel refuses `sign_in_not_enabled`.
+  `login-url` never needed it. The panel refuses `sign_in_owner_mismatch` when
+  it does not run as the recorded server owner.
 - **The token never leaves its caller.** The panel and the controller make the
   token. Only its SHA-256 reaches the server process, the `docker exec` argv and
   WordPress. The link reaches only the panel's one-shot response or the
@@ -60,12 +65,17 @@ container (no stack uses one; sign-in refuses them as not running).
   (`owner_share_upgrade_required`), share rows and leases left
   `effect_unknown`, the lifetime record's commit, the panel's release path.
   Any update or re-lay could trip one.
-- **Chosen: self-healing install on every sign-in.** One `docker exec -i
-  <container> php -d memory_limit=1024M -r PROGRAM` reads the plugin from
-  stdin, writes it when missing or different, boots WordPress with
-  `SHORTINIT`, registers the hash and prints a marker. A re-lay that drops or
-  changes the plugin does not matter; an older plugin is replaced. The marker
-  check catches a `wp_die` that exits 0.
+- **Chosen: self-healing install on every sign-in, in two execs.** The first,
+  `docker exec -i <container> php -d memory_limit=1024M -r INSTALL`, loads no
+  WordPress code. It reads the plugin from stdin, writes it when missing or
+  different, and prints the uid and gid that own the directory holding
+  `wp-load.php`. The second, `docker exec --user <uid>:<gid> <container> php ...
+  -r REGISTER`, boots WordPress with `SHORTINIT`, registers the hash and prints
+  a marker. So `wp-config.php` and the `db.php`, `object-cache.php` and
+  `advanced-cache.php` drop-ins run as the docroot owner, the user the web
+  server runs them as, never as container root. A re-lay that drops or changes
+  the plugin does not matter; an older plugin is replaced. The marker check
+  catches a `wp_die` that exits 0.
 - **Chosen: panel links live 120 s**; `login-url` keeps the declared
   `ttl_seconds` (or `--ttl-seconds`), because a person copies that link from a
   terminal.
@@ -88,16 +98,29 @@ container (no stack uses one; sign-in refuses them as not running).
 
 ## Invariants / Traps
 
-- The PHP program writes through a temp file and `rename`, under `umask(0022)`,
-  as the container's default user, the same user the old paths used.
+- The install program runs as the container's default user (root in the
+  official image) in a directory the web user may write. It refuses a symbolic
+  link at the plugin path or its directory (exit 77), and writes through a new
+  file with a random name opened with `fopen(..., 'x')` (O_EXCL, so it never
+  follows a planted name), under `umask(0022)` so no `chmod` follows a swapped
+  link, then `rename`s it into place. The content is fixed and public.
+- The plugin's hash pool key comes from its own absolute path (`__FILE__`). The
+  installer container and the web server must see the docroot at the same
+  path, as RexEnv's `xs-rexenv.yml` mounts it.
 - Several running containers of the service (a scaled service) each get the
   plugin; the hash registers in the shared database each time, which is
   idempotent. More than four refuses.
 - A stack mid-apply can answer `sign_in_wordpress_not_running` or
   `sign_in_wordpress_failed` while its container is recreated; signing in
   again after the apply works. Sign-in takes no target lock.
-- `sandbox-login`, the share window (`enabled_until`) and `agent_mint` no
-  longer affect sign-in. `agent_mint` still gates share links.
+- `sandbox-login` and the share window (`enabled_until`) no longer affect
+  sign-in. `agent_mint` gates panel sign-in (from the rendered manifest) and
+  share links (from applied state).
+- Key files of the retired v2 path stay where they are: the host cache under
+  `runtime/share-links/owner-panel/wp-keys/` and `.sandbox-autologin-keys/` in
+  each container. The plugin honours a v2 link until its key's 24 hours end,
+  so links minted before the migrate keep working that long; nothing mints new
+  ones. The files are owner-only and can be deleted at any time.
 
 ## Pointers
 

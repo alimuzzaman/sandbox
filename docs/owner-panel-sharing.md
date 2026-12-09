@@ -127,9 +127,12 @@ the panel admits the request, `sandbox.hosting.magic_login` reads the stack
 record, the `autologin` block of its rendered manifest and the running container
 of that service, and nothing else: no Git or compose-file check, no
 `sandbox-login` runtime match, no share row, lease, lifetime record or share
-window. One `docker exec` writes the current `sandbox-host-autologin.php` when it
-is missing or different, then registers the SHA-256 of a token the panel made,
-valid 120 seconds. The link goes back in the one-shot response only. When a
+window. The approved policy still applies: the manifest must set
+`share.agent_mint: true`, or the panel refuses `sign_in_not_enabled`. One
+`docker exec` that loads no WordPress code writes the current
+`sandbox-host-autologin.php` when it is missing or different; a second, run as
+the docroot owner, registers the SHA-256 of a token the panel made, valid 120
+seconds. The link goes back in the one-shot response only. When a
 local Docker Engine Unix socket is available for the admitted Linux owner
 (`sandbox/hosting/docker_engine_read.py`, verified via `SO_PEERCRED`), share
 `bind`, `require_current`, and `inspect_server_exec_target` read

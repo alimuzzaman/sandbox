@@ -159,11 +159,14 @@ class RecordedSignInTests(unittest.TestCase):
         from types import SimpleNamespace
         from sandbox.hosting import magic_login
         stack = {'source': 'this-server', 'remote': 'r', 'slug': 'demo'}
-        for private, code in ((False, 'sign_in_available'), (True, 'sign_in_private_route')):
-            with self.subTest(private=private), \
-                    patch.object(magic_login, 'resolve', return_value=SimpleNamespace(private=private)) as read:
+        for agent_mint, private, code in ((True, False, 'sign_in_available'),
+                                          (True, True, 'sign_in_private_route'),
+                                          (False, False, 'sign_in_not_enabled')):
+            site = SimpleNamespace(slug='demo', private=private, agent_mint=agent_mint)
+            with self.subTest(code=code), \
+                    patch.object(magic_login, 'resolve', return_value=site) as read:
                 status = panel_access.sign_in_availability(stack, {'stacks': {}}, {})
-            self.assertEqual((status['available'], status['code']), (not private, code))
+            self.assertEqual((status['available'], status['code']), (code == 'sign_in_available', code))
             read.assert_called_once_with('r', name='demo', registry={'stacks': {}})
 
     def test_availability_explains_server_missing_and_undeclared_states(self):

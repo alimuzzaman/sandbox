@@ -48,9 +48,9 @@ def sign_in_availability(stack, stack_data, host_state, *, server_records=None) 
             site = magic_login.resolve(stack['remote'], name=stack['slug'], registry=stack_data)
         except magic_login.SignInError as exc:
             return {'available': False, 'code': exc.code, 'message': exc.detail}
-        if site.private:
-            return {'available': False, 'code': 'sign_in_private_route',
-                    'message': 'WordPress is behind a private gate. Use the existing stack access link.'}
+        refusal = magic_login.panel_refusal(site)
+        if refusal is not None:
+            return {'available': False, 'code': refusal.code, 'message': refusal.detail}
         return {'available': True, 'code': 'sign_in_available', 'message': 'Sign in to WordPress admin'}
     if stack['source'] != 'controller':
         return {'available': False, 'code': 'sign_in_controller_required',

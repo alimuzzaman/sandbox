@@ -15,7 +15,11 @@ Scenarios:
   older plugin file in place;
 - the RexEnv shape: an installer ``wordpress`` container mounts the docroot at
   a RexEnv path while a separate web container serves it (no real RexEnv/Miu
-  instance; that layout is what the hosted ``dev`` stack uses).
+  instance; that layout is what the hosted ``dev`` stack uses);
+- a symbolic link planted at the plugin path or its directory: the install
+  refuses and the link target is left untouched.
+
+WordPress loads only in the second exec, which runs as the docroot owner.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ import http.client
 import os
 import pwd
 import secrets
+import subprocess
 import sys
 import tempfile
 import time
@@ -286,14 +291,21 @@ class MagicLoginEndToEnd(unittest.TestCase):
                 stack.down()
         cls.tmp.cleanup()
 
-    def sign_in(self, stack: Stack):
-        """Resolve, mint and sign in as the panel does; returns the browser."""
+    def issue(self, stack: Stack, token_hash: str, *, calls=None):
+        def run(argv, **options):
+            if calls is not None:
+                calls.append(list(argv))
+            return subprocess.run(argv, **options)
         with patch.object(stack_registry, "stack_dir", lambda slug: self.stacks / slug):
             site = magic_login.resolve(REMOTE, name=stack.slug, registry=self.registry)
-            token = secrets.token_urlsafe(32)
-            result = magic_login.issue(site, hashlib.sha256(token.encode()).hexdigest(),
-                                       ttl_seconds=magic_login.PANEL_TTL_SECONDS, env=_docker_env())
-        self.assertEqual(site.compose_project, stack.compose_project)
+            self.assertEqual(site.compose_project, stack.compose_project)
+            return magic_login.issue(site, token_hash, ttl_seconds=magic_login.PANEL_TTL_SECONDS,
+                                     env=_docker_env(), run=run)
+
+    def sign_in(self, stack: Stack, *, calls=None):
+        """Resolve, mint and sign in as the panel does; returns the browser."""
+        token = secrets.token_urlsafe(32)
+        result = self.issue(stack, hashlib.sha256(token.encode()).hexdigest(), calls=calls)
         browser = Browser(stack)
         status, headers, _ = browser.sign_in(f"{result['login_base']}#{token}")
         self.assertEqual(status, 302, "the plugin signs in and redirects")
@@ -309,6 +321,40 @@ class MagicLoginEndToEnd(unittest.TestCase):
         return browser
 
     def test_a_stack_with_two_compose_files_signs_in(self):
+        calls = []
+        self.sign_in(self.multi, calls=calls)
+        self.assertEqual(self.multi.plugin(), autologin.render_plugin())
+        # WordPress (and its drop-ins) ran as www-data, the docroot owner, not as root.
+        register = [argv for argv in calls if "--user" in argv]
+        self.assertEqual(len(register), 1)
+        self.assertEqual(register[0][register[0].index("--user") + 1], "33:33")
+
+    def test_a_planted_symlink_is_refused_and_its_target_left_alone(self):
+        container = self.multi.container("wordpress")
+        path = self.multi.container_path
+        folder = path.rsplit("/", 1)[0]
+        victim = "/tmp/sb-e2e-victim"
+
+        def root(script):
+            _run(["docker", "exec", "--user", "0:0", container, "sh", "-c", script])
+        root(f"printf victim > {victim} && chmod 600 {victim}")
+        try:
+            for plant in (f"rm -f {path} && ln -s {victim} {path}",
+                          f"rm -f {path} && mv {folder} {folder}.real && ln -s {folder}.real {folder}"):
+                with self.subTest(plant=plant):
+                    root(plant)
+                    try:
+                        with self.assertRaises(magic_login.SignInError) as caught:
+                            self.issue(self.multi, "a" * 64)
+                        self.assertEqual(caught.exception.code, magic_login.WORDPRESS_FAILED)
+                        self.assertIn("symbolic link", caught.exception.detail)
+                        state = _run(["docker", "exec", "--user", "0:0", container, "sh", "-c",
+                                      f"cat {victim}; echo; stat -c %a {victim}"]).stdout.split()
+                        self.assertEqual(state, ["victim", "600"])
+                    finally:
+                        root(f"rm -f {path}; if [ -L {folder} ]; then rm {folder} && mv {folder}.real {folder}; fi")
+        finally:
+            root(f"rm -f {victim}")
         self.sign_in(self.multi)
         self.assertEqual(self.multi.plugin(), autologin.render_plugin())
 
@@ -334,10 +380,8 @@ class MagicLoginEndToEnd(unittest.TestCase):
     def test_a_stopped_wordpress_names_the_code(self):
         self.rex.compose("stop", "wordpress", timeout=60)
         try:
-            with patch.object(stack_registry, "stack_dir", lambda slug: self.stacks / slug):
-                site = magic_login.resolve(REMOTE, name=self.rex.slug, registry=self.registry)
-                with self.assertRaises(magic_login.SignInError) as caught:
-                    magic_login.issue(site, "a" * 64, ttl_seconds=120, env=_docker_env())
+            with self.assertRaises(magic_login.SignInError) as caught:
+                self.issue(self.rex, "a" * 64)
             self.assertEqual(caught.exception.code, magic_login.NOT_RUNNING)
         finally:
             self.rex.compose("start", "wordpress", timeout=60)

@@ -1144,7 +1144,7 @@ Per-project (each plugin carries its own sandbox.config.json):
         help="after ensuring, expose the remote instance through public HTTPS")
     deploy_p.add_argument("--domain", default=None,
         help="public hostname for --expose; default is "
-             "default-<project-slug>.sandbox.asb.bd")
+             "<label>-<project-slug>.<hosting.public_base_domain>")
     deploy_p.add_argument("--alias", action="append", default=None,
         metavar="HOSTNAME",
         help="extra hostname the exposed instance also answers on (repeatable); "
@@ -1415,7 +1415,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     preview_p.add_argument("--project-dir", default=None, help="project to deploy (default: current directory)")
     preview_p.add_argument("--name", default=None, help="optional stable preview name")
     preview_p.add_argument("--id", default=None, help="preview id for destroy")
-    preview_p.add_argument("--base-domain", default="sandbox.asb.bd", help="Cloudflare-managed preview domain suffix")
+    preview_p.add_argument("--base-domain", default=None,
+        help="Cloudflare-managed preview domain suffix (default: hosting.public_base_domain)")
     preview_p.add_argument("--ttl-hours", type=int, default=24, help="expiry for a created preview (default: 24)")
     preview_p.add_argument("--confirm", action="store_true", help="allow remote, DNS, and container mutation")
     preview_p.add_argument("--request-id", default=None,

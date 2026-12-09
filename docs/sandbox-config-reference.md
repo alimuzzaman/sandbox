@@ -96,6 +96,21 @@ MCP-first model — `cd` into the plugin and the tools (or `sandbox init` /
 
 There is **no central catalog**; each plugin self-describes here.
 
+## Public base domain (machine config)
+
+`sb deploy --expose` without `--domain`, MCP `remote_deploy` and
+`sb preview create` without `--base-domain` name public hostnames below one
+Cloudflare-managed domain, set per machine in `$SANDBOX_HOME/sandbox.local.yml`:
+
+```yaml
+hosting:
+  public_base_domain: sandbox.example.com   # default-<slug>.sandbox.example.com
+```
+
+There is no built-in value. Unset, or a file that cannot be read, refuses with
+`public_base_domain_unconfigured` before any remote write; an explicit
+`--domain` or `--base-domain` still works.
+
 ## Secret organizer groups (machine config)
 
 `sb secrets organize` files keys under built-in groups. A machine adds its own,

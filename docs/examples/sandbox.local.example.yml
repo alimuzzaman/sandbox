@@ -19,8 +19,10 @@ secret_organizer:
       prefixes: [MY_PLUGIN_API_KEY]
   zshrc_migrate: [MY_PLUGIN_API_KEY, MY_PLUGIN_API_KEY_DEV]
 
-# Only on a server shared with another tenant.
 hosting:
+  # Public hostnames for `sb deploy --expose` and `sb preview` go below this.
+  public_base_domain: sandbox.example.com
+  # Only on a server shared with another tenant:
   native:
     forbidden_roots: [/srv/tenant-a-data]
   site_baseline:

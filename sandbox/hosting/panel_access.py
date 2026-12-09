@@ -42,7 +42,7 @@ def _sign_in_manifest(remote_name: str, slug: str, **recorded):
 
 def sign_in_availability(stack, stack_data, host_state, *, server_records=None) -> panel_view.SignInAvailability:
     if stack['source'] == 'this-server':
-        # The same read the button runs (decision 0009): record and manifest only.
+        # The same read the button runs (decision 0011): record and manifest only.
         from sandbox.hosting import magic_login
         try:
             site = magic_login.resolve(stack['remote'], name=stack['slug'], registry=stack_data)

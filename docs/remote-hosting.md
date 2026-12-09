@@ -1536,7 +1536,7 @@ The installed owner checks that `--remote` is not one of its own remotes, resolv
 the stack in its own records (anything else refuses with `sign_in_stack_unknown`),
 and installs the hash in the stack's running WordPress container: one
 `docker exec` refreshes the autologin mu-plugin when it is missing or different, and
-a second, run as the docroot owner, registers the hash (decision 0009; no Git, compose-file or runtime-version check
+a second, run as the docroot owner, registers the hash (decision 0011; no Git, compose-file or runtime-version check
 takes part). It answers with one JSON line holding the link without its `#token`
 fragment. The controller adds the fragment and prints the link
 on its own stdout and nowhere else. The token never crosses the SSH channel, and the

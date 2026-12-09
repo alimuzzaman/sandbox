@@ -1,4 +1,4 @@
-"""WordPress sign-in for a stack this server records (decision 0009).
+"""WordPress sign-in for a stack this server records (decision 0011).
 
 The owner panel's "WordPress admin" button and ``sb host login-url --here``
 both come here. Sign-in reads three things only: the stack record, the

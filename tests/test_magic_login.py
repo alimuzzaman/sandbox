@@ -1,4 +1,4 @@
-"""Sign-in reads the stack record and its WordPress container only (decision 0009)."""
+"""Sign-in reads the stack record and its WordPress container only (decision 0011)."""
 from __future__ import annotations
 
 import hashlib

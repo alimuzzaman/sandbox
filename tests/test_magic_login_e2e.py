@@ -1,4 +1,4 @@
-"""End-to-end WordPress sign-in against real Docker stacks (decision 0009).
+"""End-to-end WordPress sign-in against real Docker stacks (decision 0011).
 
 Opt-in: SANDBOX_MAGIC_LOGIN_E2E=1 on a Linux host whose Docker has the images
 below. Each stack is a real Compose project named as a hosted stack
@@ -50,7 +50,7 @@ ENVIRONMENT = "sandbox"
 PLUGIN = "wp-content/mu-plugins/99-sandbox-host-autologin.php"
 REX_ROOT = "/home/miu/rexenv/Sites/xs-e2e.rex"
 # An older sandbox-login loader than this runtime renders: the gate compared
-# exactly this command before decision 0009.
+# exactly this command before decision 0011.
 OLD_LOADER = ["python3", "-c", "import time; time.sleep(86400)", "old-login-runtime-source"]
 
 DB = """services:

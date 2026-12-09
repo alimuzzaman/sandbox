@@ -817,7 +817,7 @@ def _web_sign_in(payload, *, owner_request=None) -> tuple[int, dict]:
                     != ("create", remote_name, stack, None)):
                 raise ValueError("owner request admission mismatch")
             # Admission above is the authority; sign-in itself reads only the
-            # stack record and its WordPress container (decision 0009).
+            # stack record and its WordPress container (decision 0011).
             result = magic_login.panel_sign_in(remote_name, stack)
         else:
             result = panel_access.sign_in(remote_name, stack)

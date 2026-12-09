@@ -462,7 +462,7 @@ class WordpressAdminSettlementTests(SettleTests):
     def _sign_in(self):
         """What a share create runs first: settle pending non-grant rows or refuse.
 
-        WordPress sign-in no longer comes here (decision 0009), but rows of
+        WordPress sign-in no longer comes here (decision 0011), but rows of
         kind wordpress-admin it left behind still have to settle.
         """
         from sandbox.hosting import owner_share_store

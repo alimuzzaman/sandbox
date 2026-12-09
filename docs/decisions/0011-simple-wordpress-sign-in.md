@@ -1,5 +1,5 @@
 ---
-id: 0009
+id: 0011
 title: WordPress sign-in reads the stack record and its WordPress container, nothing from applies
 status: proposed
 updated: 2026-12-09
@@ -15,7 +15,7 @@ paths:
   - tests/test_magic_login_e2e.py
 ---
 
-# 0009: WordPress sign-in reads the stack record and its WordPress container, nothing from applies
+# 0011: WordPress sign-in reads the stack record and its WordPress container, nothing from applies
 
 ## Scope & Non-Goals
 

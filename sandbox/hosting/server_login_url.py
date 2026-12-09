@@ -270,7 +270,7 @@ def issue_here(args, *, owner=None, run=None) -> dict:
     """Server side: install the controller's token hash for a stack this host records.
 
     Sign-in reads only the stack record and its WordPress container
-    (sandbox.hosting.magic_login, decision 0009); apply evidence plays no part.
+    (sandbox.hosting.magic_login, decision 0011); apply evidence plays no part.
     """
     from sandbox.hosting import magic_login
     _check_request(args)

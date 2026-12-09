@@ -270,7 +270,7 @@ def bind(request: PanelRequest, slug: str | None = None) -> GateGrant:
     """Issue the grant from one full target snapshot and one container binding.
 
     WordPress admin sign-in does not come here (sandbox.hosting.magic_login,
-    decision 0009); this grant serves share links only.
+    decision 0011); this grant serves share links only.
     """
     if type(request) is not PanelRequest or request._seal is not _SEAL:
         raise _refuse("panel_request_refused")

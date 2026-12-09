@@ -122,7 +122,7 @@ the original ids and exact bindings, including after gate state loss; it never
 cleans a same-name replacement. Link/session listing uses the existing response
 allow-list. Named-person attribution and URLs never enter audit records.
 
-The WordPress admin click does not use the share gate (decision 0009). After
+The WordPress admin click does not use the share gate (decision 0011). After
 the panel admits the request, `sandbox.hosting.magic_login` reads the stack
 record, the `autologin` block of its rendered manifest and the running container
 of that service, and nothing else: no Git or compose-file check, no

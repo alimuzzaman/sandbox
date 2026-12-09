@@ -9666,10 +9666,13 @@ def _cmd_host_forget(args) -> None:
         fail("operation_busy", "another host operation holds this target or the local state lock")
     except hosting.HostingError as exc:
         fail(getattr(exc, "code", "host_forget_failed"), str(exc))
+    ok = result["complete"]
     if args.json:
-        print(json.dumps({"ok": True, "confirmed": bool(args.confirm), **result}, sort_keys=True))
+        print(json.dumps({"ok": ok, "confirmed": bool(args.confirm), **result}, sort_keys=True))
     else:
         print(destroy.render_forget(result, confirmed=bool(args.confirm)))
+    if not ok:
+        raise SystemExit(1)
 
 
 def _cmd_host_destroy(args) -> None:

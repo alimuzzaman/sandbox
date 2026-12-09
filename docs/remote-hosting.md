@@ -1767,17 +1767,20 @@ it, then drop each of its targets from local state:
 ```
 
 `host forget` contacts nothing: no SSH, no Cloudflare, no tailnet and no lifetime store.
-Under the remote's registration lock it refuses (`remote_still_registered`) while the remote
-is still registered, so a live server's target always goes through `host destroy`. It then
-takes the same target locks as `host destroy` and the local state lock (`operation_busy` when
-another host operation holds one), and removes:
+It takes the locks in the order `host apply` does: the target locks `host destroy` takes, the
+remote's registration lock, then the local state lock. Any of them still busy after 60
+seconds gives `operation_busy` and changes nothing. Under the registration lock it refuses
+(`remote_still_registered`) while the remote is still registered, so a live server's target
+always goes through `host destroy`. It removes:
 
 - the target's entry, plus any placeholder an interrupted destroy left on a target with the
   same Compose name. A real target with that name is kept;
 - its `dns_cleanup_pending` rows and `coverage_release_pending` marker, also when no entry is
   left (state `markers_only`, then `markers_cleared`);
 - this machine's `sb host stack` records for the target and their local files, as `stack down`
-  would. Their mail names are left for the next apply to sweep.
+  would, after the state lock is released. Their tailnet mail names are not released, because
+  that needs the tailnet. When a record cannot go, it is reported `kept`, the command exits 1
+  (`"ok": false`, `"complete": false` with `--json`), and running it again finishes the job.
 
 The output lists every DNS row the entry and its cleanup rows held (zone, record id, name,
 type, content, and whether another target saved the same record), and each pending coverage

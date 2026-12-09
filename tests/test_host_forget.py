@@ -158,7 +158,75 @@ class HostForgetTests(unittest.TestCase):
         self.assertIn("stack record site-prod: would_remove", destroy.render_forget(dry, confirmed=False))
         done = destroy.forget("gone", "site", "prod", confirm=True, stacks=stacks)
         self.assertEqual(done["stacks"][0]["status"], "removed")
-        self.assertEqual(calls, [(False, True), (False, True), (True, False)])
+        self.assertTrue(done["complete"])
+        self.assertEqual(calls, [(False, True), (True, False)])
+
+    def test_locks_follow_the_apply_order_and_stacks_run_outside_the_state_lock(self):
+        self.write(markers=False, **{"gone/site/blue-sandbox": entry()})
+        order = []
+        port, state_lock = self.repository.target_mutation_port, self.repository.state_lock
+
+        def target_port(*args, **kwargs):
+            real = port(*args, **kwargs)
+            return mock.Mock(target_mutation_transaction=lambda key: order.append(("target", key))
+                             or real.target_mutation_transaction(key))
+
+        def stacks(confirm):
+            order.append(("stacks", confirm))
+            with state_lock(timeout_seconds=0.2):  # free again: forget released it
+                pass
+            return []
+
+        with mock.patch.object(self.repository, "target_mutation_port", target_port), \
+                mock.patch.object(self.repository, "state_lock",
+                                  lambda **kw: order.append(("state",)) or state_lock(**kw)), \
+                mock.patch.object(destroy.remote, "get_remote",
+                                  lambda name, adopt_joined=True: order.append(("registration",)) and None):
+            destroy.forget("gone", "site", "blue-sandbox", confirm=True, stacks=stacks)
+        self.assertEqual(order, [("target", "gone/site-blue/sandbox"), ("target", "gone/site/blue-sandbox"),
+                                 ("registration",), ("state",), ("stacks", True)])
+
+    def test_a_busy_target_lock_changes_nothing(self):
+        self.write(**{"gone/site/prod": entry(ROW)})
+        before = (self.root / "hosts.json").read_bytes()
+        holder = self.repository.target_mutation_port("destroy", timeout_seconds=1)
+        with holder.target_mutation_transaction("gone/site/prod"), \
+                contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(destroy.ForgetError) as busy:
+            destroy.forget("gone", "site", "prod", confirm=True, lock_wait=0.3)
+        self.assertEqual(busy.exception.code, "operation_busy")
+        self.assertIn("host forget: waiting", err.getvalue())
+        self.assertEqual((self.root / "hosts.json").read_bytes(), before)
+        self.assertEqual(self.registration_locks, [])
+
+    def test_a_busy_registration_lock_changes_nothing(self):
+        self.write(**{"gone/site/prod": entry(ROW)})
+        before = (self.root / "hosts.json").read_bytes()
+        with mock.patch.object(destroy.remote, "registered_remote_lock",
+                               side_effect=TimeoutError("remote_registration_busy")), \
+                self.assertRaises(destroy.ForgetError) as busy:
+            destroy.forget("gone", "site", "prod", confirm=True)
+        self.assertEqual(busy.exception.code, "operation_busy")
+        self.assertEqual((self.root / "hosts.json").read_bytes(), before)
+
+    def test_only_a_placeholder_is_still_dropped(self):
+        fence = {"compose_project": "sandbox-host-site-blue-sandbox",
+                 "active_operation": {"action": "destroy", "started_at": 1}}
+        self.write(markers=False, **{"gone/site-blue/sandbox": fence})
+        result = destroy.forget("gone", "site", "blue-sandbox", confirm=True)
+        self.assertEqual(result["keys"], ["gone/site-blue/sandbox"])
+        self.assertEqual(self.state()["hosts"], {})
+
+    def test_only_stack_records_are_forgotten_and_a_kept_one_is_incomplete(self):
+        self.write(markers=False)
+        result = destroy.forget("gone", "site", "prod", confirm=True,
+                                stacks=lambda confirm: [{"slug": "site-prod", "status": "kept",
+                                                         "reason": "TimeoutError"}])
+        self.assertEqual(result["state"], "absent")
+        self.assertFalse(result["complete"])
+        text = destroy.render_forget(result, confirmed=True)
+        self.assertIn("no state entry; only stack records", text)
+        self.assertIn("re-run the same command to finish", text)
 
     def test_cli_prints_json_and_forgets_stack_records(self):
         from sandbox.commands import hosting as host_cmd
@@ -175,15 +243,29 @@ class HostForgetTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["state"], "forgotten")
         self.assertEqual(payload["stacks"], [{"slug": "site-prod", "status": "removed"}])
-        self.assertEqual([c.args for c in stacks.call_args_list],
-                         [("gone", "site", "prod", False), ("gone", "site", "prod", True)])
+        self.assertEqual([c.args for c in stacks.call_args_list], [("gone", "site", "prod", True)])
         self.assertNotIn("gone/site/prod", self.state()["hosts"])
+
+    def test_cli_exits_1_when_a_stack_record_is_kept(self):
+        from sandbox.commands import hosting as host_cmd
+        from sandbox.commands import host_stack
+        self.write(markers=False, **{"gone/site/prod": entry()})
+        args = argparse.Namespace(action="forget", remote="gone", target="site/prod", confirm=True, json=True)
+        output = io.StringIO()
+        with mock.patch.object(host_stack, "forget_unreachable_target_stacks",
+                               return_value=[{"slug": "site-prod", "status": "kept", "reason": "OSError"}]), \
+                contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exited:
+            host_cmd._cmd_host_forget(args)
+        self.assertEqual(exited.exception.code, 1)
+        payload = json.loads(output.getvalue())
+        self.assertEqual((payload["ok"], payload["complete"], payload["state"]), (False, False, "forgotten"))
 
     def test_cli_lock_timeout_keeps_the_json_envelope(self):
         from sandbox.commands import hosting as host_cmd
         args = argparse.Namespace(action="forget", remote="gone", target="site/prod", confirm=True, json=True)
         output = io.StringIO()
-        with mock.patch.object(destroy, "forget", side_effect=TimeoutError("operation_busy")), \
+        with mock.patch.object(destroy.remote, "registered_remote_lock",
+                               side_effect=TimeoutError("remote_registration_busy")), \
                 contextlib.redirect_stdout(output), self.assertRaises(SystemExit):
             host_cmd._cmd_host_forget(args)
         payload = json.loads(output.getvalue())
@@ -210,16 +292,16 @@ class StackRecordForgetTests(unittest.TestCase):
         forget_stack.assert_called_once_with(registry, records[0], guarded=True)
         self.assertEqual({c.args[1] for c in listed.call_args_list}, {"gone"})
 
-    def test_a_failed_record_is_kept_and_reported(self):
+    def test_any_failure_is_kept_and_reported(self):
         from sandbox.commands import host_stack
         registry = mock.MagicMock()
         record = {"slug": "a", "remote": "gone", "project": "site", "environment": "prod"}
         with mock.patch.object(host_stack.stack_registry, "locked",
                                return_value=contextlib.nullcontext(registry)), \
                 mock.patch.object(host_stack.stack_registry, "records_for_remote", return_value=[record]), \
-                mock.patch.object(host_stack, "forget_stack", side_effect=OSError("busy")):
+                mock.patch.object(host_stack, "forget_stack", side_effect=KeyError("slug")):
             self.assertEqual(host_stack.forget_unreachable_target_stacks("gone", "site", "prod", True),
-                             [{"slug": "a", "status": "kept", "reason": "OSError"}])
+                             [{"slug": "a", "status": "kept", "reason": "KeyError"}])
 
 
 if __name__ == "__main__":

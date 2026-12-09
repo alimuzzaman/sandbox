@@ -1583,9 +1583,9 @@ def forget_unreachable_target_stacks(remote_name: str, project: str, environment
 
     Without ``confirm`` it only lists them. With it, each record and its local
     files go as in ``stack down`` (guarded); the remote lifetime record lived on
-    the dead server, so nothing remote is released, and stack mail names are
-    left for the next apply on this machine to sweep (releasing them would
-    contact the tailnet). Never raises.
+    the dead server, so nothing remote is released. Stack mail names are not
+    released either, because that needs the tailnet. A record that could not
+    go is reported ``kept`` with the error type. Never raises.
     """
     out: list[dict] = []
     try:
@@ -1599,10 +1599,10 @@ def forget_unreachable_target_stacks(remote_name: str, project: str, environment
                 try:
                     forget_stack(registry, record, guarded=True)
                     out.append({"slug": record["slug"], "status": "removed"})
-                except (OSError, RuntimeError) as exc:
+                except Exception as exc:  # reported, never raised: the state entry is already gone
                     out.append({"slug": record.get("slug"), "status": "kept",
                                 "reason": type(exc).__name__})
-    except (TimeoutError, OSError, stack_registry.StackRegistryError) as exc:
+    except Exception as exc:  # the registry could not be read or locked
         out.append({"status": "kept", "reason": type(exc).__name__})
     return out
 

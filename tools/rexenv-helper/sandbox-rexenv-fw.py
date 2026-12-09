@@ -7,8 +7,10 @@ tools/rexenv-helper/install-sandbox-rexenv.sh. Two verbs, root only:
   load    load table inet sandbox_rexenv into network namespace sandbox-rexenv
           (sandbox-rexenv-netns.service runs it before pasta starts)
   check   exit 1 unless the current table is loaded and its self_ips are the
-          host's addresses now; sandbox-rexenv-pasta.service and
-          sandbox-rexenv.service run it before they start
+          host's addresses now
+  refresh load, then check; sandbox-rexenv-pasta.service and
+          sandbox-rexenv.service run it before they start, so an address
+          that changed since boot is picked up instead of refusing
 
 Why a table inside the namespace: plugin PHP reaches the outside only through
 pasta, and pasta opens those connections as root, so host rules that match by
@@ -34,10 +36,12 @@ RESOLV = "/etc/sandbox-rexenv/resolv.conf"
 IP = "/usr/sbin/ip"
 NFT = "/usr/sbin/nft"
 NSENTER = "/usr/bin/nsenter"
-# The host's network namespace. `check` also runs from sandbox-rexenv.service,
-# whose ExecStartPre=+ keeps NetworkNamespacePath=, so plain `ip` there would
-# see pasta's address instead of the host's.
-HOST_NET = "--net=/proc/1/ns/net"
+# Every ip and nft call runs in the host's mount and network namespaces. The
+# program also runs from sandbox-rexenv.service's ExecStartPre=+, which keeps
+# the unit's NetworkNamespacePath= (plain `ip` would see pasta's address) and
+# its mount namespace (the private /run has no /run/netns for `ip netns exec`).
+# Checked under systemd 257.
+IN_HOST = [NSENTER, "--mount=/proc/1/ns/mnt", "--net=/proc/1/ns/net", "--"]
 # Service ports no instance process may open on any address: Docker's TCP API,
 # MySQL, PostgreSQL, Redis, other RexEnv instances' databases, and the xSpeed
 # Hub consoles and stacks that share xspeed-dev.
@@ -68,13 +72,10 @@ def _normalise(networks):
     return [str(net.network_address) if net.prefixlen == 32 else str(net) for net in collapsed]
 
 
-def self_ips(route_json):
-    """Every address the host treats as its own, from `ip -4 -j route show table local type local`.
-
-    The local table covers addresses of any scope and AnyIP prefixes, not only
-    the global ones on interfaces. Loopback is left out: 127.0.0.0/8 is denied
-    outright.
-    """
+def local_networks(route_json):
+    """Every address the host treats as its own but loopback, from
+    `ip -4 -j route show table local type local`: addresses of any scope and
+    AnyIP prefixes, not only the global ones on interfaces."""
     out = []
     for route in json.loads(route_json or "[]"):
         try:
@@ -83,7 +84,20 @@ def self_ips(route_json):
             continue
         if not net.subnet_of(ipaddress.IPv4Network("127.0.0.0/8")):
             out.append(net)
-    return _normalise(out)
+    return out
+
+
+def self_ips(route_json):
+    """The host's own addresses that the 80/443 rule can match.
+
+    Addresses inside DENY_NETS are left out: rule 6 refuses them before the
+    self_ips rules, so they change nothing, and they churn. Docker and Sandbox
+    stack bridges (10.201.N.1, 172.x.0.1) come and go with every stack, which
+    would make `check` refuse after any stack change.
+    """
+    denied = [ipaddress.IPv4Network(net) for net in DENY_NETS]
+    return _normalise([net for net in local_networks(route_json)
+                       if not any(net.subnet_of(deny) for deny in denied)])
 
 
 def upstream_dns(text):
@@ -105,7 +119,7 @@ def ruleset(ips, dns):
         f"table inet {TABLE}",
         f"delete table inet {TABLE}",
         f"table inet {TABLE} {{",
-        "\tset self_ips { type ipv4_addr; flags interval; auto-merge; }",
+        "\tset self_ips { type ipv4_addr; flags interval; }",
         "\tchain output {",
         "\t\ttype filter hook output priority filter; policy accept;",
         # The instance's own services (nginx, PHP-FPM, MariaDB, Mailpit) and
@@ -129,6 +143,8 @@ def ruleset(ips, dns):
         "\t}",
         "}",
     ]
+    # One element per address or prefix, never merged (no auto-merge), so the
+    # listing reads back as written; loaded_self_ips also parses ranges.
     if ips:
         lines.append(f"add element inet {TABLE} self_ips {{ {', '.join(ips)} }}")
     return "\n".join(lines) + "\n"
@@ -170,45 +186,52 @@ def loaded_self_ips(listing):
     found = []
     for item in _elements(match.group(1)):
         try:
-            found.append(ipaddress.IPv4Network(item, strict=False))
+            if "-" in item:  # nft prints adjacent elements as a range: a.b.c.7-a.b.c.8
+                first, last = (ipaddress.IPv4Address(end) for end in item.split("-", 1))
+                found.extend(ipaddress.summarize_address_range(first, last))
+            else:
+                found.append(ipaddress.IPv4Network(item, strict=False))
         except ValueError:
             continue
     return _normalise(found)
 
 
-def host_ips():
-    """The host's own addresses, read in the host's network namespace."""
-    routes = subprocess.run([NSENTER, HOST_NET, "--", IP, "-4", "-j", "route", "show",
+def host_routes():
+    """The host's local routing table as JSON, read in the host's network namespace."""
+    routes = subprocess.run([*IN_HOST, IP, "-4", "-j", "route", "show",
                              "table", "local", "type", "local"], capture_output=True, text=True)
     if routes.returncode != 0:
         die(f"ip route failed: {routes.stderr.strip()[:300]}")
-    return self_ips(routes.stdout)
+    return routes.stdout
 
 
 def load():
+    # Wait for the network, not for a public address: a host behind NAT has
+    # only denied ones, and its self_ips is then rightly empty.
     deadline = time.monotonic() + ADDRESS_WAIT_SECONDS
-    ips = host_ips()
-    while not ips and time.monotonic() < deadline:
+    routes = host_routes()
+    while not local_networks(routes) and time.monotonic() < deadline:
         time.sleep(2)
-        ips = host_ips()
-    if not ips:
+        routes = host_routes()
+    if not local_networks(routes):
         die(f"the host has no IPv4 address but loopback after {ADDRESS_WAIT_SECONDS}s; "
-            "refusing to load a table without self_ips")
+            "refusing to load a table before the network is up")
+    ips = self_ips(routes)
     try:
         with open(RESOLV) as handle:
             dns = upstream_dns(handle.read())
     except FileNotFoundError:
         dns = None
-    result = subprocess.run([IP, "netns", "exec", NETNS, NFT, "-f", "-"], input=ruleset(ips, dns),
+    result = subprocess.run([*IN_HOST, IP, "netns", "exec", NETNS, NFT, "-f", "-"], input=ruleset(ips, dns),
                             capture_output=True, text=True)
     if result.returncode != 0:
         die(f"nft in namespace {NETNS} failed: {result.stderr.strip()[:400]}")
     print(f"sandbox-rexenv-fw: table inet {TABLE} loaded in {NETNS} "
-          f"(self_ips {', '.join(ips)}; dns {dns or 'none'})")
+          f"(self_ips {', '.join(ips) or 'none'}; dns {dns or 'none'})")
 
 
 def check():
-    result = subprocess.run([IP, "netns", "exec", NETNS, NFT, "list", "table", "inet", TABLE],
+    result = subprocess.run([*IN_HOST, IP, "netns", "exec", NETNS, NFT, "list", "table", "inet", TABLE],
                             capture_output=True, text=True)
     missing = missing_from(result.stdout) if result.returncode == 0 else ["the table"]
     if missing:
@@ -216,7 +239,7 @@ def check():
             "(systemctl reload sandbox-rexenv-netns.service)")
     # The box's own addresses are fixed at load; a new one would count as a
     # public address and be open on every port. Fail closed until a reload.
-    loaded, current = loaded_self_ips(result.stdout), host_ips()
+    loaded, current = loaded_self_ips(result.stdout), self_ips(host_routes())
     if loaded != current:
         die(f"the host's addresses changed since the table loaded ({', '.join(loaded) or 'none'} "
             f"-> {', '.join(current) or 'none'}): systemctl reload sandbox-rexenv-netns.service")
@@ -230,8 +253,11 @@ def main(argv):
         load()
     elif argv == ["check"]:
         check()
+    elif argv == ["refresh"]:
+        load()
+        check()
     else:
-        die("usage: sandbox-rexenv-fw load|check", 2)
+        die("usage: sandbox-rexenv-fw load|check|refresh", 2)
 
 
 if __name__ == "__main__":

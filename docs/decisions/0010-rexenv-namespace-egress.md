@@ -68,42 +68,64 @@ forwards, the Docker runtime or Miu's RexEnv.
      `192.168.0.0/16`, `198.18.0.0/15` and `224.0.0.0/3`;
   7. accept TCP 80 and 443 to the box's own addresses (set `self_ips`), and
      reject everything else to them. `self_ips` is every entry of the host's
-     local routing table but loopback (`ip -4 route show table local type
-     local`): addresses of any scope and AnyIP prefixes, as an interval set.
+     local routing table (`ip -4 route show table local type local`:
+     addresses of any scope and AnyIP prefixes) except those inside a rule 6
+     range, one element per address or prefix in an interval set without
+     auto-merge. Rule 6 refuses the left-out ones first, so leaving them out
+     changes nothing, and it keeps Docker and Sandbox stack bridges
+     (`10.201.N.1`, `172.x.0.1`; about 40 on xspeed-dev, changing daily) from
+     making the set churn. A host with only such addresses gets an empty set.
 
   Everything else (public addresses) is accepted.
 - **Chosen:** `sandbox-rexenv-netns.service` runs `load` after `lo` is up,
   with `Wants=` and `After=network-online.target` (it needs the host's
-  addresses). `load` waits up to 60 s for an address other than loopback, and
+  addresses). `load` waits up to 60 s for any address other than loopback (the
+  network being up, not a public address), and
   the unit has `Restart=on-failure`, `RestartSec=5`, so a slow DHCP boot does
   not leave the instance down. `ExecReload=` runs `load` again; a restart would
   delete the namespace under RexEnv's children (`KillMode=process`).
-  `sandbox-rexenv-pasta.service` runs `check` as `ExecStartPre`, and
-  `sandbox-rexenv.service` runs it as root (`ExecStartPre=+`), so neither
-  starts without the table. `ExecStartPre=+` drops `User=` and the filesystem
-  settings but keeps `NetworkNamespacePath=`, so that `check` runs inside the
-  namespace: the program reads the host's addresses through `nsenter
-  --net=/proc/1/ns/net`, never from the namespace it runs in.
+  `sandbox-rexenv-pasta.service` runs `refresh` (`load`, then `check`) as
+  `ExecStartPre`, and `sandbox-rexenv.service` runs it as root
+  (`ExecStartPre=+`), so neither starts without the current table, and an
+  address that changed since boot is picked up at the next start instead of
+  refusing it. Under systemd 257, `ExecStartPre=+` drops `User=` but keeps the
+  unit's `NetworkNamespacePath=` and its mount namespace (the private `/run`,
+  so no `/run/netns`). The program therefore runs every `ip` and `nft` call
+  through `nsenter --mount=/proc/1/ns/mnt --net=/proc/1/ns/net`, never in the
+  namespaces it was started in.
 - **Chosen:** `check` passes only when the listing's port set and both range
   sets equal the lists element by element, the deny rules come before the
   80/443 exception, the last rule carries the marker comment
   `sandbox-rexenv-egress 1` (a table from an older ruleset fails), and
-  `self_ips` equals the host's addresses now. A changed address fails closed
-  at the next start; `systemctl reload sandbox-rexenv-netns.service` reloads.
+  `self_ips` equals the host's addresses now (ranges nft prints, such as
+  `a.b.c.7-a.b.c.9`, are read back). `systemctl reload
+  sandbox-rexenv-netns.service` reloads by hand.
 - **Chosen:** a filesystem sandbox on `sandbox-rexenv.service` and on the
   helper's `run` units: `NoNewPrivileges=yes`, `ProtectSystem=full`,
   `ProtectHome=tmpfs` and `BindPaths=` for each allowed root, so plugin code
   sees no home directory but the controller's `SANDBOX_HOME`, where the site
   trees live. An allowed root and its real path may hold only letters, digits
   and `._/@+-`, because `BindPaths=` splits on whitespace and `:`; the
-  installer and the helper refuse anything else. A symlinked root is bound as
-  `<real path>:<given path>`, so paths Sandbox recorded through the link keep
-  working. Project trees, and so plugin sources, already have to sit under an
-  allowed root: the helper's `run` refuses a working directory outside them.
-  `InaccessiblePaths=` hides the host daemons' Unix sockets, which the network
-  namespace does not cover: `/run/tailscale`, `/var/lib/tailscale`,
-  `/run/docker.sock`, `/run/docker`, `/run/containerd` and `/run/podman`
-  (each skipped when missing). The `run` units already had `PrivateTmp=yes`.
+  installer and the helper refuse anything else. A symlinked root is bound at
+  its real path and at the given path, so paths Sandbox recorded either way
+  keep working. Plugin sources outside the allowed roots are hidden: a plugin
+  linked from `~/Sites/git/<plugin>` would vanish for nginx and PHP. The
+  helper's `run` already refuses a working directory outside them;
+  `link_plugins` (`sandbox/runtimes/rexenv/adapter.py`) does not check its
+  sources yet, and gets that check in the adapter-wiring change.
+- **Chosen:** a private `/run` (`TemporaryFileSystem=/run`, then
+  `BindPaths=/run/sandbox-rexenv` for the service's runtime directory) on the
+  service and the `run` units. The network namespace does not cover Unix
+  sockets in the filesystem, and on xspeed-dev `/run` holds world-writable
+  ones: `tailscaled.sock`, `mysqld.sock`, `.s.PGSQL.5432` (which bypass
+  rule 5), systemd-resolved's varlink socket and dhcpcd's. Hiding single paths
+  does not last: tailscaled's `RuntimeDirectory=` is deleted and created again
+  on each restart, which detaches a mount on it in other namespaces. A
+  tailscaled-style delete and recreate under systemd 257 stayed hidden. The
+  namespace's `resolv.conf` bind still applies when the host's
+  `/etc/resolv.conf` links into `/run`. `InaccessiblePaths=` keeps
+  `/var/lib/tailscale`. Abstract sockets belong to the network namespace. The
+  `run` units already had `PrivateTmp=yes`.
 - **Rejected:** `PrivateTmp=yes` on `sandbox-rexenv.service`. With
   `KillMode=process`, nginx, PHP-FPM and MariaDB outlive a restart of
   `rexenv --headless`, and systemd deletes the old private `/tmp` under them.
@@ -124,7 +146,8 @@ forwards, the Docker runtime or Miu's RexEnv.
   the namespace's own address, where RexEnv's 127.0.0.1-only nginx and Mailpit
   refuse; with the option the forward reaches loopback (HTTP 200 in a
   container test). Older passt has no such option and already splices to
-  loopback.
+  loopback: xspeed-dev has `0.0~git20240220` (Ubuntu 24.04), where the probe
+  fails and the option stays off. The installer prints which mode it used.
 - **Chosen:** pasta gets `-4 -a 10.89.1.2 -n 24 -g 10.89.1.1`. The box's public
   address is then a remote address inside the namespace, so rule 7 applies to
   it. `10.89.0.0/24` is the xSpeed setup repo's `xs-rex` namespace; a separate
@@ -150,9 +173,9 @@ forwards, the Docker runtime or Miu's RexEnv.
 
 ## Known Limits
 
-- The box's own addresses are read once at `load`. A public address added while
-  the instance runs is open on every port except the ones in rule 5 until the
-  netns unit restarts; `check` only catches the change at the next start.
+- The box's own addresses are read at `load`. A public address added while the
+  instance runs is open on every port except the ones in rule 5 until the next
+  `reload` of the netns unit or the next start of pasta or the service.
 - Other local users can reach the two loopback forwards (see above).
 - A box behind 1:1 NAT has no public address on an interface. Its public
   address is then an ordinary public address: whatever the box serves there is
@@ -161,19 +184,21 @@ forwards, the Docker runtime or Miu's RexEnv.
   Tailscale's MagicDNS (100.100.100.100) or a cloud metadata resolver, that one
   tailnet or metadata address is open on 53. Port 53 to any public resolver is
   open like any public address.
-- No timer re-runs `check` while the instance runs; an address change is only
-  caught at the next start of pasta or the service.
-- Other Unix sockets stay visible, among them the D-Bus system bus (polkit
-  still applies). Extend `INACCESSIBLE` (installer and helper) from
-  `ss -xlp` on a host when one matters.
+- No timer re-runs `refresh` while the instance runs.
+- Unix sockets outside `/run` stay visible, such as Xvfb's in the host's
+  `/tmp` (Xauthority-protected) on the service, which has no `PrivateTmp`.
+  Extend `INACCESSIBLE` (installer and helper) when one matters.
+- A plugin source outside the allowed roots is hidden until `link_plugins`
+  refuses it (see above).
 - The helper's `rex` verb runs `rex` through `nsenter` and `runuser`, inside
   the network namespace but without the filesystem sandbox.
 
 ## Verification
 
-- `tests/test_rexenv_fw.py`: rule order, ranges, ports, the check (stale table,
-  rules out of order, changed address, run from inside the namespace), and the
-  installer wiring and unit sandbox.
+- `tests/test_rexenv_fw.py`: rule order, ranges, ports, `self_ips` without
+  denied addresses, the check (stale table, rules out of order, changed
+  address, a stack bridge change, nft ranges, run from inside the
+  namespace), `refresh`, and the installer wiring and unit sandbox.
 - `tests/test_rexenv_helper.py`: `run` units carry the sandbox and refuse a root
   that cannot be bound.
 - `tests/test_rexenv_installer.py`: the dry run installs the program and loads
@@ -190,6 +215,15 @@ forwards, the Docker runtime or Miu's RexEnv.
   host and from inside the namespace, a refused address change and its reload,
   the forward with `--host-lo-to-ns-lo` (HTTP 200), DNS and HTTPS from inside,
   and `systemd-analyze verify` on the generated units.
+- systemd 257 container test (`docker run --privileged` with systemd as PID 1)
+  of the installer's generated units, the installed program and a stand-in
+  `rexenv`: all three units start; the forward answers 200; inside the service
+  `/run` holds only its runtime directory, the tailscale and MySQL sockets stay
+  hidden after a delete and recreate, `/home` shows only the allowed root's
+  parent and the private resolver applies; a new stack bridge and then a
+  restart start cleanly; added adjacent addresses heal on the next start; the
+  installer's cgroup wait sees the processes and drains after SIGTERM; a `run`
+  unit built by the helper sees the same private `/run` and gets HTTPS 200.
 
 This changes a security control: it needs human review before release.
 
@@ -205,3 +239,8 @@ This changes a security control: it needs human review before release.
   `--host-lo-to-ns-lo`, reload instead of restart, the cgroup-based kill and
   wait, symlinked roots, hidden daemon sockets, exact set and order checks,
   and `self_ips` from the local routing table.
+- 2026-12-09: fixes from the re-check of `1163c05e2`: `self_ips` leaves out
+  denied ranges, pasta and the service `refresh` at start, ranges are read
+  back, a private `/run` replaces per-path socket hides, `ip`/`nft` run in the
+  host's mount namespace too (found in the systemd test), symlinked roots are
+  bound at both paths, and the plugin-source claim is corrected.

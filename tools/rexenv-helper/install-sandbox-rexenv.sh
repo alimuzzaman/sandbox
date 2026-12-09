@@ -136,7 +136,7 @@ for root in "${ALLOWED_ROOTS[@]}"; do
     [[ $path =~ ^/[A-Za-z0-9._/@+-]*$ ]] || die "allowed root $path may hold only letters, digits and ._/@+-"
   done
   bind=$resolved
-  [[ $resolved == "${root%/}" ]] || bind="$resolved:${root%/}"
+  [[ $resolved == "${root%/}" ]] || bind="$resolved $resolved:${root%/}"
   BIND_ROOTS+="${BIND_ROOTS:+ }$bind"
 done
 actual=$(sha256sum "$DEB" | cut -d' ' -f1)
@@ -156,9 +156,10 @@ for port in "$HTTP_FORWARD" "$MAIL_FORWARD"; do
 done
 
 BUILD=${DEB_SHA:0:16}
-# Host daemon sockets plugin code must not reach ('-': skip a missing one).
+# Host daemon state outside /run that plugin code must not reach ('-': skip a
+# missing one); /run itself is private (TemporaryFileSystem=/run below).
 # Keep in step with INACCESSIBLE in sandbox-rexenv-helper.py.
-INACCESSIBLE="-/run/tailscale -/run/docker.sock -/run/docker -/run/containerd -/run/podman -/var/lib/tailscale"
+INACCESSIBLE="-/var/lib/tailscale"
 INSTALL_DIR=$OPT_ROOT/$BUILD
 REX=$OPT_ROOT/current/usr/bin/rex
 REXENV=$OPT_ROOT/current/usr/bin/rexenv
@@ -170,6 +171,11 @@ PASTA=$(command -v pasta || echo /usr/bin/pasta)
 # --help does not list it, so ask pasta whether it accepts it.
 PASTA_LO=
 if "$PASTA" --host-lo-to-ns-lo --version >/dev/null 2>&1; then PASTA_LO=--host-lo-to-ns-lo; fi
+if [[ -n $PASTA_LO ]]; then
+  say "pasta accepts --host-lo-to-ns-lo: the forwards use it"
+else
+  say "pasta has no --host-lo-to-ns-lo: older passt already forwards to the namespace's loopback"
+fi
 CONTROLLER_HOME=$(getent passwd "$CONTROLLER" | cut -d: -f6)
 UPSTREAM_DNS=$(
   for f in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
@@ -255,7 +261,8 @@ Requires=sandbox-rexenv-netns.service
 After=sandbox-rexenv-netns.service network-online.target
 [Service]
 Type=simple
-ExecStartPre=$FW_DEST check
+# refresh = load, then check: an address that changed since boot is picked up.
+ExecStartPre=$FW_DEST refresh
 ExecStart=$PASTA --runas 0 --foreground --config-net --quiet -4 --no-map-gw -a $NS_ADDR -n 24 -g $NS_GW -D $UPSTREAM_DNS -T none -U none -u none${PASTA_LO:+ $PASTA_LO} -t 127.0.0.1/$HTTP_FORWARD:18088 -t 127.0.0.1/$MAIL_FORWARD:18025 --netns /run/netns/$NETNS
 Restart=on-failure
 [Install]
@@ -330,10 +337,15 @@ NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=tmpfs
 BindPaths=$BIND_ROOTS
-# The network namespace does not cover Unix sockets: hide the host daemons'.
+# The network namespace does not cover Unix sockets in the filesystem. A
+# private /run hides every host daemon's (tailscaled, MariaDB, PostgreSQL,
+# Docker, systemd-resolved): hiding single paths does not last, because a
+# daemon's RuntimeDirectory is deleted and created again on each restart.
+TemporaryFileSystem=/run
+BindPaths=/run/sandbox-rexenv
 InaccessiblePaths=$INACCESSIBLE
-# As root, before RexEnv: the namespace's egress table is loaded.
-ExecStartPre=+$FW_DEST check
+# As root, before RexEnv: the namespace's egress table is loaded and current.
+ExecStartPre=+$FW_DEST refresh
 ExecStart=$REXENV --headless
 Restart=on-failure
 [Install]

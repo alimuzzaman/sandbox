@@ -41,10 +41,9 @@ UNIT_RE = re.compile(r"sandbox-rexenv-run-[a-z0-9][a-z0-9-]{0,62}")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
 # An allowed root goes into a BindPaths= property, which splits on whitespace and ':'.
 BIND_PATH_RE = re.compile(r"/[A-Za-z0-9._/@+-]*")
-# Host daemon sockets the network namespace does not cover. Keep in step with
-# INACCESSIBLE in install-sandbox-rexenv.sh.
-INACCESSIBLE = ("-/run/tailscale", "-/run/docker.sock", "-/run/docker", "-/run/containerd",
-                "-/run/podman", "-/var/lib/tailscale")
+# Host daemon state outside /run; /run itself is private (TemporaryFileSystem=/run).
+# Keep in step with INACCESSIBLE in install-sandbox-rexenv.sh.
+INACCESSIBLE = ("-/var/lib/tailscale",)
 # Instance-wide rex commands the `rex` verb refuses. Advisory only: it stops a
 # workspace from acting on the shared instance by mistake, but `run` can start
 # the same rex binary as the same user, so it does not isolate anything.
@@ -175,8 +174,12 @@ def bind_properties(config: dict) -> list[str]:
         resolved = os.path.realpath(root)
         if not (BIND_PATH_RE.fullmatch(resolved) and BIND_PATH_RE.fullmatch(given)):
             raise HelperError(f"allowed root {root!r} cannot go into BindPaths=", EXIT_CONFIG)
-        bind = resolved if resolved == given else f"{resolved}:{given}"
-        out.append(f"--property=BindPaths={bind}")
+        out.append(f"--property=BindPaths={resolved}")
+        if resolved != given:
+            out.append(f"--property=BindPaths={resolved}:{given}")
+    # The network namespace does not cover Unix sockets in the filesystem: a
+    # private /run hides every host daemon's, and lasts across their restarts.
+    out.append("--property=TemporaryFileSystem=/run")
     out.append("--property=InaccessiblePaths=" + " ".join(INACCESSIBLE))
     return out
 

@@ -93,16 +93,22 @@ class TestRuleset(unittest.TestCase):
             self.assertIn(port, ports)
         self.assertNotRegex(ports, r"\b(53|80|443)\b")
 
-    def test_self_ips_cover_any_scope_and_anyip_prefixes_but_not_loopback(self):
+    def test_self_ips_cover_any_scope_and_anyip_prefixes_but_not_denied_ranges(self):
         routes = json.dumps([{"dst": "127.0.0.0/8"}, {"dst": "198.51.100.0/24"},
-                             {"dst": "198.51.100.9"}, {"dst": "192.0.2.5"}])
-        self.assertEqual(fw.self_ips(routes), ["192.0.2.5", "198.51.100.0/24"])
-        self.assertIn("flags interval; auto-merge;", fw.ruleset(["192.0.2.5"], None))
+                             {"dst": "198.51.100.9"}, {"dst": "203.0.113.5"}, {"dst": "192.0.2.53"}])
+        # 192.0.2.53 (rexenv0) is inside 192.0.2.0/24, which rule 6 refuses first.
+        self.assertEqual(fw.self_ips(routes), ["198.51.100.0/24", "203.0.113.5"])
+        self.assertIn("flags interval; }", fw.ruleset(["203.0.113.5"], None))
+        self.assertNotIn("auto-merge", fw.ruleset(["203.0.113.5"], None))
 
-    def test_self_ips_are_every_local_ipv4_address(self):
-        self.assertEqual(fw.self_ips(ADDR_JSON), ["100.101.102.103", "172.17.0.1", "203.0.113.7"])
-        self.assertTrue(self.text.rstrip().endswith(
-            "add element inet sandbox_rexenv self_ips { 100.101.102.103, 172.17.0.1, 203.0.113.7 }"))
+    def test_self_ips_leave_out_bridges_and_tailnet_addresses(self):
+        self.assertEqual(fw.self_ips(ADDR_JSON), ["203.0.113.7"])
+        self.assertTrue(self.text.rstrip().endswith("add element inet sandbox_rexenv self_ips { 203.0.113.7 }"))
+
+    def test_a_stack_bridge_coming_or_going_does_not_change_self_ips(self):
+        routes = json.loads(ADDR_JSON)
+        with_bridge = json.dumps(routes + [{"type": "local", "dst": "10.201.31.1", "dev": "br-x"}])
+        self.assertEqual(fw.self_ips(with_bridge), fw.self_ips(ADDR_JSON))
 
     def test_without_dns_there_is_no_port_53_exception(self):
         self.assertNotIn("dport 53", fw.ruleset(["203.0.113.7"], None))
@@ -139,15 +145,15 @@ class TestCheck(unittest.TestCase):
 
     def listing(self):
         return fw.ruleset(fw.self_ips(ADDR_JSON), "198.51.100.53").replace(
-            "set self_ips { type ipv4_addr; flags interval; auto-merge; }",
-            "set self_ips {\n\t\ttype ipv4_addr\n\t\telements = { 100.101.102.103, 172.17.0.1,\n"
-            "\t\t\t     203.0.113.7 }\n\t}")
+            "set self_ips { type ipv4_addr; flags interval; }",
+            "set self_ips {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 203.0.113.7 }\n\t}")
 
     def run_check(self, listing, addr_json):
         def fake_run(argv, **_kwargs):
             if "list" in argv:
+                self.assertEqual(argv[:len(fw.IN_HOST)], fw.IN_HOST)  # the host's /run/netns, not the unit's
                 out = listing
-            elif argv[:3] == ["/usr/bin/nsenter", "--net=/proc/1/ns/net", "--"]:
+            elif argv[:4] == ["/usr/bin/nsenter", "--mount=/proc/1/ns/mnt", "--net=/proc/1/ns/net", "--"]:
                 out = addr_json
             else:  # what plain `ip` sees from sandbox-rexenv.service's ExecStartPre=+
                 out = NAMESPACE_JSON
@@ -170,8 +176,21 @@ class TestCheck(unittest.TestCase):
     def test_reads_the_host_addresses_even_inside_the_namespace(self):
         """ExecStartPre=+ keeps NetworkNamespacePath=; check must not compare pasta's address."""
         self.assertEqual(self.run_check(self.listing(), ADDR_JSON), 0)
-        with mock.patch.object(fw, "NSENTER", "/nonexistent/nsenter"):
+        with mock.patch.object(fw, "IN_HOST", ["/nonexistent/nsenter", "--"]):
             self.assertEqual(self.run_check(self.listing(), ADDR_JSON), 1)
+
+    def test_a_stack_bridge_change_after_load_does_not_fail_the_check(self):
+        routes = json.loads(ADDR_JSON) + [{"type": "local", "dst": "10.201.31.1", "dev": "br-x"}]
+        self.assertEqual(self.run_check(self.listing(), json.dumps(routes)), 0)
+
+    def test_reads_ranges_nft_prints_for_adjacent_addresses(self):
+        listing = ("set self_ips {\n\t\ttype ipv4_addr\n\t\tflags interval\n"
+                   "\t\telements = { 198.51.100.0/24, 203.0.113.7-203.0.113.9 }\n\t}")
+        self.assertEqual(fw.loaded_self_ips(listing),
+                         ["198.51.100.0/24", "203.0.113.7", "203.0.113.8/31"])
+        self.assertEqual(fw.loaded_self_ips(listing), fw.self_ips(json.dumps(
+            [{"dst": "198.51.100.0/24"}, {"dst": "203.0.113.7"}, {"dst": "203.0.113.8"},
+             {"dst": "203.0.113.9"}])))
 
     def test_fails_closed_when_the_host_address_changed(self):
         changed = ADDR_JSON.replace("203.0.113.7", "203.0.113.8")
@@ -200,6 +219,14 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         expected = "usage:" if os.geteuid() == 0 else "run as root"
         self.assertIn(expected, result.stderr)
+
+    def test_refresh_loads_then_checks(self):
+        calls = []
+        with mock.patch.object(fw.os, "geteuid", return_value=0), \
+                mock.patch.object(fw, "load", side_effect=lambda: calls.append("load")), \
+                mock.patch.object(fw, "check", side_effect=lambda: calls.append("check")):
+            fw.main(["refresh"])
+        self.assertEqual(calls, ["load", "check"])
 
     def test_constants_match_the_installer(self):
         text = INSTALLER.read_text()
@@ -240,10 +267,11 @@ class TestInstallerWiring(unittest.TestCase):
         # KillMode=process children outlive a restart; a private /tmp would be deleted under them.
         self.assertNotIn("\nPrivateTmp=", unit)
         self.assertIn('[[ $path =~ ^/[A-Za-z0-9._/@+-]*$ ]]', self.text)
-        self.assertIn('bind="$resolved:${root%/}"', self.text)
+        self.assertIn('bind="$resolved $resolved:${root%/}"', self.text)
+        # A private /run hides every host daemon's socket and survives their restarts.
+        self.assertIn("\nTemporaryFileSystem=/run\nBindPaths=/run/sandbox-rexenv\n", unit)
         self.assertIn("\nInaccessiblePaths=$INACCESSIBLE\n", unit)
-        for path in ("-/run/tailscale", "-/run/docker.sock", "-/run/containerd"):
-            self.assertIn(path, self.text)
+        self.assertNotIn("-/run/", self.text.split("INACCESSIBLE=", 1)[1].splitlines()[0])
 
     def test_socket_list_matches_the_helper(self):
         helper = (TOOLS / "sandbox-rexenv-helper.py").read_text()
@@ -262,6 +290,8 @@ class TestInstallerWiring(unittest.TestCase):
     def test_pasta_keeps_forwards_on_the_namespace_loopback(self):
         self.assertIn('if "$PASTA" --host-lo-to-ns-lo --version >/dev/null 2>&1; then', self.text)
         self.assertIn("${PASTA_LO:+ $PASTA_LO}", self.unit("sandbox-rexenv-pasta.service"))
+        self.assertIn('say "pasta accepts --host-lo-to-ns-lo', self.text)
+        self.assertIn('say "pasta has no --host-lo-to-ns-lo', self.text)
 
     def test_kill_reads_the_cgroup_content_not_its_size_or_state(self):
         self.assertIn('grep -q . "/sys/fs/cgroup$cgroup/cgroup.procs"', self.text)
@@ -271,7 +301,7 @@ class TestInstallerWiring(unittest.TestCase):
 
     def test_pasta_refuses_to_start_without_the_table(self):
         unit = self.unit("sandbox-rexenv-pasta.service")
-        self.assertIn("ExecStartPre=$FW_DEST check", unit)
+        self.assertIn("ExecStartPre=$FW_DEST refresh", unit)
         self.assertLess(unit.index("ExecStartPre="), unit.index("ExecStart=$PASTA"))
         pasta = next(line for line in unit.splitlines() if line.startswith("ExecStart=$PASTA"))
         for flag in ("-4", "-a $NS_ADDR", "-n 24", "-g $NS_GW", "--no-map-gw", "-D $UPSTREAM_DNS"):
@@ -280,7 +310,7 @@ class TestInstallerWiring(unittest.TestCase):
         self.assertIn("NS_GW=10.89.1.1 ", self.text)
 
     def test_instance_service_checks_the_table_as_root(self):
-        self.assertIn("ExecStartPre=+$FW_DEST check", self.unit("sandbox-rexenv.service"))
+        self.assertIn("ExecStartPre=+$FW_DEST refresh", self.unit("sandbox-rexenv.service"))
 
     def test_fw_is_installed_root_only_and_never_in_sudoers(self):
         self.assertIn('install -D -o root -g root -m 0755 "$HERE/sandbox-rexenv-fw.py" "$FW_DEST"', self.text)

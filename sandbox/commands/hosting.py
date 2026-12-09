@@ -475,7 +475,7 @@ def _cmd_host_image_build_local(args) -> None:
             source_dir = Path(validated["source_root"]).resolve()
             source_revision, _source_checkout = remote._source_tree_commit(
                 source_dir, source_dir, commit)
-            source_root_relative = source_dir.relative_to(materialized).as_posix()
+            source_root_relative = source_dir.relative_to(materialized.resolve()).as_posix()
             source_values, missing = _secret_status(validated)
             if missing:
                 raise local_images.LocalImageError(

@@ -21,7 +21,7 @@ class ChunkConnectionTests(unittest.TestCase):
         pool=self.pool();auth=0;peak=0;starts=[];guard=threading.Lock()
         def operation(argv):
             nonlocal auth,peak
-            if '-M' in argv:
+            if '-oControlMaster=yes' in argv:
                 with guard:auth+=1;peak=max(peak,auth);starts.append(time.monotonic())
                 time.sleep(.005)
                 with guard:auth-=1
@@ -54,12 +54,20 @@ class ChunkConnectionTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in sleep.call_args_list],delays)
 
     def test_master_and_channel_settings_disable_hidden_auth_fallback(self):
+        import shutil
+        from tests.subprocess_support import run_test_process, synthetic_environment
         pool=self.pool(1)
         master=pool.argv('/private/control','-M','-N','-f')
         self.assertLess(master.index('-oControlMaster=yes'),master.index('-oControlMaster=no'))
+        self.assertNotIn('-M',master)
         self.assertIn('-oControlPersist=60',master)
         self.assertIn('-oConnectionAttempts=1',master)
         self.assertIn('-oBatchMode=yes',master)
+        ssh=shutil.which('ssh',path='/usr/bin:/bin')
+        if ssh is not None:
+            resolved=run_test_process([ssh,'-G','-F','/dev/null',*master[1:]],capture_output=True,text=True,env=synthetic_environment(),timeout=5,check=True)
+            self.assertIn('controlmaster true\n',resolved.stdout.lower())
+            self.assertNotIn('controlmaster ask\n',resolved.stdout.lower())
         for argv in (pool.argv('/private/control',command='chunk'),pool.argv('/private/control','-O','check')):
             self.assertIn('-oProxyCommand=false',argv)
             self.assertNotIn('-M',argv)
@@ -80,7 +88,7 @@ args=sys.argv[1:];path=args[args.index('-S')+1]
 def event(kind):
  with open(EVENTS,'a') as log:
   fcntl.flock(log,fcntl.LOCK_EX);log.write(json.dumps({'kind':kind,'time':time.monotonic(),'pid':os.getpid(),'target':args[-1]})+'\n');log.flush()
-if '-M' in args:
+if '-M' in args or '-oControlMaster=yes' in args:
  event('auth_start');time.sleep(1.2 if args[-1]=='slow-host' else .02)
  listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);listener.bind(path);listener.listen(10)
  event('auth_ready')

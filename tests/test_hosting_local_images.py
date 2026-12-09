@@ -261,6 +261,68 @@ class LocalImageReceiptTests(unittest.TestCase):
                           captured["config_command"])
             self.assertIn(str(source / "compose.yml"), captured["config_command"])
 
+    def test_build_local_resolves_symlinked_temporary_directory(self):
+        import os
+        commit = "a" * 40
+        published = "b" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            real_tmp = Path(directory, "real").resolve()
+            real_tmp.mkdir()
+            link_tmp = Path(directory, "link")
+            os.symlink(real_tmp, link_tmp)
+            checkout = Path(directory, "checkout")
+            checkout.mkdir()
+            output = Path(directory, "output")
+            captured = {}
+
+            class _TempDir:
+                def __enter__(self):
+                    return str(link_tmp)
+                def __exit__(self, *_args):
+                    return False
+
+            def materialize(_checkout, _commit, destination):
+                destination.mkdir(parents=True)
+
+            def validate(selected, environment):
+                source = Path(selected)
+                return {
+                    "project": "app", "environment": environment,
+                    "project_root": str(source), "source_root": str(source),
+                    "compose": {"build": False, "files": ["compose.yml"],
+                                "service": "web", "background_services": [],
+                                "init_services": []},
+                    "secrets": {"values": {}, "required": {}, "generated": {}},
+                    "deploy": {},
+                }
+
+            def build(**kwargs):
+                captured.update(kwargs)
+                return {"project": "app", "environment": "development",
+                        "commit": commit, "platform": "linux/amd64",
+                        "receipt_digest": "sha256:" + "c" * 64,
+                        "services": {"web": {}},
+                        "artifacts": {"image-1": {}}}
+
+            args = SimpleNamespace(project_dir=str(checkout), environment="development",
+                                   revision=commit, timeout=60, json=True)
+            clean = SimpleNamespace(returncode=0, stdout="")
+            with patch.object(hosting_cmd.tempfile, "TemporaryDirectory", return_value=_TempDir()), \
+                 patch.object(hosting_cmd.subprocess, "run", return_value=clean), \
+                 patch.object(local_images, "resolve_commit", return_value=(commit, checkout, ".")), \
+                 patch.object(local_images, "materialize_checkout", side_effect=materialize), \
+                 patch.object(hosting_cmd.hosting, "validate_manifest", side_effect=validate), \
+                 patch("sandbox.config.descriptors.primary_config", return_value=None), \
+                 patch.object(hosting_cmd.remote, "_source_tree_commit", return_value=(published, checkout)), \
+                 patch.object(hosting_cmd, "_secret_status", return_value=({}, [])), \
+                 patch.object(hosting_cmd.hosting, "compose_project_name", return_value="sandbox-host-app-development"), \
+                 patch.object(local_images, "default_output_directory", return_value=output), \
+                 patch.object(local_images, "build_local_images", side_effect=build), \
+                 patch("builtins.print"):
+                hosting_cmd._cmd_host_image_build_local(args)
+
+            self.assertEqual(captured["source_root_relative"], ".")
+
 
 class SharedBundleReceiptTests(unittest.TestCase):
     @staticmethod

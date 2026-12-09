@@ -32,11 +32,15 @@ class UploadConnections:
     def argv(self, path, *args, command=None):
         # OpenSSH uses the first supplied value. Put upload-owned settings before
         # user/config defaults; the explicit ProxyCommand forbids TCP fallback.
-        options = ['-S', path, ('-oControlMaster=yes' if '-M' in args else '-oControlMaster=no'), '-oControlPersist=60',
+        # Never pass -M alongside -oControlMaster=yes: ssh.c upgrades a second
+        # master flag to ControlMaster=ask, refusing batch sessions.
+        master = '-M' in args
+        forwarded = tuple(arg for arg in args if arg != '-M')
+        options = ['-S', path, ('-oControlMaster=yes' if master else '-oControlMaster=no'), '-oControlPersist=60',
                    '-oConnectionAttempts=1', '-oBatchMode=yes']
-        if command is not None or '-O' in args:
+        if command is not None or '-O' in forwarded:
             options += ['-oProxyCommand=false']
-        return [self.base[0], *options, *args, *self.base[1:-2], self.base[-2],
+        return [self.base[0], *options, *forwarded, *self.base[1:-2], self.base[-2],
                 *([] if command is None else [command])]
 
     def operation(self, argv):

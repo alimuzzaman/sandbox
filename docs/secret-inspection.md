@@ -709,11 +709,15 @@ detached comment blocks are filed by the first known key name they mention, or
 into `Notes`. Rerunning is stable: previously generated banners are recognized
 and replaced rather than nested.
 
-Groups are declared in `sandbox/secrets/organizer.py` by exact key name and key
-prefix, ordered by owner. Exact matches win over prefixes and the longest prefix
-wins among prefixes. A key matching no group keeps its content and is reported
-under `Ungrouped`; add a group entry rather than renaming the key. The result
-contains group titles, key names, and counts only.
+Groups are declared by exact key name and key prefix, ordered by owner. The
+built-in ones live in `sandbox/secrets/organizer.py`; a machine adds its own under
+`secret_organizer.groups` in `$SANDBOX_HOME/sandbox.local.yml` (see
+`docs/sandbox-config-reference.md`), and those come first. Exact matches win over
+prefixes, the longest prefix wins among prefixes, and an earlier group wins a
+tie. A key matching no group keeps its content and is reported under
+`Ungrouped`; add a group entry rather than renaming the key. The result contains
+group titles, key names, and counts only. An invalid `secret_organizer` block
+refuses with `organizer_config_invalid` before anything is written.
 
 Mixed newline styles, unsupported syntax, duplicate keys, and non-dotenv formats
 fail closed (`mixed_newlines`, `syntax_unsupported`, `organize_unsupported`).

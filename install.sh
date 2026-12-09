@@ -29,7 +29,7 @@ cd "$(dirname "$0")"
 [ -f sb ] || die "run this from the sandbox clone (no ./sb found here)."
 
 say ""
-say "${B}WPDeveloper Sandbox — installer${N}"
+say "${B}Sandbox — installer${N}"
 say "${DIM}A real local WordPress for Claude. This sets it up step by step.${N}"
 
 # --- detect package manager (for the python3 offer) -----------------------

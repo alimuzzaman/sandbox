@@ -1,6 +1,6 @@
 ---
 name: Design Fidelity Diff
-description: Strict, procedural method to rebuild a reference design 1:1 in a page builder (Elementor/Gutenberg) and PROVE fidelity by measuring computed styles in a real browser — section by section, then element by element. Use when rebuilding a Templately/Figma/live design and you must match padding, margin, gaps, fonts, colors, radii, backgrounds, image dims and box-model OWNERSHIP — not just "looks close". Covers control discovery, native-control-first building (Pro Custom CSS over global <style>), a capability probe, and a numeric done-gate.
+description: Strict, procedural method to rebuild a reference design 1:1 in a page builder (Elementor/Gutenberg) and PROVE fidelity by measuring computed styles in a real browser — section by section, then element by element. Use when rebuilding a template, Figma file or live design and you must match padding, margin, gaps, fonts, colors, radii, backgrounds, image dims and box-model OWNERSHIP — not just "looks close". Covers control discovery, native-control-first building (Pro Custom CSS over global <style>), a capability probe, and a numeric done-gate.
 ---
 
 # Design Fidelity Diff

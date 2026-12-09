@@ -1,0 +1,17 @@
+{
+  "slug": "my-plugin",
+  "plugins": {
+    "my-plugin": ".",
+    "query-monitor": false,
+    "plugin-check": true,
+    "woocommerce": true,
+    "my-plugin-pro": { "path": "~/Sites/plugins-pro/my-plugin-pro", "onDemand": true },
+    "mcp-adapter": "https://github.com/WordPress/mcp-adapter/releases/download/v0.5.0/mcp-adapter.zip"
+  },
+  "themes": [],
+  "phpVersion": "8.3",
+  "server": "nginx",
+  "tests": {
+    "suite": "auto"
+  }
+}

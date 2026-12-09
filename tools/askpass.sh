@@ -29,7 +29,7 @@ reason="$(printf '%s' "$reason" | sed -e 's/[[:space:]]*Password:[[:space:]]*$//
 osascript \
   -e "on run(a)" \
   -e "  set msg to item 1 of a" \
-  -e "  display dialog msg & return & return & \"Your Mac password:\" default answer \"\" with title \"WPDeveloper Sandbox\" with icon note with hidden answer buttons {\"Not now\", \"Continue\"} default button \"Continue\"" \
+  -e "  display dialog msg & return & return & \"Your Mac password:\" default answer \"\" with title \"Sandbox\" with icon note with hidden answer buttons {\"Not now\", \"Continue\"} default button \"Continue\"" \
   -e "  return text returned of result" \
   -e "end run" \
   -- "$reason" 2>/dev/null

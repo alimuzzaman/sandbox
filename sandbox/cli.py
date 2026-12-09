@@ -526,7 +526,7 @@ def main(*, invocation_started_monotonic: float | None = None, release_checkout=
         invocation_started_monotonic = time.monotonic()
     p = argparse.ArgumentParser(
         prog="sandbox",
-        description="WPDeveloper Sandbox — real WP runtime for designers, devs, QA.",
+        description="Sandbox — real WP runtime for designers, devs, QA.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Quick start:

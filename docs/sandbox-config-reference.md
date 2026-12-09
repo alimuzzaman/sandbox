@@ -96,6 +96,31 @@ MCP-first model — `cd` into the plugin and the tools (or `sandbox init` /
 
 There is **no central catalog**; each plugin self-describes here.
 
+## Secret organizer groups (machine config)
+
+`sb secrets organize` files keys under built-in groups. A machine adds its own,
+and extra `~/.zshrc` exports for `sb secrets migrate` to move, in
+`$SANDBOX_HOME/sandbox.local.yml`:
+
+```yaml
+secret_organizer:
+  groups:
+    - identifier: my-plugin-api          # lowercase slug, unique, not a built-in one
+      title: My plugin API keys          # one line, at most 80 characters
+      blurb: ["Dev and production keys; never cross them."]   # at most 8 lines
+      keys: [MY_PLUGIN_LICENSE_KEY]      # exact names
+      prefixes: [MY_PLUGIN_API_KEY]      # name prefixes
+  zshrc_migrate: [MY_PLUGIN_API_KEY, MY_PLUGIN_API_KEY_DEV]
+```
+
+These groups come before the built-in ones and win a tie. Each needs at least one
+key or prefix, and every name must be an upper-case environment variable name. A
+file that cannot be read or an invalid block refuses `organize`
+(`organizer_config_invalid`) and `migrate` before either writes anything.
+`docs/examples/sandbox.local.example.yml` shows this block with the other
+machine settings; `docs/examples/project-config.example.json` is a project
+`sandbox.config.json` to start from.
+
 ## Registered secret sources
 
 `secrets.sources` is a strict opt-in catalog. Existing descriptors without

@@ -192,7 +192,7 @@ function sandbox_abilities_register_mcp_server($adapter): void
         'sandbox',                 // server id
         'sandbox',                 // REST namespace
         'mcp',                     // REST route  → /wp-json/sandbox/mcp
-        'WPDeveloper Sandbox',     // server name
+        'Sandbox',                 // server name
         'In-instance WordPress abilities for AI agents (dev/staging only).',
         '1.0.0',
         [\WP\MCP\Transport\HttpTransport::class],
@@ -228,7 +228,7 @@ function sandbox_abilities_register_category(): void
     }
     wp_register_ability_category('sandbox', [
         'label'       => __('Sandbox', 'sandbox'),
-        'description' => __('WPDeveloper Sandbox agent abilities (dev/staging only).', 'sandbox'),
+        'description' => __('Sandbox agent abilities (dev/staging only).', 'sandbox'),
     ]);
 }
 

@@ -8,6 +8,17 @@ survives the rewrite unchanged.  Reporting is key names and counts only.
 Group membership is decided from key names alone.  Unrecognized keys keep their
 content and collect in a trailing "Ungrouped" section rather than being dropped
 or guessed at.
+
+A machine adds its own groups in ``$SANDBOX_HOME/sandbox.local.yml``; they come
+before the built-in ones and win a tie::
+
+    secret_organizer:
+      groups:
+        - identifier: acme-api
+          title: Acme API keys
+          blurb: ["Dev and production keys; never cross them."]
+          keys: [ACME_TOKEN]
+          prefixes: [ACME_API_]
 """
 from __future__ import annotations
 
@@ -143,8 +154,8 @@ UNGROUPED = SecretGroup(
     identifier="ungrouped",
     title="Ungrouped",
     blurb=(
-        "Keys with no registered group. Add one to `sandbox/secrets/organizer.py`",
-        "so the next run files them by owner.",
+        "Keys with no registered group. Add one under `secret_organizer.groups`",
+        "in sandbox.local.yml so the next run files them by owner.",
     ),
 )
 NOTES = SecretGroup(
@@ -154,11 +165,116 @@ NOTES = SecretGroup(
 )
 
 
-def classify(key: str) -> SecretGroup | None:
-    """Return the owning group: exact match wins, then the longest prefix."""
+class SecretOrganizerConfigError(ValueError):
+    """``secret_organizer`` in sandbox.local.yml is invalid."""
+
+
+_GROUP_ID = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,127}\Z")
+MAX_GROUPS = 64
+_GROUP_FIELDS = frozenset(("identifier", "title", "blurb", "keys", "prefixes"))
+
+
+def _names(value: object, where: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if (not isinstance(value, list) or len(value) > 256
+            or any(not isinstance(item, str) or not _ENV_NAME.fullmatch(item) for item in value)):
+        raise SecretOrganizerConfigError(f"{where} must be a list of environment variable names")
+    return tuple(value)
+
+
+def machine_groups(config) -> tuple[SecretGroup, ...]:
+    """``secret_organizer.groups`` from a machine config mapping; () when unset."""
+    block = (config or {}).get("secret_organizer")
+    if block is None:
+        return ()
+    if not isinstance(block, dict):
+        raise SecretOrganizerConfigError("secret_organizer must be a mapping")
+    raw = block.get("groups")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or len(raw) > MAX_GROUPS:
+        raise SecretOrganizerConfigError(f"secret_organizer.groups must be a list of at most {MAX_GROUPS}")
+    reserved = {group.identifier for group in (*GROUPS, UNGROUPED, NOTES)}
+    # The report is keyed by title, so two groups may not share one.
+    titles = {group.title for group in (*GROUPS, UNGROUPED, NOTES)}
+    seen: set[str] = set()
+    groups = []
+    for index, entry in enumerate(raw):
+        where = f"secret_organizer.groups[{index}]"
+        if not isinstance(entry, dict) or not set(entry) <= _GROUP_FIELDS:
+            raise SecretOrganizerConfigError(
+                f"{where} takes only {', '.join(sorted(_GROUP_FIELDS))}")
+        identifier, title = entry.get("identifier"), entry.get("title")
+        if not isinstance(identifier, str) or not _GROUP_ID.fullmatch(identifier):
+            raise SecretOrganizerConfigError(f"{where}.identifier must be a lowercase slug")
+        if identifier in reserved or identifier in seen:
+            raise SecretOrganizerConfigError(f"{where}.identifier {identifier!r} is already used")
+        seen.add(identifier)
+        if (not isinstance(title, str) or not title.strip() or len(title) > 80
+                or any(ord(char) < 32 for char in title)):
+            raise SecretOrganizerConfigError(f"{where}.title must be one line of at most 80 characters")
+        if title in titles:
+            raise SecretOrganizerConfigError(f"{where}.title {title!r} is already used")
+        titles.add(title)
+        blurb = entry.get("blurb") or []
+        if (not isinstance(blurb, list) or len(blurb) > 8
+                or any(not isinstance(line, str) or len(line) > 100
+                       or any(ord(char) < 32 for char in line) for line in blurb)):
+            raise SecretOrganizerConfigError(f"{where}.blurb must be at most 8 lines of 100 characters")
+        keys, prefixes = _names(entry.get("keys"), f"{where}.keys"), _names(entry.get("prefixes"), f"{where}.prefixes")
+        if not keys and not prefixes:
+            raise SecretOrganizerConfigError(f"{where} needs keys or prefixes")
+        groups.append(SecretGroup(identifier=identifier, title=title, blurb=tuple(blurb),
+                                  keys=keys, prefixes=prefixes))
+    return tuple(groups)
+
+
+def machine_zshrc_migrate(config) -> frozenset[str]:
+    """``secret_organizer.zshrc_migrate``: exports `sb secrets migrate` moves; empty when unset."""
+    block = (config or {}).get("secret_organizer")
+    if block is None:
+        return frozenset()
+    if not isinstance(block, dict):
+        raise SecretOrganizerConfigError("secret_organizer must be a mapping")
+    return frozenset(_names(block.get("zshrc_migrate"), "secret_organizer.zshrc_migrate"))
+
+
+def machine_secret_organizer(config) -> dict:
+    """The normalized ``secret_organizer`` block, for the machine config manifest."""
+    return {
+        "groups": [
+            {"identifier": group.identifier, "title": group.title, "blurb": list(group.blurb),
+             "keys": list(group.keys), "prefixes": list(group.prefixes)}
+            for group in machine_groups(config)
+        ],
+        "zshrc_migrate": sorted(machine_zshrc_migrate(config)),
+    }
+
+
+def _local_config():
+    from sandbox.config.local_file import LocalConfigError, read_local_config
+    try:
+        return read_local_config()
+    except LocalConfigError as exc:
+        raise SecretOrganizerConfigError(str(exc)) from None
+
+
+def configured_groups() -> tuple[SecretGroup, ...]:
+    """This machine's groups first, then the built-in ones."""
+    return (*machine_groups(_local_config()), *GROUPS)
+
+
+def configured_zshrc_migrate() -> frozenset[str]:
+    return machine_zshrc_migrate(_local_config())
+
+
+def classify(key: str, groups: tuple[SecretGroup, ...] = GROUPS) -> SecretGroup | None:
+    """Return the owning group: exact match wins, then the longest prefix; earlier groups win ties."""
     best: SecretGroup | None = None
     best_length = -1
-    for group in GROUPS:
+    for group in groups:
         if key in group.keys:
             return group
         for prefix in group.prefixes:
@@ -167,10 +283,10 @@ def classify(key: str) -> SecretGroup | None:
     return best
 
 
-def _classify_comment(lines: tuple[str, ...]) -> SecretGroup | None:
+def _classify_comment(lines: tuple[str, ...], groups: tuple[SecretGroup, ...] = GROUPS) -> SecretGroup | None:
     for line in lines:
         for match in _KEYISH.finditer(line):
-            group = classify(match.group(1))
+            group = classify(match.group(1), groups)
             if group is not None:
                 return group
     return None
@@ -238,13 +354,13 @@ def _fingerprint(items: list[_Item]) -> str:
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
-def _render(items: list[_Item], newline: str) -> str:
+def _render(items: list[_Item], newline: str, groups: tuple[SecretGroup, ...]) -> str:
     buckets: dict[str, list[_Item]] = {}
     for item in items:
         group = (
-            _classify_comment(item.comments) or NOTES
+            _classify_comment(item.comments, groups) or NOTES
             if item.kind == "note"
-            else classify(item.key or "") or UNGROUPED
+            else classify(item.key or "", groups) or UNGROUPED
         )
         buckets.setdefault(group.identifier, []).append(item)
 
@@ -252,7 +368,7 @@ def _render(items: list[_Item], newline: str) -> str:
     out.extend(f"# {line}" for line in BANNER_NOTE)
     out.append(RULE)
 
-    for group in (*GROUPS, UNGROUPED, NOTES):
+    for group in (*groups, UNGROUPED, NOTES):
         bucket = buckets.get(group.identifier)
         if not bucket:
             continue
@@ -271,13 +387,17 @@ def _render(items: list[_Item], newline: str) -> str:
     return newline.join(out)
 
 
-def organize(document: ParsedDocument) -> OrganizeReport:
-    """Return the grouped rendering of ``document`` plus a name-only summary."""
+def organize(document: ParsedDocument, groups: tuple[SecretGroup, ...] | None = None) -> OrganizeReport:
+    """Return the grouped rendering of ``document`` plus a name-only summary.
+
+    ``groups`` defaults to this machine's configured groups, then the built-in ones.
+    """
     if document.newline_style == "mixed":
         raise SecretParseError("mixed_newlines")
+    groups = configured_groups() if groups is None else tuple(groups)
     newline = "\r\n" if document.newline_style == "crlf" else "\n"
     items = _collect(document)
-    content = _render(items, newline)
+    content = _render(items, newline, groups)
 
     # Round-trip proof: reparsing the rendering must yield the identical set of
     # assignment lines. Refuse to hand back anything that fails this.
@@ -290,18 +410,20 @@ def organize(document: ParsedDocument) -> OrganizeReport:
     for item in items:
         if item.kind != "assignment":
             continue
-        group = classify(item.key or "") or UNGROUPED
+        group = classify(item.key or "", groups) or UNGROUPED
         summary.setdefault(group.title, []).append(item.key or "")
-    ordered_titles = [group.title for group in (*GROUPS, UNGROUPED)]
-    groups = [(title, sorted(summary[title])) for title in ordered_titles if title in summary]
+    ordered_titles = [group.title for group in (*groups, UNGROUPED)]
+    listed = [(title, sorted(summary[title])) for title in ordered_titles if title in summary]
 
     encoded = content.encode("utf-8")
     return OrganizeReport(
         changed=encoded != document.raw_bytes,
         content=encoded,
-        count=sum(len(keys) for _, keys in groups),
-        groups=groups,
+        count=sum(len(keys) for _, keys in listed),
+        groups=listed,
     )
 
 
-__all__ = ["GROUPS", "OrganizeReport", "SecretGroup", "classify", "organize"]
+__all__ = ["GROUPS", "OrganizeReport", "SecretGroup", "SecretOrganizerConfigError", "classify",
+           "configured_groups", "configured_zshrc_migrate", "machine_groups", "machine_zshrc_migrate",
+           "organize"]

@@ -18,7 +18,7 @@ ok()   { printf '  %s✓%s %s\n' "$G" "$N" "$*"; }
 warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; }
 ask()  { printf '  Install %s now? [y/N] ' "$1"; read -r ans; [[ "$ans" =~ ^[yY] ]]; }
 
-printf '\n%sWPDeveloper Sandbox — Ubuntu/Debian bootstrap%s\n' "$B" "$N"
+printf '\n%sSandbox — Ubuntu/Debian bootstrap%s\n' "$B" "$N"
 
 if [[ "$(id -u)" == "0" ]]; then
     SUDO=""

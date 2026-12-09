@@ -18,7 +18,7 @@ ok()   { printf '  %s✓%s %s\n' "$G" "$N" "$*"; }
 warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; }
 ask()  { printf '  Install %s now? [y/N] ' "$1"; read -r ans; [[ "$ans" =~ ^[yY] ]]; }
 
-printf '\n%sWPDeveloper Sandbox — macOS bootstrap%s\n' "$B" "$N"
+printf '\n%sSandbox — macOS bootstrap%s\n' "$B" "$N"
 
 # --- Homebrew ---------------------------------------------------------------
 step "1/4  Homebrew"

@@ -310,8 +310,9 @@ buckets only. `secrets egress` is that command's remote half: never run it yours
 command reorders raw assignment records into documented sections and reports
 group titles, key names, and counts only. It never decodes a value, and refuses
 the rewrite unless every assignment line round-trips unchanged. Keys with no
-registered group are reported under `Ungrouped` — add a group in
-`sandbox/secrets/organizer.py` instead of renaming the key. Do not verify the
+registered group are reported under `Ungrouped` — add a group under
+`secret_organizer.groups` in `$SANDBOX_HOME/sandbox.local.yml` instead of
+renaming the key. Do not verify the
 result by opening the file; rerun `organize` or `inspect`.
 
 ## 7. Human-only reveal exception

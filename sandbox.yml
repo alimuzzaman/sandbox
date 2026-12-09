@@ -1,4 +1,4 @@
-# Sandbox — single source of truth for the WPDeveloper plugin dev environment.
+# Sandbox — single source of truth for the WordPress plugin dev environment.
 # Edit this file, then run `./sb apply` to take effect.
 #
 # Audience: designers, developers, QA across the whole company.
@@ -17,9 +17,8 @@ defaults:
   # cloned elsewhere — e.g.  plugins_home: "$HOME/dev"
   plugins_home: "./plugins"
   # GitHub org used as the fallback when a plugin entry doesn't specify its own
-  # `github:` field. For the Templately team this is "templately". For external
-  # users / forks: your own org/user. `./sb connect gh` writes this into
-  # sandbox.local.yml.
+  # `github:` field: your team's org or your own user. `./sb connect gh` writes
+  # this into sandbox.local.yml.
   github_org: ""
 
 # ---------------------------------------------------------------------------

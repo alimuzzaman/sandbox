@@ -16,7 +16,6 @@ silently replaced by the fallback.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
 import posixpath
 import re
 
@@ -91,35 +90,12 @@ def machine_guard_check(config: Mapping | None) -> tuple[str, ...]:
 
 
 def _host_config() -> Mapping | None:
-    """This host's ``sandbox.local.yml`` as a mapping; None when the file does not exist.
-
-    Read directly, without ``load_config``: that can print, install PyYAML and
-    re-exec, and it treats a parse error as fatal elsewhere.
-    """
-    from sandbox.core._paths import CONFIG_LOCAL
-    path = Path(CONFIG_LOCAL)
+    """This host's ``sandbox.local.yml``; None when it does not exist."""
+    from sandbox.config.local_file import LocalConfigError, read_local_config
     try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        if path.is_symlink():
-            # A link whose target is gone (an unmounted volume) is not "no file".
-            raise HostGuardConfigError(f"{path.name} is a link to a missing file") from None
-        return None
-    except (OSError, UnicodeDecodeError) as exc:
-        raise HostGuardConfigError(f"{path.name} could not be read ({type(exc).__name__})") from None
-    try:
-        import yaml
-    except ImportError:
-        raise HostGuardConfigError(f"PyYAML is needed to read {path.name}") from None
-    try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError:
-        raise HostGuardConfigError(f"{path.name} is not valid YAML") from None
-    if data is None:
-        return None
-    if not isinstance(data, Mapping):
-        raise HostGuardConfigError(f"{path.name} must hold a mapping")
-    return data
+        return read_local_config()
+    except LocalConfigError as exc:
+        raise HostGuardConfigError(str(exc)) from None
 
 
 def host_forbidden_roots() -> tuple[str, ...]:

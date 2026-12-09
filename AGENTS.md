@@ -168,12 +168,12 @@ Every tool takes `project_dir`. Call `ensure_instance` first — other tools err
 `slug` names this checkout's plugin slug for legacy `plugins: ["."]` in worktrees. `plugins` slug-keyed map: `true`=org+active, `false`=org+inactive, `"<path>"`=local+active, `"<zip-url>"`=zip+active, or `{ "path"|"zip"|"source", "active"?, "onDemand"? }`.
 
 ```jsonc
-"slug": "templately-ai-builder",
+"slug": "my-plugin",
 "plugins": {
-  "templately-ai-builder": ".",       // this repo, active
+  "my-plugin": ".",                  // this repo, active
   "query-monitor": false,             // wp.org, installed inactive until first ./sb qm capture
   "mcp-adapter": "https://github.com/WordPress/mcp-adapter/releases/download/v0.5.0/mcp-adapter.zip",
-  "templately": true,                  // org build, active
+  "woocommerce": true,                 // org build, active
   "elementor-pro": { "path": "~/dev/elementor-pro", "onDemand": true }
 }
 ```

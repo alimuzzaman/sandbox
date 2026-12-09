@@ -1,0 +1,111 @@
+---
+id: 0009
+title: WordPress sign-in reads the stack record and its WordPress container, nothing from applies
+status: proposed
+updated: 2026-12-09
+paths:
+  - sandbox/hosting/magic_login.py
+  - sandbox/hosting/server_login_url.py
+  - sandbox/hosting/panel_access.py
+  - sandbox/commands/ui_dash.py
+  - sandbox/hosting/owner_panel_gate.py
+  - sandbox/hosting/owner_panel_share.py
+  - src/web/src/api.ts
+  - tests/test_magic_login.py
+  - tests/test_magic_login_e2e.py
+---
+
+# 0009: WordPress sign-in reads the stack record and its WordPress container, nothing from applies
+
+## Scope & Non-Goals
+
+Covers the two ways an owner signs in to a stack's WordPress on a joined server:
+the owner panel's "WordPress admin" button (`POST /api/hosting/sign-in` with an
+owner request) and `sb host login-url` on a joined remote (`--here` on the
+server). Both now call `sandbox.hosting.magic_login`.
+
+Not covered: share links (`sb host share create`, the panel's "Share this
+stack"), which keep the share gate and all of its evidence; the controller-side
+panel path for targets a controller applied (`panel_access.sign_in`);
+`login-url --permanent`; and Sandbox-native `rexenv-site` targets with no
+container (no stack uses one; sign-in refuses them as not running).
+
+## Hard Constraints
+
+- **Who may sign in does not change.** The panel still admits the request
+  through `owner_panel_gate.admit` (the Tailnet panel peer and header checks).
+  `login-url` still needs the controller's authenticated control call, the
+  owner identity and marker check, and `--confirm`. The stack must be recorded
+  on this server for that remote; any other name is `sign_in_stack_unknown`.
+  The panel still refuses a stack whose `share.private` is true.
+- **The token never leaves its caller.** The panel and the controller make the
+  token. Only its SHA-256 reaches the server process, the `docker exec` argv and
+  WordPress. The link reaches only the panel's one-shot response or the
+  controller's terminal. Audit rows carry the refusal code, never a token, hash
+  or link. Both sides still refuse inside a durable job.
+- **WordPress keeps the existing mu-plugin** (`autologin.render_plugin`): hash
+  pool in a site option, single use, expiry at most 3600 s, POST from the
+  site's own origin. The v2 HMAC path stays in the plugin so old links keep
+  validating until they expire.
+
+## Decisions & Rejected Alternatives
+
+- **Chosen: one sign-in path that reads only what logging in needs.** The stack
+  record (`runtime/stacks/registry.json`), the `autologin` block and primary
+  host of its rendered manifest, and the running container labelled with the
+  stack's Compose project and the autologin service. Ten sign-in outages
+  between 11-13 and 12-09 each came from evidence that guards applies, not
+  sign-in: compose-file Git blob checks (`compose_file_uncommitted`), the
+  `sandbox-login` loader matching the server's runtime
+  (`owner_share_upgrade_required`), share rows and leases left
+  `effect_unknown`, the lifetime record's commit, the panel's release path.
+  Any update or re-lay could trip one.
+- **Chosen: self-healing install on every sign-in.** One `docker exec -i
+  <container> php -d memory_limit=1024M -r PROGRAM` reads the plugin from
+  stdin, writes it when missing or different, boots WordPress with
+  `SHORTINIT`, registers the hash and prints a marker. A re-lay that drops or
+  changes the plugin does not matter; an older plugin is replaced. The marker
+  check catches a `wp_die` that exits 0.
+- **Chosen: panel links live 120 s**; `login-url` keeps the declared
+  `ttl_seconds` (or `--ttl-seconds`), because a person copies that link from a
+  terminal.
+- **Chosen: refusals carry their code.** The panel answers 409 with the code
+  and fixed guidance, logs the detail to its journal and writes the code into
+  the audit row. `login-url --here` returns the code from `magic_login`
+  instead of rewriting it to `login_url_failed_after_install`.
+- **Rejected: keep the share gate and relax single checks.** Each earlier fix
+  did that, and the next unrelated check broke sign-in again.
+- **Rejected: `docker compose exec`.** It needs the compose files,
+  `environment.env` and the override to be present and parseable; a re-lay can
+  change all three. The container labels are enough.
+- **Rejected: WP-CLI.** Not every `wordpress` service image ships it; `php` is
+  always there and the registration is three calls.
+- **Retired:** `owner_panel_share.wordpress_admin`, its per-copy key cache
+  (`runtime/share-links/owner-panel/wp-keys/`), the gate's `wp_admin` and
+  `wp_admin_key` verbs and `bind(gate_verbs=False)`. Rows of kind
+  `wordpress-admin` already in the share store still settle as before.
+
+## Invariants / Traps
+
+- The PHP program writes through a temp file and `rename`, under `umask(0022)`,
+  as the container's default user, the same user the old paths used.
+- Several running containers of the service (a scaled service) each get the
+  plugin; the hash registers in the shared database each time, which is
+  idempotent. More than four refuses.
+- A stack mid-apply can answer `sign_in_wordpress_not_running` or
+  `sign_in_wordpress_failed` while its container is recreated; signing in
+  again after the apply works. Sign-in takes no target lock.
+- `sandbox-login`, the share window (`enabled_until`) and `agent_mint` no
+  longer affect sign-in. `agent_mint` still gates share links.
+
+## Pointers
+
+- Code: `sandbox/hosting/magic_login.py`, `sandbox/hosting/server_login_url.py:issue_here`,
+  `sandbox/commands/ui_dash.py:_web_sign_in`, `sandbox/hosting/panel_access.py:sign_in_availability`
+- Tests: `tests/test_magic_login.py`, `tests/test_magic_login_e2e.py` (real Docker
+  WordPress; set `SANDBOX_MAGIC_LOGIN_E2E=1`)
+- History: decision 0007 (the path this replaces for the panel button)
+
+## Decision Log
+
+- 2026-12-09: Proposed.

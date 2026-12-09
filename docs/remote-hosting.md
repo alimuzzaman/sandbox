@@ -1533,10 +1533,12 @@ before anything is issued. A registration without a recorded identity or marker
 refuses the same way; re-join or refresh it. Then the controller makes the token,
 keeps it, and sends only its SHA-256 to `sb host login-url --here --token-sha256 <hash>`.
 The installed owner checks that `--remote` is not one of its own remotes, resolves
-the stack in its own records (a target that is not a recorded stack refuses with
-`login_url_target_not_stack`), installs the hash and records the user and expiry
-under the target's writer lock, and answers with one JSON line holding the link
-without its `#token` fragment. The controller adds the fragment and prints the link
+the stack in its own records (anything else refuses with `sign_in_stack_unknown`),
+and installs the hash in the stack's running WordPress container: one
+`docker exec` refreshes the autologin mu-plugin when it is missing or different and
+registers the hash (decision 0009; no Git, compose-file or runtime-version check
+takes part). It answers with one JSON line holding the link without its `#token`
+fragment. The controller adds the fragment and prints the link
 on its own stdout and nowhere else. The token never crosses the SSH channel, and the
 link is never in argv, a durable job, a log, an audit line or a state file. Both
 sides refuse inside a durable job (`job_output_refused`), because job output is
@@ -1544,13 +1546,15 @@ stored; that check reads `SANDBOX_DURABLE_JOB_ID` only.
 
 A connection that never opened is tried up to three times. A timeout is also
 retried: the retry sends the same hash, which installs the same entry, so it cannot
-issue a second link. An exit 255 after the session opened is not retried. If the
-server fails after it installed the hash it answers
-`login_url_failed_after_install`; no link is shown, and the installed entry expires
-unused. This path issues the one-time WordPress `autologin` link only: `--service`,
-`--email`, `--list`, `--revoke`, `--uses` and `--permanent` refuse with
-`login_url_server_unsupported`, and a target without WordPress autologin refuses
-with `autologin_not_declared` (use `sb host share create` for a share gate link).
+issue a second link. An exit 255 after the session opened is not retried. A
+refusal names its code: `sign_in_wordpress_not_running` (start or reapply the
+stack), `sign_in_wordpress_failed` (WordPress refused; the reason follows),
+`sign_in_docker_unavailable` or `sign_in_manifest_unavailable`. No link is shown,
+and an entry that was installed expires unused. This path issues the one-time
+WordPress `autologin` link only: `--service`, `--email`, `--list`, `--revoke`,
+`--uses` and `--permanent` refuse with `login_url_server_unsupported`, and a target
+without WordPress autologin refuses with `sign_in_not_declared` (use
+`sb host share create` for a share gate link).
 `--project-dir` with `--name` or `--target` on a joined remote refuses with
 `host_target_invalid`; `--project-dir` alone still takes the controller path.
 

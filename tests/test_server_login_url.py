@@ -22,7 +22,6 @@ from sandbox import cli
 from sandbox.application.server_cli import ServerCLIUnavailable
 from sandbox.commands import hosting as hosting_cmd
 from sandbox.hosting import server_cli_dispatch, stack_registry, server_login_url as slu
-from sandbox.hosting.target_resolution import ResolvedTarget
 
 MARKER, IDENTITY = "a" * 24, "b" * 24
 HASH = "f" * 64
@@ -274,62 +273,88 @@ STACK = {"remote": "xspeed-dev", "slug": "cfe-expiry-1111", "project": "xspeed-h
          "environment": "sandbox"}
 
 
+MANIFEST = """version: 1
+project: xspeed-hub-cfe-expiry-1111
+environments:
+  sandbox:
+    compose: {files: [compose.yml], service: web, container_port: 80}
+    host: {primary: wp-cfe-expiry-1111.xspeedcdn.online}
+%s"""
+AUTOLOGIN = """    autologin:
+      user: xsadmin
+      service: wordpress
+      request_path: /wp-login.php
+      container_path: /var/www/html/wp-content/mu-plugins/99-sandbox-host-autologin.php
+      ttl_seconds: 900
+"""
+CONTAINER = "c" * 64
+
+
+class FakeDocker:
+    """`docker ps` names one container; `docker exec` answers like the PHP program."""
+
+    def __init__(self, exec_result=None):
+        self.calls = []
+        self.exec_result = exec_result or subprocess.CompletedProcess([], 0, b"sandbox-sign-in-registered", b"")
+
+    def __call__(self, argv, **options):
+        self.calls.append((list(argv), options))
+        if argv[:2] == ["docker", "ps"]:
+            return subprocess.CompletedProcess(argv, 0, CONTAINER + "\n", "")
+        return self.exec_result
+
+
 class ServerTests(unittest.TestCase):
     owner = SimpleNamespace(sandbox_home="/home/owner/sandbox", target_identity=IDENTITY,
                             ownership_marker=MARKER)
-    resolved = ResolvedTarget(remote="xspeed-dev", project="xspeed-hub-cfe-expiry-1111",
-                              environment="sandbox", kind="stack",
-                              project_dir="/home/owner/sandbox/runtime/stacks/cfe-expiry-1111",
-                              slug="cfe-expiry-1111")
 
-    def _patches(self, stack, *, validated=VALIDATED, environ=None, own_remote=None,
-                 registry=None, resolved=None, saved=None):
-        state = {"hosts": {"xspeed-dev/xspeed-hub-cfe-expiry-1111/sandbox": {"commit": "e" * 40}}}
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        from pathlib import Path
+        self.stacks = Path(self.tmp.name)
 
-        def lock(validated_, remote_name, callback):
-            self.assertEqual(remote_name, "xspeed-dev")
-            return callback(state, lambda value: (saved if saved is not None else []).append(json.dumps(value)))
-        resolve = stack.enter_context(patch("sandbox.hosting.target_resolution.resolve",
-                                            return_value=resolved or self.resolved))
-        validate = stack.enter_context(patch.object(hosting, "validate_manifest", return_value=dict(validated)))
-        stack.enter_context(patch.object(hosting_cmd, "_with_host_writer_lock", side_effect=lock))
+    def _patches(self, stack, *, autologin=AUTOLOGIN, environ=None, own_remote=None, registry=None):
+        directory = self.stacks / STACK["slug"]
+        directory.mkdir(exist_ok=True)
+        (directory / "sandbox.hosting.yml").write_text(MANIFEST % autologin)
+        record = {**STACK, "manifest": str(directory / "sandbox.hosting.yml")}
+        stack.enter_context(patch.object(stack_registry, "stack_dir", lambda slug: self.stacks / slug))
         stack.enter_context(patch("sandbox.core._remote.get_remote", return_value=own_remote))
         stack.enter_context(patch.object(stack_registry, "read",
-                                         return_value=_registry(STACK) if registry is None else registry))
+                                         return_value=_registry(record) if registry is None else registry))
+        stack.enter_context(patch("sandbox.hosting.magic_login.owner_env", return_value={"PATH": "/usr/bin"}))
         env = stack.enter_context(patch.dict("os.environ", {}))
         env.pop(slu.JOB_ENV, None)
         env.update(environ or {})
-        return resolve, validate
 
-    def _issue(self, args, **options):
-        commands, saved = [], []
+    def _issue(self, args, docker=None, **options):
+        docker = docker or FakeDocker()
         with ExitStack() as stack:
-            resolve, validate = self._patches(stack, saved=saved, **options)
-            result = slu.issue_here(args, owner=self.owner,
-                                    runner=lambda command, timeout: commands.append(command) or "")
-        return result, commands, saved, resolve
+            self._patches(stack, **options)
+            result = slu.issue_here(args, owner=self.owner, run=docker)
+        return result, docker
 
     def test_server_installs_the_controllers_hash_and_returns_the_link_without_its_token(self):
-        result, commands, saved, resolve = self._issue(_args(here=True, ttl_seconds=900, token_sha256=HASH))
-        self.assertEqual(resolve.call_args.args, ("xspeed-dev",))
-        self.assertEqual(resolve.call_args.kwargs["name"], "cfe-expiry-1111")
+        result, docker = self._issue(_args(here=True, ttl_seconds=900, token_sha256=HASH))
         self.assertNotIn("url", result)
         self.assertEqual(result["login_base"], BASE)
         self.assertEqual((result["user"], result["contract"], result["target_identity"],
-                          result["ownership_marker"], result["token_sha256"]),
-                         ("xsadmin", slu.CONTRACT, IDENTITY, MARKER, HASH))
-        self.assertEqual(len(commands), 3)
-        self.assertTrue(all("/home/owner/sandbox/deploy-src/hosts/xspeed-hub-cfe-expiry-1111" in command
-                            for command in commands))
-        self.assertIn(HASH, commands[2], "the registration carries the controller's hash")
-        self.assertEqual(json.loads(saved[-1])["hosts"]["xspeed-dev/xspeed-hub-cfe-expiry-1111/sandbox"]
-                         ["autologin"]["user"], "xsadmin")
+                          result["ownership_marker"], result["token_sha256"], result["name"]),
+                         ("xsadmin", slu.CONTRACT, IDENTITY, MARKER, HASH, "cfe-expiry-1111"))
+        (ps, _), (exec_argv, options) = docker.calls
+        self.assertIn("label=com.docker.compose.project=sandbox-host-xspeed-hub-cfe-expiry-1111-sandbox", ps)
+        self.assertIn("label=com.docker.compose.service=wordpress", ps)
+        self.assertEqual(exec_argv[:4], ["docker", "exec", "-i", CONTAINER])
+        self.assertIn(HASH, exec_argv[-1], "the registration carries the controller's hash")
+        self.assertIn(b"sandbox_host_autologin_register", options["input"], "the plugin goes over stdin")
 
     def test_recorded_stack_target_is_accepted(self):
-        result, _, _, resolve = self._issue(
+        result, _ = self._issue(
             _args(here=True, name=None, target="xspeed-hub-cfe-expiry-1111/sandbox", token_sha256=HASH))
-        self.assertEqual(resolve.call_args.kwargs["target"], "xspeed-hub-cfe-expiry-1111/sandbox")
-        self.assertEqual(result["login_base"], BASE)
+        self.assertEqual((result["login_base"], result["target"]),
+                         (BASE, "xspeed-hub-cfe-expiry-1111/sandbox"))
 
     def test_hash_is_required_and_must_be_sha256_hex(self):
         for value in (None, "F" * 64, "f" * 63, "tok-en"):
@@ -337,32 +362,20 @@ class ServerTests(unittest.TestCase):
                 self._issue(_args(here=True, token_sha256=value))
             self.assertEqual(caught.exception.code, "login_url_invalid")
 
-    def test_target_that_is_not_a_recorded_stack_is_refused_before_resolution(self):
-        commands = []
-        with ExitStack() as stack:
-            resolve, validate = self._patches(stack, registry=_registry())
-            with self.assertRaises(hosting.HostingRefusal) as caught:
-                slu.issue_here(_args(here=True, name=None, target="plain-project/production", token_sha256=HASH),
-                               owner=self.owner, runner=lambda command, timeout: commands.append(command))
-        self.assertEqual(caught.exception.code, slu.NOT_STACK)
-        resolve.assert_not_called()
-        validate.assert_not_called()
-        self.assertEqual(commands, [])
-
-    def test_plain_resolution_is_refused_even_if_resolve_returns_one(self):
-        plain = ResolvedTarget(remote="xspeed-dev", project="xspeed-hub-cfe-expiry-1111",
-                               environment="sandbox", kind="plain", project_dir="/home/owner")
+    def test_a_target_that_is_not_a_recorded_stack_is_not_found_and_runs_nothing(self):
+        docker = FakeDocker()
         with self.assertRaises(hosting.HostingRefusal) as caught:
-            self._issue(_args(here=True, token_sha256=HASH), resolved=plain)
-        self.assertEqual(caught.exception.code, slu.NOT_STACK)
+            self._issue(_args(here=True, name=None, target="plain-project/production", token_sha256=HASH),
+                        docker=docker)
+        self.assertEqual(caught.exception.code, "sign_in_stack_unknown")
+        self.assertEqual(docker.calls, [])
 
     def test_target_with_project_dir_is_refused(self):
         with self.assertRaises(hosting.HostingRefusal) as caught:
             self._issue(_args(here=True, name=None, target="xspeed-hub-cfe-expiry-1111/sandbox",
                               project_dir="/home/owner/checkout", token_sha256=HASH))
         self.assertEqual(caught.exception.code, "host_target_invalid")
-        self.assertIn("--project-dir", caught.exception.detail if hasattr(caught.exception, "detail")
-                      else str(caught.exception))
+        self.assertIn("--project-dir", caught.exception.detail)
 
     def test_remote_name_this_host_controls_is_refused(self):
         with self.assertRaises(hosting.HostingRefusal) as caught:
@@ -370,14 +383,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, slu.REMOTE_MISMATCH)
 
     def test_caller_that_is_not_the_installed_owner_is_refused(self):
+        docker = FakeDocker()
         with ExitStack() as stack:
-            resolve, _ = self._patches(stack)
+            self._patches(stack)
             stack.enter_context(patch("sandbox.application.server_cli.read_current_server_owner",
                                       side_effect=ServerCLIUnavailable("not the owner")))
             with self.assertRaises(hosting.HostingRefusal) as caught:
-                slu.issue_here(_args(here=True, token_sha256=HASH), runner=lambda *a: "")
+                slu.issue_here(_args(here=True, token_sha256=HASH), run=docker)
         self.assertEqual(caught.exception.code, slu.UNAVAILABLE)
-        resolve.assert_not_called()
+        self.assertEqual(docker.calls, [])
 
     def test_server_refuses_inside_a_durable_job(self):
         with self.assertRaises(hosting.HostingRefusal) as caught:
@@ -385,17 +399,17 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, slu.JOB_REFUSED)
 
     def test_target_without_wordpress_autologin_is_refused(self):
-        validated = {key: value for key, value in VALIDATED.items() if key != "autologin"}
         with self.assertRaises(hosting.HostingRefusal) as caught:
-            self._issue(_args(here=True, token_sha256=HASH), validated=validated)
-        self.assertEqual(caught.exception.code, slu.NOT_DECLARED)
+            self._issue(_args(here=True, token_sha256=HASH), autologin="")
+        self.assertEqual(caught.exception.code, "sign_in_not_declared")
 
-    def _run_here(self, args, **options):
+    def _run_here(self, args, docker=None, **options):
         out = io.StringIO()
         with ExitStack() as stack:
             self._patches(stack, **options)
             stack.enter_context(patch("sandbox.application.server_cli.read_current_server_owner",
                                       return_value=self.owner))
+            stack.enter_context(patch("subprocess.run", docker or FakeDocker()))
             stack.enter_context(redirect_stdout(out))
             code = 0
             try:
@@ -406,19 +420,11 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(lines), 1, "always exactly one JSON line")
         return code, json.loads(lines[0]), out.getvalue()
 
-    def test_failure_after_the_hash_is_installed_says_so_without_a_secret(self):
-        calls = []
-
-        def runner(command, timeout):
-            calls.append(command)
-            if len(calls) == 3:
-                raise RuntimeError(f"php failed near {HASH}")
-            return ""
-        with patch.object(slu, "_local_runner", side_effect=runner):
-            code, payload, raw = self._run_here(_args(here=True, token_sha256=HASH))
-        self.assertEqual((code, payload["ok"], payload["code"]), (1, False, slu.AFTER_INSTALL))
-        self.assertIn("may be installed", payload["error"])
-        self.assertIn("php failed near <hash>", payload["error"])
+    def test_a_wordpress_failure_names_its_code_without_the_hash(self):
+        failed = subprocess.CompletedProcess([], 255, f"PHP Fatal error near {HASH}".encode(), b"")
+        code, payload, raw = self._run_here(_args(here=True, token_sha256=HASH), docker=FakeDocker(failed))
+        self.assertEqual((code, payload["ok"], payload["code"]), (1, False, "sign_in_wordpress_failed"))
+        self.assertIn("PHP Fatal error near <hash>", payload["error"])
         self.assertNotIn(HASH, raw)
 
     def test_unexpected_error_is_one_json_line_naming_only_its_type(self):
@@ -429,8 +435,7 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("secret-detail-xyz", raw)
 
     def test_success_reply_is_one_json_line_with_no_token(self):
-        with patch.object(slu, "_local_runner", return_value=""):
-            code, payload, _ = self._run_here(_args(here=True, token_sha256=HASH))
+        code, payload, _ = self._run_here(_args(here=True, token_sha256=HASH))
         self.assertEqual((code, payload["ok"], payload["login_base"]), (0, True, BASE))
         self.assertNotIn("url", payload)
         self.assertNotIn("#", json.dumps(payload))
@@ -462,19 +467,6 @@ class ServerTests(unittest.TestCase):
         lines = out.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
         self.assertEqual(json.loads(lines[0]), {"ok": True, "login_base": BASE, "token_sha256": HASH})
-
-    def test_failure_after_install_names_the_failing_step(self):
-        out = io.StringIO()
-
-        def issue(args, runner):
-            runner("true", 5)
-            raise RuntimeError("remote command failed (exit 255): Allowed memory size exhausted")
-        with patch.object(slu, "issue_here", side_effect=issue), \
-                redirect_stdout(out), self.assertRaises(SystemExit):
-            slu.run_here(_args(here=True))
-        payload = json.loads(out.getvalue())
-        self.assertEqual(payload["code"], slu.AFTER_INSTALL)
-        self.assertIn("Allowed memory size exhausted", payload["error"])
 
     def test_here_refusal_is_one_json_line_without_a_link(self):
         out = io.StringIO()

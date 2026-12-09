@@ -63,19 +63,47 @@ class SignInRouteTest(unittest.TestCase):
         self.assertEqual(body['message'], error.message)
 
 
-class OwnerSignInRefusalTest(unittest.TestCase):
-    def test_an_outdated_login_runtime_names_update_and_reapply(self):
-        from sandbox.commands import ui_dash
-        from sandbox.hosting.share import ShareRefusal
-        mapped = ui_dash._owner_sign_in_refusal(ShareRefusal("owner_share_upgrade_required", "x"))
-        self.assertIsInstance(mapped, panel_access.SignInUnavailable)
-        self.assertEqual(mapped.code, "sign_in_upgrade_required")
-        self.assertIn("reapply", mapped.message)
-        self.assertIn("current controller", mapped.message)
-        self.assertNotIn("predates", mapped.message)
+class OwnerSignInTest(unittest.TestCase):
+    """The admitted owner path signs in through magic_login and records codes."""
 
-    def test_other_owner_refusals_stay_generic(self):
+    def request(self):
+        from sandbox.hosting import owner_panel_gate as gate
+        value = object.__new__(gate.PanelRequest)
+        for key, item in zip(("action", "remote", "stack", "link_id", "_seal"),
+                             ("create", "r", "demo", None, gate._SEAL)):
+            object.__setattr__(value, key, item)
+        return value
+
+    def sign_in(self, **patched):
         from sandbox.commands import ui_dash
-        from sandbox.hosting.share import ShareRefusal
-        for exc in (ShareRefusal("owner_share_unavailable", "x"), RuntimeError("planted-secret")):
-            self.assertIs(ui_dash._owner_sign_in_refusal(exc), exc)
+        from sandbox.hosting import magic_login
+        audits = []
+        with mock.patch.object(magic_login, "panel_sign_in", **patched) as mint, \
+                mock.patch("sandbox.hosting.share.append_audit", side_effect=audits.append), \
+                mock.patch.object(panel_access, "sign_in", side_effect=AssertionError("controller path")), \
+                mock.patch("sys.stderr"):
+            status, body = ui_dash._web_sign_in({"remote": "r", "stack": "demo"}, owner_request=self.request())
+        return status, body, audits, mint
+
+    def test_the_owner_path_returns_the_one_shot_link(self):
+        result = {"url": "https://wp.example.test/wp-login.php?sandbox_autologin=1#opaque",
+                  "expires_at": 123, "user": "xsadmin", "one_time": True}
+        status, body, audits, mint = self.sign_in(return_value=result)
+        self.assertEqual((status, body), (200, {"ok": True, **result}))
+        mint.assert_called_once_with("r", "demo")
+        self.assertEqual([row["outcome"] for row in audits], ["requested", "succeeded"])
+        self.assertNotIn("opaque", repr(audits))
+
+    def test_a_refusal_answers_and_audits_its_code(self):
+        from sandbox.hosting import magic_login
+        error = magic_login.SignInError(magic_login.NOT_RUNNING, "planted-detail")
+        status, body, audits, _ = self.sign_in(side_effect=error)
+        self.assertEqual((status, body["code"]), (409, magic_login.NOT_RUNNING))
+        self.assertNotIn("planted-detail", body["message"])
+        self.assertEqual((audits[-1]["outcome"], audits[-1]["code"]), ("refused", magic_login.NOT_RUNNING))
+
+    def test_an_unexpected_error_has_a_code_and_no_text(self):
+        status, body, audits, _ = self.sign_in(side_effect=RuntimeError("planted-secret"))
+        self.assertEqual((status, body["code"]), (409, "sign_in_failed"))
+        self.assertNotIn("planted-secret", repr(body) + repr(audits))
+        self.assertEqual((audits[-1]["outcome"], audits[-1]["code"]), ("failed", "sign_in_failed"))

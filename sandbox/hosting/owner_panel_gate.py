@@ -12,9 +12,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
-import posixpath
 import re
-import struct
 import subprocess
 import time
 import uuid
@@ -193,7 +191,6 @@ class GateGrant:
     gate_id: str
     wordpress_id: str | None
     containers: tuple = field(repr=False)
-    gate_verbs: bool
     _seal: object = field(repr=False)
 
     def __reduce__(self):
@@ -269,12 +266,11 @@ class GateGrant:
             raise _refuse("owner_share_gate_changed")
 
 
-def bind(request: PanelRequest, slug: str | None = None, *, gate_verbs: bool = True) -> GateGrant:
+def bind(request: PanelRequest, slug: str | None = None) -> GateGrant:
     """Issue the grant from one full target snapshot and one container binding.
 
-    gate_verbs=False (the WordPress admin click) skips the gate's running-config
-    query: that effect runs only in the WordPress container. Such a grant can
-    never run a gate verb (_execute refuses list/mint/revoke for it).
+    WordPress admin sign-in does not come here (sandbox.hosting.magic_login,
+    decision 0009); this grant serves share links only.
     """
     if type(request) is not PanelRequest or request._seal is not _SEAL:
         raise _refuse("panel_request_refused")
@@ -302,12 +298,7 @@ def bind(request: PanelRequest, slug: str | None = None, *, gate_verbs: bool = T
         raise _refuse()
     containers = _observe_bound(owner, snapshot)
     gate_id, command = _first(containers, "sandbox-login")
-    if gate_verbs:
-        if command != ["python3", "-c", login._LOADER, login._runtime_source()]:
-            raise _refuse("owner_share_upgrade_required")
-    elif not (isinstance(command, list) and len(command) == 4
-              and command[:3] == ["python3", "-c", login._LOADER]
-              and isinstance(command[3], str) and command[3]):
+    if command != ["python3", "-c", login._LOADER, login._runtime_source()]:
         raise _refuse("owner_share_upgrade_required")
     wordpress_id = None
     wp = access["validated"].get("autologin")
@@ -316,10 +307,8 @@ def bind(request: PanelRequest, slug: str | None = None, *, gate_verbs: bool = T
     result = object.__new__(GateGrant)
     for key, value in (("request", request), ("owner", owner), ("snapshot", snapshot), ("summary", summary),
                        ("gate_id", gate_id), ("wordpress_id", wordpress_id), ("containers", containers),
-                       ("gate_verbs", gate_verbs is True), ("_seal", _SEAL)):
+                       ("_seal", _SEAL)):
         object.__setattr__(result, key, value)
-    if not result.gate_verbs:
-        return result
     reply = _capabilities(result)
     if (reply.get("config_digest") != access["gate_config_digest"]
             or reply.get("panel_access_digest") != digest(declaration)
@@ -349,12 +338,10 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
     """
     if type(grant) is not GateGrant or grant._seal is not _SEAL:
         raise _refuse()
-    if verb in ("list", "mint", "revoke") and grant.gate_verbs is not True:
-        raise _refuse()
     if verb == "list":
         if grant.request.action not in ("list", "revoke"):
             raise _refuse()
-    elif verb in ("mint", "wp_install", "wp_admin", "wp_admin_key"):
+    elif verb in ("mint", "wp_install"):
         if grant.request.action != "create":
             raise _refuse()
     elif verb in ("revoke", "wp_remove"):
@@ -368,67 +355,13 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
     data = json.dumps(payload, sort_keys=True).encode() if payload is not None else b""
     if len(data) > 786432:
         raise _refuse()
-    if verb in ("wp_install", "wp_remove", "wp_admin", "wp_admin_key"):
+    if verb in ("wp_install", "wp_remove"):
         from sandbox.hosting.share import stack_page
         wp = grant.validated["autologin"]
         if not grant.wordpress_id or not re.fullmatch(r"l-(?:[0-9a-f]{12}|[0-9a-f]{32})", str(grant_id)):
             raise _refuse()
         directory = stack_page.key_directory(wp["container_path"])
-        if verb == "wp_admin_key":
-            from sandbox.hosting import autologin
-            if (not isinstance(wordpress, dict)
-                    or not isinstance(wordpress.get("kid"), str)
-                    or not re.fullmatch(r"[0-9a-f]{24}", wordpress["kid"])
-                    or not isinstance(wordpress.get("key"), str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", wordpress["key"])
-                    or type(wordpress.get("expires_at")) is not int):
-                raise _refuse()
-            target = wp["container_path"]
-            key_dir = posixpath.join(posixpath.dirname(target), autologin.KEY_SUBDIR)
-            key_target = posixpath.join(key_dir, wordpress["kid"] + ".php")
-            literal = stack_page._php
-            program = (
-                "if (fread(STDIN,1)!==chr(1)) exit(73); umask(0022); "
-                "$raw=stream_get_contents(STDIN); "
-                "if (!is_string($raw) || strlen($raw)<4) exit(74); "
-                "$plen=unpack('N',substr($raw,0,4))[1]; "
-                "if ($plen<1 || strlen($raw)<4+$plen+1) exit(74); "
-                "$pbytes=substr($raw,4,$plen); $kbytes=substr($raw,4+$plen); "
-                f"$t={literal(target)}; $d=dirname($t); "
-                "if (!is_dir($d) && !mkdir($d,0755,true)) exit(74); "
-                "if (!is_file($t) || file_get_contents($t)!==$pbytes) { "
-                "$tmp=$t.'.tmp.'.getmypid(); "
-                "if (file_put_contents($tmp,$pbytes)!==strlen($pbytes) || !chmod($tmp,0644) || !rename($tmp,$t)) { @unlink($tmp); exit(75); } "
-                "} "
-                f"$kd={literal(key_dir)}; $kt={literal(key_target)}; "
-                "if (!is_dir($kd) && !mkdir($kd,0755,true)) exit(74); "
-                "$ktmp=$kt.'.tmp.'.getmypid(); "
-                "if (file_put_contents($ktmp,$kbytes)!==strlen($kbytes) || !chmod($ktmp,0644) || !rename($ktmp,$kt)) { @unlink($ktmp); exit(75); } "
-                "$cutoff=time()-86400; "
-                "foreach (glob($kd.'/*.php') ?: array() as $f) { "
-                "if ($f!==$kt && @filemtime($f)<$cutoff) { @unlink($f); } "
-                "}"
-            )
-            plugin_bytes = autologin.render_plugin().encode()
-            key_bytes = autologin.render_key_file(
-                wordpress["kid"], wordpress["key"], wp["user"], wordpress["expires_at"]).encode()
-            data = struct.pack(">I", len(plugin_bytes)) + plugin_bytes + key_bytes
-        elif verb == "wp_admin":
-            from sandbox.hosting import autologin
-            target = wp["container_path"]
-            literal = stack_page._php
-            program = ("if (fread(STDIN,1)!==chr(1)) exit(73); umask(0022); "
-                f"$t={literal(target)}; $d=dirname($t); "
-                "if (!is_dir($d) && !mkdir($d,0755,true)) exit(74); "
-                "$bytes=stream_get_contents(STDIN); "
-                "if (!is_file($t) || file_get_contents($t)!==$bytes) { "
-                "$tmp=$t.'.tmp.'.getmypid(); "
-                "if (file_put_contents($tmp,$bytes)!==strlen($bytes) || !chmod($tmp,0644) || !rename($tmp,$t)) exit(75); "
-                "} "
-                + autologin.register_script(target, wordpress["token_hash"], wp["user"],
-                    wordpress["issued_at"], wordpress["expires_at"]))
-            data = autologin.render_plugin().encode()
-        elif verb == "wp_install":
+        if verb == "wp_install":
             plugin = stack_page.render_key_plugin(wordpress["kid"], wordpress["key"], wp["user"],
                 wordpress["expires_at"], claim_origin=wordpress["claim_origin"])
             target = str(Path(directory) / f"{stack_page.KEY_FILE_PREFIX}{wordpress['expires_at']}-{wordpress['kid']}.php")

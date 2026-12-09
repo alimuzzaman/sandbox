@@ -123,3 +123,7 @@ Non-goals:
   `os.access` checks, restricted `autologin.request_path` to safe path characters
   with Nginx regex map keys and size guard, and hardened read-only `_load_wp_key`
   plus PHP 8 query handling.
+- 2026-12-09: The owner panel's WordPress admin click no longer uses the lazy
+  HMAC key path or `bind(gate_verbs=False)`; decision 0009 replaces it with
+  `sandbox.hosting.magic_login`. The plugin keeps validating v2 tokens, and the
+  Docker socket reads and static openers here still stand.

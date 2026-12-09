@@ -757,22 +757,6 @@ def _web_share(payload, *, owner_request=None) -> tuple[int, dict]:
         return 500, _share_failure({})
 
 
-def _owner_sign_in_refusal(exc: BaseException) -> BaseException:
-    """Name the one owner-path refusal the operator can act on; others stay generic.
-
-    A running sandbox-login started by an older login runtime refuses as
-    owner_share_upgrade_required (owner_panel_gate) until the stack is reapplied.
-    """
-    from sandbox.hosting import panel_access
-    from sandbox.hosting.share import ShareRefusal
-    if isinstance(exc, ShareRefusal) and exc.code == "owner_share_upgrade_required":
-        return panel_access.SignInUnavailable(
-            "sign_in_upgrade_required",
-            "This stack's sign-in service does not match the server's login runtime; "
-            "reapply this stack from a current controller (or update the server if the stack is newer).")
-    return exc
-
-
 PANEL_RELEASE_MISSING = {
     'ok': False, 'code': 'sign_in_unavailable', 'reason': 'panel_release_missing',
     'message': ("This panel is running from a Sandbox release that is no longer installed. "
@@ -798,6 +782,7 @@ def _panel_release_missing() -> bool:
 def _web_sign_in(payload, *, owner_request=None) -> tuple[int, dict]:
     if _panel_release_missing():
         return 409, dict(PANEL_RELEASE_MISSING)
+    from sandbox.core._hosting import HostingRefusal
     from sandbox.hosting import panel_access
     from sandbox.hosting.share import append_audit, audit_record
 
@@ -808,43 +793,48 @@ def _web_sign_in(payload, *, owner_request=None) -> tuple[int, dict]:
         _, remote_name, stack, _ = _share_request({'action': 'create', **payload})
     except ValueError as exc:
         return 400, {'ok': False, 'code': 'panel_request_invalid', 'message': str(exc)}
-    def audit(outcome):
-        append_audit(audit_record('sign_in', remote=remote_name, target=stack,
-                                 entry=None, outcome=outcome, controller='panel', owner='panel'))
+    def audit(outcome, code=None):
+        append_audit(audit_record('sign_in', remote=remote_name, target=stack, entry=None,
+                                 outcome=outcome, code=code, controller='panel', owner='panel'))
+
+    def refused(outcome, code, message, detail=None):
+        # The journal gets the detail (no token or hash reaches it); the page gets the code.
+        print(f"sign-in {outcome}: {remote_name}/{stack}: {code}: {detail or message}",
+              file=sys.stderr, flush=True)
+        try:
+            audit(outcome, code)
+        except Exception:
+            pass
+        return 409, {'ok': False, 'code': code, 'message': message}
     try:
         # Record intent before the effect. Audit failure must not silently mint.
         audit('requested')
         if owner_request is not None:
-            from sandbox.hosting import owner_panel_gate, owner_panel_share
+            from sandbox.hosting import magic_login, owner_panel_gate
             if (type(owner_request) is not owner_panel_gate.PanelRequest
                     or owner_request._seal is not owner_panel_gate._SEAL
                     or (owner_request.action, owner_request.remote, owner_request.stack, owner_request.link_id)
                     != ("create", remote_name, stack, None)):
                 raise ValueError("owner request admission mismatch")
-            try:
-                result = owner_panel_share.wordpress_admin(owner_request)
-            except Exception as exc:
-                raise _owner_sign_in_refusal(exc) from None
+            # Admission above is the authority; sign-in itself reads only the
+            # stack record and its WordPress container (decision 0009).
+            result = magic_login.panel_sign_in(remote_name, stack)
         else:
             result = panel_access.sign_in(remote_name, stack)
         audit('succeeded')
         return 200, {'ok': True, **_pick(result, ('url', 'expires_at', 'one_time', 'user'))}
     except panel_access.SignInUnavailable as exc:
-        try:
-            audit('refused')
-        except Exception:
-            pass
-        return 409, {'ok': False, 'code': exc.code, 'message': exc.message}
-    except (Exception, SystemExit):
-        try:
-            audit('failed')
-        except Exception:
-            pass
+        return refused('refused', exc.code, exc.message)
+    except HostingRefusal as exc:
+        return refused('refused', exc.code, f'WordPress sign-in refused ({exc.code}).', detail=exc.detail)
+    except (Exception, SystemExit) as exc:
         if _panel_release_missing():
             # Pruned while this request ran.
+            refused('failed', 'panel_release_missing', PANEL_RELEASE_MISSING['message'])
             return 409, dict(PANEL_RELEASE_MISSING)
-        return 409, {'ok': False, 'code': 'sign_in_unavailable',
-                     'message': 'Sign-in unavailable. Check the recorded WordPress autologin declaration and remote.'}
+        return refused('failed', 'sign_in_failed',
+                       'Sign-in failed unexpectedly. The panel journal names the error.',
+                       detail=f"unexpected {type(exc).__name__}")
 
 
 def _hosting_view(*, bound_host: str | None = None) -> tuple[int, dict]:

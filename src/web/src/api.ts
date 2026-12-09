@@ -49,13 +49,18 @@ function signInUnavailable(): ShareRefused {
 }
 
 const signInGuidance: Record<string, string> = {
-  sign_in_manifest_unavailable: "Rendered manifest unavailable. Reapply the recorded stack before signing in.",
+  sign_in_stack_unknown: "This server records no such stack. Refresh the stack list.",
+  sign_in_manifest_unavailable: "The stack's rendered manifest cannot be read. Re-run its stack up.",
   sign_in_target_mismatch: "Rendered manifest identity changed. Restore or reapply the recorded stack before signing in.",
   sign_in_not_declared: "Declare WordPress autologin user, service, container_path and request_path, then reapply the stack.",
   sign_in_private_route: "WordPress is behind a private gate. Use the existing stack access link.",
   sign_in_remote_unavailable: "The recorded remote is unavailable. Restore its controller registration before signing in.",
-  sign_in_upgrade_required: "This stack's sign-in service predates the server's login runtime. Update the server and reapply this stack.",
+  sign_in_wordpress_not_running: "The stack's WordPress container is not running. Start or reapply the stack, then sign in again.",
+  sign_in_wordpress_failed: "WordPress refused the sign-in. The panel journal (journalctl --user -u sandbox-web) names the reason.",
+  sign_in_docker_unavailable: "The server could not reach Docker. Check the Docker service, then sign in again.",
+  sign_in_failed: "Sign-in failed unexpectedly. The panel journal (journalctl --user -u sandbox-web) names the error.",
 };
+const SIGN_IN_CODE = /^[a-z0-9_]{1,64}$/;
 
 // A runtime migrate can prune the release an old panel process still runs from;
 // the server then refuses with this exact code and reason (ui_dash.PANEL_RELEASE_MISSING).
@@ -71,10 +76,11 @@ function signInRefusal(value: unknown): ShareRefused {
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)
       || !("ok" in value) || value.ok !== false
-      || !("code" in value) || typeof value.code !== "string" || value.code.length > 64
-      || !Object.prototype.hasOwnProperty.call(signInGuidance, value.code)) return signInUnavailable();
-  // Server text and URLs are never reflected, even for a recognized code.
-  return { ok: false, code: value.code, message: signInGuidance[value.code]! };
+      || !("code" in value) || typeof value.code !== "string" || !SIGN_IN_CODE.test(value.code)) return signInUnavailable();
+  // Server text and URLs are never reflected; the code is, so a refusal can be told apart.
+  const guidance = Object.prototype.hasOwnProperty.call(signInGuidance, value.code)
+    ? signInGuidance[value.code]! : "WordPress sign-in failed.";
+  return { ok: false, code: value.code, message: `${guidance} (${value.code})` };
 }
 
 async function signInJSON(response: Response): Promise<unknown> {

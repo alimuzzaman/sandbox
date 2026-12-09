@@ -749,9 +749,13 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
             f"for claim in {lease_prefix}*.lease {lease_prefix}*.rollback.reserve; do "
             f'if [ "$claim" != {own_lease} ] && {{ [ -e "$claim" ] || [ -L "$claim" ]; }}; then '
             "echo source=kept:active_apply; exit 0; fi; done; "
+            # A container another job removes between the listing and the inspect
+            # fails the inspect; list again (three tries) before giving up.
+            "listed=0; for try in 1 2 3; do "
             "w=$(docker ps -a --format '{{.Label \"com.docker.compose.project.working_dir\"}}') || exit 3; "
             "ids=$(docker ps -aq) || exit 3; mounts=''; "
-            f'if [ -n "$ids" ]; then mounts=$(docker inspect --type container --format {mount_template} $ids) || exit 3; fi; '
+            f'if [ -n "$ids" ]; then mounts=$(docker inspect --type container --format {mount_template} $ids) '
+            '|| { sleep 1; continue; }; fi; listed=1; break; done; [ "$listed" = 1 ] || exit 3; '
             f"in_use=$(printf '%s\\n' \"$w\" | awk -v s={src} "
             "'$0 == s || index($0, s \"/\") == 1') || exit 3; "
             f"bound=$(printf '%s\\n' \"$mounts\" | awk -v s={src} "
@@ -1045,6 +1049,75 @@ def _bounded_lock(factory, label: str, deadline: float, *, after_effects: bool =
         yield
 
 
+def _teardown(entry: dict, record, found: dict, name: str, project: str, environment: str) -> None:
+    """Remove the target's route, certificates and stack (or native units) on the remote.
+
+    A ``DestroyError`` with ``remote_returned`` set means the teardown script
+    exited on its own, so nothing of this run is still going.
+    """
+    native = native_target(record, project, environment)
+    if native is not None:
+        # No Compose project: route, login unit, owned sites, runtime dir; never docker.
+        found["native_teardown"] = _native_teardown(entry, native, found)
+    else:
+        paths = _paths(remote.resolve_sandbox_home(entry), project, environment)
+        _remove_edge(entry, name, found["front_door"], bool(found["remote"]["route"]))
+        remove_source = not found["other_environments"] and not _other_lifetime_source_owner(
+            entry, project, name,
+        )
+        result = remote.ssh_run(
+            entry, _remote_teardown_command(name, paths, remove_source=remove_source), timeout=600,
+        )
+        output = (result.stdout or "").split()
+        if result.returncode != 0 or "removed" not in output:
+            detail = " | ".join((result.stderr or "").strip().splitlines()[-3:])[-400:]
+            error = DestroyError(f"remote teardown incomplete (exit {result.returncode}"
+                                 + (f": {detail}" if detail else "") + "); state kept",
+                                 "remote_teardown_incomplete")
+            # The script itself exited; 255 is SSH's own failure, after which it may still run.
+            error.remote_returned = result.returncode != 255
+            raise error
+        found["named_images"] = parse_named_images((result.stdout or "").splitlines())
+        found["deploy_source_cleanup"] = next(
+            (line.removeprefix("source=") for line in output if line in {
+                "source=removed", "source=absent", "source=kept:shared_or_unverified",
+                "source=kept:lock_unavailable", "source=kept:other_runtime", "source=kept:unsafe_path",
+                "source=kept:active_apply", "source=kept:container", "source=kept:mount",
+            }),
+            "unknown",
+        )
+
+
+def _finished_destroy(record) -> bool:
+    """A fence left by a destroy whose teardown script exited (``_mark_destroy_finished``)."""
+    operation = (record or {}).get("active_operation")
+    return isinstance(operation, dict) and operation.get("action") == "destroy" \
+        and isinstance(operation.get("finished_at"), int)
+
+
+def _mark_destroy_finished(repository, keys, fence: dict, code, lock_wait: float) -> None:
+    """Record on this run's fence that its teardown script exited; best effort.
+
+    Only a fence still equal to this run's is changed, so a later run's fence
+    is never touched. Apply and recovery keep refusing the target; a destroy
+    retry may proceed (``execute``).
+    """
+    try:
+        with repository.state_lock(timeout_seconds=min(lock_wait, 30)):
+            state = hosting.load_host_state()
+            changed = False
+            for owned_key in keys:
+                record = state.get("hosts", {}).get(owned_key)
+                if isinstance(record, dict) and record.get("active_operation") == fence:
+                    record["active_operation"] = {**fence, "finished_at": int(time.time()),
+                                                  "code": str(code or "host_destroy_failed")}
+                    changed = True
+            if changed:
+                repository._write(state)
+    except (TimeoutError, OSError, hosting.HostingError):
+        pass  # the fence stays as it was: a retry then needs --clear-fenced, as before
+
+
 def execute(entry: dict, remote_name: str, project: str, environment: str, *,
             clear_fenced: bool = False, client_factory=None,
             lock_wait: float = 600, after_removal=None) -> dict:
@@ -1126,9 +1199,11 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                     "coverage_release": "unknown" if remaining else "released", **cleanup_fields})
             return _after(after_removal, {"state": "absent", "target": key,
                                           "remote": _retained(found["remote"]), **cleanup_fields})
-        if found["fences"] and not clear_fenced:
+        blocking = [fence for fence in found["fences"]
+                    if not (fence == "active_operation" and _finished_destroy(record))]
+        if blocking and not clear_fenced:
             raise DestroyError(
-                "target is fenced by " + ", ".join(found["fences"]) +
+                "target is fenced by " + ", ".join(blocking) +
                 "; check no apply or recovery is still running, then pass --clear-fenced",
                 "target_fenced")
         name = found["compose_project"]
@@ -1145,32 +1220,15 @@ def execute(entry: dict, remote_name: str, project: str, environment: str, *,
                 fenced = state.setdefault("hosts", {}).setdefault(owned_key, {"compose_project": name})
                 fenced["active_operation"] = dict(fence)
             repository._write(state)
-        native = native_target(record, project, environment)
-        if native is not None:
-            # No Compose project: route, login unit, owned sites, runtime dir; never docker.
-            found["native_teardown"] = _native_teardown(entry, native, found)
-        else:
-            paths = _paths(remote.resolve_sandbox_home(entry), project, environment)
-            _remove_edge(entry, name, found["front_door"], bool(found["remote"]["route"]))
-            remove_source = not found["other_environments"] and not _other_lifetime_source_owner(
-                entry, project, name,
-            )
-            result = remote.ssh_run(
-                entry, _remote_teardown_command(name, paths, remove_source=remove_source), timeout=600,
-            )
-            output = (result.stdout or "").split()
-            if result.returncode != 0 or "removed" not in output:
-                raise DestroyError(f"remote teardown incomplete (exit {result.returncode}); state kept",
-                                   "remote_teardown_incomplete")
-            found["named_images"] = parse_named_images((result.stdout or "").splitlines())
-            found["deploy_source_cleanup"] = next(
-                (line.removeprefix("source=") for line in output if line in {
-                    "source=removed", "source=absent", "source=kept:shared_or_unverified",
-                    "source=kept:lock_unavailable", "source=kept:other_runtime", "source=kept:unsafe_path",
-                    "source=kept:active_apply", "source=kept:container", "source=kept:mount",
-                }),
-                "unknown",
-            )
+        try:
+            _teardown(entry, record, found, name, project, environment)
+        except DestroyError as exc:
+            if getattr(exc, "remote_returned", False):
+                # Nothing of this run is still going: a later destroy may retry
+                # over this fence (apply and recovery still refuse).
+                _mark_destroy_finished(repository, namesakes(remote_name, project, environment),
+                                       fence, exc.code, lock_wait)
+            raise
         client, client_error = None, None
         if found["_records"] or found["origin_certificate"]:
             try:

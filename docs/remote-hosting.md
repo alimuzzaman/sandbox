@@ -1714,7 +1714,11 @@ until you confirm nothing is running and pass `--clear-fenced`. Before its first
 step destroy records its own fence on the target and on every name sharing its
 Compose project, so a run that fails or is interrupted (the remote
 shell may still be working) keeps apply, recovery and a second destroy out; re-run
-with `--clear-fenced` once the earlier run has ended. `host retire-delivery` refuses
+with `--clear-fenced` once the earlier run has ended. When the teardown script itself
+exited with an error (not a timeout or an SSH failure), the fence records that the run
+ended, so a plain destroy or `stack down` retry proceeds; apply and recovery still
+refuse (decision 0008). The error names the last lines the script wrote to stderr.
+`host retire-delivery` refuses
 while a destroy owns the target. Certificate cleanup also
 reloads nginx, so a retry after an interrupted route removal cannot leave the old
 route loaded. Before the teardown, destroy waits for the target lock and then takes the

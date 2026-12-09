@@ -61,9 +61,19 @@ def _exact_catalog_snapshot(paths: dict[str, str]) -> dict:
 
 def _catalog_with_worker_enabled() -> dict:
     catalog = load_catalog()
-    return {"jobs": [replace(entry, enabled=entry.name == "lenzora-todo-task")
+    return {"jobs": [replace(entry, enabled=entry.name == "sandbox-spec-backlog")
                       for entry in catalog["jobs"]], "schema_version": catalog["schema_version"]}
 
+
+
+_LOCAL = {"hermes": {"public_access": {"fqdn": "hermes.example.test"}}}
+
+
+def setUpModule():
+    # The dashboard hostname comes from sandbox.local.yml; keep the developer's own out.
+    patcher = patch("sandbox.core._hermes._local_yaml", return_value=_LOCAL)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 class TestValidation(unittest.TestCase):
     @patch("sandbox.core._hermes.cron_output")
@@ -78,7 +88,7 @@ class TestValidation(unittest.TestCase):
                               "worktrees": "/home/u/worktrees"}
         state = hermes._new_state()
         read_state.return_value = state
-        snapshot.return_value = {"jobs": [{"id": "deadbeef1234", "name": "lenzora-todo-task", "enabled": True}]}
+        snapshot.return_value = {"jobs": [{"id": "deadbeef1234", "name": "sandbox-spec-backlog", "enabled": True}]}
         output.return_value = {"status": "available", "data": {"output": "REVIEW_REQUIRED — exact origin required"}}
         with patch.object(hermes, "load_catalog", return_value=_catalog_with_worker_enabled()):
             first = hermes.authorization_sync("test")
@@ -116,9 +126,9 @@ class TestValidation(unittest.TestCase):
         state = hermes._new_state()
         read_state.return_value = state
         with patch.object(hermes, "load_catalog", return_value=_catalog_with_worker_enabled()):
-            first = hermes.authorization_request("test", "lenzora-todo-task", "preview-overlay",
+            first = hermes.authorization_request("test", "sandbox-spec-backlog", "preview-overlay",
                                                  "https://replay.example.test", "first review", 60)
-            second = hermes.authorization_request("test", "lenzora-todo-task", "preview-overlay",
+            second = hermes.authorization_request("test", "sandbox-spec-backlog", "preview-overlay",
                                                   "https://replay.example.test", "second review", 60)
         self.assertEqual(first["status"], "pending")
         self.assertEqual(second["status"], "pending")
@@ -138,9 +148,9 @@ class TestValidation(unittest.TestCase):
         paths.return_value = {"repo_root": "/home/u/repos", "sandbox_home": "/home/u/sandbox",
                               "worktrees": "/home/u/worktrees"}
         state = hermes._new_state()
-        request = {"id": "a" * 16, "job_name": "lenzora-todo-task", "scope": "preview-overlay",
+        request = {"id": "a" * 16, "job_name": "sandbox-spec-backlog", "scope": "preview-overlay",
                    "replay_origin": "https://replay.example.test", "rationale": "bounded review",
-                   "fingerprint": hermes._authorization_fingerprint("lenzora-todo-task", "preview-overlay",
+                   "fingerprint": hermes._authorization_fingerprint("sandbox-spec-backlog", "preview-overlay",
                                                                       "https://replay.example.test", "bounded review"),
                    "status": "pending", "created_at": "2026-07-15T00:00:00+00:00",
                    "expires_at": "2099-07-15T00:00:00+00:00"}
@@ -149,7 +159,7 @@ class TestValidation(unittest.TestCase):
         state["authorizations"]["requests"][request["id"]] = request
         state["authorizations"]["requests"][prior["id"]] = prior
         read_state.return_value = state
-        snapshot.return_value = {"jobs": [{"id": "deadbeef1234", "name": "lenzora-todo-task", "enabled": True}]}
+        snapshot.return_value = {"jobs": [{"id": "deadbeef1234", "name": "sandbox-spec-backlog", "enabled": True}]}
         with patch.object(hermes, "load_catalog", return_value=_catalog_with_worker_enabled()):
             out = hermes.authorization_approve("test", request["id"], True)
         self.assertEqual(out["status"], "approved")
@@ -174,15 +184,15 @@ class TestValidation(unittest.TestCase):
         paths.return_value = {"repo_root": "/home/u/repos", "sandbox_home": "/home/u/sandbox",
                               "worktrees": "/home/u/worktrees"}
         state = hermes._new_state()
-        request = {"id": "a" * 16, "job_name": "lenzora-todo-task", "scope": "preview-overlay",
+        request = {"id": "a" * 16, "job_name": "sandbox-spec-backlog", "scope": "preview-overlay",
                    "replay_origin": "https://replay.example.test", "rationale": "bounded review",
-                   "fingerprint": hermes._authorization_fingerprint("lenzora-todo-task", "preview-overlay",
+                   "fingerprint": hermes._authorization_fingerprint("sandbox-spec-backlog", "preview-overlay",
                                                                       "https://replay.example.test", "bounded review"),
                    "status": "pending", "created_at": "2026-07-15T00:00:00+00:00",
                    "expires_at": "2099-07-15T00:00:00+00:00"}
         state["authorizations"]["requests"][request["id"]] = request
         read_state.return_value = state
-        snapshot.return_value = {"jobs": [{"id": "deadbeef1234", "name": "lenzora-todo-task", "enabled": True}]}
+        snapshot.return_value = {"jobs": [{"id": "deadbeef1234", "name": "sandbox-spec-backlog", "enabled": True}]}
         write_state.side_effect = hermes.HermesError("state changed", "state_conflict", True)
         with patch.object(hermes, "load_catalog", return_value=_catalog_with_worker_enabled()):
             with self.assertRaises(hermes.HermesError) as caught:
@@ -201,15 +211,15 @@ class TestValidation(unittest.TestCase):
         paths.return_value = {"repo_root": "/home/u/repos", "sandbox_home": "/home/u/sandbox",
                               "worktrees": "/home/u/worktrees"}
         state = hermes._new_state()
-        request = {"id": "a" * 16, "job_name": "lenzora-todo-task", "scope": "preview-overlay",
+        request = {"id": "a" * 16, "job_name": "sandbox-spec-backlog", "scope": "preview-overlay",
                    "replay_origin": "https://replay.example.test", "rationale": "bounded review",
-                   "fingerprint": hermes._authorization_fingerprint("lenzora-todo-task", "preview-overlay",
+                   "fingerprint": hermes._authorization_fingerprint("sandbox-spec-backlog", "preview-overlay",
                                                                       "https://replay.example.test", "bounded review"),
                    "status": "pending", "created_at": "2026-07-15T00:00:00+00:00",
                    "expires_at": "2099-07-15T00:00:00+00:00"}
         state["authorizations"]["requests"][request["id"]] = request
         read_state.return_value = state
-        snapshot.return_value = {"jobs": [{"id": "deadbeef1234", "name": "lenzora-todo-task", "enabled": True}]}
+        snapshot.return_value = {"jobs": [{"id": "deadbeef1234", "name": "sandbox-spec-backlog", "enabled": True}]}
         set_prompt.side_effect = hermes.HermesError("prompt update failed", "authorization_prompt_update_failed", True)
         with patch.object(hermes, "load_catalog", return_value=_catalog_with_worker_enabled()):
             with self.assertRaises(hermes.HermesError) as caught:
@@ -229,7 +239,7 @@ class TestValidation(unittest.TestCase):
     def test_authorization_approval_rejects_tampered_fingerprint_before_mutation(
             self, require_remote, paths, read_state, write_state, set_prompt):
         state = hermes._new_state()
-        request = {"id": "a" * 16, "job_name": "lenzora-todo-task", "scope": "preview-overlay",
+        request = {"id": "a" * 16, "job_name": "sandbox-spec-backlog", "scope": "preview-overlay",
                    "replay_origin": "https://replay.example.test", "rationale": "changed scope",
                    "fingerprint": "b" * 64, "status": "pending", "created_at": "2026-07-15T00:00:00+00:00",
                    "expires_at": "2099-07-15T00:00:00+00:00"}
@@ -307,11 +317,10 @@ class TestValidation(unittest.TestCase):
     def test_committed_cron_catalog_is_strict_and_fingerprinted(self):
         catalog = load_catalog()
         self.assertEqual([job.name for job in catalog["jobs"]], [
-            "codex-quota-requeue", "authorization-expiry", "lenzora-kanban-dispatch",
-            "sandbox-spec-backlog", "lenzora-todo-task",
+            "authorization-expiry", "sandbox-spec-backlog",
         ])
         self.assertEqual([job.name for job in catalog["jobs"] if job.enabled], [
-            "codex-quota-requeue", "authorization-expiry", "sandbox-spec-backlog",
+            "authorization-expiry", "sandbox-spec-backlog",
         ])
         self.assertEqual(len(catalog_fingerprint(catalog)), 64)
         worker = next(job for job in catalog["jobs"] if job.name == "sandbox-spec-backlog")
@@ -512,8 +521,8 @@ class TestSchedulerReliability(unittest.TestCase):
     def test_managed_cron_worktree_fast_forwards_only_when_clean(self, ssh):
         ssh.side_effect = [_completed(), _completed()]
         desired = {
-            "kind": "agent", "name": "lenzora-todo-task",
-            "workdir": "/home/u/worktrees/lenzora-todo-task",
+            "kind": "agent", "name": "sandbox-spec-backlog",
+            "workdir": "/home/u/worktrees/sandbox-spec-backlog",
         }
         out = hermes._prepare_catalog_workdir(
             {}, {"repo_root": "/home/u/repos"}, desired,
@@ -523,17 +532,17 @@ class TestSchedulerReliability(unittest.TestCase):
         self.assertIn("diff --quiet", command)
         self.assertIn("diff --cached --quiet", command)
         self.assertIn('merge --ff-only "$target"', command)
-        self.assertIn("worktree-lenzora-todo-task.lock", command)
+        self.assertIn("worktree-sandbox-spec-backlog.lock", command)
         self.assertIn(".hermes/cron/.tick.lock", command)
-        self.assertLess(command.index(".tick.lock"), command.index("worktree-lenzora-todo-task.lock"))
-        self.assertIn("/home/u/repos/lenzora", command)
+        self.assertLess(command.index(".tick.lock"), command.index("worktree-sandbox-spec-backlog.lock"))
+        self.assertIn("/home/u/repos/sandbox", command)
 
     @patch("sandbox.core._hermes._ssh")
     def test_managed_cron_worktree_refuses_dirty_or_divergent_state(self, ssh):
         ssh.side_effect = [_completed(), _completed(returncode=1)]
         desired = {
-            "kind": "agent", "name": "lenzora-todo-task",
-            "workdir": "/home/u/worktrees/lenzora-todo-task",
+            "kind": "agent", "name": "sandbox-spec-backlog",
+            "workdir": "/home/u/worktrees/sandbox-spec-backlog",
         }
         with self.assertRaises(hermes.HermesError) as caught:
             hermes._prepare_catalog_workdir({}, {"repo_root": "/home/u/repos"}, desired)
@@ -1073,7 +1082,7 @@ class TestSchedulerReliability(unittest.TestCase):
         self.assertIn("never create a .hermes", once)
 
     def test_public_dashboard_is_exact_and_caddy_stays_loopback(self):
-        fragment = hermes._public_caddy_fragment("hermes.asb.bd", False)
+        fragment = hermes._public_caddy_fragment("hermes.example.test", False)
         self.assertIn("http://:9120", fragment)
         self.assertIn("bind 127.0.0.1", fragment)
         self.assertIn("reverse_proxy 127.0.0.1:9119", fragment)
@@ -1082,11 +1091,28 @@ class TestSchedulerReliability(unittest.TestCase):
         self.assertIn("handle {\n        respond 404", fragment)
         self.assertNotIn("0.0.0.0", fragment)
         with self.assertRaises(hermes.HermesError):
-            hermes._public_plan({}, {}, {}, "other.asb.bd")
+            hermes._public_plan({}, {}, {}, "other.example.test")
+
+    def test_public_hostname_and_zone_come_from_local_config(self):
+        with patch("sandbox.core._hermes._public_config", return_value={}):
+            with self.assertRaises(hermes.HermesError) as caught:
+                hermes._public_plan({}, {}, {}, "hermes.example.test")
+            self.assertEqual(caught.exception.code, "public_exposure_unconfigured")
+        with patch("sandbox.core._hermes._public_config", return_value={"fqdn": "Hermes.Example.Test."}):
+            self.assertEqual(hermes._public_fqdn(), "hermes.example.test")
+            self.assertEqual(hermes._public_zone("hermes.example.test"), "example.test")
+        with patch("sandbox.core._hermes._public_config",
+                   return_value={"fqdn": "a.b.example.test", "zone": "example.test"}):
+            self.assertEqual(hermes._public_zone("a.b.example.test"), "example.test")
+        with patch("sandbox.core._hermes._public_config",
+                   return_value={"fqdn": "hermes.example.test", "zone": "other.test"}):
+            with self.assertRaises(hermes.HermesError) as caught:
+                hermes._public_zone("hermes.example.test")
+            self.assertEqual(caught.exception.code, "public_exposure_unconfigured")
 
     def test_public_plan_reports_missing_configuration_without_network_access(self):
         with patch("sandbox.core._hermes._public_config", return_value={}):
-            out = hermes._public_validate_cloudflare({}, "hermes.asb.bd")
+            out = hermes._public_validate_cloudflare({}, "hermes.example.test")
         self.assertFalse(out["configured"])
         self.assertIn("account_id", out["missing"])
         self.assertIn("dns_record_id", out["missing"])
@@ -1095,10 +1121,10 @@ class TestSchedulerReliability(unittest.TestCase):
     @patch("sandbox.core._hermes._dashboard_status")
     @patch("sandbox.core._hermes._public_config")
     def test_public_plan_is_attach_only_and_sanitized(self, config, status, listeners):
-        config.return_value = {}
+        config.return_value = {"fqdn": "hermes.example.test"}
         status.return_value = {"active": True}
         listeners.return_value = {"expected_loopback": True, "public_listener": False}
-        plan = hermes._public_plan({}, {}, {"public_exposure": {}}, "hermes.asb.bd")
+        plan = hermes._public_plan({}, {}, {"public_exposure": {}}, "hermes.example.test")
         self.assertTrue(plan["attach_only"])
         self.assertTrue(plan["ready"] is False)
         self.assertNotIn("eyj", json.dumps(plan).lower())
@@ -1113,10 +1139,10 @@ class TestPublicExposureLifecycle(unittest.TestCase):
         zone.token = "test-token"
         zone.zone.return_value = {"id": "zone-id", "account": {"id": "account-id"}}
         zone.tunnels.return_value = [{"id": "tunnel-id"}]
-        zone.access_applications.return_value = [{"id": "app-id", "type": "self_hosted", "domain": "hermes.asb.bd"}]
-        zone.records.return_value = [{"id": "dns-id", "name": "hermes.asb.bd", "proxied": True}]
+        zone.access_applications.return_value = [{"id": "app-id", "type": "self_hosted", "domain": "hermes.example.test"}]
+        zone.records.return_value = [{"id": "dns-id", "name": "hermes.example.test", "proxied": True}]
         tunnel_client.return_value.configuration.return_value = {"config": {"ingress": [
-            {"hostname": "hermes.asb.bd", "service": "http://127.0.0.1:9120"},
+            {"hostname": "hermes.example.test", "service": "http://127.0.0.1:9120"},
             {"service": "http_status:404"},
         ]}}
         access = access_client.return_value
@@ -1126,7 +1152,7 @@ class TestPublicExposureLifecycle(unittest.TestCase):
             "mfa_config": {"mfa_disabled": False},
         }
 
-        discovered = hermes._public_adopt_existing("hermes.asb.bd")
+        discovered = hermes._public_adopt_existing("hermes.example.test")
 
         self.assertEqual(discovered["tunnel_id"], "tunnel-id")
         self.assertEqual(discovered["access_application_id"], "app-id")
@@ -1134,13 +1160,15 @@ class TestPublicExposureLifecycle(unittest.TestCase):
         self.assertEqual(discovered["connector_token_secret"], "HERMES_CLOUDFLARE_TUNNEL_CONNECTOR_TOKEN")
 
     def test_public_adoption_persists_only_non_secret_references(self):
-        local = {"hermes": {"existing": "kept"}}
+        local = {"hermes": {"existing": "kept",
+                            "public_access": {"fqdn": "hermes.example.test", "zone": "example.test",
+                                              "tunnel_id": "old"}}}
         discovered = {
             "account_id": "account-id", "access_application_id": "app-id", "access_policy_id": "policy-id",
             "tunnel_id": "tunnel-id", "zone_id": "zone-id", "dns_record_id": "dns-id",
             "access_token_secret": "CLOUDFLARE_API_TOKEN", "tunnel_api_token_secret": "CLOUDFLARE_API_TOKEN",
             "zone_token_secret": "CLOUDFLARE_API_TOKEN", "connector_token_secret": "HERMES_CLOUDFLARE_TUNNEL_CONNECTOR_TOKEN",
-            "route": {"hostname": "hermes.asb.bd"}, "policy": {"decision": "allow"},
+            "route": {"hostname": "hermes.example.test"}, "policy": {"decision": "allow"},
         }
         with patch("sandbox.core._hermes._local_yaml", return_value=local), \
              patch("sandbox.core._hermes._write_local_yaml") as write:
@@ -1148,6 +1176,9 @@ class TestPublicExposureLifecycle(unittest.TestCase):
         saved = write.call_args.args[0]
         self.assertEqual(saved["hermes"]["existing"], "kept")
         self.assertNotIn("route", saved["hermes"]["public_access"])
+        self.assertEqual(saved["hermes"]["public_access"]["fqdn"], "hermes.example.test")
+        self.assertEqual(saved["hermes"]["public_access"]["zone"], "example.test")
+        self.assertEqual(saved["hermes"]["public_access"]["tunnel_id"], "tunnel-id")
         self.assertNotIn("policy", saved["hermes"]["public_access"])
         self.assertNotIn("test-token", json.dumps(saved))
 
@@ -1167,9 +1198,9 @@ class TestPublicExposureLifecycle(unittest.TestCase):
             ssh, caddy, connector, write_state):
         state = {"dashboard": {}, "public_exposure": {"basic_auth": {"enabled": False}}}
         read_state.return_value = state
-        public_plan.return_value = {"ready": True, "fqdn": "hermes.asb.bd"}
+        public_plan.return_value = {"ready": True, "fqdn": "hermes.example.test"}
         ssh.side_effect = [_completed(stdout=""), _completed()]
-        out = hermes.dashboard_action("test", "expose", fqdn="hermes.asb.bd", confirm=True)
+        out = hermes.dashboard_action("test", "expose", fqdn="hermes.example.test", confirm=True)
         self.assertTrue(out["ok"])
         self.assertEqual(out["status"], "public")
         self.assertNotIn("connector-secret", json.dumps(out))
@@ -1180,7 +1211,7 @@ class TestPublicExposureLifecycle(unittest.TestCase):
     @patch("sandbox.core._hermes._remote_state_write")
     @patch("sandbox.core._hermes._public_caddy_remove")
     @patch("sandbox.core._hermes._public_stop_connector")
-    @patch("sandbox.core._hermes._remote_state_read", return_value={"dashboard": {}, "public_exposure": {"fqdn": "hermes.asb.bd", "mode": "public"}})
+    @patch("sandbox.core._hermes._remote_state_read", return_value={"dashboard": {}, "public_exposure": {"fqdn": "hermes.example.test", "mode": "public"}})
     @patch("sandbox.core._hermes._dashboard_gate", return_value={"commit": "a" * 40})
     @patch("sandbox.core._hermes._paths", return_value={"state": "/tmp/hermes.json"})
     @patch("sandbox.core._hermes._require_remote", return_value={"ssh": "u@example.test"})
@@ -1807,7 +1838,7 @@ class TestRemoteCommands(unittest.TestCase):
             "profile": {"sandbox_home": "/home/ubuntu/sandbox"},
             "dashboard": {"installed": True, "unit": "hermes-dashboard.service", "port": 9119},
             "public_exposure": {
-                "mode": "public", "fqdn": "hermes.asb.bd",
+                "mode": "public", "fqdn": "hermes.example.test",
                 "basic_auth": {"enabled": True},
             },
         }
@@ -2014,15 +2045,15 @@ class TestRemoteCommands(unittest.TestCase):
             "launcher": "$HOME/.local/bin/hermes",
         }
         command = hermes._worktree_command(paths, "repo", "inspect", worktree=False, async_=True,
-                                           workdir="/home/alim/git/lenzora", yolo=True)
-        self.assertIn("test -d /home/alim/git/lenzora", command)
+                                           workdir="/home/u/git/demo", yolo=True)
+        self.assertIn("test -d /home/u/git/demo", command)
         self.assertIn("HERMES_YOLO_MODE=1", command)
         self.assertIn("--yolo --provider openrouter --model stealth/ox-alpha", command)
         self.assertNotIn("git worktree add", command)
 
     def test_run_workdir_requires_no_worktree(self):
         with self.assertRaises(hermes.HermesError) as caught:
-            hermes.run("test", "repo", "inspect", workdir="/home/alim/git/lenzora")
+            hermes.run("test", "repo", "inspect", workdir="/home/u/git/demo")
         self.assertEqual(caught.exception.code, "run_workdir_requires_no_worktree")
 
     @patch("sandbox.core._hermes._ssh", return_value=_completed())

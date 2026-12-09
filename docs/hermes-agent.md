@@ -127,7 +127,7 @@ argument or command output. This sets the root Hermes provider to `openrouter`
 and its default model to `stealth/ox-alpha`:
 
 ```bash
-./sb secrets run --source personal --key LENZORA_DEVELOPMENT_OPENROUTER \
+./sb secrets run --source personal --key OPENROUTER_API_KEY \
   --destination OPENROUTER_API_KEY --timeout-seconds 120 --project-dir . -- \
   ./sb hermes provider openrouter --remote scaleway-sandbox --json
 ```
@@ -220,26 +220,15 @@ A partial failure reports removed and created IDs and retains the protected
 backup so the same command can be rerun.
 
 The current committed catalog is a declaration, not proof of a live inventory:
-it enables codex-quota-requeue, authorization-expiry, and sandbox-spec-backlog,
-while lenzora-kanban-dispatch and lenzora-todo-task are disabled. The previously
-documented one-active-Lenzora policy conflicts with that declaration and remains
-an explicit operational policy choice; do not enable a job or infer a reconciled
-remote state from this documentation. The protected Lenzora live-acceptance task
-remains open.
+it enables authorization-expiry and sandbox-spec-backlog. Do not infer a
+reconciled remote state from this documentation. Any change to the enabled set
+must be reviewed against its source of work and reconciled only with the required
+explicit confirmation. Spark remains orchestration only; Luna remains read-only.
 
-When the Lenzora TODO worker is explicitly enabled by a future approved policy,
-it reads only repository-root `TODO.md`, advances at most one actionable `- [ ]` task per run
-in a clean isolated Lenzora worktree, and reports `NO_TODO_WORK` when the file
-is absent or complete. It can bypass an item only when the item explicitly says
-that an unmet prerequisite blocks it; if every item is blocked, it reports
-`REVIEW_REQUIRED` without a mutation. Any future change to the enabled set must
-be separately reviewed against its source of work and reconciled only with the
-required explicit confirmation. Spark remains orchestration only; Luna remains
-read-only.
-
-Spec Kit is retired, so reconciliation no longer bootstraps Spec Kit templates
-or scripts into the Lenzora worktree. Significant design changes are recorded as
-decision records instead; see [`docs/decisions/README.md`](decisions/README.md).
+Product-specific jobs do not live in this catalog. The former Lenzora jobs
+(`lenzora-kanban-dispatch`, `lenzora-todo-task`, `codex-quota-requeue`) and the
+`lenzora-preview-overlay` authorization template were removed; a host that still
+runs one keeps it until a confirmed reconciliation removes it.
 
 ## Authorization requests
 
@@ -502,7 +491,7 @@ CLI Hermes. `status`, `logs`, `stop`, and `restart` are bounded systemd-user
 operations. Public exposure is read-only by default and requires a normalized
 FQDN, current V2 evidence, feature 015 managed-hosting support, OAuth/TLS
 preflight, and explicit confirmation. Until those preconditions exist,
-## Public dashboard route (`hermes.asb.bd`)
+## Public dashboard route
 
 Public dashboard access is optional and uses this boundary:
 
@@ -518,6 +507,8 @@ non-secret references in the local `sandbox.local.yml`:
 ```yaml
 hermes:
   public_access:
+    fqdn: hermes.example.com        # the one hostname Sandbox may publish
+    zone: example.com               # optional; defaults to the parent of fqdn
     account_id: "..."
     access_application_id: "..."
     access_policy_id: "..."
@@ -531,8 +522,10 @@ hermes:
 ```
 
 Secret values belong in the approved personal secret file, never this configuration,
-a command argument, Git, state, or output. The Access policy must match only
-`hermes.asb.bd`, contain an explicit narrow Allow rule, and require MFA. Tunnel ingress
+a command argument, Git, state, or output. Without `fqdn`, every public-route
+command refuses with `public_exposure_unconfigured`, and `--fqdn` must equal it.
+`adopt` keeps `fqdn` and `zone` when it rewrites the other references. The Access
+policy must match only that hostname, contain an explicit narrow Allow rule, and require MFA. Tunnel ingress
 must route only that hostname to `http://127.0.0.1:9120` and end with
 `http_status:404`.
 
@@ -541,7 +534,7 @@ Review first:
 ```bash
 ./sb hermes dashboard exposure-status --remote scaleway-sandbox --json
 ./sb hermes dashboard expose --remote scaleway-sandbox \
-  --fqdn hermes.asb.bd --plan --json
+  --fqdn hermes.example.com --plan --json
 ```
 
 When the exact Cloudflare Access app, narrow MFA policy, tunnel ingress, and
@@ -550,9 +543,9 @@ Cloudflare resources. Adoption refuses missing or ambiguous matches:
 
 ```bash
 ./sb hermes dashboard adopt --remote scaleway-sandbox \
-  --fqdn hermes.asb.bd --plan --json
+  --fqdn hermes.example.com --plan --json
 ./sb hermes dashboard adopt --remote scaleway-sandbox \
-  --fqdn hermes.asb.bd --confirm --json
+  --fqdn hermes.example.com --confirm --json
 ```
 
 Only after reviewing current V2 evidence, the policy, tunnel target, secret references,
@@ -560,7 +553,7 @@ and rollback plan, and receiving explicit authorization for the remote change:
 
 ```bash
 ./sb hermes dashboard expose --remote scaleway-sandbox \
-  --fqdn hermes.asb.bd --confirm --json
+  --fqdn hermes.example.com --confirm --json
 ```
 
 This command creates only the local loopback Caddy fragment and user `cloudflared`

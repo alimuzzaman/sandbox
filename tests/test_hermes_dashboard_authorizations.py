@@ -32,9 +32,9 @@ class TestDashboardAuthorizationCore(unittest.TestCase):
     def test_request_is_scoped_audited_and_persisted_atomically(self):
         state = core.new_state()
         catalog = {"job": {"name": "job", "kind": "agent", "enabled": True, "prompt": "safe"}}
-        item = core.create_request(state, catalog, "job", "preview-overlay", "https://Lenzora.dev/",
+        item = core.create_request(state, catalog, "job", "preview-overlay", "https://Preview.example.test/",
                                    "dev-only test", 60, "operator")
-        self.assertEqual(item["replay_origin"], "https://lenzora.dev")
+        self.assertEqual(item["replay_origin"], "https://preview.example.test")
         self.assertEqual(state["authorizations"]["audit"][-1]["actor"], "operator")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
@@ -45,32 +45,32 @@ class TestDashboardAuthorizationCore(unittest.TestCase):
         state = core.new_state()
         catalog = {"job": {"name": "job", "kind": "agent", "enabled": True, "prompt": "safe"}}
         with self.assertRaises(core.AuthorizationError):
-            core.create_request(state, catalog, "job", "preview-overlay", "https://lenzora.dev/path", "safe", 60, "op")
+            core.create_request(state, catalog, "job", "preview-overlay", "https://preview.example.test/path", "safe", 60, "op")
         with self.assertRaises(core.AuthorizationError):
-            core.create_request(state, catalog, "job", "preview-overlay", "https://lenzora.dev", "token=not-safe", 60, "op")
+            core.create_request(state, catalog, "job", "preview-overlay", "https://preview.example.test", "token=not-safe", 60, "op")
         with self.assertRaises(core.AuthorizationError):
-            core.create_request(state, catalog, "other", "preview-overlay", "https://lenzora.dev", "safe", 60, "op")
+            core.create_request(state, catalog, "other", "preview-overlay", "https://preview.example.test", "safe", 60, "op")
         with self.assertRaises(core.AuthorizationError):
-            core.valid_origin("https://lenzora.dev\r\nX-Injected: value")
+            core.valid_origin("https://preview.example.test\r\nX-Injected: value")
         with self.assertRaises(core.AuthorizationError):
             core.valid_reason("review\tforbidden")
 
     def test_equivalent_pending_request_is_reused(self):
         state = core.new_state()
         catalog = {"job": {"name": "job", "kind": "agent", "enabled": True, "prompt": "safe"}}
-        first, created = core.ensure_request(state, catalog, "job", "preview-overlay", "https://lenzora.dev", "safe", 60, "cron:job")
-        second, repeated = core.ensure_request(state, catalog, "job", "preview-overlay", "https://lenzora.dev", "safe", 60, "cron:job")
+        first, created = core.ensure_request(state, catalog, "job", "preview-overlay", "https://preview.example.test", "safe", 60, "cron:job")
+        second, repeated = core.ensure_request(state, catalog, "job", "preview-overlay", "https://preview.example.test", "safe", 60, "cron:job")
         self.assertTrue(created)
         self.assertFalse(repeated)
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(len(state["authorizations"]["requests"]), 1)
         with self.assertRaises(core.AuthorizationError):
-            core.ensure_request(state, {}, "job", "preview-overlay", "https://lenzora.dev", "safe", 60, "cron:job")
+            core.ensure_request(state, {}, "job", "preview-overlay", "https://preview.example.test", "safe", 60, "cron:job")
 
     def test_approval_prompt_carries_the_reviewed_expiry(self):
         state = core.new_state()
         job = {"name": "job", "kind": "agent", "enabled": True, "prompt": "safe base prompt"}
-        item = core.create_request(state, {"job": job}, "job", "preview-overlay", "https://lenzora.dev",
+        item = core.create_request(state, {"job": job}, "job", "preview-overlay", "https://preview.example.test",
                                    "safe", 60, "operator")
         prompt = core.approval_prompt(job, item)
         self.assertIn(item["expires_at"], prompt)
@@ -155,9 +155,9 @@ class TestDashboardAuthorizationCore(unittest.TestCase):
             current_job = {"name": "current-job", "kind": "agent", "enabled": True, "prompt": "current base prompt"}
             catalog.write_text(json.dumps({"jobs": [expired_job, current_job]}))
             value = core.new_state()
-            expired = core.create_request(value, {"expired-job": expired_job}, "expired-job", "preview-overlay", "https://lenzora.dev",
+            expired = core.create_request(value, {"expired-job": expired_job}, "expired-job", "preview-overlay", "https://preview.example.test",
                                           "expired", 60, "operator")
-            current = core.create_request(value, {"current-job": current_job}, "current-job", "preview-overlay", "https://lenzora.dev",
+            current = core.create_request(value, {"current-job": current_job}, "current-job", "preview-overlay", "https://preview.example.test",
                                           "current", 60, "operator")
             expired.update({"status": "approved", "expires_at": "2000-01-01T00:00:00+00:00"})
             current.update({"status": "approved", "expires_at": "2999-01-01T00:00:00+00:00"})
@@ -191,7 +191,7 @@ class TestDashboardAuthorizationCore(unittest.TestCase):
             root = Path(directory)
             state, catalog, templates, config = root / "state.json", root / "catalog.json", root / "templates.json", root / "config.json"
             catalog.write_text(json.dumps({"jobs": [{"name": "job", "kind": "agent", "enabled": True, "prompt": "safe"}]}))
-            templates.write_text(json.dumps({"templates": [{"id": "fixed", "job_name": "job", "scope": "preview-overlay", "replay_origin": "https://lenzora.dev", "rationale": "safe", "expires_in_minutes": 60}]}))
+            templates.write_text(json.dumps({"templates": [{"id": "fixed", "job_name": "job", "scope": "preview-overlay", "replay_origin": "https://preview.example.test", "rationale": "safe", "expires_in_minutes": 60}]}))
             config.write_text(json.dumps({"state_path": str(state), "catalog_path": str(catalog)}))
             environment = synthetic_environment({
                 "SANDBOX_AUTHORIZATION_CONFIG": str(config),
@@ -217,7 +217,7 @@ class TestDashboardAuthorizationCore(unittest.TestCase):
             job = {"name": "disabled-job", "kind": "agent", "enabled": True, "prompt": "safe"}
             value = core.new_state()
             item = core.create_request(value, {"disabled-job": job}, "disabled-job", "preview-overlay",
-                                       "https://lenzora.dev", "safe", 60, "operator")
+                                       "https://preview.example.test", "safe", 60, "operator")
             item["status"] = "approved"
             core.write_state(state, value)
             catalog.write_text(json.dumps({"jobs": []}))

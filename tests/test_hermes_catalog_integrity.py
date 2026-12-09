@@ -63,9 +63,9 @@ class TestHermesCatalogIntegrity(unittest.TestCase):
 
     def _catalog_with_worker_enabled(self):
         catalog = deepcopy(self.catalog)
-        worker = next(entry for entry in catalog["jobs"] if entry.name == "lenzora-todo-task")
+        worker = next(entry for entry in catalog["jobs"] if entry.name == "sandbox-spec-backlog")
         return {"schema_version": catalog["schema_version"], "jobs": [
-            replace(entry, enabled=entry.name == "lenzora-todo-task")
+            replace(entry, enabled=entry.name == "sandbox-spec-backlog")
             for entry in catalog["jobs"]
         ]}
 
@@ -79,7 +79,7 @@ class TestHermesCatalogIntegrity(unittest.TestCase):
         self.assertConverged(observed)
         plan = reconciliation_plan(self.catalog, observed, paths=PATHS)
         self.assertEqual(plan["retain"], [
-            "codex-quota-requeue", "authorization-expiry", "sandbox-spec-backlog",
+            "authorization-expiry", "sandbox-spec-backlog",
         ])
 
     def test_delivery_drift_requires_reconciliation(self):
@@ -107,23 +107,17 @@ class TestHermesCatalogIntegrity(unittest.TestCase):
         self.assertTrue(plan["changes"])
         self.assertEqual(plan["retain"], [])
 
-    def test_lenzora_worker_uses_only_the_fixed_authorization_template(self):
-        worker = next(entry for entry in self.catalog["jobs"] if entry.name == "lenzora-todo-task")
-        self.assertIn("request.py --template lenzora-preview-overlay", worker.prompt)
-        self.assertIn("cannot approve it, alter scope/origin, or access lenzora.app", worker.prompt)
-        self.assertIn("existing unexpired SANDBOX AUTHORIZATION", worker.prompt)
-
     def test_incomplete_safe_observation_is_explicitly_blocked(self):
         catalog = self._catalog_with_worker_enabled()
         observed = self._observed_catalog(catalog)
-        worker = next(job for job in observed if job["name"] == "lenzora-todo-task")
+        worker = next(job for job in observed if job["name"] == "sandbox-spec-backlog")
         del worker["prompt_sha256"]
 
         plan = reconciliation_plan(catalog, observed, paths=PATHS)
 
         self.assertTrue(plan["changes"])
         self.assertEqual(plan["blocked_by"], [{
-            "name": "lenzora-todo-task",
+            "name": "sandbox-spec-backlog",
             "reason": "controlled-state fingerprint unavailable",
         }])
         self.assertNotIn("prompt", str(plan).lower())

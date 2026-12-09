@@ -24,7 +24,7 @@ from sandbox.hosting.lifetime import reaper
 from sandbox.hosting.native.login_unit import LoginUnitController
 from sandbox.runtimes.rexenv.client import RexError, RunResult
 from tests.test_native_hosting import (
-    GATE, INCARNATION, SITE_ID, FakeRex, SystemdHost, no_processes, record, site, upstream,
+    GATE, INCARNATION, SITE_ID, FakeRex, SystemdHost, no_processes, record, rexenv_php, site, upstream,
 )
 from tests.test_target_lifetime import NOW, _write_record, stack_record
 
@@ -482,6 +482,15 @@ class AutologinWiring(unittest.TestCase):
         self.assertIn(target, install)
         self.assertIn("hash_file('sha256',$t)", install)
         self.assertIn("sandbox_host_autologin_register(", rex.runs[1][1][4])
+
+    def test_native_install_runs_rexenv_php(self):
+        # register loads wp-load.php, which needs the mysqli the host php may lack.
+        rex = FakeRex()
+        with rexenv_php("8.3") as php_dir, no_processes():
+            autologin.native_install(
+                site(wp_dir=WP_DIR), rex_client=rex, key="job-1",
+                registration={"token_hash": "f" * 64, "user": "admin", "issued_at": 1, "expires_at": 600})
+        self.assertEqual(rex.run_paths, [(php_dir,), (php_dir,)])
 
     def test_native_install_refuses_foreign_services_and_escaping_paths(self):
         rex = FakeRex()

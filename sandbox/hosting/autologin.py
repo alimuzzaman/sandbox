@@ -528,11 +528,13 @@ def native_install(service, *, rex_client, key: str, registration: dict | None =
         steps.append(("register", register_script(
             target, registration["token_hash"], registration["user"],
             registration["issued_at"], registration["expires_at"])))
+    from sandbox.hosting.native.services import site_php_paths
+    paths = site_php_paths(service)
     done = []
     for step, program in steps:
         result = rex_client.run(f"{key}-autologin-{step}",
                                 ["php", "-d", f"memory_limit={NATIVE_MEMORY_LIMIT}", "-r", program],
-                                cwd=service.wp_dir, timeout=timeout)
+                                cwd=service.wp_dir, timeout=timeout, paths=paths)
         if result.returncode != 0:
             raise AutologinError(f"autologin_{step}_failed",
                                  f"{service.native_name}: {step} exited {result.returncode}")

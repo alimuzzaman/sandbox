@@ -192,7 +192,18 @@ def exec_native_service(record: NativeTargetRecord, service_name: str, argv: Seq
         raise NativeHostingError("native_exec_invalid", "a job or request key is required")
     if rex_client is None:
         raise NativeHostingError("native_exec_invalid", "a RexEnv client is required")
-    return rex_client.run(key, list(argv), cwd=service.wp_dir, timeout=timeout)
+    return rex_client.run(key, list(argv), cwd=service.wp_dir, timeout=timeout,
+                          paths=site_php_paths(service))
+
+
+def site_php_paths(service) -> tuple[str, ...]:
+    """RexEnv's PHP build for the site, first on the run unit's PATH.
+
+    The host's ``php`` may lack mysqli, and ``wp`` is a phar run by whichever
+    ``php`` PATH finds first.
+    """
+    from sandbox.runtimes.rexenv.client import php_paths
+    return php_paths(service.php_version)
 
 
 def _failure(result: dict, code: str, message: str) -> dict:

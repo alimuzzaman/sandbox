@@ -1278,11 +1278,13 @@ def _cmd_instance(cfg, args) -> None:
         compose("down", "-v", instance=name, check=True)
 
     # 2. Remove WP install dir + snapshots (+ MCP pinned-PHP shims, if any)
+    leftover = []
     for path in (wp_dir(name), snapshots_dir(name),
                  RUNTIME_DIR / "herd-shims" / name):
         if path.exists():
             info(f"removing {path}")
-            shutil.rmtree(path, ignore_errors=True)
+            if not _remove_instance_tree(path):
+                leftover.append(str(path))
 
     # 3. Remove state files
     for path in (focus_file(name), active_project_file(name)):
@@ -1319,7 +1321,39 @@ def _cmd_instance(cfg, args) -> None:
     # hot-reload only when the shared proxy is already running.
     _refresh_caddy_routes_after_instance_delete()
 
+    if leftover:
+        die(f"instance '{name}' is deleted, but Sandbox could not remove "
+            f"{', '.join(leftover)}. Remove it as its owner, for example "
+            f"`sudo rm -rf -- {leftover[0]}`.")
     ok(f"Instance '{name}' deleted.")
+
+def _remove_instance_tree(path: Path) -> bool:
+    """Remove an instance's own directory; True when it is gone.
+
+    On Linux the WordPress image writes the docroot as www-data, so the
+    Sandbox user cannot unlink it. A plain directory is then removed with
+    non-interactive sudo, as ``_ensure_muplugins_dir`` repairs ownership; a
+    host that needs a password for sudo gets False, never a prompt.
+    """
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        pass
+    if not os.path.lexists(path):
+        return True
+    if (sys.platform.startswith("linux") and shutil.which("sudo")
+            and not path.is_symlink() and path.is_dir()
+            and os.path.realpath(path) == str(path)):
+        try:
+            # timeout inside sudo: killing sudo would leave a root rm running.
+            subprocess.run(["sudo", "-n", "timeout", "-k", "1", "120",
+                            "rm", "-rf", "--", str(path)],
+                           capture_output=True, text=True, timeout=130,
+                           check=False, start_new_session=True)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return not os.path.lexists(path)
+
 
 def cmd_instances(cfg, args) -> None:
     """List defined instances + their status and ports. --project-dir filters

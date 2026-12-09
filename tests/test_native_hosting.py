@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -127,6 +129,7 @@ class FakeRex:
         self.sites = dict(sites if sites is not None else {"sb-hub-dev.rex": {"id": SITE_ID, "status": "running"}})
         self.calls = []
         self.runs = []
+        self.run_paths = []
 
     def rex(self, *argv, timeout=120):
         self.calls.append(argv)
@@ -149,7 +152,20 @@ class FakeRex:
 
     def run(self, key, argv, *, cwd, timeout, env=None, paths=()):
         self.runs.append((key, list(argv), cwd, timeout))
+        self.run_paths.append(tuple(paths))
         return RunResult(0, "ok\n", "", "sandbox-rexenv-run-test")
+
+
+@contextlib.contextmanager
+def rexenv_php(version):
+    """An installed RexEnv whose home holds one PHP ``version`` build; yields its dir."""
+    from sandbox.runtimes.rexenv import client
+    with tempfile.TemporaryDirectory() as home:
+        php_dir = os.path.join(home, client.PHP_BIN_SUBDIR, f"php-{version}.9")
+        os.makedirs(php_dir)
+        Path(php_dir, "php").write_text("")
+        with mock.patch.object(client, "_installed_config", return_value={"home": home}):
+            yield php_dir
 
 
 def no_processes():
@@ -505,6 +521,13 @@ class ServiceTests(unittest.TestCase):
                                              timeout=timeout)
             self.assertEqual(caught.exception.code, "native_exec_invalid")
         self.assertEqual(len(self.rex.runs), 1)
+
+    def test_exec_puts_rexenv_php_first_on_path(self):
+        # The host php may lack mysqli; wp is a phar run by the first php on PATH.
+        with rexenv_php("8.3") as php_dir, no_processes():
+            services.exec_native_service(record(), "wordpress", ["wp", "option", "get", "home"],
+                                         rex_client=self.rex, key="job-1")
+        self.assertEqual(self.rex.run_paths, [(php_dir,)])
 
     def test_destroy_removes_owned_parts_and_preserves_upstream(self):
         removed_routes, removed_dirs = [], []

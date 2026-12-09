@@ -219,7 +219,8 @@ class ArchiveTests(unittest.TestCase):
 
 
 def target():
-    capability = Capability(1, DRIVER, 'web', 'wordpress', 'db', 'database', ('web', 'wp-init'))
+    capability = Capability(1, DRIVER, 'web', 'wordpress', 'db', 'database', ('web', 'wp-init'),
+                            ('/usr/local/bin/site-guard', 'status'))
     return HostedSiteTarget('project', 'dev', 'demo', 'a' * 8, 'i-' + 'a' * 32,
                             capability, 'sha256:' + 'b' * 64, 'c' * 24,
                             ('db', 'web', 'wp-init'), ('wp-init',), 8080, ('demo.example.test',),

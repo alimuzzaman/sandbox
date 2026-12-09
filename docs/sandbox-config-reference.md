@@ -68,12 +68,12 @@ hosting:
   starts with an absolute program path and has at most 16 plain arguments.
   Sandbox runs it in the site's WordPress service.
 
-An unset key, or no `sandbox.local.yml` at all, gives the built-in fallback:
-`[/srv/miu-data, /etc/xs-rexenv]` and
-`[/usr/local/bin/miu-site, guard-status, --json]`. A `sandbox.local.yml` that
-cannot be read or parsed, or a key that is set but invalid, refuses every
-native target or new site baseline on that machine; an operator's value is
-never silently replaced by the fallback.
+There is no built-in value. An unset `forbidden_roots` forbids no directory.
+An unset `guard_check` allows no readiness command, so every manifest with a
+`site_baseline` is refused (`site_baseline_invalid`) on that machine until the
+key is set. A `sandbox.local.yml` that cannot be read or parsed, or a key that
+is set but invalid, refuses every native target or new site baseline on that
+machine.
 
 Where each one is read:
 

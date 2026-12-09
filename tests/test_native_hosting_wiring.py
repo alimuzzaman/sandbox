@@ -123,9 +123,11 @@ class Detection(unittest.TestCase):
         command = destroy.native_wp_dir_command(WP_DIR)
         self.assertIn("readlink -f", command)
         self.assertIn("wp_dir=unsafe; exit 3", command)
-        for bad in ("/srv/miu-data/x/y", "/a/../b/c", "relative/path/x", "/a/b"):
-            with self.assertRaises(Exception):
-                destroy.native_wp_dir_command(bad)
+        from sandbox.config import host_guards
+        with mock.patch.object(host_guards, "_host_config", return_value={"hosting": {"native": {"forbidden_roots": ["/srv/tenant-data", "/etc/tenant-env"]}}}):
+            for bad in ("/srv/tenant-data/x/y", "/a/../b/c", "relative/path/x", "/a/b"):
+                with self.subTest(bad=bad), self.assertRaises(Exception):
+                    destroy.native_wp_dir_command(bad)
 
 
 class DestroyWiring(unittest.TestCase):

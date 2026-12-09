@@ -12,10 +12,9 @@ from . import BaselineError
 from sandbox.hosting.names import TARGET_PART_RE
 
 DRIVER = "wordpress-mariadb-cold-v1"
-# Default readiness command. Apply compares a manifest's guard_check with the
-# host's ``hosting.site_baseline.guard_check`` (sandbox/config/host_guards.py);
+# A capability names its readiness command (guard_check). Apply compares it with
+# the host's ``hosting.site_baseline.guard_check`` (sandbox/config/host_guards.py);
 # stored targets keep the command they were created with.
-GUARD_CHECK = ("/usr/local/bin/miu-site", "guard-status", "--json")
 _GUARD_ARG = re.compile(r"[A-Za-z0-9._/=:,@+-]{1,256}\Z")
 BASELINE_SCOPE = ("database", "wp-content", "wp-config.php")
 MAX_GENERATION = 9007199254740991
@@ -101,7 +100,7 @@ class Capability:
     database_service: str
     database_volume: str
     writers: tuple[str, ...]
-    guard_check: tuple[str, ...] = GUARD_CHECK
+    guard_check: tuple[str, ...]
 
     def __post_init__(self) -> None:
         if type(self.writers) is not tuple or type(self.guard_check) is not tuple:

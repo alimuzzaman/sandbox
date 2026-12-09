@@ -8,14 +8,14 @@ from unittest import mock
 
 from sandbox.config import host_guards
 from sandbox.config.host_guards import (
-    DEFAULT_FORBIDDEN_ROOTS, DEFAULT_GUARD_CHECK, HostGuardConfigError,
-    machine_forbidden_roots, machine_guard_check,
+    HostGuardConfigError, machine_forbidden_roots, machine_guard_check,
 )
 from sandbox.hosting.baselines import BaselineError
 from sandbox.hosting.baselines.models import DRIVER, Capability
 from sandbox.hosting.native.models import NativeHostingError, validate_wp_dir
 
 WP_DIR = "/home/sb/sandbox/runtime/hosts/demo/dev/wp"
+GUARD = ("/usr/local/bin/tenant-site", "guard-status", "--json")
 
 
 def host(config):
@@ -29,14 +29,14 @@ def capability_doc(guard_check):
 
 
 class ProviderTests(unittest.TestCase):
-    def test_unset_gives_fallback(self):
+    def test_unset_forbids_no_root_and_allows_no_guard(self):
         for config in (None, {}, {"hosting": {}}, {"hosting": {"native": {}, "site_baseline": {}}},
                        {"hosting": {"native": {"forbidden_roots": None}}}):
             with self.subTest(config=config):
-                self.assertEqual(machine_forbidden_roots(config), DEFAULT_FORBIDDEN_ROOTS)
-                self.assertEqual(machine_guard_check(config), DEFAULT_GUARD_CHECK)
+                self.assertEqual(machine_forbidden_roots(config), ())
+                self.assertIsNone(machine_guard_check(config))
 
-    def test_set_values_replace_fallback(self):
+    def test_set_values_are_used(self):
         config = {"hosting": {"native": {"forbidden_roots": ["/srv/tenant-a", "/etc/tenant-a"]},
                               "site_baseline": {"guard_check": ["/usr/local/bin/site-guard", "status"]}}}
         self.assertEqual(machine_forbidden_roots(config), ("/srv/tenant-a", "/etc/tenant-a"))
@@ -56,11 +56,11 @@ class ProviderTests(unittest.TestCase):
             with self.subTest(config=config), self.assertRaises(HostGuardConfigError):
                 machine_forbidden_roots(config)
 
-    def test_missing_local_file_gives_fallback(self):
+    def test_missing_local_file_sets_nothing(self):
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch("sandbox.core._paths.CONFIG_LOCAL", Path(directory) / "sandbox.local.yml"):
-            self.assertEqual(host_guards.host_forbidden_roots(), DEFAULT_FORBIDDEN_ROOTS)
-            self.assertEqual(host_guards.host_guard_check(), DEFAULT_GUARD_CHECK)
+            self.assertEqual(host_guards.host_forbidden_roots(), ())
+            self.assertIsNone(host_guards.host_guard_check())
 
     def test_local_file_is_read_and_a_corrupt_one_refuses(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -79,18 +79,19 @@ class ProviderTests(unittest.TestCase):
 
 
 class NativeWpDirTests(unittest.TestCase):
-    def test_fallback_roots_still_refused(self):
+    def test_unset_roots_refuse_nothing(self):
         with host(None):
-            for path in ("/srv/miu-data/sites/x", "/etc/xs-rexenv/disposable/x"):
+            for path in (WP_DIR, "/srv/tenant-data/sites/x"):
+                with self.subTest(path=path):
+                    self.assertEqual(validate_wp_dir(path), path)
+
+    def test_configured_roots_are_refused(self):
+        with host({"hosting": {"native": {"forbidden_roots": ["/srv/tenant-data", "/etc/tenant-env"]}}}):
+            for path in ("/srv/tenant-data/sites/x", "/etc/tenant-env/disposable/x", "/srv/tenant-data"):
                 with self.subTest(path=path), self.assertRaises(NativeHostingError):
                     validate_wp_dir(path)
             self.assertEqual(validate_wp_dir(WP_DIR), WP_DIR)
-
-    def test_configured_roots_replace_fallback(self):
-        with host({"hosting": {"native": {"forbidden_roots": ["/home/sb/sandbox/runtime"]}}}):
-            with self.assertRaises(NativeHostingError):
-                validate_wp_dir(WP_DIR)
-            self.assertEqual(validate_wp_dir("/srv/miu-data/sites/x"), "/srv/miu-data/sites/x")
+            self.assertEqual(validate_wp_dir("/srv/tenant-data2/sites/x"), "/srv/tenant-data2/sites/x")
 
     def test_invalid_setting_refuses_every_path(self):
         with host({"hosting": {"native": {"forbidden_roots": ["/"]}}}):
@@ -103,7 +104,7 @@ class BaselineGuardTests(unittest.TestCase):
     def test_capability_checks_shape_only(self):
         argv = ("/usr/local/bin/site-guard", "status")
         self.assertEqual(Capability.parse(capability_doc(argv)).guard_check, argv)
-        self.assertEqual(Capability.parse(capability_doc(DEFAULT_GUARD_CHECK)).guard_check, DEFAULT_GUARD_CHECK)
+        self.assertEqual(Capability.parse(capability_doc(GUARD)).guard_check, GUARD)
         for bad in ([], ["guard"], ["/bin/x", "a;b"], ["/bin/x", "$(id)"], ["/bin/../x"], ["/"], ["/bin/x/"], "/bin/x"):
             with self.subTest(bad=bad), self.assertRaises(BaselineError):
                 Capability.parse(capability_doc(bad))
@@ -114,21 +115,27 @@ class BaselineGuardTests(unittest.TestCase):
         with host({"hosting": {"site_baseline": {"guard_check": list(argv)}}}):
             require_host_guard_check(argv)
             with self.assertRaises(HostingRefusal) as refused:
-                require_host_guard_check(DEFAULT_GUARD_CHECK)
+                require_host_guard_check(GUARD)
         self.assertEqual(refused.exception.code, "site_baseline_invalid")
-        with host(None):
-            require_host_guard_check(DEFAULT_GUARD_CHECK)
         with host({"hosting": {"site_baseline": {"guard_check": ["guard"]}}}):
             with self.assertRaises(HostingRefusal):
-                require_host_guard_check(DEFAULT_GUARD_CHECK)
+                require_host_guard_check(GUARD)
+
+    def test_a_host_without_a_guard_setting_refuses_every_baseline(self):
+        from sandbox.core._hosting import HostingRefusal, require_host_guard_check
+        for config in (None, {"hosting": {"site_baseline": {}}}):
+            with self.subTest(config=config), host(config):
+                with self.assertRaises(HostingRefusal) as refused:
+                    require_host_guard_check(GUARD)
+                self.assertEqual(refused.exception.code, "site_baseline_invalid")
+                self.assertIn("sets no hosting.site_baseline.guard_check", str(refused.exception))
 
 
 class CopyParityTests(unittest.TestCase):
     """models.py keeps its own copies so the worker bundle imports nothing new."""
 
-    def test_default_command_and_argument_rule_match(self):
+    def test_argument_rule_matches(self):
         from sandbox.hosting.baselines import models
-        self.assertEqual(models.GUARD_CHECK, DEFAULT_GUARD_CHECK)
         self.assertEqual(models._GUARD_ARG.pattern, host_guards._ARG.pattern)
 
     def test_new_target_checks_the_host_command(self):
@@ -136,7 +143,7 @@ class CopyParityTests(unittest.TestCase):
         argv = ("/usr/local/bin/site-guard", "status")
         with host({"hosting": {"site_baseline": {"guard_check": list(argv)}}}):
             with self.assertRaises(BaselineError):
-                targets.target_from_apply(None, {"site_baseline": capability_doc(DEFAULT_GUARD_CHECK)},
+                targets.target_from_apply(None, {"site_baseline": capability_doc(GUARD)},
                                           {}, incarnation="", copy_id="", request_id="", job_id="",
                                           source_revision="", manifest_digest="")
 

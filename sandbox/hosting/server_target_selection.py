@@ -6,7 +6,6 @@ target. Missing historical evidence remains unavailable.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -236,6 +235,43 @@ def _verify_compose_file(run, source, relative):
         _refuse(reason="compose_file_drift", locator=relative)
 
 
+def _verify_compose_files(run, source, relatives):
+    """``_verify_compose_file`` for every file in two Git processes, not three each.
+
+    ``ls-tree`` names each committed blob and ``hash-object --no-filters``
+    hashes the deployed bytes; neither refreshes the index or runs filters.
+    The first file in order that is uncommitted or drifted is refused, as the
+    per-file check does. If either batch command fails, the per-file check
+    runs so the refusal names the exact file.
+    """
+    if not relatives:
+        return
+    tree = run(_git_metadata(source, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', 'HEAD',
+                             '--', *relatives))
+    hashed = run(_git_metadata(source, '--literal-pathspecs', 'hash-object', '--no-filters', '--',
+                               *relatives))
+    if (tree.returncode or tree.stderr or hashed.returncode or hashed.stderr
+            or len(tree.stdout or "") > 65536 or len(hashed.stdout or "") > 65536):
+        for relative in relatives:
+            _verify_compose_file(run, source, relative)
+        _refuse(reason="probe_failed")
+    committed = {}
+    for entry in (tree.stdout or "").split("\0"):
+        meta, tab, path = entry.partition("\t")
+        fields = meta.split(" ")
+        if tab and len(fields) == 3:
+            committed[path] = (fields[1], fields[2])
+    hashes = (hashed.stdout or "").split()
+    if len(hashes) != len(relatives):
+        _refuse(reason="probe_failed")
+    for relative, digest in zip(relatives, hashes):
+        kind, blob = committed.get(relative, (None, None))
+        if kind != "blob" or blob is None or re.fullmatch(r'[0-9a-f]{40}', blob) is None:
+            _refuse(reason="compose_file_uncommitted", locator=relative)
+        if digest != blob:
+            _refuse(reason="compose_file_drift", locator=relative)
+
+
 def read_owner_exec_selection(entry, *, target=None, name=None, environment=None,
                               expected_selector_digest=None):
     from sandbox.hosting.server_cli_target import require_owner_target
@@ -295,7 +331,7 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
     sock = docker_engine_read.resolve_owner_socket(owner, env)
     snapshot = _read_exec_snapshot(owner, origin_remote_name,
         target=target, name=name, environment=environment, run=run, check=check,
-        parallel_git=True, docker_socket=(sock, owner.uid) if sock is not None else None,
+        docker_socket=(sock, owner.uid) if sock is not None else None,
         deadline=deadline)
     resolved = snapshot["target"]
     return {"schema_version": 1, "target_identity": owner.target_identity,
@@ -311,7 +347,7 @@ def inspect_server_exec_target(*, origin_remote_name, target=None, name=None, en
 
 
 def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, check,
-                        parallel_git: bool = False, docker_socket: tuple[str, int] | None = None,
+                        docker_socket: tuple[str, int] | None = None,
                         deadline: float | None = None):
     """Metadata only; these plain fields cannot construct execution authority."""
     from sandbox.hosting.lifetime.hoststore import Store, compose_project_for
@@ -439,21 +475,7 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
                     locator=locator)
         if path != override:
             relatives.append(locator)
-    if parallel_git and len(relatives) > 1:
-        with ThreadPoolExecutor(max_workers=min(4, len(relatives))) as pool:
-            futures = [pool.submit(_verify_compose_file, run, source, relative) for relative in relatives]
-            first_error = None
-            for future in futures:
-                try:
-                    future.result()
-                except Exception as error:
-                    if first_error is None:
-                        first_error = error
-            if first_error is not None:
-                raise first_error
-    else:
-        for relative in relatives:
-            _verify_compose_file(run, source, relative)
+    _verify_compose_files(run, source, relatives)
     # Bind measured public source/manifest selection and runtime container set,
     # not provider bytes or opaque owner claims from the controller.
     digest = hashlib.sha256(json.dumps({"lifetime": lifetime, "summary": summary,

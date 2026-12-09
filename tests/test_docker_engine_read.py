@@ -313,8 +313,10 @@ class DockerEngineReadTests(unittest.TestCase):
                 out = commit if argv[-1] == "HEAD" else blob
             elif "cat-file" in argv:
                 out = "blob"
+            elif "ls-tree" in argv:
+                out = "".join(f"100644 blob {blob}\t{path}\0" for path in argv[argv.index("--") + 1:])
             elif "hash-object" in argv:
-                out = blob
+                out = "\n".join(blob for _ in argv[argv.index("--") + 1:])
             else:
                 out = ""
             return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")

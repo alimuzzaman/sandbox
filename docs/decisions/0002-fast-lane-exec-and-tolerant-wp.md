@@ -2,12 +2,13 @@
 id: 0002
 title: Reserved server-exec fast-lane slots and a tolerant remote-WP revision reader
 status: accepted
-updated: 2026-12-06
+updated: 2026-12-09
 paths:
   - sandbox/jobs/scheduler.py
   - sandbox/config/job_scheduler.py
   - sandbox/application/server_cli_exec.py
   - sandbox/commands/wp.py
+  - sandbox/hosting/server_cli_dispatch.py
   - sandbox/core/_remote.py
   - mcp/wp-server/server.py
 ---
@@ -41,7 +42,7 @@ Non-goals:
   `sandbox/resources/host_memory/remote.py` and
   `sandbox/resources/cleanup_routine/host.py` stay strict.
 - No fast lane for nested jobs, batch jobs, or any job kind other than the
-  original server exec.
+  original server exec and the short `host follow` control commands below.
 
 ## Hard Constraints
 
@@ -121,6 +122,25 @@ Non-goals:
   `job_policy_unknown_key` and stopped admitting jobs, and an older pinned
   controller refused the remote's `job-policy` payload. The environment
   variable has neither failure: an older runtime ignores it.
+
+### Follow control commands (2026-12-09)
+
+- **Chosen:** a top-level server CLI job (`workspace_label='server-cli'`)
+  whose stored fixed argv is `<installed sb> host follow
+  status|pause|resume|run-now|key ...`, whose provenance carries
+  `server_cli.target_identity` (recorded only by the fixed server CLI
+  contract in `job-start --server-cli`), and whose `deadline_seconds` is 1 to
+  120 is fast-lane eligible on the same terms as a short server exec. These
+  commands only read or flag the follow store; on xspeed-dev a `follow
+  status` sat at queue position 4 behind follow builds.
+  `FAST_LANE_CONTROL_COMMANDS` in `sandbox/jobs/scheduler.py` is the list.
+- **Chosen:** the controller submits those commands with a 120-second
+  deadline when no `--timeout` is given (`server_cli_dispatch`), and stages
+  the fixed one-file control source instead of the current checkout.
+- **Rejected:** `follow add` and `follow remove`. They clone or delete
+  repositories and timer units and can outlast 120 seconds.
+- **Rejected:** matching on the caller's request. The argv and deadline are
+  read from the accepted row, as for server exec.
 
 ### Tolerant remote-WP revision reader
 
@@ -216,3 +236,6 @@ Non-goals:
   controllers see only the v28 policy shape. `/wp-cli` keeps the v28
   response on an exact match. The rollout section now states that older
   controllers stay exact-revision only.
+- 2026-12-09: Short `host follow` control commands
+  (`status|pause|resume|run-now|key`) join the fast lane, judged from the
+  stored row's argv, binding marker and deadline.

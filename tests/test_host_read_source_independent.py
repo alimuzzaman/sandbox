@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -64,6 +65,55 @@ class SourceIndependentPredicateTests(unittest.TestCase):
                 self.assertFalse(dispatch.source_independent_read(args))
 
 
+CONTROLLER_WRITES = (
+    ("stack ttl", _args("stack", "ttl", confirm=True)),
+    ("stack ttl (no confirm)", _args("stack", "ttl")),
+    ("stack limits --per-owner --confirm", _args("stack", "limits", per_owner=3, confirm=True)),
+)
+
+
+class ControllerLifetimeWriteTests(unittest.TestCase):
+    """Feedback 5194a10f, f84f3cd8: ttl staged the checkout and lost the owner."""
+
+    def test_lifetime_writes_run_on_the_controller(self):
+        for label, args in CONTROLLER_WRITES:
+            with self.subTest(label), \
+                    patch("sandbox.core._remote.get_remote", return_value=JOINED), \
+                    patch("sandbox.application.server_cli.dispatch_server_cli") as submit:
+                self.assertTrue(dispatch.controller_lifetime_write(args))
+                self.assertFalse(dispatch.dispatch_host_if_selected(args))
+                submit.assert_not_called()
+
+    def test_other_mutating_forms_are_not_controller_writes(self):
+        for label, args in (("limits --per-owner", _args("stack", "limits", per_owner=3)),
+                            ("reap --confirm", _args("stack", "reap", confirm=True)),
+                            ("down --confirm", _args("stack", "down", confirm=True)),
+                            ("up --confirm", _args("stack", "up", confirm=True)),
+                            ("follow status", _args("follow", "status"))):
+            with self.subTest(label):
+                self.assertFalse(dispatch.controller_lifetime_write(args))
+
+    def test_ttl_takes_the_owner_from_the_controller_checkout(self):
+        store = Mock()
+        store.list.return_value = {"records": [{"kind": "stack", "slug": "pr-1",
+                                                "compose_project": "sandbox-host-p-pr-1"}]}
+        store.call.return_value = {"record": {"lifetime": "temporary", "ttl_seconds": 86400}}
+        args = _args("stack", "ttl", confirm=True, name="pr-1", ttl="1d", lifetime=None,
+                     owner=None, force_owner=False)
+        with patch.object(host_stack, "_entry", return_value={"host": "box"}), \
+                patch.object(host_stack, "_store", return_value=store) as make_store, \
+                patch.object(host_stack.naming, "_git", return_value="Owner Name"), \
+                patch.object(host_stack.lifetime_client, "controller_owner",
+                             side_effect=lambda label: {"label": label, "controller": "c"}), \
+                patch.object(host_stack.stack_registry, "locked") as locked:
+            locked.return_value.__enter__.return_value.get.return_value = None
+            payload = host_stack._ttl(args)
+        self.assertEqual(make_store.call_args.args[1]["label"], "Owner Name")
+        store.call.assert_called_once_with("update", compose_project="sandbox-host-p-pr-1",
+                                           force_owner=False, ttl_seconds=86400)
+        self.assertEqual(payload["action"], "stack-ttl")
+
+
 class JoinedDispatchTests(unittest.TestCase):
     def test_read_only_forms_never_stage_source_or_submit(self):
         for label, args in READ_ONLY:
@@ -76,8 +126,7 @@ class JoinedDispatchTests(unittest.TestCase):
     def test_mutating_stack_forms_still_reach_source_staging(self):
         # A non-existent --project-dir fails at the source-root resolution that
         # only a source-staging dispatch performs.
-        for label, args in (("limits --per-owner --confirm",
-                             _args("stack", "limits", per_owner=3, confirm=True)),
+        for label, args in (("down --confirm", _args("stack", "down", confirm=True)),
                             ("reap --confirm", _args("stack", "reap", confirm=True))):
             with self.subTest(label), \
                     patch("sandbox.core._remote.get_remote", return_value=JOINED), \
@@ -87,6 +136,53 @@ class JoinedDispatchTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     dispatch._dispatch_host_if_selected(args)
                 submit.assert_not_called()
+
+
+class FollowControlSourceTests(unittest.TestCase):
+    """host follow reads no checkout: it stages the fixed one-file control source."""
+
+    def test_follow_status_stages_the_control_source_from_any_directory(self):
+        import os
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as runtime, tempfile.TemporaryDirectory() as cwd:
+            args = _args("follow", "status", project_dir=None)
+            previous = os.getcwd()
+            os.chdir(cwd)
+            try:
+                with patch("sandbox.core._paths.RUNTIME_DIR", runtime), \
+                        patch("sandbox.core._remote.get_remote", return_value=JOINED), \
+                        patch("sandbox.application.server_cli.server_cli_context_if_selected",
+                              return_value=None), \
+                        patch("sandbox.application.server_cli.dispatch_server_cli",
+                              return_value={"ok": True, "job_id": "a" * 32}) as submit, \
+                        patch("sys.stdout"):
+                    self.assertTrue(dispatch._dispatch_host_if_selected(args))
+                    first = submit.call_args.kwargs["project_dir"]
+                    self.assertTrue(dispatch._dispatch_host_if_selected(
+                        _args("follow", "run-now", project_dir=None, name="dev")))
+                    second = submit.call_args.kwargs["project_dir"]
+            finally:
+                os.chdir(previous)
+            self.assertEqual(first, second)
+            self.assertEqual(Path(first).name, dispatch.CONTROL_SOURCE_DIR)
+            self.assertEqual(Path(first).parent.parent, Path(runtime))
+            tracked = subprocess.run(["git", "ls-files"], cwd=first, capture_output=True,
+                                     text=True, check=True).stdout.split()
+            self.assertEqual(tracked, ["README"])
+            self.assertEqual(list(submit.call_args.args[1][:2]), ["host", "follow"])
+            # run-now fits the server's reserved fast lane.
+            self.assertEqual(submit.call_args.kwargs["timeout_seconds"], 120)
+
+    def test_the_control_source_commit_is_the_same_everywhere(self):
+        import tempfile
+        commits = []
+        for _ in range(2):
+            with tempfile.TemporaryDirectory() as runtime, \
+                    patch("sandbox.core._paths.RUNTIME_DIR", runtime):
+                commits.append(dispatch._head_commit(dispatch.control_source_checkout()))
+        self.assertIsNotNone(commits[0])
+        self.assertEqual(commits[0], commits[1])
 
 
 class HandlerTests(unittest.TestCase):

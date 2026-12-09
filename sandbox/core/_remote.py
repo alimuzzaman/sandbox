@@ -1858,6 +1858,28 @@ def remote_sb_path(remote: dict) -> str:
     return f"{resolve_sandbox_home(remote)}/sb-src/sb"
 
 
+def deploy_repo_init_command(target: str) -> str:
+    """Shell that creates the deploy-target repo once, safe to run concurrently.
+
+    Two job starts from one project at the same moment both saw no ``.git``
+    and both ran ``git init``; the loser failed copying the hook templates
+    (feedback 6e9eb390). A per-repo ``flock`` serializes the check and init
+    where flock exists; elsewhere a failed init still passes once the winner's
+    repository is readable.
+    """
+    quoted_target = shlex.quote(target)
+    lock = shlex.quote(f"{posixpath.dirname(target)}/.{posixpath.basename(target)}.init.lock")
+    return (
+        f"mkdir -p {quoted_target} && cd {quoted_target} && "
+        f"{{ if command -v flock >/dev/null 2>&1; then exec 9>>{lock} && flock -w 60 9; fi; }} && "
+        f"{{ [ -d .git ] || git init -q 2>/dev/null || "
+        f"{{ sleep 1; git rev-parse --git-dir >/dev/null; }}; }} && "
+        f"{{ [ \"$(git config --get receive.denyCurrentBranch)\" = ignore ] || "
+        f"git config receive.denyCurrentBranch ignore 2>/dev/null || "
+        f"{{ sleep 1; [ \"$(git config --get receive.denyCurrentBranch)\" = ignore ]; }}; }}"
+    )
+
+
 def ensure_deploy_repo(remote: dict, project_root, *, sandbox_home: str | None = None,
                        home_timeout: int = 15) -> str:
     """Lazily create the deploy-target git repo on first deploy to this remote
@@ -1869,14 +1891,7 @@ def ensure_deploy_repo(remote: dict, project_root, *, sandbox_home: str | None =
         remote, project_root, sandbox_home=sandbox_home,
         home_timeout=home_timeout,
     )
-    quoted_target = shlex.quote(target)
-    cmd = (
-        f"mkdir -p {quoted_target} && "
-        f"cd {quoted_target} && "
-        f"if [ ! -d .git ]; then git init -q; fi && "
-        f"git config receive.denyCurrentBranch ignore"
-    )
-    res = ssh_run(remote, cmd, timeout=30)
+    res = ssh_run(remote, deploy_repo_init_command(target), timeout=90)
     if res.returncode != 0:
         raise RuntimeError(
             f"could not prepare deploy-target repo on remote: "

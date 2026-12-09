@@ -151,7 +151,10 @@ For zero-PHP `GET <request_path>?sandbox_autologin=1` opener rendering, Caddy
 and Nginx host templates emit a static CSP-hashed HTML opener directly behind
 any declared Basic Auth gate for non-private primary app routes; un-reapplied
 WordPress runtimes also answer `GET` immediately on include inside
-`sandbox-host-autologin.php` before loading plugins or themes. Unknown admin
+`sandbox-host-autologin.php` before loading plugins or themes. A stack applied
+before the static opener shipped gets it without a reapply:
+`sb host refresh-front-door --remote R --name STACK --confirm` renders its route
+again with the current renderer and touches no container. Unknown admin
 registrations continue to be fenced via `operations.sqlite` until expiry; no
 URL can be recovered or displayed from the journal, and private WordPress routes
 continue to refuse direct admin handoff rather than promise unreachable access.

@@ -49,7 +49,8 @@ PREPARE_CANCEL_GRACE = 10
 PREPARE_POLL_SECONDS = 0.1
 _ATTEMPT = re.compile(r"^[0-9a-f]{16}$")
 # `host stack up` refusals that mean "someone else is changing this target now".
-BUSY_CODES = frozenset({"stack_apply_in_progress", "stack_submission_unknown", "stack_reaping"})
+BUSY_CODES = frozenset({"stack_apply_in_progress", "stack_submission_unknown", "stack_reaping",
+                        "remote_registration_busy", "hosting_compose_publish_busy"})
 
 
 def _redact(text: str) -> str:
@@ -322,7 +323,9 @@ class Attempt:
                 if getattr(exc, "next_command", None):
                     outcome["next_command"] = exc.next_command
             except Exception as exc:  # stack up refusals and unexpected errors are an outcome
-                code = getattr(exc, "code", None) or type(exc).__name__
+                code = getattr(exc, "code", None) or (
+                    "remote_registration_busy" if str(exc) == "remote_registration_busy"
+                    else type(exc).__name__)
                 outcome["reason"] = f"{code}: {_redact(exc)}"
                 if code in BUSY_CODES:
                     outcome["status"] = "busy"
@@ -435,9 +438,9 @@ class Attempt:
         if lifecycle != "succeeded":
             reason = f"stack_apply_{lifecycle}: exit {job.get('exit_code')}"
             if job.get("exit_code") == LOCK_BUSY_EXIT:
-                # Another target's compose up held the publish lock; nothing ran.
+                # Another apply held the compose-publish or registration lock; nothing ran.
                 return {"status": "busy", "apply_job_id": apply_job,
-                        "reason": f"hosting_compose_publish_busy after {reason}"}
+                        "reason": f"server_lock_busy after {reason}"}
             busy, _held = self.busy(self.stack_lookup(record["remote"], name), home=self.home())
             if busy is not None:
                 # The nested apply most likely met a lease taken after the last

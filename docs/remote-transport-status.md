@@ -297,7 +297,10 @@ On a joined Tailscale registration, `host plan`, `host status`,
 use the installed retained server CLI.
 `host stack list` and `host status --all` are the exception: they read the
 remote lifetime store directly and read-only, start no durable job and return
-no job receipt. Their rows report `commit_source: "claim"` (the commit recorded
+no job receipt. `host stack ttl` and `host stack limits --confirm` are one
+write to that store: they also run on the controller, from any directory, with
+the owner label from the local `git config user.name` (or `--owner`), and
+return their result directly. Their rows report `commit_source: "claim"` (the commit recorded
 in the lifetime claim) and `last_apply_source: "unavailable_joined"` (no
 controller-local apply record exists for a joined remote).
 Their existing plan/confirmation requirements still apply in the receiver.

@@ -85,6 +85,39 @@ class FastLaneTests(unittest.TestCase):
                 self.scheduler.acquire(job)
             self.assertFalse(self.scheduler.is_admitted(job["job_id"]))
 
+    def control_job(self, argv=("/srv/sb", "host", "follow", "status", "--remote", "r"), *,
+                    deadline=120, marker=True, parent=None, project="control"):
+        self.count += 1
+        provenance = {"server_cli.target_identity": "target"} if marker else {}
+        return self.repo.accept(JobSubmission(
+            "server-cli", "/srv", project, "local", "server-cli", tuple(argv), deadline,
+            SourceIdentity("s"), request_id=f"control-{self.count}", parent_job_id=parent,
+            execution_policy_provenance=provenance))[0]
+
+    def test_short_follow_control_command_takes_a_reserved_slot(self):
+        # A follow status queued behind follow builds (position 4) on xspeed-dev.
+        _, waiting = self.saturate_with_older_waiter()
+        for action in ("status", "pause", "resume", "run-now", "key"):
+            with self.subTest(action):
+                job = self.control_job(("/srv/sb", "host", "follow", action), project=action)
+                self.scheduler.acquire(job)
+                self.assertTrue(self.scheduler.holds_slot(job["job_id"]))
+                self.scheduler.release(job["job_id"])
+        self.assertEqual(self.repo.get(waiting["job_id"])["lifecycle"], "queued")
+
+    def test_other_server_cli_commands_wait_their_turn(self):
+        self.saturate_with_older_waiter()
+        for label, job in (
+                ("follow add", self.control_job(("/srv/sb", "host", "follow", "add"), project="a")),
+                ("follow apply", self.control_job(("/srv/sb", "host", "follow", "apply"), project="b")),
+                ("stack up", self.control_job(("/srv/sb", "host", "stack", "up"), project="c")),
+                ("over 120 s", self.control_job(deadline=121, project="d")),
+                ("no binding", self.control_job(marker=False, project="e"))):
+            with self.subTest(label):
+                with self.assertRaises(WorkspaceBusy):
+                    self.scheduler.acquire(job)
+                self.assertFalse(self.scheduler.is_admitted(job["job_id"]))
+
     def test_floor_breach_still_pauses_fast_lane_exec(self):
         self.saturate_with_older_waiter()
         fast = self.exec_job(deadline=10)

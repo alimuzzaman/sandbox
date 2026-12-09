@@ -64,6 +64,9 @@ REMOTE_NOT_PROVISIONED = "remote_not_provisioned"
 EXIT_REFUSAL = 1
 EXIT_USAGE = 2
 EXIT_TIMEOUT = 124
+# The command exited 0 but its captured output passed CAPTURE_LIMIT and was cut.
+EXIT_OUTPUT_TRUNCATED = 3
+OUTPUT_TRUNCATED = "host_exec_output_truncated"
 EXIT_TRANSPORT = 255
 
 # Stack apply jobs in these lifecycles still own the target.

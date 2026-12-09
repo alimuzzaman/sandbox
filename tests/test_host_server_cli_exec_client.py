@@ -142,6 +142,33 @@ class ExecClientTests(unittest.TestCase):
         self.assertNotIn("stdout_bytes", result)
         self.assertEqual(result["job_id"], "a" * 32)
 
+    def test_text_output_cut_at_the_capture_limit_says_so_and_exits_non_zero(self):
+        # Feedback 49285d31: stdout stopped at 1 MiB while sb exited 0.
+        from sandbox.hosting import host_exec
+        self.args.json = False
+        self.outcome.update(stdout_bytes=b"x" * 16, stdout_truncated=True)
+        stdout, stderr = io.TextIOWrapper(io.BytesIO()), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            dispatch.dispatch_host_if_selected(self.args)
+        self.assertEqual(caught.exception.code, host_exec.EXIT_OUTPUT_TRUNCATED)
+        self.assertIn("host_exec_output_truncated: stdout stopped at 1 MiB", stderr.getvalue())
+
+    def test_text_output_cut_keeps_the_commands_own_failure_status(self):
+        self.args.json = False
+        self.outcome.update(ok=False, code="host_exec_failed", exit_code=7,
+                            stderr_bytes=b"e", stderr_truncated=True)
+        raw = io.BytesIO()
+        stdout, stderr = io.TextIOWrapper(io.BytesIO()), io.TextIOWrapper(raw, write_through=True)
+        with redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            dispatch.dispatch_host_if_selected(self.args)
+        self.assertEqual(caught.exception.code, 7)
+        stderr.flush()
+        self.assertIn(b"stderr stopped at 1 MiB", raw.getvalue())
+
+    def test_json_output_reports_truncation_in_its_flags(self):
+        self.outcome.update(stdout_truncated=True)
+        self.assertTrue(self.invoke()["stdout_truncated"])
+
     def test_missing_byte_stream_refuses_with_original_handle(self):
         self.outcome.update(stdout_bytes=b"synthetic", output_encoding="artifact-bytes")
         self.outcome.pop("stderr_bytes")

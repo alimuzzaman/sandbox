@@ -523,12 +523,16 @@ URL in the JSON result:
   --remote myvps \
   --ensure \
   --expose \
-  --domain default-templately-ai-builder.sandbox.asb.bd \
-  --plugin-slug templately-ai-builder \
+  --domain default-my-plugin.sandbox.example.com \
+  --plugin-slug my-plugin \
   --json
 ```
 
-If `--domain` is omitted, sandbox uses `default-<project-slug>.sandbox.asb.bd`.
+If `--domain` is omitted, sandbox uses `<label>-<project-slug>.<base>`, where
+`<base>` is `hosting.public_base_domain` from `$SANDBOX_HOME/sandbox.local.yml`.
+There is no built-in base: when it is unset, `--expose` (and MCP
+`remote_deploy`, which exposes by default) refuses before any remote write with
+`public_base_domain_unconfigured`, unless `--domain` is given.
 DNS for that hostname must already point at the VPS. In MCP, `remote_deploy(...)`
 defaults to `ensure=true` and `expose=true`, so agents get the full remote instance and
 public URL path unless they explicitly opt out.
@@ -2767,7 +2771,8 @@ first, then run `add`.
 
 `./sb preview` creates a separate, public WordPress Sandbox instance for a
 temporary branch check. It uses a generated `preview-…` instance label, isolated
-Docker containers/volume, a generated subdomain below `sandbox.asb.bd`, and an
+Docker containers/volume, a generated subdomain below `--base-domain` (default
+`hosting.public_base_domain`; unset refuses before any remote step), and an
 expiry record stored only under `$SANDBOX_HOME/runtime/remote-previews.json`.
 
 ```bash

@@ -119,6 +119,9 @@ def _deploy_error_code(error: BaseException, source_ref: str | None) -> str:
         return sr.RemoteBranchDiverged.error_code
     if isinstance(error, sr.RemoteHomeResolutionTimeout):
         return sr.RemoteHomeResolutionTimeout.error_code
+    from sandbox.config.public_domain import PublicDomainConfigError
+    if isinstance(error, PublicDomainConfigError):
+        return PublicDomainConfigError.code
     return "source_not_immutable" if source_ref else "deploy_failed"
 
 
@@ -319,7 +322,10 @@ def _cmd_deploy(cfg, args) -> None:
             if capability_result.get('ok') is not True:
                 raise ValueError('unsupported_creation_capability')
             commit = resolved_source or source_commit(root)
-            domain = getattr(args, 'domain', None) or sr.default_instance_domain(label, sr.deploy_target_slug(root))
+            # Resolved before any remote write, so an unset base domain refuses first.
+            domain = getattr(args, 'domain', None) or (
+                sr.default_instance_domain(label, sr.deploy_target_slug(root))
+                if getattr(args, 'expose', False) else None)
             declared = getattr(args, 'alias', None)
             aliases = normalize_aliases(declared if isinstance(declared, (list, tuple)) else pconf.get('aliases'), primary=domain, strict=True)
             if getattr(args, 'expose', False):

@@ -1,5 +1,9 @@
 # Hermes public dashboard access — architecture and pre-spec plan
 
+> Historical design input, dated 2026-07-12. Its hostnames are examples: the
+> dashboard hostname is now `hermes.public_access.fqdn` in `sandbox.local.yml`
+> (see `docs/hermes-agent.md`).
+
 **Status:** ARCHITECTURE DECIDED — ready for `speckit-specify`
 **Target hostname:** `https://hermes.asb.bd`
 **Target remote:** `scaleway-sandbox`

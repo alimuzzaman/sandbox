@@ -2133,14 +2133,16 @@ def list_remote_instances(remote: dict, target_path: str | None = None) -> list[
 
 
 def default_instance_domain(label: str, project_slug: str,
-                            base_domain: str = "sandbox.asb.bd") -> str:
-    """Public per-instance hostname. Uses hyphens only between label and slug
-    as requested: default-templately-ai-builder.sandbox.asb.bd."""
+                            base_domain: str | None = None) -> str:
+    """Public per-instance hostname, ``<label>-<slug>.<base>``, for example
+    default-my-plugin.sandbox.example.com. ``base_domain`` defaults to this
+    machine's ``hosting.public_base_domain``; unset refuses."""
+    from sandbox.config.public_domain import configured_public_base_domain, normalize_base_domain
     safe_label = re.sub(r"[^a-z0-9-]+", "-", (label or "default").lower()).strip("-")
     safe_slug = re.sub(r"[^a-z0-9-]+", "-", (project_slug or "project").lower()).strip("-")
     safe_label = safe_label or "default"
     safe_slug = safe_slug or "project"
-    base = (base_domain or "sandbox.asb.bd").strip().strip(".")
+    base = normalize_base_domain(base_domain) if base_domain else configured_public_base_domain()
     return f"{safe_label}-{safe_slug}.{base}"
 
 

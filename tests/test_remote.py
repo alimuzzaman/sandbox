@@ -4685,13 +4685,15 @@ class TestDeployEnsureExpose(unittest.TestCase):
 
     def test_default_instance_domain_uses_hyphenated_label_and_slug(self):
         self.assertEqual(
-            sr.default_instance_domain("default", "templately.ai.builder"),
-            "default-templately-ai-builder.sandbox.asb.bd",
+            sr.default_instance_domain("default", "my.plugin", "Sandbox.Example.Test."),
+            "default-my-plugin.sandbox.example.test",
         )
-        self.assertEqual(
-            sr.default_instance_domain("!!!", "!!!"),
-            "default-project.sandbox.asb.bd",
-        )
+        with patch("sandbox.config.public_domain.configured_public_base_domain",
+                        return_value="sandbox.example.test"):
+            self.assertEqual(
+                sr.default_instance_domain("!!!", "!!!"),
+                "default-project.sandbox.example.test",
+            )
 
     def test_rewrite_instance_url_preserves_autologin_query(self):
         self.assertEqual(

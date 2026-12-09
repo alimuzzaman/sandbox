@@ -259,6 +259,13 @@ def _cmd_preview(cfg, args) -> None:
         die("--ttl-hours must be between 1 and 168")
     if not args.remote:
         die("preview create requires --remote")
+    from sandbox.config.public_domain import (
+        PublicDomainConfigError, configured_public_base_domain, normalize_base_domain)
+    try:
+        base_domain = (normalize_base_domain(args.base_domain) if args.base_domain
+                       else configured_public_base_domain())
+    except PublicDomainConfigError as exc:
+        die(f"{exc} (--base-domain)")
     entry = preview_target(args.remote)
     if not can_operate_host(entry):
         die("a provisioned --remote is required")
@@ -292,7 +299,7 @@ def _cmd_preview(cfg, args) -> None:
         preview_id, label = preview_identity(str(root), branch, args.name)
         if preview_id in state["previews"]:
             die(f"remote preview '{preview_id}' already exists")
-        domain = preview_domain(preview_id, remote.deploy_target_slug(root), args.base_domain)
+        domain = preview_domain(preview_id, remote.deploy_target_slug(root), base_domain)
         commit = source_commit(root)
         prepared_routes = prepare_route_verification(project.get('delivery'),
             runtime_kind='wordpress', primary_hostname=domain,
@@ -326,7 +333,7 @@ def _cmd_preview(cfg, args) -> None:
             raise RuntimeError('instance_incarnation_changed')
         instance.update(reconciled)
         remote.activate_remote_plugin(entry, target, instance["instance"], project.get("slug") or remote.deploy_target_slug(root))
-        domain = preview_domain(preview_id, remote.deploy_target_slug(root), args.base_domain)
+        domain = preview_domain(preview_id, remote.deploy_target_slug(root), base_domain)
         client = PreviewProvider(entry)
         zone = _zone_for_hostname(client, domain)
         if client.records(zone["id"], domain):

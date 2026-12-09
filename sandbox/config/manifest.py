@@ -16,6 +16,7 @@ from .hosting_images import (
     project_image_intent_provider,
 )
 from .host_guards import HostGuardConfigError, machine_forbidden_roots, machine_guard_check
+from .public_domain import PublicDomainConfigError, machine_public_base_domain
 from .php_extensions import normalize_php_extensions
 from .runtime import normalize_runtime_policy
 from .secrets import normalize_secret_config
@@ -95,6 +96,8 @@ MACHINE_CONFIG_PROVIDERS = (
      "sandbox.config.host_guards", 80),
     ("secret_organizer", _machine_secret_organizer,
      "sandbox.secrets.organizer", 90),
+    ("hosting.public_base_domain", machine_public_base_domain,
+     "sandbox.config.public_domain", 100),
 )
 
 
@@ -220,6 +223,15 @@ def apply_machine_config(result: dict) -> dict:
             except HostGuardConfigError:
                 continue
             resolved["hosting"] = {**hosting, section: {**block, field: list(value)}}
+        elif key == "hosting.public_base_domain":
+            # Inert when absent; deploy and preview read the local file and refuse.
+            hosting = resolved.get("hosting")
+            if not isinstance(hosting, dict) or hosting.get("public_base_domain") is None:
+                continue
+            try:
+                resolved["hosting"] = {**hosting, "public_base_domain": provider(resolved)}
+            except PublicDomainConfigError:
+                continue
         elif key == "secret_organizer":
             # Inert when absent. `sb secrets organize` and `migrate` read the
             # local file themselves and refuse on an invalid block.

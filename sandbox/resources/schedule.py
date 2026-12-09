@@ -13,8 +13,10 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import posixpath
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -48,7 +50,11 @@ _LAUNCHD_CALENDARS = {
     "weekly": {"Weekday": 0, "Hour": 0, "Minute": 0},
     "monthly": {"Day": 1, "Hour": 0, "Minute": 0},
 }
-_COMMAND_PREFIX = ("sb", "resources", "monitor", "--scheduled", "--json")
+_MONITOR_ARGS = ("resources", "monitor", "--scheduled", "--json")
+# Older releases wrote a bare "sb"; launchd and systemd do not search the
+# user's shell PATH, so such a unit can never start. Receipts and legacy plists
+# that carry it stay readable so they can be removed.
+_BARE_LAUNCHER = "sb"
 _LAUNCHD_LABEL = "dev.sandbox.storage-monitor"
 # Plists written before the rename; `--deactivate --confirm` removes them.
 _LEGACY_LAUNCHD_LABEL = "com.wpdeveloper.sandbox.storage-monitor"
@@ -106,21 +112,53 @@ def _digest(target: Mapping[str, str]) -> str:
     return hashlib.sha256(f"{target['kind']}:{target['name']}".encode("utf-8")).hexdigest()[:24]
 
 
-def _command(target: Mapping[str, str], command: Sequence[str] | None = None) -> list[str]:
-    expected = list(_COMMAND_PREFIX)
+def _launcher() -> str:
+    """Absolute path of the ``sb`` a scheduler should run.
+
+    The ``sb`` found on PATH is kept unresolved, so a stable shim such as
+    ``~/.local/bin/sb`` survives client updates. Without one, this checkout's
+    own launcher is used.
+    """
+    found = shutil.which(_BARE_LAUNCHER)
+    if found:
+        return os.path.abspath(found)
+    own = Path(__file__).resolve().parents[2] / _BARE_LAUNCHER
+    if own.is_file() and os.access(own, os.X_OK):
+        return str(own)
+    raise ScheduleError("no sb launcher was found for the schedule", "schedule_launcher_unavailable")
+
+
+def _monitor_args(target: Mapping[str, str]) -> list[str]:
+    args = list(_MONITOR_ARGS)
     if target["kind"] == "remote":
-        expected.extend(("--remote", target["name"]))
+        args.extend(("--remote", target["name"]))
+    return args
+
+
+def _legacy_command(target: Mapping[str, str]) -> list[str]:
+    return [_BARE_LAUNCHER, *_monitor_args(target)]
+
+
+def _is_launcher(program: str) -> bool:
+    return program == _BARE_LAUNCHER or (
+        program.startswith("/") and posixpath.normpath(program) == program
+        and posixpath.basename(program) == _BARE_LAUNCHER)
+
+
+def _command(target: Mapping[str, str], command: Sequence[str] | None = None) -> list[str]:
+    """The monitor argv: an ``sb`` launcher followed by the fixed arguments."""
     if command is None:
-        return expected
+        return [_launcher(), *_monitor_args(target)]
     if isinstance(command, (str, bytes)):
         raise ScheduleError("schedule command must use the fixed monitor argv", "invalid_schedule_command")
     try:
         supplied = list(command)
     except TypeError:
         raise ScheduleError("schedule command must use the fixed monitor argv", "invalid_schedule_command") from None
-    if supplied != expected or any(not isinstance(item, str) for item in supplied):
+    if (any(not isinstance(item, str) for item in supplied) or not supplied
+            or not _is_launcher(supplied[0]) or supplied[1:] != _monitor_args(target)):
         raise ScheduleError("schedule command must use the fixed monitor argv", "invalid_schedule_command")
-    return expected
+    return supplied
 
 
 def _paths(target: Mapping[str, str], platform: str, digest: str) -> tuple[dict[str, str], dict[str, str]]:
@@ -757,7 +795,7 @@ def _remove_legacy_launchd(target: Mapping[str, str]) -> str | None:
     except Exception:
         payload = None
     if (not isinstance(payload, dict) or payload.get("Label") != label
-            or payload.get("ProgramArguments") != _command(target)):
+            or payload.get("ProgramArguments") != _legacy_command(target)):
         raise ScheduleError(
             "legacy schedule unit content does not match what Sandbox wrote",
             "schedule_content_mismatch",
@@ -774,6 +812,16 @@ def _remove_legacy_launchd(target: Mapping[str, str]) -> str | None:
             "schedule unit could not be removed", "schedule_remove_failed", retryable=True,
         ) from exc
     return str(path)
+
+
+def legacy_launchd_plist(target: Mapping[str, str] | Any) -> str | None:
+    """Read-only: the pre-rename plist path for ``target`` when one exists."""
+    path = Path.home() / "Library" / "LaunchAgents" / (
+        f"{_LEGACY_LAUNCHD_LABEL}.{_digest(_target(target))}.plist")
+    try:
+        return str(path) if stat.S_ISREG(path.lstat().st_mode) else None
+    except OSError:
+        return None
 
 
 def _launchd_loaded(service: str) -> bool:
@@ -806,6 +854,7 @@ __all__ = [
     "build_schedule_plan",
     "deactivate",
     "deactivate_installed",
+    "legacy_launchd_plist",
     "normalize_platform",
     "restore_installation",
     "run_bounded",

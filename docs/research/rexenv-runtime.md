@@ -33,7 +33,7 @@ Prior art:
 | # | Revision 1 | Finding (who) | Decision |
 |---|---|---|---|
 | 1 | Front door proxies to the namespace's veth address, port 18088 | RexEnv's nginx and Mailpit listen only on `127.0.0.1` (`core/services.rs:654,690,722`, `core/mail.rs:237`), so the veth address refuses. Sandbox's nginx renderer only emits `http://127.0.0.1:<port>` (`front_door/nginx.py:322`) (all three) | Forward host loopback ports into the namespace's loopback (section 5) |
-| 2 | veth, /30, NAT and an nft table | Over-built for relaxed isolation; DNS inside a new namespace dies, because `/etc/resolv.conf` points at 127.0.0.53 (Opus) | `pasta` on a named namespace: outbound NAT, DNS forwarding and the port forwards in one process; no firewall table. Fallback: veth plus plain MASQUERADE |
+| 2 | veth, /30, NAT and an nft table | Over-built for relaxed isolation; DNS inside a new namespace dies, because `/etc/resolv.conf` points at 127.0.0.53 (Opus) | `pasta` on a named namespace: outbound NAT, DNS forwarding and the port forwards in one process. Fallback: veth plus plain MASQUERADE. **Superseded 2026-12-09 by [decision 0010](../decisions/0010-rexenv-namespace-egress.md):** without a table, plugin code reached the Docker bridge gateway, tailnet, link-local, metadata and private addresses, as root on the host; the namespace now has an nft egress table and its own private address |
 | 3 | Hide the host-wide edge unit with `InaccessiblePaths=` | `stat()` still sees the file, so RexEnv still thinks the root edge is installed (`platform/linux/mod.rs:874`). With the default 443 it then runs `sudo -n` and fails. Site creation also calls `ensure_resolver` (`commands/site_provision.rs:700`). The host-wide `rexenv-dns-route.service` was missing from the list (Opus, Sol, Neon) | Pre-seed edge ports above 1024 before the first site, `TemporaryFileSystem=/etc/systemd/system:ro`, `KillMode=process`. If a clean-account boot still reaches the resolver or the root edge, add a small fork switch for "ingress owned by the caller" (the fork is the owner's) |
 | 4 | New `runtime: docker\|rexenv` field and `controller.local_runtime: rexenv` | `wordpressRuntime` already has mode, adapter, source and a machine layer; `local_runtime` answers a different question (Opus) | Add mode `owned-native`, adapter `rexenv`, to `wordpressRuntime`. `local_runtime` stays `docker\|none` |
 | 5 | Route at `compose()` and the other primitives | Callers pass raw Compose argv (`compose("exec", "-T", "db", …)`); the ensure path checks Docker, allocates ports and writes Compose before booting (Sol, Neon) | Select the runtime at the operation boundary, before any Docker code. `compose()` only refuses for a RexEnv instance, as a guard |
@@ -209,7 +209,9 @@ relaxed on purpose: one user, one database root, one PHP pool per version.
 | User and group | `sandbox-rex`, system user, no login shell, no sudo; the Sandbox user is added to group `sandbox-rex` |
 | Data root | `/var/lib/sandbox-rexenv` (home of `sandbox-rex`) |
 | Binary | `/opt/sandbox-rexenv/<sha>/`, extracted with `dpkg-deb -x` from Miu's retained, hash-checked `fc55cca6` package. Same bytes as Miu, independent upgrades, update check off |
-| Namespace | named netns `sandbox-rexenv`, with `pasta` giving NAT, DNS and two forwards: host `127.0.0.1:28088` → namespace nginx 18088, and host `127.0.0.1:28025` → Mailpit API 18025. Fallback if `pasta` is missing: a veth pair, plain MASQUERADE, `/etc/netns/sandbox-rexenv/resolv.conf` and `systemd-socket-proxyd` units with `JoinsNamespaceOf=` for the two forwards |
+| Namespace | named netns `sandbox-rexenv`, with `pasta` giving NAT, DNS and two forwards: host `127.0.0.1:28088` → namespace nginx 18088, and host `127.0.0.1:28025` → Mailpit API 18025. pasta runs `-4 -a 10.89.1.2 -n 24 -g 10.89.1.1`, so the namespace has its own private address, and `--host-lo-to-ns-lo` where passt accepts it, so the forwards land on the namespace's loopback. Fallback if `pasta` is missing: a veth pair, plain MASQUERADE, `/etc/netns/sandbox-rexenv/resolv.conf` and `systemd-socket-proxyd` units with `JoinsNamespaceOf=` for the two forwards |
+| Egress table | `table inet sandbox_rexenv` inside the namespace, loaded by `/usr/local/libexec/sandbox-rexenv-fw load` from the netns unit before pasta starts ([decision 0010](../decisions/0010-rexenv-namespace-egress.md)). It refuses private, tailnet, link-local, metadata and other reserved ranges, a list of service ports on any address, IPv6, and every port but 80 and 443 on the box's own addresses; DNS to the upstream resolver and public addresses stay open. pasta and the instance service run `sandbox-rexenv-fw refresh` (load, then check) first and do not start without the current table. pasta opens outbound sockets as root, so host uid rules cannot do this job |
+| Filesystem | the service and the helper's `run` units: `NoNewPrivileges=yes`, `ProtectSystem=full`, `ProtectHome=tmpfs` with `BindPaths=` for the allowed roots, and a private `/run` (`TemporaryFileSystem=/run`) that hides the host daemons' sockets (decision 0010). No `PrivateTmp` on the service: its children outlive a restart (`KillMode=process`) |
 | Service | `sandbox-rexenv.service`, written by the installer, never by `--headless-setup`. `User=sandbox-rex`, `NetworkNamespacePath=`, `KillMode=process`, `TemporaryFileSystem=/etc/systemd/system:ro`, edge ports pre-seeded to 28180/28543 before the first site |
 | Slice | `sandbox-rexenv.slice`, `MemoryHigh=3G`, `MemoryMax=4G`, `TasksMax=4096`. No CPU quota until measured. Exec'd work runs in the same slice |
 | Helper | `/usr/local/libexec/sandbox-rexenv-helper` (`tools/rexenv-helper/`), three verbs: `rex <argv>` (runs `rex --json` as `sandbox-rex` inside the namespace; instance-wide commands refused), `run <argv>` (transient service: `--uid=sandbox-rex`, the namespace, the slice, `RuntimeMaxSec`, `--pipe --wait`) and `stop-run <unit>` (cancellation). Settings in a root-owned `/etc/sandbox-rexenv/helper.json`. One sudoers line for the Sandbox user |
@@ -288,7 +290,8 @@ never on the Mac.
    - pre-seeded edge ports and the hidden-unit behaviour;
    - whether site creation still reaches the resolver;
    - `--path` installs WordPress into `wp_dir`;
-   - DNS and outbound HTTPS inside the namespace;
+   - DNS and outbound HTTPS inside the namespace, and the egress table's refusals
+     (`NamespaceEgressTest`, decision 0010);
    - the two forwards, and the `*.localhost` URL from the host;
    - wp-cli through `run`, and a negative test that it cannot reach Miu's MariaDB;
    - the loopback and mail mu-plugins;
@@ -350,7 +353,8 @@ All grilling questions are decided above. One thing remains:
 **Install go-ahead for slice 0 on xspeed-dev.** It installs:
 - user `sandbox-rex`;
 - `/var/lib/sandbox-rexenv` and `/opt/sandbox-rexenv/<sha>`;
-- the `sandbox-rexenv` netns with `pasta`, and the `passt` package if missing;
+- the `sandbox-rexenv` netns with `pasta` and its egress table, and the `passt` and
+  `nftables` packages if missing;
 - `sandbox-rexenv.service` and `sandbox-rexenv.slice`;
 - the helper and one sudoers line;
 - the Sandbox user added to group `sandbox-rex`.

@@ -47,7 +47,9 @@ class TestInstallerDryRun(unittest.TestCase):
                          "would write /etc/systemd/system/sandbox-rexenv.service",
                          "would write /etc/sandbox-rexenv/helper.json",
                          "would write /etc/sudoers.d/sandbox-rexenv",
-                         "NOPASSWD: /usr/local/libexec/sandbox-rexenv-helper"):
+                         "NOPASSWD: /usr/local/libexec/sandbox-rexenv-helper",
+                         "sandbox-rexenv-fw.py /usr/local/libexec/sandbox-rexenv-fw",
+                         "would run: /usr/local/libexec/sandbox-rexenv-fw load"):
             self.assertIn(expected, out)
         self.assertIn("config set edge_http_port 28180", out)
         self.assertIn("config set edge_https_port 28543", out)
@@ -64,6 +66,20 @@ class TestInstallerDryRun(unittest.TestCase):
                 capture_output=True, text=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match", result.stderr)
+
+    def test_allowed_root_that_cannot_go_into_bindpaths_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            deb = Path(directory, "rexenv.deb")
+            deb.write_bytes(b"x")
+            root = Path(directory, "has space")
+            root.mkdir()
+            result = subprocess.run(
+                ["bash", str(SCRIPT), "--deb", str(deb),
+                 "--deb-sha256", hashlib.sha256(b"x").hexdigest(),
+                 "--controller-user", getpass.getuser(), "--allowed-root", str(root)],
+                capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("may hold only", result.stderr)
 
     def test_uninstall_dry_run_keeps_data_unless_purged(self):
         result = subprocess.run(["bash", str(SCRIPT), "--uninstall"],
@@ -91,6 +107,43 @@ def helper_json_program():
     start = next(i for i, line in enumerate(lines) if line.endswith("<<'HELPER_JSON'"))
     end = lines.index("HELPER_JSON", start)
     return "\n".join(lines[start + 1:end]) + "\n"
+
+
+def first_upstream_dns_function():
+    text = SCRIPT.read_text()
+    start = text.index("first_upstream_dns() {")
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+class TestUpstreamDns(unittest.TestCase):
+    """Under set -euo pipefail, two files that both name a server must not end the installer (exit 141)."""
+
+    def pick(self, *contents):
+        with tempfile.TemporaryDirectory() as directory:
+            files = []
+            for index, content in enumerate(contents):
+                path = Path(directory, f"resolv{index}.conf")
+                path.write_text(content)
+                files.append(str(path))
+            script = ("set -euo pipefail\n" + first_upstream_dns_function()
+                      + 'value=$(first_upstream_dns "$@")\necho "picked=${value:-none}"\n')
+            return subprocess.run(["bash", "-c", script, "bash", *files, "/nonexistent/resolv.conf"],
+                                  capture_output=True, text=True, timeout=30)
+
+    def test_both_files_with_a_server_take_the_first(self):
+        many = "".join(f"nameserver 192.0.2.{i}\n" for i in range(1, 200))
+        result = self.pick(many, "nameserver 198.51.100.1\n" * 5000)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "picked=192.0.2.1")
+
+    def test_loopback_and_ipv6_are_skipped_for_the_next_file(self):
+        result = self.pick("nameserver 127.0.0.53\nnameserver ::1\n", "nameserver 203.0.113.9\n")
+        self.assertEqual(result.stdout.strip(), "picked=203.0.113.9")
+
+    def test_none_found_falls_through_quietly(self):
+        result = self.pick("search example\n")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "picked=none"))
+        self.assertNotIn("| head -n 1", SCRIPT.read_text().split("first_upstream_dns() {", 1)[1][:600])
 
 
 class TestInstallerText(unittest.TestCase):

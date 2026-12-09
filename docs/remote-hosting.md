@@ -1766,13 +1766,23 @@ it, then drop each of its targets from local state:
 ./sb host forget --remote oldvps --target my-site/production --confirm
 ```
 
-`host forget` contacts nothing: no SSH, no Cloudflare and no lifetime store. It refuses
-(`remote_still_registered`) while the remote is still registered, so a live server's target
-always goes through `host destroy`. Under the local state lock it removes the target's entry
-(and the entries of targets with the same Compose name), its `dns_cleanup_pending` rows and
-its `coverage_release_pending` marker. The output lists the DNS rows the entry held (zone,
-record id, name, type, content, and whether another target saved the same record), because
-nothing records them afterwards: those Cloudflare records stay until removed there.
+`host forget` contacts nothing: no SSH, no Cloudflare, no tailnet and no lifetime store.
+Under the remote's registration lock it refuses (`remote_still_registered`) while the remote
+is still registered, so a live server's target always goes through `host destroy`. It then
+takes the same target locks as `host destroy` and the local state lock (`operation_busy` when
+another host operation holds one), and removes:
+
+- the target's entry, plus any placeholder an interrupted destroy left on a target with the
+  same Compose name. A real target with that name is kept;
+- its `dns_cleanup_pending` rows and `coverage_release_pending` marker, also when no entry is
+  left (state `markers_only`, then `markers_cleared`);
+- this machine's `sb host stack` records for the target and their local files, as `stack down`
+  would. Their mail names are left for the next apply to sweep.
+
+The output lists every DNS row the entry and its cleanup rows held (zone, record id, name,
+type, content, and whether another target saved the same record), and each pending coverage
+zone, because nothing records them afterwards: those Cloudflare records stay until removed
+there. A row saved before snapshots existed shows its last saved value.
 
 ### Stack templates (`sb host stack`, spec 071)
 

@@ -9647,21 +9647,25 @@ def _host_apply_lock_wait(args) -> int:
 def _cmd_host_forget(args) -> None:
     """Drop the local state entry of a target whose server is gone; dry run without --confirm."""
     from sandbox.hosting import destroy
+    from sandbox.commands.host_stack import forget_unreachable_target_stacks
+
+    def fail(code: str, message: str):
+        if args.json:
+            print(json.dumps({"ok": False, "code": code, "error": message}, sort_keys=True))
+            raise SystemExit(1)
+        die(message)
+
     if not getattr(args, "remote", None):
-        die("host forget requires --remote and --target <project>/<environment>")
+        fail("invalid_target", "host forget requires --remote and --target <project>/<environment>")
     try:
         project, environment = destroy.parse_target(getattr(args, "target", None) or "")
-        result = destroy.forget(args.remote, project, environment,
-                                registered=bool(remote.get_remote(args.remote, adopt_joined=False)),
-                                confirm=bool(args.confirm))
+        result = destroy.forget(
+            args.remote, project, environment, confirm=bool(args.confirm),
+            stacks=lambda confirm: forget_unreachable_target_stacks(args.remote, project, environment, confirm))
     except TimeoutError:
-        die("another host operation holds the local state lock")
+        fail("operation_busy", "another host operation holds this target or the local state lock")
     except hosting.HostingError as exc:
-        if args.json:
-            print(json.dumps({"ok": False, "code": getattr(exc, "code", "host_forget_failed"),
-                              "error": str(exc)}, sort_keys=True))
-            raise SystemExit(1)
-        die(str(exc))
+        fail(getattr(exc, "code", "host_forget_failed"), str(exc))
     if args.json:
         print(json.dumps({"ok": True, "confirmed": bool(args.confirm), **result}, sort_keys=True))
     else:

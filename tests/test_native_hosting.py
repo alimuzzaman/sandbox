@@ -138,6 +138,8 @@ class FakeRex:
         if verb == "info":
             return dict(self.sites[name])
         if verb == "delete":
+            if "--yes" not in argv:
+                raise RexError("rexenv_failed", "rex: aborted (nothing deleted)", returncode=1)
             del self.sites[name]
             return {"deleted": name}
         if verb == "start":
@@ -517,7 +519,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(removed_routes, [INCARNATION])
         self.assertEqual(removed_dirs, ["/home/sb/sandbox/runtime/hosts/hub/dev/wp"])
         self.assertEqual(self.rex.sites, {})
-        self.assertIn(("site", "delete", "sb-hub-dev.rex"), self.rex.calls)
+        self.assertIn(("site", "delete", "sb-hub-dev.rex", "--yes"), self.rex.calls)
         self.assertEqual(self.host.state, "absent")
         self.assertEqual(self.host.files, {})
         self.assertEqual(self.probed, [])
@@ -552,7 +554,7 @@ class ServiceTests(unittest.TestCase):
             route_remover=lambda rec: {}, wp_dir_remover=removed.append)
         self.assertEqual((result["ok"], result["code"]), (False, "site_id_mismatch"))
         self.assertIn("sb-hub-dev.rex", self.rex.sites)
-        self.assertNotIn(("site", "delete", "sb-hub-dev.rex"), self.rex.calls)
+        self.assertNotIn(("site", "delete", "sb-hub-dev.rex", "--yes"), self.rex.calls)
         self.assertEqual(removed, [])
 
     def test_destroy_stops_when_a_step_fails(self):

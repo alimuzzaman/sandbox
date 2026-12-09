@@ -255,7 +255,8 @@ def destroy_native_target(record: NativeTargetRecord, *, rex_client=None, login_
                 return _failure(result, "site_id_mismatch",
                                 f"{service.native_name} reports a different site_id; left in place")
             try:
-                client.rex("site", "delete", service.native_name)
+                # Without --yes rex asks on stdin and aborts.
+                client.rex("site", "delete", service.native_name, "--yes")
             except Exception as exc:
                 if not _not_found(exc):
                     return _failure(result, _rex_code(exc), f"{service.native_name} was not deleted")

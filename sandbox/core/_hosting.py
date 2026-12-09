@@ -699,11 +699,14 @@ def validate_manifest(project_dir: str | Path, environment: str | None = None, *
     return validate_loaded(root, manifest, environment, git_root_observer=git_root_observer)
 
 
-def require_host_guard_check(guard_check) -> None:
-    """A new site baseline may only declare this host's readiness command.
+def require_host_guard_check(guard_check, *, creating: bool = False) -> None:
+    """A site baseline may only declare this host's readiness command.
 
-    Stored targets keep the command they were created with; only apply and
-    claim validation, which reach here, compare it with the host setting.
+    Every manifest validation compares the declared command with the host's
+    ``hosting.site_baseline.guard_check`` when that key is set. When it is
+    unset, only target creation (``creating=True``) refuses; re-validating an
+    existing manifest (share, exec, login, follow) on a machine without the key
+    skips the comparison. Stored targets keep the command they were created with.
     """
     from sandbox.config.host_guards import HostGuardConfigError, host_guard_check
     try:
@@ -711,6 +714,8 @@ def require_host_guard_check(guard_check) -> None:
     except HostGuardConfigError as exc:
         raise HostingRefusal("site_baseline_invalid", str(exc)) from None
     if allowed is None:
+        if not creating:
+            return
         raise HostingRefusal("site_baseline_invalid",
                              "this host sets no hosting.site_baseline.guard_check in sandbox.local.yml")
     if tuple(guard_check) != allowed:

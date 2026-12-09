@@ -68,17 +68,20 @@ hosting:
   starts with an absolute program path and has at most 16 plain arguments.
   Sandbox runs it in the site's WordPress service.
 
-There is no built-in value. An unset `forbidden_roots` forbids no directory.
-An unset `guard_check` allows no readiness command, so every manifest with a
-`site_baseline` is refused (`site_baseline_invalid`) on that machine until the
-key is set. A `sandbox.local.yml` that cannot be read or parsed, or a key that
+There is no built-in value. An unset `forbidden_roots` forbids no directory,
+so set it on every host that runs native targets beside another tenant. An
+unset `guard_check` allows no readiness command for a new site-baseline target:
+creating one is refused (`site_baseline_invalid`) until the key is set. Commands
+that only re-validate an existing manifest (share, exec, login, follow) skip the
+comparison on a machine without the key, and compare it wherever it is set. A `sandbox.local.yml` that cannot be read or parsed, or a key that
 is set but invalid, refuses every native target or new site baseline on that
 machine.
 
 Where each one is read:
 
-- `guard_check` is compared when a manifest is validated (apply and target
-  claim) and when a site-baseline target is created. A stored target keeps the
+- `guard_check`, when set, is compared every time a manifest is validated
+  (apply, target claim, share, exec, login, follow) and when a site-baseline
+  target is created. A stored target keeps the
   command it was created with, so changing the setting later does not make it
   unreadable, but any later step that validates its manifest again refuses
   until the manifest matches the new value. A controller that validates a

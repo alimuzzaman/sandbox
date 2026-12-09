@@ -239,7 +239,7 @@ def target_from_apply(owner: OwnerLocal, validated: dict, runtime: dict, *,
     # ``validated``; stored targets keep theirs (HostedSiteTarget.parse).
     from sandbox.core._hosting import HostingRefusal, require_host_guard_check
     try:
-        require_host_guard_check(capability.guard_check)
+        require_host_guard_check(capability.guard_check, creating=True)
     except HostingRefusal as exc:
         _fail(exc.detail)
     compose = validated["compose"]

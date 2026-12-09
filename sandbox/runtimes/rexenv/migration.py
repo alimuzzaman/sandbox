@@ -197,7 +197,7 @@ def import_into_rexenv(client: RexClient, binding: Mapping[str, Any], wp_dir: Pa
     try:
         files = data.extract_archive(Path(export_dir) / UPLOADS_FILE, staged)
         data.import_database(client, wp_dir, Path(export_dir) / DB_FILE, key=run_key,
-                             timeout=timeout)
+                             timeout=timeout, paths=data.site_php(binding))
         data._swap_uploads(uploads, staged)
     finally:
         shutil.rmtree(staged, ignore_errors=True)
@@ -209,7 +209,7 @@ def import_into_rexenv(client: RexClient, binding: Mapping[str, Any], wp_dir: Pa
                           ["search-replace", old_url, new_url, "--all-tables", "--precise",
                            "--format=count"],
                           timeout=timeout, code="migrate_search_replace_failed",
-                          action="wp search-replace")
+                          action="wp search-replace", paths=data.site_php(binding))
         replaced = result.stdout.strip()
     return {"ok": True, "db_sha256": manifest["db_sha256"], "uploads_files": files,
             "old_url": old_url, "new_url": new_url, "replacements": replaced}
@@ -247,10 +247,11 @@ def verify_rexenv_target(client: RexClient, binding: Mapping[str, Any], wp_dir: 
     facts = export.get("facts") or {}
     run_key = data._run_key(binding, "verify", key)
     checks: list[dict] = []
+    paths = data.site_php(binding)
 
     def wp(suffix: str, *args: str):
         return client.run(f"{run_key}-{suffix}", data.wp_command(wp_dir, *args),
-                          cwd=str(wp_dir), timeout=timeout)
+                          cwd=str(wp_dir), timeout=timeout, paths=paths)
 
     home = wp("home", "option", "get", "home")
     got = home.stdout.strip().rstrip("/")

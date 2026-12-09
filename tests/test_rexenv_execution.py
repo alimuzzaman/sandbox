@@ -66,6 +66,16 @@ class TestCommands(unittest.TestCase):
         self.assertEqual((run["argv"], run["cwd"], run["timeout"], run["env"], run["paths"]),
                          (["npm", "ci"], "/srv/project", 300, {"CI": "1"}, ("/opt/node/bin",)))
 
+    def test_runs_put_the_site_rexenv_php_before_other_paths(self):
+        client = RecordingClient()
+        with mock.patch.object(execution, "php_paths", return_value=("/rex/php-8.3.36",)) as php:
+            execution.exec_cmd(client, BOUND, "/srv/project", ["php", "-v"], key="k5",
+                               paths=["/opt/node/bin"])
+            execution.wp_cli(client, BOUND, "/srv/wp", ["core", "version"], key="k6")
+        php.assert_called_with(BOUND.php_version)
+        self.assertEqual([run["paths"] for run in client.runs],
+                         [("/rex/php-8.3.36", "/opt/node/bin"), ("/rex/php-8.3.36",)])
+
     def test_composer_runs_in_the_project(self):
         client = RecordingClient()
         execution.composer(client, BOUND, "/srv/project", ["install", "--no-interaction"],

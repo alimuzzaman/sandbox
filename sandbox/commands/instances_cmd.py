@@ -1166,14 +1166,16 @@ def _cmd_instance(cfg, args) -> None:
     from sandbox.runtimes.rexenv.composition import is_rexenv_record
     if owner and is_rexenv_record(owner):
         binding = owner.get("rexenv") if isinstance(owner.get("rexenv"), Mapping) else {}
+        # RexEnv deletes the docroot it created with the site.
+        docroot = binding.get("docroot")
         if dry_run:
             _emit_delete_preview(args, _local_delete_preview(owner, "rexenv", {
-                "rexenv_site": binding.get("native_name"), "wp_dir": str(wp_dir(name)),
+                "rexenv_site": binding.get("native_name"), "wp_dir": docroot,
                 "registry_entry": registry_entry}))
             return
         if not args.yes:
             print(f"\n  This deletes RexEnv site {binding.get('native_name') or '(not created)'}, "
-                  f"its database and {wp_dir(name)}.\n")
+                  f"its database and its docroot {docroot or '(none)'}.\n")
             if input(f"  Type the instance name '{name}' to confirm: ").strip() != name:
                 info("cancelled")
                 return

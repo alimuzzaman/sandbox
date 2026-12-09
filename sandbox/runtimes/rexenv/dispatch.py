@@ -64,8 +64,14 @@ def rexenv_binding_for_instance(instance: str) -> dict[str, Any]:
 
 
 def _wp_dir_for_instance(instance: str) -> Path:
-    from sandbox.core import wp_dir
-    return Path(wp_dir(instance))
+    """The docroot RexEnv recorded for the instance's site."""
+    docroot = rexenv_binding_for_instance(instance).get("docroot")
+    if not isinstance(docroot, str) or not docroot:
+        raise rex_data.DataError(
+            "rexenv_docroot_missing",
+            f"instance '{instance}' has no recorded RexEnv docroot; run ensure to finish it",
+        )
+    return Path(docroot)
 
 
 def run_rexenv_wpcli(instance: str, args: list[str], *, check: bool = True,

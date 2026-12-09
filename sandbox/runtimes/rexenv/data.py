@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from sandbox.runtimes.rexenv.client import RexClient, RexError, RunResult
+from sandbox.runtimes.rexenv.client import RexClient, RexError, RunResult, php_paths
 
 MANIFEST = "manifest.json"
 DB_FILE = "db.sql"
@@ -135,6 +135,11 @@ def wp_command(wp_dir: Path, *args: str) -> list[str]:
     return ["wp", f"--path={wp_dir}", *args]
 
 
+def site_php(binding: Mapping[str, Any]) -> tuple[str, ...]:
+    """Run-unit PATH entries for the site's own RexEnv PHP (WP-CLI needs mysqli)."""
+    return php_paths(str(binding.get("php_version") or ""))
+
+
 def _run_key(binding: Mapping[str, Any], operation: str, key: str | None) -> str:
     if key:
         return key
@@ -142,8 +147,10 @@ def _run_key(binding: Mapping[str, Any], operation: str, key: str | None) -> str
 
 
 def _wp(client: RexClient, wp_dir: Path, key: str, args: Sequence[str], *,
-        timeout: int, code: str, action: str, redact: Iterable[str] = ()) -> RunResult:
-    result = client.run(key, wp_command(wp_dir, *args), cwd=str(wp_dir), timeout=timeout)
+        timeout: int, code: str, action: str, redact: Iterable[str] = (),
+        paths: Sequence[str] = ()) -> RunResult:
+    result = client.run(key, wp_command(wp_dir, *args), cwd=str(wp_dir), timeout=timeout,
+                        paths=tuple(paths))
     if result.returncode != 0:
         raise DataError(code, f"{action} failed (exit {result.returncode}): "
                               f"{_tail(result.stderr or result.stdout, redact)}")
@@ -387,7 +394,8 @@ def snapshot(client: RexClient, binding: Mapping[str, Any], wp_dir: Path, snapsh
     os.chmod(staging, 0o2770)
     try:
         _wp(client, wp_dir, f"{run_key}-export", ["db", "export", str(staging / DB_FILE)],
-            timeout=timeout, code="snapshot_db_export_failed", action="wp db export")
+            timeout=timeout, code="snapshot_db_export_failed", action="wp db export",
+            paths=site_php(binding))
         db_path = staging / DB_FILE
         if not db_path.is_file() or db_path.is_symlink() or db_path.stat().st_size == 0:
             raise DataError("snapshot_db_export_failed", "wp db export wrote no database file")
@@ -515,7 +523,8 @@ def restore(client: RexClient, binding: Mapping[str, Any], wp_dir: Path, snapsho
             raise
     run_key = _run_key(binding, "restore", key)
     try:
-        import_database(client, wp_dir, folder / DB_FILE, key=run_key, timeout=timeout)
+        import_database(client, wp_dir, folder / DB_FILE, key=run_key, timeout=timeout,
+                        paths=site_php(binding))
         if staged is not None:
             _swap_uploads(uploads, staged)
             staged = None
@@ -528,13 +537,13 @@ def restore(client: RexClient, binding: Mapping[str, Any], wp_dir: Path, snapsho
 
 
 def import_database(client: RexClient, wp_dir: Path, sql: Path, *, key: str,
-                    timeout: int = 900) -> None:
+                    timeout: int = 900, paths: Sequence[str] = ()) -> None:
     """``wp db reset --yes`` then ``wp db import`` inside the namespace."""
     _wp(client, wp_dir, f"{key}-reset", ["db", "reset", "--yes"], timeout=timeout,
-        code="restore_db_reset_failed", action="wp db reset")
+        code="restore_db_reset_failed", action="wp db reset", paths=paths)
     try:
         _wp(client, wp_dir, f"{key}-import", ["db", "import", str(sql)], timeout=timeout,
-            code="restore_db_import_failed", action="wp db import")
+            code="restore_db_import_failed", action="wp db import", paths=paths)
     except DataError as exc:
         exc.details["database_reset"] = True
         raise
@@ -596,7 +605,7 @@ def db_query(client: RexClient, binding: Mapping[str, Any], wp_dir: Path, sql: s
         raise DataError("sql_write_refused", "this statement writes the database; pass mutate")
     verify_site(client, binding, wp_dir)
     return client.run(_run_key(binding, "db", key), wp_command(wp_dir, "db", "query", sql),
-                      cwd=str(wp_dir), timeout=timeout)
+                      cwd=str(wp_dir), timeout=timeout, paths=site_php(binding))
 
 
 # ---------------------------------------------------------------- logs
@@ -774,10 +783,11 @@ def apply_wp_constants(client: RexClient, binding: Mapping[str, Any], wp_dir: Pa
         return {"ok": True, "set": []}
     verify_site(client, binding, wp_dir)
     run_key = _run_key(binding, "config", key)
+    paths = site_php(binding)
     done = []
     for index, (name, tail, secret) in enumerate(planned):
         result = client.run(f"{run_key}-{index}", wp_command(wp_dir, "config", "set", name, *tail),
-                            cwd=str(wp_dir), timeout=timeout)
+                            cwd=str(wp_dir), timeout=timeout, paths=paths)
         if result.returncode != 0:
             raise DataError("constant_set_failed",
                             f"wp config set {name} failed (exit {result.returncode}): "

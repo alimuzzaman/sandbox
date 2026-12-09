@@ -326,7 +326,7 @@ class CompositionRootTests(unittest.TestCase):
 
 # Stands in for `sudo -n <helper> ...`: keeps a site list, logs every call.
 FAKE_SUDO = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, shutil, sys
 args = sys.argv[1:]
 with open(os.environ["FAKE_REX_LOG"], "a") as log:
     log.write(json.dumps(args) + "\n")
@@ -343,12 +343,19 @@ if verb == "rex":
     if cmd[:2] == ["site", "list"]:
         reply = state["sites"]
     elif cmd[:2] == ["site", "create"]:
-        state["sites"].append({"id": state["next"], "name": cmd[2]})
+        # Like rex without --path: it makes and manages the docroot.
+        assert "--path" not in cmd, cmd
+        docroot = os.path.join(os.environ["FAKE_REX_SITES"], cmd[2])
+        os.makedirs(os.path.join(docroot, "wp-content", "plugins"))
+        state["sites"].append({"id": state["next"], "name": cmd[2], "path": docroot})
         state["next"] += 1
     elif cmd[:2] == ["site", "delete"]:
         if "--yes" not in cmd:
             sys.stderr.write("rex: aborted (nothing deleted)\n")
             sys.exit(1)
+        for site in state["sites"]:
+            if site["name"] == cmd[2]:
+                shutil.rmtree(site["path"], ignore_errors=True)
         state["sites"] = [site for site in state["sites"] if site["name"] != cmd[2]]
     elif cmd[:2] == ["site", "info"]:
         reply = {"status": "running", "php": "8.3"}
@@ -359,18 +366,6 @@ json.dump(state, open(path, "w"))
 '''
 
 
-def _rex_group_missing() -> bool:
-    if not sys.platform.startswith("linux"):
-        return False
-    import grp
-    try:
-        grp.getgrnam("sandbox-rex")
-    except KeyError:
-        return True
-    return False
-
-
-@unittest.skipIf(_rex_group_missing(), "on Linux the site docroot needs the sandbox-rex group")
 class RexEnvThroughTheRealCli(unittest.TestCase):
     """`./sb ensure --runtime rexenv`, status and instance delete, with a fake helper."""
 
@@ -391,11 +386,13 @@ class RexEnvThroughTheRealCli(unittest.TestCase):
         sudo.chmod(sudo.stat().st_mode | stat.S_IXUSR)
         self.log = base / "rex.log"
         self.state = base / "rex.json"
+        self.rex_sites = base / "rex-sites"
         python = os.path.dirname(sys.executable)
         self.env = {
             "HOME": str(base), "SANDBOX_HOME": str(self.home),
             "SANDBOX_PROJECT_ROOTS": str(base / "projects"), "SANDBOX_AUTO_UPDATE": "0",
             "FAKE_REX_LOG": str(self.log), "FAKE_REX_STATE": str(self.state),
+            "FAKE_REX_SITES": str(self.rex_sites),
             "DOCKER_HOST": "unix:///nonexistent/docker.sock", "NO_COLOR": "1",
             "PATH": f"{self.bin}:{python}:/usr/bin:/bin",
         }
@@ -439,7 +436,10 @@ class RexEnvThroughTheRealCli(unittest.TestCase):
         self.assertEqual(record["rexenv"]["native_name"], "sb-demo.rex")
         self.assertEqual(record["url"], "http://demo.localhost:28088")
         self.assertEqual([site["name"] for site in self.sites()], ["sb-demo.rex"])
-        wp_dir = self.home / "runtime" / "wp-demo"
+        # The docroot is the one RexEnv made; Sandbox makes none of its own.
+        wp_dir = self.rex_sites / "sb-demo.rex"
+        self.assertEqual(record["rexenv"]["docroot"], str(wp_dir))
+        self.assertFalse((self.home / "runtime" / "wp-demo").exists())
         self.assertEqual(os.readlink(wp_dir / "wp-content" / "plugins" / "demo"),
                          str(self.project))
         self.assertNotIn("docker", self.log.read_text())

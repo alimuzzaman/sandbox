@@ -1725,14 +1725,17 @@ instance is not blocked by the project's request.
 
 The RexEnv backend is registered but stays `implemented_unproven` until the live suite
 (`tests/live_rexenv_acceptance.py`) passes. It keeps the site binding in the instance's
-registry record (`wordpress_runtime`, `rexenv`), serves the docroot from
-`$SANDBOX_HOME/runtime/wp-<instance>` at `http://<instance>.localhost:28088`, and links
-local plugin paths only: an active WordPress.org or zip plugin is refused, an inactive one
+registry record (`wordpress_runtime`, `rexenv`, including the `docroot`), serves the
+site at `http://<instance>.localhost:28088`, and links local plugin paths only: an active WordPress.org or zip plugin is refused, an inactive one
 is reported as not installed, and on-demand catalog entries are left out. A RexEnv outage
 refuses and never falls back to Docker; a create that cannot reach RexEnv at all leaves
-no record behind. A create also refuses (`wp_dir_conflict`) when the docroot already
-exists and is not an empty directory owned by the Sandbox user, such as the tree a Docker
-instance of the same name left behind; it neither adopts nor deletes that tree. `compose()` refuses an instance recorded as `owned_native`, and so do
+no record behind. RexEnv creates the site without `--path`, so it installs WordPress and
+the database into a docroot it manages (`<RexEnv data>/rexenv/Sites/<site>`, group
+`sandbox-rex`), and deletes that docroot with the site; Sandbox makes and deletes no
+docroot of its own, and never uses `runtime/wp-<instance>`. WP-CLI, `exec` and the data
+commands run on RexEnv's own PHP build for the site's version (the host's PHP may lack
+`mysqli`). A plugin path must be under the helper's allowed roots, or the run unit
+cannot see it. `compose()` refuses an instance recorded as `owned_native`, and so do
 the paths that build a Docker site directly (`sb init`, `sb plugin-check`, the CI
 fan-out). `sb status` and `sb instance delete` act on the recorded instance even after
 the project file changes or its directory is gone. `sb wp`, `snapshot`, `restore`,

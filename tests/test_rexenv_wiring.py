@@ -135,6 +135,17 @@ class RexEnvCliAndServiceWiringTests(unittest.TestCase):
         argv = fake_client.run.call_args.args[1]
         self.assertEqual(argv, ["wp", "--path=/tmp/wp-demo", "core", "version"])
 
+    def test_wp_dir_is_the_docroot_recorded_in_the_binding(self):
+        docroot = "/var/lib/sandbox-rexenv/rexenv/Sites/sb-demo.rex"
+        entry = {"rexenv": {"native_name": "sb-demo.rex", "docroot": docroot}}
+        with mock.patch.object(rex_dispatch, "_registry_entry_for_instance", return_value=entry):
+            self.assertEqual(rex_dispatch._wp_dir_for_instance("demo"), Path(docroot))
+        entry = {"rexenv": {"native_name": "sb-demo.rex"}}
+        with mock.patch.object(rex_dispatch, "_registry_entry_for_instance", return_value=entry), \
+                self.assertRaises(rex_dispatch.rex_data.DataError) as caught:
+            rex_dispatch._wp_dir_for_instance("demo")
+        self.assertEqual(caught.exception.code, "rexenv_docroot_missing")
+
     def test_cmd_snapshot_restore_reset_and_logs_dispatch_rexenv_without_compose(self):
         from sandbox.commands import data as cmd_data
         from sandbox.commands import lifecycle as cmd_lifecycle

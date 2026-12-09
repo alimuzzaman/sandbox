@@ -11,12 +11,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import re
 import subprocess
 from typing import Callable, Mapping, Sequence
 
 DEFAULT_HELPER = "/usr/local/libexec/sandbox-rexenv-helper"
+# RexEnv's own PHP builds, one folder per version (php-8.3.36/php). The host's
+# /usr/bin/php may lack mysqli, so WP-CLI must run on one of these.
+PHP_BIN_ROOT = "/var/lib/sandbox-rexenv/.local/share/rexenv/bin"
 _UNIT_TOKEN = re.compile(r"[^a-z0-9-]+")
+_PHP_DIR = re.compile(r"php-(\d+)\.(\d+)\.(\d+)")
 
 
 class RexError(RuntimeError):
@@ -26,6 +31,32 @@ class RexError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.returncode = returncode
+
+
+def php_paths(version: str, *, root: str | None = None) -> tuple[str, ...]:
+    """The run-unit PATH entry holding RexEnv's newest PHP ``version`` build.
+
+    Returns nothing when ``root`` does not exist (not a RexEnv host); refuses
+    when it exists but holds no build of that version.
+    """
+    root = root or PHP_BIN_ROOT
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return ()
+    except OSError as exc:
+        raise RexError("rexenv_php_unavailable", f"cannot list {root}: "
+                       f"{exc.strerror or exc}") from exc
+    builds = []
+    for name in names:
+        match = _PHP_DIR.fullmatch(name)
+        if match and f"{match[1]}.{match[2]}" == version \
+                and os.path.isfile(os.path.join(root, name, "php")):
+            builds.append((int(match[3]), name))
+    if not builds:
+        raise RexError("rexenv_php_unavailable", f"RexEnv has no PHP {version} build "
+                       f"under {root}")
+    return (os.path.join(root, max(builds)[1]),)
 
 
 @dataclass(frozen=True)

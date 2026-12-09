@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+import os
 import re
 from urllib.parse import urlsplit
 
@@ -84,6 +85,15 @@ def _site_id(value: object) -> str | None:
     return value
 
 
+def _docroot(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or "\x00" in value or not os.path.isabs(value) \
+            or os.path.normpath(value) != value or value == os.sep:
+        raise BindingError("invalid_binding", "docroot is invalid")
+    return value
+
+
 @dataclass(frozen=True)
 class RexEnvBinding:
     native_name: str
@@ -93,6 +103,8 @@ class RexEnvBinding:
     generation: int = 1
     server: str = "nginx"
     pending_operation_id: str | None = None
+    # The folder RexEnv created and serves for this site (``site list`` path).
+    docroot: str | None = None
 
     def __post_init__(self) -> None:
         if not is_native_name(self.native_name):
@@ -101,6 +113,7 @@ class RexEnvBinding:
         if not isinstance(self.php_version, str) or not _PHP_RE.fullmatch(self.php_version):
             raise BindingError("invalid_binding", "PHP version is invalid")
         object.__setattr__(self, "site_id", _site_id(self.site_id))
+        object.__setattr__(self, "docroot", _docroot(self.docroot))
         if isinstance(self.generation, bool) or not isinstance(self.generation, int) \
                 or self.generation < 1:
             raise BindingError("invalid_binding", "generation is invalid")
@@ -140,7 +153,8 @@ class RexEnvBinding:
         return {"native_name": self.native_name, "site_id": self.site_id,
                 "generation": self.generation, "canonical_url": self.canonical_url,
                 "php_version": self.php_version, "server": self.server,
-                "pending_operation_id": self.pending_operation_id}
+                "pending_operation_id": self.pending_operation_id,
+                "docroot": self.docroot}
 
     @classmethod
     def from_dict(cls, value: object) -> "RexEnvBinding":
@@ -148,7 +162,7 @@ class RexEnvBinding:
         if not isinstance(value, Mapping):
             raise BindingError("invalid_binding", "binding must be a mapping")
         allowed = {"native_name", "site_id", "generation", "canonical_url",
-                   "php_version", "server", "pending_operation_id"}
+                   "php_version", "server", "pending_operation_id", "docroot"}
         unknown = set(value) - allowed
         if unknown:
             raise BindingError("invalid_binding", f"binding has unknown keys: {sorted(unknown)}")
@@ -202,7 +216,8 @@ def reconcile_pending_binding(client, binding: RexEnvBinding, *,
 
     A bound binding is returned unchanged. A pending one is bound when exactly
     one site has its native name, stays pending when none does (create has not
-    happened), and refuses when several do or the match has no id.
+    happened), and refuses when several do or the match has no id. The match's
+    ``path`` is recorded as the docroot, since RexEnv chose it.
     """
     if not binding.pending:
         return binding
@@ -215,4 +230,8 @@ def reconcile_pending_binding(client, binding: RexEnvBinding, *,
                            f"{binding.native_name}; refusing to guess")
     if rows[0]["site_id"] is None:
         raise BindingError("rexenv_bad_reply", f"RexEnv site {binding.native_name} has no id")
-    return binding.bound(rows[0]["site_id"])
+    bound = binding.bound(rows[0]["site_id"])
+    path = rows[0]["row"].get("path")
+    if bound.docroot is None and path is not None:
+        bound = replace(bound, docroot=_docroot(path))
+    return bound

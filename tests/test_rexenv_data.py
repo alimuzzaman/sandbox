@@ -7,6 +7,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import urllib.error
 
 from sandbox.runtimes.rexenv import data
@@ -38,7 +39,7 @@ class FakeClient:
                           {"id": "other", "domain": "miu-site.rex", "path": "/srv/x"}]}
 
     def run(self, key, argv, *, cwd, timeout, env=None, paths=()):
-        self.runs.append({"key": key, "argv": list(argv), "cwd": cwd})
+        self.runs.append({"key": key, "argv": list(argv), "cwd": cwd, "paths": tuple(paths)})
         words = argv[2:]
         verb = " ".join(words[:2])
         if verb in self.fail:
@@ -296,6 +297,15 @@ class TestDbQuery(Base):
         self.assertEqual(len(client.runs), 1)
         data.db_query(client, self.binding, self.wp_dir, "DELETE FROM wp_options", mutate=True)
         self.assertEqual(len(client.runs), 2)
+
+    def test_wp_cli_runs_on_the_site_rexenv_php(self):
+        client = self.client()
+        with mock.patch.object(data, "php_paths", return_value=("/rex/php-8.3.36",)) as php:
+            data.db_query(client, self.binding, self.wp_dir, "SELECT 1")
+            data.apply_wp_constants(client, self.binding, self.wp_dir, {"WP_DEBUG": True})
+            data.snapshot(client, self.binding, self.wp_dir, self.snapshots, "s1")
+        php.assert_called_with("8.3.4")
+        self.assertEqual({run["paths"] for run in client.runs}, {("/rex/php-8.3.36",)})
 
     def test_strings_do_not_trigger_the_write_guard(self):
         self.assertEqual(data.classify_sql("SELECT 'delete; drop' AS x"), "read")

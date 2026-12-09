@@ -4,11 +4,29 @@ import subprocess
 import unittest
 from unittest import mock
 
-from sandbox.runtimes.rexenv.client import RexClient, RexError, run_unit_name
+from sandbox.runtimes.rexenv.client import RexClient, RexError, php_paths, run_unit_name
 
 
 def completed(returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+class TestPhpPaths(unittest.TestCase):
+    def test_picks_the_newest_build_of_the_site_version(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("php-8.3.9", "php-8.3.36", "php-8.2.50", "php-fpm-8.3.40", "php-8.3.37"):
+                Path(root, name).mkdir()
+            for name in ("php-8.3.9", "php-8.3.36", "php-8.2.50"):
+                Path(root, name, "php").write_text("")
+            # php-8.3.37 has no php binary and the fpm build is not a CLI.
+            self.assertEqual(php_paths("8.3", root=root), (str(Path(root, "php-8.3.36")),))
+            self.assertEqual(php_paths("8.2", root=root), (str(Path(root, "php-8.2.50")),))
+            with self.assertRaises(RexError) as caught:
+                php_paths("7.4", root=root)
+            self.assertEqual(caught.exception.code, "rexenv_php_unavailable")
+            self.assertEqual(php_paths("8.3", root=str(Path(root, "missing"))), ())
 
 
 class TestRexClient(unittest.TestCase):

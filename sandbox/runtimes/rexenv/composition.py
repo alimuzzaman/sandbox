@@ -189,6 +189,10 @@ class SiteResolver:
                       wordpress_runtime=dict(RUNTIME_RECORD))
         return name
 
+    def _docroot(self, instance: str, binding: Mapping) -> str:
+        """RexEnv's own docroot once bound; Sandbox's path only before create."""
+        return str(binding.get("docroot") or os.fspath(self._wp_dir(instance)))
+
     def _recorded_site(self, request: OperationRequest) -> RexEnvSite:
         """The site an existing record names, without reading the project.
 
@@ -206,7 +210,7 @@ class SiteResolver:
         binding = self._load_binding(instance) or {}
         return RexEnvSite(
             instance=instance,
-            wp_dir=os.fspath(self._wp_dir(instance)),
+            wp_dir=self._docroot(instance, binding),
             php_version=str(binding.get("php_version") or DEFAULT_PHP),
             canonical_url=str(binding.get("canonical_url") or canonical_url(instance)),
             server=str(binding.get("server") or "nginx"),
@@ -243,7 +247,7 @@ class SiteResolver:
                          f"not installed: {', '.join(skipped)}")
         return RexEnvSite(
             instance=instance,
-            wp_dir=os.fspath(self._wp_dir(instance)),
+            wp_dir=self._docroot(instance, binding),
             php_version=php,
             canonical_url=str(binding.get("canonical_url") or canonical_url(instance)),
             **features,

@@ -15,7 +15,7 @@ import os
 import re
 
 from .binding import RexEnvBinding
-from .client import RexError, RunResult, run_unit_name
+from .client import RexError, RunResult, php_paths, run_unit_name
 
 WP_CLI = "wp"
 COMPOSER = "composer"
@@ -71,6 +71,8 @@ def run_bound(client, binding: RexEnvBinding, argv: Sequence[str], *, key: str, 
     command = _argv(argv, "run")
     cwd = _directory(cwd, "cwd")
     timeout = _timeout(timeout)
+    # The site's own RexEnv PHP first: the host's php may lack mysqli.
+    paths = (*php_paths(binding.php_version), *paths)
     try:
         return client.run(key, list(command), cwd=cwd, timeout=timeout,
                           env=dict(env or {}), paths=tuple(paths))

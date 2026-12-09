@@ -39,7 +39,7 @@ Prior art:
 | 5 | Route at `compose()` and the other primitives | Callers pass raw Compose argv (`compose("exec", "-T", "db", …)`); the ensure path checks Docker, allocates ports and writes Compose before booting (Sol, Neon) | Select the runtime at the operation boundary, before any Docker code. `compose()` only refuses for a RexEnv instance, as a guard |
 | 6 | Home URL never set; `http://<native>:18088` for unexposed sites | RexEnv installs with `https://<native>.rex`; an alias only changes nginx `server_name`; the host cannot resolve or reach the namespace's 18088 (all three) | One canonical URL chosen at create and pinned with `WP_HOME`/`WP_SITEURL` (section 6) |
 | 7 | Self-requests leave the namespace through the front door | Sandbox already has a loopback mu-plugin (`_write_loopback_muplugin`, `core/_provision.py:136`); a private target's gate would refuse wp-cron through the front door. The mail mu-plugin hard-codes `mailpit:1025` (Opus, Neon) | RexEnv variants of both mu-plugins: self-requests to `127.0.0.1:18088` with the site's Host, mail to `127.0.0.1:11025` |
-| 8 | A `file-put` helper verb and a read-only ACL on the plugin source | Sandbox writes into `wp_dir(inst)` from 38 places; composer, npm and wp-cli write into the plugin checkout (Opus, Neon) | Shared group and setgid directories (section 5); docroot = Sandbox's own `wp_dir` through `rex site create --path` |
+| 8 | A `file-put` helper verb and a read-only ACL on the plugin source | Sandbox writes into `wp_dir(inst)` from 38 places; composer, npm and wp-cli write into the plugin checkout (Opus, Neon) | Shared group and setgid directories (section 5); docroot = Sandbox's own `wp_dir` through `rex site create --path`. **Superseded 2026-12-09:** the installed `rex` adopts a `--path` folder without installing WordPress or a database, so the site is created without `--path` and Sandbox records RexEnv's managed docroot in the binding |
 | 9 | Root-owned record store plus a six-verb helper | Not needed for Sandbox's own instance; a `site_id=None` record wedges after a crash between create and readback (all three) | Binding lives in the instance block and registry; a two-verb helper (section 5) |
 | 10 | Exec in a transient scope | A scope cannot take `NetworkNamespacePath=` (Opus) | A transient service: `systemd-run --pipe --wait` |
 | 11 | wp-cli on the host | wp-config says `DB_HOST 127.0.0.1:13307`, root, empty password; on the host that is Miu's MariaDB, so `wp db reset` would drop Miu's databases (Opus) | Every WordPress and PHP command runs inside the namespace. The live suite has a negative test for this |
@@ -80,8 +80,13 @@ Facts for the installer and client (RexEnv `fc55cca6`, read for slice 2):
   `site delete` leaves such a folder in place. Observed on xspeed-dev on 2026-12-09:
   the installed `rex` adopts the folder as-is. It writes no files and creates no
   database (`site info` shows `dbCreated: null`, `wp.isWordpress: false`), so the
-  RexEnv create path does not yet produce a WordPress site. `site delete` asks on
-  stdin and aborts unless given `--yes`.
+  `--path` create cannot produce a WordPress site. Without `--path`, `rex` installs
+  WordPress and its database into `<home>/rexenv/Sites/<domain>` (`docrootManaged:
+  true`, group `sandbox-rex`, mode 2775) and deletes that folder with the site, so
+  the adapter creates sites that way. `site delete` asks on stdin and aborts unless
+  given `--yes`. The host's `/usr/bin/php` may lack `mysqli`; WP-CLI runs on
+  RexEnv's own build, `<home>/.local/share/rexenv/bin/php-<version>/php`, put first on
+  the run unit's `PATH`.
 
 ## 1. Runtime abstraction
 
@@ -116,10 +121,10 @@ Facts for the installer and client (RexEnv `fc55cca6`, read for slice 2):
 
 | Command | Docker today | RexEnv |
 |---|---|---|
-| create (`init`, `ensure --create`) | compose render, `compose up`, `wp core install` in a container | write the pending binding (native name, operation id) to the instance block; `rex site create <native> --type wordpress --php <v> --db mariadb --server nginx --path <wp_dir>`; read back `site_id`; pin `WP_HOME`/`WP_SITEURL`; link the plugin; mu-plugins, constants and admin user through wp-cli. A pending binding with no `site_id` is reconciled by listing sites by native name, never left wedged |
+| create (`init`, `ensure --create`) | compose render, `compose up`, `wp core install` in a container | write the pending binding (native name, operation id) to the instance block; `rex site create <native> --type wordpress --php <v> --db mariadb --server nginx` (no `--path`); read back `site_id` and the managed docroot; pin `WP_HOME`/`WP_SITEURL`; link the plugin; mu-plugins, constants and admin user through wp-cli. A pending binding with no `site_id` is reconciled by listing sites by native name, never left wedged |
 | start (`up`, resume) | `compose up -d` | `rex site start <native>` |
 | stop (`down`, suspend) | `compose stop` | `rex site stop <native>`. Never an instance-wide stop |
-| delete | `compose down -v`, remove files | `rex site delete` only on a `site_id` match, re-list, then Sandbox removes `wp_dir` (RexEnv never deletes a `--path` folder) |
+| delete | `compose down -v`, remove files | `rex site delete --yes` only on a `site_id` match, then re-list; RexEnv deletes its managed docroot, and Sandbox removes no folder |
 | apply | regenerate, recreate | PHP pin: `rex site php`; constants: `wp config set`; a web-tier change recreates |
 | exec, wp-cli, eval, composer, PHPUnit | `compose exec`/`run` | the `run` verb: inside the namespace, as `sandbox-rex`, in the slice, with RexEnv's PHP and database clients on `PATH`, cwd = docroot or project, `RuntimeMaxSec`, bound to the durable job; cancellation stops the whole unit |
 | db | wp-cli in a container | wp-cli through `run` |
@@ -292,7 +297,8 @@ never on the Mac.
      files;
    - pre-seeded edge ports and the hidden-unit behaviour;
    - whether site creation still reaches the resolver;
-   - `--path` installs WordPress into `wp_dir`;
+   - create installs WordPress into RexEnv's managed docroot (it does not with
+     `--path`; see the note above);
    - DNS and outbound HTTPS inside the namespace, and the egress table's refusals
      (`NamespaceEgressTest`, decision 0010);
    - the two forwards, and the `*.localhost` URL from the host;
@@ -347,7 +353,10 @@ to one check per entry point.
   a native request without an explicit choice and without an instance is refused
   (`explicit_selection_required`) instead of becoming a Docker site; `sb status` and
   `sb instance delete` route RexEnv instances to the backend.
-- **Slice 6 has not run on a Linux host yet.** `tests/live_rexenv_acceptance.py` runs
+- **Managed docroot** (`feat/rexenv-managed-docroot`): the first live runs showed
+  `--path` creates no WordPress site, so sites are created without it; the binding
+  records RexEnv's docroot and WP-CLI runs on RexEnv's PHP.
+- **Slice 6 has not passed on a Linux host yet.** `tests/live_rexenv_acceptance.py` runs
   on xspeed-dev after a runtime migrate that includes the registration. Until it
   passes, the adapter is not qualified on Linux and is not marked adoptable.
 - **Not started:** slice 7 (installer default and docs).

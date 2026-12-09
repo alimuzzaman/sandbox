@@ -20,9 +20,6 @@ from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
-import sys
 from types import MappingProxyType
 from typing import Any, Protocol
 import uuid
@@ -34,7 +31,6 @@ from .binding import (BindingError, RexEnvBinding, is_native_name, list_sites,
                       reconcile_pending_binding, site_with_id, url_host)
 from .client import RexError
 
-REX_GROUP = "sandbox-rex"
 NAMESPACE_HTTP_PORT = 18088
 MAIL_SMTP_PORT = 11025
 DOCKER_ALTERNATIVE = ("Create this site with --runtime docker "
@@ -235,69 +231,6 @@ def mail_mu_plugin() -> str:
     )
 
 
-def prepare_shared_dir(path: str, *, group: str = REX_GROUP, platform: str | None = None,
-                       runner: Callable[..., Any] = subprocess.run) -> dict:
-    """Create ``path`` so both the Sandbox user and the instance user can write it.
-
-    Linux: group ``sandbox-rex``, setgid, mode 2775 and a default ACL when
-    ``setfacl`` exists. Elsewhere (developer machines, tests) only the
-    directory is created.
-    """
-    target = Path(path)
-    target.mkdir(parents=True, exist_ok=True)
-    if not (platform or sys.platform).startswith("linux"):
-        return {"shared": False, "reason": "not_linux"}
-    import grp
-    try:
-        gid = grp.getgrnam(group).gr_gid
-    except KeyError as exc:
-        raise RexError("rexenv_not_installed", f"group {group} does not exist; "
-                       "install the Sandbox RexEnv instance first") from exc
-    os.chown(target, -1, gid)
-    os.chmod(target, 0o2775)
-    setfacl = shutil.which("setfacl")
-    if setfacl:
-        runner([setfacl, "-m", f"g:{group}:rwX,d:g:{group}:rwX", str(target)],
-               capture_output=True, text=True, timeout=30, check=False)
-    return {"shared": True, "acl": bool(setfacl)}
-
-
-def wp_dir_conflict(path: str) -> str | None:
-    """Why ``path`` cannot become a new site's docroot, or None when it can.
-
-    A leftover tree (a Docker instance of the same name leaves its files
-    owned by the container user) must not be adopted, chowned or deleted.
-    """
-    target = Path(path)
-    try:
-        stat = target.lstat()
-    except FileNotFoundError:
-        return None
-    if target.is_symlink() or not target.is_dir():
-        return "is not a directory"
-    if stat.st_uid != os.getuid():
-        return f"belongs to uid {stat.st_uid}, not this user"
-    try:
-        if any(target.iterdir()):
-            return "is not empty"
-    except OSError:
-        return "cannot be read"
-    return None
-
-
-def remove_wp_dir(path: str) -> bool:
-    """Remove Sandbox's own docroot after RexEnv confirmed the site is gone."""
-    target = Path(path)
-    if not target.is_absolute() or len(target.parts) < 4:
-        raise RexEnvRefusal("unsafe_path", "refusing to remove a shallow wp_dir")
-    if target.is_symlink():
-        raise RexEnvRefusal("unsafe_path", "refusing to remove a symlinked wp_dir")
-    if not target.exists():
-        return False
-    shutil.rmtree(target)
-    return True
-
-
 def probe_http(url: str, timeout: float = 5) -> int | None:
     """HTTP status of one GET without following redirects; None when unreachable."""
     import urllib.error
@@ -362,18 +295,12 @@ class RexEnvBackend:
 
     def __init__(self, client, *, store: BindingStore,
                  resolve_site: Callable[[OperationRequest], RexEnvSite] | None = None,
-                 prepare_dir: Callable[[str], Any] = prepare_shared_dir,
-                 remove_dir: Callable[[str], Any] = remove_wp_dir,
-                 dir_conflict: Callable[[str], str | None] = wp_dir_conflict,
                  http_probe: Callable[[str], int | None] = probe_http,
                  tool_paths: Sequence[str] = (),
                  operation_id: Callable[[], str] = lambda: uuid.uuid4().hex) -> None:
         self.client = client
         self.store = store
         self.resolve_site = resolve_site
-        self.prepare_dir = prepare_dir
-        self.remove_dir = remove_dir
-        self.dir_conflict = dir_conflict
         self.http_probe = http_probe
         self.tool_paths = tuple(tool_paths)
         self.operation_id = operation_id
@@ -450,16 +377,6 @@ class RexEnvBackend:
                                 "use ensure or apply")
         fresh = binding is None
         if binding is None:
-            conflict = self.dir_conflict(site.wp_dir)
-            if conflict:
-                # Drop the reservation: nothing was created, and a pending
-                # binding would let delete remove a tree this site never owned.
-                self._save(site.instance, None)
-                raise RexEnvRefusal("wp_dir_conflict", f"{site.wp_dir} already exists and "
-                                    f"{conflict}; nothing was created",
-                                    suggestion="Remove that directory (it is likely left by "
-                                    "a Docker instance of the same name) or pick another "
-                                    "label, then ensure again.")
             binding = pending_binding(site.instance, php_version=site.php_version,
                                       canonical=site.canonical_url,
                                       operation_id=self.operation_id(),
@@ -480,18 +397,13 @@ class RexEnvBackend:
                     self._save(site.instance, None)
                 raise
             if binding.pending:
-                try:
-                    self.prepare_dir(site.wp_dir)
-                except OSError as exc:
-                    if fresh:
-                        self._save(site.instance, None)
-                    raise RexError("wp_dir_unwritable", f"cannot prepare {site.wp_dir}: "
-                                   f"{exc.strerror or exc}") from exc
                 trace.mutated = True
+                # No --path: rex then installs WordPress and its database into a
+                # docroot it manages (and deletes with the site). With --path it
+                # adopts the folder as-is and installs nothing.
                 self.client.rex("site", "create", binding.native_name, "--type", "wordpress",
                                 "--php", binding.php_version, "--db", "mariadb",
-                                "--server", binding.server, "--path", site.wp_dir,
-                                timeout=900)
+                                "--server", binding.server, timeout=900)
                 created = True
                 binding = reconcile_pending_binding(self.client, binding)
                 if binding.pending:
@@ -499,12 +411,30 @@ class RexEnvBackend:
                                    f"{binding.native_name} after create; ensure again to "
                                    "reconcile")
             self._save(site.instance, binding)
+        if binding.docroot is None:
+            binding = self._adopt_docroot(binding)
+            if binding.docroot is not None:
+                self._save(site.instance, binding)
+        if binding.docroot is None:
+            raise RexError("site_docroot_missing", f"RexEnv did not report a docroot for "
+                           f"{binding.native_name}; ensure again to reconcile")
+        site = replace(site, wp_dir=binding.docroot)
         trace.mutated = True
         finished = self._finish_site(binding, site, key=key)
         binding = binding.settled()
         self._save(site.instance, binding)
         return {"state": "created" if created else "reconciled",
                 "binding": binding.to_dict(), **finished}
+
+    def _adopt_docroot(self, binding: RexEnvBinding) -> RexEnvBinding:
+        """Record the docroot of the listed site carrying this binding's id."""
+        rows = matching_sites(list_sites(self.client), binding.native_name)
+        if len(rows) != 1 or rows[0]["site_id"] != binding.site_id:
+            return binding
+        path = rows[0]["row"].get("path")
+        if path is None:
+            return binding
+        return replace(binding, docroot=path)
 
     def _bound(self, instance: str, *, trace: _Trace | None = None) -> RexEnvBinding:
         binding = self.load_binding(instance)
@@ -576,16 +506,10 @@ class RexEnvBackend:
                 if matching_sites(list_sites(self.client), binding.native_name):
                     raise RexError("site_delete_unconfirmed", f"{binding.native_name} is "
                                    "still listed after delete")
-        try:
-            removed = bool(self.remove_dir(site.wp_dir))
-        except OSError as exc:
-            # The binding stays, so delete can run again once the tree is fixed.
-            raise RexError("wp_dir_remove_failed", f"cannot remove {site.wp_dir}: "
-                           f"{exc.strerror or exc}; fix its permissions and delete "
-                           "again") from exc
+        # rex deleted the docroot with the site: it created and manages it.
         trace.mutated = True
         self._save(site.instance, None)
-        return {"state": "deleted", "removed_wp_dir": removed,
+        return {"state": "deleted", "removed_wp_dir": not os.path.exists(site.wp_dir),
                 "site_id": binding.site_id}
 
     def apply(self, site: RexEnvSite, *, trace: _Trace | None = None) -> dict:

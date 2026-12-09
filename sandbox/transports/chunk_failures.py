@@ -4,9 +4,9 @@ from __future__ import annotations
 import re
 import shlex
 
-CODES=frozenset('unsafe_chunk_entry unsafe_chunk_cache duplicate_chunk_key chunk_manifest_invalid chunk_protocol_invalid chunk_streams_invalid chunk_session_unavailable chunk_duplicate_busy chunk_hash_mismatch bundle_hash_mismatch target_busy partial_cache_full chunk_writers_active chunk_load_unknown reservation_missing reservation_owner_mismatch reservation_store_unsafe reservation_ledger_unsafe reservation_ledger_invalid reservation_lock_busy chunk_no_space chunk_permission_denied chunk_missing chunk_timeout chunk_operation_failed'.split())
-PHASES=frozenset('worker_start receiver_setup coordinator_setup chunk_receive manifest await_finalize bundle_verify docker_load cache_cleanup reservation_release'.split())
-VALUES=frozenset('expected_mode actual_mode expected_uid actual_uid links index expected_bytes actual_bytes expected_sha256 actual_sha256 plans max_plans retained_bytes_limit cached_bytes missing_bytes active_bundle_bytes chunks verified_chunks docker_exit errno entries max_entries timeout_seconds'.split())
+CODES=frozenset('unsafe_chunk_entry unsafe_chunk_cache duplicate_chunk_key chunk_manifest_invalid chunk_protocol_invalid chunk_streams_invalid chunk_session_unavailable chunk_duplicate_busy chunk_hash_mismatch bundle_hash_mismatch target_busy partial_cache_full chunk_writers_active chunk_load_unknown unsafe_blob_cache cached_blob_mismatch reassembly_hash_mismatch delta_protocol_unsupported reservation_missing reservation_owner_mismatch reservation_store_unsafe reservation_ledger_unsafe reservation_ledger_invalid reservation_lock_busy chunk_no_space chunk_permission_denied chunk_missing chunk_timeout chunk_operation_failed'.split())
+PHASES=frozenset('worker_start receiver_setup coordinator_setup blob_probe chunk_receive manifest await_finalize bundle_verify docker_load blob_cache cache_cleanup reservation_release'.split())
+VALUES=frozenset('expected_mode actual_mode expected_uid actual_uid links index expected_bytes actual_bytes expected_sha256 actual_sha256 plans max_plans retained_bytes_limit cached_bytes missing_bytes active_bundle_bytes cached_blobs sparse_bytes segments chunks verified_chunks docker_exit errno entries max_entries timeout_seconds'.split())
 EFFECTS={'cache':{'unknown','unchanged','partial_may_exist','manifest_or_chunks_may_exist','removed'},
          'load':{'unknown','not_started','may_have_run','completed'},
          'reservation':{'unknown','retained','released'},'quarantine':{True,False},'cleanup':{'pending'}}
@@ -43,10 +43,10 @@ def public_failure(error, *, receipt, remote, streams):
     if cause in ('coordinator_start_failed','ssh_setup_failed'):
         command=shlex.join(['ssh','-V'])
         description='Inspect the local OpenSSH client and the reported setup cause. Prepare the approved client or wait for shared authentication headroom; setup has a finite retry bound and chunks are never retried automatically.'
-    elif cause in ('chunk_no_space','partial_cache_full','chunk_permission_denied','unsafe_chunk_entry','unsafe_chunk_cache') or cause.startswith('reservation_'):
+    elif cause in ('chunk_no_space','partial_cache_full','chunk_permission_denied','unsafe_chunk_entry','unsafe_chunk_cache','unsafe_blob_cache') or cause.startswith('reservation_'):
         command=storage
         description='Inspect the reported storage bytes/modes and ledger. An owner must repair the named storage or integrity cause; retry cannot repair permissions. Never delete an active reservation.'
-    elif cause in ('chunk_hash_mismatch','bundle_hash_mismatch','chunk_manifest_invalid'):
+    elif cause in ('chunk_hash_mismatch','bundle_hash_mismatch','chunk_manifest_invalid','cached_blob_mismatch','reassembly_hash_mismatch'):
         command=shlex.join(['python3','-c', 'import hashlib,sys; from sandbox.hosting.local_images import load_receipt; r,p=load_receipt(sys.argv[1]); [(print("expected="+b["archive_sha256"]),print("actual=sha256:"+hashlib.file_digest((p.parent/b["archive"]).open("rb"),"sha256").hexdigest())) for b in r["bundles"].values()]', str(receipt)])
         description='Verify the receipt and controller archives. Replace a damaged local bundle with a rebuilt, verified receipt; corrupt remote chunks are discarded on a rerun.'
     else:

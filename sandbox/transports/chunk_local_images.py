@@ -16,7 +16,7 @@ from pathlib import Path
 from sandbox.core import _remote
 from sandbox.transports.chunk_connections import UploadConnections, ConnectionFailure
 from sandbox.transports.chunk_failures import worker_failure
-from sandbox.hosting import local_images, chunk_upload
+from sandbox.hosting import local_images, chunk_upload, blob_delta
 from sandbox.resources.storage_floor import RESERVATION_RELEASE_PROGRAM
 from sandbox.transports.remote_local_images import RemoteLocalImageError
 from sandbox.transports import remote_local_images as transport
@@ -41,6 +41,47 @@ def manifest_for(archive: Path, context: dict) -> dict:
     return result
 
 
+def manifest_for_delta(archive: Path, context: dict, plan: dict) -> dict:
+    """Build a schema-2 delta chunk manifest over non-contiguous archive spans."""
+    if plan['archive_bytes']!=context['archive_bytes']:
+        raise RemoteLocalImageError('local_images_archive_changed')
+    sparse_whole=hashlib.sha256();chunks=[];offset=0
+    cur_hash=hashlib.sha256();cur_len=0
+    with archive.open('rb') as source:
+        for span_off,span_len in plan['source_ranges']:
+            source.seek(span_off)
+            remaining=span_len
+            while remaining>0:
+                take=min(CHUNK_BYTES-cur_len,remaining,1<<20)
+                data=source.read(take)
+                if not data:raise RemoteLocalImageError('local_images_archive_changed')
+                sparse_whole.update(data);cur_hash.update(data)
+                cur_len+=len(data);remaining-=len(data)
+                if cur_len==CHUNK_BYTES:
+                    chunks.append({'index':len(chunks),'offset':offset,'bytes':cur_len,'sha256':'sha256:'+cur_hash.hexdigest()})
+                    offset+=cur_len;cur_hash=hashlib.sha256();cur_len=0
+        if cur_len>0:
+            chunks.append({'index':len(chunks),'offset':offset,'bytes':cur_len,'sha256':'sha256:'+cur_hash.hexdigest()})
+            offset+=cur_len
+    if offset!=plan['sparse_bytes'] or len(chunks)>8192:
+        raise RemoteLocalImageError('local_images_archive_changed')
+    result={
+        'schema':2,
+        'context':context,
+        'chunk_bytes':CHUNK_BYTES,
+        'chunks':chunks,
+        'assembly':{
+            'schema':1,
+            'sparse_bytes':plan['sparse_bytes'],
+            'sparse_sha256':'sha256:'+sparse_whole.hexdigest(),
+            'segments':plan['segments'],
+        },
+    }
+    if len(json.dumps(result).encode())>2097151:
+        raise RemoteLocalImageError('local_images_delta_protocol_unsupported','delta assembly manifest exceeds 2 MiB limit',failure={'phase':'coordinator_setup','values':{'cause':'delta_manifest_too_large','segments':len(plan['segments'])},'effects':{'cache':'unchanged','load':'not_started','reservation':'retained'}})
+    return result
+
+
 class Session:
     def __init__(self,argv,manifest,streams,timeout,cancelled):
         self.argv=argv;self.manifest=manifest;self.streams=streams;self.timeout=timeout;self.cancelled=cancelled
@@ -49,7 +90,7 @@ class Session:
         return RemoteLocalImageError('local_images_coordinator_channel_lost',failure={'phase':'finalize' if self.finalizing else 'coordinator_setup','values':{'cause':cause,'exit_code':self.process.poll() if self.process else None},'effects':{'cache':'unknown','load':'unknown' if self.finalizing else 'not_started','reservation':'unknown'}})
     def protocol_failure(self,cause,actual=None):
         from sandbox.remote_runtime.protocol import CONTROL_PROTOCOL_SPOKEN
-        return RemoteLocalImageError('local_images_chunk_protocol_unsupported',failure={'phase':'coordinator_setup','values':{'cause':cause,'expected_schema':1,'expected_state':'chunk-session','expected_control_protocol':CONTROL_PROTOCOL_SPOKEN,'actual_schema':actual.get('schema') if isinstance(actual,dict) and type(actual.get('schema')) is int else None},'effects':{'cache':'unknown','load':'unknown','reservation':'unknown'}})
+        return RemoteLocalImageError('local_images_chunk_protocol_unsupported',failure={'phase':'coordinator_setup','values':{'cause':cause,'expected_schema':self.manifest['schema'],'expected_state':'chunk-session','expected_control_protocol':CONTROL_PROTOCOL_SPOKEN,'actual_schema':actual.get('schema') if isinstance(actual,dict) and type(actual.get('schema')) is int else None},'effects':{'cache':'unknown','load':'unknown','reservation':'unknown'}})
     def read(self):
         assert self.process is not None
         with selectors.DefaultSelector() as selector:
@@ -75,13 +116,23 @@ class Session:
                 raise RemoteLocalImageError('local_images_coordinator_start_failed',failure={'phase':'coordinator_setup','values':{'errno':error.errno},'effects':{'cache':'unchanged','load':'not_started','reservation':'unknown'}}) from None
             self.timer=threading.Timer(self.timeout,self.process.kill);self.timer.start()
             self.process.stdin.write(json.dumps(self.manifest,sort_keys=True,separators=(',',':')).encode()+b'\n');self.process.stdin.flush()
-            value=self.read();mid=local_images.canonical_digest(self.manifest)[7:]
+            try:
+                value=self.read()
+            except RemoteLocalImageError as err:
+                if self.manifest['schema']==2 and err.code=='local_images_chunk_manifest_invalid':
+                    res_state=((err.failure or {}).get('effects') or {}).get('reservation','unknown')
+                    raise RemoteLocalImageError('local_images_delta_protocol_unsupported',failure={'phase':'coordinator_setup','values':(err.failure or {}).get('values',{}),'effects':{'cache':'unchanged','load':'not_started','reservation':res_state}}) from None
+                raise
+            mid=local_images.canonical_digest(self.manifest)[7:]
+            expected_schema=self.manifest['schema']
             if (not isinstance(value,dict) or set(value)!={'schema','state','manifest_id','token','streams','inventory'}
-                    or type(value['schema']) is not int or value['schema']!=1 or value['state']!='chunk-session'
+                    or type(value['schema']) is not int or value['schema']!=expected_schema or value['state']!='chunk-session'
                     or value['manifest_id']!=mid or not isinstance(value['token'],str) or not re.fullmatch(r'[a-f0-9]{32}',value['token'])
                     or type(value['streams']) is not int or value['streams']!=self.streams
                     or not isinstance(value['inventory'],list) or any(type(i) is not int or not 0<=i<len(self.manifest['chunks']) for i in value['inventory'])
                     or len(set(value['inventory']))!=len(value['inventory'])):
+                if expected_schema==2 and isinstance(value,dict) and value.get('schema')==1:
+                    raise RemoteLocalImageError('local_images_delta_protocol_unsupported',failure={'phase':'coordinator_setup','values':{'actual_schema':1},'effects':{'cache':'unchanged','load':'not_started','reservation':'unknown'}})
                 raise self.protocol_failure('handshake_incompatible',value)
             self.ready=value;return self
         except BaseException:
@@ -113,9 +164,10 @@ class Session:
         return value
 
 
-def _load_chunks(entry,archive,context,reservation,*,timeout,streams,progress=None,cancelled=None,on_started=None):
+def _load_chunks(entry,archive,context,reservation,*,timeout,streams,progress=None,cancelled=None,on_started=None,delta_plan:dict|None=None):
     if type(streams) is not int or not 1<=streams<=8:raise RemoteLocalImageError('local_images_upload_streams_invalid','--upload-streams must be 1–8; default 8, serial fallback 1.')
-    started=time.monotonic();deadline=started+timeout;manifest=manifest_for(archive,context)
+    started=time.monotonic();deadline=started+timeout
+    manifest=manifest_for_delta(archive,context,delta_plan) if delta_plan is not None else manifest_for(archive,context)
     def budget():
         left=deadline-time.monotonic()
         if left<=0:raise RemoteLocalImageError('local_images_transfer_unknown')
@@ -148,9 +200,15 @@ def _load_chunks(entry,archive,context,reservation,*,timeout,streams,progress=No
             with lock:active+=1
             try:
                 with connections.channel(shlex.join(argv)) as command:
-                    result=local_images.stream_archive(command,archive,
-                        timeout=min(180,budget()),cancelled=stopped,ready_frame=ready,complete_frame=expected,
-                        range_start=item['offset'],range_bytes=item['bytes'],on_progress=update)
+                    if delta_plan is not None:
+                        slices=blob_delta.chunk_source_ranges(delta_plan['source_ranges'],item['offset'],item['bytes'])
+                        result=local_images.stream_archive(command,archive,
+                            timeout=min(180,budget()),cancelled=stopped,ready_frame=ready,complete_frame=expected,
+                            source_ranges=slices,range_bytes=item['bytes'],on_progress=update)
+                    else:
+                        result=local_images.stream_archive(command,archive,
+                            timeout=min(180,budget()),cancelled=stopped,ready_frame=ready,complete_frame=expected,
+                            range_start=item['offset'],range_bytes=item['bytes'],on_progress=update)
                 try:value=local_images._json_loads_closed(result['output_tail'].splitlines()[-1])
                 except (ValueError,IndexError,UnicodeError):value=None
                 detail=worker_failure(value)
@@ -192,7 +250,14 @@ def _load_chunks(entry,archive,context,reservation,*,timeout,streams,progress=No
         result=session.finalize()
         with lock:report(True)
         return {**result,'streams':streams,'chunk_count':len(manifest['chunks']),'uploaded_bytes':sum(sent.values()),
-                'resumed_bytes':retained_bytes,'seconds':round(time.monotonic()-started,3)}
+                'resumed_bytes':retained_bytes,'seconds':round(time.monotonic()-started,3),
+                'transfer_mode':'delta' if delta_plan is not None and delta_plan['cached_blobs']>0 else 'full',
+                'fallback_reason':None,
+                'sparse_bytes':delta_plan['sparse_bytes'] if delta_plan is not None else context['archive_bytes'],
+                'cached_blobs':delta_plan['cached_blobs'] if delta_plan is not None else 0,
+                'cached_bytes':delta_plan['cached_bytes'] if delta_plan is not None else 0,
+                'uploaded_blobs':delta_plan['upload_blobs'] if delta_plan is not None else 0,
+                'delta_saved_bytes':delta_plan['cached_bytes'] if delta_plan is not None else 0}
 
 
 def load_chunks(*args,**kwargs):

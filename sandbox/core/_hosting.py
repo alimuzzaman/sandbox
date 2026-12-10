@@ -591,15 +591,16 @@ def _external_dns(cf: dict, routes: list[dict], *, proxied: bool) -> list[str] |
     return sorted(names)
 
 
-def _validate_wildcard_dns(routes: list[dict], *, public_acme: bool,
-                           external_dns: list[str] | None) -> None:
-    """``cloudflare.dns: wildcard``: every name is ``<label>.<zone>`` of one zone, DNS-only ACME."""
+def _validate_wildcard_dns(routes: list[dict], *, public_acme: bool) -> None:
+    """``cloudflare.dns: wildcard``: every name is ``<label>.<zone>`` of one zone, DNS-only ACME.
+
+    ``external_dns`` names may be listed: another system owns their records (for
+    example a Cloudflare-for-SaaS custom hostname), so the wildcard never has to
+    answer for them. They still sit under the zone and are served by the route.
+    """
     if not public_acme:
         raise HostingError("cloudflare.dns: wildcard requires DNS-only ACME "
                            "(proxied: false, tls: acme)")
-    if external_dns:
-        raise HostingError("cloudflare.dns: wildcard cannot be combined with "
-                           "cloudflare.external_dns")
     zones = set()
     for route in routes:
         label, _, zone = route["hostname"].partition(".")
@@ -920,7 +921,7 @@ def validate_loaded(root: Path, manifest: dict, environment: str | None = None, 
         raise HostingError("public ACME does not support wildcard routes without a DNS challenge")
     external_dns = _external_dns(cf, routes, proxied=bool(cf.get("proxied")))
     if cf_dns == "wildcard":
-        _validate_wildcard_dns(routes, public_acme=public_acme, external_dns=external_dns)
+        _validate_wildcard_dns(routes, public_acme=public_acme)
     basic_auth = _basic_auth(env)
     if public_acme and basic_auth and basic_auth.get("bypass_ips"):
         raise HostingError("basic_auth.bypass_ips requires Cloudflare proxied hosting")

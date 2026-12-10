@@ -4848,6 +4848,8 @@ def _wildcard_preflight(entry: dict, validated: dict, state_entry, client) -> di
     is absent or exactly right, and the wildcard can answer every host name: a name
     with any record this target did not create (RFC 4592: any type at the name
     stops the wildcard), or with names below it (an empty non-terminal), is refused.
+    A ``cloudflare.external_dns`` name is skipped: its records, and any names below
+    it, belong to another system, and the wildcard does not have to answer for it.
     """
     from sandbox.hosting.front_door import FrontDoorError, front_door_mode, wildcard_cert
     zone = hosting.wildcard_zone(validated)
@@ -4867,7 +4869,8 @@ def _wildcard_preflight(entry: dict, validated: dict, state_entry, client) -> di
         raise hosting.HostingError(f"cloudflare.dns: wildcard: {zone} is not a zone apex")
     owned = _owned_record_ids((state_entry or {}).get("records")
                               if isinstance(state_entry, dict) else None)
-    for hostname in sorted({route["hostname"] for route in validated["routes"]}):
+    external = set(hosting.external_dns_hostnames(validated))
+    for hostname in sorted({route["hostname"] for route in validated["routes"]} - external):
         for row in client.records(zone_row["id"], hostname):
             if not (row.get("type") in {"A", "AAAA"} and row.get("id") in owned):
                 raise hosting.HostingError(
@@ -4906,9 +4909,12 @@ def _retire_wildcard_records(state: dict, key: str, client) -> list[dict]:
     exactly what it wrote and not saved by another target, is deleted, and a name is
     retired only when every saved row at it can be: by RFC 4592 a name left with one
     AAAA would stop the wildcard answering its A queries. AAAA goes first. Every
-    other row stays saved so destroy still sees it."""
+    other row stays saved so destroy still sees it. A ``dns_external`` name is never
+    touched (another system owns it), as destroy never touches it either."""
     from sandbox.hosting import destroy as host_destroy
-    prior = (state.get("hosts", {}).get(key) or {}).get("records") or []
+    target = state.get("hosts", {}).get(key) or {}
+    prior = target.get("records") or []
+    external = {str(name).rstrip(".").lower() for name in (target.get("dns_external") or [])}
     held = host_destroy._records_held_elsewhere(state, key)
 
     def eligible(row) -> bool:
@@ -4927,7 +4933,7 @@ def _retire_wildcard_records(state: dict, key: str, client) -> list[dict]:
         by_name.setdefault(name_of(row), []).append(row)
     keep = []
     for name, rows in by_name.items():
-        if name is None or not all(eligible(row) for row in rows):
+        if name is None or name in external or not all(eligible(row) for row in rows):
             keep.extend(rows)
             continue
         ordered = sorted(rows, key=lambda row: 0 if row["applied"].get("type") == "AAAA" else 1)

@@ -45,8 +45,9 @@ with older local history still matches and records the target's current names.
 Without a record, exec refuses with `host_server_target_evidence_unavailable`
 and a hint: classify an unclassified target, or re-apply a classified one whose commit is stale.
 A stack selected with `--name` never needs classify; its hint asks for a
-succeeded `sb host stack up` of its current commit. A target being destroyed or reaped
-refuses with `host_target_busy`. Exec reads no apply history: a failed, unverified or
+succeeded `sb host stack up` of its current commit. A target being reaped, or one
+whose lock or lease an apply or destroy holds, refuses with `host_target_busy` and
+runs nothing. Exec reads no apply history: a failed, unverified or
 interrupted apply, a moved `deploy-src` checkout, an edited or uncommitted compose file
 and a leftover recovery fence do not refuse it. It finds the running container of
 `--service` by its Compose labels. The physical target lease still serializes it with

@@ -219,8 +219,14 @@ def _execution_scope(request, entry):
                           "original server exec target binding changed")
     repository = RecoveryRepository()
     with ExitStack() as held:
-        for key in selected.native_keys:
-            held.enter_context(repository.effect_lock(key, timeout_seconds=0))
+        try:
+            for key in selected.native_keys:
+                held.enter_context(repository.effect_lock(key, timeout_seconds=0))
+        except TimeoutError:
+            # An apply or destroy on this target holds its lock for its whole run.
+            raise ExecRefusal(target_resolution.TARGET_BUSY,
+                              f"{selected.target.label}: another host operation holds this target's lock; "
+                              "nothing ran. Retry when it finishes") from None
         selected.require_current()
         context = entry.require_current()
         request = _fit_deadline(request, context.deadline_at)

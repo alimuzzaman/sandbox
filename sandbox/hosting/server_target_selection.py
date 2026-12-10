@@ -337,7 +337,9 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
                  (item["project"], item["environment"]) == (project, env)
                  and item.get("compose_project") == compose_project]
     summary = summaries[0] if len(summaries) == 1 else {}
-    commit = summary.get("commit")
+    # The summary names the commit an apply started, so only a succeeded one says
+    # what runs; otherwise the lifetime record's commit does.
+    commit = summary.get("commit") if (summary.get("last_apply") or {}).get("status") == "succeeded" else None
     if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
         commit = lifetime.get("commit")
     if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
@@ -347,9 +349,11 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
         _refuse(reason="lifetime_record_invalid")
     # Effect locks only: an unreadable recovery partition no longer refuses exec. The
     # physical target lease still serializes it with an apply or destroy.
-    state = RecoveryRepository().load()
-    keys = sorted(key for key in state["hosts"] if
-                  isinstance(key, str) and key.split("/")[1:] == [project, env])
+    try:
+        hosts = RecoveryRepository().load()["hosts"]
+    except (OSError, ValueError, KeyError, TypeError):
+        hosts = {}
+    keys = sorted(key for key in hosts if isinstance(key, str) and key.split("/")[1:] == [project, env])
     source = home / "deploy-src" / "hosts" / project
     if not source.is_dir() or source.is_symlink() or source.resolve() != source:
         _refuse(reason="source_checkout_missing")
@@ -371,8 +375,14 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
         labels = [json.loads(line) for line in lines]
         if any(not isinstance(item, list) or len(item) != 5 or item[0] != compose_project for item in labels):
             _refuse(reason="container_label_mismatch")
-        # Reported, never verified: a re-lay may leave containers of both layouts.
-        paths = tuple(min(str(item[1]) for item in labels).split(","))
+        # Reported, never verified: a re-lay may leave containers of both layouts,
+        # so the first well-formed list (absolute, unique paths) in sorted order.
+        layouts = sorted({tuple(item[1].split(",")) for item in labels if isinstance(item[1], str)})
+        layouts = [paths for paths in layouts if 1 <= len(paths) <= 33 and len(set(paths)) == len(paths)
+                   and all(path.startswith("/") for path in paths)]
+        if not layouts:
+            _refuse(reason="container_label_mismatch")
+        paths = layouts[0]
     except (ValueError, TypeError, AttributeError):
         _refuse(reason="container_label_mismatch")
     services = []

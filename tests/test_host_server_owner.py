@@ -473,6 +473,10 @@ class ServerSelectionTests(OwnerTargetTests):
         self.summary["commit"], self.published_commit = "a" * 40, "b" * 40
         moved = selection.read_owner_exec_selection(self.entry, target="project/dev")
         self.assertEqual((moved.source_commit, moved.fingerprint), ("a" * 40, selected.fingerprint))
+        # A failed apply of a new commit leaves the old one running: name that one.
+        self.summary["last_apply"] = {"status": "failed"}
+        self.assertEqual(selection.read_owner_exec_selection(self.entry, target="project/dev").source_commit,
+                         "e" * 40)
 
     def store_runner(self):
         from sandbox.hosting.lifetime import hoststore
@@ -586,6 +590,25 @@ class ServerSelectionTests(OwnerTargetTests):
             with repository.effect_lock(key, timeout_seconds=0):
                 pass
         self.assertTrue(self.process.call_args.args[1].endswith(" release"))
+
+    def test_exec_on_a_target_an_apply_holds_is_busy_not_a_transport_failure(self):
+        # Apply history no longer refuses at selection; the apply's held lock does.
+        from sandbox.commands import host_exec
+        from sandbox.hosting.recovery.repository import RecoveryRepository
+        repository = RecoveryRepository(self.home / "hosts.json", self.home / "native-locks")
+        self.bind_original_selector()
+        selected = selection.read_owner_exec_selection(self.entry, name="named",
+            expected_selector_digest=self.context.target_selector_digest)
+        request = host_exec.ExecRequest(selected.target, "web", ("id",), owner_selection=selected)
+        with patch("sandbox.hosting.recovery.repository.RecoveryRepository", return_value=repository), \
+                patch("sandbox.hosting.target_lease.acquire") as acquire, \
+                repository.effect_lock(selected.native_keys[-1], timeout_seconds=0):
+            with self.assertRaises(host_exec.ExecRefusal) as refused:
+                with host_exec._execution_scope(request, self.entry):
+                    self.fail("ran while an apply held the target")
+            acquire.assert_not_called()
+        self.assertEqual((refused.exception.code, refused.exception.exit_code),
+                         ("host_target_busy", host_exec.host_exec.EXIT_REFUSAL))
 
     def test_native_exit_failure_does_not_retire_physical_fence(self):
         from sandbox.commands import host_exec
@@ -890,7 +913,7 @@ class ServerSelectionTests(OwnerTargetTests):
             self.lifetime[field] = "active" if field == "state" else None
         self.process.assert_not_called()
 
-    def test_changed_copy_or_runtime_manifest_cannot_reuse_selector(self):
+    def test_changed_copy_or_compose_project_label_cannot_reuse_selector(self):
         result = self.selected()
         self.lifetime["copy_id"] = "abcd1234"
         with self.assertRaises(TargetRefusal):
@@ -963,6 +986,16 @@ class ServerSelectionTests(OwnerTargetTests):
         self.labels = ["sandbox-host-project-dev", f"{self.compose},{extra},{self.override}",
                        str(self.source), "web", "1"]
         self.assertEqual(self.selected().compose_files, (str(self.compose), str(extra), str(self.override)))
+        for bad in (None, "", "relative/compose.yml", f"{self.compose},{self.compose}"):
+            self.labels[1] = bad
+            with self.subTest(label=bad), self.assertRaises(TargetRefusal) as refused:
+                self.selected()
+            self.assertEqual(refused.exception.reason, "container_label_mismatch")
+
+    def test_an_unreadable_recovery_file_never_breaks_exec(self):
+        with patch("sandbox.hosting.recovery.repository.RecoveryRepository.load",
+                   side_effect=ValueError("malformed hosts.json")):
+            self.assertEqual(self.selected().native_keys, ("box/project/dev",))
 
 
 class SubmissionBoundaryTests(unittest.TestCase):

@@ -471,6 +471,18 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(revoked.call_args.args[2], "l-" + "b" * 12)
         self.assertEqual(revoked.call_args.kwargs["runtime"], "located-gate")
 
+    def test_revoke_all_on_one_target_removes_every_wordpress_key(self):
+        from sandbox.hosting.share import attempts as ledger, controller
+        wp = controller.WordPressService("web", "/var/www/html/wp-content/mu-plugins/auto.php")
+        runtime = controller.LocatedRuntime(ledger.Target("dev", "mockups", "dev"), {"provisioned": True},
+                                            "e" * 64, False, "f" * 64, wp, "b3duIHJ1bnRpbWU=")
+        replies = iter(['{"ok":true,"revoked_links":3,"revoked_sessions":1}', "3\n"])
+        with patch.object(hosting_cmd, "_remote_checked", side_effect=lambda *a, **k: next(replies)) as checked:
+            result = host_share.revoke_on_gate(self.target, "share", "all", runtime=runtime)
+        self.assertEqual(result, {"ok": True, "revoked_links": 3, "revoked_sessions": 1, "revoked_keys": 3})
+        self.assertIn("site revoke share all", checked.call_args_list[0].args[1])
+        self.assertIn("sandbox-share-*-*.php", checked.call_args_list[1].args[1])
+
     def test_a_pasted_link_given_to_revoke_never_reaches_the_audit(self):
         for value in (f"https://{GATE}/s/#{CANARY}", CANARY, hashlib.sha256(CANARY.encode()).hexdigest()):
             with self.subTest(value=value[:12]), patch.object(share, "audit_path", return_value=self.audit), \

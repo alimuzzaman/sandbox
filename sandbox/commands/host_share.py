@@ -554,6 +554,9 @@ def _revoke_stack_all(remote_name, stack, *, entry=None):
         # Never send 'all' to a companion or infer that its gate belongs to this parent.
         runtime = located(found)
         reply = runtime.manage("list", selected)
+        if runtime.gate is None and runtime.wordpress is not None:
+            # A stopped gate lost every link; its WordPress keys go too.
+            results.append({"ok": True, "revoked_keys": runtime.remove_legacy_wordpress("all")})
         if (reply.get("ok") is not True or not isinstance(reply.get("links"), list)
                 or not isinstance(reply.get("sessions"), list)):
             raise ValueError("unconfirmed current grants")
@@ -565,7 +568,9 @@ def _revoke_stack_all(remote_name, stack, *, entry=None):
             ids.append((ident, grant.get("link")))
         protected = {grant.id for row in fanout.recorded(remote_name)
                      for grant in row.grants if row.parent.stack != stack}
-        durable = {grant.id for row in rows for grant in row.grants}
+        # Read after the list: a create on this stack prepares its ids before it mints,
+        # so a link it is minting now is recorded and never treated as legacy.
+        durable = {grant.id for row in fanout.recorded(remote_name, stack=stack) for grant in row.grants}
         for ident, source in dict.fromkeys(ids):
             if ident in protected or source in protected or ident in durable or source in durable:
                 continue

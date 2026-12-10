@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from sandbox.hosting import login_service as login, target_lease
 from sandbox.hosting.owner_share_record import digest, target_digest
-from sandbox.hosting.share import ShareRefusal, controller, fanout
+from sandbox.hosting.share import ShareRefusal, attempts as ledger, controller, fanout
 from sandbox.hosting.share import attempts as ledger
 
 
@@ -118,6 +118,30 @@ class ControllerShareTests(unittest.TestCase):
                 self.execute.side_effect = [output]
                 with self.assertRaises(ShareRefusal):
                     controller.locate(self.target, self.entry)
+
+    def test_wordpress_keys_are_removed_by_exact_name_or_all(self):
+        wp = controller.WordPressService("web", "/var/www/html/wp-content/mu-plugins/auto.php")
+        located = controller.LocatedRuntime(self.target, self.entry, None, True, "f" * 64, wp)
+        self.execute.return_value = "2\n"
+        self.assertEqual(located.remove_legacy_wordpress("l-" + "c" * 12), 2)
+        script = shlex.split(self.execute.call_args.args[1])[-1]
+        self.assertIn(f"mu-plugins/sandbox-share-*-{'c' * 12}.php;", script)
+        self.assertIn('rm -f -- "$f"; test ! -e "$f"', script)
+        self.assertEqual(located.remove_legacy_wordpress("all"), 2)
+        self.assertIn("mu-plugins/sandbox-share-*-*.php;", shlex.split(self.execute.call_args.args[1])[-1])
+        self.assertEqual(located.remove_legacy_wordpress("s-" + "c" * 12), 0)
+        for output in ("", "x\n", "1234567\n"):
+            with self.subTest(output=output), self.assertRaises(ShareRefusal):
+                self.execute.return_value = output
+                located.remove_legacy_wordpress("l-" + "c" * 12)
+        with self.assertRaises(ShareRefusal):
+            located.remove_legacy_wordpress("l-bad")
+        self.execute.return_value = "sandbox-key-absent\n"
+        located.remove_wordpress(ledger.WordPressCleanup(wp.service, wp.container_path, "c" * 12, 4_000_000_000))
+        self.assertIn(f"sandbox-share-4000000000-{'c' * 12}.php", self.execute.call_args.args[1])
+        stopped = controller.LocatedRuntime(self.target, self.entry, None, True, None, wp)
+        with self.assertRaises(ShareRefusal):
+            stopped.remove_legacy_wordpress("all")
 
     def test_a_located_gate_runs_only_list_and_revoke(self):
         located = controller.LocatedRuntime(self.target, self.entry, "e" * 64, False, None, None, "b2xk")

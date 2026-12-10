@@ -557,6 +557,37 @@ class FanoutTests(unittest.TestCase):
                  if call.args[1] == "revoke" and call.kwargs.get("outcome") == "ok"]
         self.assertEqual(codes, ["gate_stopped", "gate_stopped"])
 
+    def _live_wordpress_grant(self, ident, *, live=True):
+        parent = ledger.Parent(fanout.target(self.members[0]), "parent")
+        repo = fanout.repository(parent)
+        safe = replace(self.descriptor(self.members[0], None, None),
+            wordpress=ledger.WordPressCleanup("web", "/var/www/html/wp-content/mu-plugins/auto.php",
+                                             ident[2:], self.now + 200))
+        row = ledger.Attempt("a-" + "9" * 32, parent, self.now, self.now + 200, "prepared",
+            (ledger.Grant(parent.target, "share", ident, self.now + 200, cleanup=safe),))
+        repo.prepare(row)
+        repo.begin_mint(row.id, ident)
+        if live:
+            repo.update_grant(row.id, ident, "live")
+        return repo, row
+
+    def test_a_stopped_gate_with_wordpress_down_keeps_the_key_pending(self):
+        repo, row = self._live_wordpress_grant("l-" + "7" * 12)
+        self.located.update(gate=None, stopped=True, wordpress=None)
+        result = fanout.revoke_attempt(repo.read(row.id))
+        self.assertFalse(result["ok"])
+        grant = repo.read(row.id).grants[0]
+        self.assertEqual((grant.gate_revoked, grant.wordpress_revoked), (True, False))
+        self.remote_execute.assert_not_called()
+
+    def test_a_stopped_gate_never_settles_an_unknown_mint(self):
+        repo, row = self._live_wordpress_grant("l-" + "6" * 12, live=False)
+        self.located.update(gate=None, stopped=True)
+        result = fanout.revoke_attempt(repo.read(row.id))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["still_live"][0]["reason_code"], "mint_completion_unknown")
+        self.remote_execute.assert_not_called()
+
     def test_no_gate_container_at_all_proves_nothing(self):
         fanout.create(self.members[0], self.request)
         self.located.update(gate=None, stopped=False)

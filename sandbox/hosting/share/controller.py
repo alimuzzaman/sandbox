@@ -235,14 +235,15 @@ class LocatedRuntime:
             f"rm -f -- {shlex.quote(path)} && test ! -e {shlex.quote(path)} && echo sandbox-key-absent")
 
     def remove_legacy_wordpress(self, link_id):
-        """Remove only this selected legacy link's key."""
+        """Remove this selected legacy link's key, or every key file for ``all``."""
         from sandbox.hosting.share import stack_page, LINK_ID_RE
         if self.wordpress_service is None or link_id.startswith("s-"):
             return 0
-        if not LINK_ID_RE.fullmatch(link_id):
+        if link_id != "all" and not LINK_ID_RE.fullmatch(link_id):
             raise ShareRefusal("site_link_unknown", "an exact link id is required")
         directory = stack_page.key_directory(self.wordpress_service.container_path)
-        pattern = shlex.quote(directory + "/" + stack_page.KEY_FILE_PREFIX) + "*-" + link_id[2:] + ".php"
+        pattern = (shlex.quote(directory + "/" + stack_page.KEY_FILE_PREFIX)
+                   + ("*-*.php" if link_id == "all" else "*-" + link_id[2:] + ".php"))
         output = self._wordpress_exec(
             "set -eu; n=0; for f in " + pattern + "; do [ -e \"$f\" ] || continue; "
             "rm -f -- \"$f\"; test ! -e \"$f\"; n=$((n+1)); done; printf '%s\\n' \"$n\"")

@@ -24,7 +24,6 @@ import posixpath
 import re
 import secrets
 import shlex
-import subprocess
 import sys
 import time
 from dataclasses import dataclass

@@ -64,14 +64,21 @@ def _held(grants, row):
                                     Path(owner.sandbox_home) / "runtime" / "hosting" / "locks")
     leases = []
     with ExitStack() as held:
-        for grant in sorted(grants, key=lambda g: (g.snapshot["project"], g.snapshot["environment"])):
-            leases.append(held.enter_context(apply_lease(owner.sandbox_home,
-                grant.snapshot["project"], grant.snapshot["environment"], row["id"],
-                resume=(row.get("operation") or {}).get("state") == "settled")))
-        for key in sorted({key for grant in grants for key in grant.snapshot["native_keys"]}):
-            # Separate port instances permit multiple targets in stable order.
-            held.enter_context(repository.target_mutation_port("login-url", timeout_seconds=5)
-                               .target_mutation_transaction(key))
+        try:
+            for grant in sorted(grants, key=lambda g: (g.snapshot["project"], g.snapshot["environment"])):
+                leases.append(held.enter_context(apply_lease(owner.sandbox_home,
+                    grant.snapshot["project"], grant.snapshot["environment"], row["id"],
+                    resume=(row.get("operation") or {}).get("state") == "settled")))
+            for key in sorted({key for grant in grants for key in grant.snapshot["native_keys"]}):
+                # Separate port instances permit multiple targets in stable order.
+                held.enter_context(repository.target_mutation_port("login-url", timeout_seconds=5)
+                                   .target_mutation_transaction(key))
+        except (BlockingIOError, TimeoutError) as exc:
+            raise gate._refuse("host_target_busy") from exc
+        except ValueError as exc:
+            if str(exc) != "another operation holds the target apply lease":
+                raise
+            raise gate._refuse("host_target_busy") from exc
         # No re-check here: every effect under these locks re-checks in _execute.
         try:
             yield

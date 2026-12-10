@@ -3918,15 +3918,23 @@ def _destroy_owns(state: dict, key: str) -> bool:
     return isinstance(active, dict) and active.get("action") == "destroy"
 
 
+def _target_busy(message: str) -> hosting.HostingError:
+    """A fenced or held target: a plain HostingError that also carries the
+    ``host_target_busy`` code, so share callers report "busy, retry later"."""
+    error = hosting.HostingError(message)
+    error.code, error.detail = "host_target_busy", message
+    return error
+
+
 def _assert_no_active_host_operation(state: dict, key: str) -> None:
     record = state.setdefault("hosts", {}).setdefault(key, {})
     if record.get("active_operation") is not None:
-        raise hosting.HostingError("another host apply or recovery owns this target")
+        raise _target_busy("another host apply or recovery owns this target")
     if record.get("recovery_uncertainty") is not None:
-        raise hosting.HostingError("uncertain host recovery state fences this target")
+        raise _target_busy("uncertain host recovery state fences this target")
     activation = record.get("image_activation")
     if isinstance(activation, dict) and activation.get("active") is not None:
-        raise hosting.HostingError("host image activation or recovery owns this target")
+        raise _target_busy("host image activation or recovery owns this target")
 
 
 def _opaque_recovery_config_digests(observation: dict, compose_file_count: int,
@@ -3985,7 +3993,10 @@ def _host_share_effects(targets):
             key = hosting.state_key(target.remote, {"project": target.project,
                                                    "environment": target.environment})
             keys.append(key)
-            locks.enter_context(repository.target_mutation_port("sync").target_mutation_transaction(key))
+            try:
+                locks.enter_context(repository.target_mutation_port("sync").target_mutation_transaction(key))
+            except TimeoutError:
+                raise _target_busy("another host apply or recovery owns this target") from None
         with repository.state_lock():
             state = hosting.load_host_state()
             for key in keys:

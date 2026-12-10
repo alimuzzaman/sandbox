@@ -502,6 +502,11 @@ recovery and prevents an unsafe replacement mint. Owner-local execution addition
 retains its original process handle and native writer leases, as described in
 [owner-panel-sharing.md](owner-panel-sharing.md).
 
+Create on a target that an apply, recovery or image activation holds (a
+persisted fence or a held target lease) refuses with `host_target_busy`: try
+again after that operation finishes. The fence stays, because a stack in
+recovery is about to replace the containers its links live in.
+
 The version-3 `original_settled` fact records completion separately from gate revoke.
 It permits retrying WordPress removal after partial compensation. Version-2 records
 remain readable with this fact false: legacy `gate_revoked` never implies settlement.

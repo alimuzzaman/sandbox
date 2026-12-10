@@ -351,7 +351,8 @@ def _mint_locked(found: ShareTarget, request: share.LinkRequest, stack_record: d
     try:
         minted = _with_host_writer_lock(found.validated, found.remote, mint)
     except TimeoutError:
-        raise ShareRefusal("share_failed", "another host apply or recovery owns this target") from None
+        raise ShareRefusal("host_target_busy", "another host apply or recovery owns this target; "
+                           "try again after it finishes") from None
     except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
         raise ShareRefusal("share_failed", remote.redact_text(str(exc))[:500]) from None
     entry_config = found.validated["login_service"]["entries"][request.entry]

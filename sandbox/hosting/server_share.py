@@ -295,7 +295,8 @@ def _locked(found, callback):
     try:
         return _with_host_writer_lock(found.validated, found.remote, lambda _current, _save: callback())
     except TimeoutError:
-        raise ShareRefusal("share_failed", "another host apply or recovery owns this target") from None
+        raise ShareRefusal("host_target_busy", "another host apply or recovery owns this target; "
+                           "try again after it finishes") from None
 
 
 def _create_stack_here(args, owner, found, declaration, entry_name) -> dict:

@@ -534,6 +534,7 @@ _SHARE_MESSAGES = {
         "before owner-local sharing."
     ),
     "owner_share_target_changed": "The original stack changed; its previous operation must be resolved first.",
+    "host_target_busy": "Recovery or another operation is in progress on this stack; try again after it finishes.",
     "owner_share_gate_changed": "The original gate changed; its previous operation must be resolved first.",
     "owner_share_original_target_changed": "Cleanup cannot target a replacement stack or gate.",
     "owner_share_original_unavailable": "This link has no original owner-panel operation to revoke.",

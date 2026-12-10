@@ -253,8 +253,11 @@ class GateGrant:
         if sorted(set(keys + [f"{self.request.remote}/{project}/{environment}"])) != sorted(self.snapshot["native_keys"]):
             raise _refuse("owner_share_target_changed")
         for key in keys:
-            if not isinstance(state["hosts"][key], dict) or busy_reason(state["hosts"][key], None):
+            if not isinstance(state["hosts"][key], dict):
                 raise _refuse("owner_share_target_changed")
+            if busy_reason(state["hosts"][key], None):
+                # Recovery or an apply holds the target: not a changed stack.
+                raise _refuse("host_target_busy")
         with ThreadPoolExecutor(max_workers=2) as pool:
             running_future = pool.submit(_running_services, self.owner, compose_project)
             observed_future = pool.submit(_observe_bound, self.owner, self.snapshot)

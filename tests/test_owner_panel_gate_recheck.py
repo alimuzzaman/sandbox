@@ -286,8 +286,11 @@ class GateRecheckTests(unittest.TestCase):
                 self.setUp()
                 grant = self.bind()
                 change()
-                with self.assertRaises(ShareRefusal):
+                with self.assertRaises(ShareRefusal) as raised:
                     grant.require_current()
+                # A recovery fence is busy, not a changed stack: retry after it.
+                busy = change in (recovery_fence_left_behind, uncertain_recovery)
+                self.assertEqual(raised.exception.code == "host_target_busy", busy)
 
     def test_unchanged_lifetime_extension_does_not_refuse(self):
         grant = self.bind()

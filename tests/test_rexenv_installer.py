@@ -198,6 +198,26 @@ class TestInstallerText(unittest.TestCase):
                      "config set app_update_auto_check false"):
             self.assertIn(line, text)
 
+    def test_service_hides_the_users_systemd_units(self):
+        """RexEnv headless hands DNS to ~/.config/systemd/user/rexenv-dns.service
+        when it finds it; the unit has no user bus, so it logs bus errors."""
+        text = SCRIPT.read_text()
+        start = text.index('write_file "$UNIT_DIR/sandbox-rexenv.service"')
+        unit = text[start:]
+        unit = unit[:unit.index("[Install]")]
+        self.assertIn("Environment=HOME=$DATA_ROOT ", unit)
+        self.assertIn("TemporaryFileSystem=$DATA_ROOT/.config/systemd:ro", unit)
+        self.assertNotIn("XDG_CONFIG_HOME", unit)
+        self.assertIn('run runuser -u "$USER_NAME" -- mkdir -p -m 0700 '
+                      '"$DATA_ROOT/.config/systemd"', text[:start])
+
+    def test_root_never_creates_paths_inside_the_data_root(self):
+        """$DATA_ROOT is writable by the service user and plugin code, so a
+        root install -d below it would follow a planted symlink."""
+        for line in SCRIPT.read_text().splitlines():
+            if "install -d" in line:
+                self.assertNotIn("$DATA_ROOT/", line)
+
 
 if __name__ == "__main__":
     unittest.main()

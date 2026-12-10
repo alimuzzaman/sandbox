@@ -200,6 +200,10 @@ run usermod -aG "$USER_NAME" "$CONTROLLER"
 
 say "data root $DATA_ROOT"
 run install -d -o "$USER_NAME" -g "$USER_NAME" -m 2770 "$DATA_ROOT"
+# Mount point for the unit's empty, read-only ~/.config/systemd. Created as
+# the service user, never root: plugin code can write $DATA_ROOT, so a planted
+# symlink there must not lead a root mkdir or chown anywhere.
+run runuser -u "$USER_NAME" -- mkdir -p -m 0700 "$DATA_ROOT/.config/systemd"
 run install -d -o root -g root -m 0755 "$ETC_ROOT" "$OPT_ROOT"
 
 say "RexEnv build $BUILD into $INSTALL_DIR"
@@ -331,6 +335,11 @@ NetworkNamespacePath=/run/netns/$NETNS
 BindReadOnlyPaths=$ETC_ROOT/resolv.conf:/etc/resolv.conf $ETC_ROOT/etc-rexenv:/etc/rexenv $ETC_ROOT/usr-local-lib-rexenv:/usr/local/lib/rexenv /dev/null:/usr/bin/resolvectl
 # Hides the host-wide rexenv-edge.service, which RexEnv would treat as its own edge.
 TemporaryFileSystem=/etc/systemd/system:ro
+# Hides the user units too: headless RexEnv that finds
+# ~/.config/systemd/user/rexenv-dns.service hands DNS to that unit, which has
+# no user bus here, and logs "Failed to connect to bus" every few minutes.
+# With the directory empty and read-only it keeps DNS in process.
+TemporaryFileSystem=$DATA_ROOT/.config/systemd:ro
 RuntimeDirectory=sandbox-rexenv
 RuntimeDirectoryMode=0750
 Environment=HOME=$DATA_ROOT XDG_RUNTIME_DIR=/run/sandbox-rexenv

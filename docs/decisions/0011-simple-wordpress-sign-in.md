@@ -172,4 +172,4 @@ stack uses one; sign-in refuses them as not running).
 
 - 2026-12-09: Proposed.
 - 2026-12-10: The controller panel and controller `login-url` for recorded stacks use magic_login over SSH (fragile-gates audit finding 11).
-- 2026-12-10: Share grants record the Docker daemon ID they were minted on (owner-panel journal binding `docker_daemon`; controller attempt ledger version 4, which reads version 3 rows with none). Absence (a gone or stopped gate, an unknown id, a missing key) settles a grant only on that daemon; otherwise it stays pending with `docker_daemon_changed`. Rows without the ID keep the previous checks.
+- 2026-12-10: Share grants record the Docker daemon ID they were minted on (owner-panel journal binding `docker_daemon`; controller attempt ledger version 4, which reads version 3 rows with none). Absence (a gone or stopped gate, an unknown id, a missing key) settles a grant only on that daemon; otherwise it stays pending with `docker_daemon_changed`. Rows without the ID keep the previous checks. A panel session revoke or list on a stopped gate also checks it. A controller from before ledger version 4 refuses a version 4 ledger until updated.

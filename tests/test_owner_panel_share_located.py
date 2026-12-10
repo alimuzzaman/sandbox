@@ -183,6 +183,47 @@ class LocatedShareTests(base.SettleTests):
         self.assertTrue(result["ok"])
         self.assertEqual(self.stored()["phase"], "revoked")
 
+    def test_a_stopped_gate_on_another_daemon_neither_lists_nor_revokes_a_session(self):
+        # A copy of the stack's gate is stopped on the daemon the CLI reaches now;
+        # the links and sessions were made on another one.
+        self.seed()
+        self.docker.containers[base.GATE_ID[:12]][1] = False
+        self.docker.daemon = "b2c3d4e5-0000-4000-8000-000000000002"
+        result = share.execute(self.request_for("list"))
+        self.assertFalse(result["ok"])
+        self.assertIn("docker_daemon_changed", result["partial_reasons"])
+        with self.assertRaises(ShareRefusal) as raised:
+            share.execute(self.request_for("revoke", "s-" + "2" * 32))
+        self.assertEqual(raised.exception.code, "owner_share_gate_unavailable")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.stored()["grants"][0]["status"], "live")
+
+    def test_an_unreadable_daemon_id_settles_nothing(self):
+        self.seed(wordpress=False)
+        self.docker.containers[base.GATE_ID[:12]][1] = False
+        self.docker.daemon = None
+        # The refusal is reported as the row's pending cleanup, never as success.
+        self.assertEqual(share.execute(self.request_for("revoke", LINK))["code"], "share_cleanup_pending")
+        self.assertEqual(self.stored()["grants"][0]["status"], "live")
+        self.assertEqual(self.calls, [])
+
+    def test_a_pending_link_past_its_expiry_settles_whatever_daemon_the_cli_reaches(self):
+        operation = {"id": "o-" + "1" * 32, "verb": "revoke", "pid": 4242, "state": "unknown",
+                     "grant_id": LINK, "exited_at": self.clock[0] - gate.EFFECT_DRAIN_SECONDS}
+        self.seed(operation=operation, phase="cleanup_pending")
+        self.docker.daemon = None
+        self.clock[0] += 601
+        self.assertTrue(share.execute(self.request_for("revoke", LINK))["ok"])
+        self.assertEqual(self.stored()["phase"], "revoked")
+
+    def test_the_panel_projection_keeps_the_daemon_reason(self):
+        from sandbox.commands import ui_dash
+        grant = {"target": f"fixture/{PROJECT}/{ENV}", "entry": "share", "id": LINK,
+                 "expires_at": 1, "status": "live"}
+        for reason in ("docker_daemon_changed", "runtime_unavailable"):
+            self.assertEqual(ui_dash._share_grants([{**grant, "reason_code": reason}])[0]["reason_code"],
+                             reason)
+
     def test_create_records_the_daemon_it_minted_on(self):
         self.assertEqual(share._binding(self.bind())["docker_daemon"], base.DAEMON_ID)
         self.docker.daemon = "not a daemon id"

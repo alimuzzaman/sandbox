@@ -582,6 +582,36 @@ class FanoutTests(unittest.TestCase):
         self.daemon = DAEMON_A
         self.assertTrue(fanout.revoke_attempt(attempt)["ok"])
 
+    def test_an_expired_grant_settles_whatever_daemon_the_cli_reaches(self):
+        repo, row = self._live_wordpress_grant("l-" + "4" * 12)
+        self.daemon = None  # never asked
+        with patch.object(fanout.time, "time", return_value=self.now + 201):
+            result = fanout.revoke_attempt(repo.read(row.id))
+        self.assertTrue(result["ok"])
+        self.remote_execute.assert_not_called()
+
+    def test_an_unreadable_daemon_id_leaves_the_grant_pending(self):
+        fanout.create(self.members[0], self.request)
+        def unreadable(entry):
+            raise share.ShareRefusal("share_runtime_unknown", "the Docker daemon id could not be read")
+        with patch.object(controller, "docker_daemon", side_effect=unreadable):
+            result = fanout.revoke_attempt(fanout.recorded("dev", stack="parent")[0])
+        self.assertFalse(result["ok"])
+        self.assertEqual({row["reason_code"] for row in result["still_live"]}, {"runtime_unavailable"})
+        self.remote_execute.assert_not_called()
+
+    def test_a_live_gate_that_does_not_know_the_link_on_another_daemon_settles_nothing(self):
+        # The daemon check runs before any gate exec, so site_link_unknown there never counts.
+        fanout.create(self.members[0], self.request)
+        self.daemon = DAEMON_B
+        self.located["gate"] = "e" * 64
+        import sandbox.commands.hosting as commands
+        with patch.object(commands, "_remote_checked", return_value=json.dumps(
+                {"ok": False, "code": "site_link_unknown"})) as execute:
+            result = fanout.revoke_attempt(fanout.recorded("dev", stack="parent")[0])
+        self.assertFalse(result["ok"])
+        execute.assert_not_called()
+
     def test_a_grant_from_before_the_daemon_id_keeps_the_old_checks(self):
         repo, row = self._live_wordpress_grant("l-" + "5" * 12, daemon=None)
         self.daemon = None  # never asked

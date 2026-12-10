@@ -390,7 +390,8 @@ def execute(request: gate.PanelRequest):
                 # A stopped gate holds no links or sessions: its tmpfs is gone. Finding
                 # no gate container at all proves nothing, so that list is partial.
                 reasons = (["cleanup_pending"] if pending else []) + (
-                    ["gate_unavailable"] if current.gate_id is None and not current.gate_stopped else [])
+                    ["gate_unavailable"] if current.gate_id is None and not current.gate_stopped else []) + (
+                    ["docker_daemon_changed"] if _daemon_changed(rows, cache) else [])
                 return {"ok": not reasons, "links": result.get("links", []),
                     "sessions": result.get("sessions", []),
                     "attempts": [_public(row) for row in rows if row.get("grants")],
@@ -409,13 +410,28 @@ def execute(request: gate.PanelRequest):
             raise
 
 
+def _daemon_changed(rows, cache) -> bool:
+    """A grant of this stack was minted on another Docker daemon than the CLI reaches now.
+
+    Rows from before the daemon id was recorded name none and never count.
+    """
+    recorded = {binding.get("docker_daemon") for row in rows if row.get("grants")
+                for binding in row.get("bindings") or []} - {None}
+    if not recorded:
+        return False
+    if "docker_daemon" not in cache:
+        cache["docker_daemon"] = gate.docker_daemon(gate.current_owner())
+    return any(value != cache["docker_daemon"] for value in recorded)
+
+
 def _revoke_session(store, request, rows, cache):
     # A pending link row does not block a session revoke: no lease is shared.
     _settle_journal(store, request, rows, cache)
     current = gate.locate(request)
     if current.gate_id is None:
-        if not current.gate_stopped:
-            # No gate container found by its labels is not proof the session is gone.
+        if not current.gate_stopped or _daemon_changed(rows, cache):
+            # No gate container found by its labels is not proof the session is gone,
+            # and neither is a stopped gate on another daemon than the links were made on.
             raise gate._refuse("owner_share_gate_unavailable")
         # A stopped gate holds no session: its tmpfs is gone.
         return {"ok": True, "revoked_links": 0, "revoked_sessions": 0, "revoked_keys": 0}

@@ -470,7 +470,11 @@ counts it absent, so a replaced gate settles the grant. Each grant also records 
 `docker info` ID of the daemon it was minted on (attempt ledger version 4); while the
 remote's Docker CLI reaches another daemon, cleanup leaves that grant pending
 (`docker_daemon_changed`) instead of reading any absence there. Grants recorded by
-ledger version 3 or older have no ID and keep the checks above. Controller recovery fields are source-defined: attempt
+ledger version 3 or older have no ID and keep the checks above. A controller from
+before version 4 refuses a version 4 ledger ("invalid share attempt storage") for
+every share command until it is updated again. While grants wait on another daemon,
+`create` for that stack returns their pending cleanup; point the remote's Docker CLI
+back at the daemon they were minted on, or wait for them to expire (30 days at most). Controller recovery fields are source-defined: attempt
 summaries contain `attempt_id`, `phase`, parent `link_id`, `expires_at`, `target`,
 `stack`, and per-grant `target`, `entry`, `id`, `expires_at`, `status`, `gate_revoked`,
 and `wordpress_revoked`. Pending cleanup returns `ok:false`, `phase:cleanup_pending`,

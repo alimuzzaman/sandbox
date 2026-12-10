@@ -546,7 +546,8 @@ _SHARE_MESSAGES = {
 _SHARE_REASONS = frozenset({"cleanup_unconfirmed", "share_runtime_unknown", "share_cleanup_failed",
     "mint_completion_unknown",
     "current_parent_unavailable", "original_runtime_unproven", "parent_unavailable", "parent_missing", "parent_unreachable", "gate_unavailable",
-    "list_unavailable", "wordpress_cleanup_unknown", "gate_cleanup_unknown", "cleanup_pending", "projection_invalid", "share_failed"})
+    "list_unavailable", "wordpress_cleanup_unknown", "gate_cleanup_unknown", "cleanup_pending", "projection_invalid", "share_failed",
+    "docker_daemon_changed", "runtime_unavailable"})
 
 
 def _share_name(value, *, target=False, hostname=False):

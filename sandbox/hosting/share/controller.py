@@ -6,6 +6,12 @@ lease is taken under this controller's stable owner id, as `sb host apply` and
 killed process is taken over by this controller's next share or apply instead of
 blocking the target for ever. Other controllers stay excluded. A remote command
 that returned non-zero has ended, so it settles the target like a success.
+
+Only create binds services and holds the lease. List and revoke use ``locate``:
+the target's gate and WordPress containers found by Compose labels, with no
+lease, compose files or applied-policy check, so an apply, migrate, restart or
+re-lay never blocks them. Revoke is idempotent and the gate keeps links and
+sessions on a tmpfs, so a replaced gate simply no longer knows the link.
 """
 from __future__ import annotations
 
@@ -13,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import posixpath
+import re
 import shlex
 
 from sandbox.hosting import login_service as login, target_lease
@@ -136,18 +143,6 @@ class BoundRuntime:
             raise ShareRefusal("share_applied_policy_changed", "apply the selected sharing policy before issuing links")
         self.require_current()
 
-    def require_enabled(self, name):
-        """Recovery may lack a manifest; its exact original gate still owns opt-in."""
-        from sandbox.commands.hosting import _remote_checked
-        raw = _remote_checked(self.entry, shlex.join([
-            "docker", "inspect", "--format", "{{json .Config.Cmd}}", self.services.gate]), timeout=15)
-        if (not isinstance(raw, str) or len(raw) > 1048576
-                or json.loads(raw) != ["python3", "-c", login._LOADER, login._runtime_source()]):
-            raise ShareRefusal("share_protocol_unsupported", "the running gate source must match this controller")
-        reply = self.manage("capabilities", name)
-        if reply.get("panel_agent_mint") is not True:
-            raise ShareRefusal("agent_mint_not_enabled", "current applied sharing opt-in is required")
-
     def install_wordpress(self, wordpress, expires_at):
         from sandbox.hosting.share import stack_page
         if self.cleanup.wordpress is None or self.services.wordpress is None:
@@ -161,36 +156,6 @@ class BoundRuntime:
         self.require_current()
         self.ownership.effect(self.target, self.entry, shlex.join([
             "docker", "exec", "-i", self.services.wordpress, "sh", "-c", script]), payload=plugin)
-
-    def remove_wordpress(self):
-        from sandbox.hosting.share import stack_page
-        wp = self.cleanup.wordpress
-        if wp is None or self.services.wordpress is None:
-            raise ShareRefusal("share_runtime_unknown", "original WordPress service is unavailable")
-        path = posixpath.join(stack_page.key_directory(wp.container_path),
-                             f"{stack_page.KEY_FILE_PREFIX}{wp.expires_at}-{wp.key_id}.php")
-        script = f"rm -f -- {shlex.quote(path)} && test ! -e {shlex.quote(path)} && echo sandbox-key-absent"
-        self.require_current()
-        return self.ownership.effect(self.target, self.entry, shlex.join([
-            "docker", "exec", "-i", self.services.wordpress, "sh", "-c", script]))
-
-    def remove_legacy_wordpress(self, link_id):
-        """Remove only this selected legacy link's key, on the bound WP service."""
-        from sandbox.hosting.share import stack_page, LINK_ID_RE
-        if self.wordpress is None or link_id.startswith("s-"):
-            return 0
-        if not LINK_ID_RE.fullmatch(link_id) or self.services.wordpress is None:
-            raise ShareRefusal("site_link_unknown", "an exact link id is required")
-        directory = stack_page.key_directory(self.wordpress.container_path)
-        pattern = shlex.quote(directory + "/" + stack_page.KEY_FILE_PREFIX) + "*-" + link_id[2:] + ".php"
-        script = ("set -eu; n=0; for f in " + pattern + "; do [ -e \"$f\" ] || continue; "
-                  "rm -f -- \"$f\"; test ! -e \"$f\"; n=$((n+1)); done; printf '%s\\n' \"$n\"")
-        self.require_current()
-        output = self.ownership.effect(self.target, self.entry, shlex.join([
-            "docker", "exec", "-i", self.services.wordpress, "sh", "-c", script]))
-        if not isinstance(output, str) or not output.strip().isdigit() or len(output.strip()) > 6:
-            raise ShareRefusal("share_cleanup_pending", "WordPress removal was not confirmed")
-        return int(output.strip())
 
 
 def bind(target, entry, cleanup, ownership):
@@ -213,20 +178,124 @@ def bind(target, entry, cleanup, ownership):
     return BoundRuntime(target, entry, cleanup, services, ownership, cleanup.wordpress)
 
 
-def bind_current(found, ownership):
-    """Bind explicitly selected current legacy grants, never recover an old id by guess."""
-    from sandbox.core import _remote as remote, _hosting as hosting
-    from sandbox.hosting.share.fanout import inspect_services
-    target = ledger.Target(found.remote, found.validated["project"], found.validated["environment"])
-    if not any(key == target and entry == found.entry for key, entry, _ in ownership.leases):
-        raise ShareRefusal("share_target_busy", "physical target ownership is required")
-    home = remote.resolve_sandbox_home(found.entry)
-    runtime = f"{home}/runtime/hosts/{target.project}/{target.environment}"
-    compose = ledger.ComposeCleanup(hosting.compose_project_name(found.validated), tuple(
-        f"{home}/deploy-src/hosts/{target.project}/{path}" for path in found.validated["compose"]["files"]),
-        runtime + "/compose.override.yml", runtime + "/environment.env")
-    wp = found.validated.get("autologin")
-    wordpress = WordPressService(wp.get("service") or found.validated["compose"]["service"], wp["container_path"]) if wp else None
-    services = inspect_services(found.entry, compose, wordpress)
-    cleanup = ledger.CleanupDescriptor(found.validated["login_service"]["share"]["hostname"], services.identity, compose)
-    return BoundRuntime(target, found.entry, cleanup, services, ownership, wordpress)
+@dataclass(frozen=True)
+class LocatedRuntime:
+    """A target's running gate and WordPress containers, found by labels: list and revoke only.
+
+    ``gate`` is the one running ``sandbox-login`` container, or None.
+    ``gate_stopped`` is True only when Docker lists that service's containers
+    and every one is stopped (``login.gate_state``): a stop erased the tmpfs, so
+    no link or session survives. No container at all proves nothing.
+    ``gate_source`` is the runtime the gate was started with, read from its
+    container command; list and revoke run it, never this checkout's, so a
+    migrate without a reapply cannot make a live link read as absent. None
+    when the command is not the expected loader shape.
+    """
+    target: ledger.Target
+    entry: dict
+    gate: str | None
+    gate_stopped: bool
+    wordpress: str | None
+    wordpress_service: WordPressService | ledger.WordPressCleanup | None = None
+    gate_source: str | None = field(default=None, repr=False)
+
+    def manage(self, verb, name, *extra):
+        if verb not in ("list", "revoke"):
+            raise ShareRefusal("share_runtime_unknown", "only list and revoke run on a located gate")
+        from sandbox.commands.hosting import _remote_checked
+        # Reuse the public validator for the fixed verb/id contract.
+        login.site_command("unused", verb, name, *extra)
+        if self.gate is None:
+            if self.gate_stopped:
+                if verb == "list":
+                    return {"ok": True, "links": [], "sessions": []}
+                raise login.LoginServiceError("site_link_unknown", "the stopped share gate holds no live link")
+            raise ShareRefusal("share_runtime_unknown", "the share gate is not running")
+        if self.gate_source is None:
+            raise ShareRefusal("share_protocol_unsupported", "the running share gate was started by an "
+                                                             "unknown Sandbox version; reapply the stack")
+        output = _remote_checked(self.entry, shlex.join([
+            "docker", "exec", "-i", self.gate,
+            *login.site_argv(verb, name, *extra, source=self.gate_source)]), timeout=60)
+        return login.parse_site_reply(output)
+
+    def _wordpress_exec(self, script):
+        from sandbox.commands.hosting import _remote_checked
+        if self.wordpress is None:
+            raise ShareRefusal("share_runtime_unknown", "the WordPress container is not running")
+        return _remote_checked(self.entry, shlex.join([
+            "docker", "exec", "-i", self.wordpress, "sh", "-c", script]), timeout=60)
+
+    def remove_wordpress(self, wp: ledger.WordPressCleanup):
+        """Remove one recorded grant's key file by its exact name."""
+        from sandbox.hosting.share import stack_page
+        path = posixpath.join(stack_page.key_directory(wp.container_path),
+                             f"{stack_page.KEY_FILE_PREFIX}{wp.expires_at}-{wp.key_id}.php")
+        return self._wordpress_exec(
+            f"rm -f -- {shlex.quote(path)} && test ! -e {shlex.quote(path)} && echo sandbox-key-absent")
+
+    def remove_legacy_wordpress(self, link_id):
+        """Remove only this selected legacy link's key."""
+        from sandbox.hosting.share import stack_page, LINK_ID_RE
+        if self.wordpress_service is None or link_id.startswith("s-"):
+            return 0
+        if not LINK_ID_RE.fullmatch(link_id):
+            raise ShareRefusal("site_link_unknown", "an exact link id is required")
+        directory = stack_page.key_directory(self.wordpress_service.container_path)
+        pattern = shlex.quote(directory + "/" + stack_page.KEY_FILE_PREFIX) + "*-" + link_id[2:] + ".php"
+        output = self._wordpress_exec(
+            "set -eu; n=0; for f in " + pattern + "; do [ -e \"$f\" ] || continue; "
+            "rm -f -- \"$f\"; test ! -e \"$f\"; n=$((n+1)); done; printf '%s\\n' \"$n\"")
+        if not isinstance(output, str) or not output.strip().isdigit() or len(output.strip()) > 6:
+            raise ShareRefusal("share_cleanup_pending", "WordPress removal was not confirmed")
+        return int(output.strip())
+
+
+def _containers(entry, compose_project, service):
+    """[(full id, state)] of one Compose service's non one-off containers, in any state."""
+    from sandbox.commands.hosting import _remote_checked
+    raw = _remote_checked(entry, shlex.join([
+        "docker", "ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.State}}",
+        "--filter", f"label=com.docker.compose.project={compose_project}",
+        "--filter", f"label=com.docker.compose.service={service}",
+        "--filter", "label=com.docker.compose.oneoff=False"]), timeout=20)
+    rows = []
+    for line in (raw if isinstance(raw, str) else "").splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([0-9a-f]{64}) ([a-z]+)", line.strip())
+        if match is None:
+            raise ShareRefusal("share_runtime_unknown", "docker could not list the target's containers")
+        rows.append((match[1], match[2]))
+    if not isinstance(raw, str) or len(rows) > 8:
+        raise ShareRefusal("share_runtime_unknown", "docker could not list the target's containers")
+    return rows
+
+
+def locate(target, entry, wordpress=None):
+    """The target's gate and WordPress containers by Compose labels; no lease, no compose files."""
+    from sandbox.core import _hosting as hosting
+    if not entry or not entry.get("provisioned"):
+        raise ShareRefusal("share_runtime_unknown", "original remote is unavailable")
+    project = hosting.compose_project_name({"project": target.project, "environment": target.environment})
+    try:
+        gate, stopped = login.gate_state(_containers(entry, project, login.SERVICE_NAME))
+    except login.LoginServiceError:
+        raise ShareRefusal("share_runtime_unknown", "the target runs more than one share gate") from None
+    source = None
+    if gate is not None:
+        from sandbox.commands.hosting import _remote_checked
+        raw = _remote_checked(entry, shlex.join([
+            "docker", "inspect", "--type", "container", "--format", "{{json .Config.Cmd}}", gate]), timeout=20)
+        try:
+            source = login.gate_runtime_source(json.loads(raw) if isinstance(raw, str) and len(raw) <= 2097152
+                                               else None)
+        except (ValueError, login.LoginServiceError):
+            source = None
+    wordpress_id = None
+    if wordpress is not None:
+        sites = [ident for ident, state in _containers(entry, project, wordpress.service) if state == "running"]
+        if len(sites) > 1:
+            raise ShareRefusal("share_runtime_unknown", "the target runs more than one WordPress container")
+        wordpress_id = sites[0] if sites else None
+    return LocatedRuntime(target, entry, gate, stopped, wordpress_id, wordpress, source)

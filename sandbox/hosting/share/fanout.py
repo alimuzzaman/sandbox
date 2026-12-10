@@ -178,20 +178,25 @@ def descriptor(found, minted, page):
                                     observe(found.entry, compose, wordpress), compose, wordpress)
 
 
-def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None, require_opt_in=False):
-    """Caller holds parent and every target lease. Parent first; never abort siblings."""
+def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None):
+    """Caller holds the parent lock. Parent first; never abort siblings.
+
+    Each target's gate and WordPress are found by Compose labels
+    (controller.locate): no lease, compose files, recorded container ids or
+    applied opt-in, so an apply, migrate, restart or re-lay never blocks a
+    revoke. Revoke on the running gate is idempotent, and a gate replaced since
+    the mint answers that it does not know the link. A gate whose containers
+    are all stopped lost its tmpfs, so its grants are recorded revoked. No gate
+    container at all proves nothing: the grant stays pending until it expires.
+    ``ownership`` is create's physical ownership, kept uncertain for an
+    unsettled original mint.
+    """
     import sandbox.core._remote as remote
     repo.expire(now=int(time.time()))
     attempt = repo.read(attempt.id)
-    reasons, counts = {}, {"revoked_links": 0, "revoked_sessions": 0, "revoked_keys": 0}
+    reasons, notes, counts = {}, {}, {"revoked_links": 0, "revoked_sessions": 0, "revoked_keys": 0}
     if attempt.phase in ("revoked", "expired"):
         return {"ok": True, **summary(attempt), **counts}
-    if ownership is None:
-        if any(grant.disposition in ("live", "unknown") for grant in attempt.grants):
-            with controller.hold(attempt.target_order) as physical:
-                return cleanup(repo, attempt, settled_originals=settled_originals, ownership=physical,
-                               require_opt_in=require_opt_in)
-        ownership = controller.Ownership()  # Planned-only attempts have no remote effects.
     # Prepared and active phases require unchanged planned/live grants. Enter
     # cleanup before persisting any per-grant acknowledgement.
     repo.transition(attempt.id, "revoking" if attempt.phase in ("active", "cleanup_pending") else "cleanup_pending")
@@ -203,6 +208,7 @@ def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None, req
             if grant.cleanup and grant.cleanup.wordpress:
                 repo.confirm_wordpress_removed(attempt.id, grant.id)
     attempt = repo.read(attempt.id)
+    located = {}
     for grant in attempt.grants:
         if grant.disposition not in ("live", "unknown"):
             continue
@@ -216,20 +222,32 @@ def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None, req
             # compensation; a reloaded unknown remains pending until expiry.
             # Legacy schema-2 revoke bits do not establish original completion.
             reasons[grant.id] = "mint_completion_unknown"
-            ownership.uncertain.add(grant.target)
+            if ownership is not None:
+                ownership.uncertain.add(grant.target)
             continue
         try:
             entry = remote.get_remote(grant.target.remote)
             if not entry or grant.cleanup is None:
                 raise ShareRefusal("share_runtime_unknown", "original runtime unavailable")
-            runtime = controller.bind(grant.target, entry, grant.cleanup, ownership)
-            if require_opt_in:
-                runtime.require_enabled(grant.entry)
-            safe = repo.cleanup_for(attempt.id, grant.id, runtime.services.identity)
+            safe = grant.cleanup
+            key = (grant.target, safe.wordpress.service if safe.wordpress else None)
+            if key not in located:
+                located[key] = controller.locate(grant.target, entry, safe.wordpress)
+            runtime = located[key]
         except Exception:
-            reasons[grant.id] = "original_runtime_unproven"
+            reasons[grant.id] = "runtime_unavailable"
             continue
-        if not grant.gate_revoked:
+        if not grant.gate_revoked and runtime.gate is None:
+            if runtime.gate_stopped:
+                # Every gate container is stopped: its tmpfs, and the link with it, is gone.
+                try:
+                    repo.update_grant(attempt.id, grant.id, "revoked")
+                    notes[grant.id] = "gate_stopped"
+                except Exception:
+                    reasons[grant.id] = "gate_cleanup_unknown"
+            else:
+                reasons[grant.id] = "gate_unavailable"
+        elif not grant.gate_revoked:
             try:
                 reply = runtime.manage("revoke", grant.entry, grant.id)
                 for key in ("revoked_links", "revoked_sessions"):
@@ -250,7 +268,7 @@ def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None, req
         # WP cleanup is required even when the gate reports authoritative absence.
         if safe.wordpress and not grant.wordpress_revoked:
             try:
-                output = runtime.remove_wordpress()
+                output = runtime.remove_wordpress(safe.wordpress)
                 if str(output).strip() != "sandbox-key-absent":
                     raise ValueError("unconfirmed key removal")
                 repo.confirm_wordpress_removed(attempt.id, grant.id)
@@ -260,7 +278,7 @@ def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None, req
     current = repo.read(attempt.id)
     for grant in current.grants:
         audit_grant(grant, "revoke", outcome="refused" if grant in current.still_live(int(time.time())) else "ok",
-                    code=reasons.get(grant.id))
+                    code=reasons.get(grant.id) or notes.get(grant.id))
     if current.still_live(int(time.time())):
         repo.transition(attempt.id, "cleanup_pending")
         return {**pending(repo.read(attempt.id), reasons), **counts}
@@ -272,14 +290,13 @@ def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None, req
     return {"ok": True, **summary(repo.read(attempt.id)), **counts}
 
 
-def revoke_attempt(attempt, *, require_opt_in=False):
-    from sandbox.commands.hosting import _host_share_effects
+def revoke_attempt(attempt):
+    """Revoke one recorded attempt. No apply fence: revoke is idempotent (see cleanup)."""
     repo = repository(attempt.parent)
     with repo.locked():
         current = repo.read(attempt.id)
         try:
-            with _host_share_effects(current.target_order):
-                return cleanup(repo, current, require_opt_in=require_opt_in)
+            return cleanup(repo, current)
         except Exception:
             # Persistence/lease/transport failures cannot turn cleanup into success.
             if current.phase in ("revoked", "expired"):
@@ -309,7 +326,7 @@ def create(found, request, *, email=None, requested_entry=None, require_opt_in=F
         for previous in repo.list():
             if previous.phase not in ("active", "revoked", "expired"):
                 with _host_share_effects(previous.target_order):
-                    result = cleanup(repo, previous, require_opt_in=require_opt_in)
+                    result = cleanup(repo, previous)
                 if not result["ok"]:
                     return result
         members, gaps = [found], []

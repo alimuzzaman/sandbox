@@ -455,9 +455,18 @@ never bearer tokens, keys, emails or whole manifests. Unknown acceptance require
 list/revoke of original ids, not mint replay. Revoke parent then every companion;
 retain all survivors on partial failure. Gate absence is separate from WP key removal,
 and repeated cleanup must still remove the original per-link plugin. Missing parent
-metadata does not erase attempts. Runtime copy-id/fingerprint must be independently
-observed under ownership locks; descriptor equality alone is no proof, and same-slug
-replacement must fail closed. Controller recovery fields are source-defined: attempt
+metadata does not erase attempts. Create observes the runtime copy-id/fingerprint
+independently under ownership locks; descriptor equality alone is no proof. List and
+revoke (`share.controller.locate`, also used by `sb host login-link --list/--revoke`)
+take no lease, writer lock or applied-policy check, so an apply, migrate, restart or
+re-lay never blocks them. They find the target's `sandbox-login` and WordPress
+containers by Compose labels on the remote and run the gate's own runtime, read from
+its container command; a gate started with any other command refuses
+(`share_protocol_unsupported`). The gate keeps links and sessions on a tmpfs: when
+Docker lists the gate service and every container is stopped, the grant is recorded
+revoked (note `gate_stopped`); no gate container at all proves nothing and leaves
+cleanup pending (`gate_unavailable`); a running gate that no longer knows the id
+counts it absent, so a replaced gate settles the grant. Controller recovery fields are source-defined: attempt
 summaries contain `attempt_id`, `phase`, parent `link_id`, `expires_at`, `target`,
 `stack`, and per-grant `target`, `entry`, `id`, `expires_at`, `status`, `gate_revoked`,
 and `wordpress_revoked`. Pending cleanup returns `ok:false`, `phase:cleanup_pending`,
@@ -486,8 +495,8 @@ phase/status, expiry, and allowlisted reasons; list is HTTP 200 only when comple
 
 An original operation with unknown completion stays fenced after a process crash.
 Repeated revoke reports `mint_completion_unknown`; neither an absent gate record nor
-a new request proves that the old writer has stopped. Confirmed live grants can be
-revoked using their saved runtime identity; unknown unused capabilities must reach
+a new request proves that the old writer has stopped. Confirmed live grants are
+revoked on the gate the target runs now; unknown unused capabilities must reach
 their recorded expiry unless original completion can be established. This can delay
 recovery and prevents an unsafe replacement mint. Owner-local execution additionally
 retains its original process handle and native writer leases, as described in

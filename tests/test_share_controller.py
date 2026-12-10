@@ -50,14 +50,82 @@ class ControllerShareTests(unittest.TestCase):
             "panel_target_digest": config["panel_target_digest"],
             "panel_agent_mint": config["panel_share"]["agent_mint"]})
 
-    def test_original_recovery_gate_must_still_have_applied_opt_in_for_panel_revoke(self):
-        self.execute.side_effect = [json.dumps(["python3", "-c", login._LOADER, login._runtime_source()]),
-                                    self.capability(self.config(False))]
-        with patch.object(self.physical, "effect") as effect:
-            with self.assertRaises(ShareRefusal) as error:
-                self.bound.require_enabled("share")
-        self.assertEqual(error.exception.code, "agent_mint_not_enabled")
-        effect.assert_not_called()
+    def ps(self, *rows):
+        return "".join(f"{ident} {state}\n" for ident, state in rows)
+
+    def test_locate_finds_the_running_gate_by_labels_in_one_ps(self):
+        wp = controller.WordPressService("web", "/var/www/html/wp-content/mu-plugins/auto.php")
+        source = "b3RoZXIgcnVudGltZQ=="
+        self.execute.side_effect = [self.ps(("e" * 64, "running")),
+                                    json.dumps(["python3", "-c", login._LOADER, source]),
+                                    self.ps(("f" * 64, "running"))]
+        located = controller.locate(self.target, self.entry, wp)
+        self.assertEqual((located.gate, located.gate_stopped, located.wordpress), ("e" * 64, False, "f" * 64))
+        command = shlex.split(self.execute.call_args_list[0].args[1])
+        self.assertEqual(command[:3], ["docker", "ps", "-a"])
+        self.assertIn("label=com.docker.compose.project=sandbox-host-site-dev", command)
+        self.assertIn("label=com.docker.compose.service=sandbox-login", command)
+        self.assertNotIn("compose", command[:3])
+        self.assertEqual(shlex.split(self.execute.call_args_list[1].args[1])[:3], ["docker", "inspect", "--type"])
+        # List and revoke run the gate's own runtime: after a migrate without a reapply,
+        # this checkout's code could read a live link as absent and report it revoked.
+        self.execute.side_effect = None
+        self.execute.return_value = '{"ok":true,"revoked_links":1,"revoked_sessions":0}'
+        located.manage("revoke", "share", "l-" + "c" * 12)
+        argv = shlex.split(self.execute.call_args.args[1])
+        self.assertEqual(argv[:8], ["docker", "exec", "-i", "e" * 64, "python3", "-c", login._LOADER, source])
+        self.assertEqual(argv[8:], ["site", "revoke", "share", "l-" + "c" * 12])
+
+    def test_a_gate_started_with_an_unknown_command_runs_nothing(self):
+        for command in (["python3", "-c", "old-loader", "b2xk"], ["python3", "-c", login._LOADER, "not base64!"],
+                        "unreadable"):
+            with self.subTest(command=command):
+                self.execute.reset_mock()
+                self.execute.side_effect = [self.ps(("e" * 64, "running")),
+                                            command if isinstance(command, str) else json.dumps(command)]
+                located = controller.locate(self.target, self.entry)
+                self.execute.side_effect = None
+                with self.assertRaises(ShareRefusal) as raised:
+                    located.manage("revoke", "share", "l-" + "c" * 12)
+                self.assertEqual(raised.exception.code, "share_protocol_unsupported")
+                self.assertEqual(self.execute.call_count, 2)
+
+    def test_only_stopped_gate_containers_prove_the_tmpfs_gone(self):
+        cases = {"exited": ([("e" * 64, "exited")], True), "none": ([], False),
+                 "restarting": ([("e" * 64, "restarting")], False),
+                 "paused": ([("e" * 64, "paused")], False)}
+        for name, (rows, stopped) in cases.items():
+            with self.subTest(case=name):
+                self.execute.side_effect = [self.ps(*rows)]
+                located = controller.locate(self.target, self.entry)
+                self.assertEqual((located.gate, located.gate_stopped), (None, stopped))
+
+    def test_a_stopped_gate_lists_nothing_and_knows_no_link(self):
+        located = controller.LocatedRuntime(self.target, self.entry, None, True, None)
+        self.assertEqual(located.manage("list", "share"), {"ok": True, "links": [], "sessions": []})
+        with self.assertRaises(login.LoginServiceError) as raised:
+            located.manage("revoke", "share", "l-" + "c" * 12)
+        self.assertEqual(raised.exception.code, "site_link_unknown")
+        with self.assertRaises(ShareRefusal):
+            controller.LocatedRuntime(self.target, self.entry, None, False, None).manage("list", "share")
+        self.execute.assert_not_called()
+
+    def test_locate_refuses_an_unreadable_or_ambiguous_listing(self):
+        for name, output in {"two_gates": self.ps(("e" * 64, "running"), ("f" * 64, "running")),
+                             "garbage": "Cannot connect to the Docker daemon\n",
+                             "short_id": self.ps(("e" * 12, "running"))}.items():
+            with self.subTest(case=name):
+                self.execute.side_effect = [output]
+                with self.assertRaises(ShareRefusal):
+                    controller.locate(self.target, self.entry)
+
+    def test_a_located_gate_runs_only_list_and_revoke(self):
+        located = controller.LocatedRuntime(self.target, self.entry, "e" * 64, False, None, None, "b2xk")
+        with self.assertRaises(ShareRefusal):
+            located.manage("mint", "share")
+        self.execute.return_value = '{"ok":true,"revoked_links":1,"revoked_sessions":0}'
+        located.manage("revoke", "share", "l-" + "c" * 12)
+        self.assertTrue(self.execute.call_args.args[1].startswith("docker exec -i " + "e" * 64 + " python3"))
 
     def test_unapplied_enable_and_stale_enable_both_refuse_before_effects(self):
         for case in ("unapplied_enable", "disabled_by_other_controller"):

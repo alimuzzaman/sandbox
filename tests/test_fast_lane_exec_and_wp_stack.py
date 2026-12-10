@@ -65,7 +65,8 @@ class FastLaneTests(unittest.TestCase):
         self.assertEqual((view["in_use"], view["available"], view["max_parallel"]), (1, 0, 1))
         self.assertNotIn("fast_lane_in_use", view)  # capacity keys are a fixed wire shape
         self.assertEqual(self.scheduler.fast_lane(), {
-            "fast_lane_slots": 2, "fast_lane_in_use": 1, "fast_lane_error": None})
+            "fast_lane_slots": 2, "fast_lane_in_use": 1, "fast_lane_error": None,
+            "short_lane_slots": 2, "short_lane_in_use": 0, "short_lane_error": None})
         self.assertEqual(self.repo.get(waiting["job_id"])["lifecycle"], "queued")
 
     def test_server_exec_over_120_seconds_gets_no_reserved_slot(self):
@@ -180,7 +181,8 @@ class FastLaneTests(unittest.TestCase):
             self.assertEqual(caught.exception.kind, "order")
             self.assertEqual(self.scheduler.fast_lane(), {
                 "fast_lane_slots": 0, "fast_lane_in_use": 0,
-                "fast_lane_error": "job_policy_invalid_fast_lane_slots"})
+                "fast_lane_error": "job_policy_invalid_fast_lane_slots",
+                "short_lane_slots": 2, "short_lane_in_use": 0, "short_lane_error": None})
             # Normal admission and the v28 capacity view are untouched.
             self.assertIsNone(self.scheduler.capacity()["policy_error"])
 

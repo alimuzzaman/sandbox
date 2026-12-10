@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 from sandbox.config.job_scheduler import (
     DEFAULT_POLICY, JobSchedulerConfigError, JobSchedulerPolicy, fast_lane_slots_from_env,
+    short_lane_slots_from_env,
 )
 from . import exec_reaper
 
@@ -28,14 +29,29 @@ REFUSAL_KINDS = frozenset({"admitted", "workspace", "order", "capacity", "floor"
 HOST_WIDE_REFUSALS = frozenset({"capacity", "floor", "policy"})
 
 
-class WorkspaceBusy(RuntimeError):
-    queue_reason = "workspace_or_capacity_busy"
+# The queue reason names the cause (decision 0015). Rows queued before that
+# keep the one shared reason, which admission still reads as waiting for a slot.
+LEGACY_BUSY_REASON = "workspace_or_capacity_busy"
+_BUSY_REASONS = {"workspace": "workspace_busy", "order": "queue_order",
+                 "capacity": "capacity_busy", "floor": "resource_floor",
+                 "admitted": LEGACY_BUSY_REASON}
+INSTANCE_BUSY_REASON = "instance_busy"
+BUSY_QUEUE_REASONS = frozenset({LEGACY_BUSY_REASON, INSTANCE_BUSY_REASON,
+                                *(reason for kind, reason in _BUSY_REASONS.items()
+                                  if kind != "admitted")})
 
-    def __init__(self, message: str = "", *, kind: str = "workspace") -> None:
+
+class WorkspaceBusy(RuntimeError):
+    queue_reason = LEGACY_BUSY_REASON
+
+    def __init__(self, message: str = "", *, kind: str = "workspace",
+                 reason: str | None = None) -> None:
         super().__init__(message)
         if kind not in REFUSAL_KINDS:
             raise ValueError(f"unknown admission refusal kind: {kind!r}")
         self.kind = kind
+        if kind in _BUSY_REASONS:
+            self.queue_reason = reason or _BUSY_REASONS[kind]
 
 
 class SchedulerPolicyInvalid(WorkspaceBusy):
@@ -109,12 +125,44 @@ _FAST_LANE_CONTROL_MARKER = "server_cli.target_identity"
 FAST_LANE_CONTROL_COMMANDS = frozenset(
     ("host", "follow", action) for action in ("status", "pause", "resume", "run-now", "key"))
 
+# Short lane (decision 0015): a top-level exec job whose enforced deadline is
+# at most SHORT_LANE_MAX_DEADLINE_SECONDS may take one of
+# SANDBOX_JOB_SHORT_LANE_SLOTS reserved slots beyond max_parallel, so a
+# seconds-long step never waits behind long applies. The deadline, which the
+# supervisor enforces, bounds what the lane can hold; what the job does is not
+# inspected. Its slots are numbered from -(SHORT_LANE_SLOT_BASE + 1) down, so
+# they never collide with the fast lane's -1..-MAX_FAST_LANE_SLOTS.
+SHORT_LANE_MAX_DEADLINE_SECONDS = 300
+SHORT_LANE_KINDS = frozenset({"exec"})
+SHORT_LANE_SLOT_BASE = 100
 
-def _held_slots(connection, *, reserved: bool) -> int:
+_LANE_SLOTS = {"normal": "h.slot > 0",
+               "fast": f"h.slot < 0 AND h.slot > -{SHORT_LANE_SLOT_BASE}",
+               "short": f"h.slot <= -{SHORT_LANE_SLOT_BASE}"}
+
+
+def _held_slots(connection, *, lane: str) -> int:
     return int(connection.execute(
         "SELECT COUNT(*) FROM host_capacity_leases h JOIN jobs j ON j.job_id=h.job_id "
-        "WHERE j.lifecycle IN (?,?,?,?) AND " + ("h.slot < 0" if reserved else "h.slot > 0"),
-        _ACTIVE).fetchone()[0])
+        "WHERE j.lifecycle IN (?,?,?,?) AND " + _LANE_SLOTS[lane], _ACTIVE).fetchone()[0])
+
+
+def short_lane_eligible(connection, job_id: str) -> bool:
+    """The stored job is a top-level local exec job with a short deadline.
+
+    Reads the accepted row only: the deadline is the one the supervisor
+    enforces, so a job admitted here holds its slot for at most
+    :data:`SHORT_LANE_MAX_DEADLINE_SECONDS` plus the kill grace.
+    """
+    row = connection.execute(
+        "SELECT kind, target_kind, parent_job_id, deadline_seconds FROM jobs WHERE job_id=?",
+        (job_id,)).fetchone()
+    if row is None:
+        return False
+    kind, target_kind, parent, deadline = tuple(row)
+    return (kind in SHORT_LANE_KINDS and target_kind == "local" and parent is None
+            and not isinstance(deadline, bool) and isinstance(deadline, int)
+            and 1 <= deadline <= SHORT_LANE_MAX_DEADLINE_SECONDS)
 
 
 def fast_lane_eligible(connection, job_id: str) -> bool:
@@ -161,7 +209,7 @@ def capacity_view(connection, policy: JobSchedulerPolicy,
     older clients read, so it does not grow here. With an invalid host policy
     admission is refused, so nothing is available.
     """
-    in_use = _held_slots(connection, reserved=False)
+    in_use = _held_slots(connection, lane="normal")
     queued = int(connection.execute(
         "SELECT COUNT(*) FROM jobs WHERE lifecycle='queued'").fetchone()[0])
     return {
@@ -174,15 +222,21 @@ def capacity_view(connection, policy: JobSchedulerPolicy,
 
 
 def fast_lane_view(connection, slots: int,
-                   error: JobSchedulerConfigError | None = None) -> dict:
-    """Reserved server-exec slots (decision 0002) and how many are held; read-only.
+                   error: JobSchedulerConfigError | None = None, *,
+                   short_slots: int = 0,
+                   short_error: JobSchedulerConfigError | None = None) -> dict:
+    """Reserved fast-lane (decision 0002) and short-lane (decision 0015) slots
+    and how many are held; read-only.
 
     Server-local inspection only: no ``job-policy`` or capacity payload
     carries it, so older controllers never see these keys.
     """
     return {"fast_lane_slots": slots,
-            "fast_lane_in_use": _held_slots(connection, reserved=True),
-            "fast_lane_error": error.code if error is not None else None}
+            "fast_lane_in_use": _held_slots(connection, lane="fast"),
+            "fast_lane_error": error.code if error is not None else None,
+            "short_lane_slots": short_slots,
+            "short_lane_in_use": _held_slots(connection, lane="short"),
+            "short_lane_error": short_error.code if short_error is not None else None}
 
 
 def capacity_line(view: dict) -> str:
@@ -226,7 +280,7 @@ def workspace_compatible(connection, row, *, parallel_safe: bool) -> bool:
 
 _CANDIDATES = (
     "SELECT j.* FROM jobs j WHERE j.lifecycle='queued' "
-    "AND j.queue_reason='workspace_or_capacity_busy' "
+    "AND j.queue_reason IN (" + ",".join(f"'{reason}'" for reason in sorted(BUSY_QUEUE_REASONS)) + ") "
     "AND (j.accepted_at < ? OR (j.accepted_at = ? AND j.job_id < ?)) "
     "AND j.kind NOT IN ('matrix','plan') "
     "AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parent_job_id=j.job_id) "
@@ -248,6 +302,12 @@ def _older_candidates(connection, row):
 def older_candidate(connection, row) -> str | None:
     """The oldest job that must be admitted before ``row``, or None."""
     return next(_older_candidates(connection, row), None)
+
+
+def older_short_lane_candidate(connection, row) -> str | None:
+    """The oldest waiting short-lane job that must take a lane slot before ``row``."""
+    return next((job_id for job_id in _older_candidates(connection, row)
+                 if short_lane_eligible(connection, job_id)), None)
 
 
 def borrows_parent_slot(connection, row) -> bool:
@@ -273,6 +333,7 @@ class JobScheduler:
                  min_free_memory_mb: int = DEFAULT_POLICY.min_free_memory_mb,
                  min_free_disk_mb: int = DEFAULT_POLICY.min_free_disk_mb,
                  fast_lane_slots: int | None = None,
+                 short_lane_slots: int | None = None,
                  policy_loader: Callable[[], JobSchedulerPolicy] | None = None) -> None:
         self.repository = repository
         self.max_parallel = max_parallel
@@ -282,6 +343,8 @@ class JobScheduler:
         # an integer pins the count (tests, embedded schedulers).
         self.fast_lane_slots = fast_lane_slots
         self.fast_lane_error: JobSchedulerConfigError | None = None
+        self.short_lane_slots = short_lane_slots
+        self.short_lane_error: JobSchedulerConfigError | None = None
         # With a loader, the policy is re-read before every admission and view,
         # so a config change applies to the next admission without a restart.
         self.policy_loader = policy_loader
@@ -327,6 +390,24 @@ class JobScheduler:
         self.fast_lane_error = None
         return slots
 
+    def _short_lane_slots(self) -> int:
+        """Reserved short-lane slots now; an invalid environment value reserves none."""
+        if self.short_lane_slots is not None:
+            self.short_lane_error = None
+            return self.short_lane_slots
+        try:
+            slots = short_lane_slots_from_env()
+        except JobSchedulerConfigError as exc:
+            self.short_lane_error = exc
+            return 0
+        self.short_lane_error = None
+        return slots
+
+    def lane_eligible(self, job_id: str) -> bool:
+        """The job may take a reserved fast-lane or short-lane slot."""
+        connection = self.repository.connection
+        return fast_lane_eligible(connection, job_id) or short_lane_eligible(connection, job_id)
+
     def capacity(self) -> dict:
         """Effective slot policy and slots in use, for list and diagnostics views."""
         self._refresh_policy()
@@ -337,7 +418,9 @@ class JobScheduler:
     def fast_lane(self) -> dict:
         """Reserved server-exec slots and their use, beside :meth:`capacity`."""
         slots = self._fast_lane_slots()
-        return fast_lane_view(self.repository.connection, slots, self.fast_lane_error)
+        short = self._short_lane_slots()
+        return fast_lane_view(self.repository.connection, slots, self.fast_lane_error,
+                              short_slots=short, short_error=self.short_lane_error)
 
     def _resource_floor_available(self) -> bool:
         """Conservative host admission check; Docker gets stricter instance limits."""
@@ -395,7 +478,7 @@ class JobScheduler:
                 # its workspace label or which controller submitted it.
                 busy = exec_reaper.claim_instance(connection, row)
                 if busy is not None:
-                    raise self._refuse(WorkspaceBusy(busy))
+                    raise self._refuse(WorkspaceBusy(busy, reason=INSTANCE_BUSY_REASON))
             borrow = borrows_parent_slot(connection, row)
             held = {int(value[0]) for value in connection.execute(
                 "SELECT slot FROM host_capacity_leases").fetchall()}
@@ -407,6 +490,13 @@ class JobScheduler:
             if not borrow and fast_lane_eligible(connection, row["job_id"]):
                 slot = next((-number for number in range(1, self._fast_lane_slots() + 1)
                              if -number not in held), None)
+            # Decision 0015: a short exec takes a free short-lane slot ahead of
+            # older long jobs, but in order among short jobs (FIFO in the lane).
+            elif (not borrow and short_lane_eligible(connection, row["job_id"])
+                    and older_short_lane_candidate(connection, row) is None):
+                slot = next((-(SHORT_LANE_SLOT_BASE + number)
+                             for number in range(1, self._short_lane_slots() + 1)
+                             if -(SHORT_LANE_SLOT_BASE + number) not in held), None)
             if slot is None and not borrow and older_candidate(connection, row) is not None:
                 raise self._refuse(WorkspaceBusy(
                     "an older queued job is waiting for this host", kind="order"))
@@ -454,7 +544,7 @@ class JobScheduler:
 
     def free_slots(self) -> int:
         """``max_parallel`` slots free under the last loaded policy (fast lane excluded)."""
-        return max(0, self.max_parallel - _held_slots(self.repository.connection, reserved=False))
+        return max(0, self.max_parallel - _held_slots(self.repository.connection, lane="normal"))
 
     def refresh_policy(self) -> None:
         self._refresh_policy()

@@ -30,6 +30,11 @@ MAX_FREE_DISK_MB = 64 * 1024 * 1024
 FAST_LANE_SLOTS_ENV = "SANDBOX_JOB_FAST_LANE_SLOTS"
 DEFAULT_FAST_LANE_SLOTS = 2
 MAX_FAST_LANE_SLOTS = 4
+# Reserved slots for short top-level exec jobs (decision 0015), set the same
+# way and for the same reason.
+SHORT_LANE_SLOTS_ENV = "SANDBOX_JOB_SHORT_LANE_SLOTS"
+DEFAULT_SHORT_LANE_SLOTS = 2
+MAX_SHORT_LANE_SLOTS = 4
 
 
 class JobSchedulerConfigError(ValueError):
@@ -93,15 +98,28 @@ def fast_lane_slots_from_env(environ: Mapping[str, str] | None = None) -> int:
     ``job_policy_invalid_fast_lane_slots``; the scheduler then runs with no
     reserved slots rather than guess.
     """
-    raw = (os.environ if environ is None else environ).get(FAST_LANE_SLOTS_ENV)
+    return _lane_slots(environ, FAST_LANE_SLOTS_ENV, DEFAULT_FAST_LANE_SLOTS,
+                       MAX_FAST_LANE_SLOTS, "job_policy_invalid_fast_lane_slots")
+
+
+def short_lane_slots_from_env(environ: Mapping[str, str] | None = None) -> int:
+    """Reserved short-lane slots from :data:`SHORT_LANE_SLOTS_ENV` (decision 0015).
+
+    Same rules as :func:`fast_lane_slots_from_env`; an invalid value is
+    refused with ``job_policy_invalid_short_lane_slots`` and reserves none.
+    """
+    return _lane_slots(environ, SHORT_LANE_SLOTS_ENV, DEFAULT_SHORT_LANE_SLOTS,
+                       MAX_SHORT_LANE_SLOTS, "job_policy_invalid_short_lane_slots")
+
+
+def _lane_slots(environ, name: str, default: int, maximum: int, code: str) -> int:
+    raw = (os.environ if environ is None else environ).get(name)
     if raw is None or not raw.strip():
-        return DEFAULT_FAST_LANE_SLOTS
+        return default
     text = raw.strip()
-    if text.isascii() and text.isdigit() and 0 <= int(text) <= MAX_FAST_LANE_SLOTS:
+    if text.isascii() and text.isdigit() and 0 <= int(text) <= maximum:
         return int(text)
-    raise JobSchedulerConfigError(
-        f"{FAST_LANE_SLOTS_ENV} must be an integer from 0 to {MAX_FAST_LANE_SLOTS}",
-        "job_policy_invalid_fast_lane_slots")
+    raise JobSchedulerConfigError(f"{name} must be an integer from 0 to {maximum}", code)
 
 
 def raw_job_scheduler(result: Mapping) -> Any:
@@ -123,4 +141,6 @@ __all__ = (
     "DEFAULT_FAST_LANE_SLOTS", "DEFAULT_POLICY", "FAST_LANE_SLOTS_ENV", "JobSchedulerConfigError",
     "JobSchedulerPolicy", "MAX_FAST_LANE_SLOTS", "MAX_PARALLEL_LIMIT", "fast_lane_slots_from_env",
     "machine_job_scheduler_provider", "normalize_job_scheduler", "raw_job_scheduler",
+    "DEFAULT_SHORT_LANE_SLOTS", "MAX_SHORT_LANE_SLOTS", "SHORT_LANE_SLOTS_ENV",
+    "short_lane_slots_from_env",
 )

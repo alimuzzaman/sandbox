@@ -229,7 +229,7 @@ class MatrixTests(unittest.TestCase):
             ])
             child = {item["workspace"]: item for item in result["children"]}
             self.assertEqual(repo.get(child["cell-b"]["job_id"])["queue_reason"],
-                             "workspace_or_capacity_busy")
+                             "capacity_busy")
             scheduler.release(child["cell-a"]["job_id"])
             service.get(child["cell-b"]["job_id"])
             self.assertEqual(len(launched), 2)

@@ -1,8 +1,10 @@
 """Read an existing owner's deployed exec selector without controller history.
 
-Lifetime copy, successful server summary, Git revision and current Docker
-Compose labels must agree. Nothing here adopts, claims, repairs or deploys a
-target. Missing historical evidence remains unavailable.
+The target's lifetime record (which must be active: no destroy or reap) and the
+running containers found by their Compose labels select it. Apply history (the
+summary's status, the checkout HEAD, compose files' Git state, recovery fences)
+is not read as a condition. Nothing here adopts, claims, repairs or deploys a
+target.
 """
 from __future__ import annotations
 
@@ -18,14 +20,6 @@ from sandbox.hosting.target_resolution import ResolvedTarget, TargetRefusal, par
 
 UNAVAILABLE = "host_server_target_evidence_unavailable"
 BUSY = "host_target_busy"
-# The last apply ran but its delivery stayed incomplete (panel status "unverified"),
-# most often because no runtime revision is declared. Not busy: retrying cannot help.
-UNVERIFIED = "host_target_unverified"
-UNVERIFIED_MESSAGE = "the last apply ran but its delivery was not verified; check sb host status, then re-apply"
-# Missing required evidence (or no recorded reason) is usually an undeclared runtime revision.
-UNVERIFIED_REVISION_MESSAGE = ("the last apply ran but its delivery was not verified; a hosted target needs a "
-                               "declared runtime revision: set deploy.derived_environment APP_SOURCE_REVISION: "
-                               "pushed_commit_sha, forward it on every service, then re-apply")
 _ISSUER = object()
 
 
@@ -44,6 +38,15 @@ REASONS = frozenset({
     "compose_file_missing", "compose_file_uncommitted", "compose_file_drift",
     "probe_failed", "observation_interrupted", "selection_changed", "selector_changed",
     "evidence_invalid"})
+# Older servers still send these; this one no longer refuses on apply history
+# (summary status, checkout HEAD, compose files' Git state, recovery fences).
+# They stay in REASONS so a controller renders an older server's refusal.
+RETIRED_REASONS = frozenset({
+    "summary_ambiguous", "summary_lifetime_mismatch", "last_apply_not_succeeded",
+    "recovery_repo_unreadable", "recovery_record_invalid", "recovery_operation_active",
+    "source_checkout_unreadable", "source_revision_mismatch",
+    "compose_files_mismatch", "compose_override_missing", "compose_file_outside_source",
+    "compose_file_missing", "compose_file_uncommitted", "compose_file_drift"})
 # Only these may name a file, and only by its path inside the deployed project.
 LOCATOR_REASONS = frozenset({"compose_file_missing", "compose_file_uncommitted", "compose_file_drift"})
 _LOCATOR = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){0,15}")
@@ -215,67 +218,6 @@ def _compose_containers(run, compose_project, projection):
     _refuse(reason="containers_unsettled")
 
 
-def _git_metadata(source, *args):
-    return ['git', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null',
-            '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '-C', str(source), *args]
-
-
-def _verify_compose_file(run, source, relative):
-    # Compare the deployed bytes to the committed blob without index refresh,
-    # diff/textconv or clean/smudge filters. Even read-only Git index/diff
-    # commands can execute repository-configured helpers.
-    blob = _output(run, _git_metadata(source, 'rev-parse', '--verify', 'HEAD:' + relative),
-                   reason="compose_file_uncommitted", locator=relative)
-    if (re.fullmatch(r'[0-9a-f]{40}', blob) is None
-            or _output(run, _git_metadata(source, 'cat-file', '-t', blob),
-                       reason="compose_file_uncommitted", locator=relative) != 'blob'):
-        _refuse(reason="compose_file_uncommitted", locator=relative)
-    if _output(run, _git_metadata(source, 'hash-object', '--no-filters', '--', relative),
-               reason="compose_file_drift", locator=relative) != blob:
-        _refuse(reason="compose_file_drift", locator=relative)
-
-
-def _verify_compose_files(run, source, relatives):
-    """``_verify_compose_file`` for every file in two Git processes, not three each.
-
-    ``ls-tree`` names each committed blob and ``hash-object --no-filters``
-    hashes the deployed bytes; neither refreshes the index or runs filters.
-    The first file in order that is uncommitted or drifted is refused, as the
-    per-file check does. If either batch command fails, the per-file check
-    runs so the refusal names the exact file.
-
-    The listing is split on newlines, not ``-z`` NULs: a redacting runner
-    strips NUL, which ran every entry into one. A path Git still quotes
-    misses the lookup and is refused as uncommitted.
-    """
-    if not relatives:
-        return
-    tree = run(_git_metadata(source, '-c', 'core.quotePath=false', '--literal-pathspecs', 'ls-tree',
-                             '--full-tree', 'HEAD', '--', *relatives))
-    hashed = run(_git_metadata(source, '--literal-pathspecs', 'hash-object', '--no-filters', '--',
-                               *relatives))
-    if (tree.returncode or tree.stderr or hashed.returncode or hashed.stderr
-            or len(tree.stdout or "") > 65536 or len(hashed.stdout or "") > 65536):
-        for relative in relatives:
-            _verify_compose_file(run, source, relative)
-        _refuse(reason="probe_failed")
-    committed = {}
-    for entry in (tree.stdout or "").split("\n"):
-        meta, tab, path = entry.partition("\t")
-        fields = meta.split(" ")
-        if tab and len(fields) == 3:
-            committed[path] = (fields[1], fields[2])
-    hashes = (hashed.stdout or "").split()
-    if len(hashes) != len(relatives):
-        _refuse(reason="probe_failed")
-    for relative, digest in zip(relatives, hashes):
-        kind, blob = committed.get(relative, (None, None))
-        if kind != "blob" or blob is None or re.fullmatch(r'[0-9a-f]{40}', blob) is None:
-            _refuse(reason="compose_file_uncommitted", locator=relative)
-        if digest != blob:
-            _refuse(reason="compose_file_drift", locator=relative)
-
-
 def read_owner_exec_selection(entry, *, target=None, name=None, environment=None,
                               expected_selector_digest=None):
     from sandbox.hosting.server_cli_target import require_owner_target
@@ -360,7 +302,6 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
     from sandbox.hosting.lifetime.hoststore import Store, compose_project_for
     from sandbox.hosting.panel_records import read_server_records
     from sandbox.hosting.recovery.repository import RecoveryRepository
-    from sandbox.hosting.host_exec import busy_reason
     if bool(target) == bool(name):
         raise TargetRefusal("host_target_invalid", "pass exactly one of --target or --name")
     if name and (not isinstance(name, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name) is None):
@@ -387,50 +328,31 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
         _refuse(reason="lifetime_record_mismatch")
     if any(item.get("compose_project") == compose_project for item in inventory.get("invalid", ())):
         _refuse(reason="lifetime_record_invalid")
+    # The summary only names the deployed commit and whether this is a stack. Its
+    # apply status, the checkout HEAD, the recovery fences and the compose files'
+    # Git state are deploy history that exec does not need: a container found by
+    # its Compose labels is what runs, and docker exec fails if it is replaced.
     records = read_server_records(home / "runtime")
     summaries = [item for item in records["targets"] if
-                 (item["project"], item["environment"]) == (project, env)]
-    if len(summaries) != 1:
-        _refuse(reason="summary_missing" if not summaries else "summary_ambiguous")
-    summary = summaries[0]
+                 (item["project"], item["environment"]) == (project, env)
+                 and item.get("compose_project") == compose_project]
+    summary = summaries[0] if len(summaries) == 1 else {}
     commit = summary.get("commit")
-    if (summary["last_apply"]["status"] == "unverified" and summary["compose_project"] == compose_project
-            and isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) is not None):
-        reason = summary["last_apply"].get("reason")
-        raise TargetRefusal(UNVERIFIED, UNVERIFIED_REVISION_MESSAGE
-                            if reason in (None, "required_evidence_missing") else UNVERIFIED_MESSAGE)
-    if (summary["last_apply"]["status"] != "succeeded"
-            or summary["compose_project"] != compose_project
-            or not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None):
-        _refuse(BUSY, reason="last_apply_not_succeeded")
-    stack = summary.get("stack")
-    if lifetime.get("kind") == "stack":
-        if (not stack or stack.get("slug") != lifetime.get("slug")
-                or stack.get("commit") != lifetime.get("commit")
-                or stack.get("ports") != lifetime.get("ports")
-                or re.fullmatch(r"[0-9a-f]{8}", lifetime.get("copy_id") or "") is None):
-            _refuse(reason="summary_lifetime_mismatch")
-    elif commit != lifetime.get("commit"):
-        _refuse(reason="summary_lifetime_mismatch")
-    repository = RecoveryRepository()
-    state = repository.load()
-    if getattr(state, "unreadable", ()):
-        # A damaged partition contains only an opaque key hash; it cannot be
-        # proven unrelated to the selected physical target or alias set.
-        _refuse(reason="recovery_repo_unreadable")
+    if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        commit = lifetime.get("commit")
+    if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        _refuse(reason="summary_missing")
+    stack = lifetime.get("kind") == "stack" or bool(summary.get("stack"))
+    if lifetime.get("kind") == "stack" and re.fullmatch(r"[0-9a-f]{8}", lifetime.get("copy_id") or "") is None:
+        _refuse(reason="lifetime_record_invalid")
+    # Effect locks only: an unreadable recovery partition no longer refuses exec. The
+    # physical target lease still serializes it with an apply or destroy.
+    state = RecoveryRepository().load()
     keys = sorted(key for key in state["hosts"] if
                   isinstance(key, str) and key.split("/")[1:] == [project, env])
-    for key in keys:
-        if not isinstance(state["hosts"][key], dict):
-            _refuse(reason="recovery_record_invalid")
-        if busy_reason(state["hosts"][key], None):
-            _refuse(BUSY, reason="recovery_operation_active")
     source = home / "deploy-src" / "hosts" / project
     if not source.is_dir() or source.is_symlink() or source.resolve() != source:
         _refuse(reason="source_checkout_missing")
-    if _output(run, _git_metadata(source, 'rev-parse', '--verify', 'HEAD'),
-               reason="source_checkout_unreadable") != commit:
-        _refuse(reason="source_revision_mismatch")
     # Only five known nonsecret labels are requested. No container environment,
     # full inspect/config output or runtime environment file is read or returned.
     projection = ('[{{json (index .Config.Labels "com.docker.compose.project")}},'
@@ -447,12 +369,10 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
         _refuse(reason="container_label_mismatch")
     try:
         labels = [json.loads(line) for line in lines]
-        if any(not isinstance(item, list) or len(item) != 5 or item[:3] != labels[0][:3] for item in labels):
+        if any(not isinstance(item, list) or len(item) != 5 or item[0] != compose_project for item in labels):
             _refuse(reason="container_label_mismatch")
-        observed_project, config_files, working = labels[0][:3]
-        if observed_project != compose_project:
-            _refuse(reason="container_label_mismatch")
-        paths = tuple(config_files.split(","))
+        # Reported, never verified: a re-lay may leave containers of both layouts.
+        paths = tuple(min(str(item[1]) for item in labels).split(","))
     except (ValueError, TypeError, AttributeError):
         _refuse(reason="container_label_mismatch")
     services = []
@@ -465,31 +385,11 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
     services = tuple(sorted(services))
     if len({(name, index) for name, index, _ in services}) != len(services):
         _refuse(reason="container_duplicate_service")
-    override = home / "runtime" / "hosts" / project / env / "compose.override.yml"
-    if not 2 <= len(paths) <= 33 or paths[-1] != str(override):
-        _refuse(reason="compose_files_mismatch")
-    if working != str(Path(paths[0]).parent):
-        _refuse(reason="compose_files_mismatch")
-    relatives = []
-    for raw in paths:
-        path = Path(raw)
-        if path != override and (source not in path.parents or path.suffix not in {".yml", ".yaml", ".json"}):
-            _refuse(reason="compose_file_outside_source")
-        # Only a path proven inside the deployed source is named, relative to it.
-        locator = None if path == override else path.relative_to(source).as_posix()
-        if not path.is_file() or path.is_symlink() or path.resolve() != path:
-            _refuse(reason="compose_override_missing" if path == override else "compose_file_missing",
-                    locator=locator)
-        if path != override:
-            relatives.append(locator)
-    _verify_compose_files(run, source, relatives)
-    # Bind measured public source/manifest selection and runtime container set,
-    # not provider bytes or opaque owner claims from the controller.
-    digest = hashlib.sha256(json.dumps({"lifetime": lifetime, "summary": summary,
-        "machine": owner.target_identity, "marker": owner.ownership_marker,
-        "runtime_revision": owner.runtime_revision,
-        "services": services, "labels": labels[0][:3], "keys": keys},
-        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    # The selector binds who runs the target and which containers serve it: the
+    # deferred job must exec into what the controller inspected, nothing more.
+    digest = hashlib.sha256(json.dumps({"machine": owner.target_identity, "marker": owner.ownership_marker,
+        "compose_project": compose_project, "copy_id": lifetime.get("copy_id"), "slug": lifetime.get("slug"),
+        "services": services}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     check()
     resolved = ResolvedTarget(remote_name, project, env,
         "stack" if stack else "plain", str(source), slug=lifetime.get("slug"))

@@ -55,7 +55,8 @@ class ClosedReasonTests(unittest.TestCase):
         unused = {reason for reason in selection.REASONS - {"evidence_invalid"}
                   if f'reason="{reason}"' not in branches and f'"{reason}" if' not in branches
                   and f'else "{reason}"' not in branches}
-        self.assertEqual(unused, set())
+        self.assertEqual(unused, set(selection.RETIRED_REASONS))
+        self.assertLessEqual(selection.RETIRED_REASONS, selection.REASONS)
 
 
 class ClientHintTests(unittest.TestCase):
@@ -181,20 +182,25 @@ class SelectorReasonTests(unittest.TestCase):
     def test_baseline_selects(self):
         self.assertEqual(self.fixture.selected().target.slug, "named")
 
-    def test_compose_drift_names_only_the_project_relative_file(self):
+    def test_apply_history_never_refuses_a_running_target(self):
+        # Fragile-gates finding 3: exec needs the target's authority, the destroy/reap
+        # fence and its running containers, not the apply's record of how it got there.
         f = self.fixture
         nested = f.source / "deploy/sandbox/compose.yml"
         nested.parent.mkdir(parents=True)
         nested.write_text("services: {}\n")
         f.labels[1:3] = [f"{nested},{f.override}", str(nested.parent)]
         original = f.process.side_effect
-        def drifted(owner, command, **kwargs):
-            result = original(owner, command, **kwargs)
-            if "hash-object" in command:
-                result.stdout = "b" * 40
-            return result
-        f.process.side_effect = drifted
-        self.assertEqual(self.refused(), (selection.UNAVAILABLE, "compose_file_drift", DRIFT))
+        def no_git(owner, command, **kwargs):
+            self.assertFalse(command.startswith("git "), command)
+            return original(owner, command, **kwargs)
+        f.process.side_effect = no_git
+        f.summary["last_apply"] = {"status": "failed"}
+        f.published_commit = "a" * 40
+        class Damaged(dict):
+            unreadable = ("opaque",)
+        f.state = Damaged(hosts={"old-alias/project/dev": {"operation": {"state": "running"}}})
+        self.assertEqual(f.selected().target.slug, "named")
 
     def test_store_record_summary_and_recovery_branches(self):
         f = self.fixture
@@ -203,24 +209,17 @@ class SelectorReasonTests(unittest.TestCase):
         cases.append((self.refused(), (selection.UNAVAILABLE, "lifetime_record_missing", None)))
         f.lifetime["slug"] = "named"
         f.summary["project"] = "other"
+        commit, f.lifetime["commit"] = f.lifetime["commit"], None
         cases.append((self.refused(), (selection.UNAVAILABLE, "summary_missing", None)))
-        f.summary["project"] = "project"
+        f.summary["project"], f.lifetime["commit"] = "project", commit
         f.lifetime["state"] = "reaping"
         cases.append((self.refused(), (selection.BUSY, "lifetime_not_active", None)))
         f.lifetime["state"] = "active"
         f.lifetime["copy_id"] = "bad"
-        cases.append((self.refused(), (selection.UNAVAILABLE, "summary_lifetime_mismatch", None)))
+        cases.append((self.refused(), (selection.UNAVAILABLE, "lifetime_record_invalid", None)))
         f.lifetime["copy_id"] = "1234abcd"
-        class Damaged(dict):
-            unreadable = ("opaque",)
-        f.state = Damaged(hosts={})
-        cases.append((self.refused(), (selection.UNAVAILABLE, "recovery_repo_unreadable", None)))
-        f.state = {"hosts": {"old-alias/project/dev": {}}}
         f.labels[0] = "sandbox-host-other-dev"
         cases.append((self.refused(), (selection.UNAVAILABLE, "container_label_mismatch", None)))
-        f.labels[0] = "sandbox-host-project-dev"
-        f.published_commit = "a" * 40
-        cases.append((self.refused(), (selection.UNAVAILABLE, "source_revision_mismatch", None)))
         for got, expected in cases:
             self.assertEqual(got, expected)
 

@@ -431,52 +431,24 @@ class ServerSelectionTests(OwnerTargetTests):
         self.entry = targets.selected_owner_target("box")
         return digest
 
-    def test_metadata_git_never_executes_repository_fsmonitor_or_content_filters(self):
+    def test_exec_selection_runs_no_git_and_ignores_compose_file_state(self):
+        # Fragile-gates finding 3: a follow-generated or hand-edited compose file, or
+        # a checkout HEAD that moved, never refuses exec into a running target.
         from sandbox.services.process import ProcessResult
-        from tests.subprocess_support import run_test_process, synthetic_environment
-        def git(*args):
-            result = run_test_process(['git', '-C', str(self.source), *args],
-                capture_output=True, text=True, timeout=5)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return result.stdout.strip()
-        git('init', '-q', '-b', 'fixture')
-        (self.source / '.gitattributes').write_text('*.yml filter=fixture diff=fixture\n')
-        git('add', 'compose.yml', '.gitattributes')
-        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-            '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture')
-        self.published_commit = git('rev-parse', 'HEAD')
-        self.summary['commit'] = self.published_commit
-        sentinel = self.home / 'metadata-helper-ran'
-        helper = self.home / 'fsmonitor-helper'
-        helper.write_text('#!/bin/sh\nprintf ran > ' + shlex.quote(str(sentinel))
-                          + '\nprintf "fixture-token\\0"\n')
-        helper.chmod(0o700)
-        git('config', 'core.fsmonitor', str(helper))
-        git('config', 'core.fsmonitorHookVersion', '2')
-        # Establish that this Git actually invokes the configured helper.
-        git('ls-files', '--error-unmatch', '--', 'compose.yml')
-        self.assertTrue(sentinel.exists(), 'fixture must reproduce Git helper execution')
-        sentinel.unlink()
-        git('config', 'filter.fixture.clean', shlex.quote(str(helper)))
-        git('config', 'filter.fixture.required', 'true')
-        git('config', 'diff.fixture.textconv', shlex.quote(str(helper)))
+        calls = []
         def run(argv, **kwargs):
-            if argv[0] == 'git':
-                result = run_test_process(argv, cwd=kwargs.get('cwd'),
-                    env=kwargs.get('env'), capture_output=True, text=True, timeout=5)
-            else:
-                result = self.process.side_effect(self.owner, shlex.join(argv))
+            calls.append(argv)
+            result = self.process.side_effect(self.owner, shlex.join(argv))
             return ProcessResult(tuple(argv), result.returncode, result.stdout, result.stderr)
+        self.published_commit = "a" * 40
+        self.compose.write_text('services: {changed: {image: synthetic}}\n')
         with patch.object(sdk, 'read_current_server_owner', return_value=self.owner), \
-             patch.object(sdk, 'owner_environment', return_value=synthetic_environment()), \
+             patch.object(sdk, 'owner_environment', return_value={"PATH": "/usr/bin:/bin"}), \
              patch('sandbox.services.process.BoundedProcessRunner.run', side_effect=run):
             selected = selection.inspect_server_exec_target(origin_remote_name='box', name='named')
-            self.assertEqual(selected['source_commit'], self.published_commit)
-            self.assertFalse(sentinel.exists(), 'metadata query executed repository configuration')
-            self.compose.write_text('services: {changed: {image: synthetic}}\n')
-            with self.assertRaises(TargetRefusal):
-                selection.inspect_server_exec_target(origin_remote_name='box', name='named')
-            self.assertFalse(sentinel.exists(), 'dirty-file refusal executed a content filter')
+        self.assertEqual(selected['source_commit'], self.summary['commit'])
+        self.assertEqual(selected['compose_files'], [str(self.compose), str(self.override)])
+        self.assertEqual([argv[0] for argv in calls], ["docker", "docker", "docker"])
 
     def use_plain_target(self, commit="e" * 40):
         self.lifetime = {"project": "project", "environment": "dev", "kind": "target",
@@ -492,16 +464,15 @@ class ServerSelectionTests(OwnerTargetTests):
         self.assertEqual(refused.exception.code, selection.UNAVAILABLE)
         self.process.assert_not_called()
 
-    def test_classified_plain_target_selects_and_a_stale_commit_refuses(self):
+    def test_classified_plain_target_selects_and_a_moved_checkout_still_selects(self):
         self.use_plain_target()
         selected = selection.read_owner_exec_selection(self.entry, target="project/dev")
         self.assertEqual(selected.target.label, "project/dev")
         self.assertEqual(selected.services, (("web", 1, "f" * 12),))
         self.assertIsNone(selected.copy_id)
-        self.summary["commit"] = self.published_commit = "a" * 40
-        with self.assertRaises(TargetRefusal) as refused:
-            selection.read_owner_exec_selection(self.entry, target="project/dev")
-        self.assertEqual(refused.exception.code, selection.UNAVAILABLE)
+        self.summary["commit"], self.published_commit = "a" * 40, "b" * 40
+        moved = selection.read_owner_exec_selection(self.entry, target="project/dev")
+        self.assertEqual((moved.source_commit, moved.fingerprint), ("a" * 40, selected.fingerprint))
 
     def store_runner(self):
         from sandbox.hosting.lifetime import hoststore
@@ -532,10 +503,10 @@ class ServerSelectionTests(OwnerTargetTests):
             "classify", project="project", environment="dev", lifetime="hosted")
         self.lifetime = self.stored_lifetime()[0]
         first = selection.read_owner_exec_selection(self.entry, target="project/dev")
-        # A later server-side apply at a new commit; exec refuses until the record moves.
+        # A later server-side apply at a new commit: exec still selects the running target.
         self.write_server_summary("a" * 40)
-        with self.assertRaises(TargetRefusal):
-            selection.read_owner_exec_selection(self.entry, target="project/dev")
+        self.assertEqual(selection.read_owner_exec_selection(self.entry, target="project/dev").source_commit,
+                         "a" * 40)
         validated = {"project": "project", "environment": "dev"}
         with patch.object(lifetime_client, "ssh_runner", return_value=run):
             hosting._record_target_apply(self.entry, validated, {"commit": "a" * 40})
@@ -544,7 +515,8 @@ class ServerSelectionTests(OwnerTargetTests):
         self.assertEqual((self.lifetime["commit"], self.lifetime["lifetime"]), ("a" * 40, "hosted"))
         refreshed = selection.read_owner_exec_selection(self.entry, target="project/dev")
         self.assertEqual(refreshed.source_commit, "a" * 40)
-        self.assertNotEqual(refreshed.fingerprint, first.fingerprint)
+        # The selector binds the running containers, which this fixture keeps.
+        self.assertEqual(refreshed.fingerprint, first.fingerprint)
 
     def test_apply_of_an_unclassified_or_stack_target_creates_no_lifetime_record(self):
         from sandbox.commands import hosting
@@ -892,39 +864,30 @@ class ServerSelectionTests(OwnerTargetTests):
         with self.assertRaises(TargetRefusal):
             selected.exec_prefix("web")
 
-    def test_unknown_apply_or_active_native_owner_refuses_without_execution(self):
-        self.summary["last_apply"]["status"] = "unverified"
-        with self.assertRaises(TargetRefusal) as refused:
-            self.selected()
-        # Not busy: the apply ran, its delivery could not be verified (no declared revision).
-        self.assertEqual(refused.exception.code, "host_target_unverified")
-        self.assertIn("derived_environment APP_SOURCE_REVISION", str(refused.exception))
-        self.summary["last_apply"]["reason"] = "edge_not_observed"
-        with self.assertRaises(TargetRefusal) as refused:
-            self.selected()
-        self.assertEqual(refused.exception.code, "host_target_unverified")
-        self.assertNotIn("APP_SOURCE_REVISION", str(refused.exception))
-        del self.summary["last_apply"]["reason"]
-        self.process.assert_not_called()
-        for status in ("failed", "applying"):
+    def test_apply_status_and_recovery_fences_never_refuse_exec(self):
+        # The physical target lease still serializes exec with an apply or destroy.
+        baseline = self.selected()
+        for status in ("unverified", "failed", "applying"):
             self.summary["last_apply"]["status"] = status
-            with self.assertRaises(TargetRefusal) as refused:
-                self.selected()
-            self.assertEqual(refused.exception.code, "host_target_busy")
-        self.process.assert_not_called()
+            with self.subTest(status=status):
+                self.assertEqual(self.selected(), baseline)
         self.summary["last_apply"]["status"] = "succeeded"
         self.state["hosts"]["old-alias/project/dev"]["recovery_uncertainty"] = {"unknown": True}
-        with self.assertRaises(TargetRefusal):
-            self.selected()
-        self.process.assert_not_called()
-
-    def test_corrupt_alias_partition_is_not_treated_as_absent_history(self):
+        self.assertEqual(self.selected().fingerprint, baseline.fingerprint)
         from sandbox.hosting.state_partition.layout import HostState
         state = HostState(self.state)
         state.unreadable = frozenset({"opaque-damaged-key"})
         self.state = state
-        with self.assertRaises(TargetRefusal):
-            self.selected()
+        self.assertEqual(self.selected().fingerprint, baseline.fingerprint)
+
+    def test_a_target_being_destroyed_or_reaped_still_refuses_without_execution(self):
+        for field, value in (("state", "reaping"), ("reap_run", "r-1")):
+            self.lifetime[field] = value
+            with self.subTest(field=field), self.assertRaises(TargetRefusal) as refused:
+                self.selected()
+            self.assertEqual((refused.exception.code, refused.exception.reason),
+                             ("host_target_busy", "lifetime_not_active"))
+            self.lifetime[field] = "active" if field == "state" else None
         self.process.assert_not_called()
 
     def test_changed_copy_or_runtime_manifest_cannot_reuse_selector(self):
@@ -933,7 +896,7 @@ class ServerSelectionTests(OwnerTargetTests):
         with self.assertRaises(TargetRefusal):
             result.require_current()
         self.lifetime["copy_id"] = "1234abcd"
-        self.labels[1] = str(self.home / "other-compose.yml") + "," + str(self.override)
+        self.labels[0] = "sandbox-host-other-dev"
         with self.assertRaises(TargetRefusal):
             self.selected()
 
@@ -942,9 +905,6 @@ class ServerSelectionTests(OwnerTargetTests):
         selected = self.selected()
         self.assertEqual(selected.source_commit, "a" * 40)
         self.assertEqual(selected.source_origin_commit, "e" * 40)
-        self.summary["stack"]["commit"] = "b" * 40
-        with self.assertRaises(TargetRefusal):
-            self.selected()
 
     def test_expected_snapshot_digest_is_revalidated_at_held_consumption(self):
         observed = self.selected()
@@ -998,108 +958,12 @@ class ServerSelectionTests(OwnerTargetTests):
         with self.assertRaises(targets.OwnerTargetUnavailable):
             targets.require_owner_target(result)
 
-    def test_multiple_compose_files_verify_in_two_git_processes_with_deterministic_refusal_order(self):
-        from sandbox.services.process import ProcessResult
-
+    def test_multiple_compose_files_are_reported_from_labels(self):
         extra = self.source / "compose.extra.yml"
-        extra.write_text("services: {worker: {image: synthetic}}\n")
-        self.labels = [
-            "sandbox-host-project-dev",
-            f"{self.compose},{extra},{self.override}",
-            str(self.source),
-            "web",
-            "1",
-        ]
-        git_calls = []
+        self.labels = ["sandbox-host-project-dev", f"{self.compose},{extra},{self.override}",
+                       str(self.source), "web", "1"]
+        self.assertEqual(self.selected().compose_files, (str(self.compose), str(extra), str(self.override)))
 
-        def run_ok(argv, **kwargs):
-            if argv[0] == "git" and argv[-1] != "HEAD":
-                git_calls.append(argv)
-            result = self.process.side_effect(self.owner, shlex.join(argv))
-            return ProcessResult(tuple(argv), result.returncode, result.stdout, result.stderr)
-
-        with patch.object(sdk, "read_current_server_owner", return_value=self.owner), \
-                patch.object(sdk, "owner_environment", return_value={"PATH": "/usr/bin:/bin"}), \
-                patch("sandbox.services.process.BoundedProcessRunner.run", side_effect=run_ok):
-            result = selection.inspect_server_exec_target(origin_remote_name="box", name="named")
-        self.assertEqual(result["compose_files"], [str(self.compose), str(extra), str(self.override)])
-        # Two Git processes check every compose file (three per file before).
-        self.assertEqual([call[call.index("--") - 1] for call in git_calls
-                          if "--" in call and ("ls-tree" in call or "hash-object" in call)],
-                         ["HEAD", "--no-filters"])
-        self.assertEqual(len([call for call in git_calls if "--" in call]), 2)
-
-        # When both compose files fail, the first file in paths order determines the refusal.
-        def both_fail_run(argv, **kwargs):
-            if "hash-object" in argv:
-                out = "\n".join("b" * 40 if path == "compose.yml" else "a" * 40
-                                for path in argv[argv.index("--") + 1:])
-            elif "ls-tree" in argv:
-                out = f"100644 blob {'a' * 40}\tcompose.yml\n"
-            else:
-                result = self.process.side_effect(self.owner, shlex.join(argv))
-                out = result.stdout
-            return ProcessResult(tuple(argv), 0, out, "")
-
-        with patch.object(sdk, "read_current_server_owner", return_value=self.owner), \
-                patch.object(sdk, "owner_environment", return_value={"PATH": "/usr/bin:/bin"}), \
-                patch("sandbox.services.process.BoundedProcessRunner.run", side_effect=both_fail_run), \
-                self.assertRaises(TargetRefusal) as caught:
-            selection.inspect_server_exec_target(origin_remote_name="box", name="named")
-        self.assertEqual(caught.exception.reason, "compose_file_drift")
-        self.assertEqual(caught.exception.locator, "compose.yml")
-
-        # A later file that is not committed names that file.
-        def uncommitted_run(argv, **kwargs):
-            if "ls-tree" in argv:
-                return ProcessResult(tuple(argv), 0, f"100644 blob {'a' * 40}\tcompose.yml\n", "")
-            result = self.process.side_effect(self.owner, shlex.join(argv))
-            return ProcessResult(tuple(argv), result.returncode, result.stdout, result.stderr)
-
-        with patch.object(sdk, "read_current_server_owner", return_value=self.owner), \
-                patch.object(sdk, "owner_environment", return_value={"PATH": "/usr/bin:/bin"}), \
-                patch("sandbox.services.process.BoundedProcessRunner.run", side_effect=uncommitted_run), \
-                self.assertRaises(TargetRefusal) as caught:
-            selection.inspect_server_exec_target(origin_remote_name="box", name="named")
-        self.assertEqual(caught.exception.reason, "compose_file_uncommitted")
-        self.assertEqual(caught.exception.locator, "compose.extra.yml")
-
-
-class ComposeFileVerificationTests(unittest.TestCase):
-    def test_committed_compose_files_pass_through_the_real_runner(self):
-        # Feedback 5e2e2fe4: the redacting runner strips NUL, so a ``-z``
-        # listing of two or more files ran together and the first committed
-        # file was refused as uncommitted. Both runner modes must agree.
-        from sandbox.services.process import BoundedProcessRunner
-        from tests.subprocess_support import run_test_process, synthetic_environment
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp)
-            files = ["compose.yml", "deploy/compose.native.yml", "deploy/compose.full.native.yml"]
-            for index, relative in enumerate(files):
-                (source / relative).parent.mkdir(parents=True, exist_ok=True)
-                (source / relative).write_text(f"services: {{}}\n# {index}\n")
-            env = dict(synthetic_environment({"GIT_CONFIG_NOSYSTEM": "1",
-                                              "GIT_CONFIG_GLOBAL": "/dev/null"}))
-            for argv in (["init", "-q"], ["add", "--", *files],
-                         ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
-                          "commit", "-qm", "compose"]):
-                run_test_process(["git", "-C", tmp, *argv], env=env, check=True, capture_output=True)
-
-            def runner(redact):
-                bounded = BoundedProcessRunner(max_output=65536, terminate_on_output_limit=True,
-                                               redact=redact)
-                return lambda argv: bounded.run(tuple(argv), cwd=tmp, env=env, timeout=30)
-
-            for redact in (True, False):
-                with self.subTest(redact=redact):
-                    selection._verify_compose_files(runner(redact), source, files)
-
-            (source / files[1]).write_text("services: {changed: {}}\n")
-            for redact in (True, False):
-                with self.subTest(redact=redact), self.assertRaises(TargetRefusal) as caught:
-                    selection._verify_compose_files(runner(redact), source, files)
-                self.assertEqual((caught.exception.reason, caught.exception.locator),
-                                 ("compose_file_drift", files[1]))
 
 class SubmissionBoundaryTests(unittest.TestCase):
     def test_missing_job_outcome_fences_original_request_and_no_new_stack_effects(self):

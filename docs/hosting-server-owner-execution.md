@@ -45,13 +45,17 @@ with older local history still matches and records the target's current names.
 Without a record, exec refuses with `host_server_target_evidence_unavailable`
 and a hint: classify an unclassified target, or re-apply a classified one whose commit is stale.
 A stack selected with `--name` never needs classify; its hint asks for a
-succeeded `sb host stack up` of its current commit. A busy target or one whose last apply did not
-succeed refuses with `host_target_busy`. A target whose last apply ran but whose delivery
-was not verified (panel status `unverified`) refuses with `host_target_unverified`
-instead: usually no runtime revision is declared, so declare
-`deploy.derived_environment: {APP_SOURCE_REVISION: pushed_commit_sha}`, forward it on
-every service, and re-apply. Non-joined targets keep their existing
-controller execution paths.
+succeeded `sb host stack up` of its current commit. A target being destroyed or reaped
+refuses with `host_target_busy`. Exec reads no apply history: a failed, unverified or
+interrupted apply, a moved `deploy-src` checkout, an edited or uncommitted compose file
+and a leftover recovery fence do not refuse it. It finds the running container of
+`--service` by its Compose labels. The physical target lease still serializes it with
+an apply or destroy. The selector digest binds the machine, the ownership marker, the
+Compose project, the stack copy and the service containers, so the deferred job refuses
+`host_server_target_changed` only when one of those changed after the controller
+inspected it. Servers before this change may still send the retired reasons
+(`server_target_selection.RETIRED_REASONS`), which the controller still renders.
+Non-joined targets keep their existing controller execution paths.
 
 The default batch contract transfers original non-TTY stdin once through the
 SDK's hash-bound anonymous input facility, bounded to 1 MiB and a 30-second

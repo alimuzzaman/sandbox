@@ -80,6 +80,27 @@ class RowStateTests(unittest.TestCase):
         unknown, _ = rows.runtime_compatibility(lambda _r: None, REMOTE, "vps")
         self.assertEqual((unknown["state"], unknown["probe_state"]), ("unknown", "unavailable"))
 
+    def test_runtime_one_protocol_step_behind_still_runs_jobs(self):
+        """Audit finding 8 (incident af713d53): a bump for another verb does
+        not refuse remote jobs (decision 0014)."""
+        from sandbox.remote_runtime.protocol import ControlProtocol, local_protocol
+        from sandbox.remote_runtime.verdict import compatibility, required_protocol
+
+        def status(spoken, strict=False):
+            verdict = compatibility(local_revision="c" * 24, installed_revision=REVISION,
+                                    installed_protocol=ControlProtocol(spoken, 1),
+                                    strict=strict)
+            return lambda _r: {"installed_runtime_revision": REVISION,
+                               "compatibility": verdict.as_mapping()}
+        behind = local_protocol().spoken - 1
+        ready, _ = rows.runtime_compatibility(status(behind), REMOTE, "vps")
+        self.assertEqual(ready["state"], "ready")
+        too_old, _ = rows.runtime_compatibility(
+            status(required_protocol("job.exec") - 1), REMOTE, "vps")
+        self.assertEqual((too_old["state"], too_old["reason"]), ("not_ready", "protocol_newer"))
+        strict, _ = rows.runtime_compatibility(status(behind, strict=True), REMOTE, "vps")
+        self.assertEqual(strict["state"], "not_ready")
+
     def test_capacity_states(self):
         self.assertEqual(rows.capacity(
             lambda _r, *, remote_name: {"ok": True}, REMOTE, "vps")["state"], "ready")

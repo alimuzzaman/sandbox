@@ -43,12 +43,10 @@ def _status_result(store: RoutineStore, config: Mapping[str, Any] | None,
 
 def _enable(request: Mapping[str, Any], *, revision: str, store: RoutineStore,
             sb_path: str, sandbox_home: str, host_config: Mapping[str, Any]) -> dict:
-    if request["expected_runtime_revision"] != revision:
-        raise RoutineError(
-            "the remote runtime differs from the operator's; run "
-            "`sb remote service migrate <remote> --confirm` first",
-            "runtime_revision_mismatch",
-        )
+    # The timer runs this host's installed ``sb``, and ``validate_request``
+    # already refused any field this runtime does not understand, so the
+    # operator's revision may differ (audit finding 5, incident 244fbbaa).
+    # ``expected_runtime_revision`` stays in the request for older runtimes.
     prior = store.read_config()
     config = {
         "schema": 1,

@@ -1166,6 +1166,36 @@ class WorkspaceRuntimeTests(unittest.TestCase):
                 self.assertEqual(refused.exception.code, expected)
                 self.assertEqual(calls, [])
 
+    def test_remote_workspace_preflight_accepts_a_runtime_that_still_serves_jobs(self):
+        """Decision 0014: a runtime behind on the global protocol, at or above
+        the protocol where the job and workspace payloads last changed, is
+        accepted; one below it is still refused."""
+        from sandbox.remote_runtime.protocol import ControlProtocol, local_protocol
+        from sandbox.remote_runtime.verdict import compatibility, required_protocol
+        local = local_protocol()
+        for spoken, expected in ((local.spoken - 1, None),
+                                 (required_protocol("job.exec") - 1,
+                                  "workspace_remote_revision_mismatch")):
+            verdict = compatibility(local_revision="a" * 24, installed_revision="b" * 24,
+                                    installed_protocol=ControlProtocol(spoken, 1)).as_mapping()
+            with self.subTest(spoken=spoken), tempfile.TemporaryDirectory() as temp:
+                calls = []
+                service = WorkspaceService(
+                    _RemoteTarget(), JobStorage(temp, free_disk_reserve=0),
+                    remote_service_status=lambda _t, v=verdict: {
+                        "ownership": "proven", "runtime_revision_state": "mismatch",
+                        "compatibility": v},
+                    remote_control=lambda _t, action: calls.append(action) or {
+                        "ok": True, "action": action})
+                request = TargetRequest("/p", remote="vps", workspace="e2e")
+                if expected is None:
+                    self.assertEqual(service.status(request)["action"], "status")
+                    continue
+                with self.assertRaises(Exception) as refused:
+                    service.status(request)
+                self.assertEqual(refused.exception.code, expected)
+                self.assertEqual(calls, [])
+
     def test_remote_workspace_missing_or_failed_preflight_is_unavailable(self):
         with tempfile.TemporaryDirectory() as temp:
             control_calls = []

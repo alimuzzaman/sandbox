@@ -239,3 +239,8 @@ Non-goals:
 - 2026-12-09: Short `host follow` control commands
   (`status|pause|resume|run-now|key`) join the fast lane, judged from the
   stored row's argv, binding marker and deadline.
+- 2026-12-10: Decision 0014 removes the exact-revision check from
+  cleanup-routine enable (`cleanup_routine/host.py`). The enable request
+  carries cadence, timeout, delay and exclusion globs, not a reviewed plan;
+  each run plans on the host at run time with the code that applies it.
+  `host_memory/remote.py` stays strict.

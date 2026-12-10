@@ -443,7 +443,11 @@ The application commit (`FULLHEAD`), Sandbox source/control revision, and
 installed controller runtime revision are separate facts; the installed runtime
 is accepted when its control protocol serves this controller (spec 061, see
 `remote service status` → `compatibility`), or only at the exact revision under
-`--strict-runtime`. Do not start a job
+`--strict-runtime`. A runtime that speaks an older protocol than the controller
+still runs remote jobs when the job and workspace payloads have not changed
+since the protocol it speaks: `verbs.job.exec.since` in
+`sandbox/remote_runtime/control_shapes.json`, kept by
+`python -m sandbox.remote_runtime.shapes --write` (decision 0014). Do not start a job
 from the control checkout merely to obtain a job ID. A direct apply with only a
 request flag, or a legacy direct caller without a durable receipt, is fenced
 with `recovery_context_required` before effects.

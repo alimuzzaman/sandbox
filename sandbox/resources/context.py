@@ -182,6 +182,39 @@ def host_memory_status(remote: str, *, budget_seconds: float = 15):
     return _build_host_memory_service(remote, budget_seconds=budget_seconds).status(budget_seconds)
 
 
+def _record_at_compatible_revision(record: dict, *, timeout_seconds: float) -> dict:
+    """``record`` bound, for one fresh identity read, to the live revision.
+
+    Another controller's migrate changes the live revision without updating
+    this controller's registration (audit finding 10). The read may then
+    expect the live revision when the selected unit proves it serves this
+    controller's protocol; the registration is not rewritten, and the marker
+    and machine pin are still compared. Strict mode keeps the exact rule.
+    """
+    from sandbox.core import _remote
+    from sandbox.remote_runtime.verdict import admitted, strict_requested
+    from .host_memory.remote import HEX24, RemoteProtocolError
+
+    def refuse():
+        return RemoteProtocolError('remote_runtime_revision_mismatch',
+                                   'runtime revision does not match')
+    if strict_requested():
+        raise refuse()
+    try:
+        status = _remote.remote_runtime_status_for_operation(
+            record, timeout_seconds=timeout_seconds)
+    except Exception:  # noqa: BLE001 - remote detail is never forwarded
+        raise refuse() from None
+    live = status.get('installed_runtime_revision') if isinstance(status, dict) else None
+    ok, _ = admitted(status)
+    if not ok or not isinstance(live, str) or not HEX24.fullmatch(live):
+        raise refuse()
+    service = record.get('mcp_service')
+    if not isinstance(service, dict):
+        raise refuse()
+    return {**record, 'mcp_service': {**service, 'runtime_revision': live}}
+
+
 def authenticated_target_identity(remote: str, *, budget_seconds: float = 15) -> dict:
     """Read authenticated identity without creating a telemetry repository.
 
@@ -210,12 +243,15 @@ def authenticated_target_identity(remote: str, *, budget_seconds: float = 15) ->
         value = adapter.call("host_memory_status", budget_seconds=remaining())
     except RemoteProtocolError as exc:
         from sandbox.remote_runtime.join_adoption import joined
-        if exc.code != 'remote_runtime_revision_mismatch' or not joined(record):
+        if exc.code != 'remote_runtime_revision_mismatch':
             raise
         # This is a fresh read, before any operation binding or effect. Keep
         # previously constructed adapters and persisted plans revision-bound.
-        from sandbox.remote_runtime.join_revision import reconnect_join_record
-        record = reconnect_join_record(remote, record, budget_seconds=remaining())
+        if joined(record):
+            from sandbox.remote_runtime.join_revision import reconnect_join_record
+            record = reconnect_join_record(remote, record, budget_seconds=remaining())
+        else:
+            record = _record_at_compatible_revision(record, timeout_seconds=remaining())
         adapter = HostMemoryRemote(remote, record, lambda selected, payload:
             _remote.remote_host_memory_request(selected, payload, timeout_seconds=remaining()))
         value = adapter.call("host_memory_status", budget_seconds=remaining())

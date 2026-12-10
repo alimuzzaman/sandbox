@@ -6337,5 +6337,11 @@
    "content_digest.head:subprocess.run(env=)={GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM,GIT_NO_REPLACE_OBJECTS,GIT_OPTIONAL_LOCKS,HOME,PATH}"
   ]
  },
- "spoken": 36
+ "spoken": 36,
+ "verbs": {
+  "job.exec": {
+   "digest": "d2c534e1493eddeea45d95a57c34e86e036e3ecff8b1cdf4e34580950c1284e6",
+   "since": 33
+  }
+ }
 }

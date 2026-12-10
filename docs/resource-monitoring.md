@@ -761,10 +761,11 @@ service (`POST /resources`); no SSH is opened.
   first. If either is held it records `skipped_busy` and tries again at the
   next period; a run never waits.
 - **Host requirements**: a systemd user manager (`systemd_unavailable`) with
-  lingering on for the service user (`linger_disabled`), and a host runtime
-  matching the operator's: enable sends the local runtime revision and the host
-  refuses `runtime_revision_mismatch` before any write. Run
-  `sb remote service migrate R --confirm` first.
+  lingering on for the service user (`linger_disabled`). The operator's
+  runtime revision may differ from the host's: the timer runs the host's own
+  `sb`, and the host refuses any request field it does not know. Enable still
+  sends the local revision, because hosts installed before this change refuse
+  `runtime_revision_mismatch` when it differs; migrate such a host once.
 - **Installation**: one `sandbox-cleanup-routine.service` (oneshot, `UMask=0077`)
   and `.timer` (`Persistent=true`) under `~/.config/systemd/user/` of the
   service user. The service runs the fixed argv

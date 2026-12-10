@@ -36,6 +36,19 @@ class ShapeGuardTests(unittest.TestCase):
                          "fingerprint format changed; run "
                          "`python -m sandbox.remote_runtime.shapes --write`")
 
+    def test_recorded_verb_minimums_match_the_current_payloads(self):
+        recorded = shapes.read_manifest()
+        current = shapes.current_shapes()
+        for verb, sources in shapes.VERB_SOURCES.items():
+            with self.subTest(verb=verb):
+                self.assertTrue(set(sources) <= set(shapes.SHAPE_SOURCES))
+                entry = recorded["verbs"][verb]
+                self.assertEqual(
+                    entry["digest"], shapes.verb_digest(current, verb),
+                    "a verb's payloads changed; run "
+                    "`python -m sandbox.remote_runtime.shapes --write`")
+                self.assertTrue(1 <= entry["since"] <= recorded["spoken"])
+
     def test_every_shape_source_exists_and_is_recorded(self):
         recorded = shapes.read_manifest()["shapes"]
         self.assertEqual(sorted(k for k in recorded if not k.startswith("receipt:")),
@@ -297,9 +310,53 @@ class ShapeGuardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "older"):
                 shapes.write_manifest(manifest, spoken=2, shapes={"m.py": ["a"]})
             shapes.write_manifest(manifest, spoken=4, shapes={"m.py": ["a", "b"]})
-            self.assertEqual(shapes.read_manifest(manifest),
-                             {"format": shapes.FORMAT, "spoken": 4,
-                              "shapes": {"m.py": ["a", "b"]}})
+            recorded = shapes.read_manifest(manifest)
+            recorded.pop("verbs")
+            self.assertEqual(recorded, {"format": shapes.FORMAT, "spoken": 4,
+                                        "shapes": {"m.py": ["a", "b"]}})
+
+    def test_a_verb_keeps_its_minimum_until_its_own_payloads_change(self):
+        """Decision 0014: a bump for another verb leaves job.exec's minimum."""
+        job = shapes.VERB_SOURCES["job.exec"][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "shapes.json"
+            shapes.write_manifest(manifest, spoken=3, shapes={job: ["a"], "other.py": ["x"]})
+            self.assertEqual(shapes.read_manifest(manifest)["verbs"]["job.exec"]["since"], 3)
+            shapes.write_manifest(manifest, spoken=4, shapes={job: ["a"], "other.py": ["y"]})
+            self.assertEqual(shapes.read_manifest(manifest)["verbs"]["job.exec"]["since"], 3)
+            shapes.write_manifest(manifest, spoken=5, shapes={job: ["a"], "other.py": ["y"],
+                                                              "receipt:job_x": ["k"]})
+            self.assertEqual(shapes.read_manifest(manifest)["verbs"]["job.exec"]["since"], 5)
+            shapes.write_manifest(manifest, spoken=6, shapes={job: ["b"], "other.py": ["y"],
+                                                              "receipt:job_x": ["k"]})
+            self.assertEqual(shapes.read_manifest(manifest)["verbs"]["job.exec"]["since"], 6)
+
+    def test_a_new_cli_flag_in_a_verb_source_moves_its_minimum(self):
+        """Argv is not a payload key, but a newer flag sent to an older
+        runtime's ``sb`` fails the same way."""
+        job = shapes.VERB_SOURCES["job.exec"][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in shapes.VERB_SOURCES["job.exec"]:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("ARGV = ['job-start', '--json']\n")
+            before = shapes.verb_digest({job: ["a"]}, "job.exec", root)
+            (root / job).write_text("ARGV = ['job-start', '--json', '--new-flag']\n")
+            self.assertNotEqual(before, shapes.verb_digest({job: ["a"]}, "job.exec", root))
+            self.assertIn(f"{job}:--new-flag", shapes.verb_flags("job.exec", root))
+            (root / job).write_text("PROGRAM = 'import sys; sys.argv += [\"--embedded\"]'\n")
+            self.assertIn(f"{job}:--embedded", shapes.verb_flags("job.exec", root))
+
+    def test_a_hand_edited_minimum_above_the_protocol_is_not_kept(self):
+        job = shapes.VERB_SOURCES["job.exec"][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "shapes.json"
+            shapes.write_manifest(manifest, spoken=3, shapes={job: ["a"]})
+            data = shapes.read_manifest(manifest)
+            data["verbs"]["job.exec"]["since"] = 9
+            manifest.write_text(json.dumps(data))
+            shapes.write_manifest(manifest, spoken=4, shapes={job: ["a"]})
+            self.assertEqual(shapes.read_manifest(manifest)["verbs"]["job.exec"]["since"], 4)
 
     def test_writer_allows_a_fingerprint_format_change_under_the_same_version(self):
         with tempfile.TemporaryDirectory() as tmp:

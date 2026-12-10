@@ -2057,9 +2057,11 @@ class WorkspaceService:
             )
 
         # Spec 061: a different revision that serves this controller's
-        # control protocol is accepted; everything else keeps the old codes.
+        # control protocol is accepted, as is an older protocol that still
+        # serves the job and workspace payloads (decision 0014); everything
+        # else keeps the old codes.
         from sandbox.remote_runtime.verdict import admitted
-        ok, _ = admitted(status)
+        ok, _ = admitted(status, "job.exec")
         revision_state = observed["runtime_revision_state"]
         if not ok:
             code = f"workspace_remote_revision_{revision_state}"

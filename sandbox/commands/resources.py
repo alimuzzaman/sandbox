@@ -527,6 +527,30 @@ def _routine_revision() -> str:
     return _remote_mcp_runtime_revision()
 
 
+def _routine_strict_refusal(remote: str, adapter) -> dict | None:
+    """Strict mode keeps the exact-revision rule for enable (spec 061 FR-008).
+
+    Without strict mode the host accepts any operator revision (decision
+    0014): its timer runs the host's own ``sb``.
+    """
+    from sandbox.remote_runtime.verdict import admitted, strict_requested
+    if not strict_requested():
+        return None
+    from sandbox.core import _remote
+    try:
+        status = _remote.remote_runtime_status_for_operation(adapter._entry())
+    except Exception:  # noqa: BLE001 - remote detail is never forwarded
+        status = None
+    ok, _ = admitted(status)
+    if ok:
+        return None
+    return _routine_refusal(
+        remote, "runtime_revision_mismatch",
+        "strict runtime mode requires the remote runtime at this checkout's "
+        f"revision; run `sb remote service migrate {remote} --confirm` first",
+    )
+
+
 def _routine_envelope(remote: str | None, *, ok: bool, status: str,
                       data: dict | None = None, code: str | None = None,
                       message: str = "", retryable: bool = False) -> dict:
@@ -628,6 +652,10 @@ def _run_routine(args) -> dict:
     except ResourceError as exc:
         return _routine_refusal(remote, "remote_unavailable", str(exc))
 
+    if mode == "--enable":
+        refusal = _routine_strict_refusal(remote, adapter)
+        if refusal is not None:
+            return refusal
     try:
         if mode == "--enable":
             policy = resolve_policy(remote)

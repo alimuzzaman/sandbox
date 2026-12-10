@@ -111,6 +111,34 @@ class EnableTests(CliCase):
         })
         command.resolve_policy.assert_called_with("r1")
 
+    def test_enable_needs_no_runtime_probe_outside_strict_mode(self):
+        """Decision 0014: the host accepts any operator revision."""
+        with patch.dict("os.environ", {"SANDBOX_STRICT_RUNTIME": ""}), \
+                patch("sandbox.core._remote.remote_runtime_status_for_operation") as status:
+            payload = self.run_cli("--remote", "r1", "--enable", "--confirm")
+        self.assertTrue(payload["ok"], payload)
+        status.assert_not_called()
+
+    def test_strict_mode_refuses_enable_on_another_revision_before_any_request(self):
+        refused = {"compatibility": {"state": "compatible", "ok": False, "strict": True}}
+        with patch.dict("os.environ", {"SANDBOX_STRICT_RUNTIME": "1"}), \
+                patch("sandbox.core._remote.remote_runtime_status_for_operation",
+                      return_value=refused):
+            payload = self.run_cli("--remote", "r1", "--enable", "--confirm")
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "runtime_revision_mismatch")
+        self.assertIn("sb remote service migrate r1 --confirm", payload["error"]["message"])
+        self.assertEqual(self.transport.requests, [])
+
+    def test_strict_mode_enables_at_the_exact_revision(self):
+        exact = {"compatibility": {"state": "compatible", "ok": True, "strict": True}}
+        with patch.dict("os.environ", {"SANDBOX_STRICT_RUNTIME": "1"}), \
+                patch("sandbox.core._remote.remote_runtime_status_for_operation",
+                      return_value=exact):
+            payload = self.run_cli("--remote", "r1", "--enable", "--confirm")
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(len(self.transport.requests), 1)
+
     def test_cadence_timeout_and_repeated_exclude_are_forwarded(self):
         self.run_cli("--remote", "r1", "--enable", "--confirm",
                      "--cadence", "*-*-* 03:00:00", "--timeout", "20min",

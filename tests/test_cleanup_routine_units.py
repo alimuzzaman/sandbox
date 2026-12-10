@@ -209,13 +209,15 @@ class HostEnableTests(HostCase):
         self.assertTrue(stored["enabled"])
         self.assertEqual(stored["unit"], units.UNIT)
 
-    def test_revision_mismatch_refuses_before_any_write(self):
-        system = FakeSystem()
-        envelope = self.handle(self.enable(expected_runtime_revision="0" * 24), system)
-        self.assertEqual(envelope["result"]["error"]["code"], "runtime_revision_mismatch")
-        self.assertEqual(system.calls, [])
-        self.assertIsNone(self.store.read_config())
-        self.assertFalse(self.unit_dir.exists())
+    def test_an_operator_on_another_revision_still_enables(self):
+        """Audit finding 5 (incident 244fbbaa): the timer runs this host's
+        own ``sb``, so the operator's revision is not a precondition."""
+        envelope = self.handle(self.enable(expected_runtime_revision="0" * 24))
+        result = envelope["result"]
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["routine"]["enabled_revision"], self.REV)
+        self.assertEqual(self.store.read_config()["enabled_revision"], self.REV)
+        self.assertTrue((self.unit_dir / units.TIMER).exists())
 
     def test_invalid_request_is_a_typed_error(self):
         envelope = self.handle(self.enable(exclusions=["a/b"]))

@@ -341,8 +341,9 @@ class TestControllerRevisionRequest(unittest.TestCase):
 
 class TestPlanToApplyRevisionChecksUntouched(unittest.TestCase):
     def test_exact_revision_binders_have_no_working_tree_changes(self):
-        paths = ["sandbox/resources/host_memory/remote.py",
-                 "sandbox/resources/cleanup_routine/host.py"]
+        # Cleanup-routine enable left this list in decision 0014: its request
+        # carries settings, and each run plans on the host at run time.
+        paths = ["sandbox/resources/host_memory/remote.py"]
         result = subprocess.run(["git", "status", "--porcelain", "--", *paths],
                                 cwd=ROOT, capture_output=True, text=True, check=False)
         if result.returncode != 0:

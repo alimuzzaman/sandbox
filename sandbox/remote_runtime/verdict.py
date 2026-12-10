@@ -1,8 +1,11 @@
 """The single compatibility rule (spec 061 FR-002, FR-003, FR-008)."""
 from __future__ import annotations
 
+import functools
+import json
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from sandbox.remote_runtime.protocol import ControlProtocol, local_protocol
 
@@ -83,13 +86,65 @@ def compatibility(*, local_revision: str | None, installed_revision: str | None,
     return make(state, ok, reason)
 
 
-def admitted(status) -> tuple[bool, str]:
+@functools.lru_cache(maxsize=None)
+def required_protocol(verb: str) -> int | None:
+    """The oldest runtime protocol that serves ``verb``'s payloads, or None.
+
+    Read from this checkout's ``control_shapes.json`` (``verbs.<verb>.since``,
+    kept by ``python -m sandbox.remote_runtime.shapes --write``). A missing,
+    stale or malformed record gives None, and the global rule applies.
+    """
+    try:
+        manifest = json.loads(Path(__file__).with_name("control_shapes.json")
+                              .read_text(encoding="utf-8"))
+        local = local_protocol()
+        if manifest.get("spoken") != local.spoken:
+            return None
+        since = manifest["verbs"][verb]["since"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if type(since) is not int or not 1 <= since <= local.spoken:
+        return None
+    return since
+
+
+def _installed_protocol(verdict: dict) -> ControlProtocol | None:
+    installed = verdict.get("installed")
+    value = installed.get("protocol") if isinstance(installed, dict) else None
+    if not isinstance(value, dict):
+        return None
+    try:
+        return ControlProtocol(value.get("spoken"), value.get("oldest_served"))
+    except ValueError:
+        return None
+
+
+def serves_verb(verdict: dict, verb: str) -> bool:
+    """A ``protocol_newer`` runtime still serves ``verb`` (decision 0014).
+
+    True only when strict mode is off, the installed runtime speaks at least
+    the protocol at which ``verb``'s payloads last changed, and it still
+    serves this controller's protocol.
+    """
+    required = required_protocol(verb)
+    installed = _installed_protocol(verdict)
+    local = local_protocol()
+    return (verdict.get("state") == PROTOCOL_NEWER and verdict.get("strict") is False
+            and required is not None and installed is not None
+            and required <= installed.spoken < local.spoken
+            and local.spoken >= installed.oldest_served)
+
+
+def admitted(status, verb: str | None = None) -> tuple[bool, str]:
     """Read the verdict a ``remote service status`` envelope already carries.
 
     Returns ``(ok, state)`` with ``state`` always one of :data:`STATES`. The
-    envelope is remote-derived input, so only the finite ``state`` and the
-    boolean ``ok`` are trusted. An envelope without a verdict (an older
-    controller module or a test double) falls back to the exact rule.
+    envelope is remote-derived input, so only the finite ``state``, the
+    boolean ``ok`` and, for ``verb``, the validated installed protocol are
+    trusted. With ``verb``, a ``protocol_newer`` runtime that still serves that
+    verb's payloads is admitted (:func:`serves_verb`). An envelope without a
+    verdict (an older controller module or a test double) falls back to the
+    exact rule.
     """
     if not isinstance(status, dict):
         return False, UNKNOWN
@@ -97,6 +152,8 @@ def admitted(status) -> tuple[bool, str]:
     if isinstance(verdict, dict):
         state = verdict.get("state")
         if state in STATES and isinstance(verdict.get("ok"), bool):
+            if not verdict["ok"] and verb is not None and serves_verb(verdict, verb):
+                return True, state
             return verdict["ok"] and state != UNKNOWN, state
         return False, UNKNOWN
     revision_state = status.get("runtime_revision_state")

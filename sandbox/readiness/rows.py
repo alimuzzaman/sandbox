@@ -116,7 +116,10 @@ def runtime_compatibility(service_status: Callable, remote: dict,
     revision = revision if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{24}", revision) \
         else None
     try:
-        ok, state = admitted(status)
+        # Every readiness caller submits a remote job (gate.py); a runtime one
+        # protocol step behind still serves it when the job payloads have not
+        # changed since (decision 0014).
+        ok, state = admitted(status, "job.exec")
     except Exception:
         return row("runtime_compatibility", "unknown", probe_state="unavailable",
                    remedy=f"./sb remote service status {name}"), revision

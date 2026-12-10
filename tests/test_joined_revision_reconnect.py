@@ -84,3 +84,85 @@ class JoinedRevisionReconnectTests(unittest.TestCase):
         with self.assertRaises(RemoteProtocolError):
             join_revision.reconnect_join_record('box', self.record, budget_seconds=0)
         self.writer.assert_not_called()
+
+
+class UnjoinedRevisionReadTests(unittest.TestCase):
+    """Audit finding 10 (decision 0014): another controller migrated a remote
+    that is not joined. A fresh identity read binds to the live revision the
+    selected unit proves compatible, without rewriting the registration."""
+
+    def setUp(self):
+        self.record = {'_remote_name': 'box', 'provisioned': True,
+            'mcp_service': {'ownership_marker': 'a' * 24, 'runtime_revision': 'b' * 24},
+            'control_identity': {'schema_version': 1, 'target_identity': 'c' * 24}}
+        self.status = {'installed_runtime_revision': 'd' * 24,
+            **_remote._runtime_compatibility_fields('e' * 24, 'd' * 24,
+                local_protocol().encode(), determinate=True)}
+        self.strict = mock.patch('sandbox.remote_runtime.verdict.strict_requested',
+                                 return_value=False)
+        self.request = mock.Mock(return_value=evidence(revision='d' * 24))
+        self.observe = mock.Mock(side_effect=lambda *a, **k: copy.deepcopy(self.status))
+        self.writer = mock.Mock()
+        for patch in (
+            mock.patch.object(_remote, 'get_remote', return_value=self.record),
+            mock.patch.object(_remote, '_remote_mcp_runtime_revision', return_value='e' * 24),
+            mock.patch.object(_remote, 'remote_runtime_status_for_operation', self.observe),
+            mock.patch.object(_remote, 'remote_host_memory_request', self.request),
+            mock.patch.object(_remote, 'put_remote', self.writer),
+            mock.patch.object(join_revision, 'reconnect_join_record',
+                              side_effect=AssertionError('not a joined remote'))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def read(self):
+        with self.strict:
+            return context.authenticated_target_identity('box', budget_seconds=2)
+
+    def test_a_compatible_live_revision_reads_identity_without_rewriting_the_record(self):
+        original = copy.deepcopy(self.record)
+        value = self.read()
+        self.assertEqual(value['target_identity'], 'c' * 24)
+        self.writer.assert_not_called()
+        self.assertEqual(self.record, original)
+        self.assertEqual(self.request.call_count, 2)
+
+    def test_an_incompatible_or_unprovable_runtime_is_still_refused(self):
+        for status in (
+                {'installed_runtime_revision': 'd' * 24,
+                 'compatibility': {'state': 'protocol_too_old', 'ok': False}},
+                {'installed_runtime_revision': 'not-a-revision',
+                 **{k: v for k, v in self.status.items() if k != 'installed_runtime_revision'}},
+                None):
+            with self.subTest(status=status):
+                self.observe.side_effect = [copy.deepcopy(self.status), status]
+                with self.assertRaises(RemoteProtocolError) as failure:
+                    self.read()
+                self.assertEqual(failure.exception.code, 'remote_runtime_revision_mismatch')
+        self.writer.assert_not_called()
+
+    def test_a_live_revision_other_than_the_proven_one_is_refused(self):
+        self.status['installed_runtime_revision'] = 'f' * 24
+        with self.assertRaises(RemoteProtocolError) as failure:
+            self.read()
+        self.assertEqual(failure.exception.code, 'remote_runtime_revision_mismatch')
+
+    def test_machine_or_marker_change_is_refused(self):
+        for changed, code in ((evidence(identity='f' * 24, revision='d' * 24),
+                               'remote_target_identity_mismatch'),
+                              (evidence(marker='f' * 24, revision='d' * 24),
+                               'remote_service_ownership_unknown')):
+            with self.subTest(code=code):
+                self.request.return_value = changed
+                with self.assertRaises(RemoteProtocolError) as failure:
+                    self.read()
+                self.assertEqual(failure.exception.code, code)
+        self.writer.assert_not_called()
+
+    def test_strict_mode_keeps_the_exact_rule(self):
+        self.strict = mock.patch('sandbox.remote_runtime.verdict.strict_requested',
+                                 return_value=True)
+        with mock.patch.object(context, '_require_compatible_runtime'):
+            with self.assertRaises(RemoteProtocolError) as failure:
+                self.read()
+        self.assertEqual(failure.exception.code, 'remote_runtime_revision_mismatch')
+        self.assertEqual(self.request.call_count, 1)

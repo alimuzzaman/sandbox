@@ -1,6 +1,7 @@
 """Control-protocol declaration and the single compatibility verdict (spec 061)."""
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,21 +79,84 @@ class VerdictTests(unittest.TestCase):
         self.assertFalse(v.strict_requested(None, {}))
 
 
+class VerbAdmissionTests(unittest.TestCase):
+    """Decision 0014: a runtime behind on the global protocol still serves a
+    verb whose payloads have not changed since the protocol it speaks."""
+
+    LOCAL = protocol_mod.local_protocol()
+
+    def status(self, installed_spoken, *, oldest=1, strict=False, local=None):
+        local = local or self.LOCAL
+        installed = ControlProtocol(installed_spoken, oldest)
+        result = v.compatibility(local_revision=F, installed_revision=M,
+                                 installed_protocol=installed, strict=strict, local=local)
+        return {"compatibility": result.as_mapping()}
+
+    def test_job_exec_minimum_is_recorded_below_the_spoken_protocol(self):
+        since = v.required_protocol("job.exec")
+        self.assertIsInstance(since, int)
+        self.assertLess(since, self.LOCAL.spoken)
+
+    def test_a_runtime_one_step_behind_still_serves_jobs(self):
+        status = self.status(self.LOCAL.spoken - 1)
+        self.assertEqual(v.admitted(status), (False, v.PROTOCOL_NEWER))
+        self.assertEqual(v.admitted(status, "job.exec"), (True, v.PROTOCOL_NEWER))
+
+    def test_a_runtime_older_than_the_job_payloads_is_refused(self):
+        status = self.status(v.required_protocol("job.exec") - 1)
+        self.assertEqual(v.admitted(status, "job.exec"), (False, v.PROTOCOL_NEWER))
+
+    def test_strict_mode_and_unknown_verbs_keep_the_global_rule(self):
+        behind = self.LOCAL.spoken - 1
+        self.assertEqual(v.admitted(self.status(behind, strict=True), "job.exec"),
+                         (False, v.PROTOCOL_NEWER))
+        self.assertEqual(v.admitted(self.status(behind), "push_local"),
+                         (False, v.PROTOCOL_NEWER))
+
+    def test_other_refusals_are_never_widened(self):
+        too_old = {"compatibility": v.compatibility(
+            local_revision=F, installed_revision=M,
+            installed_protocol=ControlProtocol(self.LOCAL.spoken + 5, self.LOCAL.spoken + 1),
+        ).as_mapping()}
+        self.assertEqual(v.admitted(too_old, "job.exec"), (False, v.PROTOCOL_TOO_OLD))
+        unknown = {"compatibility": v.compatibility(
+            local_revision=F, installed_revision=M, installed_protocol=None,
+            determinate=False).as_mapping()}
+        self.assertEqual(v.admitted(unknown, "job.exec"), (False, v.UNKNOWN))
+        self.assertEqual(v.admitted(None, "job.exec"), (False, v.UNKNOWN))
+
+    def test_a_malformed_installed_protocol_is_not_trusted(self):
+        for bad in (None, {"spoken": "35", "oldest_served": 1}, {"spoken": True, "oldest_served": 1},
+                    {"spoken": 35}, {"spoken": 0, "oldest_served": 1}, "35:1"):
+            status = self.status(self.LOCAL.spoken - 1)
+            status["compatibility"]["installed"]["protocol"] = bad
+            with self.subTest(bad=bad):
+                self.assertEqual(v.admitted(status, "job.exec"), (False, v.PROTOCOL_NEWER))
+
+    def test_a_missing_or_stale_manifest_record_keeps_the_global_rule(self):
+        status = self.status(self.LOCAL.spoken - 1)
+        v.required_protocol.cache_clear()
+        self.addCleanup(v.required_protocol.cache_clear)
+        with mock.patch.object(v, "local_protocol",
+                               return_value=ControlProtocol(self.LOCAL.spoken + 1, 1)):
+            self.assertIsNone(v.required_protocol("job.exec"))
+        v.required_protocol.cache_clear()
+        self.assertIsNone(v.required_protocol("no.such.verb"))
+
+
 class ExactChecksStayExactTests(unittest.TestCase):
-    """Spec 061 FR-004: binding checks keep exact revision comparison."""
+    """Spec 061 FR-004: binding checks keep exact revision comparison.
+
+    Cleanup-routine enable is no longer one (decision 0014): the timer runs
+    the host's own ``sb``. Strict mode keeps it exact on the controller.
+    """
 
     def test_exact_sites_do_not_consult_the_verdict(self):
         root = Path(__file__).resolve().parent.parent / "sandbox"
-        for relative in ("resources/cleanup_routine/host.py",
-                         "resources/host_memory/remote.py",
+        for relative in ("resources/host_memory/remote.py",
                          "delivery/trace_context.py"):
             with self.subTest(path=relative):
                 self.assertNotIn("sandbox.remote_runtime", (root / relative).read_text())
-
-    def test_cleanup_routine_host_refuses_a_different_revision(self):
-        source = (Path(__file__).resolve().parent.parent / "sandbox" / "resources"
-                  / "cleanup_routine" / "host.py").read_text()
-        self.assertIn('request["expected_runtime_revision"] != revision', source)
 
 
 if __name__ == "__main__":

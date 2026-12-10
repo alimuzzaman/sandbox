@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -92,6 +94,27 @@ SHAPE_SOURCES = (
     "sandbox/hosting/server_login_url.py",
     "sandbox/hosting/server_share.py",
 ) + RUNTIME_PRODUCERS
+
+# Verbs whose own payloads decide whether an older runtime can serve them.
+# ``control_shapes.json`` records, per verb, the digest of these sources'
+# shapes and the protocol (``since``) at which that digest last changed. A
+# runtime at or above ``since`` builds and reads the same keys for this verb as
+# this controller does, so a bump made for another verb does not refuse it
+# (``sandbox.remote_runtime.verdict.admitted``). ``job.exec`` is every remote
+# job submission (``test``, ``e2e``, ``ci``, ``exec --remote``, ``job-start``,
+# ``ensure --remote``) and the workspace materialization it drives; every
+# ``receipt:`` shape counts too.
+VERB_SOURCES = {
+    "job.exec": (
+        "sandbox/jobs/acceptance.py",
+        "sandbox/core/remote_materialization.py",
+        "sandbox/workspaces/content.py",
+        "sandbox/resources/storage_floor.py",
+        "sandbox/transports/remote_jobs.py",
+        "sandbox/transports/remote_sync.py",
+        "sandbox/transports/remote_workspaces.py",
+    ) + RUNTIME_PRODUCERS,
+}
 
 # Bumped when the fingerprint method changes (not the payloads): a manifest
 # recorded with an older format may be re-recorded under the same protocol.
@@ -314,10 +337,62 @@ def shape_diff(recorded: dict, current: dict) -> dict[str, dict[str, list[str]]]
     return diff
 
 
+_FLAG = re.compile(r"--[a-z][a-z0-9-]*")
+
+
+def _flags(tree, found: set[str], depth: int) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _FLAG.fullmatch(node.value):
+                found.add(node.value)
+            elif depth:
+                embedded = _embedded_program(node.value)
+                if embedded is not None:
+                    _flags(embedded, found, depth - 1)
+
+
+def verb_flags(verb: str, root: Path = ROOT) -> list[str]:
+    """``path:--flag`` for every CLI flag constant in a verb's sources.
+
+    Payload keys do not cover argv: a flag a newer controller sends to the
+    remote ``sb`` must also move the verb's minimum.
+    """
+    found = []
+    for path in VERB_SOURCES[verb]:
+        flags: set[str] = set()
+        _flags(ast.parse((root / path).read_text(encoding="utf-8")), flags, _EMBEDDED_DEPTH)
+        found.extend(f"{path}:{flag}" for flag in flags)
+    return sorted(found)
+
+
+def verb_digest(shapes: dict, verb: str, root: Path = ROOT) -> str:
+    """Digest of the shapes and CLI flags one verb's payloads depend on."""
+    keys = set(VERB_SOURCES[verb]) | {key for key in shapes if key.startswith("receipt:")}
+    subset = {key: shapes.get(key) for key in sorted(keys)}
+    subset["flags"] = verb_flags(verb, root)
+    return hashlib.sha256(json.dumps(subset, sort_keys=True).encode()).hexdigest()
+
+
+def verb_records(shapes: dict, spoken: int, recorded: dict | None = None) -> dict:
+    """``{verb: {"digest", "since"}}``; ``since`` moves to ``spoken`` on a change."""
+    recorded = recorded if isinstance(recorded, dict) else {}
+    records = {}
+    for verb in sorted(VERB_SOURCES):
+        digest = verb_digest(shapes, verb)
+        prior = recorded.get(verb)
+        since = spoken
+        if (isinstance(prior, dict) and prior.get("digest") == digest
+                and type(prior.get("since")) is int and 1 <= prior["since"] <= spoken):
+            since = prior["since"]
+        records[verb] = {"digest": digest, "since": since}
+    return records
+
+
 def write_manifest(path: Path = MANIFEST, *, spoken: int = CONTROL_PROTOCOL_SPOKEN,
                    shapes: dict | None = None) -> dict:
     """Record shapes for ``spoken``; refuse changed keys under a recorded version."""
     shapes = current_shapes() if shapes is None else shapes
+    recorded = {}
     if path.exists():
         recorded = read_manifest(path)
         if (recorded.get("spoken") == spoken and recorded.get("format", 1) == FORMAT
@@ -327,7 +402,8 @@ def write_manifest(path: Path = MANIFEST, *, spoken: int = CONTROL_PROTOCOL_SPOK
                 "CONTROL_PROTOCOL_SPOKEN in sandbox/remote_runtime/protocol.py first")
         if isinstance(recorded.get("spoken"), int) and spoken < recorded["spoken"]:
             raise ValueError("protocol version is older than the recorded one")
-    manifest = {"format": FORMAT, "spoken": spoken, "shapes": shapes}
+    manifest = {"format": FORMAT, "spoken": spoken, "shapes": shapes,
+                "verbs": verb_records(shapes, spoken, recorded.get("verbs"))}
     path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return manifest
 
@@ -346,10 +422,16 @@ def main(argv=None) -> int:
         print(f"recorded control shapes for protocol {CONTROL_PROTOCOL_SPOKEN}")
         return 0
     recorded = read_manifest()
-    diff = shape_diff(recorded.get("shapes", {}), current_shapes())
+    current = current_shapes()
+    diff = shape_diff(recorded.get("shapes", {}), current)
+    verbs = recorded.get("verbs")
+    stale = sorted(verb for verb in VERB_SOURCES
+                   if not isinstance(verbs, dict) or not isinstance(verbs.get(verb), dict)
+                   or verbs[verb].get("digest") != verb_digest(current, verb))
     print(json.dumps({"recorded_spoken": recorded.get("spoken"),
-                      "spoken": CONTROL_PROTOCOL_SPOKEN, "diff": diff}, indent=1))
-    return 0 if (not diff and recorded.get("spoken") == CONTROL_PROTOCOL_SPOKEN
+                      "spoken": CONTROL_PROTOCOL_SPOKEN, "diff": diff,
+                      "stale_verbs": stale}, indent=1))
+    return 0 if (not diff and not stale and recorded.get("spoken") == CONTROL_PROTOCOL_SPOKEN
                  and recorded.get("format", 1) == FORMAT) else 1
 
 

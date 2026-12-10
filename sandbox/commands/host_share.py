@@ -198,7 +198,7 @@ def create_share(remote_name: str, *, stack: str | None = None, target: str | No
         if stack:
             for previous in fanout.recorded(remote_name, stack=stack):
                 if previous.phase not in ("active", "revoked", "expired"):
-                    cleanup = fanout.revoke_attempt(previous, require_opt_in=caller == "panel")
+                    cleanup = fanout.revoke_attempt(previous)
                     if not cleanup["ok"]:
                         _audit(None, "create", remote_name=remote_name, target_label=label,
                                outcome="refused", code="share_cleanup_pending")
@@ -386,7 +386,7 @@ def list_shares(remote_name: str, *, target: str | None = None, name: str | None
                                project_dir=project_dir, environment=environment)
         label = found.label
         name_ = _entry_name(_declaration(found), entry)
-        reply = _remote_site(found, "list", name_)
+        reply = located(found).manage("list", name_)
         if reply.get("ok") is not True or not isinstance(reply.get("links"), list) or not isinstance(reply.get("sessions"), list):
             raise ShareRefusal("share_list_unavailable", "current gate grants could not be confirmed")
     except Exception as exc:  # noqa: BLE001
@@ -406,21 +406,28 @@ def list_shares(remote_name: str, *, target: str | None = None, name: str | None
             **({"partial_reasons": ["durable_cleanup_pending"]} if incomplete else {})}
 
 
-def revoke_on_gate(found: ShareTarget, name: str, link_id: str, *, runtime=None) -> dict:
-    """Revoke on the gate, then delete a stack link's WordPress key file.
+def located(found: ShareTarget):
+    """The target's gate and WordPress containers, found by Compose labels on its remote."""
+    from sandbox.hosting.share import controller
+    wp = found.validated.get("autologin")
+    wordpress = (controller.WordPressService(wp.get("service") or found.validated["compose"]["service"],
+                                             wp["container_path"]) if wp else None)
+    return controller.locate(fanout.target(found), found.entry, wordpress)
+
+
+def revoke_on_gate(found: ShareTarget, name: str, link_id: str, *, runtime) -> dict:
+    """Revoke on the located gate, then delete a link's WordPress key file.
 
     The gate drops the stack page first. The key file goes even when the gate no longer
     knows the link, so a revoke whose key removal failed can be retried until it is gone.
-    Callers hold the host writer lock.
     """
     try:
-        reply = runtime.manage("revoke", name, link_id) if runtime else _remote_site(found, "revoke", name, link_id)
+        reply = runtime.manage("revoke", name, link_id)
     except login.LoginServiceError as exc:
         if exc.code != "site_link_unknown" or link_id.startswith("s-"):
             raise
         reply = None
-    keys = (runtime.remove_legacy_wordpress(link_id) if runtime else
-            (0 if link_id.startswith("s-") else stack_page.remove_wordpress_keys(found, link_id)))
+    keys = runtime.remove_legacy_wordpress(link_id)
     if reply is None:
         if not keys:
             raise login.LoginServiceError("site_link_unknown", "no live share link or session has that id")
@@ -497,13 +504,13 @@ def revoke_share(remote_name: str, link_id: str, *, target: str | None = None, n
                 _check_recorded_revoke_selectors(
                     remote_name, rows[0], target=target, name=name, stack=stack,
                     project_dir=project_dir, environment=environment, entry=entry)
-                result = fanout.revoke_attempt(rows[0], require_opt_in=caller == "panel")
+                result = fanout.revoke_attempt(rows[0])
                 _audit(None, "revoke", remote_name=remote_name, target_label=f"stack:{rows[0].parent.stack}",
                        outcome="ok" if result["ok"] else "refused", link_id=link_id,
                        code=None if result["ok"] else "share_cleanup_pending", entry=entry)
                 return result
         if stack and link_id == "all":
-            result = _revoke_stack_all(remote_name, stack, entry=entry, require_opt_in=caller == "panel")
+            result = _revoke_stack_all(remote_name, stack, entry=entry)
             _audit(None, "revoke", remote_name=remote_name, target_label=f"stack:{stack}", entry=entry,
                    outcome="ok" if result["ok"] else "refused", link_id="all",
                    code=None if result["ok"] else "share_cleanup_pending")
@@ -514,24 +521,9 @@ def revoke_share(remote_name: str, link_id: str, *, target: str | None = None, n
                                project_dir=project_dir, environment=environment)
         label = found.label
         name_ = _entry_name(_declaration(found), entry)
-        from sandbox.commands.hosting import _with_host_writer_lock
-
-        try:
-            if stack:
-                from sandbox.commands.hosting import _host_share_effects
-                from sandbox.hosting.share import controller
-                targets = (fanout.target(found),)
-                with _host_share_effects(targets), controller.hold(targets) as physical:
-                    runtime = controller.bind_current(found, physical)
-                    if caller == "panel":
-                        runtime.require_applied(found, name_)
-                    reply = revoke_on_gate(found, name_, link_id, runtime=runtime)
-                    runtime.require_current()
-            else:
-                reply = _with_host_writer_lock(found.validated, found.remote,
-                                               lambda _current, _save: revoke_on_gate(found, name_, link_id))
-        except TimeoutError:
-            raise ShareRefusal("share_failed", "another host apply or recovery owns this target") from None
+        # No writer lock, lease or applied-policy check: revoke is idempotent,
+        # and an apply must never hold a link open (see fanout.cleanup).
+        reply = revoke_on_gate(found, name_, link_id, runtime=located(found))
     except Exception as exc:  # noqa: BLE001
         refusal = _refusal_from(exc)
         _audit(found, "revoke", remote_name=remote_name, target_label=label, outcome="refused",
@@ -546,58 +538,56 @@ def revoke_share(remote_name: str, link_id: str, *, target: str | None = None, n
             "revoked_keys": reply.get("revoked_keys", 0)}
 
 
-def _revoke_stack_all(remote_name, stack, *, entry=None, require_opt_in=False):
+def _revoke_stack_all(remote_name, stack, *, entry=None):
     """Original durable ids plus legacy grants on this parent's current gate only."""
     rows = fanout.recorded(remote_name, stack=stack)
     results, reasons = [], []
     for row in rows:
         try:
-            results.append(fanout.revoke_attempt(row, require_opt_in=require_opt_in))
+            results.append(fanout.revoke_attempt(row))
         except Exception:
             results.append(fanout.pending(row))
             reasons.append("durable_cleanup_unconfirmed")
     try:
         found = resolve_target(remote_name, stack=stack)
         selected = _entry_name(_declaration(found), entry)
-        from sandbox.commands.hosting import _host_share_effects
-        from sandbox.hosting.share import controller
-        # Keep lookup and legacy cleanup under the same target lease. Never send
-        # 'all' to a companion or infer that its gate belongs to this parent.
-        targets = (fanout.target(found),)
-        with _host_share_effects(targets), controller.hold(targets) as physical:
-            runtime = controller.bind_current(found, physical)
-            if require_opt_in:
-                runtime.require_applied(found, selected)
-            reply = runtime.manage("list", selected)
-            if (reply.get("ok") is not True or not isinstance(reply.get("links"), list)
-                    or not isinstance(reply.get("sessions"), list)):
-                raise ValueError("unconfirmed current grants")
-            ids = []
-            for grant in [*reply["links"], *reply["sessions"]]:
-                ident = grant.get("id") if isinstance(grant, dict) else None
-                if not isinstance(ident, str) or not share.REVOKE_TARGET_RE.fullmatch(ident) or ident == "all":
-                    raise ValueError("invalid current grant")
-                ids.append((ident, grant.get("link")))
-            protected = {grant.id for row in fanout.recorded(remote_name)
-                         for grant in row.grants if row.parent.stack != stack}
-            durable = {grant.id for row in rows for grant in row.grants}
-            for ident, source in dict.fromkeys(ids):
-                if ident in protected or source in protected or ident in durable or source in durable:
-                    continue
-                try:
-                    result = revoke_on_gate(found, selected, ident, runtime=runtime)
-                    if any(type(result.get(key)) is not int or result[key] < 0
-                           for key in ("revoked_links", "revoked_sessions", "revoked_keys")):
-                        raise ValueError("invalid revoke receipt")
-                    results.append({"ok": True, **result})
-                    _audit(found, "revoke", remote_name=remote_name, target_label=found.label,
-                           entry=selected, link_id=ident, outcome="ok")
-                except Exception:
-                    reasons.append("legacy_cleanup_unconfirmed")
-                    results.append({"ok": False, "still_live": [{"target": found.label, "entry": selected,
-                        "id": ident, "expires_at": None, "status": "unknown", "reason_code": "legacy_cleanup_unconfirmed"}]})
-                    _audit(found, "revoke", remote_name=remote_name, target_label=found.label,
-                           entry=selected, link_id=ident, outcome="refused", code="legacy_cleanup_unconfirmed")
+        # Never send 'all' to a companion or infer that its gate belongs to this parent.
+        runtime = located(found)
+        reply = runtime.manage("list", selected)
+        if runtime.gate is None and runtime.wordpress is not None:
+            # A stopped gate lost every link; its WordPress keys go too.
+            results.append({"ok": True, "revoked_keys": runtime.remove_legacy_wordpress("all")})
+        if (reply.get("ok") is not True or not isinstance(reply.get("links"), list)
+                or not isinstance(reply.get("sessions"), list)):
+            raise ValueError("unconfirmed current grants")
+        ids = []
+        for grant in [*reply["links"], *reply["sessions"]]:
+            ident = grant.get("id") if isinstance(grant, dict) else None
+            if not isinstance(ident, str) or not share.REVOKE_TARGET_RE.fullmatch(ident) or ident == "all":
+                raise ValueError("invalid current grant")
+            ids.append((ident, grant.get("link")))
+        protected = {grant.id for row in fanout.recorded(remote_name)
+                     for grant in row.grants if row.parent.stack != stack}
+        # Read after the list: a create on this stack prepares its ids before it mints,
+        # so a link it is minting now is recorded and never treated as legacy.
+        durable = {grant.id for row in fanout.recorded(remote_name, stack=stack) for grant in row.grants}
+        for ident, source in dict.fromkeys(ids):
+            if ident in protected or source in protected or ident in durable or source in durable:
+                continue
+            try:
+                result = revoke_on_gate(found, selected, ident, runtime=runtime)
+                if any(type(result.get(key)) is not int or result[key] < 0
+                       for key in ("revoked_links", "revoked_sessions", "revoked_keys")):
+                    raise ValueError("invalid revoke receipt")
+                results.append({"ok": True, **result})
+                _audit(found, "revoke", remote_name=remote_name, target_label=found.label,
+                       entry=selected, link_id=ident, outcome="ok")
+            except Exception:
+                reasons.append("legacy_cleanup_unconfirmed")
+                results.append({"ok": False, "still_live": [{"target": found.label, "entry": selected,
+                    "id": ident, "expires_at": None, "status": "unknown", "reason_code": "legacy_cleanup_unconfirmed"}]})
+                _audit(found, "revoke", remote_name=remote_name, target_label=found.label,
+                       entry=selected, link_id=ident, outcome="refused", code="legacy_cleanup_unconfirmed")
     except Exception:
         reasons.append("current_parent_unavailable")
     failed = [result for result in results if not result["ok"]]

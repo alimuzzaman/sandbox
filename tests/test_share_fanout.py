@@ -74,6 +74,18 @@ class FanoutTests(unittest.TestCase):
                 return self.capability.return_value
             return _REAL_MANAGE(bound, verb, name, *extra, **kwargs)
         mock(controller.BoundRuntime, "manage", autospec=True, side_effect=manage)
+        # List and revoke find the containers by labels; the same ids inspect_services reports.
+        self.located = {"gate": "c" * 64, "stopped": False, "wordpress": "d" * 64}
+        mock(controller, "locate", side_effect=lambda target, entry, wordpress=None: controller.LocatedRuntime(
+            target, entry, self.located["gate"], self.located["stopped"],
+            self.located["wordpress"] if wordpress else None, wordpress,
+            "b3duIHJ1bnRpbWU=" if self.located["gate"] else None))
+        _real_located_manage = controller.LocatedRuntime.manage
+        def located_manage(located, verb, name, *extra):
+            if verb == "list":
+                return self.capability.return_value
+            return _real_located_manage(located, verb, name, *extra)
+        mock(controller.LocatedRuntime, "manage", autospec=True, side_effect=located_manage)
         mock(fanout.login, "assert_applicable")
         mock(fanout.login, "enabled_until_epoch", return_value=self.now + 200)
         mock(fanout, "descriptor", side_effect=self.descriptor)
@@ -455,7 +467,7 @@ class FanoutTests(unittest.TestCase):
                  "revoked_sessions": 0, "revoked_keys": 0}) as revoke:
             result = host_share.revoke_share("dev", "all", stack="parent")
         self.assertTrue(result["ok"])
-        durable.assert_called_once_with(row, require_opt_in=False)
+        durable.assert_called_once_with(row)
         self.assertEqual([call.args[2] for call in revoke.call_args_list], [legacy])
 
     def test_companion_audit_has_only_safe_identity_fields(self):
@@ -508,26 +520,80 @@ class FanoutTests(unittest.TestCase):
         with self.assertRaises(share.ShareRefusal):
             fanout._source_directory("/srv/unknown/compose.yml")
 
-    def test_replacement_runtime_never_sends_destructive_commands(self):
+    def test_a_replaced_gate_that_no_longer_knows_the_link_settles_it_revoked(self):
+        # A re-lay replaced every container: the new gate answers site_link_unknown.
         fanout.create(self.members[0], self.request)
         import sandbox.commands.hosting as commands
-        import sandbox.core._remote as remote
-        with patch.object(remote, "get_remote", return_value={"provisioned": True}), \
-             patch.object(fanout, "inspect_services", return_value=controller.Services(
-                 ledger.RuntimeIdentity("runtime_fingerprint", "b" * 64), "e" * 64, None)), \
-             patch.object(commands, "_remote_checked") as execute:
+        self.located["gate"] = "e" * 64
+        unknown = json.dumps({"ok": False, "code": "site_link_unknown"})
+        with patch.object(commands, "_remote_checked", return_value=unknown) as execute:
             result = fanout.revoke_attempt(fanout.recorded("dev", stack="parent")[0])
-        self.assertFalse(result["ok"])
-        self.assertEqual(len(result["still_live"]), 2)
-        execute.assert_not_called()
+        self.assertTrue(result["ok"])
+        self.assertEqual(fanout.recorded("dev", stack="parent")[0].phase, "revoked")
+        self.assertTrue(all(call.args[1].startswith("docker exec -i " + "e" * 64)
+                            for call in execute.call_args_list))
 
-    def test_panel_revoke_rechecks_running_opt_in_before_any_gate_or_key_effect(self):
+    def test_revoke_needs_no_lease_apply_fence_or_running_opt_in(self):
+        # An apply holds the lease and the local fence; the gate runs another loader.
         fanout.create(self.members[0], self.request)
-        with patch.object(controller.BoundRuntime, "require_enabled",
-                          side_effect=share.ShareRefusal("agent_mint_not_enabled", "disabled")) as enabled:
-            result = fanout.revoke_attempt(fanout.recorded("dev", stack="parent")[0], require_opt_in=True)
+        import sandbox.commands.hosting as commands
+        busy = share.ShareRefusal("share_target_busy", "an apply holds the target")
+        with patch.object(controller, "hold", side_effect=busy), \
+             patch.object(commands, "_host_share_effects", side_effect=busy), \
+             patch.object(controller.BoundRuntime, "require_applied", side_effect=busy), \
+             patch.object(commands, "_remote_checked", return_value=json.dumps(
+                 {"ok": True, "revoked_links": 1, "revoked_sessions": 0})):
+            result = fanout.revoke_attempt(fanout.recorded("dev", stack="parent")[0])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["revoked_links"], 2)
+
+    def test_a_stopped_gate_settles_its_links_revoked_without_any_exec(self):
+        fanout.create(self.members[0], self.request)
+        self.located.update(gate=None, stopped=True)
+        result = fanout.revoke_attempt(fanout.recorded("dev", stack="parent")[0])
+        self.assertTrue(result["ok"])
+        self.remote_execute.assert_not_called()
+        codes = [call.kwargs.get("code") for call in self.audit.call_args_list
+                 if call.args[1] == "revoke" and call.kwargs.get("outcome") == "ok"]
+        self.assertEqual(codes, ["gate_stopped", "gate_stopped"])
+
+    def _live_wordpress_grant(self, ident, *, live=True):
+        parent = ledger.Parent(fanout.target(self.members[0]), "parent")
+        repo = fanout.repository(parent)
+        safe = replace(self.descriptor(self.members[0], None, None),
+            wordpress=ledger.WordPressCleanup("web", "/var/www/html/wp-content/mu-plugins/auto.php",
+                                             ident[2:], self.now + 200))
+        row = ledger.Attempt("a-" + "9" * 32, parent, self.now, self.now + 200, "prepared",
+            (ledger.Grant(parent.target, "share", ident, self.now + 200, cleanup=safe),))
+        repo.prepare(row)
+        repo.begin_mint(row.id, ident)
+        if live:
+            repo.update_grant(row.id, ident, "live")
+        return repo, row
+
+    def test_a_stopped_gate_with_wordpress_down_keeps_the_key_pending(self):
+        repo, row = self._live_wordpress_grant("l-" + "7" * 12)
+        self.located.update(gate=None, stopped=True, wordpress=None)
+        result = fanout.revoke_attempt(repo.read(row.id))
         self.assertFalse(result["ok"])
-        self.assertEqual(enabled.call_count, 2)
+        grant = repo.read(row.id).grants[0]
+        self.assertEqual((grant.gate_revoked, grant.wordpress_revoked), (True, False))
+        self.remote_execute.assert_not_called()
+
+    def test_a_stopped_gate_never_settles_an_unknown_mint(self):
+        repo, row = self._live_wordpress_grant("l-" + "6" * 12, live=False)
+        self.located.update(gate=None, stopped=True)
+        result = fanout.revoke_attempt(repo.read(row.id))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["still_live"][0]["reason_code"], "mint_completion_unknown")
+        self.remote_execute.assert_not_called()
+
+    def test_no_gate_container_at_all_proves_nothing(self):
+        fanout.create(self.members[0], self.request)
+        self.located.update(gate=None, stopped=False)
+        result = fanout.revoke_attempt(fanout.recorded("dev", stack="parent")[0])
+        self.assertFalse(result["ok"])
+        self.assertEqual([row["reason_code"] for row in result["still_live"]], ["gate_unavailable"] * 2)
         self.remote_execute.assert_not_called()
 
     def test_gate_absence_still_requires_wordpress_key_removal(self):

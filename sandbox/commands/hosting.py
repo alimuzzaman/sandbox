@@ -5728,6 +5728,7 @@ def _cmd_host_site_link(validated: dict, entry: dict, args, declaration: dict, r
     stdout, ``--json``, logs, host state or the remote command line.
     """
     from sandbox.hosting import login_service as login
+    from sandbox.hosting.share import ShareRefusal
     name = args.service
     listing = bool(getattr(args, "list_links", False))
     revoke = getattr(args, "revoke", None)
@@ -5745,8 +5746,14 @@ def _cmd_host_site_link(validated: dict, entry: dict, args, declaration: dict, r
         else:
             print(line)
 
+    from sandbox.commands import host_share
+    found = host_share.ShareTarget(remote=args.remote, validated=validated, entry=entry, label=name,
+                                   project_dir="")
     if listing:
-        reply = _site_remote(validated, entry, name, "list")
+        try:
+            reply = host_share.located(found).manage("list", name)
+        except ShareRefusal as exc:
+            raise login.LoginServiceError(exc.code, exc.message) from None
         links, sessions = list(reply.get("links") or []), list(reply.get("sessions") or [])
         emit({"links": links, "sessions": sessions},
              "\n".join([f"{len(links)} live link(s), {len(sessions)} session(s) for {name}"]
@@ -5758,14 +5765,11 @@ def _cmd_host_site_link(validated: dict, entry: dict, args, declaration: dict, r
     if revoke is not None:
         if not login.valid_revoke_target(revoke):
             raise login.LoginServiceError("site_link_unknown", "pass a link id (l-...), a session id (s-...), or all")
-        from sandbox.commands import host_share
-        from sandbox.hosting.share import ShareRefusal
-        found = host_share.ShareTarget(remote=args.remote, validated=validated, entry=entry, label=name,
-                                       project_dir="")
         # The same revoke as `sb host share revoke`, so a stack link's WordPress key goes too.
+        # It finds the gate by Compose labels and takes no writer lock: the gate's own store
+        # serializes it, and a revoke must work while an apply runs.
         try:
-            reply = _with_host_writer_lock(
-                validated, args.remote, lambda current, _save: host_share.revoke_on_gate(found, name, revoke))
+            reply = host_share.revoke_on_gate(found, name, revoke, runtime=host_share.located(found))
         except ShareRefusal as exc:
             raise login.LoginServiceError(exc.code, exc.message) from None
         counts = {"revoked_links": reply.get("revoked_links"), "revoked_sessions": reply.get("revoked_sessions")}

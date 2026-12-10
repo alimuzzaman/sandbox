@@ -24,7 +24,6 @@ import posixpath
 import re
 import secrets
 import shlex
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -664,32 +663,3 @@ def wordpress_key_install(wordpress: dict, expires_at: int) -> tuple[str, str]:
         f"t={shlex.quote(target)}; tmp=\"$t.tmp.$$\"; cat > \"$tmp\"; chmod 0644 \"$tmp\"; mv -f \"$tmp\" \"$t\""
     )
     return script, plugin
-
-
-def remove_wordpress_keys(found, link_id: str) -> int:
-    """Delete the key file of one stack link, or every key file for ``all``."""
-    autologin = found.validated.get("autologin")
-    if not autologin:
-        return 0
-    from sandbox.commands.hosting import _remote_checked
-    directory = key_directory(autologin["container_path"])
-    pattern = f"{KEY_FILE_PREFIX}*-*.php" if link_id == "all" else f"{KEY_FILE_PREFIX}*-{link_id[2:]}.php"
-    if link_id != "all" and not _KID.fullmatch(link_id[2:]):
-        return 0
-    # Any file that survives fails the whole command, so a revoke never reports a key gone
-    # that still signs people in.
-    script = (f"n=0; for f in {shlex.quote(directory)}/{pattern}; do [ -e \"$f\" ] || continue; "
-              "rm -f \"$f\" || exit 1; [ ! -e \"$f\" ] || exit 1; n=$((n+1)); done; echo \"sandbox-keys=$n\"")
-    service = shlex.quote(autologin.get("service") or found.validated["compose"]["service"])
-    try:
-        output = _remote_checked(found.entry, f"{_prefix(found)} exec -T {service} sh -c {shlex.quote(script)}",
-                                 timeout=60)
-    except (RuntimeError, subprocess.SubprocessError, OSError):
-        raise ShareRefusal("share_failed", "the link is revoked, but its WordPress sign-in key could not be "
-                                           "removed; retry the revoke") from None
-    lines = [line.strip() for line in str(output or "").splitlines() if line.strip()]
-    found = re.fullmatch(r"sandbox-keys=([0-9]{1,4})", lines[-1]) if lines else None
-    if found is None:
-        raise ShareRefusal("share_failed", "the link is revoked, but removing its WordPress sign-in key gave "
-                                           "no readable answer; retry the revoke")
-    return int(found.group(1))

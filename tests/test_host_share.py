@@ -460,14 +460,28 @@ class CommandTests(unittest.TestCase):
         with patch.object(host_share, "resolve_target", return_value=self.target), \
              patch.object(host_share, "revoke_on_gate", return_value={"revoked_links": 1, "revoked_sessions": 0,
                                                                       "revoked_keys": 0}) as revoked, \
-             patch.object(hosting_cmd, "_with_host_writer_lock",
-                          side_effect=lambda _v, _r, callback: callback({}, lambda _s: None)), \
+             patch.object(host_share, "located", return_value="located-gate"), \
+             patch.object(hosting_cmd, "_with_host_writer_lock", side_effect=TimeoutError), \
              patch.object(share, "audit_path", return_value=self.audit), \
              patch.object(host_share.fanout, "root", return_value=self.audit.parent.resolve() / "attempts"), \
              patch.object(host_share, "_audit"):
             # The ledger root is the test's own directory, never the real SANDBOX_HOME.
+            # An apply holding the writer lock does not block a revoke.
             host_share.revoke_share("dev", "l-" + "b" * 12, target="mockups/dev")
         self.assertEqual(revoked.call_args.args[2], "l-" + "b" * 12)
+        self.assertEqual(revoked.call_args.kwargs["runtime"], "located-gate")
+
+    def test_revoke_all_on_one_target_removes_every_wordpress_key(self):
+        from sandbox.hosting.share import attempts as ledger, controller
+        wp = controller.WordPressService("web", "/var/www/html/wp-content/mu-plugins/auto.php")
+        runtime = controller.LocatedRuntime(ledger.Target("dev", "mockups", "dev"), {"provisioned": True},
+                                            "e" * 64, False, "f" * 64, wp, "b3duIHJ1bnRpbWU=")
+        replies = iter(['{"ok":true,"revoked_links":3,"revoked_sessions":1}', "3\n"])
+        with patch.object(hosting_cmd, "_remote_checked", side_effect=lambda *a, **k: next(replies)) as checked:
+            result = host_share.revoke_on_gate(self.target, "share", "all", runtime=runtime)
+        self.assertEqual(result, {"ok": True, "revoked_links": 3, "revoked_sessions": 1, "revoked_keys": 3})
+        self.assertIn("site revoke share all", checked.call_args_list[0].args[1])
+        self.assertIn("sandbox-share-*-*.php", checked.call_args_list[1].args[1])
 
     def test_a_pasted_link_given_to_revoke_never_reaches_the_audit(self):
         for value in (f"https://{GATE}/s/#{CANARY}", CANARY, hashlib.sha256(CANARY.encode()).hexdigest()):
@@ -550,38 +564,19 @@ class StackPageTests(unittest.TestCase):
             with self.assertRaises(share.ShareRefusal):
                 stack_page.render_key_plugin(kid, key, user, until)
 
-    def test_key_install_goes_over_stdin_and_revoke_deletes_by_link(self):
+    def test_key_install_goes_over_stdin(self):
         found, declaration = self.target()
         with patch.object(hosting, "load_host_state", return_value={"hosts": {}}):
             page = stack_page.with_key(stack_page.build(found, declaration, request_email=None), "l-" + "e" * 32)
         calls = []
         with patch.object(hosting_cmd, "_remote_checked",
-                          side_effect=lambda _e, command, **kw: calls.append((command, kw)) or "sandbox-keys=1\n"), \
+                          side_effect=lambda _e, command, **kw: calls.append((command, kw)) or ""), \
              patch.object(stack_page, "_prefix", return_value="docker compose"):
             stack_page.install_wordpress_key(found, page, 4_000_000_000)
-            removed = stack_page.remove_wordpress_keys(found, "l-" + "e" * 32)
         command, kwargs = calls[0]
         self.assertNotIn(page["wordpress"]["key"], command)
         self.assertIn(page["wordpress"]["key"], kwargs["input_data"])
         self.assertIn(f"sandbox-share-4000000000-{'e' * 32}.php", command)
-        self.assertIn(f"sandbox-share-*-{'e' * 32}.php", calls[1][0])
-        self.assertEqual(removed, 1)
-
-    def test_a_key_that_survives_removal_fails_the_revoke(self):
-        found, _declaration = self.target()
-        with patch.object(stack_page, "_prefix", return_value="docker compose"):
-            with patch.object(hosting_cmd, "_remote_checked", return_value="sandbox-keys=1\n") as checked:
-                stack_page.remove_wordpress_keys(found, "l-" + "e" * 32)
-            script = shlex.split(checked.call_args.args[1])[-1]
-            self.assertIn('rm -f "$f" || exit 1; [ ! -e "$f" ] || exit 1;', script)
-            for output in ("", "1\n", "sandbox-keys=x\n", "noise\n"):
-                with self.subTest(output=output), \
-                        patch.object(hosting_cmd, "_remote_checked", return_value=output), \
-                        self.assertRaises(share.ShareRefusal):
-                    stack_page.remove_wordpress_keys(found, "l-" + "e" * 32)
-            with patch.object(hosting_cmd, "_remote_checked", side_effect=RuntimeError("exit 1")), \
-                    self.assertRaises(share.ShareRefusal):
-                stack_page.remove_wordpress_keys(found, "l-" + "e" * 32)
 
     def test_a_revoke_retry_still_deletes_the_wordpress_key(self):
         # The first revoke removed the gate's link but not the key file; the retry finds
@@ -589,21 +584,21 @@ class StackPageTests(unittest.TestCase):
         found, _declaration = self.target()
         link_id = "l-" + "e" * 32
         gone = login.LoginServiceError("site_link_unknown", "no live share link or session has that id")
-        with patch.object(host_share, "_remote_site", side_effect=gone), \
-             patch.object(stack_page, "remove_wordpress_keys", return_value=1) as removed:
-            reply = host_share.revoke_on_gate(found, "share", link_id)
-        removed.assert_called_once_with(found, link_id)
+
+        def runtime(keys):
+            return SimpleNamespace(manage=unittest.mock.Mock(side_effect=gone),
+                                   remove_legacy_wordpress=unittest.mock.Mock(return_value=keys))
+        located = runtime(1)
+        reply = host_share.revoke_on_gate(found, "share", link_id, runtime=located)
+        located.remove_legacy_wordpress.assert_called_once_with(link_id)
         self.assertEqual(reply, {"revoked_links": 0, "revoked_sessions": 0, "revoked_keys": 1})
-        with patch.object(host_share, "_remote_site", side_effect=gone), \
-             patch.object(stack_page, "remove_wordpress_keys", return_value=0):
-            with self.assertRaises(login.LoginServiceError) as raised:
-                host_share.revoke_on_gate(found, "share", link_id)
+        with self.assertRaises(login.LoginServiceError) as raised:
+            host_share.revoke_on_gate(found, "share", link_id, runtime=runtime(0))
         self.assertEqual(raised.exception.code, "site_link_unknown")
-        with patch.object(host_share, "_remote_site", side_effect=gone), \
-             patch.object(stack_page, "remove_wordpress_keys") as never:
-            with self.assertRaises(login.LoginServiceError):
-                host_share.revoke_on_gate(found, "share", "s-" + "e" * 32)
-        never.assert_not_called()
+        never = runtime(1)
+        with self.assertRaises(login.LoginServiceError):
+            host_share.revoke_on_gate(found, "share", "s-" + "e" * 32, runtime=never)
+        never.remove_legacy_wordpress.assert_not_called()
 
     def test_sign_in_entries_need_an_address_for_magic_links(self):
         environment = _environment(_share(stack_sign_in=["qa"]), autologin={
@@ -648,7 +643,7 @@ class FanoutRoutingTests(unittest.TestCase):
         with patch.object(host_share.fanout, "recorded", return_value=(attempt,)), \
              patch.object(host_share.fanout, "revoke_attempt") as revoke, \
              patch.object(host_share, "revoke_on_gate") as gate_revoke, \
-             patch.object(stack_page, "remove_wordpress_keys") as remove_keys, \
+             patch.object(host_share, "located") as remove_keys, \
              patch.object(host_share.hosting, "validate_manifest",
                           return_value={"project": "other", "environment": "dev"}), \
              patch.object(host_share, "resolve_target") as resolve, \

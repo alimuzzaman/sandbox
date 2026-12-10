@@ -1100,10 +1100,19 @@ class SiteCommandTests(unittest.TestCase):
         self.state = {"version": 1, "hosts": {self.key: {}}}
         self.replies = {}
 
+    GATE = "e" * 64
+
     def _remote(self, _entry, command, timeout=180, **kwargs):
+        argv = shlex.split(command)
+        # List and revoke find the gate by Compose labels and read its own runtime.
+        if argv[:3] == ["docker", "ps", "-a"]:
+            service = next(item.rsplit("=", 1)[1] for item in argv if "compose.service=" in item)
+            return f"{self.GATE} running\n" if service == login.SERVICE_NAME else ""
+        if argv[:2] == ["docker", "inspect"]:
+            return json.dumps(["python3", "-c", login._LOADER, "b3duIHJ1bnRpbWU="])
         self.commands.append(command)
         self.inputs.append(kwargs.get("input_data"))
-        verb = shlex.split(command.split(" exec -T ", 1)[1])[6]
+        verb = argv[argv.index("site") + 1]
         if verb in self.replies:
             return self.replies[verb]
         if verb == "mint":
@@ -1211,7 +1220,15 @@ class SiteCommandTests(unittest.TestCase):
         self.assertIn("site list mockup", self.commands[0])
         self.assertEqual(self.inputs, [None])
 
-    def test_revoke_runs_under_the_writer_lock(self):
+    def test_list_and_revoke_need_no_writer_lock(self):
+        # They find the gate by labels, so an apply in progress never blocks them.
+        code, out, _ = self._run(list_links=True, lock_error=TimeoutError())
+        self.assertEqual(code, 0, out)
+        code, out, _ = self._run(revoke=LINK_ID, lock_error=TimeoutError())
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.commands[0].startswith(f"docker exec -i {self.GATE} python3 -c "))
+
+    def test_revoke_reaches_the_gate(self):
         code, out, _ = self._run(revoke=LINK_ID)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["revoked_sessions"], 2)

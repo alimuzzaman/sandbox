@@ -166,18 +166,34 @@ def _docker_exec(container: str, argv: list[str], owner, *, input_data: str | No
 
 def _site_here(validated: dict, owner, verb: str, name: str, *extra: str,
                input_data: str | None = None) -> dict:
-    """One site verb in the running login service, by its container id."""
+    """One site verb in the running login service, by its container id.
+
+    List and revoke run the gate's own runtime (its container command), so a
+    migrate without a reapply never makes a live link read as absent. Create runs
+    this checkout's, which its applied-state checks already require.
+    """
     from sandbox.commands.hosting import _remote_failure_message
-    from sandbox.hosting import login_service as login
-    argv = login.site_argv(verb, name, *extra)
-    gate = _container_here(validated, owner, login.SERVICE_NAME)
+    from sandbox.hosting import login_service as login, magic_login
+    login.site_argv(verb, name, *extra)
+    env = magic_login.owner_env(owner)
+    try:
+        gate, stopped = login.gate_state(magic_login.service_containers(
+            hosting.compose_project_name(validated), login.SERVICE_NAME, env=env))
+    except magic_login.SignInError as exc:
+        raise ShareRefusal("share_failed", exc.detail) from None
     if gate is None:
+        if not stopped:
+            raise RuntimeError("no share gate container was found for this stack; start or reapply it")
         if verb == "list":
             return {"ok": True, "links": [], "sessions": []}
         if verb == "revoke":
-            raise login.LoginServiceError("site_link_unknown", "the share gate is not running, so it holds "
+            raise login.LoginServiceError("site_link_unknown", "the share gate is stopped, so it holds "
                                           "no live link or session")
         raise RuntimeError("the share gate is not running; start or reapply the stack")
+    source = None
+    if verb in ("list", "revoke"):
+        source = login.gate_runtime_source(magic_login.container_command(gate, env=env))
+    argv = login.site_argv(verb, name, *extra, source=source)
     result = _docker_exec(gate, argv, owner, input_data=input_data, what="the login service")
     if result.returncode:
         raise RuntimeError(_remote_failure_message((result.stderr or "") + "\n" + (result.stdout or ""), 500))

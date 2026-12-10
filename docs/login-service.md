@@ -359,9 +359,11 @@ call, `sb host share <verb> --here`. The installed owner resolves its recorded s
 finds its `sandbox-login` and WordPress containers by their Compose labels, runs
 `docker exec` in them, audits it on the server and answers with one JSON line. Only
 `create` takes the target's writer lock and needs the host's apply record; `list` and
-`revoke` run during an apply and after a re-lay. A gate that is not running holds no
-links or sessions (they live on its tmpfs): `list` shows none, and `revoke` of a link
-removes only its WordPress key. For `create` the controller makes the token and sends only its
+`revoke` run during an apply and after a re-lay, with the runtime the gate was started
+with (read from its container command), so a migrate without a reapply cannot make a
+live link read as absent. A stopped gate holds no links or sessions (they live on its
+tmpfs): `list` shows none, and `revoke` of a link removes only its WordPress key. No
+gate container at all proves nothing, so both refuse. For `create` the controller makes the token and sends only its
 SHA-256; the server stores that hash and answers with the link id and gate hostname,
 never the link, and the controller builds the link and returns or shows it under the
 rules above. With no terminal to show it on, the controller passes `--agent-link`, and a

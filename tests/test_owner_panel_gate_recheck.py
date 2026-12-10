@@ -35,6 +35,8 @@ class _Docker:
         # Running containers `docker ps` sees beyond the bound ones: [full id, project, oneoff].
         self.others = []
         self.ps_fails = False
+        # Full ids `docker ps -a` no longer lists (removed containers).
+        self.gone = set()
         # `docker inspect` of a full id that is no longer in `containers`: "true"/"false", else gone.
         self.states = {}
         self.reply = {"ok": True, "config_digest": access["gate_config_digest"],
@@ -46,6 +48,25 @@ class _Docker:
         self.effects = []
 
     def run(self, argv, **_):
+        if argv[:3] == ["docker", "ps", "-a"]:
+            # Every container of a service with its state; a bound row marked not running
+            # is a stopped container, and ids in `gone` are removed ones.
+            if self.ps_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "Cannot connect to the Docker daemon\n")
+            rows = [(row[0], row[2], row[6], row[3], "running" if row[1] is True else "exited")
+                    for row in self.containers.values() if row[0] not in self.gone]
+            rows += [(*row, None, "running") for row in self.others]
+            wanted = dict(item.split("=", 1)[1].split("=", 1) for item in argv if item.startswith("label="))
+            lines = [f"{ident} {state}\n" for ident, project, oneoff, service, state in rows
+                     if wanted.get("com.docker.compose.project") == project
+                     and wanted.get("com.docker.compose.oneoff") == str(oneoff)
+                     and wanted.get("com.docker.compose.service", service) == service]
+            return subprocess.CompletedProcess(argv, 0, "".join(lines), "")
+        if argv[:5] == ["docker", "inspect", "--type", "container", "--format"] and argv[5] == "{{json .Config.Cmd}}":
+            commands = {row[0]: row[5] for row in self.containers.values()}
+            if argv[6] not in commands:
+                return subprocess.CompletedProcess(argv, 1, "", f"Error: No such object: {argv[6]}\n")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(commands[argv[6]]) + "\n", "")
         if argv[:2] == ["docker", "ps"]:
             if self.ps_fails:
                 return subprocess.CompletedProcess(argv, 1, "", "Cannot connect to the Docker daemon\n")
@@ -57,10 +78,10 @@ class _Docker:
                    and wanted.get("com.docker.compose.oneoff") == str(oneoff)
                    and wanted.get("com.docker.compose.service", service) == service]
             return subprocess.CompletedProcess(argv, 0, "".join(i + "\n" for i in ids), "")
-        if argv[:4] == ["docker", "inspect", "--format", "{{.State.Running}}"]:
-            state = self.states.get(argv[4])
+        if argv[:6] == ["docker", "inspect", "--type", "container", "--format", "{{.State.Running}}"]:
+            state = self.states.get(argv[6])
             if state is None:
-                return subprocess.CompletedProcess(argv, 1, "", f"Error: No such object: {argv[4]}\n")
+                return subprocess.CompletedProcess(argv, 1, "", f"Error: No such object: {argv[6]}\n")
             return subprocess.CompletedProcess(argv, 0, state + "\n", "")
         if argv[:2] == ["docker", "inspect"]:
             self.inspects += 1

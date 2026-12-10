@@ -92,18 +92,28 @@ List and revoke bind nothing from the apply (`owner_panel_gate.locate`). They re
 the stack's project and environment from the journal row (or, for a new listing,
 from the stack record), find the running `sandbox-login` and WordPress containers by
 their Compose labels and `docker exec` into them by full id. They read no summary,
-lifetime record, recovery fence, share window, `agent_mint` or gate loader, and take
-no lease, so a migrate, restart, re-lay or running apply cannot block them. The gate
+lifetime record, recovery fence, share window or `agent_mint`, and take no lease, so a
+migrate, restart, re-lay or running apply cannot block them. They run the runtime the
+gate was started with, read from its container command, not this checkout's: after a
+migrate without a reapply, newer code could read a live link's record as absent and
+report it revoked. A gate whose command is not this loader with one runtime argument
+refuses `owner_share_upgrade_required` and records nothing. The gate
 keeps links and sessions on a tmpfs, which a stop, restart or replacement erases. So
 when `docker inspect` of the exact container a link was minted into says it is gone
 or not running, the link is recorded revoked (audit code `gate_replaced`) with no gate
 exec; not finding a gate by label is not enough on its own. Otherwise revoke runs on
-the running gate, where an unknown id counts as absent. A pending row does not hide
-the gate's links: list returns them with `partial_reasons: ["cleanup_pending"]`, and
-a session revoke does not wait for it. A WordPress key is removed from
-the running WordPress container; a key past its link's expiry needs no removal. A
-key whose WordPress container is not running keeps the row pending until it runs or
-the link expires. A failed `docker ps` refuses and records nothing.
+the running gate, where an unknown id counts as absent. A gate service whose containers
+Docker lists all stopped holds nothing: list shows no links and a session revoke
+succeeds. Finding no gate container at all proves nothing (another daemon, another
+project name): list answers `ok: false` with `partial_reasons: ["gate_unavailable"]`
+and a session revoke refuses `owner_share_gate_unavailable`. A pending row does not
+hide the gate's links: list returns them with `partial_reasons: ["cleanup_pending"]`,
+and a session revoke does not wait for it. A link past its expiry admits no one,
+keeps no session alive and its WordPress key signs no one in, so it is recorded
+revoked before any Docker read. Otherwise a WordPress key is removed from the running
+WordPress container, and a key whose WordPress container is not running keeps the row
+pending until it runs or the link expires. A failed `docker ps` refuses and records
+nothing.
 
 `owner_share_store` owns a private SQLite journal with a 256-operation bound,
 one reserved listing or session-revocation slot and fsynced commits. Opening the journal prunes confirmed

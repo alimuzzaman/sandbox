@@ -289,17 +289,29 @@ class HereContainerTests(unittest.TestCase):
                                        "container_path": "/var/www/html/wp-content/mu-plugins/x.php",
                                        "request_path": "/"}
         self.running = {"sandbox-login": [self.GATE], "wordpress": [self.WORDPRESS]}
+        self.stopped = {}
+        # The command the gate was started with: its own runtime, maybe not this checkout's.
+        self.gate_source = "b3RoZXIgcnVudGltZQ=="
         self.lookups, self.runs = [], []
-        from sandbox.hosting import magic_login
+        from sandbox.hosting import login_service, magic_login
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(magic_login, "running_containers", side_effect=self._ps))
+        stack.enter_context(patch.object(magic_login, "service_containers", side_effect=self._ps_all))
+        stack.enter_context(patch.object(
+            magic_login, "container_command",
+            side_effect=lambda ident, **_: ["python3", "-c", login_service._LOADER, self.gate_source]))
         stack.enter_context(patch.object(magic_login, "owner_env", return_value={"HOME": "/home/owner"}))
         stack.enter_context(patch.object(server_share.subprocess, "run", side_effect=self._run))
 
     def _ps(self, compose_project, service, *, env, run=None):
         self.lookups.append((compose_project, service))
         return list(self.running.get(service, []))
+
+    def _ps_all(self, compose_project, service, *, env, run=None):
+        self.lookups.append((compose_project, service))
+        return ([(ident, "running") for ident in self.running.get(service, [])]
+                + [(ident, "exited") for ident in self.stopped.get(service, [])])
 
     def _run(self, argv, **kwargs):
         self.runs.append(argv)
@@ -319,10 +331,29 @@ class HereContainerTests(unittest.TestCase):
         self.assertEqual(self.runs[0][:3], ["docker", "exec", self.GATE])
         self.assertEqual(self.runs[0][-4:], ["site", "revoke", "share", "l-" + "1" * 12])
         self.assertNotIn("compose", " ".join(self.runs[0][:3]))
+        # The gate's own runtime reads its links, not this checkout's.
+        self.assertEqual(self.runs[0][-5], self.gate_source)
+
+    def test_a_gate_started_with_an_unknown_command_refuses_list_and_revoke(self):
+        from sandbox.hosting import login_service, magic_login
+        with patch.object(magic_login, "container_command", return_value=["python3", "-c", "old loader", "x"]):
+            for verb, extra in (("list", ()), ("revoke", ("l-" + "1" * 12,))):
+                with self.subTest(verb=verb), self.assertRaises(login_service.LoginServiceError) as raised:
+                    server_share._site_here(self.validated, OWNER, verb, "share", *extra)
+                self.assertEqual(raised.exception.code, "site_runtime_unknown")
+        self.assertEqual(self.runs, [])
+
+    def test_no_gate_container_at_all_proves_nothing(self):
+        self.running["sandbox-login"] = []
+        for verb, extra in (("list", ()), ("revoke", ("l-" + "1" * 12,))):
+            with self.subTest(verb=verb), self.assertRaises(RuntimeError):
+                server_share._site_here(self.validated, OWNER, verb, "share", *extra)
+        self.assertEqual(self.runs, [])
 
     def test_a_stopped_gate_holds_no_links_or_sessions(self):
         from sandbox.hosting.login_service import LoginServiceError
         self.running["sandbox-login"] = []
+        self.stopped["sandbox-login"] = [self.GATE]
         self.assertEqual(server_share._site_here(self.validated, OWNER, "list", "share"),
                          {"ok": True, "links": [], "sessions": []})
         with self.assertRaises(LoginServiceError) as raised:

@@ -914,10 +914,47 @@ def valid_revoke_target(value: object) -> bool:
     return isinstance(value, str) and bool(share.REVOKE_TARGET_RE.fullmatch(value))
 
 
-def site_argv(verb: str, entry: str, *extra: str) -> list[str]:
+# Docker states in which a container's tmpfs is gone: it never started, or it stopped.
+GATE_STOPPED_STATES = frozenset({"exited", "created", "dead"})
+_GATE_SOURCE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+
+
+def gate_state(rows) -> tuple[str | None, bool]:
+    """``(running gate id or None, stopped)`` from ``[(id, state)]`` of the gate service.
+
+    ``stopped`` is True only when Docker lists the service's containers and every
+    one is exited, created or dead: the gate keeps links and sessions on a tmpfs,
+    so none survive. No container at all proves nothing (wrong project, another
+    daemon), so it is not ``stopped``.
+    """
+    running = [ident for ident, state in rows if state == "running"]
+    if len(running) > 1:
+        raise LoginServiceError("site_runtime_unknown", "the target runs more than one share gate")
+    stopped = not running and bool(rows) and all(state in GATE_STOPPED_STATES for _, state in rows)
+    return (running[0] if running else None), stopped
+
+
+def gate_runtime_source(command: object) -> str:
+    """The runtime source a running gate was started with, read from its container command.
+
+    List and revoke run the gate's own code, never this checkout's: after a migrate
+    without a reapply the gate still runs the old runtime, and the new one could
+    read a live link's record as absent and report it revoked.
+    """
+    if (not isinstance(command, list) or len(command) != 4
+            or command[:3] != ["python3", "-c", _LOADER] or not isinstance(command[3], str)
+            or len(command[3]) > 1048576 or not _GATE_SOURCE.fullmatch(command[3])):
+        raise LoginServiceError("site_runtime_unknown", "the running share gate was started by an "
+                                "unknown Sandbox version; reapply the stack")
+    return command[3]
+
+
+def site_argv(verb: str, entry: str, *extra: str, source: str | None = None) -> list[str]:
     """The argv, inside the gate container, that mints, lists, revokes or checks capabilities.
 
     It holds the public runtime source and ids only. A mint record goes on stdin.
+    ``source`` is the gate's own runtime (``gate_runtime_source``); without it,
+    this checkout's.
     """
     if verb not in {"mint", "list", "revoke", "capabilities"}:
         raise LoginServiceError("site_usage", "unsupported site command")
@@ -925,7 +962,8 @@ def site_argv(verb: str, entry: str, *extra: str) -> list[str]:
         raise LoginServiceError("site_usage", "invalid site entry")
     if (verb == "revoke" and (len(extra) != 1 or not valid_revoke_target(extra[0]))) or (verb != "revoke" and extra):
         raise LoginServiceError("site_usage", "invalid site command arguments")
-    return ["python3", "-c", _LOADER, _runtime_source(), "site", verb, entry, *extra]
+    return ["python3", "-c", _LOADER, _runtime_source() if source is None else source,
+            "site", verb, entry, *extra]
 
 
 def site_command(prefix: str, verb: str, entry: str, *extra: str) -> str:

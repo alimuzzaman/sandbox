@@ -136,11 +136,12 @@ def _reconcile(store, request, row, *, effects, cache=None):
     """Bring a settled grant row up to date with the containers the stack runs now.
 
     A link minted into a gate container Docker reports gone or stopped lost its
-    tmpfs state: its gate part is done. With
+    tmpfs state, and a link past its expiry admits no one and keeps no session
+    alive, and its WordPress key signs no one in: past expiry the whole grant is
+    done, before any Docker read. With
     ``effects`` (revoke, create's cleanup) a link on its own gate is revoked
     there (an unknown id is absence) and its WordPress key is removed from the
-    stack's current WordPress container. A key past its link's expiry
-    authorizes nothing, so it needs no removal. Without ``effects`` (list) only
+    stack's current WordPress container. Without ``effects`` (list) only
     those two facts are recorded.
     """
     cache = {} if cache is None else cache
@@ -153,7 +154,13 @@ def _reconcile(store, request, row, *, effects, cache=None):
             item["status"] = "revoked"
             store.save(row)
             continue
-        current = _locate(request, binding, cache)
+        if type(item.get("expires_at")) is int and item["expires_at"] <= time.time():
+            # Settled before any Docker read, so an unreadable gate never holds the row.
+            item["gate_revoked"] = True
+            item["wordpress_revoked"] = bool(item.get("wordpress"))
+            store.save(row)
+        if not item.get("gate_revoked") or (item.get("wordpress") and not item.get("wordpress_revoked")):
+            current = _locate(request, binding, cache)
         if not item.get("gate_revoked"):
             if gate.original_gate_stopped(current, binding.get("gate_id")):
                 item["gate_revoked"] = item["gate_replaced"] = True
@@ -165,10 +172,7 @@ def _reconcile(store, request, row, *, effects, cache=None):
                 counts["revoked_sessions"] += reply.get("revoked_sessions", 0)
                 store.save(row)
         if item.get("gate_revoked") and item.get("wordpress") and not item.get("wordpress_revoked"):
-            if type(item.get("expires_at")) is int and item["expires_at"] <= time.time():
-                item["wordpress_revoked"] = True
-                store.save(row)
-            elif effects and current.wordpress_id:
+            if effects and current.wordpress_id:
                 gate._execute(current, "wp_remove", row, store, grant_id=item["id"])
                 item["wordpress_revoked"] = True
                 counts["revoked_keys"] += 1
@@ -357,11 +361,14 @@ def execute(request: gate.PanelRequest):
                         "kind": "observation", "bindings": [current.binding()]}
                     result = gate._execute(current, "list", observation, store)
                     store.finish_observation(observation)
-                # No running gate holds no links or sessions: its tmpfs is gone.
-                return {"ok": not pending, "links": result.get("links", []),
+                # A stopped gate holds no links or sessions: its tmpfs is gone. Finding
+                # no gate container at all proves nothing, so that list is partial.
+                reasons = (["cleanup_pending"] if pending else []) + (
+                    ["gate_unavailable"] if current.gate_id is None and not current.gate_stopped else [])
+                return {"ok": not reasons, "links": result.get("links", []),
                     "sessions": result.get("sessions", []),
                     "attempts": [_public(row) for row in rows if row.get("grants")],
-                    **({"partial_reasons": ["cleanup_pending"]} if pending else {})}
+                    **({"partial_reasons": reasons} if reasons else {})}
             if request.link_id.startswith("s-"):
                 return _revoke_session(store, request, rows, cache)
             originals = [row for row in rows if row.get("grants") and row["grants"][0]["id"] == request.link_id]
@@ -381,7 +388,10 @@ def _revoke_session(store, request, rows, cache):
     _settle_journal(store, request, rows, cache)
     current = gate.locate(request)
     if current.gate_id is None:
-        # No running gate holds any session: its tmpfs is gone.
+        if not current.gate_stopped:
+            # No gate container found by its labels is not proof the session is gone.
+            raise gate._refuse("owner_share_gate_unavailable")
+        # A stopped gate holds no session: its tmpfs is gone.
         return {"ok": True, "revoked_links": 0, "revoked_sessions": 0, "revoked_keys": 0}
     row = {"id": "a-" + uuid.uuid4().hex, "remote": request.remote, "stack": request.stack,
         "phase": "observed", "grants": [], "kind": "session-revoke",

@@ -538,6 +538,8 @@ _SHARE_MESSAGES = {
     "owner_share_original_target_changed": "Cleanup cannot target a replacement stack or gate.",
     "owner_share_original_unavailable": "This link has no original owner-panel operation to revoke.",
     "owner_share_effect_unknown": "The original operation is unconfirmed. Check its status before another request.",
+    "owner_share_gate_unavailable": ("Docker could not show this stack's share gate. "
+                                     "Check that the stack is running, then try again."),
     "share_agent_mint_disabled": "This stack has not enabled panel-created sharing links.",
 }
 _SHARE_REASONS = frozenset({"cleanup_unconfirmed", "share_runtime_unknown", "share_cleanup_failed",

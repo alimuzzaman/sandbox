@@ -329,6 +329,12 @@ class LocatedGate:
     a gate that is not running, or a different container than a link was
     minted into, holds none of that link's state any more: ``gate_id`` is
     ``None`` or differs, and the caller settles the link as revoked.
+
+    ``gate_stopped`` is True only when Docker lists the gate service and every
+    container is stopped (``login.gate_state``); no container at all proves
+    nothing. ``gate_source`` is the runtime the running gate was started with:
+    list and revoke run it, so a migrate without a reapply never makes the
+    gate's live links read as absent. None when its command is unreadable.
     """
     request: PanelRequest
     owner: object
@@ -336,6 +342,8 @@ class LocatedGate:
     project: str | None
     environment: str | None
     gate_id: str | None
+    gate_stopped: bool
+    gate_source: str | None = field(repr=False)
     wordpress_id: str | None
     autologin: dict | None = field(repr=False)
     _seal: object = field(repr=False)
@@ -385,8 +393,12 @@ def original_gate_stopped(located: "LocatedGate", gate_id) -> bool:
         raise _refuse("owner_share_original_unavailable")
     if gate_id == located.gate_id:
         return False
-    result = subprocess.run(["docker", "inspect", "--format", "{{.State.Running}}", gate_id],
-        cwd=located.owner.home, env=_environment(located.owner), capture_output=True, text=True, timeout=10)
+    try:
+        result = subprocess.run(["docker", "inspect", "--type", "container", "--format", "{{.State.Running}}",
+            gate_id], cwd=located.owner.home, env=_environment(located.owner), capture_output=True, text=True,
+            timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise _refuse("owner_share_gate_unavailable") from None
     if result.returncode and "No such object" in (result.stderr or "") and not result.stdout.strip():
         return True
     if not result.returncode and result.stdout.strip() == "false":
@@ -423,10 +435,20 @@ def locate(request: PanelRequest, slug: str | None = None, *,
                for value in (project, environment)):
         raise _refuse("owner_share_original_unavailable")
     compose_project = compose_project_for(project, environment)
-    gates = _service_containers(owner, compose_project, "sandbox-login")
-    if len(gates) > 1:
-        raise _refuse("owner_share_gate_unavailable")
-    gate_id = gates[0] if gates else None
+    from sandbox.hosting import magic_login
+    env = _environment(owner)
+    run = lambda argv, **kwargs: subprocess.run(argv, cwd=owner.home, **kwargs)  # noqa: E731
+    try:
+        gate_id, gate_stopped = login.gate_state(
+            magic_login.service_containers(compose_project, login.SERVICE_NAME, env=env, run=run))
+    except (magic_login.SignInError, login.LoginServiceError):
+        raise _refuse("owner_share_gate_unavailable") from None
+    gate_source = None
+    if gate_id is not None:
+        try:
+            gate_source = login.gate_runtime_source(magic_login.container_command(gate_id, env=env, run=run))
+        except login.LoginServiceError:
+            gate_source = None
     wordpress_id = None
     try:
         hosting.ensure_pyyaml()
@@ -444,7 +466,8 @@ def locate(request: PanelRequest, slug: str | None = None, *,
         wordpress_id = wordpress[0] if len(wordpress) == 1 else None
     result = object.__new__(LocatedGate)
     for key, value in (("request", request), ("owner", owner), ("slug", slug), ("project", project),
-                       ("environment", environment), ("gate_id", gate_id), ("wordpress_id", wordpress_id),
+                       ("environment", environment), ("gate_id", gate_id), ("gate_stopped", gate_stopped),
+                       ("gate_source", gate_source), ("wordpress_id", wordpress_id),
                        ("autologin", autologin), ("_seal", _SEAL)):
         object.__setattr__(result, key, value)
     return result
@@ -519,8 +542,11 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
         extra = [grant_id] if verb == "revoke" else []
         if extra and not re.fullmatch(r"[ls]-(?:[0-9a-f]{12}|[0-9a-f]{32})", str(grant_id)):
             raise _refuse()
+        if located and grant.gate_source is None:
+            # Never run this checkout's runtime against a gate started by another one.
+            raise _refuse("owner_share_upgrade_required")
         argv = ["docker", "exec", "-i", grant.gate_id, "python3", "-c", _LOADER,
-                login._runtime_source(), "site", verb, grant.entry, *extra]
+                grant.gate_source if located else login._runtime_source(), "site", verb, grant.entry, *extra]
     child = subprocess.Popen(argv, cwd=grant.owner.home, env=_environment(grant.owner),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     operation = "o-" + uuid.uuid4().hex
@@ -548,7 +574,8 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
         else:
             decoded = json.loads(stdout.decode())
             if verb == "revoke" and decoded == {"ok": False, "code": "site_link_unknown"}:
-                # Original identity was re-proved. Gate restart/previous revoke
+                # The gate's own runtime answered (bind proved the bound source; a
+                # located gate runs its own), so a restart or a previous revoke
                 # losing this exact id is absence, not a new cleanup target.
                 reply = {"ok": True, "revoked_links": 0, "revoked_sessions": 0}
             else:

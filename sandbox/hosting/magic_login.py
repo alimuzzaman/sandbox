@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -188,6 +189,43 @@ def running_containers(compose_project: str, service: str, *, env: dict, run=sub
         raise SignInError(DOCKER_UNAVAILABLE, "docker could not list containers (exit "
                           f"{result.returncode}): {_tail(result.stderr)}")
     return sorted(ids)
+
+
+def service_containers(compose_project: str, service: str, *, env: dict,
+                       run=subprocess.run) -> list[tuple[str, str]]:
+    """``[(full id, state)]`` of one Compose service's non one-off containers, in any state."""
+    try:
+        result = run(["docker", "ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.State}}",
+                      "--filter", f"label=com.docker.compose.project={compose_project}",
+                      "--filter", f"label=com.docker.compose.service={service}",
+                      "--filter", "label=com.docker.compose.oneoff=False"],
+                     env=env, capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SignInError(DOCKER_UNAVAILABLE, f"docker could not list containers ({type(exc).__name__})") from None
+    rows = [tuple(line.split(" ")) for line in (result.stdout or "").splitlines() if line.strip()]
+    if (result.returncode or len(rows) > 8
+            or any(len(row) != 2 or not _CONTAINER.fullmatch(row[0]) or not re.fullmatch(r"[a-z]{1,16}", row[1])
+                   for row in rows)):
+        raise SignInError(DOCKER_UNAVAILABLE, "docker could not list containers (exit "
+                          f"{result.returncode}): {_tail(result.stderr)}")
+    return sorted(rows)
+
+
+def container_command(container: str, *, env: dict, run=subprocess.run) -> object:
+    """A container's command (``Config.Cmd``) as Docker reports it, or None when unreadable."""
+    if not _CONTAINER.fullmatch(container):
+        return None
+    try:
+        result = run(["docker", "inspect", "--type", "container", "--format", "{{json .Config.Cmd}}", container],
+                     env=env, capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode or len(result.stdout or "") > 2 * 1048576:
+        return None
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        return None
 
 
 def _containers(site: Site, env: dict, run) -> list[str]:

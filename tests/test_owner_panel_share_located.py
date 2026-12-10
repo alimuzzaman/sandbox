@@ -20,6 +20,8 @@ gate = base.gate
 PROJECT, ENV, SLUG = base.PROJECT, base.ENV, base.SLUG
 GATE_ID, WP_ID = base.GATE_ID, base.WP_ID
 NEW_GATE, NEW_WP = "e" * 64, "f" * 64
+# A runtime source other than this checkout's: the gate was started by another version.
+OTHER_SOURCE = "b3RoZXIgcnVudGltZQ=="
 LINK = "l-" + "1" * 32
 
 
@@ -89,9 +91,9 @@ class LocatedShareTests(base.SettleTests):
         return path
 
     def relay(self):
-        """A re-lay: new gate and WordPress containers, a new loader, new apply evidence."""
+        """A re-lay: new gate and WordPress containers, a new runtime, new apply evidence."""
         self.docker.containers[base.GATE_ID[:12]][0] = NEW_GATE
-        self.docker.containers[base.GATE_ID[:12]][5] = ["python3", "-c", "newer loader"]
+        self.docker.containers[base.GATE_ID[:12]][5] = ["python3", "-c", gate.login._LOADER, OTHER_SOURCE]
         self.docker.containers[base.WP_ID[:12]][0] = NEW_WP
         self.summary["last_apply"] = {"status": "succeeded", "at": 2}
         self.summary["commit"] = "9" * 40
@@ -122,6 +124,27 @@ class LocatedShareTests(base.SettleTests):
         self.assertIn(LINK, self.calls[0])
         self.assertEqual(self.stored()["phase"], "revoked")
 
+    def test_revoke_runs_the_gates_own_runtime_after_a_migrate(self):
+        # A migrate changed this checkout's runtime, but the stack was not reapplied:
+        # the gate's own code must read its links, or a live one would read as absent.
+        self.seed(wordpress=False)
+        self.docker.containers[base.GATE_ID[:12]][5] = ["python3", "-c", gate.login._LOADER, OTHER_SOURCE]
+        result = share.execute(self.request_for("revoke", LINK))
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.calls[0][3:8], [GATE_ID, "python3", "-c", gate._LOADER, OTHER_SOURCE])
+        self.assertEqual(self.calls[0][8:], ["site", "revoke", "share", LINK])
+
+    def test_a_gate_with_an_unknown_command_never_records_a_link_revoked(self):
+        self.seed(wordpress=False)
+        self.docker.containers[base.GATE_ID[:12]][5] = ["python3", "-c", "an older loader", OTHER_SOURCE]
+        with self.assertRaises(ShareRefusal) as raised:
+            share.execute(self.request_for("list"))
+        self.assertEqual(raised.exception.code, "owner_share_upgrade_required")
+        result = share.execute(self.request_for("revoke", LINK))
+        self.assertEqual(result["code"], "share_cleanup_pending")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.stored()["grants"][0]["status"], "live")
+
     def test_a_link_whose_gate_stopped_is_revoked_without_any_exec(self):
         self.seed(wordpress=False)
         self.docker.containers[base.GATE_ID[:12]][1] = False
@@ -148,6 +171,7 @@ class LocatedShareTests(base.SettleTests):
         self.assertTrue(result["ok"])
         self.assertEqual(result["links"], [{"id": "l-" + "9" * 32}])
         self.assertEqual([argv[3] for argv in self.calls], [NEW_GATE])
+        self.assertEqual(self.calls[0][7], OTHER_SOURCE)
         self.assertEqual(self.stored()["phase"], "revoked")
         self.assertEqual(result["attempts"][0]["still_live"], [])
 
@@ -164,6 +188,29 @@ class LocatedShareTests(base.SettleTests):
         result = share.execute(self.request_for("list"))
         self.assertEqual((result["ok"], result["links"], result["sessions"]), (True, [], []))
         self.assertEqual(self.calls, [])
+
+    def test_no_gate_container_at_all_proves_nothing(self):
+        # Labels find no gate, running or stopped (another daemon, a renamed project):
+        # the list is partial and a session revoke refuses instead of reporting success.
+        self.docker.gone.add(GATE_ID)
+        result = share.execute(self.request_for("list"))
+        self.assertEqual((result["ok"], result["partial_reasons"]), (False, ["gate_unavailable"]))
+        with self.assertRaises(ShareRefusal) as raised:
+            share.execute(self.request_for("revoke", "s-" + "2" * 32))
+        self.assertEqual(raised.exception.code, "owner_share_gate_unavailable")
+        self.assertEqual(self.calls, [])
+
+    def test_a_pending_link_past_its_expiry_settles_without_any_gate(self):
+        # Prune keeps pending rows, so without this an unreadable gate blocks create for ever.
+        operation = {"id": "o-" + "1" * 32, "verb": "revoke", "pid": 4242, "state": "unknown",
+                     "grant_id": LINK, "exited_at": self.clock[0] - gate.EFFECT_DRAIN_SECONDS}
+        self.seed(operation=operation, phase="cleanup_pending")
+        self.docker.ps_fails = True
+        self.clock[0] += 601
+        result = share.execute(self.request_for("revoke", LINK))
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.stored()["phase"], "revoked")
 
     def test_an_original_gate_docker_still_runs_is_never_recorded_revoked(self):
         # No gate under the stack's labels, yet Docker says the minted-into one runs.

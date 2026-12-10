@@ -261,3 +261,7 @@ This changes a security control: it needs human review before release.
   Live on xspeed-dev, `NamespaceEgressTest` passes. The site-level live tests
   cannot create a RexEnv site yet, because the CLI never registers the rexenv
   backend; that is a separate bug.
+- 2026-12-10: `sandbox-rexenv.service` also mounts an empty, read-only
+  `$DATA_ROOT/.config/systemd`, so headless RexEnv no longer hands DNS to a
+  user unit it cannot reach ("Failed to connect to bus" every few minutes).
+  The installer creates the mount point. Reinstall to apply.

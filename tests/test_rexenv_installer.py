@@ -198,6 +198,17 @@ class TestInstallerText(unittest.TestCase):
                      "config set app_update_auto_check false"):
             self.assertIn(line, text)
 
+    def test_service_hides_the_users_systemd_units(self):
+        """RexEnv headless hands DNS to ~/.config/systemd/user/rexenv-dns.service
+        when it finds it; the unit has no user bus, so it logs bus errors."""
+        text = SCRIPT.read_text()
+        start = text.index('write_file "$UNIT_DIR/sandbox-rexenv.service"')
+        unit = text[start:]
+        unit = unit[:unit.index("[Install]")]
+        self.assertIn("Environment=HOME=$DATA_ROOT ", unit)
+        self.assertIn("TemporaryFileSystem=$DATA_ROOT/.config/systemd:ro", unit)
+        self.assertIn('"$DATA_ROOT/.config/systemd"', text[:start])
+
 
 if __name__ == "__main__":
     unittest.main()

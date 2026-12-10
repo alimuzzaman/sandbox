@@ -74,7 +74,7 @@ class FastLaneTests(unittest.TestCase):
         slow = self.exec_job(deadline=121)
         with self.assertRaises(WorkspaceBusy) as caught:
             self.scheduler.acquire(slow)
-        self.assertEqual(caught.exception.kind, "order")
+        self.assertEqual(caught.exception.kind, "capacity")
         self.assertFalse(self.scheduler.is_admitted(slow["job_id"]))
 
     def test_only_a_marked_top_level_server_exec_is_eligible(self):
@@ -146,7 +146,7 @@ class FastLaneTests(unittest.TestCase):
         self.scheduler.acquire(second)
         with self.assertRaises(WorkspaceBusy) as caught:
             self.scheduler.acquire(third)
-        self.assertEqual(caught.exception.kind, "order")
+        self.assertEqual(caught.exception.kind, "capacity")
         self.assertEqual(self.scheduler.fast_lane()["fast_lane_in_use"], 2)
         # A finished exec frees its reserved slot for the next one.
         self.repo.transition(first["job_id"], Lifecycle.RUNNING)
@@ -178,7 +178,7 @@ class FastLaneTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {FAST_LANE_SLOTS_ENV: "9"}):
             with self.assertRaises(WorkspaceBusy) as caught:
                 self.scheduler.acquire(self.exec_job())
-            self.assertEqual(caught.exception.kind, "order")
+            self.assertEqual(caught.exception.kind, "capacity")
             self.assertEqual(self.scheduler.fast_lane(), {
                 "fast_lane_slots": 0, "fast_lane_in_use": 0,
                 "fast_lane_error": "job_policy_invalid_fast_lane_slots",

@@ -1333,10 +1333,10 @@ class JobService:
                     full = scheduler.free_slots() <= 0
                     borrowing = scheduler.can_borrow(job_id) if (
                         not full or scheduler.is_nested(job_id)) else False
-                    if full and not borrowing and not scheduler.lane_eligible(job_id):
+                    if full and not borrowing and not scheduler.lane_has_room(job_id):
                         # No slot for this one, but a nested job further on may
                         # still run on its waiting parent's slot, and a short
-                        # job on a reserved lane slot (decisions 0002, 0015).
+                        # job on a free reserved lane slot (decisions 0002, 0015).
                         continue
                     scheduler.last_refusal = None
                     held_before = scheduler.holds_slot(job_id) or scheduler.is_admitted(job_id)

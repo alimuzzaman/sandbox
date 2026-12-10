@@ -50,11 +50,12 @@ rules, nested-slot borrowing, or any wire shape.
 ## Decisions & Rejected Alternatives
 
 - **Chosen: lane eligibility by the enforced deadline.** A top-level `exec`
-  job with `target_kind` local and a deadline from 1 to 300 s may take one of
-  `SANDBOX_JOB_SHORT_LANE_SLOTS` (default 2, at most 4) reserved slots,
-  numbered from -101. The supervisor enforces the deadline, so the lane can
-  never hold more than that many jobs for 300 s plus the kill grace. That is
-  the bound that matters for host capacity.
+  job with `target_kind` local, a deadline from 1 to 300 s and a cancel grace
+  of at most 30 s may take one of `SANDBOX_JOB_SHORT_LANE_SLOTS` (default 2,
+  at most 4) reserved slots, numbered from -101. The supervisor enforces both,
+  so a lane slot is held for at most 330 s. That is the bound that matters for
+  host capacity. (A grace can be up to 600 s, which is why it is part of the
+  rule. The fast lane has no grace limit yet.)
 - **Rejected: a declared read-only flag.** The server cannot check that a job
   only reads, so the flag would be a promise, not a bound. A "read-only" job
   with a long deadline could still hold a lane slot for hours. It would also
@@ -70,8 +71,15 @@ rules, nested-slot borrowing, or any wire shape.
   no older waiting job is itself lane-eligible (`older_short_lane_candidate`).
   Against long jobs it goes first, as the fast lane does.
 - **Chosen: the drain tries lane-eligible jobs when every normal slot is
-  held.** Before, the drain skipped every non-borrowing job then, so a queued
-  fast-lane job reached a freed reserved slot only on a status read.
+  held and their lane has a free slot** (`lane_has_room`). Before, the drain
+  skipped every non-borrowing job then, so a queued fast-lane job reached a
+  freed reserved slot only on a status read. With the lane full they are
+  still skipped without opening a transaction.
+- **Chosen: capacity before order.** When every normal slot is held, every
+  waiting job says `capacity_busy`, not only the oldest. `queue_order` means
+  a slot is free but an older job goes first, or an older short job waits for
+  a lane slot. Both refusals make the drain continue, so only the label
+  changes.
 - **Chosen: named queue reasons.** `capacity_busy`, `queue_order`,
   `workspace_busy`, `instance_busy` and `resource_floor` replace the shared
   `workspace_or_capacity_busy`. The older-candidate query accepts all of
@@ -88,6 +96,13 @@ rules, nested-slot borrowing, or any wire shape.
   new bound: those can build images or start stacks within 300 s.
 - `BUSY_QUEUE_REASONS` must keep `workspace_or_capacity_busy` while any
   runtime from before this decision can have queued rows.
+- A rollback to a runtime from before this decision briefly weakens FIFO for
+  rows queued with the new reasons: the old candidate query matches only the
+  legacy value, so a newer submission can take a freed slot first. It heals
+  itself, because the old drain still walks every queued job in order and
+  rewrites the reason.
+- A lane job's queue position counts the older long jobs it will pass, so it
+  overstates the wait.
 - Tests: `tests/test_short_lane.py`, plus the updated reasons in
   `tests/test_job_queue_fifo.py`, `tests/test_job_matrix.py` and
   `tests/test_job_service.py`.

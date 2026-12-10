@@ -128,13 +128,21 @@ FAST_LANE_CONTROL_COMMANDS = frozenset(
 # Short lane (decision 0015): a top-level exec job whose enforced deadline is
 # at most SHORT_LANE_MAX_DEADLINE_SECONDS may take one of
 # SANDBOX_JOB_SHORT_LANE_SLOTS reserved slots beyond max_parallel, so a
-# seconds-long step never waits behind long applies. The deadline, which the
-# supervisor enforces, bounds what the lane can hold; what the job does is not
-# inspected. Its slots are numbered from -(SHORT_LANE_SLOT_BASE + 1) down, so
-# they never collide with the fast lane's -1..-MAX_FAST_LANE_SLOTS.
+# seconds-long step never waits behind long applies. The deadline and the
+# cancel grace, which the supervisor enforces, bound how long a lane slot is
+# held (330 s at most); what the job does is not inspected. Its slots are
+# numbered from -(SHORT_LANE_SLOT_BASE + 1) down, so they never collide with
+# the fast lane's -1..-MAX_FAST_LANE_SLOTS.
 SHORT_LANE_MAX_DEADLINE_SECONDS = 300
+SHORT_LANE_MAX_GRACE_SECONDS = 30
 SHORT_LANE_KINDS = frozenset({"exec"})
 SHORT_LANE_SLOT_BASE = 100
+# The same rule as SQL, for the scan of older short jobs.
+_SHORT_LANE_SQL = (
+    f"j.kind IN ({','.join(repr(kind) for kind in sorted(SHORT_LANE_KINDS))}) "
+    "AND j.target_kind='local' AND j.parent_job_id IS NULL "
+    f"AND j.deadline_seconds BETWEEN 1 AND {SHORT_LANE_MAX_DEADLINE_SECONDS} "
+    f"AND j.cancel_grace_seconds <= {SHORT_LANE_MAX_GRACE_SECONDS}")
 
 _LANE_SLOTS = {"normal": "h.slot > 0",
                "fast": f"h.slot < 0 AND h.slot > -{SHORT_LANE_SLOT_BASE}",
@@ -148,21 +156,23 @@ def _held_slots(connection, *, lane: str) -> int:
 
 
 def short_lane_eligible(connection, job_id: str) -> bool:
-    """The stored job is a top-level local exec job with a short deadline.
+    """The stored job is a top-level local exec job with a short deadline and grace.
 
-    Reads the accepted row only: the deadline is the one the supervisor
-    enforces, so a job admitted here holds its slot for at most
-    :data:`SHORT_LANE_MAX_DEADLINE_SECONDS` plus the kill grace.
+    Reads the accepted row only: the deadline and the cancel grace are the
+    ones the supervisor enforces, so a job admitted here holds its slot for at
+    most :data:`SHORT_LANE_MAX_DEADLINE_SECONDS` plus
+    :data:`SHORT_LANE_MAX_GRACE_SECONDS`.
     """
     row = connection.execute(
-        "SELECT kind, target_kind, parent_job_id, deadline_seconds FROM jobs WHERE job_id=?",
-        (job_id,)).fetchone()
+        "SELECT kind, target_kind, parent_job_id, deadline_seconds, cancel_grace_seconds "
+        "FROM jobs WHERE job_id=?", (job_id,)).fetchone()
     if row is None:
         return False
-    kind, target_kind, parent, deadline = tuple(row)
+    kind, target_kind, parent, deadline, grace = tuple(row)
     return (kind in SHORT_LANE_KINDS and target_kind == "local" and parent is None
-            and not isinstance(deadline, bool) and isinstance(deadline, int)
-            and 1 <= deadline <= SHORT_LANE_MAX_DEADLINE_SECONDS)
+            and all(isinstance(value, int) and not isinstance(value, bool) for value in (deadline, grace))
+            and 1 <= deadline <= SHORT_LANE_MAX_DEADLINE_SECONDS
+            and grace <= SHORT_LANE_MAX_GRACE_SECONDS)
 
 
 def fast_lane_eligible(connection, job_id: str) -> bool:
@@ -290,10 +300,13 @@ _CANDIDATES = (
 )
 
 
-def _older_candidates(connection, row):
+_SHORT_CANDIDATES = _CANDIDATES.replace("ORDER BY", "AND " + _SHORT_LANE_SQL + " ORDER BY")
+
+
+def _older_candidates(connection, row, query=_CANDIDATES):
     """Older queued jobs that could take a free slot now (contracts/admission.md)."""
     key = (row["accepted_at"], row["accepted_at"], row["job_id"])
-    for candidate in connection.execute(_CANDIDATES, key).fetchall():
+    for candidate in connection.execute(query, key).fetchall():
         own_parallel_safe = bool(candidate["parallel_safe"]) or candidate["workspace_mode"] == "isolated"
         if workspace_compatible(connection, candidate, parallel_safe=own_parallel_safe):
             yield candidate["job_id"]
@@ -306,8 +319,7 @@ def older_candidate(connection, row) -> str | None:
 
 def older_short_lane_candidate(connection, row) -> str | None:
     """The oldest waiting short-lane job that must take a lane slot before ``row``."""
-    return next((job_id for job_id in _older_candidates(connection, row)
-                 if short_lane_eligible(connection, job_id)), None)
+    return next(_older_candidates(connection, row, _SHORT_CANDIDATES), None)
 
 
 def borrows_parent_slot(connection, row) -> bool:
@@ -403,10 +415,14 @@ class JobScheduler:
         self.short_lane_error = None
         return slots
 
-    def lane_eligible(self, job_id: str) -> bool:
-        """The job may take a reserved fast-lane or short-lane slot."""
+    def lane_has_room(self, job_id: str) -> bool:
+        """The job may take a reserved fast-lane or short-lane slot, and one is free."""
         connection = self.repository.connection
-        return fast_lane_eligible(connection, job_id) or short_lane_eligible(connection, job_id)
+        if fast_lane_eligible(connection, job_id):
+            return _held_slots(connection, lane="fast") < self._fast_lane_slots()
+        if short_lane_eligible(connection, job_id):
+            return _held_slots(connection, lane="short") < self._short_lane_slots()
+        return False
 
     def capacity(self) -> dict:
         """Effective slot policy and slots in use, for list and diagnostics views."""
@@ -492,22 +508,26 @@ class JobScheduler:
                              if -number not in held), None)
             # Decision 0015: a short exec takes a free short-lane slot ahead of
             # older long jobs, but in order among short jobs (FIFO in the lane).
-            elif (not borrow and short_lane_eligible(connection, row["job_id"])
-                    and older_short_lane_candidate(connection, row) is None):
+            elif not borrow and short_lane_eligible(connection, row["job_id"]):
                 slot = next((-(SHORT_LANE_SLOT_BASE + number)
                              for number in range(1, self._short_lane_slots() + 1)
                              if -(SHORT_LANE_SLOT_BASE + number) not in held), None)
-            if slot is None and not borrow and older_candidate(connection, row) is not None:
-                raise self._refuse(WorkspaceBusy(
-                    "an older queued job is waiting for this host", kind="order"))
+                if slot is not None and older_short_lane_candidate(connection, row) is not None:
+                    raise self._refuse(WorkspaceBusy(
+                        "an older short job is waiting for the short lane", kind="order"))
             if slot is None and not borrow:
                 slots = {value for value in held if value > 0}
                 # Count held slots rather than probing 1..max: after the limit is
                 # lowered, high-numbered slots still held must keep counting.
+                # Capacity is checked before order, so a job behind a full host
+                # says capacity_busy, not queue_order (decision 0015).
                 if len(slots) >= self.max_parallel:
                     raise self._refuse(WorkspaceBusy(
                         "host capacity is busy; retry when a running job finishes",
                         kind="capacity"))
+                if older_candidate(connection, row) is not None:
+                    raise self._refuse(WorkspaceBusy(
+                        "an older queued job is waiting for this host", kind="order"))
                 slot = next(candidate for candidate in itertools.count(1) if candidate not in slots)
             lease_id = secrets.token_hex(16)
             timestamp = now.isoformat()

@@ -9922,6 +9922,54 @@ def _cmd_host_heal(args) -> None:
         raise SystemExit(1)
 
 
+def _login_url_for_controller_stack(args, entry) -> bool:
+    """``login-url`` for a stack this controller applied: magic_login over SSH (decision 0011).
+
+    It reads the stack record and the autologin block of its rendered manifest,
+    then finds the WordPress container by its Compose labels on the remote. No
+    host state, target lock, manifest validation or Compose inputs, so an apply,
+    a re-lay or a changed template elsewhere cannot block it. Returns False,
+    leaving the command to the target path, for a target that is not a recorded
+    stack or declares no WordPress autologin, for ``--project-dir``,
+    ``--permanent`` and the login-service options.
+    """
+    from sandbox.hosting import magic_login, server_login_url
+    if (getattr(args, "here", False) or getattr(args, "project_dir", None)
+            or not (getattr(args, "name", None) or getattr(args, "target", None))
+            or server_login_url._unsupported_options(args)):
+        return False
+    try:
+        site = magic_login.resolve(args.remote, name=getattr(args, "name", None),
+                                   target=getattr(args, "target", None),
+                                   environment=getattr(args, "environment", None))
+    except magic_login.SignInError as exc:
+        if exc.code in {magic_login.STACK_UNKNOWN, magic_login.NOT_DECLARED}:
+            return False
+        site, refusal = None, exc
+    else:
+        refusal = None
+    try:
+        if refusal is not None:
+            raise refusal
+        server_login_url._check_request(args)
+        if not can_operate_host(entry):
+            raise hosting.HostingRefusal("host_remote_unavailable", f"remote '{args.remote}' is not provisioned")
+        result = magic_login.controller_sign_in(site, entry, ttl_seconds=getattr(args, "ttl_seconds", None))
+    except hosting.HostingError as exc:
+        payload = server_login_url._refusal(exc)
+        if getattr(args, "json", False):
+            print(json.dumps(payload, sort_keys=True))
+        else:
+            print(f"error: {payload['code']}: {payload['error']}", file=sys.stderr)
+        raise SystemExit(1)
+    result.update(target=f"{site.project}/{site.environment}", name=site.slug)
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, **result}, sort_keys=True))
+    else:
+        print(result["url"])
+    return True
+
+
 def cmd_host(cfg, args) -> None:
     # One $SANDBOX_HOME lookup per remote for the whole host action (apply,
     # plan, status, destroy, heal, stack ...); the cache ends with this command.
@@ -9970,6 +10018,8 @@ def _cmd_host(cfg, args) -> None:
         joined_entry = remote.get_remote(args.remote)
         if server_login_url.selected(args, joined_entry):
             server_login_url.run_from_controller(args, joined_entry)
+            return
+        if _login_url_for_controller_stack(args, joined_entry):
             return
     if getattr(args, "stack", None) is not None or getattr(args, "share_path", None) is not None \
             or getattr(args, "share_id", None) is not None or getattr(args, "entry", None) is not None:

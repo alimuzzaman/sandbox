@@ -114,47 +114,6 @@ class StackPageMetadataTests(unittest.TestCase):
 
 
 class RecordedSignInTests(unittest.TestCase):
-    def test_private_target_and_mismatched_manifest_never_mint(self):
-        from sandbox.commands import hosting as command
-        from sandbox.hosting import target_resolution, login_service
-        import sandbox.core._hosting as hosting
-        resolved = SimpleNamespace(project_dir='/recorded', environment='test', project='app')
-        validated = {'project': 'app', 'environment': 'test', 'autologin': {'user': 'admin'},
-                     'routes': [{'primary': True, 'hostname': 'wp.example.test'}],
-                     'login_service': {}}
-        with patch.object(target_resolution, 'resolve', return_value=resolved), \
-                patch.object(hosting, 'validate_manifest', return_value=validated), \
-                patch.object(login_service, 'is_private', return_value=True), \
-                patch.object(command, '_issue_host_autologin') as mint:
-            with self.assertRaises(panel_access.SignInUnavailable):
-                panel_access.sign_in('r', 'demo')
-            validated['project'] = 'other'
-            with self.assertRaises(panel_access.SignInUnavailable):
-                panel_access.sign_in('r', 'demo')
-        mint.assert_not_called()
-
-    def test_sign_in_uses_recorded_manifest_and_locked_state(self):
-        from sandbox.commands import hosting as command
-        from sandbox.hosting import target_resolution
-        import sandbox.core._hosting as hosting
-        import sandbox.core._remote as remote
-        resolved = SimpleNamespace(project_dir='/recorded', environment='test', project='app')
-        validated = {'project': 'app', 'environment': 'test', 'autologin': {'user': 'admin'},
-                     'routes': [{'primary': True, 'hostname': 'wp.example.test'}]}
-        state, save = {}, lambda value: None
-        def locked(manifest, name, callback):
-            return callback(state, save)
-        with patch.object(target_resolution, 'resolve', return_value=resolved) as resolve, \
-                patch.object(hosting, 'validate_manifest', return_value=validated) as validate, \
-                patch.object(remote, 'get_remote', return_value={'provisioned': True}), \
-                patch.object(command, '_with_host_writer_lock', side_effect=locked), \
-                patch.object(command, '_issue_host_autologin', return_value={'url': 'once'}) as mint:
-            self.assertEqual(panel_access.sign_in('r', 'demo'), {'url': 'once'})
-        resolve.assert_called_once_with('r', name='demo')
-        validate.assert_called_once_with('/recorded', 'test')
-        self.assertIs(mint.call_args.args[3], state)
-        self.assertIs(mint.call_args.kwargs['save_state'], save)
-
     def test_server_stack_availability_is_the_sign_in_read(self):
         from types import SimpleNamespace
         from sandbox.hosting import magic_login
@@ -170,21 +129,12 @@ class RecordedSignInTests(unittest.TestCase):
             read.assert_called_once_with('r', name='demo', registry={'stacks': {}})
 
     def test_availability_explains_server_missing_and_undeclared_states(self):
-        from sandbox.hosting import target_resolution
-        import sandbox.core._hosting as hosting
         stack = {'source': 'this-server', 'remote': 'r', 'slug': 'demo'}
         status = panel_access.sign_in_availability(stack, {}, {})
         self.assertFalse(status['available'])
         self.assertEqual(status['code'], 'sign_in_stack_unknown')
         status = panel_access.sign_in_availability({**stack, 'source': 'other-server'}, {}, {})
         self.assertEqual(status['code'], 'sign_in_controller_required')
-        stack['source'] = 'controller'
-        with patch.object(target_resolution, 'resolve', side_effect=OSError('private path')):
-            status = panel_access.sign_in_availability(stack, {}, {})
-        self.assertEqual(status['code'], 'sign_in_manifest_unavailable')
-        self.assertNotIn('private path', status['message'])
-        resolved = SimpleNamespace(project_dir='/recorded', environment='test', project='app')
-        with patch.object(target_resolution, 'resolve', return_value=resolved), \
-                patch.object(hosting, 'validate_manifest', return_value={'project': 'app', 'environment': 'test'}):
-            status = panel_access.sign_in_availability(stack, {}, {})
-        self.assertEqual(status['code'], 'sign_in_not_declared')
+        # A controller stack reads the same record (tests/test_controller_sign_in.py covers the rest).
+        status = panel_access.sign_in_availability({**stack, 'source': 'controller'}, {}, {})
+        self.assertEqual(status['code'], 'sign_in_stack_unknown')

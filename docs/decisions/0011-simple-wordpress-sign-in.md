@@ -2,33 +2,39 @@
 id: 0011
 title: WordPress sign-in reads the stack record and its WordPress container, nothing from applies
 status: proposed
-updated: 2026-12-09
+updated: 2026-12-10
 paths:
   - sandbox/hosting/magic_login.py
   - sandbox/hosting/server_login_url.py
   - sandbox/hosting/panel_access.py
+  - sandbox/commands/hosting.py
   - sandbox/commands/ui_dash.py
   - sandbox/hosting/owner_panel_gate.py
   - sandbox/hosting/owner_panel_share.py
   - src/web/src/api.ts
   - tests/test_magic_login.py
   - tests/test_magic_login_e2e.py
+  - tests/test_controller_sign_in.py
 ---
 
 # 0011: WordPress sign-in reads the stack record and its WordPress container, nothing from applies
 
 ## Scope & Non-Goals
 
-Covers the two ways an owner signs in to a stack's WordPress on a joined server:
+Covers the ways an owner signs in to a stack's WordPress: on a joined server,
 the owner panel's "WordPress admin" button (`POST /api/hosting/sign-in` with an
 owner request) and `sb host login-url` on a joined remote (`--here` on the
-server). Both now call `sandbox.hosting.magic_login`.
+server); and for a stack a controller applied over SSH, that controller's panel
+button (`panel_access.sign_in`) and its `sb host login-url --name|--target`
+(added 2026-12-10). All of them call `sandbox.hosting.magic_login`; the
+controller runs its `docker` calls on the remote over SSH (`ssh_runner`).
 
 Not covered: share links (`sb host share create`, the panel's "Share this
-stack"), which keep the share gate and all of its evidence; the controller-side
-panel path for targets a controller applied (`panel_access.sign_in`);
-`login-url --permanent`; and Sandbox-native `rexenv-site` targets with no
-container (no stack uses one; sign-in refuses them as not running).
+stack"), which keep the share gate and all of its evidence; `login-url
+--permanent`, login-service links (`--service`, `--email`, `--list`,
+`--revoke`, `--uses`) and `--project-dir` targets, which keep the controller
+manifest path; and Sandbox-native `rexenv-site` targets with no container (no
+stack uses one; sign-in refuses them as not running).
 
 ## Hard Constraints
 
@@ -76,6 +82,16 @@ container (no stack uses one; sign-in refuses them as not running).
   server runs them as, never as container root. A re-lay that drops or changes
   the plugin does not matter; an older plugin is replaced. The marker check
   catches a `wp_die` that exits 0.
+- **Chosen: the controller path keeps its own authority.** The controller
+  panel needs no `share.agent_mint` (it never did; it is not the Tailnet-facing
+  server panel) and still refuses a stack whose `share.private` is true. Both
+  controller paths need the remote's registration to be provisioned, and the
+  SSH login user, which already runs the remote's applies, runs `docker`.
+  `login-url` keeps `--confirm` and the durable-job refusal. The old path's
+  `docker compose exec`, target writer lock, `host is not deployed` check,
+  manifest validation and `host_state["autologin"]` write are gone from it: a
+  neighbour's apply timed it out (`host_target_busy`, feedback a1cbd83d) and
+  the `php -r` boot failed on one stack every time (3b7982c9).
 - **Chosen: panel links live 120 s**; `login-url` keeps the declared
   `ttl_seconds` (or `--ttl-seconds`), because a person copies that link from a
   terminal.
@@ -142,3 +158,4 @@ container (no stack uses one; sign-in refuses them as not running).
 ## Decision Log
 
 - 2026-12-09: Proposed.
+- 2026-12-10: The controller panel and controller `login-url` for recorded stacks use magic_login over SSH (fragile-gates audit finding 11).

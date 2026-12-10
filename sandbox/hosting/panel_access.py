@@ -18,26 +18,19 @@ class SignInUnavailable(Exception):
         super().__init__(message)
 
 
-def _sign_in_manifest(remote_name: str, slug: str, **recorded):
-    import sandbox.core._hosting as hosting
-    from sandbox.hosting import login_service, target_resolution
-    try:
-        resolved = target_resolution.resolve(remote_name, name=slug, **recorded)
-        validated = hosting.validate_manifest(resolved.project_dir, resolved.environment)
-    except Exception:
-        raise SignInUnavailable('sign_in_manifest_unavailable',
-            'Rendered manifest unavailable on this controller. Reapply the recorded stack with sb host stack up.') from None
-    if (validated['project'], validated['environment']) != (resolved.project, resolved.environment):
-        raise SignInUnavailable('sign_in_target_mismatch',
-            'Rendered manifest identity changed. Restore or reapply this recorded stack before signing in.')
-    if not validated.get('autologin'):
-        raise SignInUnavailable('sign_in_not_declared',
-            'No WordPress admin sign-in declared. Add autologin user, service, container_path and request_path to this stack template, then reapply.')
-    primary = next((route for route in validated['routes'] if route.get('primary')), None)
-    if primary is None or login_service.is_private(validated.get('login_service')):
-        raise SignInUnavailable('sign_in_private_route',
-            'WordPress is behind a private gate. Panel sign-in handoff is not available yet; use the existing stack access link.')
-    return validated
+def _controller_site(remote_name: str, slug: str, registry: dict | None = None):
+    """The stack's WordPress from this controller's record and rendered manifest (decision 0011).
+
+    Like the server panel, nothing from applies: no host state, target lock,
+    manifest validation or Compose inputs. The panel keeps its old rule that a
+    stack behind a private share gate is refused.
+    """
+    from sandbox.hosting import magic_login
+    site = magic_login.resolve(remote_name, name=slug, registry=registry)
+    if site.private:
+        raise magic_login.SignInError(magic_login.PRIVATE,
+                                      "WordPress is behind a private gate; use the stack's share link")
+    return site
 
 
 def sign_in_availability(stack, stack_data, host_state, *, server_records=None) -> panel_view.SignInAvailability:
@@ -55,26 +48,24 @@ def sign_in_availability(stack, stack_data, host_state, *, server_records=None) 
     if stack['source'] != 'controller':
         return {'available': False, 'code': 'sign_in_controller_required',
                 'message': 'Sign in from the panel of the server that runs this stack.'}
+    from sandbox.hosting import magic_login
     try:
-        _sign_in_manifest(stack['remote'], stack['slug'], registry=stack_data, state=host_state)
-        return {'available': True, 'code': 'sign_in_available', 'message': 'Sign in to WordPress admin'}
-    except SignInUnavailable as exc:
-        return {'available': False, 'code': exc.code, 'message': exc.message}
+        _controller_site(stack['remote'], stack['slug'], registry=stack_data)
+    except magic_login.SignInError as exc:
+        return {'available': False, 'code': exc.code, 'message': exc.detail}
+    return {'available': True, 'code': 'sign_in_available', 'message': 'Sign in to WordPress admin'}
 
 
 def sign_in(remote_name: str, slug: str) -> dict:
-    """Mint once for a recorded stack, using the CLI's target writer boundary."""
+    """Mint once for a stack this controller applied: magic_login's execs, over SSH."""
     import sandbox.core._remote as remote
-    from sandbox.commands import hosting as command
-    validated = _sign_in_manifest(remote_name, slug)
+    from sandbox.hosting import magic_login
+    site = _controller_site(remote_name, slug)
     entry = remote.get_remote(remote_name)
     if not entry or not entry.get('provisioned'):
         raise SignInUnavailable('sign_in_remote_unavailable',
             'The recorded remote is unavailable. Restore its controller registration before signing in.')
-    return command._with_host_writer_lock(
-        validated, remote_name,
-        lambda state, save: command._issue_host_autologin(
-            validated, entry, remote_name, state, None, save_state=save))
+    return magic_login.controller_sign_in(site, entry, ttl_seconds=magic_login.PANEL_TTL_SECONDS)
 
 
 def inbox_names(remote: str) -> dict[int, str]:

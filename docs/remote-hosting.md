@@ -1568,6 +1568,18 @@ without WordPress autologin refuses with `sign_in_not_declared` (use
 `--project-dir` with `--name` or `--target` on a joined remote refuses with
 `host_target_invalid`; `--project-dir` alone still takes the controller path.
 
+A stack this controller applied (an SSH remote, not a joined one) signs in the same
+way, with the two `docker exec` calls run on the remote over SSH as its login user. It
+reads the stack record and the `autologin` block of its rendered manifest, and finds
+the WordPress container by its Compose labels. It takes no target lock and reads no
+host state, manifest validation or Compose files, so a neighbour's apply, an
+interrupted apply or a re-lay does not block it. `--confirm`, the durable-job refusal
+and the refusal codes above are the same. A target that is not a recorded stack,
+declares no WordPress autologin, or passes `--project-dir`, `--permanent` or a
+login-service option (`--service`, `--email`, `--list`, `--revoke`, `--uses`) keeps the
+controller manifest path. The controller panel's "WordPress admin" button uses this
+path too, with 120-second links, and still refuses a stack behind a private share gate.
+
 For development access that must work repeatedly without expiring, add
 `--permanent` explicitly:
 

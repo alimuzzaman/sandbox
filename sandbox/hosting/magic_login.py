@@ -273,6 +273,31 @@ def issue(site: Site, token_hash: str, *, ttl_seconds: int, env: dict, run=None)
     return {"login_base": site.login_base, "expires_at": expires_at, "one_time": True, "user": site.user}
 
 
+def ssh_runner(entry: dict):
+    """``subprocess.run`` for :func:`issue`, run on ``entry`` over SSH.
+
+    A stack a controller applied runs on a remote this controller reaches over
+    SSH; the same reads and execs run there as that remote's login user, the
+    one its applies use for docker.
+    """
+    import shlex
+    import sandbox.core._remote as remote
+
+    def run(argv, *, input=None, env=None, capture_output=True, text=False, timeout=None, check=False):
+        return remote.ssh_process(entry, shlex.join(argv), input_data=input,
+                                  timeout=timeout or EXEC_TIMEOUT_SECONDS)
+    return run
+
+
+def controller_sign_in(site: Site, entry: dict, *, ttl_seconds: int | None = None, run=None) -> dict:
+    """Mint for a stack this controller applied; the token stays in this process."""
+    token = secrets.token_urlsafe(32)
+    result = issue(site, hashlib.sha256(token.encode()).hexdigest(),
+                   ttl_seconds=site.ttl_seconds if ttl_seconds is None else ttl_seconds,
+                   env={}, run=run or ssh_runner(entry))
+    return {"url": f"{result.pop('login_base')}#{token}", **result}
+
+
 def owner_env(owner=None) -> dict:
     """The installed owner's process environment, as every server-side docker call uses."""
     from sandbox.application.server_cli import owner_environment, read_current_server_owner

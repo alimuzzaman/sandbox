@@ -169,11 +169,16 @@ def panel_refusal(site: Site) -> SignInError | None:
     return private_refusal(site)
 
 
-def _containers(site: Site, env: dict, run) -> list[str]:
+def running_containers(compose_project: str, service: str, *, env: dict, run=subprocess.run) -> list[str]:
+    """Full ids of one Compose service's running, non one-off containers, found by labels.
+
+    Needs no compose file, env file or apply record, so a re-lay or migrate
+    cannot break it. A failed or unreadable ``docker ps`` refuses.
+    """
     try:
         result = run(["docker", "ps", "--no-trunc", "--format", "{{.ID}}",
-                      "--filter", f"label=com.docker.compose.project={site.compose_project}",
-                      "--filter", f"label=com.docker.compose.service={site.service}",
+                      "--filter", f"label=com.docker.compose.project={compose_project}",
+                      "--filter", f"label=com.docker.compose.service={service}",
                       "--filter", "label=com.docker.compose.oneoff=False"],
                      env=env, capture_output=True, text=True, timeout=20, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -182,12 +187,17 @@ def _containers(site: Site, env: dict, run) -> list[str]:
     if result.returncode or any(not _CONTAINER.fullmatch(ident) for ident in ids):
         raise SignInError(DOCKER_UNAVAILABLE, "docker could not list containers (exit "
                           f"{result.returncode}): {_tail(result.stderr)}")
+    return sorted(ids)
+
+
+def _containers(site: Site, env: dict, run) -> list[str]:
+    ids = running_containers(site.compose_project, site.service, env=env, run=run)
     if not ids:
         raise SignInError(NOT_RUNNING, f"the {site.service} container of stack {site.slug} is not "
                           "running; start or reapply the stack, then sign in again")
     if len(ids) > _MAX_CONTAINERS:
         raise SignInError(WORDPRESS_FAILED, f"stack {site.slug} runs {len(ids)} {site.service} containers")
-    return sorted(ids)
+    return ids
 
 
 def _tail(text: str | None) -> str:

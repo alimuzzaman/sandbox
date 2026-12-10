@@ -34,6 +34,9 @@ class _Docker:
         }
         # Running containers `docker ps` sees beyond the bound ones: [full id, project, oneoff].
         self.others = []
+        self.ps_fails = False
+        # `docker inspect` of a full id that is no longer in `containers`: "true"/"false", else gone.
+        self.states = {}
         self.reply = {"ok": True, "config_digest": access["gate_config_digest"],
                       "panel_access_digest": digest(declaration),
                       "panel_target_digest": access["target_digest"],
@@ -44,12 +47,21 @@ class _Docker:
 
     def run(self, argv, **_):
         if argv[:2] == ["docker", "ps"]:
-            rows = [(row[0], row[2], row[6]) for row in self.containers.values() if row[1] is True]
-            rows += [tuple(row) for row in self.others]
-            wanted = [item.split("=", 1)[1] for item in argv if item.startswith("label=")]
-            ids = [ident for ident, project, oneoff in rows
-                   if wanted == ["com.docker.compose.project=" + project, "com.docker.compose.oneoff=" + str(oneoff)]]
+            if self.ps_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "Cannot connect to the Docker daemon\n")
+            rows = [(row[0], row[2], row[6], row[3]) for row in self.containers.values() if row[1] is True]
+            rows += [(*row, None) for row in self.others]
+            wanted = dict(item.split("=", 1)[1].split("=", 1) for item in argv if item.startswith("label="))
+            ids = [ident for ident, project, oneoff, service in rows
+                   if wanted.get("com.docker.compose.project") == project
+                   and wanted.get("com.docker.compose.oneoff") == str(oneoff)
+                   and wanted.get("com.docker.compose.service", service) == service]
             return subprocess.CompletedProcess(argv, 0, "".join(i + "\n" for i in ids), "")
+        if argv[:4] == ["docker", "inspect", "--format", "{{.State.Running}}"]:
+            state = self.states.get(argv[4])
+            if state is None:
+                return subprocess.CompletedProcess(argv, 1, "", f"Error: No such object: {argv[4]}\n")
+            return subprocess.CompletedProcess(argv, 0, state + "\n", "")
         if argv[:2] == ["docker", "inspect"]:
             self.inspects += 1
             ids = argv[4:]
@@ -136,6 +148,21 @@ class GateRecheckTests(unittest.TestCase):
 
     def bind(self):
         return gate.bind(self.request)
+
+    def with_manifest(self, *, autologin=True):
+        """The stack's rendered manifest, which locate() reads for the WordPress service."""
+        import yaml
+        stacks = gate.Path(self.owner.sandbox_home) / "stacks"
+        (stacks / SLUG).mkdir(parents=True, exist_ok=True)
+        environment = {"compose": {"service": "web"}}
+        if autologin:
+            environment["autologin"] = {"service": "wordpress", "user": "admin",
+                                        "container_path": "/var/www/html/wp-content/mu-plugins/x.php"}
+        (stacks / SLUG / "sandbox.hosting.yml").write_text(
+            yaml.safe_dump({"project": PROJECT, "environments": {ENV: environment}}), encoding="utf-8")
+        scope = patch("sandbox.hosting.stack_registry.stacks_dir", return_value=stacks)
+        scope.start()
+        self.addCleanup(scope.stop)
 
     def test_bind_takes_one_full_snapshot_and_rechecks_are_one_inspect(self):
         grant = self.bind()
@@ -252,8 +279,9 @@ class GateRecheckTests(unittest.TestCase):
 
 
 class _Store:
-    def __init__(self):
+    def __init__(self, home="/nonexistent-owner-home"):
         self.saved = []
+        self.home = home
 
     def save(self, row):
         self.saved.append(json.loads(json.dumps(row)))
@@ -300,10 +328,10 @@ class SettleTests(GateRecheckTests):
 
     def test_a_failed_exec_settles_after_the_drain(self):
         grant, row, store = self.run_failed_mint(exited=True)
-        gate.observe_original(grant, row, store)
+        gate.observe_original(row, store)
         self.assertEqual(row["operation"]["state"], "unknown")  # still inside the drain
         self.clock[0] += gate.EFFECT_DRAIN_SECONDS
-        gate.observe_original(grant, row, store)
+        gate.observe_original(row, store)
         self.assertEqual(row["operation"]["state"], "settled")
         self.assertEqual(row["phase"], "cleanup_pending")
         self.assertNotIn(row["operation"]["id"], gate._LIVE)
@@ -315,13 +343,13 @@ class SettleTests(GateRecheckTests):
                 patch.object(gate._process, "capture_process_identity",
                              return_value=gate._process.ProcessIdentity(BOOT, 4242, "111", "")):
             self.clock[0] += 3600
-            gate.observe_original(grant, row, store)
+            gate.observe_original(row, store)
         self.assertEqual(row["operation"]["state"], "unknown")  # same process may still write
         with patch.object(gate._process, "process_absence_proven", return_value=True):
-            gate.observe_original(grant, row, store)
+            gate.observe_original(row, store)
             self.assertEqual(row["operation"]["state"], "unknown")
             self.clock[0] += gate.EFFECT_DRAIN_SECONDS
-            gate.observe_original(grant, row, store)
+            gate.observe_original(row, store)
         self.assertEqual(row["operation"]["state"], "settled")
 
     def test_a_reused_pid_or_new_boot_proves_the_original_gone(self):
@@ -333,9 +361,9 @@ class SettleTests(GateRecheckTests):
                 with patch.object(gate._process, "process_absence_proven", return_value=False), \
                         patch.object(gate, "_proc_start", return_value=observed.start_identity), \
                         patch.object(gate._process, "capture_process_identity", return_value=observed):
-                    gate.observe_original(grant, row, store)
+                    gate.observe_original(row, store)
                     self.clock[0] += gate.EFFECT_DRAIN_SECONDS
-                    gate.observe_original(grant, row, store)
+                    gate.observe_original(row, store)
                 self.assertEqual(row["operation"]["state"], "settled")
 
     def test_a_ps_only_start_mismatch_never_proves_the_original_gone(self):
@@ -348,18 +376,20 @@ class SettleTests(GateRecheckTests):
                 patch.object(gate._process, "capture_process_identity",
                              return_value=gate._process.ProcessIdentity(BOOT, 4242, "Tue 9 UTC", "")):
             for _ in range(2):
-                gate.observe_original(grant, row, store)
+                gate.observe_original(row, store)
                 self.clock[0] += gate.EFFECT_DRAIN_SECONDS
         self.assertEqual(row["operation"]["state"], "unknown")
 
     def test_a_settled_failure_cleans_up_by_retained_id(self):
         grant, row, store = self.run_failed_mint(exited=True)
         self.clock[0] += gate.EFFECT_DRAIN_SECONDS
-        gate.observe_original(grant, row, store)
+        gate.observe_original(row, store)
         self.assertEqual(row["operation"]["state"], "settled")
+        self.with_manifest()
         link = "l-" + "1" * 12
-        row.update(bindings=[share._binding(grant)], expires_at=2, stack="example",
-                   grants=[{"id": link, "status": "minting", "expires_at": 2, "target": "t",
+        later = int(self.clock[0]) + 600
+        row.update(bindings=[share._binding(grant)], expires_at=later, stack="example",
+                   grants=[{"id": link, "status": "minting", "expires_at": later, "target": "t",
                             "wordpress": True}])
         effects = []
         def popen(argv, **_):
@@ -372,7 +402,7 @@ class SettleTests(GateRecheckTests):
             return child
         with patch.object(gate.subprocess, "Popen", side_effect=popen), \
                 patch.object(share, "_audit"):
-            result = share._cleanup(store, self.request, row, [grant])
+            result = share._cleanup(store, self.request, row)
         self.assertTrue(result["ok"])
         self.assertEqual(row["phase"], "revoked")
         self.assertEqual(row["grants"][0]["status"], "revoked")
@@ -385,14 +415,14 @@ class SettleTests(GateRecheckTests):
                "operation": {"id": "o-x", "verb": "mint", "pid": 4242, "state": "unknown"}}
         self.clock[0] += 3600
         with patch.object(gate._process, "process_absence_proven", return_value=False):
-            gate.observe_original(grant, row, _Store())
+            gate.observe_original(row, _Store())
             self.clock[0] += gate.EFFECT_DRAIN_SECONDS
-            gate.observe_original(grant, row, _Store())
+            gate.observe_original(row, _Store())
         self.assertEqual(row["operation"]["state"], "unknown")
         with patch.object(gate._process, "process_absence_proven", return_value=True):
-            gate.observe_original(grant, row, _Store())
+            gate.observe_original(row, _Store())
             self.clock[0] += gate.EFFECT_DRAIN_SECONDS
-            gate.observe_original(grant, row, _Store())
+            gate.observe_original(row, _Store())
         self.assertEqual(row["operation"]["state"], "settled")
 
 
@@ -466,12 +496,9 @@ class WordpressAdminSettlementTests(SettleTests):
         kind wordpress-admin it left behind still have to settle.
         """
         from sandbox.hosting import owner_share_store
-        parent = gate.bind(self.request)
         with owner_share_store.Store(self.owner.sandbox_home) as store:
-            for row in store.rows(self.request.remote, self.request.stack):
-                if (row["phase"] in ("prepared", "minting", "revoking", "cleanup_pending")
-                        and not share._settle_pending_non_grant(store, self.request, parent, row)):
-                    raise gate._refuse("owner_share_effect_unknown")
+            if share._settle_journal(store, self.request, store.rows(self.request.remote, self.request.stack), {}):
+                raise gate._refuse("owner_share_effect_unknown")
         return {"ok": True}
 
     def test_a_legacy_wordpress_admin_row_settles_same_binding_pending_row_and_releases_lease(self):
@@ -511,12 +538,28 @@ class WordpressAdminSettlementTests(SettleTests):
             ids = {item["id"] for item in store.rows(self.request.remote, self.request.stack)}
         self.assertNotIn(row_id, ids)
 
-    def test_a_legacy_wordpress_admin_row_still_refuses_live_undrained_unexpired_or_grant_rows(self):
+    def test_a_legacy_wordpress_admin_row_settles_unexpired_after_stack_reapply(self):
+        # Settling proves only that its docker CLI is gone; prune still waits for expiry.
+        parent = gate.bind(self.request)
+        row_id = "a-" + "e" * 32
+        row = self._admin_row(row_id, parent, expires_at=int(self.clock[0]) + 600,
+                              exited_at=self.clock[0] - gate.EFFECT_DRAIN_SECONDS)
+        store_cls, lease = self._seed_store_and_lease(row)
+        self.docker.containers[WP_ID[:12]][0] = WP_ID[:12] + "e" * 52
+        self.summary["last_apply"] = {"status": "succeeded", "at": 2}
+        with patch.object(gate, "time", SimpleNamespace(time=lambda: self.clock[0])), \
+                patch.object(share.time, "time", side_effect=lambda: self.clock[0]):
+            self.assertTrue(self._sign_in()["ok"])
+        self.assertFalse(lease.exists())
+        with store_cls(self.owner.sandbox_home) as store:
+            rows = {item["id"]: item for item in store.rows(self.request.remote, self.request.stack)}
+        self.assertEqual(rows[row_id]["phase"], "admin-unreported")
+
+    def test_a_legacy_wordpress_admin_row_still_refuses_live_undrained_or_grant_rows(self):
         parent = gate.bind(self.request)
         cases = (
             ("live_process", lambda r: None, False, False),
             ("undrained", lambda r: r["operation"].update({"exited_at": self.clock[0] - 5}), True, False),
-            ("reapplied_unexpired", lambda r: r["operation"].update({"exited_at": self.clock[0] - gate.EFFECT_DRAIN_SECONDS}), True, True),
             ("has_grants", lambda r: r.update({"grants": [{"id": "l-" + "c" * 12, "status": "minting", "expires_at": int(self.clock[0]) + 60, "target": "t"}]}), True, False),
         )
         for name, mutate, absent, reapply in cases:

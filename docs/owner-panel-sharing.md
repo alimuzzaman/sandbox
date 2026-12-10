@@ -83,10 +83,27 @@ required integration inputs; this slice does not edit hosting.py.
 
 ## Writer, operation and response custody
 
-The owner path uses target_lease's actual cross-controller lease file protocol and
+Create uses target_lease's actual cross-controller lease file protocol and
 RecoveryRepository target effect locks for all native keys. Direct targets are
 locked in stable order. Currentness is checked under those locks, right before
-each effect. Apply/recovery ownership refuses sharing.
+each effect. Apply/recovery ownership refuses create.
+
+List and revoke bind nothing from the apply (`owner_panel_gate.locate`). They read
+the stack's project and environment from the journal row (or, for a new listing,
+from the stack record), find the running `sandbox-login` and WordPress containers by
+their Compose labels and `docker exec` into them by full id. They read no summary,
+lifetime record, recovery fence, share window, `agent_mint` or gate loader, and take
+no lease, so a migrate, restart, re-lay or running apply cannot block them. The gate
+keeps links and sessions on a tmpfs, which a stop, restart or replacement erases. So
+when `docker inspect` of the exact container a link was minted into says it is gone
+or not running, the link is recorded revoked (audit code `gate_replaced`) with no gate
+exec; not finding a gate by label is not enough on its own. Otherwise revoke runs on
+the running gate, where an unknown id counts as absent. A pending row does not hide
+the gate's links: list returns them with `partial_reasons: ["cleanup_pending"]`, and
+a session revoke does not wait for it. A WordPress key is removed from
+the running WordPress container; a key past its link's expiry needs no removal. A
+key whose WordPress container is not running keeps the row pending until it runs or
+the link expires. A failed `docker ps` refuses and records nothing.
 
 `owner_share_store` owns a private SQLite journal with a 256-operation bound,
 one reserved listing or session-revocation slot and fsynced commits. Opening the journal prunes confirmed
@@ -108,7 +125,9 @@ after the cleanup revoke. After a panel restart there is no handle: the pid and 
 recorded at spawn prove the CLI gone (absent pid or new boot), or a reused pid when both
 start times came from `/proc` (a `ps` time depends on locale and zone and proves
 nothing), then the same drain applies. A process that may still run stays
-fenced. A settled row resumes its retained lease and runs the idempotent cleanup.
+fenced. Settling releases the lease the row retained, whatever the stack runs now:
+the original CLI is gone and drained, so nothing of it can still land. The row then
+runs the idempotent cleanup above.
 Retrying create never skips unresolved original attempts.
 Recovered listings are discarded only after original-handle settlement and physical
 lease release. Completed management observations are also pruned after a crash
@@ -118,8 +137,8 @@ slot. Unreported WordPress admin registrations remain retained until expiry.
 The create response carries the parent bearer URL once, no-store. Companions are
 minted first, receive the earliest shared expiry and are attached only in the parent
 gate's private page record. Their pages contain no nested companions. Revoke uses
-the original ids and exact bindings, including after gate state loss; it never
-cleans a same-name replacement. Link/session listing uses the existing response
+the original ids and the row's own project and environment, including after gate
+state loss; a replacement gate never holds the original link. Link/session listing uses the existing response
 allow-list. Named-person attribution and URLs never enter audit records.
 
 The WordPress admin click does not use the share gate (decision 0011). After
@@ -178,8 +197,8 @@ Reloaded unknown attempts stay pending until protocol expiry. Expiry ends access
 but does not prove process cessation or physical artifact removal. Recovery
 before expiry needs a separate durable original-operation contract.
 Settling a timed-out session-list preflight does not prove that parent. A resumed
-revocation with no recorded `original_parent_link` repeats the bounded list and
-checks the exact owner-panel parent binding before issuing revoke. Completed
+revocation lists the running gate again and revokes only a session whose parent
+link is a recorded owner-panel link. Completed
 preflights that refuse authorization are eligible for management-slot pruning
 only after their physical lease is released.
 

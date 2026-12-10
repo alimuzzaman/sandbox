@@ -2,6 +2,13 @@
 
 The controller path remains separate. No failure here falls back to a remote,
 SSH, an invented original job or the paused URL/network sharing authority.
+
+Only create binds the full applied snapshot (owner_panel_gate.bind) and holds
+the target apply lease. List and revoke find the stack's running gate by its
+Compose labels (owner_panel_gate.locate) and read no apply evidence, so a
+migrate, restart or re-lay cannot block them. The gate keeps links and
+sessions on a tmpfs: a link whose gate is not running, or is another container
+than the one it was minted into, is already gone, and is recorded as revoked.
 """
 from __future__ import annotations
 
@@ -16,7 +23,7 @@ from sandbox.hosting import panel_records
 from sandbox.hosting import share
 from sandbox.hosting import owner_panel_gate as gate
 from sandbox.hosting.owner_share_record import digest
-from sandbox.hosting.owner_share_store import Store, apply_lease
+from sandbox.hosting.owner_share_store import Store, apply_lease, release_retained
 from sandbox.hosting.share import ShareRefusal, stack_page
 
 
@@ -90,48 +97,120 @@ def _pending(row):
     return {"ok": False, "code": "share_cleanup_pending", **_public(row)}
 
 
-def _resolve_original(request, row):
-    members = [gate.bind(request, original["stack"]) for original in row["bindings"]]
-    for member, original in zip(members, row["bindings"]):
-        _same_original(member, original)
-    return members
+_PENDING = ("prepared", "minting", "revoking", "cleanup_pending")
 
 
-def _cleanup(store, request, row, grants):
+def _settled(store, row) -> bool:
+    """True once nothing of the row's last operation can still run.
+
+    Then the target leases it retained after an unknown effect are released, so
+    an apply is never held by a finished panel request.
+    """
+    gate.observe_original(row, store)
     if (row.get("operation") or {}).get("state") in ("accepted", "unknown"):
-        # No pid-based reconstruction, kill or re-launch after loss/timeout.
-        # The retained original may still be writing inside the Docker daemon.
-        return _pending(row)
-    row["phase"] = "revoking"
+        return False
+    release_retained(store.home, row)
+    return True
+
+
+def _finish_non_grant(store, row):
+    """Close a settled list, session-revoke or WordPress admin row."""
+    row["phase"] = "admin-unreported" if row.get("kind") == "wordpress-admin" else "observed"
     store.save(row)
+    if row["phase"] == "observed":
+        store.finish_observation(row)
+
+
+def _locate(request, binding, cache):
+    snapshot = binding.get("snapshot") or {}
+    project, environment = snapshot.get("project"), snapshot.get("environment")
+    if not project or not environment or not binding.get("stack"):
+        raise gate._refuse("owner_share_original_unavailable")
+    key = (binding["stack"], project, environment)
+    if key not in cache:
+        cache[key] = gate.locate(request, binding["stack"], project=project, environment=environment)
+    return cache[key]
+
+
+def _reconcile(store, request, row, *, effects, cache=None):
+    """Bring a settled grant row up to date with the containers the stack runs now.
+
+    A link minted into a gate container Docker reports gone or stopped lost its
+    tmpfs state: its gate part is done. With
+    ``effects`` (revoke, create's cleanup) a link on its own gate is revoked
+    there (an unknown id is absence) and its WordPress key is removed from the
+    stack's current WordPress container. A key past its link's expiry
+    authorizes nothing, so it needs no removal. Without ``effects`` (list) only
+    those two facts are recorded.
+    """
+    cache = {} if cache is None else cache
     counts = {"revoked_links": 0, "revoked_sessions": 0, "revoked_keys": 0}
-    for member, original, item in zip(grants, row["bindings"], row["grants"]):
-        _same_original(member, original)
+    for binding, item in zip(row["bindings"], row["grants"]):
+        if item["status"] == "revoked":
+            continue
         if item["status"] == "planned":
+            # Never reached a gate or WordPress: its effects start at "unknown".
             item["status"] = "revoked"
             store.save(row)
             continue
-        if item["status"] == "revoked":
-            continue
-        # Every child id was retained before the first effect, independent of
-        # the parent gate's state. Cleanup never follows a same-name replacement.
+        current = _locate(request, binding, cache)
         if not item.get("gate_revoked"):
-            reply = gate._execute(member, "revoke", row, store, grant_id=item["id"])
-            item["gate_revoked"] = True
-            counts["revoked_links"] += reply.get("revoked_links", 0)
-            counts["revoked_sessions"] += reply.get("revoked_sessions", 0)
+            if gate.original_gate_stopped(current, binding.get("gate_id")):
+                item["gate_revoked"] = item["gate_replaced"] = True
+                store.save(row)
+            elif effects:
+                reply = gate._execute(current, "revoke", row, store, grant_id=item["id"])
+                item["gate_revoked"] = True
+                counts["revoked_links"] += reply.get("revoked_links", 0)
+                counts["revoked_sessions"] += reply.get("revoked_sessions", 0)
+                store.save(row)
+        if item.get("gate_revoked") and item.get("wordpress") and not item.get("wordpress_revoked"):
+            if type(item.get("expires_at")) is int and item["expires_at"] <= time.time():
+                item["wordpress_revoked"] = True
+                store.save(row)
+            elif effects and current.wordpress_id:
+                gate._execute(current, "wp_remove", row, store, grant_id=item["id"])
+                item["wordpress_revoked"] = True
+                counts["revoked_keys"] += 1
+                store.save(row)
+        if item.get("gate_revoked") and (not item.get("wordpress") or item.get("wordpress_revoked")):
+            item["status"] = "revoked"
             store.save(row)
-        if item.get("wordpress") and not item.get("wordpress_revoked"):
-            gate._execute(member, "wp_remove", row, store, grant_id=item["id"])
-            item["wordpress_revoked"] = True
-            counts["revoked_keys"] += 1
-            store.save(row)
-        item["status"] = "revoked"
+            _audit(store, request, "revoke", outcome="ok", link_id=item["id"], expires_at=item["expires_at"],
+                   code="gate_replaced" if item.get("gate_replaced") else None)
+    if all(item["status"] == "revoked" for item in row["grants"]):
+        row["phase"] = "revoked"
         store.save(row)
-        _audit(store, request, "revoke", outcome="ok", link_id=item["id"], expires_at=item["expires_at"])
-    row["phase"] = "revoked"
-    store.save(row)
+    return counts
+
+
+def _cleanup(store, request, row, cache=None):
+    if not _settled(store, row):
+        # No pid-based reconstruction, kill or re-launch after loss/timeout.
+        # The retained original may still be writing inside the Docker daemon.
+        return _pending(row)
+    if row["phase"] != "revoked":
+        row["phase"] = "revoking"
+        store.save(row)
+    counts = _reconcile(store, request, row, effects=True, cache=cache)
+    if row["phase"] != "revoked":
+        # A WordPress key still waits for a running WordPress container or its expiry.
+        return _pending(row)
     return {"ok": True, **_public(row), **counts}
+
+
+def _settle_journal(store, request, rows, cache):
+    """Settle every row that can be settled now; return the rows still pending."""
+    for row in rows:
+        if row["phase"] not in (*_PENDING, "active"):
+            continue
+        if not _settled(store, row):
+            continue
+        if row.get("grants"):
+            _reconcile(store, request, row, effects=False, cache=cache)
+        elif row["phase"] in _PENDING and row.get("kind") in ("observation", "session-revoke", "wordpress-admin"):
+            _finish_non_grant(store, row)
+    return [row for row in rows if row["phase"] in _PENDING]
 
 
 def _saved_email(grant):
@@ -152,65 +231,14 @@ def _saved_email(grant):
     return next(iter(addresses), None)
 
 
-def _settle_pending_non_grant(store, request, parent, row) -> bool:
-    """Settle a pending non-grant observation or wordpress-admin row when safe."""
-    if (row.get("phase") not in ("prepared", "minting", "revoking", "cleanup_pending")
-            or row.get("grants")
-            or row.get("kind") not in ("wordpress-admin", "observation")):
-        return False
-    bindings = row.get("bindings")
-    if not isinstance(bindings, list) or len(bindings) != 1 or not isinstance(bindings[0], dict):
-        return False
-    if _binding(parent) == bindings[0]:
-        gate.observe_original(parent, row, store)
-        if (row.get("operation") or {}).get("state") != "settled":
-            return False
-        with _held([parent], row):
-            row["phase"] = ("observed" if row["kind"] == "observation"
-                            else "admin-unreported")
-            store.save(row)
-        if row["kind"] == "observation":
-            store.finish_observation(row)
-        elif type(row.get("expires_at")) is int and row["expires_at"] <= time.time():
-            prune = getattr(store, "prune", None)
-            if callable(prune):
-                prune()
-        return True
-    if (row.get("kind") != "wordpress-admin"
-            or type(row.get("expires_at")) is not int
-            or row["expires_at"] > time.time()):
-        return False
-    orig_snapshot = bindings[0].get("snapshot") or {}
-    if (orig_snapshot.get("project") != parent.snapshot["project"]
-            or orig_snapshot.get("environment") != parent.snapshot["environment"]):
-        return False
-    if not gate.observe_ceased_operation(row, store):
-        return False
-    with _held([parent], row):
-        row["phase"] = "admin-unreported"
-        store.save(row)
-    prune = getattr(store, "prune", None)
-    if callable(prune):
-        prune()
-    return True
-
-
 def _create(store, request, parent, rows):
-    for previous in rows:
-        if previous["phase"] in ("prepared", "minting", "cleanup_pending", "revoking"):
-            if not previous.get("grants"):
-                if _settle_pending_non_grant(store, request, parent, previous):
-                    continue
-                return {"ok": False, "code": "share_cleanup_pending", "phase": "cleanup_pending",
-                        "attempt_id": previous["id"], "still_live": []}
-            originals = _resolve_original(request, previous)
-            gate.observe_original(originals[0], previous, store)
-            if (previous.get("operation") or {}).get("state") in ("accepted", "unknown"):
-                return _pending(previous)
-            with _held(originals, previous):
-                result = _cleanup(store, request, previous, originals)
-            if not result["ok"]:
-                return result
+    cache = {}
+    for previous in _settle_journal(store, request, rows, cache):
+        if not previous.get("grants"):
+            return _pending(previous)
+        result = _cleanup(store, request, previous, cache)
+        if not result["ok"]:
+            return result
     from sandbox.hosting.share.fanout import CoverageRefusal
     members, gaps = [parent], []
     for slug in parent.summary["owner_share"]["uses"]:
@@ -310,103 +338,69 @@ def _create(store, request, parent, rows):
 def execute(request: gate.PanelRequest):
     if type(request) is not gate.PanelRequest or request._seal is not gate._SEAL:
         raise gate._refuse("panel_request_refused")
-    parent = gate.bind(request)
-    with Store(parent.owner.sandbox_home) as store:
+    parent = gate.bind(request) if request.action == "create" else None
+    owner = parent.owner if parent else gate.current_owner()
+    with Store(owner.sandbox_home) as store:
         rows = store.rows(request.remote, request.stack)
         _audit(store, request, request.action, outcome="admitted")
         try:
             if request.action == "create":
                 return _create(store, request, parent, rows)
+            cache = {}
             if request.action == "list":
-                pending = [row for row in rows if row["phase"] in ("prepared", "minting", "revoking", "cleanup_pending")]
-                for original in pending:
-                    if (not original.get("grants")
-                            and original.get("kind") in ("wordpress-admin", "observation")
-                            and _settle_pending_non_grant(store, request, parent, original)):
-                        continue
-                    originals = _resolve_original(request, original)
-                    gate.observe_original(originals[0], original, store)
-                    if (not original.get("grants") and original.get("kind") in ("wordpress-admin", "observation")
-                            and original.get("operation", {}).get("state") == "settled"):
-                        with _held(originals, original):
-                            original["phase"] = ("observed" if original["kind"] == "observation"
-                                                 else "admin-unreported")
-                            store.save(original)
-                        if original["kind"] == "observation":
-                            store.finish_observation(original)
-                rows = store.rows(request.remote, request.stack)
-                if any(row["phase"] in ("prepared", "minting", "revoking", "cleanup_pending") for row in rows):
-                    return {"ok": False, "links": [], "sessions": [],
-                        "attempts": [_public(row) for row in rows if row.get("grants")],
-                        "partial_reasons": ["cleanup_pending"]}
-                observation = {"id": "a-" + uuid.uuid4().hex, "remote": request.remote,
-                    "stack": request.stack, "phase": "observed", "grants": [],
-                    "kind": "observation", "bindings": [_binding(parent)]}
-                with _held([parent], observation):
-                    result = gate._execute(parent, "list", observation, store)
-                store.finish_observation(observation)
-                return {"ok": not any(row["phase"] in ("prepared", "minting", "revoking", "cleanup_pending") for row in rows),
-                    "links": result.get("links", []), "sessions": result.get("sessions", []),
-                    "attempts": [_public(row) for row in rows if row.get("grants")]}
+                pending = _settle_journal(store, request, rows, cache)
+                current = gate.locate(request)
+                result = {}
+                if current.gate_id:
+                    observation = {"id": "a-" + uuid.uuid4().hex, "remote": request.remote,
+                        "stack": request.stack, "phase": "observed", "grants": [],
+                        "kind": "observation", "bindings": [current.binding()]}
+                    result = gate._execute(current, "list", observation, store)
+                    store.finish_observation(observation)
+                # No running gate holds no links or sessions: its tmpfs is gone.
+                return {"ok": not pending, "links": result.get("links", []),
+                    "sessions": result.get("sessions", []),
+                    "attempts": [_public(row) for row in rows if row.get("grants")],
+                    **({"partial_reasons": ["cleanup_pending"]} if pending else {})}
             if request.link_id.startswith("s-"):
-                return _revoke_session(store, request, parent, rows)
+                return _revoke_session(store, request, rows, cache)
             originals = [row for row in rows if row.get("grants") and row["grants"][0]["id"] == request.link_id]
             if len(originals) != 1:
                 raise gate._refuse("owner_share_original_unavailable")
-            row = originals[0]
-            members = _resolve_original(request, row)
-            gate.observe_original(members[0], row, store)
-            if (row.get("operation") or {}).get("state") in ("accepted", "unknown"):
-                return _pending(row)
-            with _held(members, row):
-                return _cleanup(store, request, row, members)
+            return _cleanup(store, request, originals[0], cache)
         except ShareRefusal:
             _audit(store, request, request.action, outcome="refused")
-            pending = [row for row in store.rows(request.remote, request.stack)
-                       if row["phase"] in ("prepared", "minting", "revoking", "cleanup_pending")]
+            pending = [row for row in store.rows(request.remote, request.stack) if row["phase"] in _PENDING]
             if pending:
                 return _pending(pending[-1])
             raise
 
 
-def _revoke_session(store, request, parent, rows):
-    pending = [row for row in rows if row["phase"] in ("prepared", "minting", "revoking", "cleanup_pending")]
-    same = [row for row in pending if row.get("kind") == "session-revoke"
-            and row.get("session_id") == request.link_id]
-    if pending and (len(same) != 1 or len(pending) != 1):
-        return _pending(pending[0])
-    if same:
-        row = same[0]
-        _same_original(parent, row["bindings"][0])
-        gate.observe_original(parent, row, store)
-        if row["operation"]["state"] in ("accepted", "unknown"):
-            return _pending(row)
-    else:
-        row = {"id": "a-" + uuid.uuid4().hex, "remote": request.remote, "stack": request.stack,
-            "phase": "observed", "grants": [], "kind": "session-revoke",
-            "session_id": request.link_id, "bindings": [_binding(parent)]}
-    with _held([parent], row):
-        if not row.get("original_parent_link"):
-            # A settled preliminary list proves observation completed, not
-            # that this session belongs to an owner-panel parent grant.
-            listing = gate._execute(parent, "list", row, store)
-            row["phase"] = "observed"
-            store.save(row)
-            matches = [item for item in listing.get("sessions", []) if item.get("id") == request.link_id]
-            if len(matches) != 1:
-                raise gate._refuse("owner_share_original_unavailable")
-            link = matches[0]["link"]
-            owners = [original for original in rows if original.get("grants")
-                      and original["grants"][0]["id"] == link]
-            if len(owners) != 1:
-                raise gate._refuse("owner_share_original_unavailable")
-            _same_original(parent, owners[0]["bindings"][0])
-            row["original_parent_link"] = link
-            store.save(row)
-        reply = gate._execute(parent, "revoke", row, store, grant_id=request.link_id)
-        row["phase"] = "observed"
-        store.save(row)
-        _audit(store, request, "revoke", outcome="ok", link_id=request.link_id)
+def _revoke_session(store, request, rows, cache):
+    # A pending link row does not block a session revoke: no lease is shared.
+    _settle_journal(store, request, rows, cache)
+    current = gate.locate(request)
+    if current.gate_id is None:
+        # No running gate holds any session: its tmpfs is gone.
+        return {"ok": True, "revoked_links": 0, "revoked_sessions": 0, "revoked_keys": 0}
+    row = {"id": "a-" + uuid.uuid4().hex, "remote": request.remote, "stack": request.stack,
+        "phase": "observed", "grants": [], "kind": "session-revoke",
+        "session_id": request.link_id, "bindings": [current.binding()]}
+    # A settled preliminary list proves observation completed, not that this
+    # session belongs to an owner-panel parent grant.
+    listing = gate._execute(current, "list", row, store)
+    matches = [item for item in listing.get("sessions", []) if item.get("id") == request.link_id]
+    if len(matches) != 1:
+        raise gate._refuse("owner_share_original_unavailable")
+    link = matches[0]["link"]
+    if len([original for original in rows if original.get("grants")
+            and original["grants"][0]["id"] == link]) != 1:
+        raise gate._refuse("owner_share_original_unavailable")
+    row["original_parent_link"] = link
+    store.save(row)
+    reply = gate._execute(current, "revoke", row, store, grant_id=request.link_id)
+    store.save(row)
+    _audit(store, request, "revoke", outcome="ok", link_id=request.link_id)
     store.finish_observation(row)
     return {"ok": True, "revoked_links": reply.get("revoked_links", 0),
             "revoked_sessions": reply.get("revoked_sessions", 0), "revoked_keys": 0}

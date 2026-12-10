@@ -90,9 +90,9 @@ class JoinedShareTests(unittest.TestCase):
             raise subprocess.TimeoutExpired(command, timeout)
         return self._server(command)
 
-    def _site_here(self, validated, home, verb, name, *extra, input_data=None):
+    def _site_here(self, validated, owner, verb, name, *extra, input_data=None):
         self.gate.append((verb, name, extra))
-        self.assertEqual(home, OWNER.sandbox_home)
+        self.assertIs(owner, OWNER)
         if verb == "mint":
             record = json.loads(input_data)["link"]
             self.records[record["id"]] = record
@@ -167,6 +167,20 @@ class JoinedShareTests(unittest.TestCase):
         self.assertEqual((revoked["ok"], revoked["revoked_links"]), (True, 1))
         self.assertEqual([call[0] for call in self.gate], ["mint", "list", "revoke"])
         self.assertEqual(self.gate[-1][2], (created["link_id"],))
+
+    def test_list_and_revoke_need_no_writer_lock_or_apply_record(self):
+        # An apply holds the writer lock for its whole run, and a re-lay can
+        # leave the host record behind; neither may hold a link open.
+        created = host_share.create_share(REMOTE, name=SLUG)
+        with patch.object(hosting_cmd, "_with_host_writer_lock", side_effect=TimeoutError), \
+                patch.object(hosting, "load_host_state", side_effect=lambda: {"hosts": {}}):
+            listed = host_share.list_shares(REMOTE, name=SLUG)
+            revoked = host_share.revoke_share(REMOTE, created["link_id"], name=SLUG)
+            with self.assertRaises(share.ShareRefusal) as refused:
+                host_share.create_share(REMOTE, name=SLUG)
+        self.assertEqual([link["id"] for link in listed["links"]], [created["link_id"]])
+        self.assertEqual((revoked["ok"], revoked["revoked_links"]), (True, 1))
+        self.assertEqual(refused.exception.code, "share_failed")
 
     def test_a_link_a_retained_fanout_attempt_owns_is_revoked_there_in_full(self):
         from sandbox.hosting.share import fanout
@@ -262,6 +276,70 @@ class JoinedShareTests(unittest.TestCase):
         self.assertIsNone(server_share.joined_entry("other", target=None, name=None, stack=SLUG))
         self.assertIs(server_share.joined_entry(REMOTE, target=None, name=None, stack=SLUG), ENTRY)
         self.assertIs(server_share.joined_entry(REMOTE, target=None, name=SLUG), ENTRY)
+
+
+class HereContainerTests(unittest.TestCase):
+    """The --here side reaches the gate and WordPress by Compose labels and docker exec."""
+
+    GATE, WORDPRESS = "a" * 64, "b" * 64
+
+    def setUp(self):
+        self.validated = _validate(_environment(_share()))
+        self.validated["autologin"] = {"service": "wordpress", "user": "admin", "ttl_seconds": 900,
+                                       "container_path": "/var/www/html/wp-content/mu-plugins/x.php",
+                                       "request_path": "/"}
+        self.running = {"sandbox-login": [self.GATE], "wordpress": [self.WORDPRESS]}
+        self.lookups, self.runs = [], []
+        from sandbox.hosting import magic_login
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(magic_login, "running_containers", side_effect=self._ps))
+        stack.enter_context(patch.object(magic_login, "owner_env", return_value={"HOME": "/home/owner"}))
+        stack.enter_context(patch.object(server_share.subprocess, "run", side_effect=self._run))
+
+    def _ps(self, compose_project, service, *, env, run=None):
+        self.lookups.append((compose_project, service))
+        return list(self.running.get(service, []))
+
+    def _run(self, argv, **kwargs):
+        self.runs.append(argv)
+        if argv[:2] != ["docker", "exec"]:
+            raise AssertionError(f"unexpected command {argv[:3]}")
+        if "site" in argv:
+            verb = argv[argv.index("site") + 1]
+            reply = {"ok": True, "links": [], "sessions": []} if verb == "list" else \
+                {"ok": True, "revoked_links": 1, "revoked_sessions": 0}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(reply) + "\n", "")
+        return subprocess.CompletedProcess(argv, 0, "sandbox-keys=1\n", "")
+
+    def test_site_verbs_exec_into_the_gate_found_by_labels(self):
+        reply = server_share._site_here(self.validated, OWNER, "revoke", "share", "l-" + "1" * 12)
+        self.assertEqual(reply["revoked_links"], 1)
+        self.assertEqual(self.lookups, [(hosting.compose_project_name(self.validated), "sandbox-login")])
+        self.assertEqual(self.runs[0][:3], ["docker", "exec", self.GATE])
+        self.assertEqual(self.runs[0][-4:], ["site", "revoke", "share", "l-" + "1" * 12])
+        self.assertNotIn("compose", " ".join(self.runs[0][:3]))
+
+    def test_a_stopped_gate_holds_no_links_or_sessions(self):
+        from sandbox.hosting.login_service import LoginServiceError
+        self.running["sandbox-login"] = []
+        self.assertEqual(server_share._site_here(self.validated, OWNER, "list", "share"),
+                         {"ok": True, "links": [], "sessions": []})
+        with self.assertRaises(LoginServiceError) as raised:
+            server_share._site_here(self.validated, OWNER, "revoke", "share", "l-" + "1" * 12)
+        self.assertEqual(raised.exception.code, "site_link_unknown")
+        self.assertEqual(self.runs, [])
+
+    def test_wordpress_keys_are_removed_in_the_labelled_wordpress_container(self):
+        removed = server_share._remove_wordpress_keys_here(self.validated, OWNER, "l-" + "1" * 12)
+        self.assertEqual(removed, 1)
+        self.assertEqual(self.runs[0][:5], ["docker", "exec", self.WORDPRESS, "sh", "-c"])
+
+    def test_a_stopped_wordpress_asks_for_a_retry(self):
+        self.running["wordpress"] = []
+        with self.assertRaises(share.ShareRefusal) as raised:
+            server_share._remove_wordpress_keys_here(self.validated, OWNER, "l-" + "1" * 12)
+        self.assertEqual(raised.exception.code, "share_failed")
 
 
 if __name__ == "__main__":

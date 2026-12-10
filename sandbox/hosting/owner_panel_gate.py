@@ -318,6 +318,138 @@ def bind(request: PanelRequest, slug: str | None = None) -> GateGrant:
     return result
 
 
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class LocatedGate:
+    """A stack's running share gate, found by its Compose labels: list and revoke only.
+
+    The panel admission is the authority. List and revoke read no apply
+    evidence (summary, lifetime, recovery fences, the loader command, the share
+    window or container ids recorded at create), so a migrate, restart or
+    re-lay cannot block them. The gate keeps links and sessions on a tmpfs, so
+    a gate that is not running, or a different container than a link was
+    minted into, holds none of that link's state any more: ``gate_id`` is
+    ``None`` or differs, and the caller settles the link as revoked.
+    """
+    request: PanelRequest
+    owner: object
+    slug: str
+    project: str | None
+    environment: str | None
+    gate_id: str | None
+    wordpress_id: str | None
+    autologin: dict | None = field(repr=False)
+    _seal: object = field(repr=False)
+
+    def __reduce__(self):
+        raise TypeError("owner gate handles cannot be serialized")
+
+    @property
+    def validated(self):
+        return {"autologin": self.autologin}
+
+    @property
+    def entry(self):
+        return "share"
+
+    def binding(self):
+        """What a journal row records for this stack: enough to find its gate again.
+
+        ``lease: False``: the operation took no target apply lease, so pruning
+        its row never waits for one (owner_share_store._leases_released).
+        """
+        return {"stack": self.slug, "gate_id": self.gate_id, "lease": False,
+                "snapshot": {"project": self.project, "environment": self.environment}}
+
+
+def _service_containers(owner, compose_project, service):
+    """Full ids of the running, non one-off containers of one Compose service."""
+    from sandbox.hosting import magic_login
+    try:
+        ids = magic_login.running_containers(compose_project, service, env=_environment(owner),
+            run=lambda argv, **kwargs: subprocess.run(argv, cwd=owner.home, **kwargs))
+    except magic_login.SignInError:
+        raise _refuse("owner_share_gate_unavailable") from None
+    if len(ids) > 4:
+        raise _refuse("owner_share_gate_unavailable")
+    return ids
+
+
+def original_gate_stopped(located: "LocatedGate", gate_id) -> bool:
+    """Positive proof that the gate a link was minted into no longer runs.
+
+    Its links lived on that container's tmpfs, which a stop, restart or removal
+    erases. Not finding a gate by label is not enough on its own: only Docker
+    answering that this exact id is gone or not running records a link revoked.
+    """
+    if not isinstance(gate_id, str) or not re.fullmatch(r"[0-9a-f]{64}", gate_id):
+        raise _refuse("owner_share_original_unavailable")
+    if gate_id == located.gate_id:
+        return False
+    result = subprocess.run(["docker", "inspect", "--format", "{{.State.Running}}", gate_id],
+        cwd=located.owner.home, env=_environment(located.owner), capture_output=True, text=True, timeout=10)
+    if result.returncode and "No such object" in (result.stderr or "") and not result.stdout.strip():
+        return True
+    if not result.returncode and result.stdout.strip() == "false":
+        return True
+    raise _refuse("owner_share_gate_unavailable")
+
+
+def locate(request: PanelRequest, slug: str | None = None, *,
+           project: str | None = None, environment: str | None = None) -> LocatedGate:
+    """A stack's running gate and WordPress containers, found by Compose labels.
+
+    ``project``/``environment`` come from a journal row's own binding when one
+    exists, so a later stack record can never point an old link at another
+    target; a new list or session revoke reads them from the stack record.
+    """
+    if type(request) is not PanelRequest or request._seal is not _SEAL:
+        raise _refuse("panel_request_refused")
+    import yaml
+    import sandbox.core._hosting as hosting
+    from sandbox.hosting import stack_registry, stack_template, target_resolution
+    from sandbox.hosting.lifetime.hoststore import compose_project_for
+    from sandbox.hosting.names import TARGET_PART_RE
+    owner = current_owner()
+    slug = slug or request.stack
+    if project is None and environment is None:
+        try:
+            record = target_resolution._stack_record(stack_registry.read(), request.remote, slug=slug)
+        except (OSError, ValueError, hosting.HostingError):
+            record = None
+        if record is None:
+            raise _refuse("owner_share_original_unavailable")
+        project, environment = record.get("project"), record.get("environment")
+    if not all(isinstance(value, str) and TARGET_PART_RE.match(value)
+               for value in (project, environment)):
+        raise _refuse("owner_share_original_unavailable")
+    compose_project = compose_project_for(project, environment)
+    gates = _service_containers(owner, compose_project, "sandbox-login")
+    if len(gates) > 1:
+        raise _refuse("owner_share_gate_unavailable")
+    gate_id = gates[0] if gates else None
+    wordpress_id = None
+    try:
+        hosting.ensure_pyyaml()
+        manifest = yaml.safe_load((stack_registry.stack_dir(slug) / stack_template.MANIFEST_NAME)
+                                  .read_text(encoding="utf-8"))
+        raw = manifest["environments"][environment]
+        if manifest.get("project") != project:
+            raise ValueError("manifest identity")
+        autologin = hosting._autologin(raw)
+        service = (autologin or {}).get("service") or str((raw.get("compose") or {}).get("service") or "")
+    except Exception:  # noqa: BLE001 - WordPress key cleanup waits, never guesses
+        autologin, service = None, ""
+    if autologin and hosting._SERVICE_RE.fullmatch(service):
+        wordpress = _service_containers(owner, compose_project, service)
+        wordpress_id = wordpress[0] if len(wordpress) == 1 else None
+    result = object.__new__(LocatedGate)
+    for key, value in (("request", request), ("owner", owner), ("slug", slug), ("project", project),
+                       ("environment", environment), ("gate_id", gate_id), ("wordpress_id", wordpress_id),
+                       ("autologin", autologin), ("_seal", _SEAL)):
+        object.__setattr__(result, key, value)
+    return result
+
+
 def _capabilities(grant):
     # Only bind() calls this, directly after observing the bound containers.
     # It is a read-only query; every effect re-checks in _execute.
@@ -336,7 +468,11 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
     real pid and identity first. Timeout retains that exact Popen and fences new
     effects until observe_original settles the operation; never launch a retry.
     """
-    if type(grant) is not GateGrant or grant._seal is not _SEAL:
+    located = type(grant) is LocatedGate and grant._seal is _SEAL
+    if not located and (type(grant) is not GateGrant or grant._seal is not _SEAL):
+        raise _refuse()
+    if located and (verb not in ("list", "revoke", "wp_remove")
+                    or not (grant.wordpress_id if verb == "wp_remove" else grant.gate_id)):
         raise _refuse()
     if verb == "list":
         if grant.request.action not in ("list", "revoke"):
@@ -350,8 +486,10 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
     else:
         raise _refuse()
     # The one re-check per effect: a target or container swapped since bind
-    # refuses here, before the child starts.
-    grant.require_current()
+    # refuses here, before the child starts. A located gate (list and revoke)
+    # is addressed by its full container id alone; see LocatedGate.
+    if not located:
+        grant.require_current()
     data = json.dumps(payload, sort_keys=True).encode() if payload is not None else b""
     if len(data) > 786432:
         raise _refuse()
@@ -459,7 +597,7 @@ def _proc_start(pid):
     return _process._linux_start_identity(pid, Path("/proc"))
 
 
-def observe_original(grant: GateGrant, row, store):
+def observe_original(row, store):
     """Settle an operation whose original docker CLI is finished. Never re-launch it.
 
     A clean zero exit settles at once; an invalid reply still needs cleanup,
@@ -488,47 +626,11 @@ def observe_original(grant: GateGrant, row, store):
         if (operation.get("exited_at") is not None
                 and time.time() - operation["exited_at"] < EFFECT_DRAIN_SECONDS):
             return
-        grant.require_current()
+        # No re-check of the target: once the original CLI is gone and drained,
+        # nothing of this operation can still land, whatever the stack runs now.
         operation["state"] = "settled"
         row["phase"] = "cleanup_pending"
         store.save(row)
         _LIVE.pop(operation["id"], None)
     except Exception:
         return
-
-
-def observe_ceased_operation(row, store) -> bool:
-    """Settle a ceased operation without re-checking the original container binding.
-
-    Used only when closing an expired, non-grant ``wordpress-admin`` row after
-    stack reapply replaced the original container or gate.
-    """
-    operation = row.get("operation") or {}
-    if operation.get("state") == "settled":
-        return True
-    if operation.get("state") not in ("accepted", "unknown"):
-        return False
-    child = _LIVE.get(operation.get("id"))
-    try:
-        if operation.get("exited_at") is None:
-            if child is not None:
-                try:
-                    child.communicate(timeout=0.05)
-                except subprocess.TimeoutExpired:
-                    return False
-                operation["exited_at"] = time.time()
-                store.save(row)
-            elif _original_gone(operation):
-                operation["exited_at"] = time.time()
-                store.save(row)
-            else:
-                return False
-        if time.time() - operation["exited_at"] < EFFECT_DRAIN_SECONDS:
-            return False
-        operation["state"] = "settled"
-        row["phase"] = "cleanup_pending"
-        store.save(row)
-        _LIVE.pop(operation.get("id"), None)
-        return True
-    except Exception:
-        return False

@@ -914,10 +914,10 @@ def valid_revoke_target(value: object) -> bool:
     return isinstance(value, str) and bool(share.REVOKE_TARGET_RE.fullmatch(value))
 
 
-def site_command(prefix: str, verb: str, entry: str, *extra: str) -> str:
-    """Run the service's runtime to mint, list, revoke, or check capabilities.
+def site_argv(verb: str, entry: str, *extra: str) -> list[str]:
+    """The argv, inside the gate container, that mints, lists, revokes or checks capabilities.
 
-    The argv holds the public runtime source and ids only. A mint record goes on stdin.
+    It holds the public runtime source and ids only. A mint record goes on stdin.
     """
     if verb not in {"mint", "list", "revoke", "capabilities"}:
         raise LoginServiceError("site_usage", "unsupported site command")
@@ -925,8 +925,12 @@ def site_command(prefix: str, verb: str, entry: str, *extra: str) -> str:
         raise LoginServiceError("site_usage", "invalid site entry")
     if (verb == "revoke" and (len(extra) != 1 or not valid_revoke_target(extra[0]))) or (verb != "revoke" and extra):
         raise LoginServiceError("site_usage", "invalid site command arguments")
-    return (f"{prefix} exec -T {SERVICE_NAME} "
-            + shlex.join(["python3", "-c", _LOADER, _runtime_source(), "site", verb, entry, *extra]))
+    return ["python3", "-c", _LOADER, _runtime_source(), "site", verb, entry, *extra]
+
+
+def site_command(prefix: str, verb: str, entry: str, *extra: str) -> str:
+    """``site_argv`` through a ``docker compose`` prefix, for the controller's SSH path."""
+    return f"{prefix} exec -T {SERVICE_NAME} " + shlex.join(site_argv(verb, entry, *extra))
 
 
 def parse_site_reply(output: object) -> dict:

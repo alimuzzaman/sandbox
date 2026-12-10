@@ -200,9 +200,10 @@ run usermod -aG "$USER_NAME" "$CONTROLLER"
 
 say "data root $DATA_ROOT"
 run install -d -o "$USER_NAME" -g "$USER_NAME" -m 2770 "$DATA_ROOT"
-# Mount point for the unit's empty, read-only ~/.config/systemd.
-run install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$DATA_ROOT/.config" \
-  "$DATA_ROOT/.config/systemd"
+# Mount point for the unit's empty, read-only ~/.config/systemd. Created as
+# the service user, never root: plugin code can write $DATA_ROOT, so a planted
+# symlink there must not lead a root mkdir or chown anywhere.
+run runuser -u "$USER_NAME" -- mkdir -p -m 0700 "$DATA_ROOT/.config/systemd"
 run install -d -o root -g root -m 0755 "$ETC_ROOT" "$OPT_ROOT"
 
 say "RexEnv build $BUILD into $INSTALL_DIR"

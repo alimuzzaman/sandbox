@@ -207,7 +207,16 @@ class TestInstallerText(unittest.TestCase):
         unit = unit[:unit.index("[Install]")]
         self.assertIn("Environment=HOME=$DATA_ROOT ", unit)
         self.assertIn("TemporaryFileSystem=$DATA_ROOT/.config/systemd:ro", unit)
-        self.assertIn('"$DATA_ROOT/.config/systemd"', text[:start])
+        self.assertNotIn("XDG_CONFIG_HOME", unit)
+        self.assertIn('run runuser -u "$USER_NAME" -- mkdir -p -m 0700 '
+                      '"$DATA_ROOT/.config/systemd"', text[:start])
+
+    def test_root_never_creates_paths_inside_the_data_root(self):
+        """$DATA_ROOT is writable by the service user and plugin code, so a
+        root install -d below it would follow a planted symlink."""
+        for line in SCRIPT.read_text().splitlines():
+            if "install -d" in line:
+                self.assertNotIn("$DATA_ROOT/", line)
 
 
 if __name__ == "__main__":

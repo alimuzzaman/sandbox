@@ -175,7 +175,8 @@ def descriptor(found, minted, page):
     wp = page.get("wordpress")
     wordpress = ledger.WordPressCleanup(wp["service"], wp["container_path"], minted.link_id[2:], minted.expires_at) if wp else None
     return ledger.CleanupDescriptor(validated["login_service"]["share"]["hostname"],
-                                    observe(found.entry, compose, wordpress), compose, wordpress)
+                                    observe(found.entry, compose, wordpress), compose, wordpress,
+                                    controller.docker_daemon(found.entry))
 
 
 def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None):
@@ -188,6 +189,9 @@ def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None):
     the mint answers that it does not know the link. A gate whose containers
     are all stopped lost its tmpfs, so its grants are recorded revoked. No gate
     container at all proves nothing: the grant stays pending until it expires.
+    A grant minted on another Docker daemon than the one the remote's CLI
+    reaches now (``docker info`` ID, ledger version 4) is left pending with
+    ``docker_daemon_changed``: that daemon's containers know nothing of it.
     ``ownership`` is create's physical ownership, kept uncertain for an
     unsettled original mint.
     """
@@ -208,7 +212,7 @@ def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None):
             if grant.cleanup and grant.cleanup.wordpress:
                 repo.confirm_wordpress_removed(attempt.id, grant.id)
     attempt = repo.read(attempt.id)
-    located = {}
+    located, daemons = {}, {}
     for grant in attempt.grants:
         if grant.disposition not in ("live", "unknown"):
             continue
@@ -230,6 +234,12 @@ def cleanup(repo, attempt, *, settled_originals=frozenset(), ownership=None):
             if not entry or grant.cleanup is None:
                 raise ShareRefusal("share_runtime_unknown", "original runtime unavailable")
             safe = grant.cleanup
+            if safe.docker_daemon is not None:
+                if grant.target.remote not in daemons:
+                    daemons[grant.target.remote] = controller.docker_daemon(entry)
+                if daemons[grant.target.remote] != safe.docker_daemon:
+                    reasons[grant.id] = "docker_daemon_changed"
+                    continue
             key = (grant.target, safe.wordpress.service if safe.wordpress else None)
             if key not in located:
                 located[key] = controller.locate(grant.target, entry, safe.wordpress)

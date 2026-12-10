@@ -41,7 +41,8 @@ def _context(grant):
 def _binding(grant):
     return {"stack": grant.summary["stack"]["slug"], "snapshot": grant.snapshot,
             "applied_digest": digest(grant.summary["owner_share"]),
-            "gate_id": grant.gate_id, "wordpress_id": grant.wordpress_id}
+            "gate_id": grant.gate_id, "wordpress_id": grant.wordpress_id,
+            "docker_daemon": grant.docker_daemon}
 
 
 def _same_original(grant, original):
@@ -93,7 +94,8 @@ def _public(row):
         "expires_at": row["expires_at"], "stack": row["stack"],
         "target": row["grants"][0]["target"],
         "still_live": [{"id": item["id"], "entry": "share", "expires_at": item["expires_at"],
-            "target": item["target"], "status": item["status"]} for item in row["grants"]
+            "target": item["target"], "status": item["status"],
+            **({"reason_code": item["reason"]} if item.get("reason") else {})} for item in row["grants"]
             if item["status"] not in ("revoked", "planned")]}
 
 
@@ -150,6 +152,11 @@ def _reconcile(store, request, row, *, effects, cache=None):
     there (an unknown id is absence) and its WordPress key is removed from the
     stack's current WordPress container. Without ``effects`` (list) only
     those two facts are recorded.
+
+    A binding that records the Docker daemon id (rows written since it was
+    added) settles nothing while the owner's Docker CLI reaches another daemon:
+    the grant stays pending with reason ``docker_daemon_changed`` until the
+    daemon matches again or the link expires. Older rows keep the old checks.
     """
     cache = {} if cache is None else cache
     counts = {"revoked_links": 0, "revoked_sessions": 0, "revoked_keys": 0}
@@ -167,6 +174,17 @@ def _reconcile(store, request, row, *, effects, cache=None):
             item["wordpress_revoked"] = bool(item.get("wordpress"))
             store.save(row)
         if not item.get("gate_revoked") or (item.get("wordpress") and not item.get("wordpress_revoked")):
+            recorded = binding.get("docker_daemon")
+            if recorded is not None:
+                if "docker_daemon" not in cache:
+                    cache["docker_daemon"] = gate.docker_daemon(gate.current_owner())
+                if cache["docker_daemon"] != recorded:
+                    if item.get("reason") != "docker_daemon_changed":
+                        item["reason"] = "docker_daemon_changed"
+                        store.save(row)
+                    continue
+                if item.pop("reason", None) is not None:
+                    store.save(row)
             current = _locate(request, binding, cache)
         if not item.get("gate_revoked"):
             if gate.original_gate_stopped(current, binding.get("gate_id")):

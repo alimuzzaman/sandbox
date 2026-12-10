@@ -135,7 +135,7 @@ class AttemptRepositoryTests(unittest.TestCase):
         self.repo.prepare(self.wordpress_plan())
         path = next(self.root.glob("*.json"))
         original = json.loads(path.read_text())
-        self.assertEqual(original["version"], 3)
+        self.assertEqual(original["version"], 4)
         self.assertEqual(self.cleanup.gate_origin, "https://share.example.com")
         variants = []
         for field in ("token", "token_sha256", "key", "email", "url", "manifest", "command", "origin"):
@@ -184,6 +184,34 @@ class AttemptRepositoryTests(unittest.TestCase):
         self.repo.confirm_original_settled(plan.id, plan.grants[0].id)
         self.assertTrue(self.restart().read(plan.id).grants[0].original_settled)
 
+    def test_version_4_records_the_docker_daemon_and_reads_version_3_without_it(self):
+        daemon = "a1b2c3d4-0000-4000-8000-000000000001"
+        plan = replace(self.plan, grants=tuple(replace(grant, cleanup=replace(
+            grant.cleanup, docker_daemon=daemon)) for grant in self.plan.grants))
+        self.repo.prepare(plan)
+        path = next(self.root.glob("*.json"))
+        document = json.loads(path.read_text())
+        self.assertEqual(document["version"], 4)
+        self.assertEqual({grant["cleanup"]["docker_daemon"] for grant in document["attempts"][0]["grants"]},
+                         {daemon})
+        self.assertEqual(self.restart().read(plan.id).grants[0].cleanup.docker_daemon, daemon)
+        # A version 3 file has no daemon id: it reads as None and keeps the old checks.
+        old = json.loads(path.read_text())
+        old["version"] = 3
+        for grant in old["attempts"][0]["grants"]:
+            del grant["cleanup"]["docker_daemon"]
+        path.write_text(json.dumps(old))
+        self.assertIsNone(self.restart().read(plan.id).grants[0].cleanup.docker_daemon)
+        # A version 3 file that names one, or a version 4 file with a bad one, refuses.
+        for version, value in ((3, daemon), (4, "bad id; rm"), (4, 7)):
+            bad = json.loads(json.dumps(old))
+            bad["version"] = version
+            for grant in bad["attempts"][0]["grants"]:
+                grant["cleanup"]["docker_daemon"] = value
+            path.write_text(json.dumps(bad))
+            with self.subTest(version=version, value=value), self.assertRaises(AttemptError):
+                self.restart().read(plan.id)
+
     def test_legacy_v2_revoke_bit_never_promotes_settlement_on_read_or_save(self):
         plan = self.wordpress_plan()
         self.repo.prepare(plan)
@@ -194,13 +222,15 @@ class AttemptRepositoryTests(unittest.TestCase):
         document["attempts"][0]["grants"][0]["gate_revoked"] = True
         for grant in document["attempts"][0]["grants"]:
             del grant["original_settled"]
+            if grant["cleanup"] is not None:
+                del grant["cleanup"]["docker_daemon"]
         path.write_text(json.dumps(document))
         saved = self.restart().read(plan.id)
         self.assertFalse(saved.grants[0].gate_revoked)
         self.assertFalse(saved.grants[0].original_settled)
         self.repo.transition(plan.id, "cleanup_pending")
         self.assertFalse(self.restart().read(plan.id).grants[0].original_settled)
-        self.assertEqual(json.loads(path.read_text())["version"], 3)
+        self.assertEqual(json.loads(path.read_text())["version"], 4)
 
     def test_preallocation_survives_interrupted_mint_and_restart(self):
         self.repo.prepare(self.plan)

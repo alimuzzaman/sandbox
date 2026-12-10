@@ -16,6 +16,9 @@ from sandbox.hosting.share import attempts as ledger, fanout, stack_page, contro
 # Capture the production boundary before each fixture replaces transport/mint ports.
 _REAL_MINT_LINK = host_share.mint_link
 _REAL_DESCRIPTOR = fanout.descriptor
+_REAL_DOCKER_DAEMON = controller.docker_daemon
+DAEMON_A = "a1b2c3d4-0000-4000-8000-000000000001"
+DAEMON_B = "b2c3d4e5-0000-4000-8000-000000000002"
 _REAL_INSTALL_WORDPRESS_KEY = stack_page.install_wordpress_key
 _REAL_INSPECT_SERVICES = fanout.inspect_services
 _REAL_MANAGE = controller.BoundRuntime.manage
@@ -89,6 +92,9 @@ class FanoutTests(unittest.TestCase):
         mock(fanout.login, "assert_applicable")
         mock(fanout.login, "enabled_until_epoch", return_value=self.now + 200)
         mock(fanout, "descriptor", side_effect=self.descriptor)
+        # The daemon the remote's Docker CLI reaches now; grants are minted on DAEMON_A.
+        self.daemon = DAEMON_A
+        mock(controller, "docker_daemon", side_effect=lambda entry: self.daemon)
         self.real_observe = lambda entry, compose, wp: _REAL_INSPECT_SERVICES(entry, compose, wp).identity
         mock(fanout, "observe", return_value=ledger.RuntimeIdentity("runtime_fingerprint", "a" * 64))
         self.active_mint = None
@@ -119,7 +125,8 @@ class FanoutTests(unittest.TestCase):
             ledger.ComposeCleanup("sandbox-host-" + found.stack["slug"] + "-dev",
                 (f"/srv/fixture/deploy-src/hosts/{found.stack['slug']}/compose.yml",),
                 f"/srv/fixture/runtime/hosts/{found.stack['slug']}/dev/compose.override.yml",
-                f"/srv/fixture/runtime/hosts/{found.stack['slug']}/dev/environment.env"))
+                f"/srv/fixture/runtime/hosts/{found.stack['slug']}/dev/environment.env"),
+            docker_daemon=DAEMON_A)
 
     def install_key(self, found, page, expiry, *, runtime=None):
         # Read durable storage through the owner already holding the parent lock.
@@ -557,12 +564,47 @@ class FanoutTests(unittest.TestCase):
                  if call.args[1] == "revoke" and call.kwargs.get("outcome") == "ok"]
         self.assertEqual(codes, ["gate_stopped", "gate_stopped"])
 
-    def _live_wordpress_grant(self, ident, *, live=True):
+    def test_absence_on_another_docker_daemon_proves_nothing(self):
+        # The CLI now reaches another daemon, where no gate of this stack runs
+        # any more: nothing there can say the original links are gone.
+        fanout.create(self.members[0], self.request)
+        self.daemon = DAEMON_B
+        self.located.update(gate=None, stopped=True)
+        result = fanout.revoke_attempt(fanout.recorded("dev", stack="parent")[0])
+        self.assertFalse(result["ok"])
+        self.assertEqual([row["reason_code"] for row in result["still_live"]],
+                         ["docker_daemon_changed", "docker_daemon_changed"])
+        self.remote_execute.assert_not_called()
+        attempt = fanout.recorded("dev", stack="parent")[0]
+        self.assertEqual(attempt.phase, "cleanup_pending")
+        self.assertTrue(all(not grant.gate_revoked for grant in attempt.grants))
+        # Back on the daemon they were minted on, the same revoke settles them.
+        self.daemon = DAEMON_A
+        self.assertTrue(fanout.revoke_attempt(attempt)["ok"])
+
+    def test_a_grant_from_before_the_daemon_id_keeps_the_old_checks(self):
+        repo, row = self._live_wordpress_grant("l-" + "5" * 12, daemon=None)
+        self.daemon = None  # never asked
+        self.located.update(gate=None, stopped=True, wordpress=None)
+        fanout.revoke_attempt(repo.read(row.id))
+        self.assertTrue(repo.read(row.id).grants[0].gate_revoked)
+
+    def test_the_daemon_id_comes_from_docker_info(self):
+        import sandbox.commands.hosting as commands
+        with patch.object(commands, "_remote_checked", return_value=DAEMON_B + "\n") as execute:
+            self.assertEqual(_REAL_DOCKER_DAEMON({"provisioned": True}), DAEMON_B)
+        self.assertEqual(execute.call_args.args[1], "docker info --format '{{.ID}}'")
+        for bad in ("", "Cannot connect", "x" * 200, None):
+            with self.subTest(bad), patch.object(commands, "_remote_checked", return_value=bad), \
+                    self.assertRaises(share.ShareRefusal):
+                _REAL_DOCKER_DAEMON({"provisioned": True})
+
+    def _live_wordpress_grant(self, ident, *, live=True, daemon=DAEMON_A):
         parent = ledger.Parent(fanout.target(self.members[0]), "parent")
         repo = fanout.repository(parent)
         safe = replace(self.descriptor(self.members[0], None, None),
             wordpress=ledger.WordPressCleanup("web", "/var/www/html/wp-content/mu-plugins/auto.php",
-                                             ident[2:], self.now + 200))
+                                             ident[2:], self.now + 200), docker_daemon=daemon)
         row = ledger.Attempt("a-" + "9" * 32, parent, self.now, self.now + 200, "prepared",
             (ledger.Grant(parent.target, "share", ident, self.now + 200, cleanup=safe),))
         repo.prepare(row)
@@ -647,6 +689,7 @@ class FanoutTests(unittest.TestCase):
         old["version"] = 2
         old["attempts"][0]["grants"][0]["gate_revoked"] = True
         del old["attempts"][0]["grants"][0]["original_settled"]
+        del old["attempts"][0]["grants"][0]["cleanup"]["docker_daemon"]
         path.write_text(json.dumps(old))
         pending = fanout.revoke_attempt(repo.read(row.id))
         self.assertFalse(pending["ok"])
@@ -684,6 +727,8 @@ class FanoutTests(unittest.TestCase):
                 old["phase"] = "cleanup_pending" if case == "mixed" else "revoked"
                 for index, grant in enumerate(old["grants"]):
                     del grant["original_settled"]
+                    if grant["cleanup"] is not None:
+                        del grant["cleanup"]["docker_daemon"]
                     grant.update(disposition="unknown" if index else "revoked",
                                  gate_revoked=index == 0, wordpress_revoked=case == "wordpress")
                 path = next(repo.root.glob("*.json"))
@@ -698,7 +743,7 @@ class FanoutTests(unittest.TestCase):
                 # An unrelated save must not turn legacy terminal metadata into
                 # settlement proof or let the next process skip this original.
                 repo.transition(row.id, "revoking")
-                self.assertEqual(json.loads(path.read_text())["version"], 3)
+                self.assertEqual(json.loads(path.read_text())["version"], 4)
                 self.capability.return_value = {"ok": True, "links": [], "sessions": []}
                 listing = host_share.list_shares("dev", stack="parent")
                 self.assertFalse(listing["ok"])
@@ -745,6 +790,8 @@ class FanoutTests(unittest.TestCase):
                                   on_completed=on_completed)
 
         def execute(_entry, command, **kwargs):
+            if command == "docker info --format '{{.ID}}'":
+                return "a1b2c3d4-0000-4000-8000-000000000001\n"
             if "input_data" in kwargs:
                 wordpress, expires = installed[-1]
                 self.assertIn(wordpress["key"], kwargs["input_data"])

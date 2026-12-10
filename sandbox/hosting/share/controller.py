@@ -252,6 +252,21 @@ class LocatedRuntime:
         return int(output.strip())
 
 
+def docker_daemon(entry) -> str:
+    """The ``docker info`` ID of the daemon the remote's Docker CLI talks to now.
+
+    A grant records it at mint. Cleanup settles a link by absence (no such
+    link, a stopped gate, a missing key) only on that same daemon: another
+    daemon's containers know nothing of the link.
+    """
+    from sandbox.commands.hosting import _remote_checked
+    raw = _remote_checked(entry, shlex.join(["docker", "info", "--format", "{{.ID}}"]), timeout=20)
+    value = raw.strip() if isinstance(raw, str) else ""
+    if ledger.DOCKER_DAEMON_ID.fullmatch(value) is None:
+        raise ShareRefusal("share_runtime_unknown", "the Docker daemon id could not be read")
+    return value
+
+
 def _containers(entry, compose_project, service):
     """[(full id, state)] of one Compose service's non one-off containers, in any state."""
     from sandbox.commands.hosting import _remote_checked

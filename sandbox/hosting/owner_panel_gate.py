@@ -191,6 +191,7 @@ class GateGrant:
     gate_id: str
     wordpress_id: str | None
     containers: tuple = field(repr=False)
+    docker_daemon: str
     _seal: object = field(repr=False)
 
     def __reduce__(self):
@@ -310,7 +311,7 @@ def bind(request: PanelRequest, slug: str | None = None) -> GateGrant:
     result = object.__new__(GateGrant)
     for key, value in (("request", request), ("owner", owner), ("snapshot", snapshot), ("summary", summary),
                        ("gate_id", gate_id), ("wordpress_id", wordpress_id), ("containers", containers),
-                       ("_seal", _SEAL)):
+                       ("docker_daemon", docker_daemon(owner)), ("_seal", _SEAL)):
         object.__setattr__(result, key, value)
     reply = _capabilities(result)
     if (reply.get("config_digest") != access["gate_config_digest"]
@@ -383,6 +384,24 @@ def _service_containers(owner, compose_project, service):
     if len(ids) > 4:
         raise _refuse("owner_share_gate_unavailable")
     return ids
+
+
+def docker_daemon(owner) -> str:
+    """The ``docker info`` ID of the daemon the owner's Docker CLI talks to now.
+
+    A link's binding records it at create. Its removal is proven by absence (a
+    gone gate, an unknown id, a missing key) only on that same daemon.
+    """
+    from sandbox.hosting.share.attempts import DOCKER_DAEMON_ID
+    try:
+        result = subprocess.run(["docker", "info", "--format", "{{.ID}}"], cwd=owner.home,
+                                env=_environment(owner), capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        raise _refuse("owner_share_gate_unavailable") from None
+    value = (result.stdout or "").strip()
+    if result.returncode or DOCKER_DAEMON_ID.fullmatch(value) is None:
+        raise _refuse("owner_share_gate_unavailable")
+    return value
 
 
 def original_gate_stopped(located: "LocatedGate", gate_id) -> bool:

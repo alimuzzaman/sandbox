@@ -33,7 +33,7 @@ class OwnerPanelEmailTests(unittest.TestCase):
             validated=self.validated,
             snapshot={"project": "example-site", "environment": "production", "native_keys": [self.key]},
             summary={"stack": {"slug": "parent"}, "owner_share": {"uses": []}},
-            gate_id="b" * 64, wordpress_id=None,
+            gate_id="b" * 64, wordpress_id=None, docker_daemon="a1b2c3d4-0000-4000-8000-000000000001",
             require_current=Mock())
         self.request = SimpleNamespace(remote="fixture", stack="parent")
         self.store = SimpleNamespace(root=self.home, save=Mock())

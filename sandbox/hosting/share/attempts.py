@@ -4,7 +4,9 @@ Callers preallocate every link id, then call prepare BEFORE remote effects. Hold
 ``locked()`` across cleanup and mint; call begin_mint before key installation OR a gate mint request.
 Unknown acceptance must be reconciled by id, never retried with a replacement id.
 
-Wire contract: version 3 writes original-settlement evidence. Version 2 is read
+Wire contract: version 4 writes the Docker daemon id of every cleanup
+descriptor. Version 3 rows (original-settlement evidence, no daemon id) read with
+docker_daemon None, which keeps their absence proofs as before. Version 2 is read
 conservatively with no settlement evidence; version 1 refuses without migration.
 Grant.cleanup holds only the canonical public gate DNS hostname (HTTPS origin is
 computed), original runtime incarnation, bounded Compose argv inputs, and optional
@@ -98,6 +100,10 @@ class CleanupDescriptor:
     identity: RuntimeIdentity
     compose: ComposeCleanup
     wordpress: WordPressCleanup | None = None
+    # ``docker info`` ID of the daemon the grant was minted on. Absence of a gate,
+    # link or key proves nothing on another daemon. None only for rows written
+    # before ledger version 4.
+    docker_daemon: str | None = None
 
     @property
     def gate_origin(self) -> str:
@@ -203,10 +209,16 @@ def _identity(value: object) -> RuntimeIdentity:
     return RuntimeIdentity(**value)
 
 
+DOCKER_DAEMON_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{7,127}")
+
+
 def _cleanup(value: object, link_id: str, expires_at: int) -> CleanupDescriptor | None:
     if value is None:
         return None
-    value = _object(value, {"gate_hostname", "identity", "compose", "wordpress"})
+    value = _object(value, {"gate_hostname", "identity", "compose", "wordpress", "docker_daemon"})
+    daemon = value["docker_daemon"]
+    if daemon is not None:
+        _name(daemon, DOCKER_DAEMON_ID)
     hostname = value["gate_hostname"]
     _require(type(hostname) is str and len(hostname) <= 253)
     labels = hostname.split(".")
@@ -237,7 +249,7 @@ def _cleanup(value: object, link_id: str, expires_at: int) -> CleanupDescriptor 
         _require(wordpress["key_id"] == link_id[2:] and wordpress["expires_at"] == expires_at
                  and wordpress["protocol"] == "sandbox-share-login.v1")
         wordpress = WordPressCleanup(**wordpress)
-    return CleanupDescriptor(hostname, identity, invocation, wordpress)
+    return CleanupDescriptor(hostname, identity, invocation, wordpress, daemon)
 
 
 def _wordpress_pending(grant: Grant) -> bool:
@@ -441,9 +453,19 @@ class AttemptRepository:
             _require(len(body) <= _MAX_BYTES)
             document = json.loads(body, object_pairs_hook=_unique_object)
             document = _object(document, {"version", "attempts"})
-            _require(type(document["version"]) is int and document["version"] in (2, 3))
+            _require(type(document["version"]) is int and document["version"] in (2, 3, 4))
             rows = document["attempts"]
             _require(type(rows) is list and len(rows) <= _MAX_ATTEMPTS)
+            if document["version"] < 4:
+                # Rows from before the daemon id: no daemon check, as before.
+                for row in rows:
+                    _require(type(row) is dict and type(row.get("grants")) is list)
+                    for grant in row["grants"]:
+                        _require(type(grant) is dict)
+                        if grant.get("cleanup") is not None:
+                            _require(type(grant["cleanup"]) is dict
+                                     and "docker_daemon" not in grant["cleanup"])
+                            grant["cleanup"]["docker_daemon"] = None
             if document["version"] == 2:
                 # Old gate_revoked bits predate original-writer fencing. Never
                 # promote them into completion evidence, including after a save.
@@ -466,7 +488,7 @@ class AttemptRepository:
 
     @staticmethod
     def _body(records: tuple[Attempt, ...]) -> bytes:
-        return (json.dumps({"version": 3, "attempts": [asdict(row) for row in records]},
+        return (json.dumps({"version": 4, "attempts": [asdict(row) for row in records]},
                            sort_keys=True, separators=(",", ":")) + "\n").encode()
 
     @classmethod

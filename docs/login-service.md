@@ -466,7 +466,11 @@ its container command; a gate started with any other command refuses
 Docker lists the gate service and every container is stopped, the grant is recorded
 revoked (note `gate_stopped`); no gate container at all proves nothing and leaves
 cleanup pending (`gate_unavailable`); a running gate that no longer knows the id
-counts it absent, so a replaced gate settles the grant. Controller recovery fields are source-defined: attempt
+counts it absent, so a replaced gate settles the grant. Each grant also records the
+`docker info` ID of the daemon it was minted on (attempt ledger version 4); while the
+remote's Docker CLI reaches another daemon, cleanup leaves that grant pending
+(`docker_daemon_changed`) instead of reading any absence there. Grants recorded by
+ledger version 3 or older have no ID and keep the checks above. Controller recovery fields are source-defined: attempt
 summaries contain `attempt_id`, `phase`, parent `link_id`, `expires_at`, `target`,
 `stack`, and per-grant `target`, `entry`, `id`, `expires_at`, `status`, `gate_revoked`,
 and `wordpress_revoked`. Pending cleanup returns `ok:false`, `phase:cleanup_pending`,

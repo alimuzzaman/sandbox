@@ -103,7 +103,11 @@ when `docker inspect` of the exact container a link was minted into says it is g
 or not running, the link is recorded revoked (audit code `gate_replaced`) with no gate
 exec. "Gone" counts only when Docker also lists this stack's gate service, running or
 stopped: with no gate container at all the CLI may be pointed at another daemon, so
-the link stays pending. Not finding a gate by label is not enough on its own. Otherwise revoke runs on
+the link stays pending. Create also records the `docker info` ID of the daemon it
+minted on; while the CLI reaches another daemon, revoke and list settle nothing for
+that link, which stays pending with reason `docker_daemon_changed` (its `still_live`
+entry's `reason_code`) until the daemon matches again or the link expires. Rows
+created before the ID was recorded keep the checks above. Not finding a gate by label is not enough on its own. Otherwise revoke runs on
 the running gate, where an unknown id counts as absent. A gate service whose containers
 Docker lists all stopped holds nothing: list shows no links and a session revoke
 succeeds. Finding no gate container at all proves nothing (another daemon, another

@@ -153,6 +153,43 @@ class LocatedShareTests(base.SettleTests):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.stored()["phase"], "revoked")
 
+    def test_a_relay_seen_through_another_docker_daemon_proves_nothing(self):
+        # The CLI now reaches another daemon: the original gate is "gone" there,
+        # but that says nothing about the daemon the link was minted on.
+        self.seed()
+        self.relay()
+        self.docker.daemon = "b2c3d4e5-0000-4000-8000-000000000002"
+        result = share.execute(self.request_for("revoke", LINK))
+        self.assertEqual(result["code"], "share_cleanup_pending")
+        self.assertEqual([item.get("reason_code") for item in result["still_live"]],
+                         ["docker_daemon_changed"])
+        self.assertEqual(self.calls, [])
+        item = self.stored()["grants"][0]
+        self.assertEqual((item["status"], item.get("reason")), ("live", "docker_daemon_changed"))
+        # Back on the daemon it was minted on, the same revoke settles it.
+        self.docker.daemon = base.DAEMON_ID
+        self.assertTrue(share.execute(self.request_for("revoke", LINK))["ok"])
+        self.assertEqual(self.stored()["phase"], "revoked")
+        self.assertNotIn("reason", self.stored()["grants"][0])
+
+    def test_a_row_from_before_the_daemon_id_keeps_the_old_checks(self):
+        row = self.seed(wordpress=False)
+        del row["bindings"][0]["docker_daemon"]
+        with owner_share_store.Store(self.owner.sandbox_home) as store:
+            store.save(row)
+        self.docker.containers[base.GATE_ID[:12]][1] = False
+        self.docker.daemon = None  # never asked
+        result = share.execute(self.request_for("revoke", LINK))
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.stored()["phase"], "revoked")
+
+    def test_create_records_the_daemon_it_minted_on(self):
+        self.assertEqual(share._binding(self.bind())["docker_daemon"], base.DAEMON_ID)
+        self.docker.daemon = "not a daemon id"
+        with self.assertRaises(ShareRefusal) as raised:
+            self.bind()
+        self.assertEqual(raised.exception.code, "owner_share_gate_unavailable")
+
     def test_an_unknown_create_settles_after_a_relay_and_releases_its_lease(self):
         operation = {"id": "o-" + "1" * 32, "verb": "mint", "pid": 4242, "state": "unknown",
                      "grant_id": LINK, "exited_at": self.clock[0] - gate.EFFECT_DRAIN_SECONDS}

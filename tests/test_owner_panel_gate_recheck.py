@@ -22,6 +22,9 @@ COMPOSE = f"sandbox-host-{PROJECT}-{ENV}"
 GATE_ID, WP_ID, DB_ID = "a" * 64, "b" * 64, "c" * 64
 
 
+DAEMON_ID = "a1b2c3d4-0000-4000-8000-000000000001"
+
+
 class _Docker:
     """Answers `docker inspect` of bound ids and the gate capabilities query."""
 
@@ -47,8 +50,14 @@ class _Docker:
         self.inspects = 0
         self.queries = 0
         self.effects = []
+        # `docker info` ID of the daemon the CLI reaches; None fails the read.
+        self.daemon = DAEMON_ID
 
     def run(self, argv, **_):
+        if argv == ["docker", "info", "--format", "{{.ID}}"]:
+            if self.daemon is None:
+                return subprocess.CompletedProcess(argv, 1, "", "Cannot connect to the Docker daemon\n")
+            return subprocess.CompletedProcess(argv, 0, self.daemon + "\n", "")
         if argv[:3] == ["docker", "ps", "-a"]:
             # Every container of a service with its state; a bound row marked not running
             # is a stopped container, and ids in `gone` are removed ones.

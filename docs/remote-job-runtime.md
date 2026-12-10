@@ -326,11 +326,9 @@ one row per aspect: `registration`, `reachability`, `runtime_compatibility`,
 `unknown` or `not_applicable`, and every `not_ready` or `unknown` row carries
 a `./sb` remedy. The rows run concurrently under a 60 s deadline; a row that
 does not finish is `unknown` (`timeout`). A project with no remote reports
-every row `not_applicable`. Capacity `missing_pool_evidence` is `unknown`,
-not `not_ready`: a job may need no new network, and the deploy-time admission
-still decides for the ones that do. Only `subnet_exhausted` refuses. When
-capacity is `missing_pool_evidence` and the range inventory is complete,
-`data.proposed_range` carries a range and its `assign_command`.
+every row `not_applicable`. When capacity is `missing_pool_evidence` and the
+range inventory is complete, `data.proposed_range` carries a range and its
+`assign_command`.
 
 Every remote submission (`test`, `run_tests`, `e2e`, `ci run`, `exec
 --remote`, `job-start`, `job-matrix`, detached resource jobs, `ensure

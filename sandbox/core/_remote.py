@@ -4251,9 +4251,9 @@ def opaque(kind, value):
 
 def load_pools():
     # Absent or empty pools are a proven state; a failed read is not, so it
-    # gets its own code and the controller treats it as retryable.
+    # gets its own code and is never reported as missing pool evidence.
     try:
-        config = json.loads(CONFIG.read_text(encoding="utf-8"))
+        config = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         fail("docker_address_pools_unavailable", "daemon address-pool configuration is unavailable")
     except (OSError, UnicodeError, ValueError):
@@ -4514,7 +4514,8 @@ def remote_network_capacity_admission(
     # missing-pool or pool-exhausted outcome, so only those consult the
     # remote range store, count-only. Allocation happens in the runtime.
     if decision.get("code") == "docker_network_subnet_exhausted" or \
-            (decision.get("evidence") or {}).get("reason") == "missing_pool_evidence":
+            (decision.get("evidence") or {}).get("reason") == "missing_pool_evidence" or \
+            payload.get("code") == "docker_address_pools_unreadable":
         from sandbox.remote_network.ranges import RangeError
         from sandbox.remote_network.store import RangeStore
         try:

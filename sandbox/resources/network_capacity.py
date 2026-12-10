@@ -169,10 +169,7 @@ def _blocked(
                 "or a raw network count."
             ),
         },
-        # Unavailable means the probe or its read failed, not a proven state:
-        # the same request can succeed moments later (incidents fb1c20e4,
-        # 415882ea). Exhaustion and invalid evidence stay non-retryable.
-        "retryable": state == "unavailable",
+        "retryable": False,
         "side_effects": {"staging_started": False, "network_allocation_started": False},
     }
     blocked.update(extra or {})
@@ -296,6 +293,13 @@ def _evaluate_pools(
     if evidence.get("ok") is False and evidence.get("code") == "docker_address_pools_unavailable":
         return absent if absent is not None else _missing_pool_evidence(
             remote_name, required_subnets)
+    # A daemon.json that exists but failed to read proves nothing about the
+    # pools. A development range covers it as it covers an absent one (the
+    # behaviour before the two codes split); without a range the probe simply
+    # did not succeed, which readiness reports as unknown.
+    if (absent is not None and evidence.get("ok") is False
+            and evidence.get("code") == "docker_address_pools_unreadable"):
+        return absent
     if "ok" in evidence and evidence.get("ok") is not True:
         return _blocked(
             code="docker_network_capacity_unavailable",

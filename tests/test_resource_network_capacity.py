@@ -443,15 +443,47 @@ else:
         self.assertEqual(process.returncode, 0, process.stderr)
         return json.loads(process.stdout.strip().splitlines()[-1])
 
-    def test_a_failed_pool_read_is_retryable_not_missing_evidence(self):
+    def test_a_failed_pool_read_is_not_missing_evidence(self):
         """Audit finding 9 (incidents fb1c20e4, 415882ea): a read failure is
-        not a proven state, so the same request may succeed on retry."""
+        not a proven state. It is a probe that did not succeed (readiness
+        reports it unknown), not missing pool evidence (not_ready)."""
         payload = self._probe_pools(lambda config: config.write_text("{not json"))
         self.assertEqual(payload["code"], "docker_address_pools_unreadable")
         result = evaluate_network_capacity(payload, remote_name="vps")
         self.assertFalse(result["ok"])
         self.assertEqual(result["evidence"]["reason"], "probe_not_successful")
-        self.assertTrue(result["retryable"])
+        from sandbox.readiness import rows
+        row = rows.capacity(lambda _r, *, remote_name: result, {}, "vps")
+        self.assertEqual(row["state"], "unknown")
+
+    def test_a_byte_order_mark_does_not_hide_the_pools(self):
+        payload = self._probe_pools(lambda config: config.write_bytes(
+            b"\xef\xbb\xbf" + json.dumps({"default-address-pools": [
+                {"base": "10.210.0.0/16", "size": 24}]}).encode()))
+        self.assertNotEqual(payload.get("code"), "docker_address_pools_unreadable")
+        self.assertNotEqual(payload.get("ok"), False, payload)
+
+    def test_a_range_covers_an_unreadable_pool_config_like_an_absent_one(self):
+        """Before the codes split, an unreadable daemon.json read as absent and
+        a development range alone admitted; it still does (review M1)."""
+        unreadable = dict(NO_POOLS, code="docker_address_pools_unreadable")
+        ranged = range_evidence(capacity=4, allocated=1, granted=[GRANT])
+        self.assertTrue(evaluate_network_capacity(
+            unreadable, remote_name="vps", range_evidence=ranged)["ok"])
+        self.assertTrue(evaluate_network_capacity(
+            NO_POOLS, remote_name="vps", range_evidence=ranged)["ok"])
+
+        class Store:
+            def __init__(self, *_args):
+                pass
+
+            def stats(self):
+                return ranged
+        with patch.object(_remote, "ssh_run", return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(unreadable) + "\n", stderr="")), \
+                patch("sandbox.remote_network.store.RangeStore", Store):
+            self.assertTrue(_remote.remote_network_capacity_admission(
+                {"ssh": "host"}, remote_name="vps")["ok"])
 
     def test_no_pool_configuration_is_still_missing_evidence(self):
         for name, prepare in (("absent", lambda config: None),
@@ -461,13 +493,6 @@ else:
                 self.assertEqual(payload["code"], "docker_address_pools_unavailable")
                 result = evaluate_network_capacity(payload, remote_name="vps")
                 self.assertEqual(result["evidence"]["reason"], "missing_pool_evidence")
-                self.assertFalse(result["retryable"])
-
-    def test_an_unreachable_probe_is_retryable(self):
-        for evidence_value in (None, {"ok": False, "status": "unavailable",
-                                      "code": "probe_output_unavailable"}):
-            with self.subTest(evidence=evidence_value):
-                self.assertTrue(evaluate_network_capacity(evidence_value)["retryable"])
 
     def test_probe_reported_reason_is_restricted_to_safe_identifier(self):
         result = evaluate_network_capacity({

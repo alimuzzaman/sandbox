@@ -218,9 +218,11 @@ A remote whose Docker daemon configures no address pools is refused as
 `missing_pool_evidence` (missing evidence, not exhausted capacity), and the
 refusal names the range remedy `./sb remote network-range propose <remote>`.
 A `daemon.json` that exists but cannot be read is a different case: the probe
-reports `docker_address_pools_unreadable` and the refusal is
-`probe_not_successful` with `retryable: true`, like any probe that could not
-run. Readiness reports `missing_pool_evidence` as `unknown`.
+reports `docker_address_pools_unreadable`, and without a development range the
+refusal is `probe_not_successful`, like any probe that could not run
+(readiness reports it as `unknown`). A development range covers an unreadable
+pool configuration as it covers an absent one. A UTF-8 byte-order mark is
+accepted.
 
 #### Docker-pool plan and digest (spec 063)
 

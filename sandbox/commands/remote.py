@@ -1153,14 +1153,17 @@ def _cmd_service(args, as_json: bool) -> None:
                     source = observed.get("installed_source_revision")
                     source = source if isinstance(source, str) \
                         and re.fullmatch(r"[0-9a-f]{40}", source) else None
+                    # A name that equals its SSH host would be redacted.
+                    shown = (name if sr.redact_ssh_connection(name, entry) == name
+                             else "<remote>")
                     where = (f"a Sandbox checkout at commit {source}" if source else
                              "a Sandbox checkout at the installed revision "
-                             f"(`sb remote service status {name} --json`)")
+                             f"(`sb remote service status {shown} --json`)")
                     raise ValueError(
                         "remote runtime revision does not match this checkout; the "
                         "cleanup broker installs root-owned code, so run this command "
                         f"from {where}. Migrating the remote "
-                        f"(`sb remote service migrate {name} --confirm --json`) also "
+                        f"(`sb remote service migrate {shown} --confirm --json`) also "
                         "works, but replaces the runtime for every controller using it")
                 command = (
                     # sb-src is the compatibility link to the current
@@ -1220,7 +1223,8 @@ def _cmd_service(args, as_json: bool) -> None:
             payload["error"]["job_count"] = exc.job_count
     if as_json:
         print(json.dumps(payload))
-        if operation in ("status", "capability", "refresh", "migrate") and not payload["ok"]:
+        if operation in ("status", "capability", "refresh", "migrate",
+                         "cleanup-broker") and not payload["ok"]:
             raise SystemExit(1)
     elif payload["ok"]:
         print(f"remote service {name}: {payload['status']}")

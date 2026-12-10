@@ -3938,25 +3938,30 @@ class TestRemoteServiceCommand(unittest.TestCase):
         only "migrate", which replaces every controller's runtime (244fbbaa)."""
         args = types.SimpleNamespace(name="cleanup-broker", ssh_url="myvps", confirm=True)
         commit = "c" * 40
-        for source, expected in ((commit, f"Sandbox checkout at commit {commit}"),
-                                 (None, "`sb remote service status myvps --json`")):
-            status = {"probe_state": "complete", "ownership": "proven",
-                      "runtime_revision_state": "mismatch",
-                      "installed_source_revision": source}
-            with self.subTest(source=source), \
-                    patch.object(remote_cmd.sr, "get_remote", return_value={"ssh": "registered-target"}), \
-                    patch.object(remote_cmd.sr, "remote_mcp_service_status", return_value=status), \
-                    patch.object(remote_cmd.sr, "ssh_run",
-                                 side_effect=AssertionError("nothing is installed")), \
-                    redirect_stdout(StringIO()) as output:
-                remote_cmd._cmd_service(args, as_json=True)
-            payload = json.loads(output.getvalue())
-            self.assertFalse(payload["ok"])
-            message = payload["error"]["message"]
-            self.assertIn(expected, message)
-            self.assertIn("`sb remote service migrate myvps --confirm --json`", message)
-            self.assertNotIn("redacted", message)
-            self.assertLess(message.index(expected), message.index("Migrating"))
+        # A name equal to its SSH host would be redacted, so it becomes <remote>.
+        for ssh, shown in (("registered-target", "myvps"), ("deploy@myvps", "<remote>")):
+            for source, expected in ((commit, f"Sandbox checkout at commit {commit}"),
+                                     (None, f"`sb remote service status {shown} --json`")):
+                status = {"probe_state": "complete", "ownership": "proven",
+                          "runtime_revision_state": "mismatch",
+                          "installed_source_revision": source}
+                with self.subTest(ssh=ssh, source=source), \
+                        patch.object(remote_cmd.sr, "get_remote", return_value={"ssh": ssh}), \
+                        patch.object(remote_cmd.sr, "remote_mcp_service_status", return_value=status), \
+                        patch.object(remote_cmd.sr, "ssh_run",
+                                     side_effect=AssertionError("nothing is installed")), \
+                        redirect_stdout(StringIO()) as output, \
+                        self.assertRaises(SystemExit) as exited:
+                    remote_cmd._cmd_service(args, as_json=True)
+                # A refusal in JSON mode exits non-zero, so scripts see it.
+                self.assertEqual(exited.exception.code, 1)
+                payload = json.loads(output.getvalue())
+                self.assertFalse(payload["ok"])
+                message = payload["error"]["message"]
+                self.assertIn(expected, message)
+                self.assertIn(f"`sb remote service migrate {shown} --confirm --json`", message)
+                self.assertNotIn("redacted", message)
+                self.assertLess(message.index(expected), message.index("Migrating"))
 
     def test_confirmed_migration_refuses_incomplete_probe_before_upload(self):
         with tempfile.TemporaryDirectory() as d:

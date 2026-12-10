@@ -1243,7 +1243,8 @@ one Cloudflare zone, and the zone must be listed in `tailnet_names.zones` in
   image activation or a private login service;
 - the zone is not a Cloudflare zone apex the hosting token can manage;
 - a host name has any record the target did not create, or names exist below it: by RFC
-  4592 the wildcard would not answer for it (`wildcard_name_ineligible`);
+  4592 the wildcard would not answer for it (`wildcard_name_ineligible`). Names under
+  `cloudflare.external_dns` are skipped (see that section below);
 - `*.<zone>` holds anything but exactly one DNS-only row per origin address family: a
   proxied row, another address, a second row, a CNAME, or an AAAA when the remote has no
   IPv6 (`wildcard_dns_conflict`). Sandbox never rewrites this record.
@@ -1269,6 +1270,7 @@ Apply then:
    saved it, and a name is retired only when all its saved rows qualify (AAAA first),
    so no name is left with an address of one family only; every other row stays in
    state for `host destroy`. A recovered edge keeps the rows for the next apply.
+   Records at a `cloudflare.external_dns` name are never retired.
 
 The shared record and certificate belong to the remote, not to a target: destroy and the
 reaper remove only the target's route and its own certificate directory, and
@@ -1319,6 +1321,8 @@ For each listed name:
   at the name and names below it (for example a Cloudflare-for-SaaS custom hostname's
   CNAME, `_acme-challenge` and `_cf-custom-hostname` records) do not refuse the apply,
   and the switch to the wildcard never retires a record this target wrote there.
+  The wildcard is no fallback for that name: if its own records go while names below
+  it remain, the wildcard still does not answer for it, and Sandbox does not check.
 
 Every other name keeps the usual rules: wildcard routes, drift and ownership checks, and
 the conflicting-CNAME refusal still apply to it. Validation refuses an entry that is not a

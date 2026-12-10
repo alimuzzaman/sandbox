@@ -169,7 +169,10 @@ def _blocked(
                 "or a raw network count."
             ),
         },
-        "retryable": False,
+        # Unavailable means the probe or its read failed, not a proven state:
+        # the same request can succeed moments later (incidents fb1c20e4,
+        # 415882ea). Exhaustion and invalid evidence stay non-retryable.
+        "retryable": state == "unavailable",
         "side_effects": {"staging_started": False, "network_allocation_started": False},
     }
     blocked.update(extra or {})

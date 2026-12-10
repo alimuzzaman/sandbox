@@ -371,12 +371,23 @@ class RoundTwoTests(unittest.TestCase):
             release.wait(5)
             return None
         try:
-            with patch.object(check, "DEADLINE_SECONDS", 0.3), \
-                    self.assertRaises(RemoteNotReadyError) as caught:
-                gate.require_ready("/work/project", "vps", probes=_probes(
+            with patch.object(check, "DEADLINE_SECONDS", 0.3):
+                proof = gate.require_ready("/work/project", "vps", probes=_probes(
                     self.home, capacity_decision=missing, propose=slow_proposal))
         finally:
             release.set()
+        # The completed row is kept (not replaced by a timeout); missing pool
+        # evidence is unknown and does not refuse (audit finding 9).
+        found = {item["aspect"]: item for item in proof["rows"]}
+        self.assertEqual((found["capacity"]["state"], found["capacity"]["reason"]),
+                         ("unknown", "missing_pool_evidence"))
+
+    def test_exhausted_capacity_still_refuses(self):
+        exhausted = lambda _r, *, remote_name: {  # noqa: E731
+            "ok": False, "code": "docker_network_subnet_exhausted"}
+        with self.assertRaises(RemoteNotReadyError) as caught:
+            gate.require_ready("/work/project", "vps", probes=_probes(
+                self.home, capacity_decision=exhausted))
         self.assertEqual(caught.exception.code, "remote_not_ready_capacity")
 
     def test_ownership_not_applicable_after_failed_ensure_or_instance_delete(self):

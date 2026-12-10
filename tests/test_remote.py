@@ -3933,6 +3933,31 @@ class TestRemoteServiceCommand(unittest.TestCase):
         self.assertEqual(payload["status"], "degraded")
         self.assertEqual(payload["error"]["code"], "remote_service_probe_transport_failed")
 
+    def test_cleanup_broker_mismatch_points_at_the_installed_source_first(self):
+        """The exact match stays (root install); the remedy no longer says
+        only "migrate", which replaces every controller's runtime (244fbbaa)."""
+        args = types.SimpleNamespace(name="cleanup-broker", ssh_url="myvps", confirm=True)
+        commit = "c" * 40
+        for source, expected in ((commit, f"Sandbox checkout at commit {commit}"),
+                                 (None, "`sb remote service status myvps --json`")):
+            status = {"probe_state": "complete", "ownership": "proven",
+                      "runtime_revision_state": "mismatch",
+                      "installed_source_revision": source}
+            with self.subTest(source=source), \
+                    patch.object(remote_cmd.sr, "get_remote", return_value={"ssh": "registered-target"}), \
+                    patch.object(remote_cmd.sr, "remote_mcp_service_status", return_value=status), \
+                    patch.object(remote_cmd.sr, "ssh_run",
+                                 side_effect=AssertionError("nothing is installed")), \
+                    redirect_stdout(StringIO()) as output:
+                remote_cmd._cmd_service(args, as_json=True)
+            payload = json.loads(output.getvalue())
+            self.assertFalse(payload["ok"])
+            message = payload["error"]["message"]
+            self.assertIn(expected, message)
+            self.assertIn("`sb remote service migrate myvps --confirm --json`", message)
+            self.assertNotIn("redacted", message)
+            self.assertLess(message.index(expected), message.index("Migrating"))
+
     def test_confirmed_migration_refuses_incomplete_probe_before_upload(self):
         with tempfile.TemporaryDirectory() as d:
             with _patched_config_local(Path(d) / "sandbox.local.yml"):

@@ -145,7 +145,10 @@ def capacity(capacity_decision: Callable, remote: dict, name: str) -> dict:
         return row("capacity", "ready")
     evidence = decision.get("evidence") if isinstance(decision.get("evidence"), dict) else {}
     if evidence.get("reason") == "missing_pool_evidence":
-        return row("capacity", "not_ready", reason="missing_pool_evidence",
+        # Not proof of a full host: a job may need no new network, and the
+        # deploy-time admission still decides for the jobs that do.
+        return row("capacity", "unknown", reason="missing_pool_evidence",
+                   probe_state="partial",
                    remedy=f"./sb remote network-range propose {name}")
     if decision.get("code") == "docker_network_subnet_exhausted":
         return row("capacity", "not_ready", reason="subnet_exhausted",

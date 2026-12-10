@@ -111,8 +111,11 @@ class RowStateTests(unittest.TestCase):
             lambda _r, *, remote_name: {"ok": True}, REMOTE, "vps")["state"], "ready")
         missing = rows.capacity(lambda _r, *, remote_name: {
             "ok": False, "evidence": {"reason": "missing_pool_evidence"}}, REMOTE, "vps")
-        self.assertEqual((missing["state"], missing["reason"]),
-                         ("not_ready", "missing_pool_evidence"))
+        # Missing pool evidence is not proof of a full host (fragile-gates
+        # audit finding 9, incident 6cb21a0d): unknown, which never refuses.
+        self.assertEqual((missing["state"], missing["reason"], missing["probe_state"]),
+                         ("unknown", "missing_pool_evidence", "partial"))
+        self.assertEqual(missing["remedy"], "./sb remote network-range propose vps")
         exhausted = rows.capacity(lambda _r, *, remote_name: {
             "ok": False, "code": "docker_network_subnet_exhausted"}, REMOTE, "vps")
         self.assertEqual(exhausted["reason"], "subnet_exhausted")

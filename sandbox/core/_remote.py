@@ -4250,10 +4250,14 @@ def opaque(kind, value):
 
 
 def load_pools():
+    # Absent or empty pools are a proven state; a failed read is not, so it
+    # gets its own code and the controller treats it as retryable.
     try:
         config = json.loads(CONFIG.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
+    except FileNotFoundError:
         fail("docker_address_pools_unavailable", "daemon address-pool configuration is unavailable")
+    except (OSError, UnicodeError, ValueError):
+        fail("docker_address_pools_unreadable", "daemon address-pool configuration could not be read")
     rows = config.get("default-address-pools") if isinstance(config, dict) else None
     if not isinstance(rows, list) or not rows:
         fail("docker_address_pools_unavailable", "daemon address-pool configuration is unavailable")

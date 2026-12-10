@@ -1145,9 +1145,23 @@ def _cmd_service(args, as_json: bool) -> None:
                     raise RuntimeError(
                         observed.get("probe_error") or "remote_service_probe_unavailable")
                 if observed.get("runtime_revision_state") != "match":
+                    # The exact match stays: this installs root-owned code, so
+                    # it must be the code this operator checked out. Migrating
+                    # replaces the runtime every controller on the remote uses,
+                    # so it is the second choice (audit, incident 244fbbaa).
+                    # No "./sb": the error path redacts path-like text.
+                    source = observed.get("installed_source_revision")
+                    source = source if isinstance(source, str) \
+                        and re.fullmatch(r"[0-9a-f]{40}", source) else None
+                    where = (f"a Sandbox checkout at commit {source}" if source else
+                             "a Sandbox checkout at the installed revision "
+                             f"(`sb remote service status {name} --json`)")
                     raise ValueError(
-                        "remote runtime revision does not match; run "
-                        f"`./sb remote service migrate {name} --confirm --json` first")
+                        "remote runtime revision does not match this checkout; the "
+                        "cleanup broker installs root-owned code, so run this command "
+                        f"from {where}. Migrating the remote "
+                        f"(`sb remote service migrate {name} --confirm --json`) also "
+                        "works, but replaces the runtime for every controller using it")
                 command = (
                     # sb-src is the compatibility link to the current
                     # release (sandbox.remote_runtime.releases).

@@ -432,6 +432,43 @@ else:
         self.assertNotIn("customer-network", process.stdout)
         self.assertNotIn("sandbox-network", process.stdout)
 
+    def _probe_pools(self, prepare):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "daemon.json"
+            prepare(config)
+            source = _remote._REMOTE_NETWORK_CAPACITY_PROGRAM.replace(
+                'Path("/etc/docker/daemon.json")', f"Path({str(config)!r})")
+            process = subprocess.run([sys.executable, "-c", source], capture_output=True,
+                                     text=True, env=synthetic_environment(), check=False)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return json.loads(process.stdout.strip().splitlines()[-1])
+
+    def test_a_failed_pool_read_is_retryable_not_missing_evidence(self):
+        """Audit finding 9 (incidents fb1c20e4, 415882ea): a read failure is
+        not a proven state, so the same request may succeed on retry."""
+        payload = self._probe_pools(lambda config: config.write_text("{not json"))
+        self.assertEqual(payload["code"], "docker_address_pools_unreadable")
+        result = evaluate_network_capacity(payload, remote_name="vps")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["evidence"]["reason"], "probe_not_successful")
+        self.assertTrue(result["retryable"])
+
+    def test_no_pool_configuration_is_still_missing_evidence(self):
+        for name, prepare in (("absent", lambda config: None),
+                              ("no pools", lambda config: config.write_text("{}"))):
+            with self.subTest(name):
+                payload = self._probe_pools(prepare)
+                self.assertEqual(payload["code"], "docker_address_pools_unavailable")
+                result = evaluate_network_capacity(payload, remote_name="vps")
+                self.assertEqual(result["evidence"]["reason"], "missing_pool_evidence")
+                self.assertFalse(result["retryable"])
+
+    def test_an_unreachable_probe_is_retryable(self):
+        for evidence_value in (None, {"ok": False, "status": "unavailable",
+                                      "code": "probe_output_unavailable"}):
+            with self.subTest(evidence=evidence_value):
+                self.assertTrue(evaluate_network_capacity(evidence_value)["retryable"])
+
     def test_probe_reported_reason_is_restricted_to_safe_identifier(self):
         result = evaluate_network_capacity({
             "status": "partial", "reason": "password=secret",

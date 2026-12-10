@@ -1314,6 +1314,11 @@ For each listed name:
 - `host plan`, `host validate` and `host apply` name it (`external_dns` in JSON; a
   "DNS managed outside Sandbox" line in text), and `host destroy` lists it as left
   untouched.
+- With `cloudflare.dns: wildcard` the name still sits under the zone and is served
+  with the shared wildcard certificate, but the wildcard preflight skips it: records
+  at the name and names below it (for example a Cloudflare-for-SaaS custom hostname's
+  CNAME, `_acme-challenge` and `_cf-custom-hostname` records) do not refuse the apply,
+  and the switch to the wildcard never retires a record this target wrote there.
 
 Every other name keeps the usual rules: wildcard routes, drift and ownership checks, and
 the conflicting-CNAME refusal still apply to it. Validation refuses an entry that is not a

@@ -62,9 +62,12 @@ class ValidationTests(unittest.TestCase):
                                      "dns": "wildcard"}
         self.refused(environment, "requires DNS-only ACME")
 
-    def test_external_dns_cannot_be_combined(self):
-        self.refused(_wildcard(external_dns=["mockups.dev.example.test"]),
-                     "cannot be combined with cloudflare.external_dns")
+    def test_external_dns_names_are_allowed_and_still_plan_no_records(self):
+        # A Cloudflare-for-SaaS custom hostname keeps its own records (sb feedback 143be08a).
+        validated = _validate(_wildcard(external_dns=["mockups.dev.example.test"]))
+        self.assertEqual(hosting.wildcard_zone(validated), ZONE)
+        self.assertEqual(hosting.external_dns_hostnames(validated), ["mockups.dev.example.test"])
+        self.assertEqual(hosting.desired_plan(validated, ORIGIN)["records"], [])
 
     def test_names_under_two_zones_are_refused(self):
         environment = _wildcard()
@@ -346,6 +349,24 @@ class ApplyHelperTests(unittest.TestCase):
         (_cert, _key, certificate), _ = self.run_helper(state_entry)
         self.assertEqual(certificate["issuer"], "wildcard-acme")
 
+    def test_an_external_name_is_not_checked_but_every_other_name_still_is(self):
+        # wp-store-notice: a CNAME to the xCloud edge plus _acme-challenge and
+        # _cf-custom-hostname below it, none written by this target.
+        external = "mockups.dev.example.test"
+        self.validated = _validate(_wildcard(external_dns=[external]))
+        foreign = {"mockups.dev.example.test": [{"id": "cname", "type": "CNAME"}]}
+        self.client.records.side_effect = lambda zone_id, name: foreign.get(name, [])
+        self.client.records_under.side_effect = lambda zone_id, name: (
+            [{"name": "_acme-challenge." + name}] if name == external else [])
+        (_cert, _key, certificate), _ = self.run_helper()
+        self.assertEqual(certificate["issuer"], "wildcard-acme")
+        checked = {call.args[1] for call in self.client.records.call_args_list}
+        self.assertNotIn(external, checked)
+        self.assertNotIn(external, {call.args[1] for call in self.client.records_under.call_args_list})
+        self.assertIn("s7k2.dev.example.test", checked)
+        foreign["s7k2.dev.example.test"] = [{"id": "other", "type": "A"}]
+        self.refused("s7k2.dev.example.test has its own A record")
+
     def test_caddy_front_door_is_refused_by_the_helper_and_the_edge_preflight(self):
         caddy = {**ENTRY, "front_door": "caddy"}
         self.refused("nginx front door", entry=caddy)
@@ -403,6 +424,17 @@ class RetireRecordTests(unittest.TestCase):
         deleted = [call.args[2] for call in client.restore_record.call_args_list]
         self.assertEqual(deleted, ["ok-aaaa", "ok-a"])
         self.assertEqual({row["created_id"] for row in kept}, {"split-a", "split-aaaa"})
+
+    def test_a_dns_external_name_is_never_retired(self):
+        mine, external = self.row("mine"), self.row("ext")
+        state = {"hosts": {self.KEY: {"records": [mine, external],
+                                      "dns_external": [f"EXT.{ZONE}."]}}}
+        client = MagicMock()
+        rows = {"mine": mine["applied"], "ext": external["applied"]}
+        client.record.side_effect = lambda zone_id, record_id: rows.get(record_id)
+        kept = hosting_cmd._retire_wildcard_records(state, self.KEY, client)
+        client.restore_record.assert_called_once_with("z1", None, "mine")
+        self.assertEqual(kept, [external])
 
     def test_a_provider_failure_keeps_every_row(self):
         from sandbox.core import _cloudflare as cloudflare

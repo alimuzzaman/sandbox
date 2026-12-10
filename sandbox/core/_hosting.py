@@ -593,13 +593,15 @@ def _external_dns(cf: dict, routes: list[dict], *, proxied: bool) -> list[str] |
 
 def _validate_wildcard_dns(routes: list[dict], *, public_acme: bool,
                            external_dns: list[str] | None) -> None:
-    """``cloudflare.dns: wildcard``: every name is ``<label>.<zone>`` of one zone, DNS-only ACME."""
+    """``cloudflare.dns: wildcard``: every name is ``<label>.<zone>`` of one zone, DNS-only ACME.
+
+    ``external_dns`` names may be listed: another system owns their records (for
+    example a Cloudflare-for-SaaS custom hostname), so the wildcard never has to
+    answer for them. They still sit under the zone and are served by the route.
+    """
     if not public_acme:
         raise HostingError("cloudflare.dns: wildcard requires DNS-only ACME "
                            "(proxied: false, tls: acme)")
-    if external_dns:
-        raise HostingError("cloudflare.dns: wildcard cannot be combined with "
-                           "cloudflare.external_dns")
     zones = set()
     for route in routes:
         label, _, zone = route["hostname"].partition(".")

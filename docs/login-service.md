@@ -361,7 +361,8 @@ finds its `sandbox-login` and WordPress containers by their Compose labels, runs
 `create` takes the target's writer lock and needs the host's apply record; `list` and
 `revoke` run during an apply and after a re-lay, with the runtime the gate was started
 with (read from its container command), so a migrate without a reapply cannot make a
-live link read as absent. A stopped gate holds no links or sessions (they live on its
+live link read as absent; `create` refuses a gate started with another runtime until the
+stack is reapplied. A stopped gate holds no links or sessions (they live on its
 tmpfs): `list` shows none, and `revoke` of a link removes only its WordPress key. No
 gate container at all proves nothing, so both refuse. For `create` the controller makes the token and sends only its
 SHA-256; the server stores that hash and answers with the link id and gate hostname,

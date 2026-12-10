@@ -200,6 +200,24 @@ class LocatedShareTests(base.SettleTests):
         self.assertEqual(raised.exception.code, "owner_share_gate_unavailable")
         self.assertEqual(self.calls, [])
 
+    def test_a_gone_original_gate_proves_nothing_when_no_gate_is_found(self):
+        # Docker answers "No such object" for the original id and lists no gate at all:
+        # the CLI may point at another daemon, so the live link stays live.
+        self.seed(wordpress=False)
+        self.docker.gone.add(GATE_ID)
+        self.docker.containers[base.GATE_ID[:12]][0] = "9" * 64
+        self.docker.gone.add("9" * 64)
+        result = share.execute(self.request_for("revoke", LINK))
+        self.assertEqual(result["code"], "share_cleanup_pending")
+        self.assertEqual(self.stored()["grants"][0]["status"], "live")
+        self.assertEqual(self.calls, [])
+
+    def test_a_docker_failure_reading_the_gate_is_not_a_version_mismatch(self):
+        self.docker.command_fails = True
+        with self.assertRaises(ShareRefusal) as raised:
+            share.execute(self.request_for("list"))
+        self.assertEqual(raised.exception.code, "owner_share_gate_unavailable")
+
     def test_a_pending_link_past_its_expiry_settles_without_any_gate(self):
         # Prune keeps pending rows, so without this an unreadable gate blocks create for ever.
         operation = {"id": "o-" + "1" * 32, "verb": "revoke", "pid": 4242, "state": "unknown",

@@ -399,7 +399,10 @@ def original_gate_stopped(located: "LocatedGate", gate_id) -> bool:
             timeout=10)
     except (OSError, subprocess.SubprocessError):
         raise _refuse("owner_share_gate_unavailable") from None
-    if result.returncode and "No such object" in (result.stderr or "") and not result.stdout.strip():
+    # "No such object" proves removal only on the daemon that runs this stack: when
+    # labels find no gate container at all, the CLI may be pointed at another one.
+    if (result.returncode and "No such object" in (result.stderr or "") and not result.stdout.strip()
+            and (located.gate_id is not None or located.gate_stopped)):
         return True
     if not result.returncode and result.stdout.strip() == "false":
         return True
@@ -446,7 +449,11 @@ def locate(request: PanelRequest, slug: str | None = None, *,
     gate_source = None
     if gate_id is not None:
         try:
-            gate_source = login.gate_runtime_source(magic_login.container_command(gate_id, env=env, run=run))
+            command = magic_login.container_command(gate_id, env=env, run=run)
+        except magic_login.SignInError:
+            raise _refuse("owner_share_gate_unavailable") from None
+        try:
+            gate_source = login.gate_runtime_source(command)
         except login.LoginServiceError:
             gate_source = None
     wordpress_id = None

@@ -212,15 +212,21 @@ def service_containers(compose_project: str, service: str, *, env: dict,
 
 
 def container_command(container: str, *, env: dict, run=subprocess.run) -> object:
-    """A container's command (``Config.Cmd``) as Docker reports it, or None when unreadable."""
+    """A container's command (``Config.Cmd``) as Docker reports it; None when it is not JSON.
+
+    A Docker failure refuses, so a slow daemon is never mistaken for another version.
+    """
     if not _CONTAINER.fullmatch(container):
         return None
     try:
         result = run(["docker", "inspect", "--type", "container", "--format", "{{json .Config.Cmd}}", container],
                      env=env, capture_output=True, text=True, timeout=20, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode or len(result.stdout or "") > 2 * 1048576:
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SignInError(DOCKER_UNAVAILABLE, f"docker could not inspect the container ({type(exc).__name__})") from None
+    if result.returncode:
+        raise SignInError(DOCKER_UNAVAILABLE, "docker could not inspect the container (exit "
+                          f"{result.returncode}): {_tail(result.stderr)}")
+    if len(result.stdout or "") > 2 * 1048576:
         return None
     try:
         return json.loads(result.stdout)

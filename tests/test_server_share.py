@@ -278,6 +278,34 @@ class JoinedShareTests(unittest.TestCase):
         self.assertIs(server_share.joined_entry(REMOTE, target=None, name=SLUG), ENTRY)
 
 
+class GateHelperTests(unittest.TestCase):
+    """login.gate_state and login.gate_runtime_source: what proves a gate stopped or its runtime."""
+
+    def test_only_all_stopped_containers_prove_the_gate_stopped(self):
+        from sandbox.hosting import login_service as login
+        a, b = "a" * 64, "b" * 64
+        cases = {"exited": ([(a, "exited")], (None, True)), "created_dead": ([(a, "created"), (b, "dead")], (None, True)),
+                 "none": ([], (None, False)), "paused": ([(a, "paused")], (None, False)),
+                 "restarting": ([(a, "restarting")], (None, False)), "removing": ([(a, "removing")], (None, False)),
+                 "exited_and_paused": ([(a, "exited"), (b, "paused")], (None, False)),
+                 "running": ([(a, "running"), (b, "exited")], (a, False))}
+        for name, (rows, expected) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(login.gate_state(rows), expected)
+        with self.assertRaises(login.LoginServiceError):
+            login.gate_state([(a, "running"), (b, "running")])
+
+    def test_only_the_loader_with_one_base64_runtime_is_accepted(self):
+        from sandbox.hosting import login_service as login
+        self.assertEqual(login.gate_runtime_source(["python3", "-c", login._LOADER, "QUJD+/=="]), "QUJD+/==")
+        for command in (None, "python3", ["python3", "-c", login._LOADER], ["python3", "-c", login._LOADER, "QQ==", "x"],
+                        ["python3", "-c", "other", "QQ=="], ["python3", "-c", login._LOADER, "a-b"],
+                        ["python3", "-c", login._LOADER, "QQ==\n"], ["python3", "-c", login._LOADER, ""],
+                        ["python3", "-c", login._LOADER, "Q" * 1048577], ["python3", "-c", login._LOADER, 1]):
+            with self.subTest(command=str(command)[:40]), self.assertRaises(login.LoginServiceError):
+                login.gate_runtime_source(command)
+
+
 class HereContainerTests(unittest.TestCase):
     """The --here side reaches the gate and WordPress by Compose labels and docker exec."""
 
@@ -342,6 +370,24 @@ class HereContainerTests(unittest.TestCase):
                     server_share._site_here(self.validated, OWNER, verb, "share", *extra)
                 self.assertEqual(raised.exception.code, "site_runtime_unknown")
         self.assertEqual(self.runs, [])
+
+    def test_mint_refuses_a_gate_started_by_another_version(self):
+        from sandbox.hosting import login_service
+        with self.assertRaises(login_service.LoginServiceError) as raised:
+            server_share._site_here(self.validated, OWNER, "mint", "share", input_data="{}")
+        self.assertEqual(raised.exception.code, "site_runtime_unknown")
+        self.assertEqual(self.runs, [])
+        self.gate_source = login_service._runtime_source()
+        server_share._site_here(self.validated, OWNER, "mint", "share", input_data="{}")
+        self.assertEqual(self.runs[0][-4:], [login_service._runtime_source(), "site", "mint", "share"])
+
+    def test_a_docker_failure_is_not_reported_as_another_version(self):
+        from sandbox.hosting import magic_login
+        with patch.object(magic_login, "container_command",
+                          side_effect=magic_login.SignInError("docker_unavailable", "docker timed out")):
+            with self.assertRaises(share.ShareRefusal) as raised:
+                server_share._site_here(self.validated, OWNER, "list", "share")
+        self.assertEqual(raised.exception.code, "share_failed")
 
     def test_no_gate_container_at_all_proves_nothing(self):
         self.running["sandbox-login"] = []

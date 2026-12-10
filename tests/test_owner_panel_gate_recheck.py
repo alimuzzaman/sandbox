@@ -37,6 +37,7 @@ class _Docker:
         self.ps_fails = False
         # Full ids `docker ps -a` no longer lists (removed containers).
         self.gone = set()
+        self.command_fails = False
         # `docker inspect` of a full id that is no longer in `containers`: "true"/"false", else gone.
         self.states = {}
         self.reply = {"ok": True, "config_digest": access["gate_config_digest"],
@@ -63,6 +64,8 @@ class _Docker:
                      and wanted.get("com.docker.compose.service", service) == service]
             return subprocess.CompletedProcess(argv, 0, "".join(lines), "")
         if argv[:5] == ["docker", "inspect", "--type", "container", "--format"] and argv[5] == "{{json .Config.Cmd}}":
+            if self.command_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "context deadline exceeded\n")
             commands = {row[0]: row[5] for row in self.containers.values()}
             if argv[6] not in commands:
                 return subprocess.CompletedProcess(argv, 1, "", f"Error: No such object: {argv[6]}\n")

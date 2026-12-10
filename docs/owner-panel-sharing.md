@@ -101,7 +101,9 @@ refuses `owner_share_upgrade_required` and records nothing. The gate
 keeps links and sessions on a tmpfs, which a stop, restart or replacement erases. So
 when `docker inspect` of the exact container a link was minted into says it is gone
 or not running, the link is recorded revoked (audit code `gate_replaced`) with no gate
-exec; not finding a gate by label is not enough on its own. Otherwise revoke runs on
+exec. "Gone" counts only when Docker also lists this stack's gate service, running or
+stopped: with no gate container at all the CLI may be pointed at another daemon, so
+the link stays pending. Not finding a gate by label is not enough on its own. Otherwise revoke runs on
 the running gate, where an unknown id counts as absent. A gate service whose containers
 Docker lists all stopped holds nothing: list shows no links and a session revoke
 succeeds. Finding no gate container at all proves nothing (another daemon, another
@@ -110,7 +112,7 @@ and a session revoke refuses `owner_share_gate_unavailable`. A pending row does 
 hide the gate's links: list returns them with `partial_reasons: ["cleanup_pending"]`,
 and a session revoke does not wait for it. A link past its expiry admits no one,
 keeps no session alive and its WordPress key signs no one in, so it is recorded
-revoked before any Docker read. Otherwise a WordPress key is removed from the running
+revoked (audit code `expired`) before any Docker read. Otherwise a WordPress key is removed from the running
 WordPress container, and a key whose WordPress container is not running keeps the row
 pending until it runs or the link expires. A failed `docker ps` refuses and records
 nothing.

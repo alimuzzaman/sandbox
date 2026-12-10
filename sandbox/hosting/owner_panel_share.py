@@ -181,7 +181,8 @@ def _reconcile(store, request, row, *, effects, cache=None):
             item["status"] = "revoked"
             store.save(row)
             _audit(store, request, "revoke", outcome="ok", link_id=item["id"], expires_at=item["expires_at"],
-                   code="gate_replaced" if item.get("gate_replaced") else None)
+                   code="gate_replaced" if item.get("gate_replaced") else (
+                       "expired" if item["expires_at"] <= time.time() else None))
     if all(item["status"] == "revoked" for item in row["grants"]):
         row["phase"] = "revoked"
         store.save(row)

@@ -169,8 +169,8 @@ def _site_here(validated: dict, owner, verb: str, name: str, *extra: str,
     """One site verb in the running login service, by its container id.
 
     List and revoke run the gate's own runtime (its container command), so a
-    migrate without a reapply never makes a live link read as absent. Create runs
-    this checkout's, which its applied-state checks already require.
+    migrate without a reapply never makes a live link read as absent. Mint and
+    capabilities run this checkout's and refuse a gate started with another one.
     """
     from sandbox.commands.hosting import _remote_failure_message
     from sandbox.hosting import login_service as login, magic_login
@@ -183,16 +183,23 @@ def _site_here(validated: dict, owner, verb: str, name: str, *extra: str,
         raise ShareRefusal("share_failed", exc.detail) from None
     if gate is None:
         if not stopped:
-            raise RuntimeError("no share gate container was found for this stack; start or reapply it")
+            raise RuntimeError("no stopped or running share gate container was found for this stack; "
+                               "start or reapply it")
         if verb == "list":
             return {"ok": True, "links": [], "sessions": []}
         if verb == "revoke":
             raise login.LoginServiceError("site_link_unknown", "the share gate is stopped, so it holds "
                                           "no live link or session")
         raise RuntimeError("the share gate is not running; start or reapply the stack")
-    source = None
-    if verb in ("list", "revoke"):
+    try:
         source = login.gate_runtime_source(magic_login.container_command(gate, env=env))
+    except magic_login.SignInError as exc:
+        raise ShareRefusal("share_failed", exc.detail) from None
+    if verb not in ("list", "revoke"):
+        if source != login._runtime_source():
+            raise login.LoginServiceError("site_runtime_unknown", "the running share gate was started by "
+                                          "another Sandbox version; reapply the stack before creating links")
+        source = None
     argv = login.site_argv(verb, name, *extra, source=source)
     result = _docker_exec(gate, argv, owner, input_data=input_data, what="the login service")
     if result.returncode:

@@ -298,10 +298,36 @@ A running parent and its line share the slot whether or not the parent is idle w
 without handing it over, the next reap gives each uncovered running job a slot
 of its own, which keeps counting against the limit.
 
+Two small reserved lanes sit beside `max_parallel`, so a seconds-long step never
+waits behind long applies. Each takes a job ahead of older long jobs but keeps the
+workspace, instance and resource-floor checks:
+
+- the fast lane (decision 0002): a top-level `server-exec` job, or a `host follow`
+  control command, with a deadline of 120 s or less; `SANDBOX_JOB_FAST_LANE_SLOTS`
+  slots (default 2, at most 4);
+- the short lane (decision 0015): a top-level `exec` job (`sb job-start`) with a
+  deadline of 300 s or less and a cancel grace of 30 s or less (the default is
+  20 s); `SANDBOX_JOB_SHORT_LANE_SLOTS` slots (default 2, at most 4). Short jobs
+  start in order among themselves. Pass `--timeout 300` or less to a short read
+  step to use it. The lane goes by the deadline the supervisor enforces, not by
+  what the command does.
+
+Both counts are environment variables of the runtime service, not `jobs.scheduler`
+keys, so the policy keeps its wire shape.
+
+A queued job's `queue_reason` names why it waits: `capacity_busy` (every
+`max_parallel` slot is held, whether or not older jobs also wait), `queue_order`
+(a slot is free but an older job that could start goes first, or an older short
+job waits for the short lane), `workspace_busy` (another job holds its workspace), `instance_busy` (another
+WordPress exec holds the instance), `resource_floor` (free memory or disk is under the
+floor), or a `job_policy_*` code. Rows queued by a runtime from before decision 0015
+show `workspace_or_capacity_busy`, which admission still reads the same way. A lane
+job's queue position counts the older long jobs it will pass.
+
 Admission does not wait for anyone to read a status. A drain offers free slots to
 queued jobs in order and stops at the first host-wide refusal (no slot, the resource
 floor, an invalid policy); with no slot free it still starts nested jobs that can run
-on their parent's slot. It runs:
+on their parent's slot, and jobs a free reserved-lane slot admits. It runs:
 
 - when a job's supervisor finishes and releases its slot;
 - when a status read or a cancel releases a slot;

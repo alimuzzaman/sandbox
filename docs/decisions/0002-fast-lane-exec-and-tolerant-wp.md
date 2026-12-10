@@ -244,3 +244,7 @@ Non-goals:
   carries cadence, timeout, delay and exclusion globs, not a reviewed plan;
   each run plans on the host at run time with the code that applies it.
   `host_memory/remote.py` stays strict.
+- 2026-12-10: The drain no longer skips a queued fast-lane job while every
+  normal slot is held, so a freed reserved slot reaches it without a status
+  read. Reserved fast-lane slots stay -1..-4; decision 0015 adds a short lane
+  numbered from -101.

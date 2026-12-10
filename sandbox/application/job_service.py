@@ -1305,7 +1305,7 @@ class JobService:
         Each job goes through the normal admission path of ``get``. The pass
         stops at the first host-wide refusal (no slot, floor, policy), except
         that with no slot free it keeps looking for nested jobs that run on
-        their waiting parent's slot, and
+        their waiting parent's slot and for jobs a reserved lane admits, and
         continues past refusals that concern one job (its workspace, an older
         job first, already admitted, a dependency wait, a launch failure).
         Re-entrant calls in the same thread are no-ops. Returns the ids of the
@@ -1333,9 +1333,10 @@ class JobService:
                     full = scheduler.free_slots() <= 0
                     borrowing = scheduler.can_borrow(job_id) if (
                         not full or scheduler.is_nested(job_id)) else False
-                    if full and not borrowing:
+                    if full and not borrowing and not scheduler.lane_has_room(job_id):
                         # No slot for this one, but a nested job further on may
-                        # still run on its waiting parent's slot.
+                        # still run on its waiting parent's slot, and a short
+                        # job on a free reserved lane slot (decisions 0002, 0015).
                         continue
                     scheduler.last_refusal = None
                     held_before = scheduler.holds_slot(job_id) or scheduler.is_admitted(job_id)

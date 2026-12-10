@@ -291,7 +291,7 @@ class BlockedOlderJobTests(HostCase):
         older = self.host.submit("w")
         younger = self.host.submit("x")
         self.assertIn(younger, self.host.launched)
-        self.assertEqual(self.host.state(older), ("queued", "workspace_or_capacity_busy"))
+        self.assertEqual(self.host.state(older), ("queued", "workspace_busy"))
 
     def test_a_same_workspace_pair_starts_the_older(self):
         self.host.scheduler.max_parallel = 1
@@ -440,10 +440,11 @@ class EdgeCaseTests(HostCase):
         self.host.service.drain_queue()
         self.assertIn(waiting, self.host.launched)
 
-    def test_a_waiting_job_keeps_the_existing_reason_value(self):
+    def test_a_waiting_job_names_why_it_waits(self):
+        # Decision 0015: the reason says capacity, workspace or order.
         self.host.submit("w0")
         waiting = self.host.submit("wa")
-        self.assertEqual(self.host.state(waiting), ("queued", "workspace_or_capacity_busy"))
+        self.assertEqual(self.host.state(waiting), ("queued", "capacity_busy"))
 
 
 class DrainAfterReleaseTests(unittest.TestCase):

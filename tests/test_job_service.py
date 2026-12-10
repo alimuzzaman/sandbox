@@ -483,7 +483,7 @@ class JobServiceTests(unittest.TestCase):
             )
             projected.mkdir()
             blocked = service.get(accepted["job_id"], reconcile=False)
-            self.assertEqual(blocked["queue_reason"], "workspace_or_capacity_busy")
+            self.assertEqual(blocked["queue_reason"], "workspace_busy")
             self.assertEqual(jobs.get(accepted["job_id"])["queue_reason"],
                              "sync_generation_pending")
             service.get(accepted["job_id"], reconcile=False)

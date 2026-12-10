@@ -45,9 +45,50 @@ class ShapeGuardTests(unittest.TestCase):
                 entry = recorded["verbs"][verb]
                 self.assertEqual(
                     entry["digest"], shapes.verb_digest(current, verb),
-                    "a verb's payloads changed; run "
+                    "a verb's payloads or CLI flags changed; bump "
+                    "CONTROL_PROTOCOL_SPOKEN, then run "
                     "`python -m sandbox.remote_runtime.shapes --write`")
+                self.assertEqual(entry["files"], shapes.verb_files(verb))
                 self.assertTrue(1 <= entry["since"] <= recorded["spoken"])
+
+    def test_every_readiness_caller_counts_for_job_exec(self):
+        """Readiness admits job.exec by its minimum, so every module that
+        gates a submission with ``require_ready`` must be read by the job.exec
+        digest. ``commands/hosting.py`` (push-local) is exempt: its identity
+        read still applies the global rule before any transfer."""
+        import re
+        exempt = {"sandbox/readiness/gate.py", "sandbox/commands/hosting.py"}
+        call = re.compile(r"(?<![\w.])require_ready\(|readiness=require_ready\b")
+        covered = set(shapes.verb_files("job.exec"))
+        callers = set()
+        for base in ("sandbox", "mcp"):
+            for path in (ROOT / base).rglob("*.py"):
+                relative = path.relative_to(ROOT).as_posix()
+                if call.search(path.read_text(encoding="utf-8")):
+                    callers.add(relative)
+        self.assertIn("sandbox/commands/e2e.py", callers)
+        self.assertEqual(sorted(callers - exempt - covered), [],
+                         "add these to shapes.VERB_ARGV_SOURCES['job.exec']")
+
+    def test_writer_refuses_a_verb_change_under_the_same_protocol(self):
+        """A flag-only change does not move the payload shapes, so the verb
+        record must refuse it like a shape change (decision 0014)."""
+        job = shapes.VERB_SOURCES["job.exec"][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "src"
+            for path in shapes.verb_files("job.exec"):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("ARGV = ['job-start']\n")
+            manifest = Path(tmp) / "shapes.json"
+            data = {job: ["a"]}
+            recorded = {"spoken": 3, "format": shapes.FORMAT, "shapes": data,
+                        "verbs": shapes.verb_records(data, 3, root=root)}
+            manifest.write_text(json.dumps(recorded))
+            (root / job).write_text("ARGV = ['job-start', '--new']\n")
+            with self.assertRaisesRegex(ValueError, "bump CONTROL_PROTOCOL_SPOKEN"):
+                shapes.verb_records(data, 3, recorded["verbs"], root, same_protocol=True)
+            moved = shapes.verb_records(data, 4, recorded["verbs"], root, same_protocol=False)
+            self.assertEqual(moved["job.exec"]["since"], 4)
 
     def test_every_shape_source_exists_and_is_recorded(self):
         recorded = shapes.read_manifest()["shapes"]
@@ -337,7 +378,7 @@ class ShapeGuardTests(unittest.TestCase):
         job = shapes.VERB_SOURCES["job.exec"][0]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for path in shapes.VERB_SOURCES["job.exec"]:
+            for path in shapes.verb_files("job.exec"):
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_text("ARGV = ['job-start', '--json']\n")
             before = shapes.verb_digest({job: ["a"]}, "job.exec", root)

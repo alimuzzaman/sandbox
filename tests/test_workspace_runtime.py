@@ -1170,14 +1170,19 @@ class WorkspaceRuntimeTests(unittest.TestCase):
         """Decision 0014: a runtime behind on the global protocol, at or above
         the protocol where the job and workspace payloads last changed, is
         accepted; one below it is still refused."""
-        from sandbox.remote_runtime.protocol import ControlProtocol, local_protocol
-        from sandbox.remote_runtime.verdict import compatibility, required_protocol
-        local = local_protocol()
-        for spoken, expected in ((local.spoken - 1, None),
-                                 (required_protocol("job.exec") - 1,
-                                  "workspace_remote_revision_mismatch")):
-            verdict = compatibility(local_revision="a" * 24, installed_revision="b" * 24,
-                                    installed_protocol=ControlProtocol(spoken, 1)).as_mapping()
+        from unittest import mock
+        from sandbox.remote_runtime import verdict as v
+        from sandbox.remote_runtime.protocol import ControlProtocol
+        local, since = ControlProtocol(12, 1), 10
+        for patch in (mock.patch.object(v, "local_protocol", return_value=local),
+                      mock.patch.object(v, "required_protocol", return_value=since)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for spoken, expected in ((since, None), (local.spoken - 1, None),
+                                 (since - 1, "workspace_remote_revision_mismatch")):
+            verdict = v.compatibility(local_revision="a" * 24, installed_revision="b" * 24,
+                                      installed_protocol=ControlProtocol(spoken, 1),
+                                      local=local).as_mapping()
             with self.subTest(spoken=spoken), tempfile.TemporaryDirectory() as temp:
                 calls = []
                 service = WorkspaceService(

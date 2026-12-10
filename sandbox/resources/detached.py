@@ -62,9 +62,11 @@ def _source_identity(project_root: str) -> SourceIdentity:
 
 def _worker_flags(args, probe_budget: float) -> tuple[str, ...]:
     flags = ["--worker", "--budget", str(float(probe_budget))]
-    for name in ("thorough", "deep", "fast", "refresh"):
+    # Literal flags: the job.exec verb digest (decision 0014) reads them.
+    for name, flag in (("thorough", "--thorough"), ("deep", "--deep"),
+                       ("fast", "--fast"), ("refresh", "--refresh")):
         if bool(getattr(args, name, False)):
-            flags.append(f"--{name}")
+            flags.append(flag)
     return tuple(flags)
 
 

@@ -7,6 +7,7 @@ paths:
   - sandbox/remote_runtime/verdict.py
   - sandbox/remote_runtime/shapes.py
   - sandbox/remote_runtime/control_shapes.json
+  - sandbox/resources/detached.py
   - sandbox/readiness/rows.py
   - sandbox/application/workspace_service.py
   - sandbox/resources/cleanup_routine/host.py
@@ -68,11 +69,20 @@ mode, no change to checks that bind a remote-written artifact to its writer
   `remote_materialization`, `workspaces/content`, `storage_floor`, the runtime
   producers) plus every `receipt:` shape, and every CLI flag constant in
   those sources (argv is not a payload key, but a flag a newer controller
-  sends fails an older `sb` the same way). `--write` stores
-  `verbs.job.exec = {digest, since}` in `control_shapes.json`; `since` stays
-  while the digest is unchanged and moves to the current protocol when it
-  changes. The shape test fails when the recorded digest is stale, so the
-  minimum cannot drift. `verdict.admitted(status, verb)` admits a
+  sends fails an older `sb` the same way). `VERB_ARGV_SOURCES["job.exec"]`
+  adds, for flags only, the modules that build a readiness-gated job's remote
+  argv (`commands/e2e`, `ci`, `debug`, `runtime`, `lifecycle`,
+  `resources/detached`, the MCP job tools) and the runtime parsers
+  (`sandbox/cli.py`); a test fails when a module that calls `require_ready`
+  is in neither list. `--write` stores `verbs.job.exec = {digest, files,
+  since}` in `control_shapes.json`; `since` stays while the digest is
+  unchanged and moves to the current protocol when it changes. A changed
+  digest under the protocol the manifest already records is refused like a
+  changed shape: runtimes installed at that protocol before the change would
+  otherwise be admitted for a flag they lack. The shape test fails when the
+  recorded digest or file list is stale, so the minimum cannot drift. Adding
+  a file to a verb sets `since` to the current protocol; lower it only from
+  the manifest history. `verdict.admitted(status, verb)` admits a
   `protocol_newer` verdict when strict mode is off, the validated installed
   protocol is at least `since`, and the runtime still serves this controller.
   Readiness and the workspace preflight pass `"job.exec"`; every other caller
@@ -83,7 +93,10 @@ mode, no change to checks that bind a remote-written artifact to its writer
   differs. The payload keys alone have matched since 31; the runtime parser
   gained `sb workspace --checkout/--include` at 33. The controller does not
   send those flags, so 31 would also be safe, but the rule takes the
-  cautious value.
+  cautious value. Adding the argv modules left it at 33 (their flag
+  constants are the same at every manifest commit from 33 on, once
+  `detached.py`'s generated `--thorough/--deep/--fast/--refresh` are read as
+  the literals they now are).
 - **Rejected: a hand-kept table** (`REQUIRED_PROTOCOL = {"job.exec": 28, ...}`
   as the audit sketched). Nothing would fail when a job payload changed and
   the table did not.
@@ -113,6 +126,20 @@ mode, no change to checks that bind a remote-written artifact to its writer
   option). `adopt_compatible_join_revision` requires the tailnet join pins and
   refuses every other record.
 
+## Invariants / Traps
+
+- A job payload key, receipt or CLI flag change in a `job.exec` file needs a
+  `CONTROL_PROTOCOL_SPOKEN` bump; `--write` and the shape test refuse
+  otherwise. Build remote argv flags as string literals, never `f"--{name}"`,
+  or the digest cannot see them.
+- `host image push-local` runs readiness, so readiness no longer refuses a
+  `protocol_newer` runtime there; its identity read still applies the global
+  rule before any transfer, with a less specific message.
+- Readiness proofs are reused for 300 s keyed by the registered revision and
+  generation, not by the controller's protocol (unchanged by this decision).
+
 ## Decision Log
 
 - 2026-12-10: proposed with the fixes for audit findings 5, 8 and 10.
+- 2026-12-10: review fixes: argv modules count for `job.exec`, a verb change
+  under a recorded protocol is refused, behaviour tests use fixed numbers.

@@ -116,6 +116,25 @@ VERB_SOURCES = {
     ) + RUNTIME_PRODUCERS,
 }
 
+# Further modules whose CLI flags count for a verb: the commands that build
+# the remote argv of a readiness-gated job, and the runtime parsers that read
+# it. Their payload keys are not protocol shapes; only their flags are.
+# ``tests/test_remote_runtime_protocol_shapes.py`` fails when a module that
+# calls ``require_ready`` is in neither list.
+VERB_ARGV_SOURCES = {
+    "job.exec": (
+        "sandbox/cli.py",
+        "sandbox/commands/ci.py",
+        "sandbox/commands/debug.py",
+        "sandbox/commands/e2e.py",
+        "sandbox/commands/lifecycle.py",
+        "sandbox/commands/runtime.py",
+        "sandbox/resources/detached.py",
+        "mcp/wp-server/tools/jobs.py",
+        "mcp/wp-server/tools/wp.py",
+    ),
+}
+
 # Bumped when the fingerprint method changes (not the payloads): a manifest
 # recorded with an older format may be re-recorded under the same protocol.
 FORMAT = 10
@@ -358,7 +377,7 @@ def verb_flags(verb: str, root: Path = ROOT) -> list[str]:
     remote ``sb`` must also move the verb's minimum.
     """
     found = []
-    for path in VERB_SOURCES[verb]:
+    for path in VERB_SOURCES[verb] + VERB_ARGV_SOURCES.get(verb, ()):
         flags: set[str] = set()
         _flags(ast.parse((root / path).read_text(encoding="utf-8")), flags, _EMBEDDED_DEPTH)
         found.extend(f"{path}:{flag}" for flag in flags)
@@ -373,18 +392,40 @@ def verb_digest(shapes: dict, verb: str, root: Path = ROOT) -> str:
     return hashlib.sha256(json.dumps(subset, sort_keys=True).encode()).hexdigest()
 
 
-def verb_records(shapes: dict, spoken: int, recorded: dict | None = None) -> dict:
-    """``{verb: {"digest", "since"}}``; ``since`` moves to ``spoken`` on a change."""
+def verb_files(verb: str) -> list[str]:
+    """Every module a verb's digest reads, so a changed list is detectable."""
+    return sorted(set(VERB_SOURCES[verb]) | set(VERB_ARGV_SOURCES.get(verb, ())))
+
+
+def verb_records(shapes: dict, spoken: int, recorded: dict | None = None,
+                 root: Path = ROOT, *, same_protocol: bool = False) -> dict:
+    """``{verb: {"digest", "files", "since"}}``.
+
+    ``since`` stays while the digest is unchanged and moves to ``spoken`` when
+    it changes. With ``same_protocol`` (the manifest already records this
+    protocol and fingerprint format), a changed digest with the same file
+    list is refused: runtimes installed at that
+    protocol before the change would be admitted for a payload or flag they
+    do not know (decision 0014). A changed file list cannot be compared, so
+    ``since`` becomes ``spoken``; lower it only from the manifest history.
+    """
     recorded = recorded if isinstance(recorded, dict) else {}
     records = {}
     for verb in sorted(VERB_SOURCES):
-        digest = verb_digest(shapes, verb)
+        digest = verb_digest(shapes, verb, root)
+        files = verb_files(verb)
         prior = recorded.get(verb)
+        prior = prior if isinstance(prior, dict) else {}
+        same_files = prior.get("files") == files
         since = spoken
-        if (isinstance(prior, dict) and prior.get("digest") == digest
+        if (prior.get("digest") == digest and same_files
                 and type(prior.get("since")) is int and 1 <= prior["since"] <= spoken):
             since = prior["since"]
-        records[verb] = {"digest": digest, "since": since}
+        elif same_protocol and same_files and prior.get("digest") not in (None, digest):
+            raise ValueError(
+                f"{verb} payloads or CLI flags changed under protocol {spoken}; bump "
+                "CONTROL_PROTOCOL_SPOKEN in sandbox/remote_runtime/protocol.py first")
+        records[verb] = {"digest": digest, "files": files, "since": since}
     return records
 
 
@@ -402,8 +443,11 @@ def write_manifest(path: Path = MANIFEST, *, spoken: int = CONTROL_PROTOCOL_SPOK
                 "CONTROL_PROTOCOL_SPOKEN in sandbox/remote_runtime/protocol.py first")
         if isinstance(recorded.get("spoken"), int) and spoken < recorded["spoken"]:
             raise ValueError("protocol version is older than the recorded one")
+    same_protocol = (recorded.get("spoken") == spoken
+                     and recorded.get("format", 1) == FORMAT)
     manifest = {"format": FORMAT, "spoken": spoken, "shapes": shapes,
-                "verbs": verb_records(shapes, spoken, recorded.get("verbs"))}
+                "verbs": verb_records(shapes, spoken, recorded.get("verbs"),
+                                      same_protocol=same_protocol)}
     path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return manifest
 
@@ -427,7 +471,8 @@ def main(argv=None) -> int:
     verbs = recorded.get("verbs")
     stale = sorted(verb for verb in VERB_SOURCES
                    if not isinstance(verbs, dict) or not isinstance(verbs.get(verb), dict)
-                   or verbs[verb].get("digest") != verb_digest(current, verb))
+                   or verbs[verb].get("digest") != verb_digest(current, verb)
+                   or verbs[verb].get("files") != verb_files(verb))
     print(json.dumps({"recorded_spoken": recorded.get("spoken"),
                       "spoken": CONTROL_PROTOCOL_SPOKEN, "diff": diff,
                       "stale_verbs": stale}, indent=1))

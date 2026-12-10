@@ -83,7 +83,18 @@ class VerbAdmissionTests(unittest.TestCase):
     """Decision 0014: a runtime behind on the global protocol still serves a
     verb whose payloads have not changed since the protocol it speaks."""
 
-    LOCAL = protocol_mod.local_protocol()
+    # Fixed numbers, so the next legitimate job payload change (which records
+    # since == spoken) does not break these behaviour tests.
+    LOCAL = ControlProtocol(12, 1)
+    SINCE = 10
+
+    def setUp(self):
+        for patch in (mock.patch.object(v, "local_protocol", return_value=self.LOCAL),
+                      mock.patch.object(v, "required_protocol",
+                                        side_effect=lambda verb: self.SINCE
+                                        if verb == "job.exec" else None)):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def status(self, installed_spoken, *, oldest=1, strict=False, local=None):
         local = local or self.LOCAL
@@ -92,18 +103,15 @@ class VerbAdmissionTests(unittest.TestCase):
                                  installed_protocol=installed, strict=strict, local=local)
         return {"compatibility": result.as_mapping()}
 
-    def test_job_exec_minimum_is_recorded_below_the_spoken_protocol(self):
-        since = v.required_protocol("job.exec")
-        self.assertIsInstance(since, int)
-        self.assertLess(since, self.LOCAL.spoken)
-
-    def test_a_runtime_one_step_behind_still_serves_jobs(self):
-        status = self.status(self.LOCAL.spoken - 1)
-        self.assertEqual(v.admitted(status), (False, v.PROTOCOL_NEWER))
-        self.assertEqual(v.admitted(status, "job.exec"), (True, v.PROTOCOL_NEWER))
+    def test_a_runtime_behind_but_at_the_job_minimum_still_serves_jobs(self):
+        for spoken in (self.SINCE, self.LOCAL.spoken - 1):
+            status = self.status(spoken)
+            with self.subTest(spoken=spoken):
+                self.assertEqual(v.admitted(status), (False, v.PROTOCOL_NEWER))
+                self.assertEqual(v.admitted(status, "job.exec"), (True, v.PROTOCOL_NEWER))
 
     def test_a_runtime_older_than_the_job_payloads_is_refused(self):
-        status = self.status(v.required_protocol("job.exec") - 1)
+        status = self.status(self.SINCE - 1)
         self.assertEqual(v.admitted(status, "job.exec"), (False, v.PROTOCOL_NEWER))
 
     def test_strict_mode_and_unknown_verbs_keep_the_global_rule(self):
@@ -133,12 +141,24 @@ class VerbAdmissionTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(v.admitted(status, "job.exec"), (False, v.PROTOCOL_NEWER))
 
-    def test_a_missing_or_stale_manifest_record_keeps_the_global_rule(self):
-        status = self.status(self.LOCAL.spoken - 1)
+
+
+class RecordedMinimumTests(unittest.TestCase):
+    """The real manifest record that ``required_protocol`` reads."""
+
+    def setUp(self):
         v.required_protocol.cache_clear()
         self.addCleanup(v.required_protocol.cache_clear)
+
+    def test_job_exec_minimum_is_within_the_spoken_protocol(self):
+        since = v.required_protocol("job.exec")
+        self.assertIsInstance(since, int)
+        self.assertTrue(1 <= since <= protocol_mod.local_protocol().spoken)
+
+    def test_a_missing_or_stale_manifest_record_keeps_the_global_rule(self):
+        local = protocol_mod.local_protocol()
         with mock.patch.object(v, "local_protocol",
-                               return_value=ControlProtocol(self.LOCAL.spoken + 1, 1)):
+                               return_value=ControlProtocol(local.spoken + 1, 1)):
             self.assertIsNone(v.required_protocol("job.exec"))
         v.required_protocol.cache_clear()
         self.assertIsNone(v.required_protocol("no.such.verb"))

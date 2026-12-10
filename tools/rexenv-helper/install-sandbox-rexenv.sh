@@ -50,6 +50,9 @@ run() {
   if [[ $APPLY == 1 ]]; then "$@"; else printf 'would run:'; printf ' %q' "$@"; echo; fi
 }
 write_file() {  # write_file PATH MODE CONTENT
+  # More than three arguments means a stray double quote ended CONTENT early;
+  # refuse rather than install a truncated unit (2026-12-10).
+  [[ $# -eq 3 ]] || die "write_file ${1:-}: expected 3 arguments, got $#; check the quoting"
   local path=$1 mode=$2 content=$3
   if [[ $APPLY != 1 ]]; then echo "would write $path ($mode)"; return; fi
   local tmp; tmp=$(mktemp "$path.XXXXXX")
@@ -337,7 +340,7 @@ BindReadOnlyPaths=$ETC_ROOT/resolv.conf:/etc/resolv.conf $ETC_ROOT/etc-rexenv:/e
 TemporaryFileSystem=/etc/systemd/system:ro
 # Hides the user units too: headless RexEnv that finds
 # ~/.config/systemd/user/rexenv-dns.service hands DNS to that unit, which has
-# no user bus here, and logs "Failed to connect to bus" every few minutes.
+# no user bus here, and logs a bus connection failure every few minutes.
 # With the directory empty and read-only it keeps DNS in process.
 TemporaryFileSystem=$DATA_ROOT/.config/systemd:ro
 RuntimeDirectory=sandbox-rexenv

@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -217,6 +219,74 @@ class TestInstallerText(unittest.TestCase):
         for line in SCRIPT.read_text().splitlines():
             if "install -d" in line:
                 self.assertNotIn("$DATA_ROOT/", line)
+
+
+# Values the installer sets before it writes the units; any non-empty ones do.
+UNIT_VARIABLES = {"UNIT_DIR": "/etc/systemd/system", "SLICE": "sandbox-rexenv.slice",
+                  "USER_NAME": "sandbox-rex", "DATA_ROOT": "/var/lib/sandbox-rexenv",
+                  "NETNS": "sandbox-rexenv", "REXENV": "/opt/sandbox-rexenv/rexenv"}
+
+
+def rendered_units() -> dict[str, str]:
+    """Each systemd unit exactly as the installer's write_file receives it.
+
+    Runs every ``write_file ... "[Unit]...`` command through bash with a
+    write_file that prints its content, so a stray double quote that ends the
+    unit text early shows up here as it did on a host (2026-12-10).
+    """
+    lines = SCRIPT.read_text().splitlines()
+    units = {}
+    for start, line in enumerate(lines):
+        if not (line.startswith("write_file ") and line.endswith('"[Unit]')):
+            continue
+        end = next(index for index in range(start + 1, len(lines))
+                   if lines[index].endswith('"') and not lines[index].endswith('\\"'))
+        command = "\n".join(lines[start:end + 1])
+        name = line.split()[1].strip('"').rsplit("/", 1)[-1]
+        script = ("write_file() { [ $# -eq 3 ] || { echo \"write_file got $# arguments\" >&2; exit 3; }; "
+                  "printf '%s' \"$3\"; }\n" + command + "\n")
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **UNIT_VARIABLES})
+        units[name] = (result.returncode, result.stdout, result.stderr)
+    return units
+
+
+class TestRenderedUnits(unittest.TestCase):
+    SECTIONS = {"[Unit]", "[Service]", "[Install]", "[Slice]"}
+
+    def test_every_unit_renders_whole(self):
+        units = rendered_units()
+        self.assertEqual(sorted(units), ["$SLICE", "sandbox-rexenv-netns.service",
+                                         "sandbox-rexenv-pasta.service", "sandbox-rexenv.service"])
+        for name, (code, text, error) in units.items():
+            with self.subTest(unit=name):
+                self.assertEqual(code, 0, error)
+                for line in text.splitlines():
+                    if not line or line.startswith(("#", ";")):
+                        continue
+                    self.assertTrue(line in self.SECTIONS or
+                                    re.fullmatch(r"[A-Z][A-Za-z0-9]*=.*", line), line)
+                if "[Service]" in text:
+                    self.assertIn("\nExecStart=", text)
+                    self.assertTrue(text.rstrip().endswith("WantedBy=multi-user.target"), text[-200:])
+                verify = shutil.which("systemd-analyze")
+                if verify:
+                    with tempfile.TemporaryDirectory() as directory:
+                        path = Path(directory) / name
+                        path.write_text(text)
+                        checked = subprocess.run([verify, "verify", "--man=no", str(path)],
+                                                 capture_output=True, text=True, timeout=60)
+                    self.assertNotIn("bad unit file setting", checked.stderr.lower())
+
+    def test_write_file_refuses_a_split_content_argument(self):
+        text = SCRIPT.read_text()
+        self.assertIn('[[ $# -eq 3 ]] || die "write_file', text[text.index("write_file() {"):][:400])
+
+    def test_the_service_keeps_its_start_command_and_hidden_units(self):
+        code, text, error = rendered_units()["sandbox-rexenv.service"]
+        self.assertEqual(code, 0, error)
+        self.assertIn("\nExecStart=", text)
+        self.assertIn("\nTemporaryFileSystem=/var/lib/sandbox-rexenv/.config/systemd:ro\n", text)
 
 
 if __name__ == "__main__":

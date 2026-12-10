@@ -270,3 +270,8 @@ This changes a security control: it needs human review before release.
   "running IN-PROCESS" once; both are expected. Reinstall to apply. A
   `rexenv-dns.service` already written stays on disk, hidden from the
   service; `--purge` removes it.
+- 2026-12-10: the first release of that change quoted the bus error inside
+  the double-quoted unit text, so bash ended the text early and the installer
+  wrote a unit with no `ExecStart=`. The quotes are gone, `write_file` now
+  refuses more than three arguments, and a test renders every unit through
+  bash and checks it is whole.

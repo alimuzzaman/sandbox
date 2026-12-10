@@ -1574,11 +1574,19 @@ reads the stack record and the `autologin` block of its rendered manifest, and f
 the WordPress container by its Compose labels. It takes no target lock and reads no
 host state, manifest validation or Compose files, so a neighbour's apply, an
 interrupted apply or a re-lay does not block it. `--confirm`, the durable-job refusal
-and the refusal codes above are the same. A target that is not a recorded stack,
-declares no WordPress autologin, or passes `--project-dir`, `--permanent` or a
-login-service option (`--service`, `--email`, `--list`, `--revoke`, `--uses`) keeps the
-controller manifest path. The controller panel's "WordPress admin" button uses this
-path too, with 120-second links, and still refuses a stack behind a private share gate.
+and the `sign_in_*` codes are the same; a missing or unprovisioned remote refuses with
+`host_remote_unavailable`. A stack with a non-private `share:` block gets a WordPress
+link here; before, it answered `login_entry_required`. A target that is not a recorded
+stack or declares no WordPress autologin, and a request with `--project-dir`,
+`--permanent` or a login-service option (`--service`, `--email`, `--save-email`,
+`--list`, `--revoke`, `--uses`), keeps the controller manifest path, which also refuses
+inside a durable job unless it only lists or revokes. The controller panel's "WordPress
+admin" button uses this path too, with 120-second links.
+
+On both the joined and the controller path, a stack whose `share.private` is true
+refuses with `sign_in_private_route` before anything is installed: its primary
+hostname answers only gate sessions, so the link could not open. Use
+`sb host share create` for it.
 
 For development access that must work repeatedly without expiring, add
 `--permanent` explicitly:

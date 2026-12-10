@@ -22,14 +22,14 @@ def _controller_site(remote_name: str, slug: str, registry: dict | None = None):
     """The stack's WordPress from this controller's record and rendered manifest (decision 0011).
 
     Like the server panel, nothing from applies: no host state, target lock,
-    manifest validation or Compose inputs. The panel keeps its old rule that a
-    stack behind a private share gate is refused.
+    manifest validation or Compose inputs. A stack behind a private share gate
+    is refused, as before.
     """
     from sandbox.hosting import magic_login
     site = magic_login.resolve(remote_name, name=slug, registry=registry)
-    if site.private:
-        raise magic_login.SignInError(magic_login.PRIVATE,
-                                      "WordPress is behind a private gate; use the stack's share link")
+    refusal = magic_login.private_refusal(site)
+    if refusal is not None:
+        raise refusal
     return site
 
 

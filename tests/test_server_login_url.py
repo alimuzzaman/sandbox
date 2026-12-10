@@ -338,6 +338,14 @@ class ServerTests(unittest.TestCase):
             result = slu.issue_here(args, owner=self.owner, run=docker)
         return result, docker
 
+    def test_server_refuses_a_private_stack_before_any_docker_call(self):
+        docker = FakeDocker()
+        private = AUTOLOGIN + "    share: {hostname: share-cfe-expiry-1111.xspeedcdn.online, private: true}\n"
+        with self.assertRaises(hosting.HostingRefusal) as caught:
+            self._issue(_args(here=True, token_sha256=HASH), docker, autologin=private)
+        self.assertEqual(caught.exception.code, "sign_in_private_route")
+        self.assertEqual(docker.calls, [])
+
     def test_server_installs_the_controllers_hash_and_returns_the_link_without_its_token(self):
         result, docker = self._issue(_args(here=True, ttl_seconds=900, token_sha256=HASH))
         self.assertNotIn("url", result)

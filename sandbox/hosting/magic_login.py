@@ -153,14 +153,20 @@ def resolve(remote_name: str, *, name: str | None = None, target: str | None = N
                 agent_mint=isinstance(share, dict) and share.get("agent_mint") is True)
 
 
+def private_refusal(site: Site) -> SignInError | None:
+    """A stack behind a private share gate: its primary hostname answers only gate sessions."""
+    if site.private:
+        return SignInError(PRIVATE, "WordPress is behind a private gate, so a sign-in link to its "
+                           "primary hostname cannot open; use the stack's share link")
+    return None
+
+
 def panel_refusal(site: Site) -> SignInError | None:
     """Why the owner panel may not sign in to ``site``; ``None`` when it may."""
     if not site.agent_mint:
         return SignInError(NOT_ENABLED, f"stack {site.slug} does not allow panel sign-in; set "
                            "share.agent_mint: true in its template and reapply, or use sb host login-url")
-    if site.private:
-        return SignInError(PRIVATE, "WordPress is behind a private gate; use the stack's share link")
-    return None
+    return private_refusal(site)
 
 
 def _containers(site: Site, env: dict, run) -> list[str]:
@@ -284,8 +290,13 @@ def ssh_runner(entry: dict):
     import sandbox.core._remote as remote
 
     def run(argv, *, input=None, env=None, capture_output=True, text=False, timeout=None, check=False):
-        return remote.ssh_process(entry, shlex.join(argv), input_data=input,
-                                  timeout=timeout or EXEC_TIMEOUT_SECONDS)
+        try:
+            return remote.ssh_process(entry, shlex.join(argv), input_data=input,
+                                      timeout=timeout or EXEC_TIMEOUT_SECONDS)
+        except ValueError as exc:
+            # A registration SSH cannot use (a joined remote off Tailscale, a malformed
+            # address): the same refusal as a docker that cannot be reached.
+            raise OSError(str(exc)) from None
     return run
 
 

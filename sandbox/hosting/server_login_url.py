@@ -287,6 +287,9 @@ def issue_here(args, *, owner=None, run=None) -> dict:
     site = magic_login.resolve(args.remote, name=getattr(args, "name", None),
                                target=getattr(args, "target", None),
                                environment=getattr(args, "environment", None))
+    refusal = magic_login.private_refusal(site)
+    if refusal is not None:
+        raise refusal
     ttl = getattr(args, "ttl_seconds", None)
     result = magic_login.issue(site, token_hash, ttl_seconds=site.ttl_seconds if ttl is None else ttl,
                                env=magic_login.owner_env(owner), run=run)

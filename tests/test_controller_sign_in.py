@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import shlex
+import subprocess
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
@@ -43,6 +44,7 @@ class ControllerSignInTests(unittest.TestCase):
 
     def setUp(self):
         ml.MagicLoginTests.setUp(self)
+        self.real_ssh_process = remote.ssh_process
         self.docker = Docker(ps=CONTAINER + "\n")
         self.ssh = OverSSH(self.docker)
         for target, name, value in (
@@ -157,6 +159,77 @@ class ControllerSignInTests(unittest.TestCase):
         code, out, _ = self.run_login_url(self.args())
         self.assertEqual((code, json.loads(out)["code"]), (1, magic_login.NOT_RUNNING))
 
+    def test_login_url_refuses_a_private_stack_before_any_exec(self):
+        self.use(self.registry(extra="    share: {hostname: share-demo.example.test, private: true}\n"))
+        code, out, _ = self.run_login_url(self.args())
+        self.assertEqual((code, json.loads(out)["code"]), (1, magic_login.PRIVATE))
+        self.assertEqual(self.ssh.commands, [])
+
+    def test_login_url_on_a_non_private_share_stack_mints_a_wordpress_link(self):
+        # The old path answered login_entry_required: a share block declares a login service.
+        self.use(self.registry(extra="    share: {hostname: share-demo.example.test, agent_mint: true}\n"))
+        code, out, err = self.run_login_url(self.args())
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["url"].startswith("https://wp-demo.example.test/wp-login.php"))
+
+    def test_login_url_names_a_missing_or_unprovisioned_remote(self):
+        self.use(self.registry())
+        for entry, says in ((None, "no remote named 'srv'"), ({"provisioned": False}, "not provisioned")):
+            with self.subTest(entry=entry), patch.object(remote, "get_remote", return_value=entry):
+                code, out, _ = self.run_login_url(self.args())
+            payload = json.loads(out)
+            self.assertEqual((code, payload["code"]), (1, "host_remote_unavailable"))
+            self.assertIn(says, payload["error"])
+        self.assertEqual(self.ssh.commands, [])
+
+    def test_confirm_is_checked_before_the_stack_is_read(self):
+        self.use(self.registry())
+        (self.stacks / "demo" / "sandbox.hosting.yml").write_text("project: [")
+        code, out, _ = self.run_login_url(self.args(confirm=False))
+        self.assertEqual((code, json.loads(out)["code"]), (1, "confirmation_required"))
+
+    def test_a_registration_ssh_cannot_use_refuses_with_a_code(self):
+        self.use(self.registry())
+        with patch.object(remote, "ssh_process", side_effect=ValueError("tailnet_ssh_target_unavailable")):
+            code, out, _ = self.run_login_url(self.args())
+        self.assertEqual((code, json.loads(out)["code"]), (1, magic_login.DOCKER_UNAVAILABLE))
+
+    def test_ssh_runner_keeps_text_and_bytes_modes_on_the_real_transport(self):
+        seen = []
+
+        def fake_run(args, **options):
+            seen.append(options)
+            output = (CONTAINER + "\n") if options.get("text") else b"sandbox-sign-in-owner 33:33"
+            return subprocess.CompletedProcess(args, 0, output, "" if options.get("text") else b"")
+        with patch.object(remote, "ssh_process", self.real_ssh_process), \
+                patch.object(remote, "_ensure_ssh_control_dir"), \
+                patch.object(remote, "ssh_command_args", lambda target, line, multiplex: ["ssh", line]), \
+                patch.object(remote.subprocess, "run", side_effect=fake_run):
+            runner = magic_login.ssh_runner(ENTRY)
+            listed = runner(["docker", "ps"], env={}, capture_output=True, text=True, timeout=20, check=False)
+            execed = runner(["docker", "exec", "-i", CONTAINER, "php"], input=b"plugin", env={},
+                            capture_output=True, timeout=90, check=False)
+            empty = runner(["docker", "exec", CONTAINER, "php"], input=b"", env={},
+                           capture_output=True, timeout=90, check=False)
+        self.assertEqual(listed.stdout.split(), [CONTAINER])
+        self.assertTrue(seen[0]["text"])
+        self.assertEqual(seen[0]["stdin"], subprocess.DEVNULL)
+        self.assertEqual((seen[1]["text"], seen[1]["input"]), (False, b"plugin"))
+        self.assertEqual((seen[2]["text"], seen[2]["input"]), (False, b""))
+        self.assertIsInstance(execed.stdout, bytes)
+        self.assertIsInstance(empty.stdout, bytes)
+
+    def test_a_joined_tailnet_remote_keeps_the_server_path(self):
+        self.use(self.registry())
+        joined = {**ENTRY, "joined": True, "control_transport": "tailscale"}
+        from sandbox.hosting import server_login_url
+        with patch.object(remote, "get_remote", return_value=joined), \
+                patch.object(server_login_url, "run_from_controller") as server_path:
+            code, _, err = self.run_login_url(self.args())
+        self.assertEqual(code, 0, err)
+        server_path.assert_called_once()
+        self.assertEqual(self.ssh.commands, [])
+
     def test_other_login_url_requests_keep_the_target_path(self):
         self.use(self.registry())
         for overrides in ({"permanent": True}, {"service": "share"}, {"list_links": True},
@@ -166,6 +239,35 @@ class ControllerSignInTests(unittest.TestCase):
         self.use(self.registry(block=""))
         self.assertFalse(command._login_url_for_controller_stack(self.args(), ENTRY))
         self.assertEqual(self.ssh.commands, [])
+
+
+class FallbackDurableJobTests(unittest.TestCase):
+    """The target path (--project-dir, unrecorded targets) refuses inside a durable job too."""
+
+    def test_a_one_time_link_on_the_target_path_never_lands_in_job_output(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from tests.test_host_autologin_permanent import target
+        for case in ({}, {"service": "share"}):
+            with self.subTest(case=case), ExitStack() as stack:
+                args = SimpleNamespace(action="login-url", permanent=False, confirm=True, remote="fixture-remote",
+                                       project_dir=".", environment="development", image_action=None,
+                                       json=True, ttl_seconds=None, **case)
+                stack.enter_context(patch.dict(command.os.environ, {"SANDBOX_DURABLE_JOB_ID": "job-123"}))
+                stack.enter_context(patch.object(hosting, "validate_manifest", return_value=target()))
+                stack.enter_context(patch.object(command.remote, "get_remote", return_value={"provisioned": True}))
+                stack.enter_context(patch.object(hosting, "load_host_state", return_value={}))
+                stack.enter_context(patch.object(command, "host_target", return_value={"provisioned": True}))
+                writer = stack.enter_context(patch.object(command, "_with_host_writer_lock"))
+                generic = stack.enter_context(patch.object(command, "_cmd_host_login_link"))
+                err = io.StringIO()
+                stack.enter_context(redirect_stdout(io.StringIO()))
+                stack.enter_context(redirect_stderr(err))
+                with self.assertRaises(SystemExit):
+                    command.cmd_host({}, args)
+                writer.assert_not_called()
+                generic.assert_not_called()
+                self.assertIn("durable job", err.getvalue())
 
 
 if __name__ == "__main__":

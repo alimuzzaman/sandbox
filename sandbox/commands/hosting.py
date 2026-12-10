@@ -9931,7 +9931,8 @@ def _login_url_for_controller_stack(args, entry) -> bool:
     a re-lay or a changed template elsewhere cannot block it. Returns False,
     leaving the command to the target path, for a target that is not a recorded
     stack or declares no WordPress autologin, for ``--project-dir``,
-    ``--permanent`` and the login-service options.
+    ``--permanent`` and the login-service options. A stack behind a private
+    share gate is refused: its primary hostname answers only gate sessions.
     """
     from sandbox.hosting import magic_login, server_login_url
     if (getattr(args, "here", False) or getattr(args, "project_dir", None)
@@ -9947,11 +9948,13 @@ def _login_url_for_controller_stack(args, entry) -> bool:
             return False
         site, refusal = None, exc
     else:
-        refusal = None
+        refusal = magic_login.private_refusal(site)
     try:
+        server_login_url._check_request(args)
         if refusal is not None:
             raise refusal
-        server_login_url._check_request(args)
+        if entry is None:
+            raise hosting.HostingRefusal("host_remote_unavailable", f"no remote named '{args.remote}'")
         if not can_operate_host(entry):
             raise hosting.HostingRefusal("host_remote_unavailable", f"remote '{args.remote}' is not provisioned")
         result = magic_login.controller_sign_in(site, entry, ttl_seconds=getattr(args, "ttl_seconds", None))
@@ -10394,6 +10397,10 @@ def _cmd_host(cfg, args) -> None:
         # Listing share links is read-only; minting and revoking stay protected.
         if not args.confirm and not getattr(args, "list_links", False):
             die("host login-url is protected; pass --confirm to issue a one-time admin link")
+        # A revoke or a list prints no link; every other request here may.
+        if (os.environ.get("SANDBOX_DURABLE_JOB_ID") and not getattr(args, "list_links", False)
+                and getattr(args, "revoke", None) is None):
+            die("a durable job stores its output, and a login link must not land there")
         if not can_operate_host(entry):
             die(f"remote '{args.remote}' is not provisioned")
         if (validated.get("login_service") or getattr(args, "service", None)

@@ -31,9 +31,10 @@ controller runs its `docker` calls on the remote over SSH (`ssh_runner`).
 
 Not covered: share links (`sb host share create`, the panel's "Share this
 stack"), which keep the share gate and all of its evidence; `login-url
---permanent`, login-service links (`--service`, `--email`, `--list`,
-`--revoke`, `--uses`) and `--project-dir` targets, which keep the controller
-manifest path; and Sandbox-native `rexenv-site` targets with no container (no
+--permanent`, login-service links (`--service`, `--email`, `--save-email`,
+`--list`, `--revoke`, `--uses`), `--project-dir` targets, and targets the
+controller does not record as stacks or that declare no WordPress autologin,
+which keep the controller manifest path; and Sandbox-native `rexenv-site` targets with no container (no
 stack uses one; sign-in refuses them as not running).
 
 ## Hard Constraints
@@ -41,8 +42,12 @@ stack uses one; sign-in refuses them as not running).
 - **Who may sign in does not change.** The panel still admits the request
   through `owner_panel_gate.admit` (the Tailnet panel peer and header checks).
   `login-url` still needs the controller's authenticated control call, the
-  owner identity and marker check, and `--confirm`. The stack must be recorded
-  on this server for that remote; any other name is `sign_in_stack_unknown`.
+  owner identity and marker check, and `--confirm`. On a joined server the
+  stack must be recorded there for that remote; any other name is
+  `sign_in_stack_unknown`. On a controller, a name it does not record keeps the
+  controller manifest path (see Scope). Both refuse a stack whose
+  `share.private` is true (`sign_in_private_route`, added 2026-12-10): its
+  primary hostname answers only gate sessions, so the link could not open.
   The panel still refuses a stack whose `share.private` is true, and still
   needs the stack's opt-in, `share.agent_mint: true`, because any Tailnet device
   can reach the panel. It now reads that field from the rendered manifest, not
@@ -53,7 +58,9 @@ stack uses one; sign-in refuses them as not running).
   token. Only its SHA-256 reaches the server process, the `docker exec` argv and
   WordPress. The link reaches only the panel's one-shot response or the
   controller's terminal. Audit rows carry the refusal code, never a token, hash
-  or link. Both sides still refuse inside a durable job.
+  or link. Every `login-url` path that can print a link refuses inside a
+  durable job: the joined server path did already; the controller paths (this
+  one and the manifest-path fallback) do since 2026-12-10.
 - **WordPress keeps the existing mu-plugin** (`autologin.render_plugin`): hash
   pool in a site option, single use, expiry at most 3600 s, POST from the
   site's own origin. The v2 HMAC path stays in the plugin so old links keep
@@ -87,7 +94,10 @@ stack uses one; sign-in refuses them as not running).
   server panel) and still refuses a stack whose `share.private` is true. Both
   controller paths need the remote's registration to be provisioned, and the
   SSH login user, which already runs the remote's applies, runs `docker`.
-  `login-url` keeps `--confirm` and the durable-job refusal. The old path's
+  `login-url` keeps `--confirm` and gains the durable-job refusal it lacked.
+  A controller stack with a non-private `share:` block now gets a WordPress
+  link; the old path answered `login_entry_required` there, because a share
+  block declares a login service. The old path's
   `docker compose exec`, target writer lock, `host is not deployed` check,
   manifest validation and `host_state["autologin"]` write are gone from it: a
   neighbour's apply timed it out (`host_target_busy`, feedback a1cbd83d) and
@@ -149,9 +159,12 @@ stack uses one; sign-in refuses them as not running).
 
 ## Pointers
 
-- Code: `sandbox/hosting/magic_login.py`, `sandbox/hosting/server_login_url.py:issue_here`,
-  `sandbox/commands/ui_dash.py:_web_sign_in`, `sandbox/hosting/panel_access.py:sign_in_availability`
-- Tests: `tests/test_magic_login.py`, `tests/test_magic_login_e2e.py` (real Docker
+- Code: `sandbox/hosting/magic_login.py` (`controller_sign_in` and `ssh_runner` for the
+  controller), `sandbox/hosting/server_login_url.py:issue_here`,
+  `sandbox/commands/ui_dash.py:_web_sign_in`, `sandbox/hosting/panel_access.py:sign_in_availability`,
+  `sandbox/commands/hosting.py:_login_url_for_controller_stack`
+- Tests: `tests/test_magic_login.py`, `tests/test_controller_sign_in.py`,
+  `tests/test_magic_login_e2e.py` (real Docker
   WordPress; set `SANDBOX_MAGIC_LOGIN_E2E=1`)
 - History: decision 0007 (the path this replaces for the panel button)
 

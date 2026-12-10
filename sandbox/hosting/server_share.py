@@ -6,8 +6,12 @@ the hosting state live there, and the controller's registry never holds them.
 As ``host login-url`` does (``server_login_url``), the controller reads the
 installed runtime's ``job-capabilities`` and makes one control call,
 ``sb host share create|list|revoke --here``. The installed owner resolves its
-recorded stack, changes the gate under the target's writer lock, audits the
-operation and prints one JSON line.
+recorded stack, finds the gate and WordPress containers by their Compose labels
+(as ``magic_login`` does), runs ``docker exec`` in them, audits the operation
+and prints one JSON line. Only create holds the target's writer lock and needs
+the host's apply record: list and revoke need neither, so an apply, migrate or
+re-lay never blocks them. A gate that is not running holds no links or
+sessions (they live on its tmpfs).
 
 For ``create`` the token is made on the controller and only its SHA-256 crosses
 the channel, so the server's reply holds the link id and hostname but never the
@@ -135,49 +139,94 @@ def call(remote_name: str, registration: dict, verb: str, *, ssh_run=None, **opt
 
 # ---------------------------------------------------------------------- server
 
-def _compose_prefix_here(validated: dict, home: str) -> str:
-    from sandbox.commands.hosting import _compose_prefix
-    runtime_dir = f"{home}/runtime/hosts/{validated['project']}/{validated['environment']}"
-    return _compose_prefix(validated, f"{home}/deploy-src/hosts/{validated['project']}",
-                           f"{runtime_dir}/compose.override.yml", f"{runtime_dir}/environment.env")
-
-
-def _site_here(validated: dict, home: str, verb: str, name: str, *extra: str,
-               input_data: str | None = None) -> dict:
-    """``_site_remote`` on the host itself: one site verb in the running login service."""
-    from sandbox.commands.hosting import _remote_failure_message
-    from sandbox.hosting import login_service as login
-    prefix = _compose_prefix_here(validated, home)
+def _container_here(validated: dict, owner, service: str) -> str | None:
+    """The one running container of ``service`` in this target's Compose project, or None."""
+    from sandbox.hosting import magic_login
     try:
-        result = subprocess.run(
-            ["sh", "-c", login.site_command(prefix, verb, name, *extra)], capture_output=True, text=True,
-            check=False, timeout=60, start_new_session=True,
+        ids = magic_login.running_containers(hosting.compose_project_name(validated), service,
+                                             env=magic_login.owner_env(owner))
+    except magic_login.SignInError as exc:
+        raise ShareRefusal("share_failed", exc.detail) from None
+    if len(ids) > 1:
+        raise ShareRefusal("share_failed", f"the stack runs {len(ids)} {service} containers")
+    return ids[0] if ids else None
+
+
+def _docker_exec(container: str, argv: list[str], owner, *, input_data: str | None, what: str):
+    from sandbox.hosting import magic_login
+    try:
+        return subprocess.run(
+            ["docker", "exec", *(["-i"] if input_data is not None else []), container, *argv],
+            capture_output=True, text=True, check=False, timeout=60, start_new_session=True,
+            env=magic_login.owner_env(owner),
             **({"input": input_data} if input_data is not None else {"stdin": subprocess.DEVNULL}))
     except subprocess.TimeoutExpired:
-        raise RuntimeError("the login service did not answer within 60 seconds") from None
+        raise RuntimeError(f"{what} did not finish within 60 seconds") from None
+
+
+def _site_here(validated: dict, owner, verb: str, name: str, *extra: str,
+               input_data: str | None = None) -> dict:
+    """One site verb in the running login service, by its container id.
+
+    List and revoke run the gate's own runtime (its container command), so a
+    migrate without a reapply never makes a live link read as absent. Mint and
+    capabilities run this checkout's and refuse a gate started with another one.
+    """
+    from sandbox.commands.hosting import _remote_failure_message
+    from sandbox.hosting import login_service as login, magic_login
+    login.site_argv(verb, name, *extra)
+    env = magic_login.owner_env(owner)
+    try:
+        gate, stopped = login.gate_state(magic_login.service_containers(
+            hosting.compose_project_name(validated), login.SERVICE_NAME, env=env))
+    except magic_login.SignInError as exc:
+        raise ShareRefusal("share_failed", exc.detail) from None
+    if gate is None:
+        if not stopped:
+            raise RuntimeError("no stopped or running share gate container was found for this stack; "
+                               "start or reapply it")
+        if verb == "list":
+            return {"ok": True, "links": [], "sessions": []}
+        if verb == "revoke":
+            raise login.LoginServiceError("site_link_unknown", "the share gate is stopped, so it holds "
+                                          "no live link or session")
+        raise RuntimeError("the share gate is not running; start or reapply the stack")
+    try:
+        source = login.gate_runtime_source(magic_login.container_command(gate, env=env))
+    except magic_login.SignInError as exc:
+        raise ShareRefusal("share_failed", exc.detail) from None
+    if verb not in ("list", "revoke"):
+        if source != login._runtime_source():
+            raise login.LoginServiceError("site_runtime_unknown", "the running share gate was started by "
+                                          "another Sandbox version; reapply the stack before creating links")
+        source = None
+    argv = login.site_argv(verb, name, *extra, source=source)
+    result = _docker_exec(gate, argv, owner, input_data=input_data, what="the login service")
     if result.returncode:
         raise RuntimeError(_remote_failure_message((result.stderr or "") + "\n" + (result.stdout or ""), 500))
     return login.parse_site_reply(result.stdout)
 
 
-def _install_wordpress_here(validated: dict, home: str, wordpress: dict, expires_at: int) -> None:
+def _wordpress_here(validated: dict, owner, service: str) -> str:
+    container = _container_here(validated, owner, service)
+    if container is None:
+        raise RuntimeError(f"the {service} container is not running; start or reapply the stack")
+    return container
+
+
+def _install_wordpress_here(validated: dict, owner, wordpress: dict, expires_at: int) -> None:
     """Write one stack link's WordPress verification key file into its container locally."""
     from sandbox.commands.hosting import _remote_failure_message
     from sandbox.hosting.share import stack_page
     script, plugin = stack_page.wordpress_key_install(wordpress, expires_at)
-    service = shlex.quote(wordpress["service"])
-    prefix = _compose_prefix_here(validated, home)
-    try:
-        result = subprocess.run(
-            ["sh", "-c", f"{prefix} exec -T {service} sh -c {shlex.quote(script)}"],
-            input=plugin, capture_output=True, text=True, check=False, timeout=60, start_new_session=True)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("installing the WordPress sign-in key timed out") from None
+    container = _wordpress_here(validated, owner, wordpress["service"])
+    result = _docker_exec(container, ["sh", "-c", script], owner, input_data=plugin,
+                          what="installing the WordPress sign-in key")
     if result.returncode:
         raise RuntimeError(_remote_failure_message((result.stderr or "") + "\n" + (result.stdout or ""), 500))
 
 
-def _remove_wordpress_keys_here(validated: dict, home: str, link_id: str) -> int:
+def _remove_wordpress_keys_here(validated: dict, owner, link_id: str) -> int:
     """Delete one stack link's WordPress verification key file(s) locally."""
     autologin = validated.get("autologin")
     if not autologin or link_id.startswith("s-"):
@@ -189,14 +238,11 @@ def _remove_wordpress_keys_here(validated: dict, home: str, link_id: str) -> int
     pattern = f"{stack_page.KEY_FILE_PREFIX}*-*.php" if link_id == "all" else f"{stack_page.KEY_FILE_PREFIX}*-{link_id[2:]}.php"
     script = (f"n=0; for f in {shlex.quote(directory)}/{pattern}; do [ -e \"$f\" ] || continue; "
               "rm -f \"$f\" || exit 1; [ ! -e \"$f\" ] || exit 1; n=$((n+1)); done; echo \"sandbox-keys=$n\"")
-    service = shlex.quote(autologin.get("service") or validated["compose"]["service"])
-    prefix = _compose_prefix_here(validated, home)
     try:
-        result = subprocess.run(
-            ["sh", "-c", f"{prefix} exec -T {service} sh -c {shlex.quote(script)}"],
-            capture_output=True, text=True, check=False, timeout=60, start_new_session=True,
-            stdin=subprocess.DEVNULL)
-    except (subprocess.SubprocessError, OSError):
+        container = _wordpress_here(validated, owner, autologin.get("service") or validated["compose"]["service"])
+        result = _docker_exec(container, ["sh", "-c", script], owner, input_data=None,
+                              what="removing the WordPress sign-in key")
+    except (subprocess.SubprocessError, OSError, RuntimeError, ShareRefusal):
         raise ShareRefusal("share_failed", "the link is revoked, but its WordPress sign-in key could not be "
                                            "removed; retry the revoke") from None
     if result.returncode:
@@ -233,8 +279,8 @@ def _resolve_here(args):
     validated = hosting.validate_manifest(resolved.project_dir, resolved.environment)
     if (validated["project"], validated["environment"]) != (resolved.project, resolved.environment):
         raise ShareRefusal("host_target_invalid", "recorded stack manifest no longer matches the selected target")
-    if not isinstance((hosting.load_host_state().get("hosts") or {}).get(
-            hosting.state_key(args.remote, validated)), dict):
+    if getattr(args, "image_action", None) == "create" and not isinstance(
+            (hosting.load_host_state().get("hosts") or {}).get(hosting.state_key(args.remote, validated)), dict):
         raise ShareRefusal("share_failed", "host is not deployed; apply the stack before sharing it")
     stack_record = ((registry.get("stacks") or {}).get(
         stack_registry.record_key(args.remote, resolved.slug)) if resolved.slug else None)
@@ -300,9 +346,9 @@ def _create_stack_here(args, owner, found, declaration, entry_name) -> dict:
             ends_at=login.enabled_until_epoch(found.validated["login_service"]))
         page = stack_page.with_key(prepared, record["id"])
         if page.get("wordpress"):
-            _install_wordpress_here(found.validated, owner.sandbox_home, page["wordpress"], record["expires_at"])
+            _install_wordpress_here(found.validated, owner, page["wordpress"], record["expires_at"])
         gate_stack = stack_page.gate_record(page, entry_name, record["id"])
-        reply = _site_here(found.validated, owner.sandbox_home, "mint", entry_name,
+        reply = _site_here(found.validated, owner, "mint", entry_name,
                            input_data=json.dumps({"link": record, "stack": gate_stack}, sort_keys=True))
         if reply.get("id") != record["id"]:
             raise ShareRefusal("share_failed", "the gate did not confirm the link")
@@ -334,7 +380,7 @@ def _create_here(args, owner, found, declaration, entry_name) -> dict:
         record, clamped = share.hashed_link_record(
             request, args.token_sha256, now=time.time(),
             ends_at=login.enabled_until_epoch(found.validated["login_service"]))
-        reply = _site_here(found.validated, owner.sandbox_home, "mint", entry_name,
+        reply = _site_here(found.validated, owner, "mint", entry_name,
                            input_data=json.dumps({"link": record, "stack": None}, sort_keys=True))
         if reply.get("id") != record["id"]:
             raise ShareRefusal("share_failed", "the gate did not confirm the link")
@@ -348,7 +394,7 @@ def _create_here(args, owner, found, declaration, entry_name) -> dict:
 
 
 def _list_here(args, owner, found, _declaration, entry_name) -> dict:
-    reply = _site_here(found.validated, owner.sandbox_home, "list", entry_name)
+    reply = _site_here(found.validated, owner, "list", entry_name)
     if reply.get("ok") is not True or not isinstance(reply.get("links"), list) \
             or not isinstance(reply.get("sessions"), list):
         raise ShareRefusal("share_list_unavailable", "current gate grants could not be confirmed")
@@ -364,19 +410,20 @@ def _revoke_here(args, owner, found, _declaration, entry_name) -> dict:
 
     def revoke():
         try:
-            reply = _site_here(found.validated, owner.sandbox_home, "revoke", entry_name, link_id)
+            reply = _site_here(found.validated, owner, "revoke", entry_name, link_id)
         except login.LoginServiceError as exc:
             if exc.code != "site_link_unknown" or link_id.startswith("s-"):
                 raise
             reply = None
-        keys = _remove_wordpress_keys_here(found.validated, owner.sandbox_home, link_id)
+        keys = _remove_wordpress_keys_here(found.validated, owner, link_id)
         if reply is None:
             if not keys:
                 raise login.LoginServiceError("site_link_unknown", "no live share link or session has that id")
             reply = {"revoked_links": 0, "revoked_sessions": 0}
         return reply, keys
 
-    reply, keys = _locked(found, revoke)
+    # No writer lock: revoke is idempotent, and an apply must never hold a link open.
+    reply, keys = revoke()
     return {"entry": entry_name, "revoked_links": reply.get("revoked_links", 0),
             "revoked_sessions": reply.get("revoked_sessions", 0), "revoked_keys": keys}
 

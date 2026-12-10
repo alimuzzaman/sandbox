@@ -3205,8 +3205,8 @@ placeholders. For example, `share-{slug}.example.test` gives each rendered stack
 own gate hostname. These template changes create no live route until apply.
 
 The controller page's WordPress admin action posts exactly `{remote, stack}` to
-`/api/hosting/sign-in` with the panel's same-origin guard. It resolves the recorded
-rendered manifest and uses the same host writer lock as the CLI. A missing WordPress
+`/api/hosting/sign-in` with the panel's same-origin guard. For a recorded stack it
+takes the same lock-free path as `sb host login-url --name` (decision 0011, above). A missing WordPress
 autologin declaration, inaccessible private route or unavailable remote refuses the
 action. Controller panels require the rendered stack manifest. Server panels use
 the separate admitted owner-local target path described in

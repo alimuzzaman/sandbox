@@ -3386,8 +3386,6 @@
   ],
   "sandbox/hosting/server_share.py": [
    ":_HANDLERS={create,list,revoke}",
-   "_compose_prefix_here:read[environment]",
-   "_compose_prefix_here:read[project]",
    "_create_here.mint:json.dumps(0)={link,stack}",
    "_create_here.mint:read[id]",
    "_create_here.mint:read[login_service]",
@@ -3421,6 +3419,8 @@
    "_create_stack_here:read[uses]",
    "_create_stack_here:return={agent_mint,entry,expires_at,expires_clamped,hostname,kind,link_id,scope,token_sha256,uses}",
    "_create_stack_here:stack_record[hostnames]=",
+   "_docker_exec:subprocess.run(None=)={input}",
+   "_docker_exec:subprocess.run(None=)={stdin}",
    "_install_wordpress_here:read[service]",
    "_list_here:read[links]",
    "_list_here:read[ok]",
@@ -3438,8 +3438,7 @@
    "_revoke_here:read[revoked_links]",
    "_revoke_here:read[revoked_sessions]",
    "_revoke_here:return={entry,revoked_keys,revoked_links,revoked_sessions}",
-   "_site_here:subprocess.run(None=)={input}",
-   "_site_here:subprocess.run(None=)={stdin}",
+   "_site_here:return={links,ok,sessions}",
    "agent_mint",
    "autologin",
    "call:read[code]",
@@ -6338,5 +6337,5 @@
    "content_digest.head:subprocess.run(env=)={GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM,GIT_NO_REPLACE_OBJECTS,GIT_OPTIONAL_LOCKS,HOME,PATH}"
   ]
  },
- "spoken": 35
+ "spoken": 36
 }

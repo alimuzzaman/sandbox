@@ -146,6 +146,8 @@ class Store:
         if not isinstance(bindings, list) or not bindings:
             return False
         for binding in bindings:
+            if binding.get("lease") is False:
+                continue  # list and revoke take no apply lease
             snapshot = binding.get("snapshot") or {}
             if not snapshot.get("project") or not snapshot.get("environment"):
                 return False
@@ -162,11 +164,47 @@ class Store:
     def finish_observation(self, row):
         if (row["phase"] != "observed" or row["grants"]
                 or row.get("kind") not in ("observation", "session-revoke")
-                or row["operation"]["state"] not in ("completed", "settled")
-                or not self._leases_released(row)):
+                or row["operation"]["state"] not in ("completed", "settled")):
             raise ValueError("original observation is not completed")
-        self.db.execute("DELETE FROM operations WHERE id=?", (row["id"],))
-        self.db.commit()
+        if self._leases_released(row):
+            self.db.execute("DELETE FROM operations WHERE id=?", (row["id"],))
+            self.db.commit()
+        # Otherwise a target lease (an apply's, or one this row retained) still
+        # exists; prune() deletes the closed row once it is gone.
+
+
+def release_retained(home: str, row) -> None:
+    """Drop the target apply leases this row kept after an unknown effect.
+
+    Call only once the row's operation is completed or settled: its original
+    docker CLI is gone, so no effect of it can still land. A lease that another
+    operation (an apply, or another row) holds is left alone.
+    """
+    from sandbox.hosting.target_lease import lease_path
+    if (row.get("operation") or {}).get("state") not in (None, "completed", "settled"):
+        raise ValueError("owner share operation is not settled")
+    owner = row["id"].removeprefix("a-")
+    for binding in row.get("bindings") or []:
+        snapshot = (binding or {}).get("snapshot") or {}
+        if binding.get("lease") is False or not snapshot.get("project") or not snapshot.get("environment"):
+            continue
+        path = Path(lease_path(home, snapshot["project"], snapshot["environment"]))
+        if not path.exists() and not path.is_symlink():
+            continue
+        lock = _file(Path(str(path) + ".lock"), private=False)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if path.is_symlink():
+                raise ValueError("owner target lease is linked")
+            if not path.exists():
+                continue
+            descriptor = _file(path)
+            with os.fdopen(descriptor) as handle:
+                current = handle.read(256).split()
+            if len(current) == 3 and current[1] == owner:
+                path.unlink()
+        finally:
+            os.close(lock)
 
 
 @contextmanager

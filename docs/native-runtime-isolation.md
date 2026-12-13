@@ -71,9 +71,13 @@ start suppression. Foreign host service active/enabled state and configuration/d
 must match before and after the transaction.
 
 The helper sends each `$` in a guest command's arguments as `$$`, because the guest's service
-manager expands `$VAR` there. Until 2026-12-13 it did not: caller arguments lost their variables,
-and the descriptor part of step 5 always reported no leak. A machine verified by an older
-installed helper has not had its inherited descriptors checked.
+manager otherwise expands `${VAR}` and drops a whole-word `$VAR`. A helper installed before that
+change (commit "keep "$" in guest command arguments") must be replaced, for two reasons:
+
+- A request could pass validation and then lose a word, so bubblewrap could run a different
+  program without the payload AppArmor profile. Uid 33, no capabilities and seccomp still applied.
+- The descriptor part of step 5 always reported no leak, so a machine it verified has not had
+  its inherited descriptors checked.
 
 ## Credentials and secrets
 

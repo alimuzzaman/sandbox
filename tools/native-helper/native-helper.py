@@ -2761,7 +2761,9 @@ def probe_payload_state(machine_id, policy):
               "printf '%s\\n' '---fds---'; "
               # The shell lists the handle it reads this directory with; that
               # one is closed by now, so only what still exists was inherited.
-              "for value in /proc/$$/fd/*; do test -e \"$value\" || continue; "
+              # -h asks about the entry itself: -e would skip a leaked handle
+              # whose target cannot be read.
+              "for value in /proc/$$/fd/*; do test -h \"$value\" || continue; "
               "printf '%s\\n' \"${value##*/}\"; done; "
               "printf '%s\\n' '---controls---'; "
               "for value in /run/systemd/private /run/dbus/system_bus_socket "
@@ -2817,6 +2819,8 @@ def probe_payload_state(machine_id, policy):
     fd_parts = profile_parts[1].split("---controls---\n", 1)
     if len(fd_parts) != 2: invalid("controls")
     fds = [int(value) for value in fd_parts[0].split() if value.isdigit()]
+    # stdio is always open, so a list without it means the listing did not work.
+    if not {0, 1, 2} <= set(fds): invalid("complete fds")
     control_parts = fd_parts[1].split("---env---\n", 1)
     if len(control_parts) != 2: invalid("env")
     controls = [line for line in control_parts[0].splitlines() if line.startswith("/")]

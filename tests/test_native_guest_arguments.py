@@ -6,6 +6,7 @@ rewrote the isolation probe's own script, so its descriptor check saw nothing.
 """
 
 import importlib.util
+import io
 from pathlib import Path
 import re
 import shutil
@@ -33,7 +34,7 @@ helper = load_helper()
 
 
 def manager_expands(argv, env=()):
-    """systemd's replace_env_argv (src/basic/env-util.c), the same from v249 to v257."""
+    """What systemd's replace_env_argv (src/basic/env-util.c) does to these arguments."""
     env, out = dict(env), []
     for word in argv:
         if word[:1] == "$" and word[1:2] not in ("{", "$"):
@@ -58,14 +59,16 @@ class GuestArgumentTests(unittest.TestCase):
             helper.bounded_guest_execution(MACHINE, argv, 5)
         self.assertEqual(payload(start.call_args.args[0]), list(argv))
 
-    def probe(self, leak):
+    def probe(self, leak=False, script_edit=lambda script: script):
         """Run the real probe script as the guest would receive it."""
         shell = shutil.which("dash") or "/bin/sh"
 
         def guest(command, _message, **_options):
             script = payload(command)[-1]
-            # /dev/fd is the same list, and exists where /proc does not.
-            script = script.replace("/proc/$$/fd/", "/dev/fd/")
+            if not Path("/proc/self/fd").is_dir():
+                # macOS: the same list, but its entries are not symlinks.
+                script = script.replace("/proc/$$/fd/", "/dev/fd/").replace("test -h", "test -e")
+            script = script_edit(script)
             opened = "exec 9</dev/null; " if leak else ""
             return subprocess.CompletedProcess(command, 0, run_test_process(
                 [shell, "-c", opened + script], stdin=subprocess.DEVNULL, capture_output=True,
@@ -81,6 +84,13 @@ class GuestArgumentTests(unittest.TestCase):
 
     def test_the_isolation_probe_reports_a_leaked_descriptor(self):
         self.assertEqual(self.probe(leak=True)["leaked_fds"], [9])
+
+    def test_the_isolation_probe_fails_when_the_list_is_empty(self):
+        with self.assertRaises(SystemExit), \
+                mock.patch.object(helper.sys, "stderr", new_callable=io.StringIO) as stderr:
+            self.probe(script_edit=lambda script: re.sub(
+                r"/(proc/\$\$|dev)/fd/\*", "/nothing-here/*", script))
+        self.assertIn("no complete fds section", stderr.getvalue())
 
     def test_the_isolation_probe_ignores_the_handle_the_shell_lists_with(self):
         self.assertEqual(self.probe(leak=False)["leaked_fds"], [])

@@ -3484,7 +3484,11 @@ parts inside `pins.INSTALL_GATE`:
    staging helper provisioned from that release's own tree (`--source-root`).
    The browser tools venv (`runtime/.venv-tools`) stays shared across releases. A venv bakes its absolute path, so a release is built in
    place and marked complete (`.release.json`) last. A complete release of the
-   same revision is reused. The old service keeps serving and jobs keep being
+   same revision is reused. The revision hashes every shipped file the runtime
+   can use, named by top-level path in `HASHED`
+   (`sandbox/services/runtime_revision.py`); docs, tests and other unused paths
+   are listed in `NOT_HASHED`. Prepare refuses a staged tree with a path in
+   neither list, or whose files do not hash to the named revision. The old service keeps serving and jobs keep being
    admitted for the whole build.
 2. **Switch, under the locks, for seconds.** `current` is flipped to the new
    release by a rename over the symlink (`previous` keeps the old target), the

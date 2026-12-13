@@ -60,11 +60,13 @@ class InstallReceiptTests(RemoteCase):
         self.migrate({"ssh": "ubuntu@203.0.113.10", "_remote_name": "demo"})
         command = mock_ssh_run.call_args.args[1]
         self.assertIn("$HOME/sandbox/runtime/source-revision.json", command)
-        self.assertIn('{"schema_version":1,"source_revision":"' + SOURCE + '"}', command)
-        self.assertLess(command.rindex("trap - EXIT"), command.index("/.source-revision.XXXXXX"))
+        # The release names its source: a reused one was not built from SOURCE.
+        self.assertNotIn('{"schema_version":1,"source_revision":"' + SOURCE, command)
+        write = command.index("sb_releases source " + sr._remote_mcp_runtime_revision())
+        self.assertLess(command.rindex("trap - EXIT"), write)
         # Best effort: a failed receipt write cannot fail the finished install.
-        receipt_segment = command[command.index("source-revision.json") - 400:]
-        self.assertIn("|| true", receipt_segment)
+        self.assertIn('|| rm -f -- "$HOME/sandbox/runtime/source-revision.json" || true; ',
+                      command[write:])
 
     @patch("sandbox.core._remote.ssh_run")
     def test_successful_install_records_the_local_hint(self, mock_ssh_run):

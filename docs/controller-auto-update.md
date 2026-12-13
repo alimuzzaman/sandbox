@@ -51,7 +51,8 @@ the machine shares:
    installed. A migrate run from one checkout, such as the `latest` worktree,
    is visible to the installed `sb` on its next remote command.
 2. The same install leaves `$HOME/sandbox/runtime/source-revision.json` on the
-   remote (`{"schema_version":1,"source_revision":"<40-hex>"}`, mode 0600).
+   remote (`{"schema_version":1,"source_revision":"<40-hex>"}`, mode 0600),
+   naming the source the running release was built from.
    `remote_mcp_service_status`, which readiness checks and
    `sb remote service status` already run, reads it inside its existing ssh
    call, reports it as `installed_source_revision`, and records it. Remotes

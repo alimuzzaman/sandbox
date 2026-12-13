@@ -56,7 +56,10 @@ a hard failure.
 A confirmed migrate (and provision or `remote up`, which share the
 installer) writes `$HOME/sandbox/runtime/source-revision.json` on the remote
 after the unit is active: `{"schema_version":1,"source_revision":"<40-hex>"}`,
-mode 0600. The write is best effort and never fails a finished install.
+mode 0600. It names the source the running release was built from. When a
+migrate changes only files the runtime never reads (docs, tests), the installed
+release is kept, the receipt keeps naming its source, and migrate says so in
+`warnings`. The write is best effort and never fails a finished install.
 `sb remote service status NAME --json` reads it in the same ssh call and
 reports `installed_source_revision` (`null` when the receipt is missing or
 malformed, or the remote was installed before spec 072). The controller also

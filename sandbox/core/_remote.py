@@ -5470,20 +5470,6 @@ def _runtime_compatibility_fields(local_revision, installed_revision, declared,
 _REMOTE_SOURCE_RECEIPT = "$HOME/sandbox/runtime/source-revision.json"
 
 
-def _source_receipt_command(source_revision: str) -> str:
-    """Shell that atomically writes the remote source receipt (spec 072)."""
-    receipt = json.dumps({"schema_version": 1, "source_revision": source_revision},
-                         separators=(",", ":"))
-    return (
-        "{ receipt_dir=$HOME/sandbox/runtime; mkdir -p \"$receipt_dir\" && "
-        "receipt_tmp=$(mktemp \"$receipt_dir/.source-revision.XXXXXX\") && "
-        f"printf '%s\\n' {shlex.quote(receipt)} > \"$receipt_tmp\" && "
-        "chmod 600 \"$receipt_tmp\" && "
-        f"mv \"$receipt_tmp\" \"{_REMOTE_SOURCE_RECEIPT}\"; "
-        "} || rm -f -- \"${receipt_tmp:-}\" || true; "
-    )
-
-
 def _owner_origin_command(remote: dict, record: dict) -> str:
     """Shell that replaces this host's owner origin record (Fix 5).
 
@@ -6102,9 +6088,12 @@ def migrate_remote_mcp_service(remote: dict, bind: str, port: int, token: str | 
         f"if ! systemctl --user start {REMOTE_MCP_SERVICE} || ! systemctl --user is-active --quiet {REMOTE_MCP_SERVICE}; then "
         "exit 1; fi; trap - EXIT; activation=''; "
         # Spec 072: leave the installed git source revision where the status
-        # probe can read it. The service is already live, so this is best
+        # probe can read it. A reused release names the source it was built
+        # from, not this one. The service is already live, so this is best
         # effort and can never fail the install.
-        + _source_receipt_command(source_revision)
+        + "mkdir -p \"$HOME/sandbox/runtime\" || true; "
+        + releases.call("source", record["runtime_revision"], _REMOTE_SOURCE_RECEIPT)
+        + f" </dev/null || rm -f -- \"{_REMOTE_SOURCE_RECEIPT}\" || true; "
         + _owner_origin_command(remote, record) +
         # Best effort: the service is live. Keep what this release ran with
         # for a later rollback, move an active panel unit (sandbox-web)

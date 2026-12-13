@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from sandbox.jobs import scope
 from sandbox.remote_runtime import releases
+from sandbox.services import runtime_revision as revision
 from tests.subprocess_support import run_test_process, synthetic_environment
 
 OLD, NEW, OTHER = "a" * 24, "b" * 24, "c" * 24
@@ -201,28 +202,35 @@ class ReleaseLayoutTest(unittest.TestCase):
         if sys.platform.startswith("linux"):
             self.assertTrue(used.exists())
 
-    def test_prepare_builds_in_place_and_reuses_a_complete_release(self):
-        stage_name = ".sb-src-stage-" + "f" * 12 + "-" + "e" * 32
-        stage = self.home / stage_name
-        tree = stage / "tree"
-        (tree / "scripts").mkdir(parents=True)
-        (tree / "sandbox" / "hermes").mkdir(parents=True)
-        (tree / "sandbox" / "hermes" / "cron-catalog.json").write_text("{}")
-        (tree / "sb").write_text("#!/bin/sh\necho \"$PWD\" >> \"$BUILD_LOG\"\n")
+    def _stage(self, receipt, source, changes=()):
+        """A staged release as an upload leaves it; returns its ``prepare`` arguments."""
+        name = ".sb-src-stage-" + source[:12] + "-" + "e" * 32
+        tree = self.home / name / "tree"
+        files = {
+            "sandbox/hermes/cron-catalog.json": "{}",
+            "sandbox/services/runtime_revision.py": Path(revision.__file__).read_text(),
+            "sb": "#!/bin/sh\necho \"$PWD\" >> \"$BUILD_LOG\"\n",
+            "tools/helper.py": "one\n",
+            "docs/guide.md": "one\n",
+            # The helper must be handed the release it is building as its source.
+            "scripts/provision_image_stage_helper.py":
+                "import os,sys\nargs=sys.argv\nroot=args[args.index('--source-root')+1]\n"
+                "assert os.path.basename(os.path.dirname(root)) == 'releases', root\n",
+            **dict(changes)}
+        for relative, text in files.items():
+            (tree / relative).parent.mkdir(parents=True, exist_ok=True)
+            (tree / relative).write_text(text)
         (tree / "sb").chmod(0o700)
-        # The helper must be handed the release it is building as its source.
-        (tree / "scripts" / "provision_image_stage_helper.py").write_text(
-            "import sys\nargs=sys.argv\nroot=args[args.index('--source-root')+1]\n"
-            "assert root.endswith('/releases/' + 'b'*24), root\n")
-        stage.chmod(0o700)
+        (self.home / name).chmod(0o700)
         tree.chmod(0o700)
-        receipt = '{"r":1}'
-        fd = os.open(stage / "receipt.json", os.O_CREAT | os.O_WRONLY, 0o600)
+        fd = os.open(self.home / name / "receipt.json", os.O_CREAT | os.O_WRONLY, 0o600)
         os.write(fd, receipt.encode())
         os.close(fd)
+        return ("prepare", name, receipt, revision.runtime_revision(tree), source)
+
+    def _build_environment(self):
         fake = self.base / "bin"
         fake.mkdir()
-        log = self.base / "build.log"
         # python3 -m venv makes a venv whose python records its calls.
         (fake / "python3").write_text(
             "#!/bin/sh\nif [ \"$1\" = -m ] && [ \"$2\" = venv ]; then mkdir -p \"$3/bin\"; "
@@ -230,25 +238,71 @@ class ReleaseLayoutTest(unittest.TestCase):
             "chmod 700 \"$3/bin/python\"; exit 0; fi\n"
             f"exec {sys.executable} \"$@\"\n")
         (fake / "python3").chmod(0o700)
-        env = {"PATH": f"{fake}:/usr/bin:/bin", "BUILD_LOG": str(log), "HOME": str(self.base)}
-        args = ("prepare", stage_name, receipt, NEW, "f" * 40)
-        built = _run(self.home, *args, env=env)
-        self.assertEqual(built.returncode, 0, built.stderr)
-        self.assertEqual(json.loads(built.stdout), {"release": NEW, "state": "built"})
-        release = self.home / "releases" / NEW
+        return {"PATH": f"{fake}:/usr/bin:/bin", "BUILD_LOG": str(self.base / "build.log"),
+                "HOME": str(self.base)}
+
+    def _prepare(self, args, env):
+        result = _run(self.home, *args, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_prepare_builds_in_place_and_reuses_a_complete_release(self):
+        env = self._build_environment()
+        args = self._stage('{"r":1}', "f" * 40)
+        self.assertEqual(self._prepare(args, env), {"release": args[3], "state": "built"})
+        release = self.home / "releases" / args[3]
         self.assertTrue((release / ".release.json").is_file())
-        self.assertIn(str(release), log.read_text())
-        self.assertFalse(stage.exists())
-        stage.mkdir(mode=0o700)
-        tree.mkdir(mode=0o700)
-        for relative in ("sb", "scripts/provision_image_stage_helper.py"):
-            (tree / relative).parent.mkdir(parents=True, exist_ok=True)
-            (tree / relative).write_text("")
-        fd = os.open(stage / "receipt.json", os.O_CREAT | os.O_WRONLY, 0o600)
-        os.write(fd, receipt.encode())
-        os.close(fd)
-        reused = _run(self.home, *args, env=env)
-        self.assertEqual(json.loads(reused.stdout), {"release": NEW, "state": "reused"})
+        self.assertIn(str(release), (self.base / "build.log").read_text())
+        self.assertFalse((self.home / args[1]).exists())
+        self.assertEqual(self._prepare(self._stage('{"r":1}', "f" * 40), env),
+                         {"release": args[3], "state": "reused"})
+
+    def test_a_change_only_under_tools_is_installed(self):
+        env = self._build_environment()
+        first = self._prepare(self._stage("{}", "f" * 40), env)
+        second = self._prepare(self._stage("{}", "d" * 40, {"tools/helper.py": "two\n"}), env)
+        self.assertEqual(second["state"], "built")
+        self.assertNotEqual(first["release"], second["release"])
+        self._activate(second["release"])
+        self.assertEqual((self.home / "sb-src/tools/helper.py").read_text(), "two\n")
+
+    def test_a_kept_release_reports_the_source_it_was_built_from(self):
+        env = self._build_environment()
+        receipt = self.home / "runtime" / "source-revision.json"
+        release = self._prepare(self._stage("{}", "f" * 40), env)["release"]
+        kept = self._prepare(self._stage("{}", "d" * 40, {"docs/guide.md": "two\n"}), env)
+        self.assertEqual(kept, {"release": release, "state": "reused"})
+        expected = {"schema_version": 1, "source_revision": "f" * 40}
+        self.assertEqual(_run(self.home, "source", release, str(receipt)).returncode, 0)
+        self.assertEqual(json.loads(receipt.read_text()), expected)
+        # An install from before this rule recorded a source it never installed.
+        receipt.write_text(json.dumps({"schema_version": 1, "source_revision": "d" * 40}))
+        for action in ("record", "restore"):
+            done = _run(self.home, action, release, str(self.unit), str(receipt), str(self.origin))
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(receipt.read_text()), expected)
+
+    def test_prepare_refuses_files_that_are_not_the_named_revision(self):
+        env = self._build_environment()
+        args = self._stage("{}", "f" * 40)
+        wrong = _run(self.home, *args[:3], NEW, args[4], env=env)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn(f"staged files are revision {args[3]}, not {NEW}", wrong.stderr)
+        unnamed = self._stage("{}", "d" * 40, {"surprise/new.py": ""})
+        refused = _run(self.home, *unnamed, env=env)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("surprise/new.py", refused.stderr)
+        self.assertFalse((self.home / "releases").exists())
+
+    def test_a_release_named_by_the_previous_digest_stays_the_rollback(self):
+        self._legacy()
+        _complete(self.home, OTHER, "previous digest")
+        self._activate(OTHER)
+        release = self._prepare(self._stage("{}", "f" * 40), self._build_environment())["release"]
+        self._activate(release)
+        self.assertEqual(_run(self.home, "rollback-target").stdout.strip(), OTHER)
+        self.assertEqual(_run(self.home, "gc").returncode, 0)
+        self.assertEqual((self.home / "releases" / OTHER / "id").read_text(), "previous digest")
 
     def test_real_image_helper_provisions_from_the_release_without_sb_src(self):
         root = Path(__file__).resolve().parents[1]

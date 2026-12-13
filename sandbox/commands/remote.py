@@ -1104,6 +1104,11 @@ def _cmd_service(args, as_json: bool) -> None:
                 # showed the old revision and read as a failed migration.
                 plan["observed"] = sr.remote_mcp_service_status(
                     {**entry, "mcp_service": plan["service"]})
+                kept = plan["observed"].get("installed_source_revision")
+                if isinstance(kept, str) and kept != source_revision:
+                    plan.setdefault("warnings", []).append(
+                        f"the release built from {kept} was kept: {source_revision} changes "
+                        "only files the runtime never reads (docs, tests)")
             payload = {"ok": True, "name": name, "status": plan["status"], "data": plan, "error": None}
         elif operation == "releases":
             payload = {"ok": True, "name": name, "status": "observed",

@@ -17,9 +17,11 @@ directly (stdlib only, like ``pins.PROGRAM``); the installed runtime never
 imports it. Actions:
 
 ``prepare HOME STAGE RECEIPT RUNTIME_REV SOURCE_REV``
-    Verify the staged tree and its receipt, move it to ``releases/<rev>`` and
+    Verify the staged tree, its receipt and that its files hash to
+    ``RUNTIME_REV`` (``runtime_revision.seal``), move it to ``releases/<rev>`` and
     build it there (venvs bake their absolute path, so a release is built in
-    place and marked complete last). An already complete release is reused.
+    place and marked complete last). An already complete release is reused,
+    with the source revision it was built from.
 ``activate HOME RUNTIME_REV UNIT_PATH ORIGIN_PATH``
     Point ``current`` at the release and ``previous`` at the old target. On a
     host still in the old layout (a plain ``sb-src`` directory) this is the
@@ -28,6 +30,8 @@ imports it. Actions:
     missing. Prints the state ``revert`` needs.
 ``revert HOME STATE_JSON``
     Undo one ``activate`` (failure rollback), including the conversion.
+``source HOME RUNTIME_REV SOURCE_RECEIPT``
+    Write the receipt naming the source the release was built from.
 ``record HOME RUNTIME_REV UNIT_PATH SOURCE_RECEIPT ORIGIN_PATH``
     Keep the installed unit, source receipt and owner origin record beside
     the release, so a later rollback restores exactly what it ran with.
@@ -230,6 +234,15 @@ def _heal_routine_unit():
     except (OSError, subprocess.SubprocessError):
         pass
 
+def revision(action, root):
+    """Run the release's own revision program, which names what it ships."""
+    result = subprocess.run(
+        ["python3", "-I", os.path.join(root, "sandbox", "services", "runtime_revision.py"), action, root],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode:
+        fail(1, "release revision is unavailable: " + result.stderr.strip()[-300:])
+    return result.stdout.strip()
+
 def prepare(stage_name, receipt, rev, source):
     if not re.fullmatch(r"\.sb-src-stage-[0-9a-f]{12}-[0-9a-f]{32}", stage_name) \
             or not re.fullmatch(r"[0-9a-f]{24}", rev) or not re.fullmatch(r"[0-9a-f]{40}", source):
@@ -246,6 +259,9 @@ def prepare(stage_name, receipt, rev, source):
     with open(os.path.join(stage, "receipt.json")) as handle:
         if handle.read() != receipt:
             fail(1, "staged receipt does not match")
+    found = revision("seal", tree)
+    if found != rev:
+        fail(1, "staged files are revision %s, not %s" % (found[:24], rev))
     held = lock()
     target = os.path.join(REL, rev)
     state = "reused"
@@ -271,6 +287,8 @@ def prepare(stage_name, receipt, rev, source):
         for relative in ("sb", "sandbox/hermes/cron-catalog.json"):
             if not os.path.isfile(os.path.join(target, relative)):
                 fail(1, "built release is incomplete")
+        if revision("show", target) != rev:
+            fail(1, "building the release changed its files")
         put(os.path.join(target, MARKER), json.dumps({
             "schema_version": 1, "name": rev, "state": "complete", "runtime_revision": rev,
             "source_revision": source, "receipt": receipt, "built_at": int(time.time())},
@@ -383,6 +401,15 @@ def copy_private(source, target):
     elif os.path.lexists(target):
         os.unlink(target)
 
+def write_source(rev, receipt_path):
+    """Name the source this release was built from, which a reuse keeps."""
+    source = (marker(rev) or {}).get("source_revision")
+    if not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{40}", source):
+        return False
+    put(receipt_path, json.dumps({"schema_version": 1, "source_revision": source},
+                                 separators=(",", ":")) + "\n")
+    return True
+
 def record(rev, unit_path, receipt_path, origin_path):
     if marker(rev) is None:
         fail(1, "release is not complete")
@@ -396,6 +423,7 @@ def restore(rev, unit_path, receipt_path, origin_path):
     for target, kept in ((unit_path, ".service-unit"), (receipt_path, ".source-revision.json"),
                          (origin_path, ".owner-origin.json")):
         copy_private(os.path.join(REL, rev, kept), target)
+    write_source(rev, receipt_path)
 
 def read_json(path, default):
     try:
@@ -707,6 +735,9 @@ elif action == "check":
             fail(3, "sb-src is neither the old runtime nor the compatibility link")
 elif action == "revert":
     revert(json.loads(argv[0]))
+elif action == "source":
+    if not write_source(*argv):
+        fail(1, "release has no recorded source")
 elif action == "record":
     record(*argv)
 elif action == "restore":

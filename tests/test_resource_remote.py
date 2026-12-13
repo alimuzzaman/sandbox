@@ -1012,6 +1012,46 @@ class TestRemoteProbeResilience(unittest.TestCase):
         self.assertNotIn((1024, "/tmp"), rows)
         self.assertTrue(complete)
 
+    def test_a_file_that_vanishes_during_the_walk_leaves_it_complete(self):
+        namespace = self._probe_namespace()
+        namespace["DIRECTORY_MIN_BYTES"] = 0
+        walk = lambda script: namespace["walk_rows"](
+            ["sh", "-c", "printf '2048 /\\n'; " + script], 20, 1024)
+        gone = "echo \"du: cannot access '/a/b': No such file or directory\" >&2; "
+        self.assertEqual(walk(gone + "exit 1"), ([(2048 * 1024, "/")], True))
+        self.assertFalse(walk(gone + "echo \"du: cannot read '/r': Permission denied\" >&2; exit 1")[1])
+        self.assertFalse(walk("exit 1")[1])
+        self.assertFalse(walk(gone + "exit 124")[1])
+        # More messages than a pipe holds must not stop the walk.
+        many = "i=0; while [ $i -lt 4000 ]; do " + gone + "i=$((i+1)); done; "
+        self.assertEqual(walk(many + "printf '4096 /z\\n'; exit 1")[0][-1], (4096 * 1024, "/z"))
+
+    def test_a_truncated_walk_never_replaces_a_complete_one(self):
+        namespace = self._probe_namespace()
+        old = {"created_at": time.time() - 30 * 86400, "complete": True, "rows": [[8192, "/"]]}
+        stored = {"mounts": {"/": dict(old)}}
+        namespace["directory_cache_write"] = lambda payload: stored.update(payload) or True
+        namespace["directory_cache_read"] = lambda: stored
+        namespace["walk_rows"] = lambda *_args, **_kwargs: ([(4096, "/var")], False)
+        self.assertFalse(namespace["directory_index"]("/", ["du"], 1024, 5, ())["complete"])
+        self.assertEqual(stored["mounts"]["/"], old)
+        namespace["walk_rows"] = lambda *_args, **_kwargs: ([(4096, "/")], True)
+        namespace["directory_index"]("/", ["du"], 1024, 5, ())
+        self.assertEqual(stored["mounts"]["/"]["rows"], [[4096, "/"]])
+
+    def test_reuse_mode_reads_an_old_index_without_walking_but_keeps_the_engine(self):
+        namespace = self._probe_namespace({
+            "action": "observe", "thorough": False, "deep": True, "budget_seconds": 30,
+            "managed_host": True, "remote_name": None, "directory_cache": "reuse"})
+        self.assertFalse(namespace["FAST"])
+        namespace["walk_rows"] = lambda *_args, **_kwargs: self.fail("reuse must not walk")
+        namespace["directory_cache_read"] = lambda: {"mounts": {"/": {
+            "created_at": time.time() - 10 * 86400, "complete": True, "rows": [[8192, "/"]]}}}
+        index = namespace["directory_index"]("/", ["du"], 1024, 5, ())
+        self.assertEqual((index["source"], index["stale"], index["rows"]), ("cache", True, [(8192, "/")]))
+        namespace["directory_cache_read"] = lambda: None
+        self.assertEqual(namespace["directory_index"]("/", ["du"], 1024, 5, ())["source"], "cache_missing")
+
     def test_directory_index_reuses_cache_and_reports_provenance(self):
         namespace = self._probe_namespace()
         stored = {}

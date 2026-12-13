@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { runInNewContext } from "node:vm";
 import { esc } from "../src/dom.ts";
+import { folderScan } from "../src/ui/hostlabels.ts";
 
 const source = readFileSync(new URL("../src/pages/remote.ts", import.meta.url), "utf8")
   .replace(/^import[\s\S]*?;$/gm, "")
@@ -29,6 +30,7 @@ const renderRemoteView = (name: string, data: unknown, remotes: Array<{ name: st
       CPU_LABEL: "CPU",
       CPU_TITLE: "CPU title",
       snapshotLabel: () => "Live snapshot",
+      folderScan,
     },
   ) as { remoteView: (n: string, d?: unknown, s?: string) => string };
   return remoteView(name, data);
@@ -76,4 +78,22 @@ test("remoteView prevents quote breakout and emits valid JS handlers for adversa
     // Compiles without SyntaxError when browser parses the decoded attribute.
     assert.doesNotThrow(() => new Function(js));
   }
+});
+
+test("the storage breakdown hides sums from an old or unfinished folder scan", () => {
+  const view = (directory_index: unknown) => renderRemoteView("xspeed-dev", {
+    ...minimalInventory,
+    storage: {
+      ...minimalInventory.storage, directory_index,
+      reconciliation: { accounted_bytes: 45 * 1024 ** 3, residual_unexplained_bytes: 125 * 1024 ** 3,
+        directory_allocated_bytes: 45 * 1024 ** 3, deleted_open_bytes: 0 },
+    },
+  });
+  const old = view({ source: "cache", complete: false, stale: true, age_seconds: 948715 });
+  assert.doesNotMatch(old, /125\.0 GiB|45\.0 GiB/);
+  assert.equal(old.match(/not measured yet/g)?.length, 3);
+  assert.match(old, /stopped before it finished/);
+  const fresh = view({ source: "cache", complete: true, stale: true, age_seconds: 12 * 3600 });
+  assert.match(fresh, /125\.0 GiB/);
+  assert.match(fresh, /last scanned 12 hours ago/);
 });

@@ -97,6 +97,39 @@ export function snapshotLabel(status: string | null | undefined, mode: string | 
   return "Snapshot unavailable";
 }
 
+export interface FolderIndexLike { complete?: boolean; age_seconds?: number | null }
+export interface IndexRefreshLike { running?: boolean; started_at?: string | null }
+
+// The daily cleanup rebuilds the index, so two days means a run was missed.
+const INDEX_MAX_AGE_SECONDS = 48 * 3600;
+
+const ageWords = (seconds: number): string => {
+  const [value, unit] = seconds < 3600 ? [Math.round(seconds / 60), "minute"]
+    : seconds < 48 * 3600 ? [Math.round(seconds / 3600), "hour"] : [Math.round(seconds / 86400), "day"];
+  return `${value} ${unit}${value === 1 ? "" : "s"}`;
+};
+
+/**
+ * Whether the folder scan behind the storage breakdown can be trusted, and the
+ * sentence to show with it. Without a finished, recent scan, "not explained"
+ * is only the part of the disk nobody has looked at yet.
+ */
+export function folderScan(index: FolderIndexLike | null | undefined, refresh: IndexRefreshLike | null | undefined,
+                           nowMs = Date.now()): { measured: boolean; note: string } {
+  const age = index?.age_seconds;
+  const known = typeof age === "number";
+  const measured = known && index?.complete === true && age <= INDEX_MAX_AGE_SECONDS;
+  const last = measured ? `Folders last scanned ${ageWords(age)} ago.`
+    : !known ? "No folder scan has been saved on this server yet."
+    : index?.complete ? `The last finished folder scan is ${ageWords(age)} old.`
+    : `The last folder scan, ${ageWords(age)} ago, stopped before it finished.`;
+  const started = refresh?.started_at ? Date.parse(refresh.started_at) : NaN;
+  const next = refresh?.running
+    ? ` A new scan is running${Number.isFinite(started) ? `, started ${ageWords(Math.max(0, (nowMs - started) / 1000))} ago` : ""}.`
+    : measured ? "" : " Full rescan starts one; a large server takes 20 minutes or more.";
+  return { measured, note: last + next };
+}
+
 export type NavKey = "overview" | "hosting" | "instances" | "usage";
 
 /** Primary sections. A server that hosts apps leads with them. */

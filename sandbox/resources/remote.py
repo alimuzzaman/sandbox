@@ -36,6 +36,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 REQUEST = json.loads(__REQUEST__)
@@ -64,6 +65,10 @@ DOCKER_INSPECT_BATCH_SIZE = 10
 # cache_only is the always-available fast path: read the cached host index,
 # never walk the disk, and never pay for engine inventory.
 FAST = DIRECTORY_CACHE_MODE == "cache_only"
+# "reuse" reads the saved index whatever its age and never walks the disk, like
+# cache_only, but still inventories the engine.  The panel uses it while the
+# walk itself runs on its own (sandbox/resources/index_refresh.py).
+SAVED_INDEX_ONLY = DIRECTORY_CACHE_MODE in {"cache_only", "reuse"}
 # Rows below this size are noise for a host-attribution report; dropping them
 # while streaming keeps a full-depth walk inside a bounded response.
 DIRECTORY_MIN_BYTES = max(int(REQUEST.get("directory_min_bytes") or 33554432), 0)
@@ -150,14 +155,14 @@ def bounded(argv, seconds):
     return list(argv)
 
 
-def spawn(argv):
+def spawn(argv, stderr=subprocess.PIPE):
     # Start a child in its own session so the whole tree stays killable.
     #
     # ``sudo`` forks the real worker, so killing only the direct child leaves
     # the worker alive holding the stdout pipe; the parent then blocks past its
     # own budget.  A dedicated session lets one killpg end the whole tree.
     return subprocess.Popen(
-        argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        argv, text=True, stdout=subprocess.PIPE, stderr=stderr,
         start_new_session=True,
     )
 
@@ -190,6 +195,18 @@ def run(argv, timeout):
         return 124, (stdout or "")[:4000000], ((stderr or "") + "\ntimed out")[:4096]
 
 
+def only_vanished(errors):
+    # du exits 1 when a file disappears between listing and reading it, which
+    # some file always does during a long walk of a live host.  The walk is
+    # still whole.  Any other message, or more than the bound, is not.
+    errors.seek(0)
+    text = errors.read(1048577)
+    lines = text.splitlines()
+    return bool(lines) and len(text) <= 1048576 and all(
+        line.endswith(b": No such file or directory") for line in lines
+    )
+
+
 def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
     # Stream a directory walk, keeping material and managed rows only.
     #
@@ -199,9 +216,16 @@ def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
         min(float(timeout), DEADLINE - time.monotonic()), 0.01,
     )
     rows = []
+    # A file, not a pipe: nobody reads the messages during the walk, and a full
+    # pipe would stop it.
     try:
-        process = spawn(bounded(argv, deadline - time.monotonic()))
+        errors = tempfile.TemporaryFile()
+    except OSError:  # a full disk is when this report matters most
+        errors = open(os.devnull, "w+b")
+    try:
+        process = spawn(bounded(argv, deadline - time.monotonic()), errors)
     except OSError:
+        errors.close()
         return rows, False
     complete = False
     try:
@@ -215,7 +239,8 @@ def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
             line = process.stdout.readline()
             if not line:
                 try:
-                    complete = process.wait(timeout=2) == 0
+                    code = process.wait(timeout=2)
+                    complete = code == 0 or (code == 1 and only_vanished(errors))
                 except subprocess.TimeoutExpired:
                     complete = False
                 break
@@ -249,7 +274,7 @@ def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
             terminate(process)
         try:
             process.stdout.close()
-            process.stderr.close()
+            errors.close()
         except OSError:
             pass
         try:
@@ -308,7 +333,7 @@ def directory_index(mount, argv, multiplier, timeout, keep_prefixes):
     if isinstance(entry, dict) and isinstance(entry.get("rows"), list):
         age = max(now - float(entry.get("created_at") or 0), 0)
         fresh = age <= DIRECTORY_CACHE_TTL
-        if (fresh and entry.get("complete")) or DIRECTORY_CACHE_MODE == "cache_only":
+        if (fresh and entry.get("complete")) or SAVED_INDEX_ONLY:
             cached_rows = [
                 (int(item[0]), str(item[1]))
                 for item in entry["rows"]
@@ -323,7 +348,7 @@ def directory_index(mount, argv, multiplier, timeout, keep_prefixes):
                 "stale": not fresh,
                 "source": "cache",
             }
-    if DIRECTORY_CACHE_MODE == "cache_only":
+    if SAVED_INDEX_ONLY:
         return {
             "rows": [], "complete": False, "created_at": None,
             "age_seconds": None, "stale": True, "source": "cache_missing",
@@ -339,13 +364,10 @@ def directory_index(mount, argv, multiplier, timeout, keep_prefixes):
         if not isinstance(payload.get("mounts"), dict):
             payload["mounts"] = {}
         previous = payload["mounts"].get(mount)
-        # Never replace a complete walk with a shorter truncated one.
-        if not (
-            isinstance(previous, dict)
-            and previous.get("complete")
-            and not complete
-            and max(now - float(previous.get("created_at") or 0), 0)
-            <= DIRECTORY_CACHE_TTL
+        # Never replace a complete walk with a truncated one, however old the
+        # complete one is: its age is reported, a missing subtree is not.
+        if complete or not (
+            isinstance(previous, dict) and previous.get("complete")
         ):
             payload["mounts"][mount] = {
                 "created_at": now, "complete": complete,
@@ -1465,7 +1487,7 @@ def deep_attribution(capacity, managed_roots=()):
             and other["mount_point"].startswith(mount.rstrip("/") + "/")
         )
         if selected_mount and (
-            time.monotonic() < DEADLINE or DIRECTORY_CACHE_MODE == "cache_only"
+            time.monotonic() < DEADLINE or SAVED_INDEX_ONLY
         ):
             if gdu:
                 argv = prefix + [
@@ -2349,6 +2371,33 @@ def write_lease(name, payload):
     return payload
 
 
+def checkout_exists(name):
+    try:
+        return (DEPLOY / name).is_dir()
+    except OSError:
+        return False
+
+
+def job_checkouts(label):
+    # Checkouts that jobs under this workspace label ran in, for the refusal's
+    # hint only.  Many labels can share one checkout, so a release never
+    # follows a label to its checkout by itself.
+    try:
+        from sandbox.jobs.registry import read_resource_index
+        jobs = read_resource_index(RUNTIME / "jobs" / "registry.sqlite3")["jobs"]
+    except Exception:
+        return []
+    found = set()
+    for job in jobs:
+        root = job.get("project_root")
+        if job.get("workspace_label") != label or not isinstance(root, str):
+            continue
+        path = Path(root)
+        if path.parent == DEPLOY and checkout_exists(path.name):
+            found.add(path.name)
+    return sorted(found)
+
+
 def lease_action():
     op = str(REQUEST.get("op") or "list")
     if op == "list":
@@ -2361,6 +2410,25 @@ def lease_action():
         return {"ok": True, "op": op, "leases": {
             name: leases[name],
         } if name in leases else {}}
+    if op == "clear":
+        # Undo a release or a ttl; the checkout, if any, returns to the default
+        # window.  Works for a name with no checkout, so a stray marker can go.
+        if name not in leases:
+            return {"ok": False, "op": op, "reason": "lease_not_found"}
+        try:
+            os.unlink(str(LEASE_DIR / (name + ".json")))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return {"ok": False, "op": op, "reason": "lease_write_failed"}
+        return {"ok": True, "op": op, "leases": {}}
+    if op in {"release", "set"} and not checkout_exists(name):
+        # The reaper matches a lease to a deploy-src checkout by name.  A marker
+        # under any other name does nothing now, and would release a checkout
+        # that gets this name later.
+        checkouts = job_checkouts(name)
+        return {"ok": False, "op": op, "reason": "workspace_not_found",
+                "checkouts": checkouts[:5], "checkout_count": len(checkouts)}
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     record = dict(leases.get(name) or {})
     record.update({"schema": 1, "name": name, "updated_at": now})

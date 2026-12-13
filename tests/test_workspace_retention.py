@@ -28,6 +28,10 @@ class Recorder:
             "status": "ok", "target": None, "data": {}, "error": None,
         }
 
+    def unrelease(self, name):
+        self.calls.append(("unrelease", name))
+        return self.payload
+
     def release(self, name):
         self.calls.append(("release", name))
         return self.payload
@@ -65,6 +69,12 @@ class TestRetentionCommands(unittest.TestCase):
                 action="release", name="a-workspace-1"))
         self.assertEqual(recorder.calls, [("release", "a-workspace-1")])
         self.assertTrue(json.loads(stream.getvalue())["ok"])
+
+    def test_release_undo_clears_instead_of_releasing(self):
+        recorder = Recorder()
+        with run(recorder):
+            workspaces.cmd_workspace(None, args(action="release", name="a-workspace-1", undo=True))
+        self.assertEqual(recorder.calls, [("unrelease", "a-workspace-1")])
 
     def test_release_without_a_name_is_refused(self):
         recorder = Recorder()

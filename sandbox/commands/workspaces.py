@@ -16,7 +16,7 @@ def configure_parser(parser) -> None:
         "release", "ttl", "reap", "publish-sync", "reconcile-sync",
     ))
     parser.add_argument("name", nargs="?", default=None,
-                        help="workspace name for release and ttl")
+                        help="checkout name for release and ttl, as reap --dry-run lists it")
     parser.add_argument("--project-dir", default=".")
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--local", action="store_true")
@@ -55,6 +55,9 @@ def configure_parser(parser) -> None:
     # explicit acknowledgement without creating a second behavior branch.
     parser.add_argument("--ensure", action="store_true",
                         help="accept idempotent workspace creation")
+    parser.add_argument("--undo", action="store_true",
+                        help="release: remove the workspace's release or ttl instead, "
+                             "so the default retention applies again")
     parser.add_argument("--ttl", default=None,
                         help="retention duration such as 2h or 14d "
                              "(default 7d for workspaces and one-shot bases)")
@@ -124,7 +127,8 @@ def cmd_retention(args, cfg=None) -> None:
         die(f"workspace {args.action} requires a workspace name")
         return
     elif args.action == "release":
-        payload = service.release(args.name)
+        payload = (service.unrelease(args.name) if getattr(args, "undo", False)
+                   else service.release(args.name))
     else:
         if not args.ttl:
             from sandbox.core import die

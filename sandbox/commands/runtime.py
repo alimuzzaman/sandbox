@@ -134,7 +134,7 @@ _GUIDE_INTENTS = (
         ("./sb instance delete <name>", "Permanently delete one instance.",
          "delete remove destroy instance"),
         ("./sb workspace release <name> --remote <R>",
-         "Release a remote workspace so the next reap reclaims it.", "release workspace cleanup"),
+         "Release a remote checkout, by the name reap --dry-run lists, so the next reap reclaims it.", "release workspace cleanup"),
         ("./sb host stack down --remote <R> --name <slug> --confirm",
          "Stop and remove one hosted stack.", "stop teardown stack hosted"),
         ("./sb job-cleanup <id> --remote <R> --logs --artifacts --metrics --json",

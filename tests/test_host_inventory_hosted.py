@@ -132,6 +132,14 @@ class LifetimeRowsTest(unittest.TestCase):
 
 
 class SnapshotTest(unittest.TestCase):
+    def setUp(self):
+        # Never start or read a real scan unit on the machine running the tests.
+        for name, value in (("start", "unavailable"),
+                            ("running", {"running": True, "started_at": "2026-12-13T00:30:00Z"})):
+            patcher = mock.patch(f"sandbox.resources.index_refresh.{name}", return_value=value)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+
     def snapshot(self, runtime: Path, rows, instances=()):
         diagnostics = {"containers": {"status": "complete", "rows": rows}, "process_view": {}}
         storage = mock.MagicMock()
@@ -261,7 +269,7 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual([row["name"] for row in fast["unattributed_containers"]], ["deep"])
         self.assertEqual(fast["storage"]["capacity"], {"total": 7})
 
-    def test_deep_snapshot_still_measures_directly(self):
+    def test_deep_snapshot_measures_directly_and_leaves_the_walk_to_its_unit(self):
         storage = mock.MagicMock()
         storage.return_value.observe_reclaim.return_value = {"category_outcomes": []}
         diagnostics = mock.Mock(return_value={"containers": {"status": "complete", "rows": []}, "process_view": {}})
@@ -271,11 +279,17 @@ class SnapshotTest(unittest.TestCase):
                 mock.patch("sandbox.core._dash.collect_instance_rows", return_value=[]), \
                 mock.patch("sandbox.resources.remote.LocalProbeAdapter", storage), \
                 mock.patch.object(host_inventory, "_diagnostic_process_snapshot", diagnostics):
-            host_inventory._hosted_inventory_snapshot(deep=True)
-            host_inventory._hosted_inventory_snapshot(deep=True)
-        self.assertEqual(diagnostics.call_count, 2)
-        self.assertEqual(storage.return_value.observe_reclaim.call_args.kwargs,
-                         {"budget_seconds": 180, "directory_cache": "refresh", "deep": True})
+            for outcome, mode in (("started", "reuse"), ("running", "reuse"), ("unavailable", "refresh")):
+                self.start.return_value = outcome
+                snapshot = host_inventory._hosted_inventory_snapshot(deep=True)
+                self.assertEqual(storage.return_value.observe_reclaim.call_args.kwargs,
+                                 {"budget_seconds": 180, "directory_cache": mode, "deep": True})
+            self.start.reset_mock()
+            host_inventory._hosted_inventory_snapshot()
+            self.start.assert_not_called()  # a quick refresh never starts a walk
+        self.assertEqual(diagnostics.call_count, 3)
+        self.assertEqual(snapshot["storage"]["index_refresh"],
+                         {"running": True, "started_at": "2026-12-13T00:30:00Z"})
 
     def test_storage_attribution_reports_the_deep_status(self):
         storage = mock.MagicMock()

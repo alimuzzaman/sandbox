@@ -257,6 +257,7 @@ def _hosted_inventory_snapshot(*, deep: bool = False) -> dict:
     """Build a secret-free, bounded dashboard view of this hosted Sandbox."""
     from sandbox.core._config import load_config
     from sandbox.core._dash import collect_instance_rows
+    from sandbox.resources import index_refresh
     from sandbox.resources.remote import LocalProbeAdapter
 
     partial = []
@@ -331,8 +332,13 @@ def _hosted_inventory_snapshot(*, deep: bool = False) -> dict:
             storage_state, storage_probe, storage_age = "pending", None, None
             if _deep_storage_lock.acquire(blocking=False):
                 try:
+                    # The folder walk takes far longer than a request on a
+                    # large host, so it runs in its own unit; this reads
+                    # everything else now. Without a user manager, walk here.
+                    walk = index_refresh.start()
                     storage_probe = LocalProbeAdapter().observe_reclaim(
-                        budget_seconds=180, directory_cache="refresh", deep=True)
+                        budget_seconds=180, deep=True,
+                        directory_cache="refresh" if walk == "unavailable" else "reuse")
                     _record_slow_probe(LocalProbeAdapter, storage_probe)
                     storage_state, storage_age = "ok", 0
                 finally:
@@ -361,6 +367,7 @@ def _hosted_inventory_snapshot(*, deep: bool = False) -> dict:
                 "attribution_status": str(deep_block.get("status") or "unknown"),
                 "reconciliation": _reconciliation_summary(deep_block.get("reconciliation")),
                 "directory_index": _directory_index_summary(deep_block.get("directory_index")),
+                "index_refresh": index_refresh.running(),
                 "top_findings": _top_findings(deep_block.get("findings")),
                 "reclaim": reclaim_summary,
                 "routine": _routine_summary(),

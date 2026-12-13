@@ -268,9 +268,9 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "sb workspace status --remote my-remote --workspace default --json",
         ),
         ("release",): Leaf(
-            "Mark a workspace released so the next reap reclaims it.",
-            ("--project-dir", "--local", "--remote", "--json"),
-            "sb workspace release my-workspace --remote my-remote",
+            "Mark a checkout released so the next reap reclaims it.",
+            ("--project-dir", "--local", "--remote", "--undo", "--json"),
+            "sb workspace release my-app-workspace-8fd1 --remote my-remote",
             args="NAME",
         ),
         ("ttl",): Leaf(

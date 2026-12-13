@@ -536,8 +536,8 @@ deletion manifest before each removal so "what happened to X" stays answerable:
 ./sb resources status  --remote scaleway-sandbox --deep --budget 180
 ./sb resources plan    --remote scaleway-sandbox --tier safe
 ./sb resources cleanup --remote scaleway-sandbox --tier safe --confirm
-./sb workspace release <name> --remote scaleway-sandbox    # done with it
-./sb workspace ttl <name> --ttl 14d --remote scaleway-sandbox
+./sb workspace release <checkout-name> --remote scaleway-sandbox    # done with it (--undo reverts)
+./sb workspace ttl <checkout-name> --ttl 14d --remote scaleway-sandbox
 ./sb workspace reap --remote scaleway-sandbox --dry-run
 # a deploy-src checkout kept by `workspace destroy` (checkout_retained) or by a
 # non-CI job's cleanup (cleanup_state: retained) goes the same way:

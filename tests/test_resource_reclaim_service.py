@@ -357,6 +357,27 @@ class TestRetention(ServiceCase):
         self.assertTrue(payload["ok"])
         self.assertTrue(provider.leases["a-workspace-1"]["released"])
 
+    def test_an_unknown_name_is_refused_with_the_checkouts_to_use(self):
+        provider = FakeProvider()
+        provider.lease = lambda op, **_kwargs: {
+            "ok": False, "op": op, "reason": "workspace_not_found",
+            "checkouts": ["app-workspace-1", "../evil"], "checkout_count": 4}
+        payload = self.service(provider).release("unit")
+        self.assertEqual((payload["ok"], payload["status"]), (False, "refused"))
+        self.assertEqual(payload["error"]["code"], "workspace_not_found")
+        self.assertIn("app-workspace-1 and 3 more", payload["error"]["message"])
+        self.assertNotIn("evil", payload["error"]["message"])
+        provider.lease = lambda op, **_kwargs: {"ok": False, "reason": "workspace_not_found"}
+        message = self.service(provider).set_ttl("default", "14d")["error"]["message"]
+        self.assertIn("no checkout is named default; nothing was changed", message)
+
+    def test_undo_clears_the_release(self):
+        provider = FakeProvider()
+        payload = self.service(provider).unrelease("a-workspace-1")
+        self.assertTrue(payload["ok"])
+        self.assertEqual(provider.calls, [("lease", "clear", "a-workspace-1", None)])
+        self.assertTrue(payload["data"]["undone"])
+
     def test_release_refuses_a_path_bearing_name(self):
         provider = FakeProvider()
         payload = self.service(provider).release("../etc")
@@ -565,6 +586,7 @@ class ProbeCase(unittest.TestCase):
         listing = self.probe.lease("list")
         self.assertTrue(listing["ok"])
         self.assertEqual(listing["leases"], {})
+        self.workspace("x-workspace-1")
         self.probe.lease("set", name="x-workspace-1",
                          expires_at="2030-01-01T00:00:00Z")
         self.probe.lease("release", name="x-workspace-1")
@@ -573,6 +595,38 @@ class ProbeCase(unittest.TestCase):
         stored = (self.home / "runtime" / "resources" / "leases"
                   / "x-workspace-1.json")
         self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+
+    def test_release_and_ttl_refuse_a_name_without_a_checkout(self):
+        for op in ("release", "set"):
+            response = self.probe.lease(op, name="default", expires_at="2030-01-01T00:00:00Z")
+            self.assertEqual((response["ok"], response["reason"]), (False, "workspace_not_found"))
+            self.assertEqual(response["checkouts"], [])
+        self.assertFalse((self.home / "runtime" / "resources" / "leases").exists())
+
+    def test_release_by_a_job_label_names_the_checkouts_and_changes_nothing(self):
+        # 271 of the 300 releases on xspeed-dev named a job label, which the
+        # reaper never matches to a checkout.
+        paths = [self.workspace(f"app-workspace-{index}") for index in range(7)]
+        gone = self.home / "deploy-src" / "gone-workspace-9"
+        self.runner.index["jobs"] = [
+            {"workspace_label": "unit", "project_root": str(path.resolve())} for path in [*paths, gone]
+        ] + [{"workspace_label": "other", "project_root": str(paths[0].resolve())}]
+        response = self.probe.lease("release", name="unit")
+        self.assertEqual(response["reason"], "workspace_not_found")
+        self.assertEqual(response["checkouts"], [f"app-workspace-{index}" for index in range(5)])
+        self.assertEqual(response["checkout_count"], 7)
+        self.runner.index_error = True
+        self.assertEqual(self.probe.lease("release", name="unit")["checkouts"], [])
+        self.assertEqual(self.probe.lease("list")["leases"], {})
+
+    def test_clear_undoes_a_release_even_without_a_checkout(self):
+        path = self.workspace("x-workspace-1")
+        self.assertTrue(self.probe.lease("release", name="x-workspace-1")["ok"])
+        shutil.rmtree(path)
+        self.assertTrue(self.probe.lease("clear", name="x-workspace-1")["ok"])
+        self.assertEqual(self.probe.lease("list")["leases"], {})
+        again = self.probe.lease("clear", name="x-workspace-1")
+        self.assertEqual((again["ok"], again["reason"]), (False, "lease_not_found"))
 
     def test_lease_refuses_a_path_bearing_name(self):
         response = self.probe.lease("release", name="../../etc/passwd")

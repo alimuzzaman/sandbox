@@ -80,6 +80,7 @@ export interface RemoteStorage {
     age_seconds?: number | null;
     mode?: string;
   } | null;
+  index_refresh?: { running?: boolean; started_at?: string | null } | null;
   top_findings?: StorageFinding[];
   reclaim?: {
     status?: string;

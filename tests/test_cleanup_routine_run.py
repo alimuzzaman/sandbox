@@ -20,6 +20,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from sandbox.resources import index_refresh
 from sandbox.resources.cleanup_routine import run as routine_run
 from sandbox.resources.cleanup_routine.store import RoutineStore
 from sandbox.resources.host_guard import try_reclaim_guard
@@ -362,6 +363,45 @@ class ReclaimingRun(RunCase):
             })
         self.run_once()
         self.assertEqual(len(self.store.runs()), 30)
+
+
+class StorageIndexAfterRuns(RunCase):
+    """The daily run starts the host's storage scan, which outlasts the run."""
+
+    def own_runtime(self):
+        return patch("sandbox.core._paths.RUNTIME_DIR", self.runtime)
+
+    def save_index(self, age_hours, complete=True):
+        path = self.runtime / "resources" / "directory-index.json"
+        path.write_text(json.dumps({"mounts": {"/": {
+            "created_at": time.time() - age_hours * 3600, "complete": complete, "rows": []}}}))
+
+    def test_a_run_starts_the_scan_only_when_the_index_is_due(self):
+        with self.own_runtime(), patch.object(index_refresh, "start", return_value="started") as start:
+            self.assertEqual(self.run_once()["run"]["storage_index"], "started")
+            self.save_index(23, complete=True)
+            self.assertEqual(self.run_once()["run"]["storage_index"], "started")
+            self.save_index(1, complete=False)
+            self.assertEqual(self.run_once()["run"]["storage_index"], "started")
+            self.assertEqual(start.call_count, 3)
+            self.save_index(1, complete=True)
+            self.assertEqual(self.run_once()["run"]["storage_index"], "fresh")
+            self.assertEqual(start.call_count, 3)
+
+    def test_a_busy_host_still_gets_its_scan(self):
+        with self.own_runtime(), patch.object(index_refresh, "start", return_value="started"), \
+                try_reclaim_guard(runtime=self.runtime) as acquired:
+            self.assertTrue(acquired)
+            run = self.run_once()["run"]
+        self.assertEqual((run["outcome"], run["storage_index"]), ("skipped_busy", "started"))
+
+    def test_another_home_or_a_failed_start_never_changes_the_run(self):
+        with patch.object(index_refresh, "start", side_effect=AssertionError("foreign runtime")):
+            self.assertEqual(self.run_once()["run"]["storage_index"], "skipped_foreign_runtime")
+        with self.own_runtime(), patch.object(index_refresh, "start", side_effect=RuntimeError("x")):
+            result = self.run_once()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["run"]["storage_index"], "unavailable")
 
 
 class StatusAfterRuns(RunCase):

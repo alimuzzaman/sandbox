@@ -171,7 +171,8 @@ on the host itself, under `$SANDBOX_HOME/runtime/resources/directory-index.json`
   host needs more: a 190 GB, inode-dense host took over 17 minutes, so give it
   `--budget 1800` and expect `complete: false` if it still runs out. An
   incomplete index is still used, still reported as incomplete, and is never
-  allowed to replace a complete one.
+  allowed to replace a complete one, however old. A file that disappears while
+  `du` walks does not make the index incomplete; any other `du` error does.
 - `--fast` never walks and never inventories the engine. It answers from the
   cache, or says `directory_index.source = cache_missing` and tells the
   operator to run `--refresh`. Default budget 10s.
@@ -605,9 +606,20 @@ directory index is marked `cached` in the inventory. Workspace materialization
 locks stay outside every cleanup tier because an interrupted operation can
 retain its lock for recovery.
 
-**Full rescan** (formerly "Rebuild attribution") can spend up to 180 seconds on its storage scan.
-A second request to the same server process reports that a scan is pending.
-Use the installed runtime revision that includes this change for remote refreshes.
+**Full rescan** (formerly "Rebuild attribution") reads storage and containers
+again, for up to 180 seconds, and starts the folder walk in its own
+`systemd --user` unit, `sandbox-storage-index`, because a large server needs 20
+minutes or more. The walk has one hour, runs at low priority, and goes on after
+the page is closed. A second request finds it running and starts no other. On a
+host without a user manager the walk runs inside the 180 seconds instead.
+
+The panel shows **Accounted for**, **Not explained** and **Indexed folders**
+only from a walk that finished within the last 48 hours. Otherwise it shows
+"not measured yet" and says whether the last walk is too old, was cut short or
+never ran, and whether one is running now. Without this, a walk that was cut
+short made "Not explained" look like lost space. The
+[daily cleanup](#scheduled-safe-cleanup-on-a-remote) keeps the index current.
+A remote needs `sb remote service migrate` once for both.
 
 
 The CLI treats a plan budget as an end-to-end deadline, including startup and
@@ -685,12 +697,20 @@ checkout. Once the checkout is gone, destroy drops the index record and reports
 
 ```sh
 ./sb workspace release <name> --remote R          # done with it, reclaim now
+./sb workspace release <name> --undo --remote R   # back to the default retention
 ./sb workspace ttl <name> --ttl 14d --remote R    # keep it longer
 ./sb workspace reap --remote R --dry-run                       # what would expire
 ./sb workspace reap --checkout <name> --remote R --dry-run     # preview one checkout
 ./sb workspace reap --checkout <name> --remote R --confirm     # reclaim only that checkout
 ./sb workspace reap --remote R --confirm                       # reclaim all expired
 ```
+
+`<name>` is the checkout's directory name under `deploy-src`, as
+`reap --dry-run` lists it. `release` and `ttl` refuse any other name with
+`workspace_not_found` and write nothing. For a job's workspace label the refusal
+lists the checkouts its jobs ran in; release never picks one itself, because
+jobs with other labels can share it. `--undo` removes a release or a ttl, also
+one whose checkout is gone.
 
 The default retention window is **7 days** for workspaces and 7 days for
 one-shot base deployments. Leases live in
@@ -757,6 +777,11 @@ service (`POST /resources`); no SSH is opened.
   balanced; else `invalid_exclusion`) plus the host's own
   `resources.reclaim_exclude`. An excluded workspace's package volume is kept
   too. Skipped items carry `excluded_by_request`.
+- **Storage scan**: every run, also a busy one, ends by starting the folder walk
+  that **Full rescan** uses, unless a complete index is younger than 20 hours.
+  The walk reads only, has its own unit and bound, and never changes the run's
+  outcome. The run record's `storage_index` says `started`, `running`, `fresh`
+  or `unavailable`.
 - **Busy host**: the run checks the reclaim guard and the hosting apply locks
   first. If either is held it records `skipped_busy` and tries again at the
   next period; a run never waits.

@@ -139,7 +139,8 @@ def run_routine(
     With ``resources.cleanup_policy.mode: keep_set`` in the host config the
     general passes follow spec 090 (:func:`_keepset_pass`); otherwise the run
     is the spec 057 safe-tier pass, unchanged. Either way, a run that was not
-    skipped as busy ends with :func:`_job_retention_pass`.
+    skipped as busy ends with :func:`_job_retention_pass`. Every run starts a
+    new storage scan when the last complete one is old.
     """
     runtime = Path(runtime or host_runtime())
     store = store or RoutineStore(runtime / "resources" / "cleanup-routine")
@@ -173,6 +174,7 @@ def run_routine(
             record["job_retention"] = _job_retention_pass(
                 runtime, remaining=bound - (monotonic() - started) - _RETENTION_RESERVE,
                 monotonic=monotonic, clock=clock, job_service_factory=job_service_factory)
+        record["storage_index"] = _storage_index_pass(runtime)
         record.update({"outcome": outcome, "reason": reason,
                        "ended_at": utc_iso(clock())})
         store.write_run(record)
@@ -643,6 +645,20 @@ def _job_retention_pass(runtime: Path, *, remaining: float, monotonic: Callable[
         block.setdefault("error", type(exc).__name__[:64])
     block["truncated"] = bool(block["jobs_truncated"] or block.get("legacy_truncated"))
     return block
+
+
+def _storage_index_pass(runtime: Path) -> str:
+    """Start the host's storage scan in its own unit when due; never raises.
+
+    The walk reads only, and outlasts this run's bound on a large host, so it
+    neither waits for a busy host nor counts in the run's outcome.
+    """
+    try:
+        from ..index_refresh import start_if_due
+
+        return start_if_due(runtime)
+    except Exception:  # the run record must still be written
+        return "unavailable"
 
 
 def _hosted_pass(runtime: Path, run_id: str, remaining: float, *, allow_caddy: bool = False) -> dict[str, Any]:

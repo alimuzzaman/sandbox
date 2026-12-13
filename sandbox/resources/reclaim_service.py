@@ -99,6 +99,20 @@ def _to_cleanup_candidate(item: policy.ReclaimCandidate) -> CleanupCandidate:
     )
 
 
+def _unknown_workspace_message(name: str | None, response: Mapping) -> str:
+    """Say that no checkout has this name and, for a job label, which to use."""
+    message = f"no checkout is named {name}; nothing was changed"
+    checkouts = [item for item in response.get("checkouts") or ()
+                 if policy.valid_lease_name(item)]
+    if not checkouts:
+        return message + ". Use the checkout name that workspace reap --dry-run lists"
+    count = response.get("checkout_count")
+    more = count - len(checkouts) if isinstance(count, int) and count > len(checkouts) else 0
+    return (f"{message}. {name} is a job's workspace label; its jobs ran in: "
+            + ", ".join(checkouts) + (f" and {more} more" if more else "")
+            + ". Other jobs may use the same checkout")
+
+
 class ReclaimService:
     """Classify, plan, and execute tiered reclamation for one target."""
 
@@ -1127,6 +1141,15 @@ class ReclaimService:
         response = self.provider.lease("release", name=name)
         return self._lease_result("release", name, response)
 
+    def unrelease(self, name: str) -> dict:
+        """Remove a workspace's release or ttl, back to the default window."""
+        if not policy.valid_lease_name(name):
+            return result(False, "release", status="failed",
+                          error=ResourceError("workspace name is invalid",
+                                              "workspace_identity_invalid"))
+        response = self.provider.lease("clear", name=name)
+        return self._lease_result("release", name, response, extra={"undone": True})
+
     def set_ttl(self, name: str, duration: str) -> dict:
         if not policy.valid_lease_name(name):
             return result(False, "ttl", status="failed",
@@ -1153,6 +1176,12 @@ class ReclaimService:
                       extra: dict | None = None) -> dict:
         if not isinstance(response, Mapping) or response.get("ok") is not True:
             reason = (response or {}).get("reason") if isinstance(response, Mapping) else None
+            if reason == "workspace_not_found":
+                return result(False, action, status="refused", error=ResourceError(
+                    _unknown_workspace_message(name, response), reason))
+            if reason == "lease_not_found":
+                return result(False, action, status="refused", error=ResourceError(
+                    f"{name} has no release or ttl to undo", reason))
             return result(False, action, status="failed",
                           error=ResourceError(
                               f"workspace lease operation failed: {reason or 'unknown'}",

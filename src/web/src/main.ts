@@ -217,6 +217,9 @@ async function refreshRemote(name: string, deep = false): Promise<void> {
   try {
     await loadRemote(name, deep ? "deep" : "fast", true);
     renderDetail(true);
+    if (deep && store.remote[name]?.storage?.index_refresh?.running) {
+      toast("Folder scan running on the server. It can take 20 minutes or more; you can leave this page.", "ok");
+    }
   } catch {
     toast("remote inventory refresh failed", "err");
   }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
+import { folderScan,
   applyLabel, timeLeft, lifetimeLabel, reapLabel, expiryTone, showBulkActions, hostedCountText,
   humanReason, compareLifetimes, CPU_LABEL, CPU_TITLE, type LifetimeLike,
   cleanupDueCount, snapshotLabel, navOrder,
@@ -124,4 +124,28 @@ test("cleanup-due count covers reap-eligible and reaping records only", () => {
 test("a server leads its navigation with stacks and sites", () => {
   assert.deepEqual(navOrder(true), ["hosting", "overview", "instances", "usage"]);
   assert.deepEqual(navOrder(false), ["overview", "instances", "hosting", "usage"]);
+});
+
+test("a folder scan counts only when it finished within two days", () => {
+  const now = Date.parse("2026-12-13T12:00:00Z");
+  assert.deepEqual(folderScan({ complete: true, age_seconds: 3 * 3600 }, null, now),
+    { measured: true, note: "Folders last scanned 3 hours ago." });
+  // The case from xspeed-dev: 11 days old and cut short, shown as 125 GiB "not explained".
+  const old = folderScan({ complete: false, age_seconds: 948715 }, { running: false }, now);
+  assert.equal(old.measured, false);
+  assert.match(old.note, /11 days ago, stopped before it finished\. Full rescan starts one/);
+  assert.equal(folderScan({ complete: true, age_seconds: 49 * 3600 }, null, now).measured, false);
+  assert.equal(folderScan({ complete: true, age_seconds: 47 * 3600 }, null, now).measured, true);
+  for (const index of [null, undefined, {}, { complete: true, age_seconds: null }]) {
+    const missing = folderScan(index, null, now);
+    assert.equal(missing.measured, false);
+    assert.match(missing.note, /No folder scan has been saved/);
+  }
+});
+
+test("a running folder scan says when it started", () => {
+  const now = Date.parse("2026-12-13T12:00:00Z");
+  assert.match(folderScan(null, { running: true, started_at: "2026-12-13T11:55:00Z" }, now).note,
+    /A new scan is running, started 5 minutes ago\.$/);
+  assert.match(folderScan(null, { running: true, started_at: null }, now).note, /A new scan is running\.$/);
 });

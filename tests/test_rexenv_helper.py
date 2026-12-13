@@ -9,11 +9,13 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+
+from sandbox.hosting.follow.tick import user_manager_environment
+from tests.subprocess_support import run_test_process
 
 HELPER = Path(__file__).resolve().parents[1] / "tools" / "rexenv-helper" / "sandbox-rexenv-helper.py"
 
@@ -105,7 +107,7 @@ class TestRunVerb(unittest.TestCase):
         self.assertEqual(sent[5:], ["echo $$x;", "$$HOME", "$${HOME}", "a$$$$b", "$$", "plain"])
 
     def test_run_leaves_the_program_path_and_environment_values_alone(self):
-        """systemd expands neither of these, so escaping them would change them."""
+        """systemd runs the path and stores the values as given; escaping would change them."""
         args = self.run_args()
         args[args.index("--"):] = ["--env", "PRICE=$5", "--", "/opt/a$b/php", "$c"]
         with mock.patch.object(helper.os.path, "realpath", side_effect=lambda p: p):
@@ -114,20 +116,20 @@ class TestRunVerb(unittest.TestCase):
         self.assertEqual(argv[-3:], ["--", "/opt/a$b/php", "$$c"])
 
     def test_a_real_service_manager_returns_the_original_arguments(self):
+        # selftest passes a minimal environment; systemd-run needs these two keys.
+        environment = user_manager_environment()
         base = ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "--collect",
                 "--setenv=PRICE=$5", "--"]
-        if shutil.which("systemd-run") is None or subprocess.run(
-                [*base, "true"], capture_output=True, check=False).returncode != 0:
+        if shutil.which("systemd-run") is None or run_test_process(
+                [*base, "true"], env=environment, capture_output=True).returncode != 0:
             self.skipTest("no systemd user manager")
-        with tempfile.TemporaryDirectory() as directory:
-            program = Path(directory, "a$b")
-            program.symlink_to(sys.executable)
-            show = [str(program), "-c", "import json,os,sys; "
-                    "print(json.dumps([os.environ['PRICE'], *sys.argv[1:]]))"]
-            done = subprocess.run([*base, *helper.literal_args([*show, *DOLLAR_ARGS])],
-                                  capture_output=True, text=True, check=False)
+        show = [sys.executable, "-c", "import json,os,sys; "
+                "print(json.dumps([os.environ['PRICE'], *sys.argv[1:]]))"]
+        sent = [*DOLLAR_ARGS, "", "$$$", "${HOME}$USER"]
+        done = run_test_process([*base, *helper.literal_args([*show, *sent])],
+                                env=environment, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout), ["$5", *DOLLAR_ARGS])
+        self.assertEqual(json.loads(done.stdout), ["$5", *sent])
 
     def test_run_binds_a_symlinked_root_at_both_paths_and_hides_host_sockets(self):
         config = {**CONFIG, "allowed_roots": ["/home/alim/sandbox"]}

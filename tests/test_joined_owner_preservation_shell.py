@@ -69,6 +69,10 @@ class JoinedOwnerPreservationShellTests(unittest.TestCase):
             'i=os.stat(sys.argv[3]);print(sys.argv[2].replace("%u",str(i.st_uid))'
             '.replace("%a",oct(stat.S_IMODE(i.st_mode))[2:]))\n')
         (self.tree / 'scripts/provision_image_stage_helper.py').write_text('')
+        # This synthetic tree stands in for the revision the record names.
+        (self.tree / 'sandbox/services').mkdir()
+        (self.tree / 'sandbox/services/runtime_revision.py').write_text(
+            f"print({self.record['runtime_revision']!r})")
         self.release = self.home / 'sandbox/releases' / self.record['runtime_revision']
 
     def executable(self, path, text):

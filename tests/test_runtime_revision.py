@@ -68,9 +68,13 @@ class ShippedFileTests(unittest.TestCase):
         path.chmod(0o644)
         self.assertNotEqual(before, revision.runtime_revision(self.root))
 
+    def git(self, *args, root=None):
+        return subprocess.run(
+            ["git", "-C", str(root or self.root), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30, check=False)
+
     def test_every_path_in_the_repository_is_hashed_or_left_out_by_name(self):
-        listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True,
-                                text=True, stdin=subprocess.DEVNULL, timeout=30, check=False)
+        listed = self.git("ls-files", "-z", root=ROOT)
         if listed.returncode:
             self.skipTest("not a git checkout")
         shipped = {name for name in listed.stdout.split("\0") if name}
@@ -79,25 +83,41 @@ class ShippedFileTests(unittest.TestCase):
         self.assertEqual({name for name in shipped - hashed
                           if name.split("/")[0] not in revision.NOT_HASHED}, set())
         self.assertFalse(set(revision.HASHED) & set(revision.NOT_HASHED))
+        # A staged release has no git: the same files must come from the walk.
+        self.assertLessEqual({name for name in shipped if name.split("/")[0] in revision.HASHED},
+                             set(revision._walk(ROOT)))
+
+    def test_a_checkout_and_its_export_agree_whatever_git_ignores(self):
+        exported = revision.runtime_revision(self.root)
+        (self.root / ".gitignore").write_text("package-lock.json\n.env*\n")
+        if self.git("init", "-q").returncode:
+            self.skipTest("git is unavailable")
+        self.git("add", "-A")
+        (self.root / "tools/package-lock.json").write_text("{}")
+        (self.root / "sandbox/.env.local").write_text("x")
+        self.assertEqual(revision.runtime_revision(self.root), exported)
+        (self.root / "tools/new.py").write_text("not ignored\n")
+        self.assertNotEqual(revision.runtime_revision(self.root), exported)
+        (self.root / "tools/new.py").unlink()
+        (self.root / "tools/helper.py").unlink()
+        self.assertNotEqual(revision.runtime_revision(self.root), exported)
 
     def test_a_staged_release_with_an_unnamed_path_is_refused(self):
-        for name in ("plugins.d/new.py", "tools/node_modules/new.js"):
-            with self.subTest(name=name):
-                path = self.root / name
-                path.parent.mkdir()
-                path.write_text("new\n")
-                with self.assertRaisesRegex(SystemExit, name):
-                    revision.seal(self.root)
-                path.unlink()
+        (self.root / "plugins.d").mkdir()
+        with self.assertRaisesRegex(SystemExit, "plugins.d"):
+            revision.seal(self.root)
 
-    def test_a_skill_written_to_a_running_release_keeps_its_revision(self):
+    def test_files_added_to_a_running_release_keep_its_revision(self):
         shipped = revision.runtime_revision(self.root)
         self.assertEqual(revision.seal(self.root), shipped)
-        (self.root / "skills/mine").mkdir()
-        (self.root / "skills/mine/SKILL.md").write_text("local\n")
-        self.assertEqual(revision.runtime_revision(self.root), shipped)
-        (self.root / "tools/helper.py").write_text("two\n")
-        self.assertNotEqual(revision.runtime_revision(self.root), shipped)
+        for name in ("skills/mine/SKILL.md", "skills/fix/SKILL.md", "tools/package-lock.json",
+                     "mcp/wp-server/.env"):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text("local\n")
+            self.assertEqual(revision.runtime_revision(self.root), shipped, name)
+        for change in (lambda path: path.write_text("two\n"), Path.unlink):
+            change(self.root / "tools/helper.py")
+            self.assertNotEqual(revision.runtime_revision(self.root), shipped)
 
 
 class ChangedFormulaTests(unittest.TestCase):

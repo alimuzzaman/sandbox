@@ -21,7 +21,8 @@ imports it. Actions:
     ``RUNTIME_REV`` (``runtime_revision.seal``), move it to ``releases/<rev>`` and
     build it there (venvs bake their absolute path, so a release is built in
     place and marked complete last). An already complete release is reused,
-    with the source revision it was built from.
+    with the source revision it was built from; a shipped file changed in it
+    since is put back first.
 ``activate HOME RUNTIME_REV UNIT_PATH ORIGIN_PATH``
     Point ``current`` at the release and ``previous`` at the old target. On a
     host still in the old layout (a plain ``sb-src`` directory) this is the
@@ -234,10 +235,11 @@ def _heal_routine_unit():
     except (OSError, subprocess.SubprocessError):
         pass
 
-def revision(action, root):
-    """Run the release's own revision program, which names what it ships."""
+def revision(tree, action, *paths):
+    """Run ``tree``'s own revision program, which names what it ships."""
     result = subprocess.run(
-        ["python3", "-I", os.path.join(root, "sandbox", "services", "runtime_revision.py"), action, root],
+        ["python3", "-I", os.path.join(tree, "sandbox", "services", "runtime_revision.py"),
+         action, *paths],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode:
         fail(1, "release revision is unavailable: " + result.stderr.strip()[-300:])
@@ -259,12 +261,14 @@ def prepare(stage_name, receipt, rev, source):
     with open(os.path.join(stage, "receipt.json")) as handle:
         if handle.read() != receipt:
             fail(1, "staged receipt does not match")
-    found = revision("seal", tree)
+    found = revision(tree, "seal", tree)
     if found != rev:
         fail(1, "staged files are revision %s, not %s" % (found[:24], rev))
     held = lock()
     target = os.path.join(REL, rev)
     state = "reused"
+    if marker(rev) is not None and revision(tree, "repair", target, tree) != rev:
+        fail(1, "the installed release was changed and could not be restored")
     if marker(rev) is None:
         state = "built"
         if os.path.lexists(target):
@@ -287,7 +291,7 @@ def prepare(stage_name, receipt, rev, source):
         for relative in ("sb", "sandbox/hermes/cron-catalog.json"):
             if not os.path.isfile(os.path.join(target, relative)):
                 fail(1, "built release is incomplete")
-        if revision("show", target) != rev:
+        if revision(target, "show", target) != rev:
             fail(1, "building the release changed its files")
         put(os.path.join(target, MARKER), json.dumps({
             "schema_version": 1, "name": rev, "state": "complete", "runtime_revision": rev,

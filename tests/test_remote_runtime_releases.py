@@ -282,6 +282,28 @@ class ReleaseLayoutTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(receipt.read_text()), expected)
 
+    def test_prepare_puts_back_files_changed_in_a_kept_release(self):
+        env = self._build_environment()
+        name = self._prepare(self._stage("{}", "f" * 40), env)["release"]
+        release = self.home / "releases" / name
+        (release / "tools/helper.py").write_text("edited\n")
+        (release / "sandbox/hermes/cron-catalog.json").unlink()
+        (release / ".release-files.json").write_text("{")
+        (release / "tools/local.txt").write_text("kept\n")
+        self.assertNotEqual(revision.runtime_revision(release), name)
+        self.assertEqual(self._prepare(self._stage("{}", "f" * 40), env)["state"], "reused")
+        self.assertEqual(revision.runtime_revision(release), name)
+        self.assertEqual((release / "tools/helper.py").read_text(), "one\n")
+        self.assertEqual((release / "tools/local.txt").read_text(), "kept\n")
+        self.assertEqual([path.name for path in release.rglob("*.release-repair")], [])
+
+    def test_a_build_that_changes_shipped_files_is_not_completed(self):
+        args = self._stage("{}", "f" * 40, {"sb": "#!/bin/sh\necho changed > tools/helper.py\n"})
+        built = _run(self.home, *args, env=self._build_environment())
+        self.assertNotEqual(built.returncode, 0)
+        self.assertIn("building the release changed its files", built.stderr)
+        self.assertFalse((self.home / "releases" / args[3] / ".release.json").exists())
+
     def test_prepare_refuses_files_that_are_not_the_named_revision(self):
         env = self._build_environment()
         args = self._stage("{}", "f" * 40)
@@ -291,7 +313,7 @@ class ReleaseLayoutTest(unittest.TestCase):
         unnamed = self._stage("{}", "d" * 40, {"surprise/new.py": ""})
         refused = _run(self.home, *unnamed, env=env)
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("surprise/new.py", refused.stderr)
+        self.assertIn("surprise", refused.stderr)
         self.assertFalse((self.home / "releases").exists())
 
     def test_a_release_named_by_the_previous_digest_stays_the_rollback(self):

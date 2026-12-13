@@ -3488,7 +3488,10 @@ parts inside `pins.INSTALL_GATE`:
    can use, named by top-level path in `HASHED`
    (`sandbox/services/runtime_revision.py`); docs, tests and other unused paths
    are listed in `NOT_HASHED`. Prepare refuses a staged tree with a path in
-   neither list, or whose files do not hash to the named revision. The old service keeps serving and jobs keep being
+   neither list, or whose files do not hash to the named revision. A release
+   records the files it shipped (`.release-files.json`), so files added to it
+   later do not count. Reusing a release first puts back any shipped file that
+   was changed in it; skills edited on the remote with `sb skill` are kept. The old service keeps serving and jobs keep being
    admitted for the whole build.
 2. **Switch, under the locks, for seconds.** `current` is flipped to the new
    release by a rename over the symlink (`previous` keeps the old target), the

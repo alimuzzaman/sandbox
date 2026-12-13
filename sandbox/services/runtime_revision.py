@@ -11,18 +11,22 @@ Standard library only: the remote runs this file alone, with ``python3 -I``.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
+from subprocess import DEVNULL, PIPE, SubprocessError, run
 
 HASHED = (
     "CLAUDE.md", "VERSION", "bin", "config", "docker-compose.yml", "install.sh", "mcp",
     "package.json", "requirements-cli.txt", "sandbox", "sandbox.yml", "sandbox_core.py",
     "sb", "scripts", "skills", "tools", "uninstall.sh", "workflows",
 )
-# Shipped, but never read by an installed runtime: a change to these alone keeps
-# the installed release. ``src`` is the source of the bundles in ``config``.
+# Shipped, but a change to these alone keeps the installed release: no installed
+# command behaves differently. ``src`` is the source of the bundles in
+# ``config``; ``tests`` only serve ``sb selftest``.
 NOT_HASHED = (
     ".agents", ".ai", ".claude", ".dockerignore", ".github", ".gitignore", ".npmignore",
     ".python-version", "AGENTS.md", "CHANGELOG.md", "CONTEXT.md", "Makefile", "README.md",
@@ -30,87 +34,130 @@ NOT_HASHED = (
     "src", "test_all.py", "tests", "todo",
 )
 _GENERATED_DIRECTORIES = {".venv", ".cli-venv", "__pycache__", "node_modules"}
-_GENERATED_FILE = re.compile(r"\._.*|\.DS_Store|Thumbs\.db|.*\.(?:pyc|tmp|swp)")
-# ``skill_write`` adds skills to the running release. Its skills count as they
-# were shipped, so writing one does not make the runtime look replaced.
+_GENERATED_FILE = re.compile(r"\._.*|\.DS_Store|.*\.pyc")
+# ``sb skill`` writes to the running release. Its skills count as they were
+# shipped, so editing one there does not make the runtime look replaced.
 _EDITABLE = "skills"
-_SEAL = ".release-skills"
+# What a sealed release shipped: its files, and the digest of its skills. Files
+# that appear later (a lock file, an ``.env``) are not part of the revision.
+_SEAL = ".release-files.json"
 
 
-def _files(root: Path, top: str) -> list[Path]:
-    path = root / top
-    if path.is_symlink() or path.is_file():
-        return [path]
+def _walk(root: Path) -> list[str]:
     found = []
-    for directory, names, files in os.walk(path):
-        here = Path(directory)
-        names[:] = [name for name in names if name not in _GENERATED_DIRECTORIES]
-        found += [here / name for name in names if (here / name).is_symlink()]
-        found += [here / name for name in files if not _GENERATED_FILE.fullmatch(name)]
+    for top in HASHED:
+        path = root / top
+        if path.is_symlink() or path.is_file():
+            found.append(top)
+            continue
+        for directory, names, files in os.walk(path):
+            here = Path(directory)
+            names[:] = [name for name in names if name not in _GENERATED_DIRECTORIES]
+            files += [name for name in names if (here / name).is_symlink()]
+            found += [(here / name).relative_to(root).as_posix() for name in files
+                      if not _GENERATED_FILE.fullmatch(name)]
     return found
 
 
-def _ordered(root: Path, tops) -> list[Path]:
-    return sorted((path for top in tops for path in _files(root, top)),
-                  key=lambda path: path.relative_to(root).as_posix())
+def _tracked(root: Path) -> list[str] | None:
+    """The files a checkout ships or would ship; None when git cannot say."""
+    if not (root / ".git").exists():
+        return None
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        listed = run(
+            ["git", "-C", str(root), "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached",
+             "--others", "--exclude-standard", "--", *HASHED],
+            stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL,
+            env=environment, timeout=30, check=False)
+    except (OSError, SubprocessError):
+        return None
+    if listed.returncode:
+        return None
+    return [os.fsdecode(name) for name in set(listed.stdout.split(b"\0"))
+            if name and not name.endswith(b"/") and not name.rsplit(b"/", 1)[-1].startswith(b"._")]
 
 
-def _digest(root: Path, paths):
-    digest = hashlib.sha256()
-    for path in paths:
+def _entry(root: Path, name: str) -> bytes:
+    path = root / name
+    try:
         if path.is_symlink():
             kind, content = b"l", os.fsencode(os.readlink(path))
         else:
             kind = b"x" if path.stat().st_mode & 0o100 else b"-"
             content = path.read_bytes()
-        relative = path.relative_to(root).as_posix().encode()
-        digest.update(len(relative).to_bytes(4, "big") + relative + kind)
-        digest.update(hashlib.sha256(content).digest())
-    return digest
+    except FileNotFoundError:
+        kind, content = b"?", b""
+    return kind + hashlib.sha256(content).digest()
+
+
+def _digest(root: Path, names) -> str:
+    digest = hashlib.sha256()
+    for name in sorted(names):
+        encoded = os.fsencode(name)
+        digest.update(len(encoded).to_bytes(4, "big") + encoded + _entry(root, name))
+    return digest.hexdigest()
+
+
+def _is_skill(name: str) -> bool:
+    return name.split("/")[0] == _EDITABLE
+
+
+def _shipped(root: Path) -> tuple[list[str], str]:
+    """The revision's files without the skills, and the digest of the skills."""
+    try:
+        sealed = json.loads((root / _SEAL).read_text())
+        return sealed["files"], sealed["skills"]
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        pass
+    tracked = _tracked(root)
+    names = _walk(root) if tracked is None else tracked
+    return ([name for name in names if not _is_skill(name)],
+            _digest(root, filter(_is_skill, names)))
 
 
 def runtime_revision_sources(root: Path) -> tuple[Path, ...]:
     """Every shipped file the runtime revision covers."""
-    return tuple(_ordered(Path(root), HASHED))
+    root = Path(root)
+    tracked = _tracked(root)
+    return tuple(root / name for name in sorted(_walk(root) if tracked is None else tracked))
 
 
 def runtime_revision(root: Path) -> str:
     """The revision of a checkout, a staged release or an installed release."""
     root = Path(root)
-    digest = _digest(root, _ordered(root, (top for top in HASHED if top != _EDITABLE)))
-    try:
-        editable = (root / _SEAL).read_text().strip()
-    except FileNotFoundError:
-        editable = _digest(root, _ordered(root, (_EDITABLE,))).hexdigest()
-    digest.update(editable.encode())
-    return digest.hexdigest()[:24]
-
-
-def uncovered(root: Path) -> list[str]:
-    """Shipped paths that are neither hashed nor named in ``NOT_HASHED``."""
-    root = Path(root)
-    hashed = set(runtime_revision_sources(root))
-    missed = []
-    for directory, names, files in os.walk(root):
-        here = Path(directory)
-        if here == root:
-            names[:] = [name for name in names if name not in NOT_HASHED]
-            files = [name for name in files if name not in NOT_HASHED]
-        links = [name for name in names if (here / name).is_symlink()]
-        missed += [path.relative_to(root).as_posix() for path in (here / n for n in files + links)
-                   if path not in hashed]
-    return sorted(missed)
+    names, skills = _shipped(root)
+    return hashlib.sha256((_digest(root, names) + skills).encode()).hexdigest()[:24]
 
 
 def seal(root: Path) -> str:
-    """Check a freshly staged release, record its shipped skills, return its revision."""
+    """Check a freshly staged release, record what it ships, return its revision."""
     root = Path(root)
-    missed = uncovered(root)
-    if missed:
-        raise SystemExit("shipped but not in the runtime revision: " + ", ".join(missed[:5]))
-    (root / _SEAL).write_text(_digest(root, _ordered(root, (_EDITABLE,))).hexdigest() + "\n")
+    unnamed = sorted({path.name for path in root.iterdir()} - {*HASHED, *NOT_HASHED})
+    if unnamed:
+        raise SystemExit("shipped but not named in the runtime revision: " + ", ".join(unnamed[:5]))
+    names, skills = _shipped(root)
+    (root / _SEAL).write_text(json.dumps({"files": sorted(names), "skills": skills}))
+    return runtime_revision(root)
+
+
+def repair(root: Path, staged: Path) -> str:
+    """Put back each file of a release that no longer matches what it shipped."""
+    root, staged = Path(root), Path(staged)
+    names, _skills = _shipped(staged)
+    for name in [*names, _SEAL]:
+        if _entry(root, name) == _entry(staged, name):
+            continue
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fresh = path.with_name(path.name + ".release-repair")
+        if os.path.lexists(fresh):
+            fresh.unlink()
+        shutil.copy2(staged / name, fresh, follow_symlinks=False)
+        os.replace(fresh, path)
     return runtime_revision(root)
 
 
 if __name__ == "__main__":
-    print({"seal": seal, "show": runtime_revision}[sys.argv[1]](Path(sys.argv[2])))
+    action, *paths = sys.argv[1:]
+    print({"seal": seal, "show": runtime_revision, "repair": repair}[action](*map(Path, paths)))

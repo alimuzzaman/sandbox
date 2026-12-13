@@ -2880,6 +2880,10 @@ class TestStartRemoteMcpServer(unittest.TestCase):
                 (tree / "sandbox/hermes/cron-catalog.json").write_text("{}")
                 (tree / "sb").write_text("#!/bin/sh\nexit 0\n"); (tree / "sb").chmod(0o700)
                 (tree / "scripts/provision_image_stage_helper.py").write_text("")
+                # This synthetic tree stands in for the revision the stage names.
+                (tree / "sandbox/services").mkdir()
+                (tree / "sandbox/services/runtime_revision.py").write_text(
+                    f"print({_staged_source()['runtime_revision']!r})")
                 stage.chmod(0o700); tree.chmod(0o700)
                 (stage / "receipt.json").write_text(_staged_source()["receipt"])
                 (stage / "receipt.json").chmod(0o600)
@@ -4148,18 +4152,22 @@ class TestRemoteServiceCommand(unittest.TestCase):
                 args.upload_timeout = 712
                 expected_entry = sr.get_remote("myvps")
                 service = sr.remote_mcp_service_record("127.0.0.1", 9174, "https://sandbox.example.test")
-                with patch.object(sr, "remote_mcp_service_status", return_value={"legacy_pidfile": "present"}), \
+                with patch.object(sr, "remote_mcp_service_status", return_value={
+                             "legacy_pidfile": "present", "installed_source_revision": "d" * 40}), \
                      patch.object(remote_cmd, "_local_git_revision", return_value="f" * 40), \
                      patch.object(remote_cmd, "_assert_clean_source_revision"), \
                      patch.object(remote_cmd, "_upload_runtime_source") as upload, \
                      patch.object(sr, "migrate_remote_mcp_service", return_value={"status": "applied", "service": service}) as migrate, \
-                     patch("builtins.print"):
+                     patch("builtins.print") as printed:
                     remote_cmd._cmd_service(args, as_json=True)
                 upload.assert_called_once_with(
                     expected_entry, source_revision="f" * 40, upload_timeout=712
                 )
                 self.assertTrue(migrate.call_args.kwargs["legacy_pidfile"])
                 self.assertEqual(migrate.call_args.kwargs["source_revision"], "f" * 40)
+                # The remote still runs the release built from the older source.
+                warnings = json.loads(printed.call_args.args[0])["data"]["warnings"]
+                self.assertTrue(any(f"built from {'d' * 40} was kept" in item for item in warnings))
 
     def test_service_migration_upload_timeout_has_typed_json_error(self):
         with tempfile.TemporaryDirectory() as d:

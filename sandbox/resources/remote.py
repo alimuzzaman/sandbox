@@ -73,6 +73,7 @@ SAVED_INDEX_ONLY = DIRECTORY_CACHE_MODE in {"cache_only", "reuse"}
 # while streaming keeps a full-depth walk inside a bounded response.
 DIRECTORY_MIN_BYTES = max(int(REQUEST.get("directory_min_bytes") or 33554432), 0)
 DIRECTORY_MAX_ROWS = 100000
+JOB_ROWS = str(RUNTIME / "jobs") + "/"
 DIRECTORY_DEPTH = min(max(int(REQUEST.get("directory_depth") or 6), 1), 12)
 
 
@@ -262,7 +263,10 @@ def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
                 if normalized_path == p:
                     keep_managed = True
                     break
-                if normalized_path.startswith(p + "/"):
+                # Not one row per job: a host keeps tens of thousands of them,
+                # and no measurement reads a job directory's own size.
+                if (normalized_path.startswith(p + "/")
+                        and not normalized_path.startswith(JOB_ROWS)):
                     rel = normalized_path[len(p) + 1:]
                     if rel.count("/") <= 1:
                         keep_managed = True

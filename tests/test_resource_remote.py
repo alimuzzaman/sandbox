@@ -1064,6 +1064,18 @@ class TestRemoteProbeResilience(unittest.TestCase):
             [sys.executable, "-c", script], 60, 1024, ("/h/deploy-src",))
         self.assertEqual((len(rows), complete), (25000, True))
 
+    def test_small_job_directories_take_no_rows(self):
+        # xspeed-dev has 53,000 of them, which filled the row limit every time.
+        namespace = self._probe_namespace()
+        runtime = str(namespace["RUNTIME"])
+        big, small, other = runtime + "/jobs/big", runtime + "/jobs/small", runtime + "/hosts/x"
+        rows, complete = namespace["walk_rows"](
+            ["printf", f"40000 {big}\n4 {small}\n4 {other}\n"], 20, 1024, (runtime,))
+        self.assertEqual(([path for _size, path in rows], complete), ([big, other], True))
+        # A path asked for by name still gets its answer.
+        rows, _complete = namespace["walk_rows"](["printf", f"4 {small}\n"], 20, 1024, (small,))
+        self.assertEqual(rows, [(4096, small)])
+
     def test_the_walk_reads_messages_in_the_c_locale(self):
         namespace = self._probe_namespace()
         with mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8"}):

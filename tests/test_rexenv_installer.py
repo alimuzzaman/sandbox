@@ -224,7 +224,15 @@ class TestInstallerText(unittest.TestCase):
 # Values the installer sets before it writes the units; any non-empty ones do.
 UNIT_VARIABLES = {"UNIT_DIR": "/etc/systemd/system", "SLICE": "sandbox-rexenv.slice",
                   "USER_NAME": "sandbox-rex", "DATA_ROOT": "/var/lib/sandbox-rexenv",
-                  "NETNS": "sandbox-rexenv", "REXENV": "/opt/sandbox-rexenv/rexenv"}
+                  "NETNS": "sandbox-rexenv", "REXENV": "/opt/sandbox-rexenv/rexenv",
+                  "ETC_ROOT": "/etc/sandbox-rexenv", "BIND_ROOTS": "/home/alim/sandbox",
+                  "FW_DEST": "/usr/local/libexec/sandbox-rexenv-fw",
+                  "INACCESSIBLE": "-/var/lib/tailscale", "PASTA": "/usr/bin/pasta",
+                  "PASTA_LO": "--host-lo-to-ns-lo", "UPSTREAM_DNS": "192.0.2.53",
+                  "NS_ADDR": "10.0.2.15", "NS_GW": "10.0.2.2",
+                  "EDGE_HTTP": "28180", "EDGE_HTTPS": "28543",
+                  "HTTP_FORWARD": "28088", "MAIL_FORWARD": "28025",
+                  "MEMORY_HIGH": "3G", "MEMORY_MAX": "4G", "TASKS_MAX": "4096"}
 
 
 def rendered_units() -> dict[str, str]:
@@ -243,7 +251,8 @@ def rendered_units() -> dict[str, str]:
                    if lines[index].endswith('"') and not lines[index].endswith('\\"'))
         command = "\n".join(lines[start:end + 1])
         name = line.split()[1].strip('"').rsplit("/", 1)[-1]
-        script = ("write_file() { [ $# -eq 3 ] || { echo \"write_file got $# arguments\" >&2; exit 3; }; "
+        # set -u: a variable missing above would render an empty path.
+        script = ("set -u\nwrite_file() { [ $# -eq 3 ] || { echo \"write_file got $# arguments\" >&2; exit 3; }; "
                   "printf '%s' \"$3\"; }\n" + command + "\n")
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
                                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **UNIT_VARIABLES})

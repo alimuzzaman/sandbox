@@ -695,15 +695,16 @@ class TestStorageMonitorLocks(TestCase):
 
         def take():
             barrier.wait()
-            with mock.patch.object(monitor.os, "kill", side_effect=ProcessLookupError()):
-                result = monitor.monitor_lock(target, stale_after_seconds=1800)
-            results.append(result)
+            results.append(monitor.monitor_lock(target, stale_after_seconds=1800))
 
         workers = [threading.Thread(target=take) for _ in range(2)]
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join(timeout=5)
+        # One patch around both threads: overlapping patches save each other's
+        # mock as the original and leave os.kill mocked for every later test.
+        with mock.patch.object(monitor.os, "kill", side_effect=ProcessLookupError()):
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=5)
         self.assertEqual(sum(result.acquired for result in results), 1)
         self.assertEqual({result.reason for result in results}, {"stale_lock_recovered", "lock_held"})
         for result in results:

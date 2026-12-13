@@ -79,6 +79,10 @@ change (commit "keep "$" in guest command arguments") must be replaced, for two 
 - The descriptor part of step 5 always reported no leak, so a machine it verified has not had
   its inherited descriptors checked.
 
+**Unproven live check.** The corrected descriptor check has run only in tests, never on a real
+managed machine: no registered remote had the native helper installed on 2026-12-13. The first
+host that gets one must verify a healthy machine (`leaked_fds` empty) before the result is relied on.
+
 ## Credentials and secrets
 
 Project configuration stores references, never credential bytes. Machine-local values belong

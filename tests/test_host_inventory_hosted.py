@@ -275,7 +275,7 @@ class SnapshotTest(unittest.TestCase):
             host_inventory._hosted_inventory_snapshot(deep=True)
         self.assertEqual(diagnostics.call_count, 2)
         self.assertEqual(storage.return_value.observe_reclaim.call_args.kwargs,
-                         {"budget_seconds": 30, "directory_cache": "refresh", "deep": True})
+                         {"budget_seconds": 180, "directory_cache": "refresh", "deep": True})
 
     def test_storage_attribution_reports_the_deep_status(self):
         storage = mock.MagicMock()

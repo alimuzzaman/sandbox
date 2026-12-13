@@ -295,8 +295,11 @@ class Removal(OrphanHost):
 
     def test_a_replaced_or_matched_lock_is_kept(self):
         item = self.item("admission_lock", self.orphan_lock)
-        self.orphan_lock.unlink()
-        self.orphan_lock.write_text("")
+        # Made while the old lock still exists: after an unlink, ext4 gives the
+        # freed inode number to the next file, which then looks unchanged.
+        replacement = self.orphan_lock.with_name("replacement")
+        replacement.write_text("")
+        os.replace(replacement, self.orphan_lock)
         self.assertEqual(ap._remove_admission_lock(item, sandbox_home=self.home), ("skipped", "changed"))
         live = self.item("admission_lock", self.live_lock)
         self.assertEqual(ap._remove_admission_lock(live, sandbox_home=self.home),

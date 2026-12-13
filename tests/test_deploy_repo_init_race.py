@@ -1,5 +1,6 @@
 """Feedback 6e9eb390: concurrent job starts from one project raced ``git init``."""
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -7,6 +8,24 @@ import unittest
 from pathlib import Path
 
 from sandbox.core import _remote
+
+
+def path_without_flock(path: str, tools: Path) -> str:
+    """``path`` with each folder that has ``flock`` replaced by links to its other programs.
+
+    Linux keeps flock next to sh and git, so dropping the folder drops those too.
+    """
+    parts = []
+    for index, part in enumerate(path.split(os.pathsep)):
+        if Path(part, "flock").exists():
+            links = tools / str(index)
+            links.mkdir()
+            for program in Path(part).iterdir():
+                if program.name != "flock":
+                    (links / program.name).symlink_to(program)
+            part = str(links)
+        parts.append(part)
+    return os.pathsep.join(parts)
 
 
 class DeployRepoInitRaceTests(unittest.TestCase):
@@ -33,13 +52,9 @@ class DeployRepoInitRaceTests(unittest.TestCase):
     @unittest.skipIf(os.geteuid() == 0, "root ignores the read-only folder")
     def test_without_flock_a_parent_repository_is_never_changed(self):
         with tempfile.TemporaryDirectory() as tools:
-            def env_for(_root):
-                path = os.environ["PATH"]
-                # Hide any real flock so the fallback branch runs.
-                kept = [part for part in path.split(os.pathsep)
-                        if not Path(part, "flock").exists()]
-                return {"HOME": _root, "PATH": os.pathsep.join(kept)}
-            self.parent_repo_case(env_for)
+            path = path_without_flock(os.environ["PATH"], Path(tools))
+            self.assertIsNone(shutil.which("flock", path=path))
+            self.parent_repo_case(lambda _root: {"HOME": _root, "PATH": path})
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores the read-only folder")
     def test_with_flock_a_failed_init_fails(self):

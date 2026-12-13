@@ -213,8 +213,7 @@ class DestroyTests(unittest.TestCase):
     def test_destroy_removes_a_leftover_side(self):
         from sandbox.hosting import destroy
         command = destroy._remote_teardown_command(
-            "sandbox-host-site-sandbox", {"runtime": "/h/runtime/hosts/site/sandbox",
-                                          "project_runtime": "/h/runtime/hosts/site"})
+            "sandbox-host-site-sandbox", destroy._paths("/h", "site", "sandbox"))
         self.assertIn("label=com.docker.compose.project=sandbox-hostside-site-sandbox", command)
         self.assertIn("label=sandbox.hostside=sandbox-host-site-sandbox", command)
 

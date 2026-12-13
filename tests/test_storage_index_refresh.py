@@ -60,8 +60,9 @@ class StartTest(unittest.TestCase):
 
 
 class IndexAgeTest(unittest.TestCase):
-    def age(self, payload):
-        with tempfile.TemporaryDirectory() as tmp:
+    def age(self, payload, mounted=("/", "/data")):
+        with patch.object(index_refresh.os.path, "ismount", side_effect=lambda path: path in mounted), \
+                tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "resources" / "directory-index.json"
             path.parent.mkdir()
             path.write_text(payload if isinstance(payload, str) else json.dumps(payload))
@@ -77,6 +78,9 @@ class IndexAgeTest(unittest.TestCase):
                         {"mounts": {"/": {**new, "created_at": now + 9999}}}):
             self.assertIsNone(self.age(payload), payload)
         self.assertIsNone(index_refresh.index_age(Path("/nonexistent")))
+        # A disk that is gone must not keep the index due forever.
+        self.assertAlmostEqual(self.age({"mounts": {"/": new, "/data": {**old, "complete": False}}},
+                                        mounted=("/",)), 60, delta=30)
 
 
 class MainTest(unittest.TestCase):

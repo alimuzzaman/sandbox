@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 import unittest
@@ -1038,6 +1040,36 @@ class TestRemoteProbeResilience(unittest.TestCase):
         namespace["walk_rows"] = lambda *_args, **_kwargs: ([(4096, "/")], True)
         namespace["directory_index"]("/", ["du"], 1024, 5, ())
         self.assertEqual(stored["mounts"]["/"]["rows"], [[4096, "/"]])
+
+    def test_a_complete_index_saved_during_a_walk_survives_its_truncated_end(self):
+        namespace = self._probe_namespace()
+        stored = {"mounts": {"/": {"created_at": 1, "complete": False, "rows": [[1, "/a"]]}}}
+        whole = {"created_at": time.time(), "complete": True, "rows": [[8192, "/"]]}
+        namespace["directory_cache_write"] = lambda payload: stored.update(payload) or True
+        namespace["directory_cache_read"] = lambda: json.loads(json.dumps(stored))
+
+        def walk(*_args, **_kwargs):
+            stored["mounts"]["/"] = whole  # another process finished its walk
+            return [(4096, "/var")], False
+
+        namespace["walk_rows"] = walk
+        namespace["directory_index"]("/", ["du"], 1024, 5, ())
+        self.assertEqual(stored["mounts"]["/"], whole)
+
+    def test_a_host_with_a_thousand_checkouts_is_walked_whole(self):
+        namespace = self._probe_namespace()
+        script = ("import sys\nfor c in range(1000):\n for d in range(25):\n"
+                  "  print(f'4\\t/h/deploy-src/w{c}/d{d}')")
+        rows, complete = namespace["walk_rows"](
+            [sys.executable, "-c", script], 60, 1024, ("/h/deploy-src",))
+        self.assertEqual((len(rows), complete), (25000, True))
+
+    def test_the_walk_reads_messages_in_the_c_locale(self):
+        namespace = self._probe_namespace()
+        with mock.patch.dict(os.environ, {"LC_ALL": "de_DE.UTF-8"}):
+            rows, _complete = namespace["walk_rows"](
+                ["sh", "-c", 'printf "40000000 /$LC_ALL\\n"'], 20, 1024)
+        self.assertEqual(rows[0][1], "/C")
 
     def test_reuse_mode_reads_an_old_index_without_walking_but_keeps_the_engine(self):
         namespace = self._probe_namespace({

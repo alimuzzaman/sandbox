@@ -269,7 +269,7 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
         ),
         ("release",): Leaf(
             "Mark a checkout released so the next reap reclaims it.",
-            ("--project-dir", "--local", "--remote", "--undo", "--json"),
+            ("--project-dir", "--local", "--remote", "--json"),
             "sb workspace release my-app-workspace-8fd1 --remote my-remote",
             args="NAME",
         ),

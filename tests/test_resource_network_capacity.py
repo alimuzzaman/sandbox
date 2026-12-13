@@ -610,7 +610,7 @@ class RangeCapacityTests(unittest.TestCase):
         rows = result["allocation_table"]
         self.assertLessEqual(len(rows), 32)
         self.assertEqual(set(rows[0]), {"owner_id", "owner_kind", "workspace_id", "age_seconds"})
-        self.assertEqual(result["release_commands"][0], "./sb workspace release w0 --remote vps && ./sb workspace reap --remote vps --confirm")
+        self.assertEqual(result["release_commands"][0], "./sb workspace release w0 --remote vps; ./sb workspace reap --remote vps --confirm")
         self.assertLessEqual(len(result["release_commands"]), 32)
         rendered = json.dumps(result)
         self.assertNotIn("10.200", rendered)
@@ -677,7 +677,7 @@ class RangeCapacityHardeningTests(unittest.TestCase):
         self.assertNotIn("ghp_", rendered)
         self.assertNotIn("sk-", rendered)
         self.assertEqual([row["owner_id"] for row in result["allocation_table"]], ["w3"])
-        self.assertEqual(result["release_commands"], ["./sb workspace release w3 --remote vps && ./sb workspace reap --remote vps --confirm"])
+        self.assertEqual(result["release_commands"], ["./sb workspace release w3 --remote vps; ./sb workspace reap --remote vps --confirm"])
 
     def test_partial_and_duplicate_range_grants_refuse(self):
         other = "a-" + "2" * 16
@@ -776,7 +776,7 @@ class RangeAdmissionTests(unittest.TestCase):
         self.assertEqual(result["code"], range_runtime.EXHAUSTED)
         self.assertEqual([row["owner_id"] for row in result["allocation_table"]],
                          ["instance:a", "instance:a"])
-        self.assertEqual(result["release_commands"], ["./sb workspace release site-a --remote vps && ./sb workspace reap --remote vps --confirm"])
+        self.assertEqual(result["release_commands"], ["./sb workspace release site-a --remote vps; ./sb workspace reap --remote vps --confirm"])
         self.assertNotIn("10.200", json.dumps(result))
 
     def test_an_unreachable_range_store_keeps_the_pool_decision(self):
@@ -802,7 +802,7 @@ class RangeAdmissionPayloadTests(unittest.TestCase):
                 {"owner_kind": "workspace", "owner_id": "$(id)", "workspace_id": "w", "age_seconds": 1},
             ],
             "release_commands": [
-                "./sb workspace release site-a --remote vps && ./sb workspace reap --remote vps --confirm",
+                "./sb workspace release site-a --remote vps; ./sb workspace reap --remote vps --confirm",
                 "./sb workspace release site-a --remote vps; rm -rf /",
             ],
         }

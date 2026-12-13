@@ -371,12 +371,11 @@ class TestRetention(ServiceCase):
         message = self.service(provider).set_ttl("default", "14d")["error"]["message"]
         self.assertIn("no checkout is named default; nothing was changed", message)
 
-    def test_undo_clears_the_release(self):
+    def test_ttl_default_removes_the_release(self):
         provider = FakeProvider()
-        payload = self.service(provider).unrelease("a-workspace-1")
+        payload = self.service(provider).set_ttl("a-workspace-1", "default")
         self.assertTrue(payload["ok"])
         self.assertEqual(provider.calls, [("lease", "clear", "a-workspace-1", None)])
-        self.assertTrue(payload["data"]["undone"])
 
     def test_release_refuses_a_path_bearing_name(self):
         provider = FakeProvider()

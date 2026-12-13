@@ -1141,20 +1141,13 @@ class ReclaimService:
         response = self.provider.lease("release", name=name)
         return self._lease_result("release", name, response)
 
-    def unrelease(self, name: str) -> dict:
-        """Remove a workspace's release or ttl, back to the default window."""
-        if not policy.valid_lease_name(name):
-            return result(False, "release", status="failed",
-                          error=ResourceError("workspace name is invalid",
-                                              "workspace_identity_invalid"))
-        response = self.provider.lease("clear", name=name)
-        return self._lease_result("release", name, response, extra={"undone": True})
-
     def set_ttl(self, name: str, duration: str) -> dict:
         if not policy.valid_lease_name(name):
             return result(False, "ttl", status="failed",
                           error=ResourceError("workspace name is invalid",
                                               "workspace_identity_invalid"))
+        if duration == "default":  # remove a release or a ttl
+            return self._lease_result("ttl", name, self.provider.lease("clear", name=name))
         try:
             seconds = policy.parse_duration(duration)
         except policy.ReclaimPolicyError as exc:
@@ -1181,7 +1174,7 @@ class ReclaimService:
                     _unknown_workspace_message(name, response), reason))
             if reason == "lease_not_found":
                 return result(False, action, status="refused", error=ResourceError(
-                    f"{name} has no release or ttl to undo", reason))
+                    f"{name} has no release or ttl to remove", reason))
             return result(False, action, status="failed",
                           error=ResourceError(
                               f"workspace lease operation failed: {reason or 'unknown'}",

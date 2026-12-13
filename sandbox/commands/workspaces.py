@@ -55,12 +55,10 @@ def configure_parser(parser) -> None:
     # explicit acknowledgement without creating a second behavior branch.
     parser.add_argument("--ensure", action="store_true",
                         help="accept idempotent workspace creation")
-    parser.add_argument("--undo", action="store_true",
-                        help="release: remove the workspace's release or ttl instead, "
-                             "so the default retention applies again")
     parser.add_argument("--ttl", default=None,
                         help="retention duration such as 2h or 14d "
-                             "(default 7d for workspaces and one-shot bases)")
+                             "(default 7d for workspaces and one-shot bases); "
+                             "ttl: 'default' removes a release or ttl")
     parser.add_argument("--dry-run", action="store_true",
                         help="reap: report what would be reclaimed, change nothing")
     parser.add_argument("--tier", choices=("safe", "tmp", "all"), default="all",
@@ -127,8 +125,7 @@ def cmd_retention(args, cfg=None) -> None:
         die(f"workspace {args.action} requires a workspace name")
         return
     elif args.action == "release":
-        payload = (service.unrelease(args.name) if getattr(args, "undo", False)
-                   else service.release(args.name))
+        payload = service.release(args.name)
     else:
         if not args.ttl:
             from sandbox.core import die

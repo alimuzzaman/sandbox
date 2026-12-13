@@ -127,7 +127,7 @@ sb server config list --json               # web-tier fragments, never raw vhost
 sb down                                    # stop the local stack
 sb instance delete <name> --dry-run --json # preview; changes nothing
 sb instance delete <name>                  # permanent; local
-sb workspace release <checkout-name> --remote <R>   # next reap reclaims it; --undo reverts
+sb workspace release <checkout-name> --remote <R>   # next reap reclaims it; `ttl <checkout-name> --ttl default` undoes it
 sb host stack down --remote <R> --name <slug> --confirm
 sb host destroy --remote <R> --project-dir . --environment <env> --confirm
 sb job-cleanup <id> --remote <R> --logs --artifacts --metrics --json   # after evidence is read

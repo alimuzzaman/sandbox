@@ -187,7 +187,7 @@ def describe(error: RangeError) -> str:
         if isinstance(workspace, str) and _WORKSPACE.fullmatch(workspace) and workspace not in seen:
             seen.append(workspace)
             lines.append(f"  held by workspace {workspace}: ./sb workspace release {workspace}"
-                         " && ./sb workspace reap --confirm")
+                         "; ./sb workspace reap --confirm")
     return "\n".join(lines)
 
 

@@ -108,7 +108,7 @@ class RangeRuntimeTests(unittest.TestCase):
         self.assertEqual(text.splitlines(), [
             "docker_network_subnet_exhausted: no free subnet",
             "  held by workspace site-a: ./sb workspace release site-a"
-            " && ./sb workspace reap --confirm"])
+            "; ./sb workspace reap --confirm"])
 
     def test_release_frees_the_instance_and_removes_its_override(self):
         self.store.assign("10.200.0.0/24", 25, confirm=True, holder=HOLDER)
@@ -145,7 +145,7 @@ class RangeRuntimeTests(unittest.TestCase):
         refused = evaluate_network_capacity(
             {"ok": False, "status": "unavailable", "code": "docker_address_pools_unavailable"},
             remote_name="vps", range_evidence=self.store.stats())
-        self.assertEqual(refused["release_commands"], ["./sb workspace release site-main --remote vps && ./sb workspace reap --remote vps --confirm"])
+        self.assertEqual(refused["release_commands"], ["./sb workspace release site-main --remote vps; ./sb workspace reap --remote vps --confirm"])
         self.assertEqual(runtime.release("a-qa"), 1)
         self.assertEqual([r["owner_id"] for r in self.store.stats()["table"]], ["instance:a"])
 

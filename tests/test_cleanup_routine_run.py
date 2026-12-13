@@ -395,6 +395,14 @@ class StorageIndexAfterRuns(RunCase):
             run = self.run_once()["run"]
         self.assertEqual((run["outcome"], run["storage_index"]), ("skipped_busy", "started"))
 
+    def test_the_finished_run_is_saved_before_the_scan_is_started(self):
+        saved = []
+        with self.own_runtime(), patch.object(
+                index_refresh, "start", side_effect=lambda: saved.append(self.store.runs()[0]) or "started"):
+            run = self.run_once()["run"]
+        self.assertEqual((saved[0]["outcome"], saved[0]["ended_at"]), (run["outcome"], run["ended_at"]))
+        self.assertIsNotNone(saved[0]["ended_at"])
+
     def test_another_home_or_a_failed_start_never_changes_the_run(self):
         with patch.object(index_refresh, "start", side_effect=AssertionError("foreign runtime")):
             self.assertEqual(self.run_once()["run"]["storage_index"], "skipped_foreign_runtime")

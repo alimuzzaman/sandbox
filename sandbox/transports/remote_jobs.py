@@ -450,7 +450,7 @@ _RANGE_OWNER_KINDS = frozenset({"workspace", "job", "instance"})
 _RANGE_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$")
 _RANGE_RELEASE_COMMAND = re.compile(
     r"\./sb workspace release (?P<ws>[A-Za-z0-9][A-Za-z0-9_.-]{0,127}) --remote (?P<r>[a-z0-9][a-z0-9_-]{0,63}|REMOTE_NAME)"
-    r" && \./sb workspace reap --remote (?P=r) --confirm")
+    r"; \./sb workspace reap --remote (?P=r) --confirm")
 _MAX_RANGE_ROWS = 20
 
 

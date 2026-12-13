@@ -80,11 +80,15 @@ def start() -> str:
 
 
 def index_age(runtime: Path) -> float | None:
-    """Age of the saved index in seconds; None unless every mount is complete."""
+    """Age of the saved index in seconds; None unless every mount is complete.
+
+    An entry for a disk that is no longer mounted is never walked again, so it
+    does not count.
+    """
     try:
         payload = json.loads((runtime / "resources" / "directory-index.json").read_text(
             encoding="utf-8"))
-        mounts = list(payload["mounts"].values())
+        mounts = [item for path, item in payload["mounts"].items() if os.path.ismount(path)]
         if not mounts or not all(item["complete"] is True for item in mounts):
             return None
         age = time.time() - min(float(item["created_at"]) for item in mounts)

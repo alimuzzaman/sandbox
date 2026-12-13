@@ -697,7 +697,7 @@ checkout. Once the checkout is gone, destroy drops the index record and reports
 
 ```sh
 ./sb workspace release <name> --remote R          # done with it, reclaim now
-./sb workspace release <name> --undo --remote R   # back to the default retention
+./sb workspace ttl <name> --ttl default --remote R   # undo a release or a ttl
 ./sb workspace ttl <name> --ttl 14d --remote R    # keep it longer
 ./sb workspace reap --remote R --dry-run                       # what would expire
 ./sb workspace reap --checkout <name> --remote R --dry-run     # preview one checkout
@@ -709,8 +709,8 @@ checkout. Once the checkout is gone, destroy drops the index record and reports
 `reap --dry-run` lists it. `release` and `ttl` refuse any other name with
 `workspace_not_found` and write nothing. For a job's workspace label the refusal
 lists the checkouts its jobs ran in; release never picks one itself, because
-jobs with other labels can share it. `--undo` removes a release or a ttl, also
-one whose checkout is gone.
+jobs with other labels can share it. `--ttl default`
+removes a release or a ttl, also one whose checkout is gone.
 
 The default retention window is **7 days** for workspaces and 7 days for
 one-shot base deployments. Leases live in

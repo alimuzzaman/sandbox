@@ -174,9 +174,10 @@ def run_routine(
             record["job_retention"] = _job_retention_pass(
                 runtime, remaining=bound - (monotonic() - started) - _RETENTION_RESERVE,
                 monotonic=monotonic, clock=clock, job_service_factory=job_service_factory)
-        record["storage_index"] = _storage_index_pass(runtime)
         record.update({"outcome": outcome, "reason": reason,
                        "ended_at": utc_iso(clock())})
+        store.write_run(record)  # the run is over; a slow user manager cannot undo it
+        record["storage_index"] = _storage_index_pass(runtime)
         store.write_run(record)
         return {"ok": outcome in {"reclaimed", "nothing_to_do"}, "run": record}
 

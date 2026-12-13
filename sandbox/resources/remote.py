@@ -72,6 +72,7 @@ SAVED_INDEX_ONLY = DIRECTORY_CACHE_MODE in {"cache_only", "reuse"}
 # Rows below this size are noise for a host-attribution report; dropping them
 # while streaming keeps a full-depth walk inside a bounded response.
 DIRECTORY_MIN_BYTES = max(int(REQUEST.get("directory_min_bytes") or 33554432), 0)
+DIRECTORY_MAX_ROWS = 100000
 DIRECTORY_DEPTH = min(max(int(REQUEST.get("directory_depth") or 6), 1), 12)
 
 
@@ -155,7 +156,7 @@ def bounded(argv, seconds):
     return list(argv)
 
 
-def spawn(argv, stderr=subprocess.PIPE):
+def spawn(argv, stderr=subprocess.PIPE, env=None):
     # Start a child in its own session so the whole tree stays killable.
     #
     # ``sudo`` forks the real worker, so killing only the direct child leaves
@@ -163,7 +164,7 @@ def spawn(argv, stderr=subprocess.PIPE):
     # own budget.  A dedicated session lets one killpg end the whole tree.
     return subprocess.Popen(
         argv, text=True, stdout=subprocess.PIPE, stderr=stderr,
-        start_new_session=True,
+        start_new_session=True, env=env,
     )
 
 
@@ -223,7 +224,9 @@ def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
     except OSError:  # a full disk is when this report matters most
         errors = open(os.devnull, "w+b")
     try:
-        process = spawn(bounded(argv, deadline - time.monotonic()), errors)
+        # The C locale, because only_vanished() reads the messages.
+        process = spawn(bounded(argv, deadline - time.monotonic()), errors,
+                        dict(os.environ, LC_ALL="C"))
     except OSError:
         errors.close()
         return rows, False
@@ -267,7 +270,9 @@ def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
             if measured < DIRECTORY_MIN_BYTES and not keep_managed:
                 continue
             rows.append((measured, path))
-            if len(rows) >= 20000:
+            # Two levels of every checkout are kept at any size, about 25 rows
+            # each, so this leaves room for a few thousand checkouts.
+            if len(rows) >= DIRECTORY_MAX_ROWS:
                 break
     finally:
         if process.poll() is None:
@@ -306,7 +311,7 @@ def directory_cache_write(payload):
     try:
         DIRECTORY_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         staging = DIRECTORY_CACHE_PATH.with_name(
-            DIRECTORY_CACHE_PATH.name + ".staging",
+            DIRECTORY_CACHE_PATH.name + "." + str(os.getpid()) + ".staging",
         )
         staging.write_text(
             json.dumps(payload, separators=(",", ":")), encoding="utf-8",
@@ -360,6 +365,8 @@ def directory_index(mount, argv, multiplier, timeout, keep_prefixes):
         "age_seconds": 0, "stale": False, "source": "scan",
     }
     if rows:
+        # Read again: another walk may have finished while this one ran.
+        cached = directory_cache_read()
         payload = cached if isinstance(cached, dict) else {"mounts": {}}
         if not isinstance(payload.get("mounts"), dict):
             payload["mounts"] = {}

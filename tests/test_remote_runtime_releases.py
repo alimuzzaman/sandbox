@@ -211,6 +211,7 @@ class ReleaseLayoutTest(unittest.TestCase):
             "sandbox/services/runtime_revision.py": Path(revision.__file__).read_text(),
             "sb": "#!/bin/sh\necho \"$PWD\" >> \"$BUILD_LOG\"\n",
             "tools/helper.py": "one\n",
+            "skills/fix/SKILL.md": "one\n",
             "docs/guide.md": "one\n",
             # The helper must be handed the release it is building as its source.
             "scripts/provision_image_stage_helper.py":
@@ -290,12 +291,46 @@ class ReleaseLayoutTest(unittest.TestCase):
         (release / "sandbox/hermes/cron-catalog.json").unlink()
         (release / ".release-files.json").write_text("{")
         (release / "tools/local.txt").write_text("kept\n")
+        (release / "skills/fix/SKILL.md").write_text("edited here\n")
+        (release / "sb").chmod(0o600)
         self.assertNotEqual(revision.runtime_revision(release), name)
         self.assertEqual(self._prepare(self._stage("{}", "f" * 40), env)["state"], "reused")
         self.assertEqual(revision.runtime_revision(release), name)
         self.assertEqual((release / "tools/helper.py").read_text(), "one\n")
         self.assertEqual((release / "tools/local.txt").read_text(), "kept\n")
-        self.assertEqual([path.name for path in release.rglob("*.release-repair")], [])
+        self.assertEqual((release / "skills/fix/SKILL.md").read_text(), "edited here\n")
+        self.assertTrue(os.access(release / "sb", os.X_OK))
+        self.assertEqual(list(release.rglob("*.release-repair*")), [])
+        # A full disk halfway changes nothing.
+        for name in ("sb", "tools/helper.py"):
+            (release / name).write_text("edited\n")
+        copy, calls = revision.shutil.copy2, []
+
+        def second_fails(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                raise OSError(28, "No space left on device")
+            return copy(*args, **kwargs)
+        tree = self.home / self._stage("{}", "f" * 40)[1] / "tree"
+        revision.seal(tree)
+        with patch.object(revision.shutil, "copy2", second_fails), self.assertRaises(OSError):
+            revision.repair(release, tree)
+        for name in ("sb", "tools/helper.py"):
+            self.assertEqual((release / name).read_text(), "edited\n")
+        self.assertEqual(list(release.rglob("*.release-repair*")), [])
+
+    def test_prepare_never_writes_through_a_linked_folder(self):
+        env = self._build_environment()
+        name = self._prepare(self._stage("{}", "f" * 40), env)["release"]
+        tools = self.home / "releases" / name / "tools"
+        outside = self.base / "working-copy"
+        tools.rename(outside)
+        (outside / "helper.py").write_text("my work\n")
+        tools.symlink_to(outside)
+        refused = _run(self.home, *self._stage("{}", "f" * 40), env=env)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("tools in the installed release is a link", refused.stderr)
+        self.assertEqual((outside / "helper.py").read_text(), "my work\n")
 
     def test_a_build_that_changes_shipped_files_is_not_completed(self):
         args = self._stage("{}", "f" * 40, {"sb": "#!/bin/sh\necho changed > tools/helper.py\n"})

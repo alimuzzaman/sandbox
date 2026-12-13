@@ -263,7 +263,8 @@ def prepare(stage_name, receipt, rev, source):
             fail(1, "staged receipt does not match")
     found = revision(tree, "seal", tree)
     if found != rev:
-        fail(1, "staged files are revision %s, not %s" % (found[:24], rev))
+        fail(1, "staged files are revision %s, not %s; the checkout differs from its commit "
+                "(file modes, line endings or a sparse checkout)" % (found[:24], rev))
     held = lock()
     target = os.path.join(REL, rev)
     state = "reused"

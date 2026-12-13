@@ -231,7 +231,7 @@ def _remote_wp_error(code: str, message: str, *, status: str = "blocked") -> dic
 
 
 def _live_runtime_revision() -> str:
-    """Recompute the digest from the source this controller will execute."""
+    """Recompute the digest of the shipped files this controller runs."""
     from sandbox.services.runtime_revision import runtime_revision
 
     return runtime_revision(Path(SANDBOX_ROOT))

@@ -86,7 +86,7 @@ def _entry(root: Path, name: str) -> bytes:
         else:
             kind = b"x" if path.stat().st_mode & 0o100 else b"-"
             content = path.read_bytes()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         kind, content = b"?", b""
     return kind + hashlib.sha256(content).digest()
 
@@ -143,18 +143,26 @@ def seal(root: Path) -> str:
 
 def repair(root: Path, staged: Path) -> str:
     """Put back each file of a release that no longer matches what it shipped."""
-    root, staged = Path(root), Path(staged)
-    names, _skills = _shipped(staged)
-    for name in [*names, _SEAL]:
-        if _entry(root, name) == _entry(staged, name):
-            continue
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fresh = path.with_name(path.name + ".release-repair")
-        if os.path.lexists(fresh):
-            fresh.unlink()
-        shutil.copy2(staged / name, fresh, follow_symlinks=False)
-        os.replace(fresh, path)
+    root, staged = Path(root).resolve(), Path(staged)
+    names = [*_shipped(staged)[0], _SEAL]
+    for parent in sorted({(root / name).parent for name in names}):
+        if parent.resolve() != parent:
+            raise SystemExit(f"{parent.relative_to(root)} in the installed release is a link")
+    fresh = {}
+    try:
+        for name in names:
+            if _entry(root, name) == _entry(staged, name):
+                continue
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fresh[path] = path.with_name(f"{path.name}.release-repair-{os.getpid()}")
+            shutil.copy2(staged / name, fresh[path], follow_symlinks=False)
+        for path, copy in fresh.items():
+            os.replace(copy, path)
+    finally:
+        for copy in fresh.values():
+            if os.path.lexists(copy):
+                copy.unlink()
     return runtime_revision(root)
 
 

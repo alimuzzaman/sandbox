@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -59,16 +60,21 @@ class GuestArgumentTests(unittest.TestCase):
             helper.bounded_guest_execution(MACHINE, argv, 5)
         self.assertEqual(payload(start.call_args.args[0]), list(argv))
 
-    def probe(self, leak=False, script_edit=lambda script: script):
-        """Run the real probe script as the guest would receive it."""
+    def probe(self, leak=False, listing=None):
+        """Run the real probe script as the guest would receive it.
+
+        ``listing`` is a folder to read in place of the shell's own descriptors.
+        """
         shell = shutil.which("dash") or "/bin/sh"
 
         def guest(command, _message, **_options):
             script = payload(command)[-1]
-            if not Path("/proc/self/fd").is_dir():
+            self.assertIn("/proc/$$/fd/", script)
+            if listing is not None:
+                script = script.replace("/proc/$$/fd/", f"{listing}/")
+            elif not Path("/proc/self/fd").is_dir():
                 # macOS: the same list, but its entries are not symlinks.
                 script = script.replace("/proc/$$/fd/", "/dev/fd/").replace("test -h", "test -e")
-            script = script_edit(script)
             opened = "exec 9</dev/null; " if leak else ""
             return subprocess.CompletedProcess(command, 0, run_test_process(
                 [shell, "-c", opened + script], stdin=subprocess.DEVNULL, capture_output=True,
@@ -85,11 +91,26 @@ class GuestArgumentTests(unittest.TestCase):
     def test_the_isolation_probe_reports_a_leaked_descriptor(self):
         self.assertEqual(self.probe(leak=True)["leaked_fds"], [9])
 
-    def test_the_isolation_probe_fails_when_the_list_is_empty(self):
+    def listing(self, *names):
+        """A folder like /proc/PID/fd whose entries all have an unreachable target."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for name in names:
+            Path(directory.name, name).symlink_to("/nothing-here/target")
+        return directory.name
+
+    def test_a_leaked_descriptor_with_an_unreachable_target_is_reported(self):
+        self.assertEqual(self.probe(listing=self.listing("0", "1", "2", "9"))["leaked_fds"], [9])
+
+    def test_the_isolation_probe_fails_without_the_whole_of_stdio(self):
+        for names in ((), ("1", "2"), ("0", "2", "9"), ("0", "1")):
+            with self.subTest(names=names):
+                self.refused(self.listing(*names))
+
+    def refused(self, listing):
         with self.assertRaises(SystemExit), \
                 mock.patch.object(helper.sys, "stderr", new_callable=io.StringIO) as stderr:
-            self.probe(script_edit=lambda script: re.sub(
-                r"/(proc/\$\$|dev)/fd/\*", "/nothing-here/*", script))
+            self.probe(listing=listing)
         self.assertIn("no complete fds section", stderr.getvalue())
 
     def test_the_isolation_probe_ignores_the_handle_the_shell_lists_with(self):

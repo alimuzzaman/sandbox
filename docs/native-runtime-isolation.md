@@ -71,7 +71,8 @@ start suppression. Foreign host service active/enabled state and configuration/d
 must match before and after the transaction.
 
 The helper sends each `$` in a guest command's arguments as `$$`, because the guest's service
-manager otherwise expands `${VAR}` and drops a whole-word `$VAR`. A helper installed before that
+manager otherwise expands `${VAR}` and replaces a whole-word `$VAR` with its value split into
+words, or drops it when unset. A helper installed before that
 change (commit "keep "$" in guest command arguments") must be replaced, for two reasons:
 
 - A request could pass validation and then lose a word, so bubblewrap could run a different

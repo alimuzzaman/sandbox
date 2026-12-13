@@ -1,0 +1,104 @@
+"""Commands the native helper runs in a guest keep every "$" in their arguments.
+
+`systemd-run --machine=` starts a transient service, and the guest's service
+manager expands $VAR and ${VAR} in its arguments. That dropped caller text and
+rewrote the isolation probe's own script, so its descriptor check saw nothing.
+"""
+
+import importlib.util
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+from sandbox.hosting.follow.tick import user_manager_environment
+from tests.subprocess_support import run_test_process
+
+HELPER = Path(__file__).resolve().parents[1] / "tools" / "native-helper" / "native-helper.py"
+MACHINE = "sb-0123456789ab"
+ARGS = ["$x = 5; echo $x;", "$HOME", "${HOME}", "a${b}c", "a$$b", "$", "", "$$$", "plain"]
+
+
+def load_helper():
+    spec = importlib.util.spec_from_file_location("native_helper_guest_arguments", HELPER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+helper = load_helper()
+
+
+def manager_expands(argv, env=()):
+    """systemd's replace_env_argv (src/basic/env-util.c), the same from v249 to v257."""
+    env, out = dict(env), []
+    for word in argv:
+        if word[:1] == "$" and word[1:2] not in ("{", "$"):
+            out += env.get(word[1:], "").split()
+            continue
+        out.append(re.sub(r"\$\$|\$\{([^}:]*)\}",
+                          lambda m: "$" if m[0] == "$$" else env.get(m[1], ""), word))
+    return out
+
+
+def payload(command):
+    """What the guest process receives from one helper command."""
+    start = command.index("--collect") + 1
+    return manager_expands(command[start:])
+
+
+class GuestArgumentTests(unittest.TestCase):
+    def test_a_caller_command_reaches_the_guest_unchanged(self):
+        argv = ("/bin/sh", "-c", 'exec "$@"\n', "name", *ARGS)
+        with mock.patch.object(helper.subprocess, "Popen", side_effect=InterruptedError) as start, \
+                self.assertRaises(InterruptedError):
+            helper.bounded_guest_execution(MACHINE, argv, 5)
+        self.assertEqual(payload(start.call_args.args[0]), list(argv))
+
+    def probe(self, leak):
+        """Run the real probe script as the guest would receive it."""
+        shell = shutil.which("dash") or "/bin/sh"
+
+        def guest(command, _message, **_options):
+            script = payload(command)[-1]
+            # /dev/fd is the same list, and exists where /proc does not.
+            script = script.replace("/proc/$$/fd/", "/dev/fd/")
+            opened = "exec 9</dev/null; " if leak else ""
+            return subprocess.CompletedProcess(command, 0, run_test_process(
+                [shell, "-c", opened + script], stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, timeout=30).stdout, "")
+
+        refused = subprocess.CompletedProcess((), 1, "", "")
+        with mock.patch.object(helper, "fixed_probe_bwrap", side_effect=lambda _p, argv: argv), \
+                mock.patch.object(helper, "machine"), \
+                mock.patch.object(helper, "run_fixed", side_effect=guest), \
+                mock.patch.object(helper, "parse_status_fields", return_value={}), \
+                mock.patch.object(helper, "run_optional", return_value=refused):
+            return helper.probe_payload_state(MACHINE, {})
+
+    def test_the_isolation_probe_reports_a_leaked_descriptor(self):
+        self.assertEqual(self.probe(leak=True)["leaked_fds"], [9])
+
+    def test_the_isolation_probe_ignores_the_handle_the_shell_lists_with(self):
+        self.assertEqual(self.probe(leak=False)["leaked_fds"], [])
+
+    def test_a_real_service_manager_returns_the_original_arguments(self):
+        """guest_command through the user's manager in place of a guest's."""
+        environment = user_manager_environment()
+
+        def run(*argv):
+            command = ["--user" if item.startswith("--machine=") else item
+                       for item in helper.guest_command(MACHINE, argv)]
+            return run_test_process(command, env=environment, capture_output=True, text=True)
+
+        if shutil.which("systemd-run") is None or run("/bin/true").returncode != 0:
+            self.skipTest("no systemd user manager")
+        done = run(sys.executable, "-c", "import sys; print(sys.argv[1:])", *ARGS)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, repr(ARGS)), done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

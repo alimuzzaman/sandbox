@@ -70,6 +70,11 @@ helper accepts only fixed verbs and fixed owned roots. Image package scripts run
 start suppression. Foreign host service active/enabled state and configuration/data digests
 must match before and after the transaction.
 
+The helper sends each `$` in a guest command's arguments as `$$`, because the guest's service
+manager expands `$VAR` there. Until 2026-12-13 it did not: caller arguments lost their variables,
+and the descriptor part of step 5 always reported no leak. A machine verified by an older
+installed helper has not had its inherited descriptors checked.
+
 ## Credentials and secrets
 
 Project configuration stores references, never credential bytes. Machine-local values belong

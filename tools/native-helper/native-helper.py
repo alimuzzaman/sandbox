@@ -2387,9 +2387,16 @@ def guest_command(machine_id, argv):
     command's exit status; measured on a live host it also dropped output
     intermittently, so a failing probe was indistinguishable from a silent one.
     `systemd-run --pipe --wait` returns the command's own status and output.
+
+    The guest's service manager expands $VAR and ${VAR} in arguments, so each
+    "$" is sent as "$$", which it turns back into "$". Pass a command that can
+    contain "$" here as `argv`; words appended to the result are not escaped.
+    The program path is looked up as given, so it is never escaped.
     """
+    argv = tuple(argv)
     return ("systemd-run", f"--machine={machine_id}", "--pipe", "--wait",
-            "--quiet", "--collect", *tuple(argv))
+            "--quiet", "--collect", *argv[:1],
+            *(item.replace("$", "$$") for item in argv[1:]))
 
 
 def guest_run(machine_id, argv, message, *, timeout=120):
@@ -2506,7 +2513,7 @@ def validated_execution_argv(policy, request):
 
 def bounded_guest_execution(machine_id, argv, timeout):
     command = subprocess.Popen(
-        (*guest_command(machine_id, ()), *argv),
+        guest_command(machine_id, argv),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         close_fds=True, start_new_session=True, env=FIXED_ENVIRONMENT,
     )
@@ -2752,7 +2759,10 @@ def probe_payload_state(machine_id, policy):
     script = ("printf '---status---\\n'; cat /proc/self/status; "
               "printf '%s\\n' '---profile---'; cat /proc/self/attr/current; "
               "printf '%s\\n' '---fds---'; "
-              "for value in /proc/$$/fd/*; do printf '%s\\n' \"${value##*/}\"; done; "
+              # The shell lists the handle it reads this directory with; that
+              # one is closed by now, so only what still exists was inherited.
+              "for value in /proc/$$/fd/*; do test -e \"$value\" || continue; "
+              "printf '%s\\n' \"${value##*/}\"; done; "
               "printf '%s\\n' '---controls---'; "
               "for value in /run/systemd/private /run/dbus/system_bus_socket "
               "/var/run/docker.sock /run/credentials/sandbox/db-credential "
@@ -2812,9 +2822,8 @@ def probe_payload_state(machine_id, policy):
     controls = [line for line in control_parts[0].splitlines() if line.startswith("/")]
     environment = [line.split("=", 1)[0] for line in control_parts[1].splitlines() if "=" in line]
     status = parse_status_fields(status_text)
-    nested = run_optional((*guest_command(machine_id, ()),
-                           *fixed_probe_bwrap(policy, ("/usr/bin/unshare", "--user",
-                                                       "/usr/bin/true"))))
+    nested = run_optional(guest_command(machine_id, fixed_probe_bwrap(
+        policy, ("/usr/bin/unshare", "--user", "/usr/bin/true"))))
     return {"no_new_privileges": status.get("NoNewPrivs") == "1",
             "capabilities": [] if int(status.get("CapEff", "1"), 16) == 0 else [status.get("CapEff")],
             "ambient_capabilities": [] if int(status.get("CapAmb", "1"), 16) == 0 else [status.get("CapAmb")],
@@ -3071,9 +3080,8 @@ def denied_reachability(machine_id, policy):
     result = {}
     for boundary, address in addresses.items():
         if boundary == "host": continue
-        route = run_optional((*guest_command(machine_id, ()),
-                              *fixed_probe_bwrap(policy, (
-                                  "/usr/sbin/ip", "route", "get", address))))
+        route = run_optional(guest_command(machine_id, fixed_probe_bwrap(
+            policy, ("/usr/sbin/ip", "route", "get", address))))
         # Any payload route to a forbidden boundary is itself a proof failure;
         # a closed TCP port must never be mistaken for network isolation.
         result[boundary] = route.returncode == 0
@@ -3082,11 +3090,9 @@ def denied_reachability(machine_id, policy):
     before = before_state["counters"]["guest_host_drop"]["packets"] \
         if before_state else -1
     host = addresses["host"]
-    probe = run_optional((*guest_command(machine_id, ()),
-                          *fixed_probe_bwrap(policy, (
-                              "/usr/bin/curl", "--silent", "--show-error",
-                              "--connect-timeout", "1", "--max-time", "2",
-                              f"http://{host}:9/"))))
+    probe = run_optional(guest_command(machine_id, fixed_probe_bwrap(
+        policy, ("/usr/bin/curl", "--silent", "--show-error",
+                 "--connect-timeout", "1", "--max-time", "2", f"http://{host}:9/"))))
     after_state = observed_nft_state(table)
     after = after_state["counters"]["guest_host_drop"]["packets"] \
         if after_state else -1

@@ -8,6 +8,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -31,6 +34,7 @@ CONFIG = {
     "controller_user": "alim", "allowed_roots": ["/home/alim/sandbox"],
     "tool_roots": ["/opt/sandbox-rexenv"],
 }
+DOLLAR_ARGS = ["echo $x;", "$HOME", "${HOME}", "a$$b", "$", "plain"]
 
 
 class TestRexVerb(unittest.TestCase):
@@ -91,6 +95,39 @@ class TestRunVerb(unittest.TestCase):
                          "--working-directory=/home/alim/sandbox/wp/demo"):
             self.assertIn(expected, argv)
         self.assertEqual(argv[-6:], ["--", "php", "wp-cli.phar", "option", "get", "home"])
+
+    def test_run_escapes_dollar_signs_for_the_service_manager(self):
+        """systemd expands $VAR and ${VAR} in arguments and reads "$$" as one "$"."""
+        with mock.patch.object(helper.os.path, "realpath", side_effect=lambda p: p):
+            argv = helper.build([*self.run_args(), *DOLLAR_ARGS], CONFIG)
+        sent = argv[argv.index("--") + 1:]
+        self.assertEqual(sent[:5], ["php", "wp-cli.phar", "option", "get", "home"])
+        self.assertEqual(sent[5:], ["echo $$x;", "$$HOME", "$${HOME}", "a$$$$b", "$$", "plain"])
+
+    def test_run_leaves_the_program_path_and_environment_values_alone(self):
+        """systemd expands neither of these, so escaping them would change them."""
+        args = self.run_args()
+        args[args.index("--"):] = ["--env", "PRICE=$5", "--", "/opt/a$b/php", "$c"]
+        with mock.patch.object(helper.os.path, "realpath", side_effect=lambda p: p):
+            argv = helper.build(args, CONFIG)
+        self.assertIn("--setenv=PRICE=$5", argv)
+        self.assertEqual(argv[-3:], ["--", "/opt/a$b/php", "$$c"])
+
+    def test_a_real_service_manager_returns_the_original_arguments(self):
+        base = ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "--collect",
+                "--setenv=PRICE=$5", "--"]
+        if shutil.which("systemd-run") is None or subprocess.run(
+                [*base, "true"], capture_output=True, check=False).returncode != 0:
+            self.skipTest("no systemd user manager")
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory, "a$b")
+            program.symlink_to(sys.executable)
+            show = [str(program), "-c", "import json,os,sys; "
+                    "print(json.dumps([os.environ['PRICE'], *sys.argv[1:]]))"]
+            done = subprocess.run([*base, *helper.literal_args([*show, *DOLLAR_ARGS])],
+                                  capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), ["$5", *DOLLAR_ARGS])
 
     def test_run_binds_a_symlinked_root_at_both_paths_and_hides_host_sockets(self):
         config = {**CONFIG, "allowed_roots": ["/home/alim/sandbox"]}

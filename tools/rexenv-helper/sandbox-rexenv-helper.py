@@ -184,6 +184,17 @@ def bind_properties(config: dict) -> list[str]:
     return out
 
 
+def literal_args(argv: list[str]) -> list[str]:
+    """argv for systemd-run, whose service manager expands $VAR in arguments.
+
+    An unset $VAR would vanish from PHP code and shell snippets, so each "$" is
+    sent as "$$", which systemd turns back into one "$". The alternative,
+    --expand-environment=no, needs systemd 254; Ubuntu 22.04 and Debian 12 are
+    older. The program path is looked up as given, so it is never escaped.
+    """
+    return [argv[0], *(item.replace("$", "$$") for item in argv[1:])]
+
+
 def run_argv(config: dict, parsed: dict) -> list[str]:
     roots = [config["home"], *config["allowed_roots"]]
     cwd = _inside(parsed["cwd"], roots)
@@ -212,7 +223,7 @@ def run_argv(config: dict, parsed: dict) -> list[str]:
     ]
     argv.extend(f"--setenv={item}" for item in parsed["env"])
     argv.append("--")
-    argv.extend(parsed["argv"])
+    argv.extend(literal_args(parsed["argv"]))
     return argv
 
 

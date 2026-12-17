@@ -139,8 +139,9 @@ def run_routine(
     With ``resources.cleanup_policy.mode: keep_set`` in the host config the
     general passes follow spec 090 (:func:`_keepset_pass`); otherwise the run
     is the spec 057 safe-tier pass, unchanged. Either way, a run that was not
-    skipped as busy ends with :func:`_job_retention_pass`. Start any due
-    storage scan before cleanup can spend the run's time budget.
+    skipped as busy then runs :func:`_job_retention_pass`. A due storage scan
+    starts after the removals, so its index does not count what they deleted,
+    or first when the previous run timed out.
     """
     runtime = Path(runtime or host_runtime())
     store = store or RoutineStore(runtime / "resources" / "cleanup-routine")
@@ -150,6 +151,8 @@ def run_routine(
             "code": "routine_disabled", "message": "the cleanup routine is not enabled"}}
     bound = float(span_seconds(str(routine.get("timeout") or "30min")))
     store.finalize_stale(now=clock(), default_timeout_seconds=bound)
+    # A run stopped from outside never reached its scan: start this one's first.
+    scan_first = any(item.get("outcome") == "timed_out" for item in store.runs(limit=1))
 
     started = monotonic()
     record: dict[str, Any] = {
@@ -169,19 +172,24 @@ def run_routine(
     }
 
     def close(outcome: str, reason: str | None = None) -> dict[str, Any]:
+        # Keep the outcome whatever stops the rest of this process.
+        record.update({"outcome": outcome, "reason": reason,
+                       "ended_at": utc_iso(clock())})
+        store.write_run(record)
         if outcome != "skipped_busy" and "job_retention" not in record:
-            store.write_run(record)  # keep the main result if retention overruns
             record["job_retention"] = _job_retention_pass(
                 runtime, remaining=bound - (monotonic() - started) - _RETENTION_RESERVE,
                 monotonic=monotonic, clock=clock, job_service_factory=job_service_factory)
-        record.update({"outcome": outcome, "reason": reason,
-                       "ended_at": utc_iso(clock())})
+        if "storage_index" not in record:
+            record["storage_index"] = _storage_index_pass(runtime)
+        record["ended_at"] = utc_iso(clock())
         store.write_run(record)
         return {"ok": outcome in {"reclaimed", "nothing_to_do"}, "run": record}
 
     store.write_run(record)
-    record["storage_index"] = _storage_index_pass(runtime)
-    store.write_run(record)
+    if scan_first:
+        record["storage_index"] = _storage_index_pass(runtime)
+        store.write_run(record)
 
     # A busy host costs no inventory: check before planning.  The probe takes
     # the guard again for the removal itself, which closes the race.
@@ -360,16 +368,19 @@ def _keepset_pass(record: dict[str, Any], close: Callable, cleanup_policy, *,
             outcome, reason = "skipped_busy", "host_reclaim_busy"
         else:
             outcome, reason = "nothing_to_do", None
-    store.write_run(record)
+    closed = close(outcome, reason)
+    # Sizes are only reported, and their walks are the slowest part of a run on
+    # a large host: measure last, in the time left, after the run is recorded.
+    left = deadline - monotonic() - 10.0
     try:
         block["attribution"] = keepset.attribution(
             env, result, capacity_before=capacity_before, capacity_after=env.capacity(),
-            removal_bytes=int(record.get("bytes_reclaimed") or 0),
-            budget_seconds=max(deadline - monotonic() - 10.0, 1.0),
-        )
+            removal_bytes=int(record.get("bytes_reclaimed") or 0), budget_seconds=left,
+        ) if left >= 1 else {"error": "run_bound_exceeded"}
     except Exception as exc:  # reporting must never fail the run
         block["attribution"] = {"error": type(exc).__name__}
-    return close(outcome, reason)
+    store.write_run(record)
+    return closed
 
 
 @contextmanager

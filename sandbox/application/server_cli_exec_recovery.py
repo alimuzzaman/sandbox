@@ -62,31 +62,16 @@ def _binding(repository, job_id, owner):
 
 
 def _ceased(process, stopped):
-    from sandbox.jobs.process import is_boot_session_identity, process_absence_proven
-    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    pgid = process.get("child_pgid")
-    pids = stopped["owned_descendants"] + [process.get("child_pid"), process.get("supervisor_pid")]
-    if (not is_boot_session_identity(boot) or boot != process.get("host_boot_id")
-            or type(pgid) is not int or pgid <= 1
-            or any(type(pid) is not int or pid <= 1 for pid in pids)):
+    """Refuse unless nothing recorded for the job can still run.
+
+    This supplements the original supervisor's durable cessation proof. A
+    reused recorded PID conservatively refuses; a changed boot ID proves it.
+    """
+    from sandbox.jobs.process import recorded_work_ceased
+    proof = recorded_work_ceased(process, stopped["owned_descendants"])
+    if proof is None:
         _refuse()
-    # A reused recorded PID conservatively refuses; no signals or adoption.
-    # Two complete group scans supplement the original supervisor's durable
-    # cessation proof. Missing/denied proc evidence never means absence.
-    for _ in range(2):
-        for directory in Path("/proc").iterdir():
-            if not directory.name.isdigit():
-                continue
-            try:
-                fields = (directory / "stat").read_text().rpartition(")")[2].split()
-            except FileNotFoundError:
-                continue
-            if int(fields[2]) == pgid:
-                _refuse()
-        if not all(process_absence_proven(pid) for pid in pids):
-            _refuse()
-    return {"boot_id": boot, "pgid": pgid, "recorded_pids": sorted(set(pids)),
-        "owned_work_stopped": True, "group_absent": True, "recorded_pids_absent": True}
+    return {**proof, "owned_work_stopped": True}
 
 
 @contextmanager

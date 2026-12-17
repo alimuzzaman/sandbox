@@ -613,8 +613,8 @@ def _sum_entries(block: Mapping[str, Any]) -> tuple[int, int]:
     return total, unmeasured
 
 
-def engine_totals(env: HostEnv) -> dict:
-    code, out, _err = env.run(["docker", "system", "df", "--format", "{{json .}}"], ev.DOCKER_DF_TIMEOUT)
+def engine_totals(env: HostEnv, *, timeout: float = ev.DOCKER_DF_TIMEOUT) -> dict:
+    code, out, _err = env.run(["docker", "system", "df", "--format", "{{json .}}"], timeout)
     totals: dict[str, int | None] = {}
     if code != 0:
         return totals
@@ -632,7 +632,9 @@ def engine_totals(env: HostEnv) -> dict:
 def attribution(env: HostEnv, result: KeepSetRun, *, capacity_before, capacity_after,
                 removal_bytes: int, budget_seconds: float) -> dict:
     """FR-011: reconcile used space; shared image layers once (engine total)."""
-    totals = engine_totals(env) if result.docker.get("complete") else {}
+    deadline = env.monotonic() + budget_seconds
+    totals = (engine_totals(env, timeout=max(min(ev.DOCKER_DF_TIMEOUT, budget_seconds), 1.0))
+              if result.docker.get("complete") else {})
     unreadable: dict[str, str] = {}
     if not totals:
         unreadable["docker"] = "container engine totals unavailable"
@@ -640,7 +642,7 @@ def attribution(env: HostEnv, result: KeepSetRun, *, capacity_before, capacity_a
         env.run, sandbox_home=env.sandbox_home, user_home=env.user_home,
         cotenant_paths=[path for c in result.policy.cotenants for path in c.paths],
         privileged=env.privileged, homes_root=env.homes_root,
-        budget_seconds=max(budget_seconds, 1.0), measure_deploy=True,
+        budget_seconds=max(deadline - env.monotonic(), 0.0), measure_deploy=True,
     )
     unreadable.update(sizes.get("unreadable") or {})
     items = result.host_plan.items if result.host_plan else ()

@@ -8,8 +8,10 @@ from pathlib import Path
 import shutil
 import socket
 import tempfile
+import subprocess
 import time
 import unittest
+from unittest.mock import patch
 
 from sandbox.resources.keepset import evidence as ev
 
@@ -472,6 +474,59 @@ class HostedSources(unittest.TestCase):
         (self.home / "runtime" / "hosts").write_text("not a directory")
         refs = ev.hosted_references(self.home)
         self.assertEqual((refs["complete"], refs["reason"]), (False, "hosted_runtime_unreadable"))
+
+
+class BoundedMeasurement(unittest.TestCase):
+    """A size measurement ends in time, a root one included."""
+
+    def sent(self, argv, *, tool):
+        with patch.object(ev.shutil, "which", return_value=tool), patch.object(
+                ev.subprocess, "run", return_value=subprocess.CompletedProcess(argv, 0, "", "")) as run:
+            ev.default_run(argv, 20.7)
+        return run.call_args.args[0], run.call_args.kwargs["timeout"]
+
+    def test_a_root_command_is_bounded_inside_sudo_where_it_can_be_stopped(self):
+        # This uid cannot signal a root child, and subprocess.run then waits for it.
+        argv, limit = self.sent(["sudo", "-n", "du", "/x"], tool="/usr/bin/timeout")
+        self.assertEqual(argv, ["sudo", "-n", "/usr/bin/timeout", "-k", "1", "20", "du", "/x"])
+        self.assertGreater(limit, 21, "the inner bound and its kill come first")
+
+    def test_other_commands_and_hosts_without_the_tool_are_unchanged(self):
+        self.assertEqual(self.sent(["du", "/x"], tool="/usr/bin/timeout"), (["du", "/x"], 20.7))
+        self.assertEqual(self.sent(["sudo", "-n", "du", "/x"], tool=None), (["sudo", "-n", "du", "/x"], 20.7))
+
+    def measure(self, budget, *, slow):
+        """Sizes on a fake clock; a path in ``slow`` uses all the time it is given."""
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (home / "homes").mkdir()
+        (home / "user").mkdir()
+        clock, calls = [0.0], []
+
+        def run(argv, timeout):
+            calls.append((argv, timeout))
+            if argv[-1] in slow:
+                clock[0] += timeout
+                return 124, "", "timed out"
+            if argv[-1] == "/var/lib/docker":
+                return 0, "40\t/var/lib/docker/containers\n100\t/var/lib/docker\n", ""
+            return 0, f"7\t{argv[-1]}\n", ""
+
+        with patch.object(ev.time, "monotonic", side_effect=lambda: clock[0]):
+            sizes = ev.attribution_sizes(run, sandbox_home=home, user_home=home / "user",
+                                         homes_root=home / "homes", privileged=True, budget_seconds=budget)
+        return sizes, clock[0], [argv[-1] for argv, _ in calls]
+
+    def test_measuring_never_takes_more_than_the_time_left(self):
+        sizes, spent, _paths = self.measure(30, slow=("/var/lib/docker", "/var/lib/containerd"))
+        self.assertLessEqual(spent, 30)
+        self.assertIsNone(sizes["docker_root"])
+        self.assertEqual(sizes["unreadable"]["containerd_root"], "measurement budget exhausted")
+
+    def test_the_docker_root_is_walked_once(self):
+        sizes, _spent, paths = self.measure(300, slow=())
+        self.assertEqual((sizes["docker_root"], sizes["container_logs"], sizes["containerd_root"]),
+                         (100 * 1024, 40 * 1024, 7 * 1024))
+        self.assertEqual([path for path in paths if path.startswith("/var/lib/docker")], ["/var/lib/docker"])
 
 
 if __name__ == "__main__":

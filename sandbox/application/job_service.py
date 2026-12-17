@@ -39,6 +39,7 @@ MAX_AGGREGATE_RESULT_BYTES = 262_144
 SOURCE_CONTENT_VERSION = 1
 SYNC_LAUNCH_HANDOFF_GRACE_SECONDS = 30
 from sandbox.jobs.launch_recovery import launch_lost, lost_launch_result, slot_held
+from sandbox.jobs.stop_recovery import settle_uncertain_stop
 
 QUEUE_EXPIRY_GRACE_SECONDS = 24 * 60 * 60
 # An accepted job's supervisor records its identity within seconds of launch;
@@ -1273,6 +1274,13 @@ class JobService:
                     interrupted.append(row["job_id"])
                 except ValueError:
                     pass
+                continue
+            settled = settle_uncertain_stop(self.repository, row["job_id"], process)
+            if settled is not None:
+                if settled:
+                    if self.scheduler is not None:
+                        self.scheduler.release(row["job_id"])
+                    interrupted.append(row["job_id"])
                 continue
             try:
                 self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,

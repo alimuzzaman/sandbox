@@ -29,6 +29,16 @@ from . import exec_reaper
 # which the unit's TimeoutStopSec=30 bounds, and other short writers.
 SUPERVISOR_BUSY_TIMEOUT_MS = 60_000
 
+# The process group is read with ``ps``: soon after launch and after both
+# output pipes close, then ever less often, down to once a second.
+_PROBE_MIN_SECONDS = 0.05
+_PROBE_MAX_SECONDS = 1.0
+# Between two ``ps`` runs, how often the job's own process tree is read.
+_TREE_SECONDS = 0.05
+_TREE_LIMIT = 256
+# After SIGKILL, how much longer to keep asking a ``ps`` that does not answer.
+_UNREADABLE_STOP_SECONDS = 10.0
+
 
 def _server_cli_parent_reason(descriptor, repository):
     parent = descriptor.get('server_cli_parent')
@@ -282,7 +292,8 @@ def run_descriptor(path: str | Path) -> int:
         last_metric_digest = None
         last_progress_monotonic = time.monotonic()
         last_progress_at = _iso()
-        last_state_probe = 0.0
+        next_probe, probe_interval, streams_open = 0.0, _PROBE_MIN_SECONDS, True
+        next_tree, tree = 0.0, set()
         # A stalled job's heartbeat is written once a second, not on every
         # 50 ms pass: each write moves the registry WAL, and a registry that
         # changes faster than a snapshot reads it refuses every nested apply's
@@ -301,11 +312,22 @@ def run_descriptor(path: str | Path) -> int:
                     timed_out = True
                 if repository.get(job_id)['lifecycle'] != Lifecycle.CANCELLING.value:
                     repository.transition(job_id, Lifecycle.CANCELLING, termination_reason=parent_reason)
-            if (now - last_state_probe >= 0.05) or (not selector.get_map()) or (now >= deadline):
-                leader_alive, group_running, active_descendants = _group_state(command)
-                for pid in active_descendants:
-                    observed_descendants.add(pid)
-                last_state_probe = now
+            if streams_open and not selector.get_map():
+                # Both pipes just closed: the command is probably ending.
+                streams_open, next_probe, probe_interval = False, now, _PROBE_MIN_SECONDS
+            if now >= next_tree:
+                tree = _group_children(command.pid, tree)
+                observed_descendants.update(tree)
+                next_tree = now + _TREE_SECONDS
+            probed = now >= next_probe or now >= deadline
+            if probed:
+                # A slow or failed ``ps`` says nothing about the job: keep the
+                # last answer and ask again.
+                with suppress(OSError, subprocess.SubprocessError):
+                    leader_alive, group_running, active_descendants = _group_state(command)
+                    observed_descendants.update(active_descendants)
+                next_probe = time.monotonic() + probe_interval
+                probe_interval = min(probe_interval * 2, _PROBE_MAX_SECONDS)
 
             if not group_running:
                 group_exited = True
@@ -337,7 +359,12 @@ def run_descriptor(path: str | Path) -> int:
                     "cancel_on_stall": bool(descriptor.get("cancel_on_stall", False)),
                     "owned_descendants": sorted(active_descendants),
                 }, last_progress_at=last_progress_at)
+            # Each stop below first looks at the group again: one that already
+            # exited by itself gets the fuller check after this loop.
             if stalled and not stall_cancelled and descriptor.get("cancel_on_stall", False):
+                if not probed:
+                    next_probe = 0.0
+                    continue
                 stall_cancelled = True
                 repository.transition(job_id, Lifecycle.CANCELLING)
                 stopped = _stop_failed_child(command, int(descriptor.get("cancel_grace_seconds", 20)))
@@ -346,6 +373,8 @@ def run_descriptor(path: str | Path) -> int:
                 break
 
             if time.monotonic() >= deadline and group_running:
+                if not probed:
+                    continue
                 timed_out = True
                 stopped = _stop_failed_child(command, int(descriptor.get("cancel_grace_seconds", 20)))
                 drained = _drain_selector(selector, output, max_duration=1.0)
@@ -353,6 +382,9 @@ def run_descriptor(path: str | Path) -> int:
                 break
 
             if repository.get(job_id)["lifecycle"] == Lifecycle.CANCELLING.value:
+                if not probed:
+                    next_probe = 0.0
+                    continue
                 stopped = _stop_failed_child(command, int(descriptor.get("cancel_grace_seconds", 20)))
                 drained = _drain_selector(selector, output, max_duration=1.0)
                 streams_eof = drained and not bool(selector.get_map())
@@ -573,6 +605,36 @@ def _group_state(command: subprocess.Popen) -> tuple[bool, bool, list[int]]:
 
 
 _PROC = Path("/proc")
+
+
+def _group_children(process_group_id: int, active: set[int]) -> set[int]:
+    """The launch leader's descendants now in its group, read without ``ps``.
+
+    Catches a process that joins the group and leaves it again between two
+    ``ps`` runs. ``active`` is the previous answer: a member whose parent has
+    exited is no longer in the leader's tree. Only live members are followed,
+    and at most ``_TREE_LIMIT`` of them, so a sample stays cheap; ``ps`` still
+    lists the whole group. Without ``/proc`` children lists it finds nothing.
+    """
+    def in_group(pid):
+        with suppress(OSError, ValueError, IndexError):
+            state, _, group = (_PROC / str(pid) / "stat").read_text().rpartition(")")[2].split()[:3]
+            return int(group) == process_group_id and state != "Z"
+        return False
+
+    found = {pid for pid in active if in_group(pid)}
+    seen, pending = {process_group_id, *found}, [process_group_id, *found]
+    while pending and len(seen) <= _TREE_LIMIT:
+        for listing in _PROC.glob(f"{pending.pop()}/task/*/children"):
+            with suppress(OSError, ValueError):
+                for child in set(map(int, listing.read_text().split())) - seen:
+                    if len(seen) > _TREE_LIMIT:
+                        return found
+                    seen.add(child)
+                    if in_group(child):
+                        found.add(child)
+                        pending.append(child)
+    return found
 
 
 def _normal_exit_unproven(command: subprocess.Popen, job_id: str, observed_descendants: set[int],
@@ -912,12 +974,22 @@ def _child_running(command: subprocess.Popen) -> bool:
                for pid, state in _group_members(command.pid))
 
 
+def _group_running(process_group_id: int) -> bool | None:
+    """Whether the group has a live member; ``None`` when ``ps`` gave no answer."""
+    try:
+        return any(not state.startswith("Z") for _, state in _group_members(process_group_id))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _stop_failed_child(command: subprocess.Popen, grace_seconds: int) -> bool:
     """Bound failure cleanup to the session created by this Popen only.
 
     An unreaped direct child reserves its PID even after exit; consequently
     killpg cannot target a reused group. Once reaped, only absence is safe to
     establish: do not signal a group whose ownership we can no longer prove.
+    A ``ps`` that does not answer neither withholds a signal nor counts as
+    proof that the group stopped.
     """
     if command.returncode is not None:
         try:
@@ -926,17 +998,18 @@ def _stop_failed_child(command: subprocess.Popen, grace_seconds: int) -> bool:
             return True
         return False
     for signal_number, seconds in ((15, grace_seconds), (9, 2)):
-        if not any(not state.startswith("Z") for _, state in _group_members(command.pid)):
+        if _group_running(command.pid) is False:
             command.wait(timeout=1)
             return True
         _signal_group(command.pid, signal_number)
         end = time.monotonic() + seconds
         while True:
-            members = _group_members(command.pid)
-            if not any(not state.startswith("Z") for _, state in members):
+            running = _group_running(command.pid)
+            if running is False:
                 command.wait(timeout=1)
                 return True
-            if time.monotonic() >= end:
+            more = _UNREADABLE_STOP_SECONDS if running is None and signal_number == 9 else 0
+            if time.monotonic() >= end + more:
                 break
             time.sleep(0.05)
     return False

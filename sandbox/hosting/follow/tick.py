@@ -121,7 +121,10 @@ def target_state(stack: dict | None, *, seen: bool, home: str, busy: Callable = 
 def target_busy(record: dict | None, *, home: str, now: float | None = None) -> tuple[str | None, int | None]:
     """(busy reason, seconds held) for the stack's target; (None, None) when free.
 
-    A lease file is never broken here (spec 081 policy): only reported.
+    A lease file is never broken here (spec 081 policy): only reported. One
+    whose recorded apply or destroy job is proven ended is not busy: the next
+    apply takes it over under the same proof (``ended_lease_job``). A job that
+    was stopped from outside stays busy (``ended_by_itself``).
     """
     if record is None:
         return None, None
@@ -129,6 +132,7 @@ def target_busy(record: dict | None, *, home: str, now: float | None = None) -> 
     from sandbox.commands import host_stack
     project, environment = record.get("project"), record.get("environment")
     if isinstance(project, str) and isinstance(environment, str):
+        from sandbox.application.server_cli_apply_lease import ended_lease_job
         path = Path(target_lease.lease_path(home, project, environment))
         try:
             parts = path.read_text().split()
@@ -136,7 +140,7 @@ def target_busy(record: dict | None, *, home: str, now: float | None = None) -> 
             parts = []
         except OSError:
             return "target_lease_unreadable", None
-        if parts:
+        if parts and ended_lease_job(path, f"{project}/{environment}") is None:
             since = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None
             age = int((now if now is not None else time.time()) - since) if since else None
             return "target_lease_held", age
@@ -146,6 +150,20 @@ def target_busy(record: dict | None, *, home: str, now: float | None = None) -> 
         return ("stack_apply_active" if exc.code == host_stack.APPLY_IN_PROGRESS
                 else "stack_apply_outcome_unknown"), None
     return None, None
+
+
+def lease_held_by(record: dict | None, job_id: str | None, *, home: str) -> bool:
+    """Whether the target's lease is the one apply job ``job_id`` left behind."""
+    project, environment = (record or {}).get("project"), (record or {}).get("environment")
+    if not isinstance(project, str) or not isinstance(environment, str) or not job_id:
+        return False
+    from sandbox.application.server_cli_apply_lease import apply_lease_owner
+    from sandbox.hosting import target_lease
+    try:
+        parts = Path(target_lease.lease_path(home, project, environment)).read_text().split()
+    except OSError:
+        return False
+    return len(parts) > 1 and parts[1] == apply_lease_owner(job_id)
 
 
 # ------------------------------------------------------------- submission

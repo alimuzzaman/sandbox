@@ -226,11 +226,11 @@ class KeepSetCase(unittest.TestCase):
     def service(self):
         return ReclaimService(self.host, PlanStore(self.home / "plans"), target=TARGET)
 
-    def run_once(self, policy=POLICY):
+    def run_once(self, policy=POLICY, **overrides):
         config = {"resources": {"cleanup_policy": policy}} if policy is not None else {"resources": {}}
         return routine_run.run_routine(
             runtime=self.runtime, store=self.store, service_factory=self.service,
-            host_config=config, revision=REV, keepset_env=self.env)
+            host_config=config, revision=REV, keepset_env=self.env, **overrides)
 
     def reclaimed_names(self):
         return sorted(Path(item["locator"]).name for item in self.host.reclaimed)
@@ -262,6 +262,35 @@ class RoutineRun(KeepSetCase):
         self.assertLess(len(json.dumps(record)), 64 * 1024)
         self.assertFalse(any(arg in ("-f", "--force") for call in self.runner.removals()
                              for arg in call if call[1] in ("volume", "image")))
+
+    def test_a_run_killed_while_measuring_has_its_outcome_and_retention_recorded(self):
+        seen = []
+
+        def killed(*_args, **_kwargs):
+            seen.append(self.store.runs()[0])
+            raise SystemExit(124)
+
+        with patch.object(keepset, "attribution", side_effect=killed), \
+                patch.object(routine_run, "_job_retention_pass", return_value={"status": "done"}):
+            with self.assertRaises(SystemExit):
+                self.run_once()
+        self.assertEqual((seen[0]["outcome"], seen[0]["job_retention"]), ("reclaimed", {"status": "done"}))
+        self.assertIsNotNone(seen[0]["ended_at"])
+        self.assertEqual(self.store.runs()[0]["outcome"], "reclaimed")
+
+    def test_no_time_left_measures_nothing_and_keeps_the_outcome(self):
+        spent = [0.0]
+
+        def spend(*_args, **_kwargs):
+            spent[0] = 30 * 60
+            return {"status": "done"}
+
+        with patch.object(routine_run, "_job_retention_pass", side_effect=spend), \
+                patch.object(keepset, "attribution", side_effect=AssertionError("no time left")):
+            record = self.run_once(monotonic=lambda: time.monotonic() + spent[0])["run"]
+        self.assertEqual(record["outcome"], "reclaimed")
+        self.assertEqual(record["keep_set"]["attribution"], {"error": "run_bound_exceeded"})
+        self.assertEqual(self.store.runs()[0]["keep_set"]["attribution"], {"error": "run_bound_exceeded"})
 
     def test_missing_safety_evidence_removes_nothing_and_names_it(self):
         shutil.rmtree(self.proc)

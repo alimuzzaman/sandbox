@@ -64,10 +64,17 @@ _GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
 
 def default_run(argv: list, timeout: float) -> tuple[int, str, str]:
     """Run one bounded command; 124 means it timed out, 127 not found."""
+    argv, limit = [str(item) for item in argv], timeout
+    tool = shutil.which("timeout") if argv[:2] == ["sudo", "-n"] else None
+    if tool:
+        # This process cannot signal a root child: ``subprocess.run`` would wait
+        # for it to finish. Only a bound inside sudo stops it; ours comes later.
+        argv[2:2] = [tool, "-k", "1", str(max(int(timeout), 1))]
+        limit = timeout + 3
     try:
         done = subprocess.run(
-            [str(item) for item in argv], capture_output=True, text=True,
-            timeout=timeout, check=False, start_new_session=True,
+            argv, capture_output=True, text=True,
+            timeout=limit, check=False, start_new_session=True,
             env={**_minimal_env(), "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"},
         )
     except subprocess.TimeoutExpired:
@@ -1639,8 +1646,19 @@ def du_bytes(run: Runner, path: str | Path, *, privileged: bool = False,
         return None
 
 
-def privileged_allowed(run: Runner) -> bool:
-    code, _out, _err = run(["sudo", "-n", "true"], 10)
+def _docker_root_bytes(run: Runner, root: Path, timeout: float) -> tuple[int | None, int | None]:
+    """``root`` and its ``containers`` (log) directory, from one walk."""
+    code, out, _err = run(["sudo", "-n", "du", "-x", "-k", "-d", "1", str(root)], timeout)
+    sizes: dict[str, int] = {}
+    for line in out.splitlines() if code == 0 else ():
+        kilobytes, _tab, path = line.partition("\t")
+        if kilobytes.isdigit():
+            sizes[path] = int(kilobytes) * 1024
+    return sizes.get(str(root)), sizes.get(str(root / "containers"))
+
+
+def privileged_allowed(run: Runner, timeout: float = 10.0) -> bool:
+    code, _out, _err = run(["sudo", "-n", "true"], timeout)
     return code == 0
 
 
@@ -1667,11 +1685,18 @@ def attribution_sizes(run: Runner, *, sandbox_home: Path, user_home: Path,
     deadline = time.monotonic() + budget_seconds / 2
     sizes: dict[str, Any] = {"privileged": False, "unreadable": {}}
 
-    def measure(key: str, path: Path, *, elevated: bool = False) -> int | None:
-        if time.monotonic() > deadline:
+    def time_left(key: str) -> float | None:
+        left = deadline - time.monotonic()
+        if left < 1:
             sizes["unreadable"][key] = "measurement budget exhausted"
             return None
-        value = du_bytes(run, path, privileged=elevated)
+        return min(DU_TIMEOUT, left)
+
+    def measure(key: str, path: Path, *, elevated: bool = False) -> int | None:
+        timeout = time_left(key)
+        if timeout is None:
+            return None
+        value = du_bytes(run, path, privileged=elevated, timeout=timeout)
         if value is None:
             sizes["unreadable"][key] = ("not readable without privilege" if not elevated
                                         else "measurement failed")
@@ -1721,16 +1746,23 @@ def attribution_sizes(run: Runner, *, sandbox_home: Path, user_home: Path,
     sizes["home_leftovers_top"] = dict(sorted(
         ((k, v) for k, v in leftovers.items() if not k.startswith("_")),
         key=lambda item: -item[1])[:10])
-    allowed = privileged_allowed(run) if privileged is None else privileged
+    if privileged is None and final_deadline - time.monotonic() >= 1:
+        privileged = privileged_allowed(run, min(10.0, final_deadline - time.monotonic()))
+    allowed = bool(privileged)
     if not allowed:
         for key in ("docker_root", "containerd_root", "container_logs", "cotenant_other_owner"):
             sizes["unreadable"][key] = "not readable without privilege"
         return sizes
     sizes["privileged"] = True
     deadline = final_deadline
-    sizes["docker_root"] = measure("docker_root", Path("/var/lib/docker"), elevated=True)
+    timeout = time_left("docker_root")
+    sizes["docker_root"], sizes["container_logs"] = (
+        (None, None) if timeout is None else _docker_root_bytes(run, Path("/var/lib/docker"), timeout))
+    for key in ("docker_root", "container_logs"):
+        if sizes[key] is None:
+            sizes["unreadable"].setdefault(key, "measurement failed" if timeout is not None
+                                           else "measurement budget exhausted")
     sizes["containerd_root"] = measure("containerd_root", Path("/var/lib/containerd"), elevated=True)
-    sizes["container_logs"] = measure("container_logs", Path("/var/lib/docker/containers"), elevated=True)
     measured_roots: list[Path] = []
     other: dict[str, int] = {}
     own = user_home.resolve()

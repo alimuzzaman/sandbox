@@ -781,11 +781,12 @@ service (`POST /resources`); no SSH is opened.
   balanced; else `invalid_exclusion`) plus the host's own
   `resources.reclaim_exclude`. An excluded workspace's package volume is kept
   too. Skipped items carry `excluded_by_request`.
-- **Storage scan**: each run checks the folder index before cleanup begins,
-  even if the reclaim guard is busy. If a complete index is at least 20 hours
-  old or missing, the run starts the same read-only background walk as
-  **Full rescan**. Its own unit and time limit let it continue if cleanup
-  times out. The run record's `storage_index` says `started`, `running`,
+- **Storage scan**: each run checks the folder index after its removals, so the
+  index does not count what the run deleted, and also when the reclaim guard is
+  busy. If the previous run `timed_out`, the check comes first instead, so a
+  host whose runs keep timing out still gets its scan. If a complete index is at
+  least 20 hours old or missing, the run starts the same read-only background
+  walk as **Full rescan**. Its own unit and time limit let it outlast the run. The run record's `storage_index` says `started`, `running`,
   `fresh` or `unavailable`.
 - **Busy host**: the run checks the reclaim guard and the hosting apply locks
   first. If either is held it records `skipped_busy` and tries again at the
@@ -1032,7 +1033,13 @@ as unknown ownership. Any other invalid value refuses the run
   `/var/lib/docker`, `/var/lib/containerd` (Docker 29's image and cache
   store), container logs, declared co-tenant `paths` and other users' homes;
   without it those are unexplained with "not readable without privilege".
-  Home-directory leftovers are reported, never removed.
+  Home-directory leftovers are reported, never removed. These sizes come last:
+  the run records its outcome and runs job retention first, then measures only in
+  the time left before its bound. `/var/lib/docker` and its container logs share
+  one walk. Root commands run under `timeout` inside `sudo`, because the run
+  cannot stop a root process itself. A size that did not fit reads "measurement
+  budget exhausted" or "measurement failed"; with no time left `attribution` is
+  `{"error": "run_bound_exceeded"}`.
 
 On the host, without the timer:
 

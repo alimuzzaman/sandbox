@@ -395,7 +395,24 @@ class StorageIndexAfterRuns(RunCase):
             run = self.run_once()["run"]
         self.assertEqual((run["outcome"], run["storage_index"]), ("skipped_busy", "started"))
 
-    def test_the_scan_launch_is_saved_before_cleanup_can_be_killed(self):
+    def test_the_scan_starts_after_the_removals_so_it_never_counts_them(self):
+        left = []
+
+        def start(*_args, **_kwargs):
+            left.append(self.paths["old-workspace-1"].exists())
+            return "started"
+
+        with self.own_runtime(), patch.object(index_refresh, "start", side_effect=start):
+            run = self.run_once()["run"]
+        self.assertEqual((run["outcome"], run["storage_index"], left), ("reclaimed", "started", [False]))
+
+    def test_after_a_run_that_timed_out_the_scan_is_saved_before_cleanup_can_be_killed(self):
+        self.store.write_run({
+            "schema": 1, "run_id": "e" * 32, "started_at": "2026-10-07T00:00:00Z", "ended_at": None,
+            "outcome": "running", "reason": None, "bytes_reclaimed": 0, "removed": 0, "skipped": 0,
+            "skipped_reasons": {}, "runtime_revision": REV, "manifest": None, "timeout_seconds": 1800,
+        })
+
         def interrupted(*args, **kwargs):
             record = self.store.runs()[0]
             self.assertEqual(record["outcome"], "running")

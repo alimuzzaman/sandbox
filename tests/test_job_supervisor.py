@@ -576,7 +576,8 @@ class FailureCleanupTests(unittest.TestCase):
             self.addCleanup(repo.close)
             storage = JobStorage(temp, free_disk_reserve=0)
             scheduler = JobScheduler(repo, min_free_memory_mb=0, min_free_disk_mb=0)
-            script = "sleep 30 & printf 'retained \\n'; sleep .2; printf trigger; wait"
+            # The gap keeps the two writes in separate reads on a loaded host.
+            script = "sleep 30 & printf 'retained \\n'; sleep 2; printf trigger; wait"
             if mode == "force":
                 script = "trap '' TERM; " + script
             elif mode == "exited-leader":
@@ -731,6 +732,67 @@ class FailureCleanupTests(unittest.TestCase):
             self.assertTrue(_stop_failed_child(command, 0))
 
 
+class UnansweredProcessListTests(unittest.TestCase):
+    """A slow or failed ``ps`` says nothing about the job it was asked about."""
+
+    def run_job(self, script, members, **options):
+        with patch.object(supervisor, "_group_members", side_effect=members):
+            return NormalExitCessationTests.run_job(self, script, **options)
+
+    def test_a_ps_that_times_out_does_not_end_a_healthy_job(self):
+        real, calls = supervisor._group_members, []
+
+        def members(pgid):
+            calls.append(pgid)
+            if 2 <= len(calls) <= 4:
+                raise subprocess.TimeoutExpired(["ps"], 2)
+            return real(pgid)
+
+        snap, result = self.run_job("sleep 1.5; printf done", members)
+        self.assertEqual((snap["lifecycle"], snap["exit_code"]), ("succeeded", 0), result)
+        self.assertGreaterEqual(len(calls), 4)
+
+    def test_a_ps_that_times_out_never_withholds_the_stop_signal(self):
+        real, signal_group, signals = supervisor._group_members, supervisor._signal_group, []
+        stops_from = time.monotonic() + 0.9
+
+        def members(pgid):
+            if time.monotonic() >= stops_from and not signals:
+                raise subprocess.TimeoutExpired(["ps"], 2)
+            return real(pgid)
+
+        def signal(pgid, number):
+            signals.append(number)
+            return signal_group(pgid, number)
+
+        with patch.object(supervisor, "_signal_group", side_effect=signal):
+            snap, result = self.run_job("exec sleep 5", members, deadline=1)
+        self.assertEqual(signals, [15])
+        self.assertEqual((snap["lifecycle"], snap["termination_reason"]),
+                         ("timed_out", "deadline_exceeded"), result)
+        self.assertEqual(JobScheduler(self.repo).active(), [])
+
+    def test_a_ps_that_never_answers_is_never_proof_that_the_group_stopped(self):
+        from unittest.mock import Mock
+        signals = []
+        with patch.object(supervisor, "_group_members", side_effect=subprocess.TimeoutExpired(["ps"], 2)), \
+                patch.object(supervisor, "_UNREADABLE_STOP_SECONDS", 0), \
+                patch.object(supervisor, "_signal_group", side_effect=lambda _pgid, number: signals.append(number)):
+            self.assertFalse(supervisor._stop_failed_child(Mock(pid=12345, returncode=None), 0))
+        self.assertEqual(signals, [15, 9])
+
+    def test_a_running_job_is_listed_about_once_a_second(self):
+        real, calls = supervisor._group_members, []
+
+        def members(pgid):
+            calls.append(pgid)
+            return real(pgid)
+
+        snap, _result = self.run_job("sleep 3", members)
+        self.assertEqual(snap["lifecycle"], "succeeded")
+        self.assertLessEqual(len(calls), 16, "20 a second before")
+
+
 class NormalExitCessationTests(unittest.TestCase):
     """A job that ends by itself records the stop proof only when nothing it started still runs."""
 
@@ -876,6 +938,50 @@ class NormalExitCessationTests(unittest.TestCase):
                              "job_environment_running")
         with patch.object(supervisor, "_PROC", proc / "missing"):
             self.assertEqual(supervisor._job_environment_holders("a" * 32, 1), [])
+
+    def test_the_jobs_tree_names_its_group_members_without_ps(self):
+        proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for pid, group, state, children in ((500, 500, "S", "501 502"), (501, 500, "S", "503 504"),
+                                            (502, 502, "S", "505"), (503, 500, "Z", ""), (504, 500, "S", ""),
+                                            (505, 500, "S", ""), (600, 500, "S", "601"), (601, 500, "S", ""),
+                                            (700, 700, "S", "701"), (701, 500, "S", "")):
+            (proc / str(pid) / "task" / str(pid)).mkdir(parents=True)
+            (proc / str(pid) / "task" / str(pid) / "children").write_text(children)
+            (proc / str(pid) / "stat").write_text(f"{pid} (a b) {state} 1 {group} 0\n")
+        with patch.object(supervisor, "_PROC", proc):
+            self.assertEqual(supervisor._group_children(500, set()), {501, 504})
+            # 600 lost its parent; 700 is a PID now reused by another group.
+            self.assertEqual(supervisor._group_children(500, {504, 600, 700}), {501, 504, 600, 601})
+            with patch.object(supervisor, "_TREE_LIMIT", 1):
+                # One parent with more children than the limit: the leader
+                # and one child are read, then the sample stops.
+                self.assertLessEqual(len(supervisor._group_children(500, set())), 1)
+                # A sample that starts at the limit looks for nothing new.
+                with patch.object(Path, "glob", side_effect=AssertionError("scanned")):
+                    self.assertEqual(supervisor._group_children(500, {504}), {504})
+        with patch.object(supervisor, "_PROC", proc / "missing"):
+            self.assertEqual(supervisor._group_children(500, {501}), set())
+
+    @unittest.skipUnless(list(Path("/proc/self/task").glob("*/children")), "needs /proc children lists")
+    def test_a_child_that_leaves_the_group_between_two_ps_runs_withholds_the_stop_proof(self):
+        # It spends 0.4 s in the group, long after the first quick ps runs,
+        # then moves to its own session and outlives the command.
+        marker = Path(self.enterContext(tempfile.TemporaryDirectory())) / "pid"
+        child = ("import os,sys,time; time.sleep(0.4); os.setsid(); "
+                 f"open({str(marker)!r},'w').write(str(os.getpid())); time.sleep(30)")
+        command = subprocess.Popen([sys.executable, "-S", "-c",
+            "import subprocess,sys,time\ntime.sleep(0.2)\n"
+            f"subprocess.Popen([sys.executable,'-S','-c',{child!r}])\ntime.sleep(1)"], start_new_session=True)
+        observed, tree, deadline = set(), set(), time.monotonic() + 20
+        while not (marker.exists() and marker.read_text()) and time.monotonic() < deadline:
+            tree = supervisor._group_children(command.pid, tree)
+            observed |= tree
+            time.sleep(0.05)
+        left = int(marker.read_text())
+        self.addCleanup(os.kill, left, 9)
+        self.addCleanup(command.wait)
+        self.assertNotIn(left, supervisor._group_children(command.pid, tree))
+        self.assertIn(left, observed)
 
     @staticmethod
     def fake_stat(directory, start, ppid=0, state="S"):

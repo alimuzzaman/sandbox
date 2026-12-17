@@ -2423,7 +2423,7 @@ decides. An unexpected error in one follow is recorded as that follow's last che
 | `stack_reaped` | server cleanup reaped the stack (its lifetime record on the remote says `reaped`): the follow pauses itself |
 | `up_to_date` | heads equal the last applied heads |
 | `waiting_after_failure` | heads equal the heads of the last failed attempt |
-| `target_lease_held`, `stack_apply_active`, `stack_apply_outcome_unknown`, `stack_reaping` | busy: skipped, checked again next poll; a lease is never broken |
+| `target_lease_held`, `stack_apply_active`, `stack_apply_outcome_unknown`, `stack_reaping` | busy: skipped, checked again next poll; the follow never breaks a lease. A lease whose holder is a recorded apply or destroy job with a proven end is not busy: the attempt's apply [takes it over](#taking-over-an-ended-jobs-lease) under the same proof. An apply that was stopped (deadline, cancel, supervisor failure) stays busy until the host restarts or a person applies: a container it ran may still be working, so check `docker ps` first. The follow's own apply keeps this rule when it takes the lease |
 | `heads_changed`, `retry_requested` | an attempt starts |
 
 Nothing counts as applied after `add`, so the first poll applies once. Starting an
@@ -2442,7 +2442,8 @@ after it and again right before `--confirm`, the attempt re-reads its target. If
 target became busy, the attempt ends as `busy`: that is not a failure, and the next poll
 tries the same heads again (a `run-now` retry stays requested). The same happens when
 `host stack up` refuses because another apply is running or its outcome is unknown, and
-when the nested apply fails while the target is busy (a lease taken in between), and when
+when the nested apply fails while another holder has the target (a lease taken in
+between; a lease the failed apply itself left counts as `failed`), and when
 it exits 75 because another apply held the server's compose-publish lock or the remote's
 registration lock for the whole wait (`server_lock_busy`; nothing ran). An apply waits up
 to 300 s for the registration lock, so follows started by one push queue instead of
@@ -3728,6 +3729,7 @@ target), then remove the lease file there by hand.
 Each server-owner job has a different holder, so a job never takes over a lease
 merely because it runs as the same Linux user.
 
+<a id="taking-over-an-ended-jobs-lease"></a>
 A later server-owner apply, edge recovery, destroy or stack down takes over a lease
 whose holder is a server-owner apply job of this server when, under the lease's own
 lock, the lease file's holder and token match one `host_apply_lease_acquired` event of
@@ -3735,7 +3737,9 @@ that job for the same lease path and target, with no `host_apply_lease_released`
 that token; the job is terminal and not `interrupted`, recorded
 `owned_work_stopped: true` with no stop error, took the lease between its start and
 finish, and none of its recorded processes, its process group or any descendant job
-still runs. That proves the job's own processes stopped, not a build or container
+still runs. If the host's boot ID changed since the job ran, none of its processes can
+have survived, so an `interrupted` job or one without `owned_work_stopped` qualifies
+too; every other condition still applies. That proves the job's own processes stopped, not a build or container
 Docker or BuildKit may still be running for it; check `docker ps` and the build
 before re-applying when that matters. The lease path is compared after normalizing
 its spelling. The new holder's `host_apply_lease_acquired` is written before the lease
@@ -3752,7 +3756,7 @@ server-owner `sb host exec` replaces a lease whose holder is the exec lease of a
 top-level server-cli job with no child jobs in the server's own job registry when
 that job is terminal, recorded `owned_work_stopped: true` with no stop error, ran
 against the same target, took the lease while it ran, and none of its recorded
-processes or its process group still runs. The supervisor records that proof when it
+processes or its process group still runs (a changed boot ID also proves this). The supervisor records that proof when it
 stops a job at its deadline, on a stall or on cancel, and when a job that ended by
 itself (`succeeded` or `failed`) left nothing running
 ([remote-job-runtime.md](remote-job-runtime.md)). An `interrupted` job is never

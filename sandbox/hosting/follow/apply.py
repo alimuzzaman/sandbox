@@ -441,10 +441,13 @@ class Attempt:
                 # Another apply held the compose-publish or registration lock; nothing ran.
                 return {"status": "busy", "apply_job_id": apply_job,
                         "reason": f"server_lock_busy after {reason}"}
-            busy, _held = self.busy(self.stack_lookup(record["remote"], name), home=self.home())
-            if busy is not None:
+            stack = self.stack_lookup(record["remote"], name)
+            busy, _held = self.busy(stack, home=self.home())
+            if busy is not None and not follow_tick.lease_held_by(stack, apply_job, home=self.home()):
                 # The nested apply most likely met a lease taken after the last
-                # check (host_apply_lease_held): the next poll tries again.
+                # check (host_apply_lease_held): the next poll tries again. A
+                # lease this apply itself left is its own failure, not a busy
+                # target: trying the same heads every poll would repeat it.
                 return {"status": "busy", "apply_job_id": apply_job, "reason": f"{busy} after {reason}"}
             return {"status": "failed", "apply_job_id": apply_job, "reason": reason}
         return {"status": "succeeded", "reason": None, "apply_job_id": apply_job}

@@ -70,6 +70,52 @@ def process_absence_proven(pid: int) -> bool:
     return False
 
 
+def boot_changed(process: dict, *, proc_root: Path = Path("/proc")) -> bool:
+    """Whether this host proves it restarted since ``process`` was recorded.
+
+    No process outlives its kernel, so this alone proves that all of them are
+    gone. An unreadable or legacy identity on either side proves nothing.
+    """
+    recorded, current = process.get("host_boot_id"), _boot_id(proc_root)
+    return (is_boot_session_identity(recorded) and is_boot_session_identity(current)
+            and recorded != current)
+
+
+def _group_absence_proven(process_group_id: int) -> bool:
+    """Whether the kernel reports no process, not even a zombie, in the group."""
+    try:
+        os.killpg(process_group_id, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def recorded_work_ceased(process: dict, descendants: list, *,
+                         proc_root: Path = Path("/proc")) -> dict | None:
+    """Proof that nothing recorded for a job still runs; ``None`` when unproven.
+
+    Either the host restarted since, or on the same boot the child's process
+    group is empty and the supervisor, the child and every recorded descendant
+    are absent. A reused PID or group ID counts as running, and missing or
+    denied evidence is never absence. No signal is sent.
+    """
+    boot = _boot_id(proc_root)
+    if boot_changed(process, proc_root=proc_root):
+        return {"boot_id": boot, "boot_changed": True}
+    group = process.get("child_pgid")
+    pids = [*descendants, process.get("child_pid"), process.get("supervisor_pid")]
+    if (not is_boot_session_identity(boot) or boot != process.get("host_boot_id")
+            or type(group) is not int or group <= 1
+            or any(type(pid) is not int or pid <= 1 for pid in pids)
+            or not _group_absence_proven(group)
+            or not all(process_absence_proven(pid) for pid in pids)):
+        return None
+    return {"boot_id": boot, "pgid": group, "recorded_pids": sorted(set(pids)),
+            "group_absent": True, "recorded_pids_absent": True}
+
+
 def _linux_start_identity(pid: int, proc_root: Path) -> str | None:
     try:
         text = (proc_root / str(pid) / "stat").read_text()

@@ -8,7 +8,9 @@ under the lease's own lock, the file's holder and token match one recorded
 acquisition of a server-cli job in this server's registry that is terminal (not
 ``interrupted``), recorded its owned work stopped, has no live process, process
 group or unfinished descendant job, ran against the same target and took the lease while
-it ran. A withheld (effect-unknown) apply never releases its lease; this is how
+it ran. A host restart since the job ran proves the process part by itself, for an
+``interrupted`` job too. The host's stack follow asks for the same proof
+(``ended_lease_job``) before it calls such a target busy. A withheld (effect-unknown) apply never releases its lease; this is how
 it stops holding the target forever. Persisted host-state fences
 (``active_operation``, ``recovery_uncertainty``) are separate and still refuse.
 Any other holder (another controller, an unrecorded or live job) is never taken.
@@ -119,15 +121,23 @@ def _epoch(value):
 def _ended_stopped(repository, job_id):
     """The job's snapshot when it ended with its owned work proven stopped."""
     from sandbox.application.server_cli_exec_recovery import ENDED_LIFECYCLES, _ceased
+    from sandbox.jobs.process import boot_changed
     row = repository.snapshot(job_id)
     stopped = json.loads(row.get("result_json") or "{}")
     process = row.get("process") or {}
+    # Nothing a job ran outlives the kernel it ran on, so after a restart the
+    # supervisor's own stop proof, which a lost one never wrote, is not needed.
+    rebooted = boot_changed(process)
     if (row.get("job_id") != job_id or row.get("kind") != "server-cli"
             or row.get("target_kind") != "local"
-            or row.get("lifecycle") not in ENDED_LIFECYCLES
+            or row.get("lifecycle") not in (ENDED_LIFECYCLES | {"interrupted"} if rebooted
+                                            else ENDED_LIFECYCLES)
             or not row.get("started_at") or not row.get("finished_at")
-            or not process.get("supervisor_start_identity") or not process.get("child_start_identity")
-            or stopped.get("owned_work_stopped") is not True or stopped.get("stop_error") is not None
+            or not process.get("supervisor_start_identity") or not process.get("child_start_identity")):
+        raise _Unproven()
+    if rebooted:
+        return row
+    if (stopped.get("owned_work_stopped") is not True or stopped.get("stop_error") is not None
             or not isinstance(stopped.get("owned_descendants"), list)):
         raise _Unproven()
     _ceased(process, stopped)  # refuses (ValueError) on any live or reused process
@@ -135,7 +145,7 @@ def _ended_stopped(repository, job_id):
 
 
 def _holder_job(repository, holder, token, path, target, since):
-    """The ended job whose recorded acquisition is exactly this lease file."""
+    """The snapshot of the ended job whose recorded acquisition is this lease file."""
     cursor = None
     for _ in range(_JOB_PAGES):
         rows = repository.list(kind="server-cli", limit=200, cursor_job_id=cursor)
@@ -153,11 +163,56 @@ def _holder_job(repository, holder, token, path, target, since):
             if not _epoch(row["started_at"]) <= since <= _epoch(row["finished_at"]) + 1:
                 raise _Unproven()
             _descendants_ended(repository, job_id)
-            return job_id
+            return row
         if len(rows) < 200:
             break
         cursor = rows[-1]["job_id"]
     raise _Unproven()
+
+
+def ended_by_itself(row) -> bool:
+    """Whether the job's own command exited, or the host restarted since.
+
+    Docker keeps a container whose client was killed, so after a deadline, a
+    cancel or a supervisor failure one may still work for the job. A person
+    checks ``docker ps`` before applying again; the stack follow cannot.
+    """
+    from sandbox.jobs.process import boot_changed
+    code = row.get("exit_code")
+    return (row.get("lifecycle") == "succeeded"
+            # A command ended by a signal has a negative code, or 128 and up.
+            or (row.get("lifecycle") == "failed" and row.get("termination_reason") == "exit_nonzero"
+                and type(code) is int and 0 < code < 128)
+            or boot_changed(row.get("process") or {}))
+
+
+def _started_by_follow(repository, job_id) -> bool:
+    """Whether ``job_id`` is the apply a ``host follow apply`` attempt started."""
+    parent = repository.snapshot(job_id).get("parent_job_id")
+    return bool(parent) and json.loads(
+        repository.snapshot(parent)["command_json"])[1:4] == ["host", "follow", "apply"]
+
+
+def ended_lease_job(path, target, *, repository=None):
+    """The ended job whose lease a follow's apply may take over, else ``None``.
+
+    Changes nothing. It runs the takeover's own checks under the same lease
+    lock, so ``None`` (no lease, a live or unproven holder, a busy or unsafe
+    lock) is exactly where a takeover would refuse or has nothing to take.
+    """
+    from sandbox.application.server_cli_exec_recovery import _lease_lock
+    path = Path(path)
+    try:
+        with ExitStack() as held:
+            held.enter_context(_lease_lock(path))
+            if repository is None:
+                repository = _repository(read_only=True)
+                held.callback(repository.close)
+            token, holder, since = _lease_body(path)
+            row = _holder_job(repository, holder, token, path, target, since)
+            return row["job_id"] if ended_by_itself(row) else None
+    except Exception:  # noqa: BLE001 - anything unproven leaves the holder in place
+        return None
 
 
 def take_over_ended_apply_lease(path, *, owner, target, job_id, repository=None):
@@ -190,7 +245,10 @@ def take_over_ended_apply_lease(path, *, owner, target, job_id, repository=None)
             if token is not None:
                 if holder == owner:
                     raise _Unproven()  # our own lease is never "taken over"
-                previous = _holder_job(repository, holder, token, path, target, since)
+                row = _holder_job(repository, holder, token, path, target, since)
+                if _started_by_follow(repository, job_id) and not ended_by_itself(row):
+                    raise _Unproven()  # the lease changed since the follow's own check
+                previous = row["job_id"]
         except Exception:  # noqa: BLE001 - anything unproven keeps the lease
             return None
         lease = {"path": str(path), "token": secrets.token_hex(16), "owner": owner}

@@ -42,6 +42,32 @@ class ProcessIdentityTests(unittest.TestCase):
             self.assertTrue(signal_owned_process_group(expected, 15))
             killpg.assert_called_once_with(42, 15)
 
+    def test_recorded_work_is_gone_only_with_complete_evidence(self):
+        from sandbox.jobs.process import recorded_work_ceased
+
+        boot, other = ("11111111-2222-3333-4444-555555555555", "22222222-3333-4444-5555-666666666666")
+        recorded = {"host_boot_id": boot, "supervisor_pid": 41, "child_pid": 42, "child_pgid": 42}
+
+        def proof(process=recorded, descendants=(43,), *, now=boot, group=ProcessLookupError, alive=()):
+            with mock.patch("sandbox.jobs.process._boot_id", return_value=now), \
+                 mock.patch("sandbox.jobs.process.os.killpg", side_effect=group), \
+                 mock.patch("sandbox.jobs.process.process_absence_proven",
+                            side_effect=lambda pid: pid not in alive):
+                return recorded_work_ceased(process, list(descendants))
+
+        self.assertEqual(proof()["recorded_pids"], [41, 42, 43])
+        self.assertEqual(proof(now=other, alive=(41, 42, 43), descendants=(None,)),
+                         {"boot_id": other, "boot_changed": True})
+        for name, unproven in (
+                ("live supervisor", proof(alive=(41,))), ("live descendant", proof(alive=(43,))),
+                ("live group", proof(group=None)), ("denied group", proof(group=PermissionError)),
+                ("unknown descendant", proof(descendants=(None,))), ("unreadable boot", proof(now=None)),
+                ("legacy boot", proof({**recorded, "host_boot_id": "host-name"})),
+                ("no group", proof({**recorded, "child_pgid": None})),
+                ("no child", proof({**recorded, "child_pid": None})), ("no record", proof({}))):
+            with self.subTest(name):
+                self.assertIsNone(unproven)
+
 
 if __name__ == "__main__":
     unittest.main()

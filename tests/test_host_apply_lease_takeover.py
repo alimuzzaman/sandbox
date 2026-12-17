@@ -16,8 +16,11 @@ from unittest.mock import patch
 from sandbox.application import server_cli_apply_lease as leases
 from sandbox.application import server_cli_exec_recovery as recovery
 from sandbox.hosting import target_lease
+from sandbox.hosting.follow import tick as follow_tick
 
 DEAD, TAKER = "1" * 32, "2" * 32
+BOOT = "11111111-2222-3333-4444-555555555555"
+OTHER_BOOT = "22222222-3333-4444-5555-666666666666"
 NOW = datetime.now(timezone.utc)
 
 
@@ -25,15 +28,16 @@ def _iso(value):
     return value.isoformat().replace("+00:00", "Z")
 
 
-def job(job_id=DEAD, *, lifecycle="failed", stopped=True, parent=None, kind="server-cli"):
-    ended = lifecycle in recovery.ENDED_LIFECYCLES
+def job(job_id=DEAD, *, lifecycle="failed", stopped=True, parent=None, kind="server-cli",
+        boot=None, reason="exit_nonzero", code=1):
+    ended = lifecycle in recovery.ENDED_LIFECYCLES | {"interrupted"}
     return {"job_id": job_id, "kind": kind, "target_kind": "local", "lifecycle": lifecycle,
-            "started_at": _iso(NOW - timedelta(minutes=10)),
+            "termination_reason": reason if ended else None, "exit_code": code if ended else None, "started_at": _iso(NOW - timedelta(minutes=10)),
             "finished_at": _iso(NOW - timedelta(minutes=1)) if ended else None,
             "result_json": json.dumps({"owned_work_stopped": stopped, "stop_error": None,
                                        "owned_descendants": []}) if ended else None,
             "parent_job_id": parent,
-            "process": {"child_pid": 4242, "supervisor_pid": 4241, "child_pgid": 4242,
+            "process": {"host_boot_id": boot, "child_pid": 4242, "supervisor_pid": 4241, "child_pgid": 4242,
                         "supervisor_start_identity": "supervisor-start",
                         "child_start_identity": "child-start"}}
 
@@ -51,7 +55,8 @@ class _Connection:
 
 class Registry:
     def __init__(self, *rows):
-        self.rows = {row["job_id"]: row for row in rows}
+        # The job that takes a lease over is itself recorded and running.
+        self.rows = {row["job_id"]: row for row in (job(TAKER, lifecycle="running"), *rows)}
         self.events = []
         self.connection = _Connection(self)
 
@@ -79,6 +84,8 @@ class TakeOverEndedApplyLeaseTests(unittest.TestCase):
         self.path = Path(target_lease.lease_path(str(home), "project", "dev"))
         descriptor = os.open(str(self.path) + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
         os.close(descriptor)
+        self.home = str(home)
+        self.boot = self.enterContext(patch("sandbox.jobs.process._boot_id", return_value=BOOT))
         self.ceased = self.enterContext(patch.object(recovery, "_ceased", return_value={}))
         self.taker = leases.apply_lease_owner(TAKER)
 
@@ -162,6 +169,102 @@ class TakeOverEndedApplyLeaseTests(unittest.TestCase):
         registry = Registry(job(), job("3" * 32, lifecycle="running", parent=DEAD))
         self.recorded(registry, token)
         self.assert_refused(registry, body)
+
+    def test_a_host_restart_proves_even_an_interrupted_holder_ended(self):
+        # Its supervisor died with the host, so it never wrote a stop proof.
+        token, _ = self.hold()
+        registry = Registry(job(lifecycle="interrupted", stopped=False, boot=BOOT))
+        self.recorded(registry, token)
+        self.boot.return_value = OTHER_BOOT
+        self.assertEqual(self.take(registry)[1], DEAD)
+
+    def test_an_unreadable_or_unrecorded_boot_identity_is_not_a_restart(self):
+        token, body = self.hold()
+        for current, recorded in ((None, BOOT), (OTHER_BOOT, None), (OTHER_BOOT, "legacy-host-name")):
+            with self.subTest(current=current, recorded=recorded):
+                registry = Registry(job(lifecycle="interrupted", stopped=False, boot=recorded))
+                self.recorded(registry, token)
+                self.boot.return_value = current
+                self.assert_refused(registry, body)
+
+    def follow_busy(self, registry):
+        """What the stack follow's busy check says about the target."""
+        with patch.object(leases, "_repository", return_value=registry):
+            return follow_tick.target_busy({"project": "project", "environment": "dev"}, home=self.home)[0]
+
+    def test_the_follow_is_not_held_up_by_a_lease_the_next_apply_takes_over(self):
+        # The real case: an apply withheld its rollback, failed and kept its
+        # lease. The follow called the target busy and never started the apply
+        # that would have taken the lease over.
+        token, body = self.hold()
+        registry = Registry(job())
+        self.recorded(registry, token)
+        events = list(registry.events)
+        self.assertIsNone(self.follow_busy(registry))
+        self.assertEqual((self.path.read_text(), registry.events), (body, events), "the check changes nothing")
+        self.assertEqual(self.take(registry)[1], DEAD)
+
+    def test_only_a_person_takes_over_from_an_apply_stopped_from_outside(self):
+        # Docker keeps a container whose client was killed, and only a person
+        # checks `docker ps`. The follow's own apply is refused under the lease
+        # lock too: the holder can change after the follow's last check.
+        for lifecycle, reason, code in (("timed_out", "deadline_exceeded", 124),
+                                        ("cancelled", "cancelled_by_request", 130),
+                                        ("failed", "output_storage_failed", None),
+                                        ("failed", "process_killed", -9), ("failed", "exit_nonzero", -15),
+                                        ("failed", "exit_nonzero", 143), ("failed", "exit_nonzero", None)):
+            with self.subTest(reason=reason, code=code):
+                token, body = self.hold()
+                registry = Registry(job(lifecycle=lifecycle, reason=reason, code=code))
+                self.recorded(registry, token)
+                self.assertEqual(self.follow_busy(registry), "target_lease_held")
+                self.started_by(registry, "follow", "apply")
+                self.assert_refused(registry, body)
+                self.started_by(registry, "stack", "up")
+                self.assertEqual(self.take(registry)[1], DEAD)
+
+    def test_the_follows_own_apply_takes_over_from_one_that_failed_by_itself_or_before_a_restart(self):
+        for row, boot in ((job(), BOOT), (job(lifecycle="timed_out", reason="deadline_exceeded", boot=BOOT), OTHER_BOOT)):
+            with self.subTest(lifecycle=row["lifecycle"]):
+                self.boot.return_value = boot
+                token, _ = self.hold()
+                registry = Registry(row)
+                self.recorded(registry, token)
+                self.started_by(registry, "follow", "apply")
+                self.assertIsNone(self.follow_busy(registry))
+                self.assertEqual(self.take(registry)[1], DEAD)
+
+    def started_by(self, registry, *command):
+        parent = "4" * 32
+        registry.rows[parent] = dict(job(parent, lifecycle="running"),
+                                     command_json=json.dumps(["/sb", "host", *command, "--name", "dev"]))
+        registry.rows[TAKER] = job(TAKER, lifecycle="running", parent=parent)
+
+    def test_the_follow_stays_busy_wherever_the_takeover_would_refuse(self):
+        token, body = self.hold()
+        for name, rows in (("running", [job(lifecycle="running")]),
+                           ("interrupted", [job(lifecycle="interrupted", boot=BOOT)]),
+                           ("stop unproven", [job(stopped=False)]),
+                           ("live child job", [job(), job("3" * 32, lifecycle="running", parent=DEAD)])):
+            with self.subTest(holder=name):
+                registry = Registry(*rows)
+                self.recorded(registry, token)
+                self.assertEqual(self.follow_busy(registry), "target_lease_held")
+                self.assert_refused(registry, body)
+        with self.subTest(holder="unrecorded"):
+            self.assertEqual(self.follow_busy(Registry(job())), "target_lease_held")
+        registry = Registry(job())
+        self.recorded(registry, token)
+        with self.subTest(holder="live process"):
+            self.ceased.side_effect = ValueError("original_exec_recovery_unavailable")
+            self.assertEqual(self.follow_busy(registry), "target_lease_held")
+            self.ceased.side_effect = None
+        with self.subTest(holder="lease lock held by an operation"), recovery._lease_lock(self.path):
+            self.assertEqual(self.follow_busy(registry), "target_lease_held")
+        with self.subTest(holder="no registry"), \
+                patch.object(leases, "_repository", side_effect=OSError("unreadable")):
+            self.assertEqual(follow_tick.target_busy({"project": "project", "environment": "dev"},
+                                                     home=self.home)[0], "target_lease_held")
 
     def test_an_unfinished_grandchild_is_refused(self):
         token, body = self.hold()

@@ -1,3 +1,6 @@
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -10,7 +13,9 @@ from sandbox.application.target_service import TargetResolutionError
 from sandbox.jobs.models import JobSubmission, Lifecycle, SourceIdentity, TargetRequest
 from sandbox.jobs.process import ProcessIdentity
 from sandbox.jobs.registry import JobRepository, JobTransitionConflict
+from sandbox.jobs.scheduler import JobScheduler
 from sandbox.jobs.storage import JobStorage
+from tests.subprocess_support import synthetic_environment
 
 
 BOOT = "11111111-2222-3333-4444-555555555555"
@@ -478,3 +483,127 @@ class JobReconciliationTests(unittest.TestCase):
             self.addCleanup(dependencies["job_service"].repository.close)
             with self.assertRaisesRegex(TargetResolutionError, "multiple configured remotes"):
                 dependencies["target_service"].resolve(TargetRequest("/tmp/project"))
+
+
+class UncertainStopTests(unittest.TestCase):
+    """A job whose supervisor could not prove its stop is settled once its work is gone."""
+
+    def setUp(self):
+        self.temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.repository = JobRepository(Path(self.temp) / "jobs.sqlite")
+        self.addCleanup(self.repository.close)
+        self.scheduler = JobScheduler(self.repository, min_free_memory_mb=0, min_free_disk_mb=0)
+        self.service = JobService(self.repository, JobStorage(self.temp, free_disk_reserve=0), None,
+                                  scheduler=self.scheduler, launcher=lambda _descriptor: None)
+        self.boot = self.enterContext(patch("sandbox.jobs.process._boot_id", return_value=BOOT))
+
+    def process(self, *, live=False):
+        """A real process in its own group, already reaped unless ``live``."""
+        command = subprocess.Popen([sys.executable, "-S", "-c", "input()"], stdin=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True,
+                                   env=dict(synthetic_environment()))
+
+        def end():
+            command.kill()
+            command.wait()
+            command.stdin.close()
+        if live:
+            self.addCleanup(end)
+        else:
+            end()
+        return command.pid
+
+    def stuck(self, *, child=None, payload=None):
+        """The row the supervisor leaves: cancelling, with its slot, lease and lock."""
+        row, _ = self.repository.accept(JobSubmission(
+            "server-cli", self.temp, "project", "local", "default", ("host", "exec"), 60,
+            SourceIdentity("source")))
+        job_id = row["job_id"]
+        self.scheduler.acquire(row)
+        child = child or self.process()
+        self.repository.put_process_identity(
+            job_id, host_boot_id=BOOT, supervisor_pid=self.process(),
+            supervisor_start_identity="supervisor", supervisor_nonce_hash="nonce",
+            child_pid=child, child_pgid=child, child_start_identity="child")
+        connection = self.repository.connection
+        connection.execute("CREATE TABLE IF NOT EXISTS exec_instance_locks "
+                           "(lock_key TEXT PRIMARY KEY, job_id TEXT NOT NULL, acquired_at TEXT NOT NULL)")
+        connection.execute("INSERT INTO exec_instance_locks VALUES('instance',?,'2026-01-01T00:00:00Z')", (job_id,))
+        connection.commit()
+        detail = {"owned_work_stopped": False, "stop_error": "TimeoutExpired", "owned_descendants": []}
+        detail.update(payload or {})
+        self.repository.transition(job_id, "running")
+        self.repository.transition(job_id, "cancelling", termination_reason="supervisor_error",
+                                   result_json=json.dumps(detail))
+        self.repository.append_event(job_id, "supervisor_stop_uncertain", detail)
+        return job_id
+
+    def held(self, job_id):
+        return [self.repository.connection.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE job_id=?", (job_id,)).fetchone()[0]
+            for table in ("host_capacity_leases", "workspace_leases", "exec_instance_locks")]
+
+    def assert_settled(self, job_id):
+        self.assertEqual(self.held(job_id), [1, 1, 1])
+        self.assertIn(job_id, self.service.reconcile_startup()["interrupted"])
+        row = self.repository.get(job_id)
+        self.assertEqual((row["lifecycle"], row["termination_reason"]), ("interrupted", "supervisor_error"))
+        self.assertIsNotNone(row["finished_at"])
+        self.assertEqual(self.held(job_id), [0, 0, 0])
+        result = json.loads(row["result_json"])
+        self.assertFalse(result["owned_work_stopped"], "only the supervisor can claim that")
+        # A later pass finds an ended job and changes nothing.
+        self.assertNotIn(job_id, self.service.reconcile_startup()["interrupted"])
+        return result
+
+    def assert_still_held(self, job_id):
+        for _ in range(2):
+            self.assertNotIn(job_id, self.service.reconcile_startup()["interrupted"])
+        self.assertEqual(self.repository.get(job_id)["lifecycle"], "cancelling")
+        self.assertEqual(self.held(job_id), [1, 1, 1])
+        with self.assertRaises(ValueError):
+            self.repository.release_leases(job_id)
+
+    def test_it_ends_and_frees_everything_once_its_recorded_processes_are_gone(self):
+        descendant = self.process()
+        job_id = self.stuck(payload={"owned_descendants": [descendant]})
+        self.assertIn(descendant, self.assert_settled(job_id)["cessation"]["recorded_pids"])
+
+    def test_a_wordpress_exec_keeps_its_instance_until_a_restart_because_its_container_may_live(self):
+        job_id = self.stuck()
+        self.repository.connection.execute("UPDATE jobs SET kind='wordpress-exec' WHERE job_id=?", (job_id,))
+        self.repository.connection.commit()
+        self.assert_still_held(job_id)
+        self.boot.return_value = OTHER_BOOT
+        self.assert_settled(job_id)
+
+    def test_it_ends_after_a_host_restart_whatever_was_recorded(self):
+        job_id = self.stuck(child=self.process(live=True), payload={"owned_descendants": None})
+        self.boot.return_value = OTHER_BOOT
+        self.assertTrue(self.assert_settled(job_id)["cessation"]["boot_changed"])
+
+    def test_it_keeps_everything_while_a_recorded_descendant_lives(self):
+        self.assert_still_held(self.stuck(payload={"owned_descendants": [self.process(live=True)]}))
+
+    def test_it_keeps_everything_while_its_process_group_has_a_member(self):
+        group = self.process(live=True)
+        job_id = self.stuck()
+        self.repository.connection.execute("UPDATE process_identities SET child_pgid=? WHERE job_id=?",
+                                           (group, job_id))
+        self.repository.connection.commit()
+        self.assert_still_held(job_id)
+
+    def test_it_keeps_everything_when_its_descendants_or_the_boot_are_unknown(self):
+        self.assert_still_held(self.stuck(payload={"owned_descendants": None}))
+
+    def test_it_keeps_everything_when_the_boot_identity_is_unreadable(self):
+        job_id = self.stuck()
+        self.boot.return_value = None
+        self.assert_still_held(job_id)
+
+    def test_a_second_uncertain_stop_after_a_proof_fences_the_job_again(self):
+        job_id = self.stuck()
+        self.repository.append_event(job_id, "supervisor_stop_resolved", {})
+        self.repository.append_event(job_id, "supervisor_stop_uncertain",
+                                     {"owned_descendants": [self.process(live=True)]})
+        self.assert_still_held(job_id)

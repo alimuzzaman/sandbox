@@ -115,6 +115,17 @@ changed user is not detected. `interrupted` jobs never record the proof. Exec le
 takeover, `job-reconcile --job-id` and stack source repair rely on it, and each
 also checks for live processes itself.
 
+The supervisor lists its job's process group with `ps` soon after launch, then ever
+less often, down to once a second. On Linux it also reads the job's own process tree
+from `/proc` every 50 ms, so a process that leaves the group in between is still
+recorded. A `ps` that fails or times out (2 s) says nothing
+about the job: a running job goes on with the last answer, and a stop still sends
+SIGTERM and then SIGKILL to the group. Only an answer counts as proof that the group
+stopped; after SIGKILL the supervisor keeps asking for up to 10 s more. Without that
+proof it records `supervisor_stop_uncertain`, leaves the job `cancelling` with its
+slot and leases, and exits. Reconciliation settles such a job later (see
+[After a restart](#after-a-host-restart-or-supervisor-failure)).
+
 The examples use the repository launcher (`./sb`). From another checkout, use
 the installed `sb` command; the command surface and selectors are the same.
 
@@ -603,7 +614,10 @@ record uses `termination_reason=process_killed` instead of the generic
 container OOM from an operator or runtime kill still requires independent host or
 cgroup evidence.
 
-After a host restart or supervisor failure, run:
+### After a host restart or supervisor failure
+
+The remote service reconciles about every 20 seconds, and so does every job command.
+To run it by hand:
 
 ```sh
 ./sb job-reconcile --json
@@ -613,6 +627,19 @@ Reconciliation verifies the recorded boot/PID/start identity. A missing or
 mismatched supervisor becomes `interrupted`, never `succeeded`, and its partial
 output remains available. Expired workspace and capacity leases are released;
 active jobs with a matching supervisor are left untouched.
+
+A job left `cancelling` by an uncertain stop (`supervisor_stop_uncertain`) is settled
+the same way, once nothing recorded for it can still run. Either the host has a new
+boot ID, or on the same boot its process group is empty and its supervisor, its child
+and every recorded descendant are gone. The job then gets a
+`supervisor_stop_resolved` event with that evidence, ends `interrupted` with its
+original `termination_reason`, and frees its slot, workspace lease and instance lock.
+A WordPress exec job is settled only after a restart, because its container can
+outlive its processes. A live or reused PID, or a missing record, keeps it `cancelling` and is checked again
+on the next pass. The result keeps `owned_work_stopped: false`, so this alone never
+hands over a [hosting target lease](remote-hosting.md#taking-over-an-ended-jobs-lease)
+the job still holds.
+
 An unstarted CI job expires six hours after acceptance. Other accepted or
 queued jobs use their execution deadline plus a 24-hour grace period.
 Expiration records `interrupted` with `termination_reason=queue_expired`.

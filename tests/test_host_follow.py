@@ -856,6 +856,19 @@ class AttemptTests(FollowCase):
         self.assertIn("stack_apply_failed", result["reason"])
         self.assertIsNone(self.store.read("dev")["state"]["failed_heads"])
 
+    def test_a_nested_apply_that_leaves_its_own_lease_behind_is_a_failure(self):
+        # Its dead lease no longer keeps the next poll away, so the same heads
+        # must wait for a new commit or run-now like any other failed apply.
+        from sandbox.application.server_cli_apply_lease import apply_lease_owner
+        lease = Path(self.home) / ".sandbox" / "host-apply-p-e.lease"
+        lease.parent.mkdir(exist_ok=True)
+        lease.write_text(f"{'a' * 32} {apply_lease_owner('apply-job-7')} {int(time.time())}\n")
+        self.lifecycles = ["failed"]
+        self.busy_answers = [(None, None), (None, None), (None, None), ("target_lease_held", 3)]
+        result = self.run_attempt()
+        self.assertEqual((result["status"], result["apply_job_id"]), ("failed", "apply-job-7"))
+        self.assertEqual(self.store.read("dev")["state"]["failed_heads"], self.heads)
+
     def test_a_stack_removed_during_the_attempt_pauses_the_follow_and_is_never_recreated(self):
         with self.store.lock("dev"):
             record = self.store.read("dev")

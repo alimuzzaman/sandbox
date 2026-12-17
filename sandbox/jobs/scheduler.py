@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import threading
+from bisect import bisect_left
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
@@ -303,13 +304,17 @@ _CANDIDATES = (
 _SHORT_CANDIDATES = _CANDIDATES.replace("ORDER BY", "AND " + _SHORT_LANE_SQL + " ORDER BY")
 
 
-def _older_candidates(connection, row, query=_CANDIDATES):
-    """Older queued jobs that could take a free slot now (contracts/admission.md)."""
+def _compatible_candidates(connection, row, query=_CANDIDATES):
     key = (row["accepted_at"], row["accepted_at"], row["job_id"])
     for candidate in connection.execute(query, key).fetchall():
         own_parallel_safe = bool(candidate["parallel_safe"]) or candidate["workspace_mode"] == "isolated"
         if workspace_compatible(connection, candidate, parallel_safe=own_parallel_safe):
-            yield candidate["job_id"]
+            yield candidate
+
+
+def _older_candidates(connection, row, query=_CANDIDATES):
+    """Older queued jobs that could take a free slot now (contracts/admission.md)."""
+    return (candidate["job_id"] for candidate in _compatible_candidates(connection, row, query))
 
 
 def older_candidate(connection, row) -> str | None:
@@ -606,6 +611,18 @@ class JobScheduler:
         row = self.repository.connection.execute(
             "SELECT lifecycle FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         return row is not None and row[0] == "queued"
+
+    def refresh_list_queue_positions(self, rows: list[dict]) -> None:
+        """Use the same current FIFO candidates as status, once per page."""
+        pending = [row for row in rows if row["lifecycle"] == "queued"]
+        if not pending:
+            return
+        latest = max(pending, key=lambda row: (row["accepted_at"], row["job_id"]))
+        with self.repository.transaction() as connection:
+            candidates = [(row["accepted_at"], row["job_id"])
+                          for row in _compatible_candidates(connection, latest)]
+        for row in pending:
+            row["queue_position"] = bisect_left(candidates, (row["accepted_at"], row["job_id"])) + 1
 
     def queue_details(self, row: dict) -> dict:
         """Return bounded, advisory scheduler evidence for a queued job."""

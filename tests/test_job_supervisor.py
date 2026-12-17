@@ -730,6 +730,18 @@ class FailureCleanupTests(unittest.TestCase):
         with patch("sandbox.jobs.supervisor.os.killpg", side_effect=ProcessLookupError):
             self.assertTrue(_stop_failed_child(command, 0))
 
+    def test_a_slow_listing_does_not_prevent_signalling_the_launch_group(self):
+        from unittest.mock import Mock, call
+
+        command = Mock(pid=12345, returncode=None)
+        slow = subprocess.TimeoutExpired("ps", 2)
+        with patch.object(supervisor, "_group_members",
+                          side_effect=[slow, slow, []]), \
+                patch.object(supervisor, "_signal_group") as signal_group:
+            self.assertTrue(supervisor._stop_failed_child(command, 0))
+        self.assertEqual(signal_group.call_args_list, [call(12345, 15), call(12345, 9)])
+        command.wait.assert_called_once_with(timeout=1)
+
 
 class NormalExitCessationTests(unittest.TestCase):
     """A job that ends by itself records the stop proof only when nothing it started still runs."""

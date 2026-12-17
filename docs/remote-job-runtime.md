@@ -277,6 +277,10 @@ slots in use admits nothing until enough running jobs finish.
 
 ### Admission order
 
+`job-list` and `job-status` calculate queue position from the current eligible
+FIFO candidates. The number is advisory. Workspace availability and the
+separate short-command lanes can change which job starts next.
+
 Queued jobs start oldest first across the whole host, by acceptance time and then
 job id, whichever client is polling (spec 083). An older job that cannot start for a
 reason of its own does not hold up younger jobs: one whose workspace is busy (under the
@@ -664,6 +668,13 @@ sync (any job-start or apply re-materializes first). Once a sync takes the lock,
 stale record for that path is dropped.
 
 ## Cancellation, retry, and cleanup
+
+On Linux the supervisor reads process groups from procfs when watching and
+stopping its child. If a server exec loses its supervisor during cancellation,
+reconciliation can clear its admission slot after proving the recorded PIDs,
+process group, session and job scope are absent on the same boot. The retained
+result still says the stop was uncertain. Its workspace and host-exec target
+leases stay held for their own recovery checks.
 
 `job-cancel` sends a verified graceful signal first; `--force` uses the verified
 owned process group. Cancelling a matrix or CI parent cancels every child that is

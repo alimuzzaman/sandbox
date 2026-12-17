@@ -16,6 +16,7 @@ such job a slot of its own so it keeps counting against the limit.
 """
 from __future__ import annotations
 
+from .capacity_recovery import CAPACITY_RETIRED
 from .server_cli_lineage import MAX_ANCESTORS
 
 ACTIVE = ("accepted", "queued", "running", "cancelling")
@@ -102,7 +103,8 @@ def adopt_uncovered(connection, timestamp: str) -> list[str]:
         "SELECT j.job_id FROM jobs j JOIN workspace_leases l ON l.job_id=j.job_id "
         "WHERE j.lifecycle IN (?,?,?,?) AND NOT EXISTS "
         "(SELECT 1 FROM host_capacity_leases h WHERE h.job_id=j.job_id) "
-        "ORDER BY j.accepted_at, j.job_id", ACTIVE).fetchall()
+        "AND NOT EXISTS (SELECT 1 FROM job_events e WHERE e.job_id=j.job_id AND e.kind=?) "
+        "ORDER BY j.accepted_at, j.job_id", (*ACTIVE, CAPACITY_RETIRED)).fetchall()
     adopted = []
     for (job_id,) in rows:
         job_id = str(job_id)

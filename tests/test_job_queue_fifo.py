@@ -363,6 +363,16 @@ class PositionTests(HostCase):
         younger = self.host.submit("x")      # waiting for a slot
         self.assertEqual(self.host.service.get(younger)["queue"]["position"], 1)
 
+    def test_list_reports_current_position_instead_of_initial_refusal_position(self):
+        self.host.submit("holder")
+        jobs = [self.host.submit("a"), self.host.submit("b")]
+        for job_id in jobs:
+            self.host.repo.connection.execute(
+                "UPDATE jobs SET queue_position=16 WHERE job_id=?", (job_id,))
+        listed = {row["job_id"]: row["queue_position"] for row in self.host.service.list()}
+        self.assertEqual([listed[job_id] for job_id in jobs], [1, 2])
+        self.assertEqual([self.host.repo.get(job_id)["queue_position"] for job_id in jobs], [16, 16])
+
 
 class ProvedGoneTests(HostCase):
     def _running_with_slot(self):
@@ -392,6 +402,58 @@ class ProvedGoneTests(HostCase):
         self.assertEqual(self.host.repo.get(running)["lifecycle"], "running")
         self.assertEqual(self.host.launched, [])
         self.assertEqual(self.host.state(waiting)[0], "queued")
+
+    def test_lost_exec_recovers_capacity_without_releasing_its_workspace(self):
+        from sandbox.jobs import capacity_recovery as recovery
+
+        row = self.host.repo.accept(JobSubmission(
+            "server-cli", self.host.root, "exec-project", "local", "server-exec",
+            ("sb", "host", "exec"), 212, SourceIdentity("s")))[0]
+        job_id = row["job_id"]
+        self.host.scheduler.acquire(row)
+        self.host.repo.connection.execute(
+            "UPDATE jobs SET execution_policy_provenance_json=? WHERE job_id=?",
+            (json.dumps({"server_cli.exec_target": "fixture/dev", "server_cli.exec_service": "web"}), job_id))
+        self.host.repo.transition(job_id, "running")
+        self.host.repo.put_process_identity(job_id, host_boot_id=BOOT, supervisor_pid=101,
+            supervisor_start_identity="11", supervisor_nonce_hash="nonce", child_pid=102,
+            child_pgid=102, child_start_identity="12")
+        detail = {"owned_work_stopped": False, "owned_descendants": [103], "stop_error": "TimeoutExpired"}
+        self.host.repo.append_event(job_id, "supervisor_stop_uncertain", detail)
+        self.host.repo.transition(job_id, "cancelling", result_json=json.dumps(detail))
+        waiting = self.host.submit("waiting")
+
+        proc = Path(self.host.root) / "proc"
+        boot_file = proc / "sys/kernel/random/boot_id"
+        boot_file.parent.mkdir(parents=True)
+        boot_file.write_text(BOOT)
+        init = proc / "1"
+        init.mkdir()
+        (init / "stat").write_text("1 (init) S 0 1 1\n")
+        (init / "cgroup").write_text("0::/init.scope\n")
+        process = proc / "200"
+        process.mkdir()
+        (process / "stat").write_text("200 (escaped group) S 1 200 200\n")
+        scope = process / "cgroup"
+        scope.write_text(f"0::/app.slice/sandbox-job-{job_id[:16]}-012abc.scope\n")
+        check = recovery.lost_exec_capacity_absent
+        with mock.patch.object(recovery.sys, "platform", "linux"), \
+                mock.patch.object(recovery, "process_absence_proven", return_value=True), \
+                mock.patch.object(recovery, "lost_exec_capacity_absent",
+                                  side_effect=lambda snap: check(snap, proc_root=proc)), \
+                mock.patch("sandbox.application.job_service.capture_process_identity", return_value=None), \
+                mock.patch("sandbox.application.job_service.process_absence_proven", return_value=True):
+            self.host.service.reconcile_startup()
+            self.assertTrue(self.host.scheduler.holds_slot(job_id))
+            self.assertEqual(self.host.state(waiting)[0], "queued")
+            scope.write_text("0::/other.scope\n")
+            self.host.service.reconcile_startup()
+            self.host.service.reconcile_startup()
+
+        self.assertEqual(self.host.state(job_id)[0], "cancelling")
+        self.assertTrue(self.host.scheduler.is_admitted(job_id))
+        self.assertFalse(self.host.scheduler.holds_slot(job_id))
+        self.assertEqual(self.host.launched, [waiting])
 
 
 class EdgeCaseTests(HostCase):

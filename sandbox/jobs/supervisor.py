@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .models import CI_MAX_AGE_SECONDS, Health, Lifecycle
 from .output import JobOutputStore, OutputError
-from .process import capture_process_identity
+from .process import capture_process_identity, linux_process_table
 from .registry import JobRepository
 from .storage import JobStorage
 from .artifacts import collect as collect_artifacts
@@ -295,7 +295,7 @@ def run_descriptor(path: str | Path) -> int:
                     timed_out = True
                 if repository.get(job_id)['lifecycle'] != Lifecycle.CANCELLING.value:
                     repository.transition(job_id, Lifecycle.CANCELLING, termination_reason=parent_reason)
-            if (now - last_state_probe >= 0.05) or (not selector.get_map()) or (now >= deadline):
+            if now - last_state_probe >= 0.25 or now >= deadline:
                 leader_alive, group_running, active_descendants = _group_state(command)
                 for pid in active_descendants:
                     observed_descendants.add(pid)
@@ -535,19 +535,26 @@ def _drain_selector(selector: selectors.DefaultSelector, output: JobOutputStore,
     return True
 
 
-def _group_members(process_group_id: int) -> list[tuple[int, str]]:
-    """Observe group membership without reaping its launch-owned PID anchor."""
+def _process_groups():
+    """Observe groups without launching a subprocess on Linux."""
+    if sys.platform.startswith("linux"):
+        for pid, group, _session, state in linux_process_table():
+            yield pid, group, state
+        return
     result = subprocess.run(
         ["ps", "-axo", "pid=,pgid=,stat="], capture_output=True, text=True,
         timeout=2, check=True,
         env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})
-    members = []
     for line in result.stdout.splitlines():
         parts = line.split()
         if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
-            if int(parts[1]) == process_group_id:
-                members.append((int(parts[0]), parts[2]))
-    return members
+            yield int(parts[0]), int(parts[1]), parts[2]
+
+
+def _group_members(process_group_id: int) -> list[tuple[int, str]]:
+    """Observe group membership without reaping its launch-owned PID anchor."""
+    return [(pid, state) for pid, group, state in _process_groups()
+            if group == process_group_id]
 
 
 def _group_state(command: subprocess.Popen) -> tuple[bool, bool, list[int]]:
@@ -589,16 +596,8 @@ def _normal_exit_unproven(command: subprocess.Popen, job_id: str, observed_desce
         reason = _environment_unproven(job_id, command.pid)
         if reason is not None:
             return reason
-        result = subprocess.run(
-            ["ps", "-axo", "pid=,pgid=,stat="], capture_output=True, text=True,
-            timeout=2, check=True,
-            env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})
-        for line in result.stdout.splitlines():
-            parts = line.split()
-            if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
-                continue
-            pid, pgid = int(parts[0]), int(parts[1])
-            if parts[2].startswith("Z"):
+        for pid, pgid, state in _process_groups():
+            if state.startswith("Z"):
                 continue
             if pgid == command.pid:
                 return "group_member_running"
@@ -918,15 +917,25 @@ def _stop_failed_child(command: subprocess.Popen, grace_seconds: int) -> bool:
         except ProcessLookupError:
             return True
         return False
+    try:
+        members = _group_members(command.pid)
+    except subprocess.TimeoutExpired:
+        members = None
+    if members is not None and not any(not state.startswith("Z") for _, state in members):
+        command.wait(timeout=1)
+        return True
     for signal_number, seconds in ((15, grace_seconds), (9, 2)):
-        if not any(not state.startswith("Z") for _, state in _group_members(command.pid)):
-            command.wait(timeout=1)
-            return True
+        # A failed first listing still leaves the unreaped leader as the
+        # anchor for signalling its own group.
         _signal_group(command.pid, signal_number)
         end = time.monotonic() + seconds
         while True:
-            members = _group_members(command.pid)
-            if not any(not state.startswith("Z") for _, state in members):
+            try:
+                members = _group_members(command.pid)
+            except subprocess.TimeoutExpired:
+                # Keep the remaining grace period when the list is unknown.
+                members = None
+            if members is not None and not any(not state.startswith("Z") for _, state in members):
                 command.wait(timeout=1)
                 return True
             if time.monotonic() >= end:

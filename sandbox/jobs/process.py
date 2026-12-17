@@ -57,6 +57,22 @@ def is_boot_session_identity(value: object) -> bool:
         r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value) is not None
 
 
+def linux_process_table(proc_root: Path = Path("/proc")):
+    """Yield PID, group, session and state from one Linux procfs walk."""
+    for directory in proc_root.iterdir():
+        if not directory.name.isascii() or not directory.name.isdecimal():
+            continue
+        try:
+            stat = (directory / "stat").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        _, separator, fields = stat.rpartition(b") ")
+        data = fields.split(None, 4)
+        if not separator or len(data) < 4:
+            raise ValueError("process table is incomplete")
+        yield int(directory.name), int(data[2]), int(data[3]), data[0].decode("ascii")
+
+
 def process_absence_proven(pid: int) -> bool:
     """Separate a missing PID from unavailable/denied identity observation."""
     if type(pid) is not int or pid <= 0:

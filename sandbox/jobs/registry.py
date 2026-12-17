@@ -16,6 +16,7 @@ from typing import Any, Iterator, TYPE_CHECKING
 from sandbox.services.redaction import require_safe_argv
 
 from ._trace_snapshot import SnapshotBudget, SnapshotMissing, read_connection
+from .capacity_recovery import CAPACITY_RETIRED, LostExecCapacity
 from .exec_reaper import release_instance
 from .models import Health, JobSubmission, Lifecycle, new_job_id, validate_job_id, validate_transition
 
@@ -1473,6 +1474,32 @@ class JobRepository:
             release_slot(connection, job_id)
             connection.execute("DELETE FROM workspace_leases WHERE job_id=?", (job_id,))
             release_instance(connection, job_id)
+
+    def retire_uncertain_exec_capacity(self, proof: LostExecCapacity) -> bool:
+        """Drop one proven-empty host slot while retaining all work leases."""
+        job_id = proof.job_id
+        with self.transaction(immediate=True) as connection:
+            row = connection.execute(
+                "SELECT lifecycle, result_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            process = connection.execute(
+                "SELECT * FROM process_identities WHERE job_id=?", (job_id,)).fetchone()
+            if (row is None or row[0] != Lifecycle.CANCELLING.value
+                    or row[1] != proof.result or process is None or dict(process) != proof.process
+                    or connection.execute("SELECT 1 FROM jobs WHERE parent_job_id=? LIMIT 1",
+                                          (job_id,)).fetchone()
+                    or not connection.execute(
+                        "SELECT 1 FROM job_events WHERE job_id=? AND kind='supervisor_stop_uncertain'",
+                        (job_id,)).fetchone()):
+                return False
+            retired = connection.execute(
+                "DELETE FROM host_capacity_leases WHERE job_id=?", (job_id,))
+            if not retired.rowcount:
+                return False
+            connection.execute(
+                "INSERT INTO job_events(job_id, sequence, kind, occurred_at, payload_json) "
+                "SELECT ?, COALESCE(MAX(sequence), -1)+1, ?, ?, '{}' FROM job_events WHERE job_id=?",
+                (job_id, CAPACITY_RETIRED, _now(), job_id))
+            return True
 
     def mark_retained_metadata_unavailable(self, job_id: str, *, logs: bool = False,
                                            artifacts: bool = False,

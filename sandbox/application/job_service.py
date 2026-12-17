@@ -25,6 +25,7 @@ from sandbox.jobs.models import (CI_MAX_AGE_SECONDS, CI_RETENTION_DAYS, Artifact
                                  Health, output_profile_from_definition, validate_job_id)
 from sandbox.jobs.output import JobOutputStore, present_output
 from sandbox.jobs.health import classify
+from sandbox.jobs.capacity_recovery import observe_lost_exec_capacity
 from sandbox.jobs.models import Lifecycle
 from sandbox.jobs.process import (ProcessIdentity, capture_process_identity,
                                   signal_owned_process_group, verify_owned_process_identity,
@@ -1048,7 +1049,10 @@ class JobService:
 
     def list(self, query=None):
         query = dict(query or {})
-        return self.repository.list(**query)
+        rows = self.repository.list(**query)
+        if self.scheduler is not None:
+            self.scheduler.refresh_list_queue_positions(rows)
+        return rows
 
     @staticmethod
     def _queue_expired(row: dict, *, now: datetime | None = None) -> bool:
@@ -1211,7 +1215,8 @@ class JobService:
                 continue
             if row["lifecycle"] not in {Lifecycle.RUNNING.value, Lifecycle.CANCELLING.value}:
                 continue
-            process = self.repository.snapshot(row["job_id"]).get("process") or {}
+            snapshot = self.repository.snapshot(row["job_id"])
+            process = snapshot.get("process") or {}
             if not is_boot_session_identity(process.get('host_boot_id')):
                 # Another installed client may have created this active row.
                 # Changing the observer's identity format is not supervisor loss.
@@ -1284,7 +1289,10 @@ class JobService:
                     self.scheduler.release(row["job_id"])
                 interrupted.append(row["job_id"])
             except ValueError:
-                pass
+                if self.scheduler is not None and self.scheduler.holds_slot(row["job_id"]):
+                    proof = observe_lost_exec_capacity(snapshot)
+                    if proof is not None:
+                        self.repository.retire_uncertain_exec_capacity(proof)
         stale = self.scheduler.reconcile_stale() if self.scheduler is not None else []
         for job_id in interrupted:
             self._finalize_terminal_workspace(job_id)

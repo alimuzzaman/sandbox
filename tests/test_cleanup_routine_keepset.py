@@ -120,6 +120,9 @@ class Runner:
         if args[:3] == ["volume", "ls", "--format"]:
             return 0, "".join(f"{name}\n" for name, stack in self.stacks.items()
                               if stack.get("volumes")), ""
+        if args[:3] == ["network", "ls", "--format"]:
+            return 0, "".join(f"{name}\n" for name, stack in self.stacks.items()
+                              if stack.get("networks")), ""
         if args[:3] == ["ps", "-aq", "--no-trunc"] and "--filter" in args:
             value = args[args.index("--filter") + 1]
             if value.startswith(label):

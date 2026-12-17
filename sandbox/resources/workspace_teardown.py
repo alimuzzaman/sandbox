@@ -223,12 +223,15 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
     container or volume project named ``sandbox-<workspace>``, a
     ``sandbox-<workspace>-<label>`` instance of it, or a truncation of that
     name that still carries the full ``-workspace-`` marker plus 8 hash
-    characters; never a hosted ``sandbox-host-*`` project. Projects are found
-    from the engine, not only from containers bound to the checkout, because a
-    job database never binds it. Volumes still used by a container outside the
+    characters; never a hosted ``sandbox-host-*`` project. A base checkout owns
+    no stack; given ``checkout``, any container bound to it, to a path inside it
+    or to a parent of it refuses it. Projects
+    are found from the engine's containers, volumes and networks, not only from
+    containers bound to the checkout, because a job database never binds it. Volumes still used by a container outside the
     project, and networks with outside endpoints, are kept and reported.
     """
     import json
+    import os
 
     result = {"ok": True, "projects": [], "containers_removed": 0,
               "volumes_removed": [], "volumes_kept_shared": [],
@@ -246,8 +249,13 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
                 result["failures"].append("invalid_teardown_scope")
                 return result
             allowed[kind] = set(values)
-    if not isinstance(workspace, str) or "-workspace-" not in workspace:
-        return result
+    base = not isinstance(workspace, str) or "-workspace-" not in workspace
+    if base:
+        if not isinstance(checkout, str):
+            return result
+        # A base checkout owns no stack and no strays, but a container that
+        # binds it still keeps it: list them below, plan none, stop there.
+        strays = []
 
     def owned(project):
         return owns_compose_project(workspace, project)
@@ -312,6 +320,9 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
         bound = []
         alive = set()
         root = checkout.rstrip("/")
+        real_root = os.path.realpath(root) + "/"
+        # `.workspace-` checkouts own no stack by name, but are workspaces.
+        parents_keep = base and ".workspace-" not in str(workspace)
         for offset in range(0, len(present), 100):
             batch = present[offset:offset + 100]
             code, out, err = run(["docker", "inspect", "--format",
@@ -331,7 +342,12 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
                 seen.add(identity)
                 for mount in mounts:
                     source = str((mount or {}).get("Source") or "") if isinstance(mount, dict) else ""
-                    if source and (source.rstrip("/") == root or source.startswith(root + "/")):
+                    real = os.path.realpath(source).rstrip("/") + "/" if source else ""
+                    if source and (
+                            source.rstrip("/") == root or source.startswith(root + "/")
+                            or real.startswith(real_root)
+                            # A base checkout is also kept by a bind of a parent of it.
+                            or parents_keep and real_root.startswith(real)):
                         bound.append(identity)
                         break
             if reconciled(code, err, batch, seen) is None:
@@ -397,6 +413,8 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
 
         stray_plan = (planned, matched, current)
         ids = []
+        if base:
+            return result
 
     def remove_strays():
         # Runs only after every check below passed: nothing is stopped or
@@ -470,7 +488,8 @@ def teardown_workspace_stack(run, workspace, container_ids, *, record=None,
                 projects.append(project)
     label_format = '{{.Label "com.docker.compose.project"}}'
     for argv in (["docker", "ps", "-a", "--format", label_format],
-                 ["docker", "volume", "ls", "--format", label_format]):
+                 ["docker", "volume", "ls", "--format", label_format],
+                 ["docker", "network", "ls", "--format", label_format]):
         names = lines(*run(argv, 60)[:2])
         if names is None:
             result["ok"] = False

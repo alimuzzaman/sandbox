@@ -119,6 +119,45 @@ class Engine:
         return [c for c in self.calls if c[:2] in (["docker", "stop"], ["docker", "rm"])]
 
 
+class BaseCheckoutTest(unittest.TestCase):
+    def test_a_container_bound_to_a_base_checkout_keeps_it(self):
+        # A base checkout owns no stack, so the teardown returned success
+        # before asking Docker; a container bound to it was never seen.
+        base = DEPLOY + "/proj"
+        engine = Engine(container(mounts=[{"Type": "bind", "Source": base + "/wp-content",
+                                           "Destination": "/var/www", "RW": True}]))
+        result = teardown_workspace_stack(engine, "proj", [], checkout=base)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failures"], ["unplanned_bound_container:" + ID])
+        self.assertEqual(engine.mutations(), [])
+        self.assertTrue(teardown_workspace_stack(Engine(), "proj", [], checkout=base)["ok"])
+
+    def test_a_bind_through_a_link_into_a_checkout_keeps_it(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            for name in ("proj", "proj.workspace-a1"):
+                checkout = os.path.join(temp, name)
+                os.makedirs(checkout + "/src")
+                os.symlink(checkout, checkout + "-link")
+                engine = Engine(container(mounts=[{"Type": "bind", "Source": checkout + "-link/src",
+                                                   "Destination": "/src", "RW": True}]))
+                self.assertFalse(teardown_workspace_stack(engine, name, [], checkout=checkout)["ok"], name)
+
+    def test_a_container_bound_to_a_parent_of_a_base_checkout_keeps_it(self):
+        for source, kept in ((DEPLOY, True), ("/", True), (DEPLOY + "/proj-other", False)):
+            with self.subTest(source=source):
+                engine = Engine(container(mounts=[{"Type": "bind", "Source": source,
+                                                   "Destination": "/src", "RW": False}]))
+                result = teardown_workspace_stack(engine, "proj", [], checkout=DEPLOY + "/proj")
+                self.assertEqual(result["ok"], not kept)
+                self.assertEqual(engine.mutations(), [])
+                # Not so for a workspace checkout: one host-wide mount would
+                # stop every cleanup.
+                self.assertTrue(teardown_workspace_stack(
+                    engine, "proj.workspace-a1", [], checkout=DEPLOY + "/proj.workspace-a1")["ok"])
+
+
 class AssessTest(unittest.TestCase):
     """US2: only a container wholly inside the checkout is owned."""
 

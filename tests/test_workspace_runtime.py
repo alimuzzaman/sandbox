@@ -904,10 +904,36 @@ class WorkspaceRuntimeTests(unittest.TestCase):
 
             # Once reap has removed the checkout, its index reconciliation
             # (`workspace destroy --workspace-id`) drops the record.
+            def drop(workspace_id, removed):
+                return service.destroy(TargetRequest(
+                    workspace_id=workspace_id, removed_checkout=str(removed), confirm=True))
+
+            # It names the checkout it removed: a workspace deployed elsewhere
+            # since, or one whose checkout is still there, is kept whole.
+            moved, moved_checkout = register("moved", "job-reference", {})
+            for removed in (deploy_root / "old-moved", moved_checkout):
+                with self.assertRaises(WorkspaceIndexError) as refused:
+                    drop(moved.workspace_id, removed)
+                self.assertEqual(refused.exception.code, "workspace_ownership_drift")
+            with self.assertRaises(WorkspaceIndexError) as refused:
+                service.destroy(TargetRequest(
+                    workspace_id=moved.workspace_id, remote="remote-a",
+                    removed_checkout=str(moved_checkout), confirm=True))
+            self.assertEqual(refused.exception.code, "workspace_operation_unsupported")
+            self.assertTrue(moved_checkout.is_dir())
+            self.assertTrue(Path(moved.path).exists())
+            self.assertEqual(service._repo().get(moved.workspace_id).lifecycle, "ready")
+
             shutil.rmtree(ci_checkout)
-            dropped = service.destroy(TargetRequest(
-                project_identity="project:test", workspace_id=ci.workspace_id,
-                workspace="ci", confirm=True))
+            mark = service._repo().mark_lifecycle
+
+            def recreate(*args, **kwargs):
+                # Someone recreates the checkout after the check: it is kept.
+                ci_checkout.mkdir(exist_ok=True)
+                return mark(*args, **kwargs)
+            with mock.patch.object(service._repo(), "mark_lifecycle", recreate):
+                dropped = drop(ci.workspace_id, ci_checkout)
+            self.assertTrue(ci_checkout.is_dir())
             self.assertTrue(dropped["destroyed"])
             self.assertTrue(dropped["checkout_absent"])
             self.assertTrue(source.is_dir())

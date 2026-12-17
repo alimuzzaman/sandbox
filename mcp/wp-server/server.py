@@ -56,7 +56,7 @@ def _resource_contract(payload: dict) -> dict:
     from sandbox.resources.remote import LocalProbeAdapter, _salvage_payload
 
     action = payload.get("action")
-    if action not in {"observe", "reclaim", "lease", "remove"}:
+    if action not in {"observe", "reclaim", "reclaim_checkout", "lease", "remove"}:
         raise ValueError("unsupported resource action")
     # The local adapter executes Sandbox's shipped probe source. The request has
     # no argv or shell field and the probe independently validates cleanup kinds,
@@ -814,7 +814,7 @@ def _run_streamable_http(bind: str, port: int, token: str,
                                 status_code=400)
         return JSONResponse(result)
 
-    from tailnet_access import ControlGate, MemberAccess, build_attribution
+    from tailnet_access import ControlGate, MemberAccess, browser_refusal, build_attribution
     home = os.environ.get("SANDBOX_HOME", Path.home() / "sandbox")
     attribution = build_attribution(bind, home)
     # Tailnet member access exists only on a tailnet bind, where the client
@@ -824,6 +824,12 @@ def _run_streamable_http(bind: str, port: int, token: str,
 
     class _BearerAuthMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
+            # The added routes below are outside FastMCP's own Host/Origin check.
+            security = mcp.settings.transport_security
+            refused = browser_refusal(request.method, request.headers.items(),
+                                      security.allowed_hosts, security.allowed_origins)
+            if refused is not None:
+                return PlainTextResponse(refused[1], status_code=refused[0])
             peer = request.client.host if request.client else None
             if await gate.admit(request.headers.get("authorization"), peer) is None:
                 return PlainTextResponse("Unauthorized", status_code=401)

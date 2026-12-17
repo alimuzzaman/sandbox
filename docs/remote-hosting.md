@@ -3037,6 +3037,17 @@ admits a request without the token only when it arrives on its tailnet address a
 recorded by Tailscale login in `runtime/logs/control-access.jsonl`. Public HTTPS
 remotes never admit tokenless requests.
 
+Every route (`/mcp`, `/diagnostics`, `/inventory`, `/resources`, `/wp-cli`) first
+checks what a web page could send, before the token or the tailnet address: the `Host`
+must be the service's bind address (or its `--public-url` host, or loopback), an
+`Origin`, when present, must be that same origin (an empty one is refused), and a POST
+must have the media type `application/json` (parameters such as `charset` are fine).
+A repeated `Host`, `Origin` or `Content-Type` header is refused. Otherwise the service
+answers 421, 403 or 400. A page opened on a tailnet machine therefore cannot drive the
+service, through DNS rebinding or a plain cross-site POST. The CLI and MCP clients
+already send these headers. The check runs in the remote service, so upgrading only the
+controller protects nothing: run `sb remote service migrate`.
+
 `join` refuses an address outside the tailnet, never overwrites an existing
 registration, checks that the control service admits this machine, and makes one
 non-interactive SSH login that records the server's Tailscale SSH host key. It then

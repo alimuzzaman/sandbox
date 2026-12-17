@@ -2366,6 +2366,21 @@ def read_leases():
     return leases
 
 
+def lease_active(lease, now):
+    # An explicit, unreleased lease that has not expired keeps its checkout
+    # out of the stale scope; an expiry that cannot be read keeps it too.
+    if not isinstance(lease, dict) or lease.get("released") is True:
+        return False
+    expires_at = lease.get("expires_at")
+    if expires_at is None:
+        return False
+    try:
+        return datetime.fromisoformat(
+            str(expires_at).replace("Z", "+00:00")).timestamp() > now
+    except (TypeError, ValueError, OverflowError, OSError):
+        return True
+
+
 def write_lease(name, payload):
     LEASE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     staging = LEASE_DIR / ("." + name + ".staging")
@@ -2783,7 +2798,9 @@ def refuse_target(kind, locator):
         if locator.startswith("sandbox-host-"):
             return "hosted_site"
         return None
-    if kind not in {"worktree", "runtime", "download_cache", "job_artifact"}:
+    # Reclaim plans hold two path kinds: a checkout directly under deploy-src
+    # and a disposable scratch directory directly under runtime.
+    if kind not in {"worktree", "runtime"}:
         return "unsupported_resource_kind"
     path = Path(locator)
     try:
@@ -2805,6 +2822,11 @@ def refuse_target(kind, locator):
             return "hosted_site"
     if resolved.name.startswith("sandbox-host-"):
         return "hosted_site"
+    # Anything deeper (the job registry and job folders, hosting state,
+    # leases, recovery, receipts) is never a reclaim target.
+    if not (resolved.parent == DEPLOY if kind == "worktree" else (
+            resolved.parent == RUNTIME and resolved.name.startswith(".drive-volume-fallbacks-"))):
+        return "path_escape"
     if path.is_symlink():
         return "symlink"
     return None
@@ -3054,6 +3076,48 @@ def reclaim_action():
         release_reclaim_guard(held["fd"])
 
 
+def reclaim_checkout_action():
+    # Stale-scope cleanup of one checkout.  A host older than this action
+    # rejects its name before the probe runs, so a newer controller can never
+    # reach that host's full stack teardown through "reclaim".  The checkout
+    # identity the cleanup reviewed travels with it.
+    expected = REQUEST.get("expected_identity")
+    if not (isinstance(expected, list) and len(expected) == 2
+            and all(type(value) is int and value >= 0 for value in expected)):
+        return {"stage": "final", "ok": False, "reason": "invalid_candidates"}
+    REQUEST["candidates"] = [{
+        "seq": 0, "kind": "worktree", "locator": str(REQUEST.get("locator") or ""),
+        "bytes": REQUEST.get("bytes"), "class": "stale", "tier": "stale",
+        "reason": "stale_scope", "expected_identity": expected,
+    }]
+    REQUEST["workspace_ids"] = {}
+    REQUEST["trigger"] = "stale_scope"
+    return reclaim_action()
+
+
+def checkout_refusal(candidate):
+    # reclaim_checkout, under the guard and before anything else: the path is
+    # still the checkout that was reviewed, and no lease was set on it since.
+    locator = str(candidate.get("locator") or "")
+    if candidate.get("kind") != "worktree":
+        return "unsupported_resource_kind"
+    try:
+        info = os.lstat(locator)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "path_unreadable"
+    if [info.st_dev, info.st_ino] != candidate.get("expected_identity"):
+        return "candidate_replaced"
+    try:
+        lease = json.loads((LEASE_DIR / (Path(locator).name + ".json")).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, ValueError):
+        return "workspace_lease"
+    return "workspace_lease" if lease_active(lease, time.time()) else None
+
+
 def reclaim_run(held=None):
     # held["fd"] is the guard descriptor while one is held.  It is held for
     # one candidate at a time (its rechecks, removal and record reconciliation)
@@ -3064,6 +3128,9 @@ def reclaim_run(held=None):
     if not re.fullmatch(r"[a-f0-9]{32}", run_id):
         return {"stage": "final", "ok": False, "reason": "invalid_run_id"}
     trigger = str(REQUEST.get("trigger") or "manual")
+    # reclaim_checkout never stops, removes or tears down anything but the
+    # checkout itself.
+    checkout_only = REQUEST.get("action") == "reclaim_checkout"
     candidates = REQUEST.get("candidates")
     if not isinstance(candidates, list):
         return {"stage": "final", "ok": False, "reason": "invalid_candidates"}
@@ -3081,7 +3148,6 @@ def reclaim_run(held=None):
     before = shutil.disk_usage("/")
     outcomes = []
     budget_exhausted = False
-    stopped = set()
     lost_evidence = {
         "mount_table_unreadable": "mount_table",
         "volume_evidence_unreadable": "container_engine",
@@ -3156,7 +3222,13 @@ def reclaim_run(held=None):
             busy_streak = 0
         gap = kind == "worktree"
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        refusal = stop_reason or refuse_target(kind, locator)
+        refusal = (stop_reason or (checkout_refusal(candidate) if checkout_only else None)
+                   or refuse_target(kind, locator))
+        if refusal is None and kind == "runtime" and (
+                candidate.get("stop_containers") or candidate.get("remove_containers")):
+            # Scratch directories never carry containers; a plan naming some
+            # is not one this executor built.
+            refusal = "unexpected_container_references"
         if refusal is not None:
             outcomes.append({
                 "seq": seq, "locator": locator, "status": "skipped",
@@ -3336,6 +3408,11 @@ def reclaim_run(held=None):
                 # Spec 080: a plan from a current controller names the
                 # strays it reviewed (possibly none); an older plan has no
                 # field and keeps the refusal of unlabeled containers.
+                if checkout_only:
+                    # Check only: an empty approved set refuses any container,
+                    # volume or network the stack still has, before any change.
+                    candidate = dict(candidate, stop_containers=[], remove_containers=[],
+                                     teardown_scope={"containers": [], "volumes": [], "networks": []})
                 teardown = teardown_workspace_stack(
                     run, Path(locator).name,
                     [c for c in candidate.get("stop_containers") or ()
@@ -3351,18 +3428,6 @@ def reclaim_run(held=None):
                     scope=candidate.get("teardown_scope"),
                     require_scope=("teardown_scope" in candidate
                                    or candidate.get("require_teardown_scope") is True))
-            # Worktree containers are handled exclusively by the ownership
-            # checked helper. Never fall back to removing arbitrary bind users.
-            if kind != "worktree":
-                for container in candidate.get("stop_containers") or ():
-                    if isinstance(container, str) and container and container not in stopped:
-                        manifest_append(manifest, {
-                            "schema": 1, "run_id": run_id, "seq": seq, "phase": "intent",
-                            "path": container, "kind": "container", "at": now,
-                        })
-                        run(["docker", "stop", "-t", "5", container], 30)
-                        run(["docker", "rm", "-f", "-v", container], 30)
-                        stopped.add(container)
             verdict = None
             if teardown is not None and not teardown.get("ok"):
                 absent, elevated, failure = False, False, None
@@ -3372,7 +3437,9 @@ def reclaim_run(held=None):
                 absent = not (os.path.lexists(locator))
                 verdict = None if absent else "changed"
             else:
-                absent, elevated, failure, verdict = remove_path(Path(locator), identity)
+                absent, elevated, failure, verdict = remove_path(
+                    Path(locator),
+                    tuple(candidate["expected_identity"]) if checkout_only else identity)
             if teardown is not None and not teardown.get("ok"):
                 unreadable = {
                     "bound_list_failed", "bound_inspect_failed", "inspect_failed", "inspect_invalid",
@@ -3396,11 +3463,6 @@ def reclaim_run(held=None):
                 status, reason = "failed", "partial_removal_detected"
             else:
                 status, reason = "failed", "partial_removal_detected"
-            if kind == "download_cache" and absent:
-                try:
-                    Path(locator).mkdir(parents=True, exist_ok=True)
-                except OSError:
-                    pass
         if reason in lost_evidence:
             stop_reason = "stopped_" + lost_evidence[reason]
         outcomes.append({
@@ -3418,7 +3480,9 @@ def reclaim_run(held=None):
             "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         })
     settle()
-    reconciled = _sweep_ranges(reconciled)
+    if not checkout_only:
+        # The sweep removes networks of other, unregistered instances.
+        reconciled = _sweep_ranges(reconciled)
     after = shutil.disk_usage("/")
     return {
         "stage": "final",
@@ -3468,7 +3532,8 @@ def reconcile_after_removal(removed_paths, workspace_ids, sweep=True):
         "registry_removed": 0, "index_removed": 0, "index_pending": 0,
         "leases_removed": 0, "status": "complete",
     }
-    names = {Path(item).name for item in removed_paths if item}
+    paths = {Path(item).name: str(item) for item in removed_paths if item}
+    names = set(paths)
     if not names:
         return _sweep_ranges(result) if sweep else result
     try:
@@ -3498,8 +3563,10 @@ def reconcile_after_removal(removed_paths, workspace_ids, sweep=True):
         if not isinstance(workspace_id, str) or not workspace_id:
             continue
         code, _out, _err = run(
+            # A caller's ID is not evidence: destroy checks, under the
+            # workspace lock, that the record's own checkout is this removed path.
             [str(SB), "workspace", "destroy", "--workspace-id", workspace_id,
-             "--confirm", "--json"], 20,
+             "--removed-checkout", paths[name], "--confirm", "--json"], 20,
         )
         if code == 0:
             result["index_removed"] += 1
@@ -3551,6 +3618,14 @@ def _sweep_ranges(result):
     return result
 
 
+def checkout_identity(path):
+    try:
+        status = os.lstat(path)
+    except OSError:
+        return None
+    return [status.st_dev, status.st_ino]
+
+
 def scan():
     global PHASE
     thorough = bool(REQUEST.get("thorough"))
@@ -3592,6 +3667,9 @@ def scan():
         "deep_attribution": None,
     }
     emit(ENVELOPE)
+    # Read before any evidence: a checkout that replaces this one later must
+    # not inherit what was observed about it.
+    reviewed_checkout = checkout_identity(target_locator) if target_kind == "worktree" else None
     enter_phase("workspace_ownership")
     workspace_projection = load_workspace_projection()
     enter_phase("lifecycle_evidence")
@@ -4038,6 +4116,7 @@ def scan():
             except OSError:
                 continue
         index_paths(managed_paths, budget_share(0.6), count_links=True)
+    leases = read_leases()
     for root, category in ((DEPLOY, "deploy_worktrees"), (RUNTIME, "sandbox_runtime")):
         enter_phase(category)
         if skip_worktrees_for_cache and root == DEPLOY:
@@ -4078,12 +4157,15 @@ def scan():
                 elif (
                     path.name in active_projects
                     or "sandbox-" + path.name in active_projects
+                    or any(owns_compose_project(path.name, project) for project in active_projects)
                 ):
                     classification, references = (
                         "retained", ("live_compose_project",),
                     )
                 elif protections:
                     classification, references = "retained", protections
+                elif lease_active(leases.get(path.name), time.time()):
+                    classification, references = "retained", ("workspace_lease",)
                 elif path.name == "hosts" or not is_workspace:
                     classification, references = (
                         "retained", ("permanent_or_base_deployment",),
@@ -4158,6 +4240,12 @@ def scan():
                     (error,) if error else (),
                 )
             item["age_seconds"] = age(path)
+            if targeted and root == DEPLOY:
+                # The checkout a stale cleanup reviews; reclaim_checkout
+                # removes only this device and inode. None: it was replaced
+                # while its evidence was collected.
+                item["checkout_identity"] = (
+                    reviewed_checkout if checkout_identity(path) == reviewed_checkout else None)
             resources.append(item)
             if state == "timed_out" and category_status == "complete":
                 category_status = "timed_out"
@@ -4299,19 +4387,37 @@ def remove():
             "status": "failed",
             "reason": "network_lifecycle_revalidation_required",
         }
-    if kind in {"download_cache", "job_artifact", "worktree", "runtime"}:
-        path = Path(locator)
-        allowed = inside(path, RUNTIME) or inside(path, DEPLOY)
-        if not allowed or path in {RUNTIME, DEPLOY, HOME}:
+    if kind == "worktree":
+        # A checkout is removed only by the guarded reclaim executor, which
+        # holds the host guard from its checks to the removal (action
+        # "reclaim"); a bare remove carries no evidence.
+        return {"status": "failed", "reason": "worktree_requires_reclaim"}
+    if kind == "download_cache":
+        # The one path kind a cleanup plan removes here, matched exactly as
+        # scan() writes it.  remove_path opens every component from the
+        # Sandbox home without following a link or entering a mount, and
+        # removes only the directory lstat saw.
+        if locator != str(RUNTIME / "dl-cache"):
             return {"status": "failed", "reason": "path_outside_managed_roots"}
-        if not path.exists() and not path.is_symlink():
+        try:
+            info = os.lstat(locator)
+        except FileNotFoundError:
             return {"status": "already_absent", "reason": "already_absent"}
-        if path.is_symlink() or path.is_file():
-            path.unlink()
-        else:
-            shutil.rmtree(path)
-        if kind == "download_cache":
-            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return {"status": "failed", "reason": "path_unreadable"}
+        if not stat.S_ISDIR(info.st_mode):
+            return {"status": "failed", "reason": "symlink" if stat.S_ISLNK(info.st_mode)
+                    else "not_a_directory"}
+        absent, _elevated, _failure, verdict = remove_path(Path(locator), (info.st_dev, info.st_ino))
+        if not absent:
+            return {"status": "failed", "reason": {
+                "mount": "mount_inside_target", "mount_table": "mount_table_unreadable",
+                "changed": "candidate_replaced", "path_escape": "path_escape",
+            }.get(verdict, "partial_removal_detected")}
+        try:
+            os.mkdir(locator, 0o755)
+        except OSError:
+            pass
         return {"status": "removed", "reason": "removed"}
     if kind == "volume":
         if not isinstance(expected_identity, str) or not re.fullmatch(
@@ -4366,6 +4472,7 @@ def remove():
 ACTIONS = {
     "remove": remove,
     "reclaim": reclaim_action,
+    "reclaim_checkout": reclaim_checkout_action,
     "lease": lease_action,
 }
 
@@ -4567,6 +4674,8 @@ class RemoteResourceAdapter:
         self._service_request = service_request
         self.clock = clock
         self._target: StorageTarget | None = None
+        # resource_id -> [st_dev, st_ino] of the checkout revalidation saw.
+        self._reviewed_checkouts: dict[str, list | str] = {}
 
     def _entry(self) -> dict:
         from .service import ResourceError
@@ -4879,17 +4988,27 @@ class RemoteResourceAdapter:
                 and row.get("status") == "complete" for row in outcomes
             ):
                 raise unavailable()
-            resources = tuple(
-                _observation(item) for item in payload.get("resources") or ()
-            )
+            rows = list(payload.get("resources") or ())
+            resources = tuple(_observation(item) for item in rows)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             raise unavailable()
+        self._reviewed_checkouts.pop(candidate.resource_id, None)
+        for row in rows:
+            if (isinstance(row, dict) and row.get("resource_id") == candidate.resource_id
+                    and row.get("kind") == "worktree"):
+                # A host older than reclaim_checkout does not report the field.
+                identity = row.get("checkout_identity", "unsupported")
+                if identity == "unsupported" or (isinstance(identity, list) and len(identity) == 2
+                        and all(type(value) is int and value >= 0 for value in identity)):
+                    self._reviewed_checkouts[candidate.resource_id] = identity
         return next((
             item for item in resources
             if item.resource_id == candidate.resource_id
         ), None)
 
     def remove(self, candidate: CleanupCandidate) -> CleanupItemOutcome:
+        if candidate.kind == "worktree":
+            return self._reclaim_worktree(candidate)
         response = self._request(self._entry(), {
             "action": "remove",
             "kind": candidate.kind,
@@ -4927,6 +5046,54 @@ class RemoteResourceAdapter:
             None if status == "indeterminate" else candidate.expected_size_bytes,
             False,
             self.clock(),
+        )
+
+    def _reclaim_worktree(self, candidate: CleanupCandidate) -> CleanupItemOutcome:
+        """Remove a stale checkout through the host's guarded reclaim executor.
+
+        Action ``reclaim_checkout`` holds the host reclaim guard, which
+        checkout publication and job admission also take, and under it checks
+        that the path is still the device and inode revalidation saw, that no
+        lease was set, and the job, reservation, mount and Compose evidence,
+        then removes only that checkout.  It never stops or removes a
+        container, volume or network.  A host older than the action reports no
+        checkout identity, so it is never asked and the checkout is kept.
+        """
+        import secrets
+
+        identity = self._reviewed_checkouts.pop(candidate.resource_id, None)
+        if identity is None:
+            status, reason = "failed", "checkout_identity_unavailable"
+        elif identity == "unsupported":
+            status, reason = "failed", "checkout_reclaim_unsupported"
+        else:
+            response = self._request(self._entry(), {
+                "action": "reclaim_checkout", "run_id": secrets.token_hex(16),
+                "locator": candidate.locator, "expected_identity": list(identity),
+                "bytes": candidate.expected_size_bytes, "budget_seconds": 120.0,
+            }, 130)
+            payload = self._decode(response, "reclaim_checkout")
+            outcomes = payload.get("outcomes") if payload.get("ok") is True else None
+            row = (outcomes[0] if isinstance(outcomes, list) and len(outcomes) == 1
+                   and isinstance(outcomes[0], dict) else None)
+            if (row is not None and row.get("locator") == candidate.locator
+                    and row.get("status") in {"removed", "already_absent", "skipped", "failed", "timed_out"}
+                    and isinstance(row.get("reason"), str) and row["reason"]):
+                status, reason = row["status"], row["reason"][:64]
+            elif outcomes == [] and payload.get("budget_exhausted"):
+                status, reason = "skipped", "cleanup_budget_exhausted"
+            elif payload.get("reason") == "host_reclaim_busy":
+                status, reason = "skipped", "host_reclaim_busy"
+            elif payload.get("reason") in {"manifest_unavailable", "invalid_candidates", "invalid_run_id"}:
+                status, reason = "failed", str(payload["reason"])
+            elif payload.get("reason") == "reclaim_checkout_timed_out":
+                status, reason = "timed_out", "cleanup_timed_out"
+            else:
+                status, reason = "indeterminate", "cleanup_outcome_unavailable"
+        return CleanupItemOutcome(
+            candidate.resource_id, status, reason,
+            None if status == "indeterminate" else candidate.expected_size_bytes,
+            False, self.clock(),
         )
 
 

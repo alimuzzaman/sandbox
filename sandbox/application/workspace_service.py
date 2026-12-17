@@ -1679,9 +1679,9 @@ class WorkspaceService:
         if self.lifecycle_gateway is None and self.repository is not None:
             self.lifecycle_gateway = self._local_lifecycle
 
-    def _local_lifecycle(self, action: str, record) -> dict[str, Any]:
+    def _local_lifecycle(self, action: str, record, plan=None) -> dict[str, Any]:
         """Preserve the legacy scoped reset/destroy behind index containment."""
-        plan = self._local_lifecycle_preflight(action, record)
+        plan = plan or self._local_lifecycle_preflight(action, record)
         workspace_root = plan["workspace_root"]
         if plan["kind"] == "receipt":
             checkout = plan["checkout"]
@@ -3625,6 +3625,12 @@ class WorkspaceService:
             raise WorkspaceIndexError(
                 "confirmation_required", f"workspace {action} requires confirmation")
         target = self._target(request)
+        removed = getattr(request, "removed_checkout", None)
+        if removed is not None and (action != "destroy" or _is_remote_target(target)):
+            # The remote transport has no such field: it would send a plain destroy.
+            raise WorkspaceIndexError(
+                "workspace_operation_unsupported",
+                "--removed-checkout only applies to a destroy on this host")
         remote = self._remote(target, action, request)
         if remote is not None:
             return remote
@@ -3665,18 +3671,30 @@ class WorkspaceService:
                     "workspace_recovery_required",
                     "workspace lifecycle is not ready for mutation")
             self._assert_not_busy(current.project_identity, current.label)
-            if self.lifecycle_gateway is None:
+            gateway = self.lifecycle_gateway
+            if removed is not None:
+                # Reclaim drops the record of the checkout it removed. The
+                # workspace may have been deployed elsewhere since. This one
+                # plan is carried out, so no checkout is ever deleted here.
+                plan = self._local_lifecycle_preflight(action, current)
+                if (plan["kind"] != "checkout_absent" or current.metadata.get("checkout_locator")
+                        not in {removed, str(Path(removed).resolve(strict=False))}):
+                    raise WorkspaceIndexError(
+                        "workspace_ownership_drift",
+                        "the workspace's checkout is not the removed one")
+                gateway = lambda act, record: self._local_lifecycle(act, record, plan)
+            if gateway is None:
                 raise WorkspaceIndexError(
                     f"workspace_{action}_unsupported",
                     f"workspace {action} requires a registered runtime lifecycle adapter")
-            if self.lifecycle_gateway == self._local_lifecycle:
+            if gateway == self._local_lifecycle:
                 # Refuse before the transient mark: a precondition failure
                 # must not strand a ready workspace as indeterminate.
                 self._local_lifecycle_preflight(action, current)
             transient = "resetting" if action == "reset" else "destroying"
             repo.mark_lifecycle(current.workspace_id, transient, status=transient)
             try:
-                result = self.lifecycle_gateway(action, current)
+                result = gateway(action, current)
                 if not isinstance(result, dict) or result.get("ok") is not True:
                     raise WorkspaceIndexError(
                         f"workspace_{action}_failed",

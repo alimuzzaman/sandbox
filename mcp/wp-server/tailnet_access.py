@@ -178,6 +178,37 @@ class ControlGate:
         return {"via": "tailnet", "login": identity["login"], "node": identity["node"]}
 
 
+def _matches(value: str, allowed) -> bool:
+    return any(value == item or (item.endswith(":*") and value.startswith(item[:-1]))
+               for item in allowed)
+
+
+def browser_refusal(method, header_items, allowed_hosts, allowed_origins) -> tuple[int, str] | None:
+    """Refuse what a web page can send: another Host (DNS rebinding), another
+    Origin, or a POST body that is not JSON (sent cross-site without a preflight).
+
+    The lists FastMCP keeps for /mcp, here for every route, before the token or
+    tailnet check, because a tailnet member needs no token. ``header_items``
+    is every (name, value) pair as received; a repeated Host, Origin or
+    Content-Type is refused, so no parser can pick a different one.
+    """
+    seen: dict[str, list[str]] = {}
+    for name, value in header_items:
+        seen.setdefault(str(name).lower(), []).append(str(value))
+    for name in ("host", "origin", "content-type"):
+        if len(seen.get(name, ())) > 1:
+            return 400, f"Duplicate {name} header"
+    content_type = (seen.get("content-type") or [""])[0]
+    if method == "POST" and content_type.split(";", 1)[0].strip().lower() != "application/json":
+        return 400, "Invalid Content-Type header"
+    if not _matches((seen.get("host") or [""])[0], allowed_hosts):
+        return 421, "Invalid Host header"
+    origin = seen.get("origin")
+    if origin is not None and not (origin[0] and _matches(origin[0], allowed_origins)):
+        return 403, "Invalid Origin header"
+    return None
+
+
 class AccessLog:
     """Append-only private JSON lines with size-bounded rotation."""
 

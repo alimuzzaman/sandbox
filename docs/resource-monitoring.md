@@ -435,6 +435,46 @@ exact path or engine removal. If ownership, liveness, retention, or mount
 evidence changed, the item is skipped. Broad Docker prune operations are not
 used.
 
+On a remote, a stale workspace checkout is removed by the host's guarded reclaim
+executor, the same one `--tier` cleanup uses, through its own `reclaim_checkout` action.
+It holds the host reclaim guard, which checkout publication and job admission also take,
+from its checks to the removal. Under the guard it first checks that the path is still the
+device and inode the cleanup revalidated (`candidate_replaced` otherwise) and that no
+lease was set since (`workspace_lease`). It then checks hosted sites, mounts, running and
+retained jobs, admission reservations, and every container, volume and network of the
+workspace's Compose projects, `sandbox-<workspace>-<label>` instances and network-only
+projects included, and removes the checkout by descriptor, only while its device and inode
+are the reviewed ones. The action never stops or removes a container, volume or network, and does not run the
+network range sweep that a reclaim run ends with:
+a checkout whose stack still has any is kept (`stack_teardown_incomplete`). Container evidence that cannot be read keeps it too
+(`container_evidence_unreadable`), as does a host without a container engine. The plan
+also leaves out a checkout with an unexpired workspace lease (`workspace_lease`) or a
+running instance of its stack (`live_compose_project`).
+
+The remote `remove` action removes only the download cache (`runtime/dl-cache`
+exactly), by descriptor, without following a link or entering a mount. It answers
+`worktree_requires_reclaim` for a checkout and `path_outside_managed_roots` for any
+other path. These checks run on the remote, so a controller-only upgrade protects
+nothing: run `sb remote service migrate`. An older controller sending `remove` for a
+checkout to an upgraded remote gets `worktree_requires_reclaim` and keeps the checkout.
+
+The reclaim executor accepts only the shapes reclaim plans hold: a `worktree` directly
+under `deploy-src` (not `hosts`), a `runtime` scratch directory directly under `runtime`
+named `.drive-volume-fallbacks-*`, and a workspace-scoped `volume`. Any other path fails
+as `path_escape` and any other kind as `unsupported_resource_kind`, so the job registry
+and job folders, hosting state, leases, recovery data, releases and receipts are never
+targets, whoever sends the request. A scratch directory naming containers to stop or
+remove is refused (`unexpected_container_references`). A base checkout (not a workspace)
+that any container binds, directly or through a parent directory, is kept. After a
+removal, the executor drops a workspace record only when that record's own checkout is
+the removed path and is gone (`workspace destroy --removed-checkout`, checked under the
+workspace lock); otherwise the record is left pending.
+
+Mixed versions: a remote older than the `reclaim_checkout` action reports no checkout
+identity, so stale cleanup never asks it, reports `checkout_reclaim_unsupported` and
+keeps the checkout and its stack. Run
+`sb remote service migrate` to remove stale checkouts on that remote.
+
 Completed, expired, replayed, mismatched, and indeterminate plans are refused.
 A remote timeout is not retried automatically because the deletion result may
 be ambiguous. Cleanup output itemizes removed, skipped, failed, timed-out, and

@@ -10,9 +10,11 @@ WS = "proj-workspace-0123456789abcd"
 
 class FakeDocker:
     def __init__(self, labels, members=None, volumes=None, volume_users=None,
-                 networks=None, fail=(), engine_projects=(), volume_projects=()):
+                 networks=None, fail=(), engine_projects=(), volume_projects=(),
+                 network_projects=()):
         self.engine_projects = list(engine_projects)
         self.volume_projects = list(volume_projects)
+        self.network_projects = list(network_projects)
         self.labels = labels
         self.members = members or {}
         self.volumes = volumes or {}
@@ -32,6 +34,8 @@ class FakeDocker:
             return 0, "\n".join(self.engine_projects), ""
         if argv[:4] == ["docker", "volume", "ls", "--format"]:
             return 0, "\n".join(self.volume_projects), ""
+        if argv[:4] == ["docker", "network", "ls", "--format"]:
+            return 0, "\n".join(self.network_projects), ""
         if argv[:3] == ["docker", "ps", "-aq"]:
             flt = argv[-1]
             if flt.startswith("label="):
@@ -56,6 +60,15 @@ PROJECT = "sandbox-" + WS
 
 
 class TeardownTest(unittest.TestCase):
+    def test_a_project_left_with_only_its_network_is_found(self):
+        # Discovery listed containers and volumes only, so a stack whose
+        # last member was its network was never seen and never removed.
+        docker = FakeDocker({}, networks={PROJECT: ["n1"]}, network_projects=[PROJECT])
+        result = teardown_workspace_stack(docker, WS, [])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["projects"], [PROJECT])
+        self.assertEqual(result["networks_removed"], ["n1"])
+
     def test_removes_project_containers_volumes_networks(self):
         docker = FakeDocker(
             {"c1": {"com.docker.compose.project": PROJECT}},

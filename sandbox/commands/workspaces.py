@@ -30,6 +30,8 @@ def configure_parser(parser) -> None:
                         help="retire: exact unattributed legacy record id (repeatable)")
     parser.add_argument("--expected-legacy-namespace", help="scope a migration plan to one exact legacy namespace")
     parser.add_argument("--deployment-receipt", help=__import__("argparse").SUPPRESS)
+    # Reclaim only: destroy refuses unless this is the workspace's own checkout and is gone.
+    parser.add_argument("--removed-checkout", help=__import__("argparse").SUPPRESS)
     parser.add_argument("--generation-id", help=__import__("argparse").SUPPRESS)
     parser.add_argument("--manifest-digest", help=__import__("argparse").SUPPRESS)
     parser.add_argument("--archive-manifest-digest", help=__import__("argparse").SUPPRESS)
@@ -212,6 +214,7 @@ def cmd_workspace(_cfg, args) -> None:
                 confirm=args.confirm,
                 expected_legacy_namespace=getattr(args, "expected_legacy_namespace", None),
                 checkout_locator=getattr(args, "checkout_locator", None),
+                removed_checkout=getattr(args, "removed_checkout", None),
                 deployment_receipt=getattr(args, "deployment_receipt", None),
                 inventory_digest=getattr(args, "inventory_digest", None),
                 index_generation=getattr(args, "index_generation", None),

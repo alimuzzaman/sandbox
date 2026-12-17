@@ -124,6 +124,52 @@ class ControlGateTest(Home):
         self.assertEqual(self.admit(gate, f"Bearer {TOKEN}"), {"via": "token"})
 
 
+class BrowserRefusalTest(unittest.TestCase):
+    """A tailnet member needs no token, so a web page on a member's machine
+    could post to the control service. The Host, Origin and Content-Type
+    rules FastMCP keeps for /mcp now cover every route."""
+
+    HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*", "100.64.0.9:*"]
+    ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*", "http://100.64.0.9:*"]
+
+    def refusal(self, method="POST", extra=(), **headers):
+        headers = {"host": "100.64.0.9:9174", "content-type": "application/json", **headers}
+        items = [(k, v) for k, v in headers.items() if v is not None] + list(extra)
+        return access.browser_refusal(method, items, self.HOSTS, self.ORIGINS)
+
+    def test_what_the_cli_and_mcp_clients_send_is_accepted(self):
+        self.assertIsNone(self.refusal())
+        self.assertIsNone(self.refusal(**{"content-type": "application/json; charset=utf-8"}))
+        self.assertIsNone(self.refusal("GET", **{"content-type": None}))
+        self.assertIsNone(self.refusal(origin="http://100.64.0.9:9174"))
+        self.assertIsNone(self.refusal(host="127.0.0.1:9174"))
+
+    def test_a_cross_site_form_or_text_post_is_refused(self):
+        for content_type in ("text/plain", "application/x-www-form-urlencoded",
+                             "multipart/form-data; boundary=x", "application/jsonx",
+                             "application/json-patch+json", "text/plain; application/json", None):
+            with self.subTest(content_type=content_type):
+                self.assertEqual(self.refusal(**{"content-type": content_type})[0], 400)
+
+    def test_another_origin_is_refused(self):
+        for origin in ("http://evil.example", "http://100.64.0.9.evil.example:9174", "null", ""):
+            with self.subTest(origin=origin):
+                self.assertEqual(self.refusal(origin=origin)[0], 403)
+
+    def test_a_repeated_host_origin_or_content_type_is_refused(self):
+        for name, value in (("Host", "evil.example:9174"), ("host", "100.64.0.9:9174"),
+                            ("Content-Type", "text/plain"), ("Origin", "http://100.64.0.9:9174")):
+            with self.subTest(name=name):
+                extra = [(name, value)] + ([("origin", "http://100.64.0.9:9174")]
+                                           if name == "Origin" else [])
+                self.assertEqual(self.refusal(extra=extra)[0], 400)
+
+    def test_a_rebound_or_missing_host_is_refused(self):
+        for host in ("evil.example:9174", "evil.example", "100.64.0.9.evil.example:9174", "", None):
+            with self.subTest(host=host):
+                self.assertEqual(self.refusal("GET", host=host)[0], 421)
+
+
 @unittest.skipUnless(HAS_STARLETTE, "needs starlette and httpx")
 class ServerWiringTest(Home):
     def app(self, bind="100.64.0.9"):
@@ -152,6 +198,79 @@ class ServerWiringTest(Home):
 
     def test_the_owner_token_still_works(self):
         self.assertEqual(self.get(self.app(), token=TOKEN).status_code, 200)
+
+    def request(self, app, method, path, *, peer=MEMBER, headers=None, body=b"{}"):
+        from starlette.testclient import TestClient
+        self.calls = []
+        with mock.patch.object(access.Whois, "_resolve",
+                               return_value={"login": "teammate@example.test", "node": "laptop",
+                                             "reason": None}), \
+                mock.patch("server._resource_contract",
+                           side_effect=lambda payload: self.calls.append(payload)
+                           or {"resource_schema": 1, "transport": "control", "result": {}}), \
+                mock.patch("server._remote_wp_contract",
+                           side_effect=lambda payload: self.calls.append(payload) or {"ok": True}), \
+                mock.patch("server._hosted_inventory_snapshot",
+                           return_value={"ok": True, "inventory_schema": 1, "transport": "control"}):
+            client = TestClient(app, client=(peer, 50000))
+            if method == "GET":
+                return client.get(path, headers=headers or {})
+            return client.post(path, content=body, headers=headers or {})
+
+    def test_a_web_page_cannot_post_to_resources_without_a_token(self):
+        app = self.app()
+        own = {"Host": "100.64.0.9:9174"}
+        attacks = {
+            "text/plain, no preflight": {**own, "Content-Type": "text/plain"},
+            "form post": {**own, "Content-Type": "application/x-www-form-urlencoded"},
+            "foreign origin": {**own, "Content-Type": "application/json",
+                               "Origin": "http://evil.example"},
+            "DNS rebinding": {"Host": "evil.example:9174", "Content-Type": "application/json"},
+        }
+        attacks["repeated Content-Type"] = [("Host", "100.64.0.9:9174"),
+                                            ("Content-Type", "application/json"),
+                                            ("Content-Type", "text/plain")]
+        for label, headers in attacks.items():
+            for path in ("/resources", "/wp-cli"):
+                with self.subTest(label, path=path):
+                    response = self.request(app, "POST", path, headers=headers,
+                                            body=b'{"action":"remove","kind":"worktree","locator":"/x"}')
+                    self.assertIn(response.status_code, {400, 403, 421})
+                    self.assertEqual(self.calls, [])
+        for path in ("/diagnostics", "/inventory"):
+            with self.subTest(path=path):
+                response = self.request(app, "GET", path, headers={"Host": "evil.example:9174"})
+                self.assertEqual(response.status_code, 421)
+
+    def test_the_cli_still_reaches_every_route(self):
+        app = self.app()
+        json_headers = {"Host": "100.64.0.9:9174", "Content-Type": "application/json"}
+        member = self.request(app, "POST", "/resources", headers=json_headers,
+                              body=b'{"action":"observe"}')
+        self.assertEqual(member.status_code, 200)
+        self.assertEqual(self.calls, [{"action": "observe"}])
+        owner = self.request(app, "POST", "/resources", peer="203.0.113.7",
+                             headers={**json_headers, "Authorization": f"Bearer {TOKEN}"},
+                             body=b'{"action":"observe"}')
+        self.assertEqual(owner.status_code, 200)
+        self.assertEqual(self.request(app, "GET", "/inventory",
+                                      headers={"Host": "100.64.0.9:9174"}).status_code, 200)
+        wp_cli = self.request(app, "POST", "/wp-cli", headers=json_headers, body=b'{"argv":[]}')
+        self.assertEqual(wp_cli.status_code, 200)
+        self.assertEqual(self.calls, [{"argv": []}])
+
+    def test_a_public_https_service_accepts_its_public_host(self):
+        import server
+        with mock.patch.dict(os.environ, {"SANDBOX_HOME": str(self.home)}), \
+                mock.patch("uvicorn.run") as run:
+            server._run_streamable_http("127.0.0.1", 9174, TOKEN, "https://control.example.test")
+        app = run.call_args.args[0]
+        headers = {"Host": "control.example.test", "Content-Type": "application/json",
+                   "Authorization": f"Bearer {TOKEN}"}
+        self.assertEqual(self.request(app, "POST", "/resources", peer="127.0.0.1",
+                                      headers=headers, body=b'{"action":"observe"}').status_code, 200)
+        self.assertEqual(self.request(app, "POST", "/resources", peer="127.0.0.1",
+                                      headers={**headers, "Host": "evil.example"}).status_code, 421)
 
     def test_a_public_https_service_never_admits_without_the_token(self):
         self.switch(True)

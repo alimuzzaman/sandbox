@@ -310,6 +310,7 @@ class TargetRequest:
     confirm: bool = False
     expected_legacy_namespace: str | None = None
     checkout_locator: str | None = None
+    removed_checkout: str | None = None
     deployment_receipt: str | None = None
     inventory_digest: str | None = None
     index_generation: int | None = None

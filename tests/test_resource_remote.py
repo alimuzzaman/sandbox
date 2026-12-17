@@ -1364,3 +1364,367 @@ class TestThoroughProbeBudget(unittest.TestCase):
                      "sandbox_runtime", "job_artifacts"):
             self.assertIn(kept, outcomes)
         self.assertTrue(any(item["kind"] == "worktree" for item in result["resources"]))
+
+
+class ProbeHost:
+    """The shipped probe program run in process against a throwaway Sandbox
+    home, behind the adapter's control transport.  Only evidence sources are
+    replaced (container engine, mount table, workspace and job registries);
+    plan, revalidation, the guarded reclaim executor and removal are the real
+    code."""
+
+    def __init__(self, home):
+        self.home = home
+        self.mounts = []
+        self.docker = None  # None: an empty engine; an int: every docker call exits with it.
+        self.leases = {}
+        self.calls = []
+
+    def run(self, argv, _timeout):
+        self.calls.append(tuple(argv))
+        if argv[:1] == ["docker"]:
+            return (self.docker, "", "unavailable") if self.docker is not None else (0, "", "")
+        if argv[:1] == ["du"]:
+            return 0, "64\t" + argv[-1], ""
+        return 127, "", "unavailable"
+
+    def namespace(self, request):
+        import io
+        from contextlib import redirect_stdout
+        source = _program(request).split("\nACTIONS = {", 1)[0]
+        namespace = {}
+        with mock.patch.dict(os.environ, {"SANDBOX_HOME": str(self.home)}), \
+                redirect_stdout(io.StringIO()):
+            exec(source, namespace)
+        namespace["run"] = self.run
+        namespace["read_mount_points"] = lambda: list(self.mounts)
+        namespace["read_leases"] = lambda: dict(self.leases)
+        namespace["load_workspace_projection"] = lambda: None
+        namespace["workspace_owner"] = lambda *_args: (
+            "workspace", "ws-1", ("workspace_binding", "runtime_instance"), True)
+        namespace["lifecycle_evidence"] = lambda _projection=None: (
+            {}, set(), {}, [], [], True, True, [])
+        namespace["docker_inventory"] = lambda: ({
+            "containers": [], "volumes": [], "networks": [], "images": [], "build_cache": [],
+        }, [{"category": "docker_containers", "status": "complete"}])
+        namespace["apply_transaction_active"] = lambda: False
+        namespace["RECLAIM_GUARD_WAIT_SECONDS"] = 0.2
+        namespace["RECLAIM_GUARD_GAP_SECONDS"] = 0
+        return namespace
+
+    def service_request(self, _entry, _marker, *, input_data, timeout, **_kwargs):
+        import io
+        from contextlib import redirect_stdout
+        request = json.loads(input_data)
+        namespace = self.namespace(request)
+        handler = {"remove": "remove", "reclaim": "reclaim_action",
+                   "reclaim_checkout": "reclaim_checkout_action"}.get(request.get("action"), "scan")
+        with redirect_stdout(io.StringIO()):
+            output = namespace[handler]()
+        if handler == "scan":
+            output["stage"] = "final"
+        return ProcessResult(("control-http",), 0, json.dumps(output), "")
+
+
+class TestStaleCheckoutsGoThroughTheGuardedReclaim(unittest.TestCase):
+    """`remove` deleted any path under runtime/ or deploy-src/ for any admitted
+    caller.  It now removes only the download cache; a stale checkout goes
+    through the guarded reclaim executor."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.temp = Path(directory.name).resolve()
+        self.home = self.temp / "sandbox"
+        for relative in ("runtime/jobs", "runtime/dl-cache/pkg", "deploy-src/hosts/prod",
+                         "deploy-src/acme", "deploy-src/acme-workspace-a1/src"):
+            (self.home / relative).mkdir(parents=True)
+        (self.home / "runtime" / "jobs" / "keep").write_text("x")
+        self.checkout = self.home / "deploy-src" / "acme-workspace-a1"
+        (self.checkout / "src" / "file.bin").write_bytes(b"x" * 65536)
+        self.host = ProbeHost(self.home)
+
+    def adapter(self):
+        return RemoteResourceAdapter(
+            "remote-a", remote_lookup=lambda _name: {"ssh": "host", "provisioned": True},
+            service_request=self.host.service_request, clock=lambda: NOW)
+
+    def probe_remove(self, kind, locator):
+        return self.host.namespace({
+            "action": "remove", "kind": kind, "locator": str(locator),
+            "expected_resource_id": "id", "budget_seconds": 60,
+        })["remove"]()
+
+    def stale_cleanup(self):
+        import tempfile
+        from pathlib import Path
+        from sandbox.resources.plans import PlanStore
+        from sandbox.resources.service import ResourceService
+        plans = tempfile.TemporaryDirectory()
+        self.addCleanup(plans.cleanup)
+        service = ResourceService(self.adapter(), PlanStore(Path(plans.name), clock=lambda: NOW),
+                                  clock=lambda: NOW)
+        plan = service.plan("stale")
+        self.assertTrue(plan["ok"], plan)
+        planned = [row for row in plan["data"]["candidates"] if row["kind"] == "worktree"]
+        return service, plan["data"]["plan_id"], planned
+
+    def outcome(self, receipt):
+        rows = [row for row in receipt["data"]["outcomes"]]
+        self.assertEqual(len(rows), 1, receipt)
+        return rows[0]["status"], rows[0]["reason"]
+
+    def test_the_stale_plan_and_apply_flow_removes_an_unused_checkout(self):
+        service, plan_id, planned = self.stale_cleanup()
+        self.assertEqual(len(planned), 1)
+        receipt = service.cleanup(plan_id, confirm=True)
+        self.assertEqual(self.outcome(receipt), ("removed", "removed"))
+        self.assertFalse(self.checkout.exists())
+        manifests = list((self.home / "runtime" / "resources" / "deletions").glob("*.jsonl"))
+        self.assertEqual(len(manifests), 1)
+
+    def test_a_publication_holding_the_guard_keeps_the_checkout(self):
+        from sandbox.workspaces import content
+        service, plan_id, _planned = self.stale_cleanup()
+        with mock.patch.dict(os.environ, {"SANDBOX_HOME": str(self.home)}), \
+                content.managed_checkout_publication(self.checkout):
+            receipt = service.cleanup(plan_id, confirm=True)
+        self.assertEqual(self.outcome(receipt), ("skipped", "host_reclaim_busy"))
+        self.assertTrue((self.checkout / "src").is_dir())
+
+    def test_a_publication_waits_while_the_executor_holds_the_guard(self):
+        from sandbox.workspaces import content
+        namespace = self.host.namespace({"action": "reclaim"})
+        descriptor = namespace["take_reclaim_guard"]()
+        self.assertIsNotNone(descriptor)
+        try:
+            with mock.patch.dict(os.environ, {"SANDBOX_HOME": str(self.home)}), \
+                    mock.patch.object(content, "PUBLICATION_GUARD_WAIT_SECONDS", 0.1), \
+                    self.assertRaises(content.CheckoutAdmissionError):
+                with content.managed_checkout_publication(self.checkout):
+                    pass
+        finally:
+            namespace["release_reclaim_guard"](descriptor)
+
+    def test_unreadable_container_evidence_keeps_the_checkout(self):
+        for code in (127, 1):
+            with self.subTest(docker_exit=code):
+                service, plan_id, _planned = self.stale_cleanup()
+                self.host.docker = code
+                receipt = service.cleanup(plan_id, confirm=True)
+                self.host.docker = None
+                status, reason = self.outcome(receipt)
+                self.assertEqual((status, reason), ("failed", "container_evidence_unreadable"))
+                self.assertTrue((self.checkout / "src").is_dir())
+
+    def test_a_compose_stack_left_behind_keeps_the_checkout(self):
+        service, plan_id, _planned = self.stale_cleanup()
+        original = self.host.run
+
+        def run(argv, timeout):
+            if argv[:2] == ["docker", "volume"] and "--format" in argv:
+                return 0, "sandbox-acme-workspace-a1-qa\n", ""
+            if argv[:3] == ["docker", "volume", "ls"]:
+                return 0, "sandbox-acme-workspace-a1-qa_db\n", ""
+            return original(argv, timeout)
+        self.host.run = run
+        receipt = service.cleanup(plan_id, confirm=True)
+        self.assertEqual(self.outcome(receipt), ("failed", "stack_teardown_incomplete"))
+        self.assertTrue((self.checkout / "src").is_dir())
+        self.assertFalse(any(call[:3] == ("docker", "volume", "rm") for call in self.host.calls))
+
+    def before_removal(self, change):
+        # Run `change` on the host just before the checkout request reaches it,
+        # after the cleanup has revalidated the checkout.
+        original = self.host.service_request
+
+        def service_request(entry, marker, *, input_data, timeout, **kwargs):
+            if json.loads(input_data).get("action") == "reclaim_checkout":
+                change()
+            return original(entry, marker, input_data=input_data, timeout=timeout, **kwargs)
+        self.host.service_request = service_request
+
+    def test_an_older_host_rejects_the_checkout_action_and_keeps_the_stack(self):
+        # An older host ignored the empty teardown scope of "reclaim" and tore
+        # the stack down.  It reports no checkout_identity in its observation,
+        # so the controller keeps the checkout without asking.
+        sent = []
+        current = self.host.service_request
+
+        def older_host(entry, marker, *, input_data, timeout, **kwargs):
+            action = json.loads(input_data).get("action")
+            sent.append(action)
+            response = current(entry, marker, input_data=input_data, timeout=timeout, **kwargs)
+            payload = json.loads(response.stdout)
+            for row in payload.get("resources") or ():
+                row.pop("checkout_identity", None)
+            return ProcessResult(("control-http",), 0, json.dumps(payload), "")
+        self.host.service_request = older_host
+        service, plan_id, _planned = self.stale_cleanup()
+        receipt = service.cleanup(plan_id, confirm=True)
+        self.assertEqual(self.outcome(receipt), ("failed", "checkout_reclaim_unsupported"))
+        self.assertEqual(set(sent), {"observe"})
+        self.assertTrue((self.checkout / "src" / "file.bin").is_file())
+
+    def test_a_checkout_replaced_after_revalidation_is_kept(self):
+        import shutil
+
+        def replace():
+            fresh = self.checkout.with_name("fresh")
+            (fresh / "new").mkdir(parents=True)
+            shutil.rmtree(self.checkout)
+            fresh.rename(self.checkout)
+        self.before_removal(replace)
+        service, plan_id, _planned = self.stale_cleanup()
+        receipt = service.cleanup(plan_id, confirm=True)
+        self.assertEqual(self.outcome(receipt), ("skipped", "candidate_replaced"))
+        self.assertTrue((self.checkout / "new").is_dir())
+
+    def test_a_checkout_replaced_while_its_evidence_is_read_is_kept(self):
+        # The identity was read after the evidence, so a replacement in
+        # between was removed on the old checkout's evidence.
+        service, plan_id, _planned = self.stale_cleanup()
+        original = self.host.namespace
+
+        def namespace(request):
+            probe = original(request)
+            evidence = probe["lifecycle_evidence"]
+
+            def replace(projection=None):
+                if request.get("target_locator") and not (self.checkout / "new").exists():
+                    self.checkout.rename(self.temp / "old")
+                    (self.checkout / "new").mkdir(parents=True)
+                return evidence(projection)
+            probe["lifecycle_evidence"] = replace
+            return probe
+        self.host.namespace = namespace
+        receipt = service.cleanup(plan_id, confirm=True)
+        self.assertEqual(self.outcome(receipt), ("failed", "checkout_identity_unavailable"))
+        self.assertTrue((self.checkout / "new").is_dir())
+
+    def test_the_checkout_action_never_sweeps_other_instances_networks(self):
+        # The host-wide range sweep removes networks of any unregistered instance.
+        from sandbox.remote_network import runtime as network_runtime
+        ranges = self.home / "runtime" / "network-ranges"
+        ranges.mkdir()
+        (ranges / "state.json").write_text("{}")
+        with mock.patch.object(network_runtime, "release_removed_instances",
+                               return_value={"released": 0, "retained": []}) as sweep:
+            for refused in (True, False):
+                with self.subTest(refused=refused):
+                    self.host.docker = 1 if refused else None
+                    service, plan_id, _planned = self.stale_cleanup()
+                    status, _reason = self.outcome(service.cleanup(plan_id, confirm=True))
+                    self.assertEqual(status, "failed" if refused else "removed")
+        sweep.assert_not_called()
+
+    def test_a_lease_set_after_revalidation_keeps_the_checkout(self):
+        def lease():
+            leases = self.home / "runtime" / "resources" / "leases"
+            leases.mkdir(parents=True, exist_ok=True)
+            (leases / "acme-workspace-a1.json").write_text(json.dumps({
+                "name": "acme-workspace-a1", "released": False,
+                "expires_at": "2999-01-01T00:00:00Z"}))
+        self.before_removal(lease)
+        service, plan_id, _planned = self.stale_cleanup()
+        receipt = service.cleanup(plan_id, confirm=True)
+        self.assertEqual(self.outcome(receipt), ("skipped", "workspace_lease"))
+        self.assertTrue((self.checkout / "src" / "file.bin").is_file())
+
+    def test_reconciliation_names_the_removed_checkout_to_destroy(self):
+        # `workspace destroy` refuses unless it is the workspace's own checkout.
+        import io
+        from contextlib import redirect_stdout
+        namespace = self.host.namespace({
+            "action": "reclaim", "run_id": "1" * 32, "budget_seconds": 60,
+            "candidates": [{"seq": 0, "kind": "worktree", "locator": str(self.checkout),
+                            "bytes": 1, "class": "stale", "tier": "stale",
+                            "reason": "stale_scope"}],
+            "workspace_ids": {self.checkout.name: "ws-1"},
+        })
+        with redirect_stdout(io.StringIO()):
+            result = namespace["reclaim_action"]()
+        self.assertEqual(result["outcomes"][0]["status"], "removed", result)
+        destroys = [call for call in self.host.calls if "destroy" in call]
+        self.assertEqual([call[1:] for call in destroys], [(
+            "workspace", "destroy", "--workspace-id", "ws-1",
+            "--removed-checkout", str(self.checkout), "--confirm", "--json")])
+
+    def test_an_unexpired_lease_keeps_the_checkout_out_of_the_plan(self):
+        self.host.leases = {"acme-workspace-a1": {
+            "name": "acme-workspace-a1", "released": False, "expires_at": "2999-01-01T00:00:00Z"}}
+        _service, _plan_id, planned = self.stale_cleanup()
+        self.assertEqual(planned, [])
+        self.host.leases["acme-workspace-a1"]["expires_at"] = "2000-01-01T00:00:00Z"
+        _service, _plan_id, planned = self.stale_cleanup()
+        self.assertEqual(len(planned), 1)
+
+    def test_a_running_instance_of_the_workspace_stack_keeps_it_out_of_the_plan(self):
+        original = self.host.namespace
+
+        def namespace(request):
+            probe = original(request)
+            probe["docker_inventory"] = lambda: ({
+                "containers": [{"Id": "c1", "State": {"Running": True}, "Mounts": [],
+                                "Config": {"Labels": {
+                                    "com.docker.compose.project": "sandbox-acme-workspace-a1-qa"}}}],
+                "volumes": [], "networks": [], "images": [], "build_cache": [],
+            }, [{"category": "docker_containers", "status": "complete"}])
+            return probe
+        self.host.namespace = namespace
+        _service, _plan_id, planned = self.stale_cleanup()
+        self.assertEqual(planned, [])
+
+    def test_remove_refuses_a_checkout_and_every_path_but_the_download_cache(self):
+        deploy, runtime = self.home / "deploy-src", self.home / "runtime"
+        refused = {
+            ("worktree", self.checkout): "worktree_requires_reclaim",
+            ("worktree", runtime / "jobs"): "worktree_requires_reclaim",
+            ("worktree", deploy / "hosts" / "prod"): "worktree_requires_reclaim",
+            ("download_cache", runtime): "path_outside_managed_roots",
+            ("download_cache", runtime / "jobs"): "path_outside_managed_roots",
+            ("download_cache", f"{runtime}/dl-cache/pkg/.."): "path_outside_managed_roots",
+            ("download_cache", runtime / "dl-cache" / "pkg"): "path_outside_managed_roots",
+            ("runtime", runtime / "jobs"): "unsupported_resource_kind",
+            ("job_artifact", runtime / "jobs"): "unsupported_resource_kind",
+        }
+        for (kind, locator), reason in refused.items():
+            with self.subTest(kind=kind, locator=str(locator)):
+                self.assertEqual(self.probe_remove(kind, locator),
+                                 {"status": "failed", "reason": reason})
+        self.assertTrue((runtime / "jobs" / "keep").exists())
+        self.assertTrue((deploy / "hosts" / "prod").is_dir())
+        self.assertTrue((self.checkout / "src").is_dir())
+
+    def test_the_download_cache_is_emptied_and_recreated(self):
+        cache = self.home / "runtime" / "dl-cache"
+        self.assertEqual(self.probe_remove("download_cache", cache),
+                         {"status": "removed", "reason": "removed"})
+        self.assertTrue(cache.is_dir())
+        self.assertEqual(list(cache.iterdir()), [])
+
+    def test_a_symlinked_parent_or_cache_is_not_followed(self):
+        import shutil
+        outside = self.temp / "outside"
+        (outside / "dl-cache" / "keep").mkdir(parents=True)
+        runtime = self.home / "runtime"
+        shutil.rmtree(runtime)
+        runtime.symlink_to(outside)
+        result = self.probe_remove("download_cache", runtime / "dl-cache")
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue((outside / "dl-cache" / "keep").is_dir())
+        runtime.unlink()
+        runtime.mkdir()
+        (runtime / "dl-cache").symlink_to(outside / "dl-cache")
+        self.assertEqual(self.probe_remove("download_cache", runtime / "dl-cache"),
+                         {"status": "failed", "reason": "symlink"})
+        self.assertTrue((outside / "dl-cache" / "keep").is_dir())
+
+    def test_a_mount_inside_the_download_cache_is_not_entered(self):
+        cache = self.home / "runtime" / "dl-cache"
+        self.host.mounts = [str(cache / "pkg")]
+        self.assertEqual(self.probe_remove("download_cache", cache),
+                         {"status": "failed", "reason": "mount_inside_target"})
+        self.assertTrue((cache / "pkg").is_dir())

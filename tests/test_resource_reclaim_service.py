@@ -503,11 +503,13 @@ def fake_run(argv, timeout):
         return 0, json.dumps([{"Name": name, "Labels": labels.get(name)} for name in argv[3:]]), ""
     # Synthetic empty engine listings let the real teardown code continue
     # without contacting an engine. All other commands are denied.
-    if argv in (["docker", "ps", "-aq"], ["docker", "volume", "ls", "-q"],
+    if argv in (["docker", "ps", "-aq"], ["docker", "ps", "-aq", "--no-trunc"],
+                ["docker", "volume", "ls", "-q"],
                 ["docker", "network", "ls", "-q"], ["docker", "image", "ls", "-q"],
                 ["docker", "buildx", "du", "--format=json"],
                 ["docker", "ps", "-a", "--format", '{{.Label "com.docker.compose.project"}}'],
-                ["docker", "volume", "ls", "--format", '{{.Label "com.docker.compose.project"}}']):
+                ["docker", "volume", "ls", "--format", '{{.Label "com.docker.compose.project"}}'],
+                ["docker", "network", "ls", "--format", '{{.Label "com.docker.compose.project"}}']):
         return 0, "", ""
     if argv[:3] == ["du", "-sx", "-sk"] and len(argv) == 4:
         path = namespace["Path"](argv[3]).resolve()
@@ -1187,6 +1189,89 @@ class TestTargetedCheckoutReap(ServiceCase):
         self.assertEqual(missing["data"]["candidates"], [])
         self.assertEqual(missing["data"]["skipped"], [])
         self.assertEqual(missing["data"]["estimated_reclaimable_bytes"], 0)
+
+
+class TestReclaimTargetsOnlyPlannedShapes(ProbeCase):
+    """Reclaim plans hold a checkout directly under deploy-src, a
+    `.drive-volume-fallbacks-*` scratch directory directly under runtime, or a
+    workspace volume. Any admitted caller could send the executor any path
+    under runtime/ or deploy-src/; durable state must never be a target."""
+
+    def reclaim(self, kind, locator, run_id):
+        response = self.probe.reclaim([{
+            "seq": 1, "kind": kind, "locator": str(locator), "bytes": 1,
+            "class": "ORPHAN", "tier": "safe", "reason": "orphan_workspace",
+        }], run_id=run_id, budget_seconds=60)
+        self.assertTrue(response["ok"], response)
+        return response["outcomes"][0]
+
+    def test_durable_state_is_refused_and_kept(self):
+        runtime, deploy = self.home / "runtime", self.home / "deploy-src"
+        live_job = runtime / "jobs" / ("a" * 32)
+        live_job.mkdir(parents=True)
+        (runtime / "jobs" / "registry.sqlite3").write_bytes(b"registry")
+        (runtime / "hosting").mkdir()
+        (runtime / "resources" / "leases").mkdir(parents=True)
+        (deploy / "acme-workspace-a1" / "src").mkdir(parents=True)
+        self.runner.index["jobs"] = [{"job_id": "a" * 32, "project_root": str(deploy / "acme-workspace-a1"),
+                                      "lifecycle": "running"}]
+        cases = (
+            ("runtime", runtime / "jobs", "path_escape"),
+            ("worktree", runtime / "jobs", "path_escape"),
+            ("runtime", runtime / "jobs" / "registry.sqlite3", "path_escape"),
+            ("runtime", live_job, "path_escape"),
+            ("runtime", runtime / "hosting", "path_escape"),
+            ("runtime", runtime / "resources" / "leases", "path_escape"),
+            ("worktree", deploy / "acme-workspace-a1" / "src", "path_escape"),
+            ("runtime", deploy / "acme-workspace-a1", "path_escape"),
+            ("download_cache", runtime / "jobs", "unsupported_resource_kind"),
+            ("job_artifact", live_job, "unsupported_resource_kind"),
+        )
+        for index, (kind, locator, reason) in enumerate(cases):
+            with self.subTest(kind=kind, locator=str(locator)):
+                outcome = self.reclaim(kind, locator, f"{index + 1:032x}")
+                self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", reason))
+        self.assertEqual((runtime / "jobs" / "registry.sqlite3").read_bytes(), b"registry")
+        for kept in (live_job, runtime / "hosting", runtime / "resources" / "leases",
+                     deploy / "acme-workspace-a1" / "src"):
+            self.assertTrue(kept.is_dir(), kept)
+
+    def test_a_checkout_a_live_job_uses_is_kept(self):
+        path = self.workspace("busy-workspace-1")
+        self.runner.index["jobs"] = [{"job_id": "b" * 32, "project_root": str(path.resolve()),
+                                      "lifecycle": "running"}]
+        outcome = self.reclaim("worktree", path, "c" * 32)
+        self.assertEqual((outcome["status"], outcome["reason"]), ("skipped", "job_active_since_plan"))
+        self.assertTrue(path.is_dir())
+
+    def test_each_planned_path_kind_is_still_removed(self):
+        workspace = self.workspace("gone-workspace-7")
+        base = self.workspace("acme")
+        scratch = self.home / "runtime" / ".drive-volume-fallbacks-1"
+        (scratch / "part").mkdir(parents=True)
+        for index, (kind, path) in enumerate((("worktree", workspace), ("worktree", base),
+                                              ("runtime", scratch))):
+            with self.subTest(kind=kind, path=path.name):
+                outcome = self.reclaim(kind, path, f"{index + 0xd0:032x}")
+                self.assertEqual((outcome["status"], outcome["reason"]), ("removed", "removed"))
+                self.assertFalse(path.exists())
+
+    def test_a_scratch_directory_naming_containers_is_refused(self):
+        # Only checkouts carry containers; for any other kind the executor
+        # stopped and removed whatever IDs the request named.
+        scratch = self.home / "runtime" / ".drive-volume-fallbacks-2"
+        (scratch / "part").mkdir(parents=True)
+        for index, field in enumerate(("stop_containers", "remove_containers")):
+            with self.subTest(field=field):
+                response = self.probe.reclaim([{
+                    "seq": 1, "kind": "runtime", "locator": str(scratch), "bytes": 1,
+                    "class": "ORPHAN", "tier": "safe", "reason": "orphan_workspace",
+                    field: ["f" * 64],
+                }], run_id=f"{index + 0xe0:032x}", budget_seconds=60)
+                outcome = response["outcomes"][0]
+                self.assertEqual((outcome["status"], outcome["reason"]),
+                                 ("skipped", "unexpected_container_references"))
+                self.assertTrue((scratch / "part").is_dir())
 
 
 if __name__ == "__main__":

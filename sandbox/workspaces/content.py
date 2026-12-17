@@ -51,6 +51,7 @@ def content_digest(root, expected_commit=None):
     import os
     import stat
     import subprocess
+    import sys
     from pathlib import Path
     root = Path(root)
     digest = hashlib.sha256(b'sandbox-checkout-content-v1\0')
@@ -58,9 +59,14 @@ def content_digest(root, expected_commit=None):
     def head():
         if not (root / '.git').exists():
             return b''
+        # This function is also sent verbatim to the materialization receiver.
+        # Keep its search path closed without depending on another module.
+        git_path = '/usr/local/bin:/usr/bin:/bin'
+        if sys.platform == 'darwin':
+            git_path = '/opt/homebrew/bin:' + git_path
         result = subprocess.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false',
             '-c', 'core.hooksPath=/dev/null', '-C', str(root), 'rev-parse', '--verify', 'HEAD'],
-            env={'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/nonexistent',
+            env={'PATH': git_path, 'HOME': '/nonexistent',
                  'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
                  'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_OPTIONAL_LOCKS': '0'},
             capture_output=True, timeout=10, check=True)

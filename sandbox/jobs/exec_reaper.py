@@ -266,6 +266,26 @@ def sweep_quietly(repository, **options) -> dict:
         return _result(error=str(exc)[:200] or type(exc).__name__)
 
 
+def sweep_stopped_exec(job_id: str, registry: str) -> None:
+    """Remove this supervisor's exec containers after it proved the child stopped.
+
+    Used when a busy registry prevents publishing the terminal state. The
+    supervisor supplies the registry identity it bound before launching the
+    child. This path never touches another job or releases job leases.
+    """
+    from sandbox import core
+
+    try:
+        listed = core.exec_labelled_containers(registry) or ()
+        owned = [item["id"] for item in listed
+                 if item.get("job_id") == job_id and is_exec_container(item, registry)]
+        if owned:
+            core.exec_remove_containers(owned)
+    except (Exception, SystemExit):
+        # The regular sweep retries after the registry can be read again.
+        pass
+
+
 def _ran_exec_jobs(repository) -> bool:
     with repository.transaction() as connection:
         return connection.execute("SELECT 1 FROM jobs WHERE kind IN (%s) LIMIT 1" % ",".join(
@@ -326,7 +346,7 @@ def main(argv=None) -> int:
     arguments = sys.argv[1:] if argv is None else list(argv)
     if len(arguments) != 1:
         return 2
-    repository = JobRepository(Path(arguments[0]))
+    repository = JobRepository.open_existing(Path(arguments[0]))
     try:
         swept = sweep_quietly(repository)
     finally:

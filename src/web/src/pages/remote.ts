@@ -5,7 +5,7 @@ import { remoteLabel, store } from "../state";
 import { theme } from "../theme";
 import { hostRail } from "./hosts";
 import { hostedTargetsSection } from "./hosting";
-import { CPU_LABEL, CPU_TITLE, folderScan, snapshotLabel } from "../ui/hostlabels";
+import { CPU_LABEL, CPU_TITLE, folderScan, snapshotLabel, storageEvidenceNotes } from "../ui/hostlabels";
 
 const bytes = (value?: number | null): string => {
   if (value == null) return "unknown";
@@ -69,6 +69,7 @@ export function remoteView(name: string, data?: RemoteInventory, selectedInstanc
       idx ? `index ${idx.source || "unknown"}${idx.complete ? ", complete" : ", partial"}${idx.stale ? ", stale" : ""}${idx.age_seconds != null ? `, ${Math.round(idx.age_seconds / 60)} min old` : ""}` : ""]
       .filter(Boolean).join(" · ");
     const scan = folderScan(idx, storage?.index_refresh);
+    const evidenceNotes = storageEvidenceNotes(storage);
     const scanned = (value?: number | null): string => scan.measured ? bytes(value) : "not measured yet";
     const breakdown = `${rec ? `<p class="mb-3 text-[12px] ${theme.muted}">${esc(scan.note)}</p><div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div class="${theme.inset} p-3"><div class="${theme.label}">Accounted for</div><div class="mt-1 text-[15px] font-semibold tabular-nums">${esc(scanned(rec.accounted_bytes))}</div></div>
@@ -79,7 +80,10 @@ export function remoteView(name: string, data?: RemoteInventory, selectedInstanc
       ${tierEntries.length ? `<div class="mt-4 flex flex-wrap gap-2 text-[12px]">${tierEntries.map(([tier, info]) => `<span class="${theme.inset} px-2.5 py-1 tabular-nums" title="Cleanup tier ${esc(tier)}"><span class="font-semibold">${esc(tier)}</span>: ${esc(bytes(info?.bytes))} (${esc(String(info?.candidates ?? info?.count ?? 0))})</span>`).join("")}${reclaim?.volumes ? `<span class="${theme.inset} px-2.5 py-1 tabular-nums" title="Orphaned Docker volumes"><span class="font-semibold">unused volumes</span>: ${esc(bytes(reclaim.volumes.eligible_bytes))} (${esc(String(reclaim.volumes.eligible))})</span>` : ""}</div>` : ""}
       ${classRows.length ? `<div class="mt-4"><div class="${theme.label} mb-2" title="Managed deploy-src checkouts used by remote deploys">Deployed source copies</div><div class="overflow-x-auto"><table class="w-full text-left"><thead><tr><th class="pb-1.5 pr-4 ${theme.label}">Class</th><th class="pb-1.5 pr-4 ${theme.label}">Count</th><th class="pb-1.5 pr-4 ${theme.label}">Tier</th><th class="pb-1.5 text-right ${theme.label}">Size</th></tr></thead><tbody>${classRows.map(row => `<tr class="border-t border-neutral-200 dark:border-neutral-800"><td class="py-1.5 pr-4 text-[12px] font-medium">${esc(row.class)}</td><td class="py-1.5 pr-4 text-[12px] tabular-nums">${esc(String(row.count))}${row.unmeasured ? ` <span class="${theme.quiet}">(${esc(String(row.unmeasured))} not measured)</span>` : ""}</td><td class="py-1.5 pr-4 text-[12px] ${theme.quiet}">${esc(row.tier || "protected")}</td><td class="py-1.5 text-right text-[12px] tabular-nums">${esc(bytes(row.bytes))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
       ${findings.length ? `<div class="mt-4"><div class="${theme.label} mb-2">Largest storage users</div><div class="overflow-x-auto"><table class="w-full text-left"><thead><tr><th class="pb-1.5 pr-4 ${theme.label}">Location</th><th class="pb-1.5 pr-4 ${theme.label}">Kind</th><th class="pb-1.5 pr-4 ${theme.label}">Guidance</th><th class="pb-1.5 text-right ${theme.label}">Size</th></tr></thead><tbody>${findings.map(row => `<tr class="border-t border-neutral-200 dark:border-neutral-800"><td class="py-1.5 pr-4 font-mono text-[11px] break-all">${esc(row.display_name)}</td><td class="py-1.5 pr-4 text-[12px] ${theme.quiet}">${esc(row.kind)}</td><td class="py-1.5 pr-4 text-[12px] ${theme.quiet}">${esc(row.guidance)}</td><td class="py-1.5 text-right text-[12px] tabular-nums">${esc(bytes(row.observed_bytes))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
-      <p class="mt-4 text-[11px] ${theme.quiet}">Deep scans are bounded and may remain partial. Unknown bytes are never deleted automatically.</p>`;
+      ${evidenceNotes.length ? `<div class="mt-4 text-[12px] ${theme.muted}">
+        <p class="font-medium">Incomplete storage checks</p>
+        <ul class="mt-1 list-disc pl-4">${evidenceNotes.map(note => `<li>${esc(note)}</li>`).join("")}</ul>
+      </div>` : ""}`;
     return `<section class="space-y-3">
       <div class="${theme.panel} p-5 space-y-3">
         <div class="flex flex-wrap items-start justify-between gap-3">

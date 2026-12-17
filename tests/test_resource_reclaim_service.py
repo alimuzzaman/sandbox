@@ -370,6 +370,7 @@ class TestRetention(ServiceCase):
         provider.lease = lambda op, **_kwargs: {"ok": False, "reason": "workspace_not_found"}
         message = self.service(provider).set_ttl("default", "14d")["error"]["message"]
         self.assertIn("no checkout is named default; nothing was changed", message)
+        self.assertIn("`sb workspace list --remote fixture`", message)
 
     def test_ttl_default_removes_the_release(self):
         provider = FakeProvider()

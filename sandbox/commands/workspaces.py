@@ -16,7 +16,7 @@ def configure_parser(parser) -> None:
         "release", "ttl", "reap", "publish-sync", "reconcile-sync",
     ))
     parser.add_argument("name", nargs="?", default=None,
-                        help="checkout name for release and ttl, as reap --dry-run lists it")
+                        help="on-disk checkout name for release and ttl, as workspace list shows it")
     parser.add_argument("--project-dir", default=".")
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--local", action="store_true")

@@ -10,6 +10,7 @@ import time
 
 from sandbox.jobs.registry import read_delivery_job_evidence
 from sandbox.jobs.process import capture_process_identity
+from sandbox.services.git_path import git_probe_path
 from sandbox.services.source_fingerprint import source_has_changes
 
 _CONTEXT_KEYS = {name: 'SANDBOX_DURABLE_' + name.upper() for name in (
@@ -121,7 +122,7 @@ def validate_durable_context(project_dir: str | Path, *, database_path=None,
             or observed.start_identity != process['child_start_identity']):
         raise AdmissionError('recovery_context_invalid')
     # Disable optional Git locks and ignore inherited Git override variables.
-    environment = {'PATH': os.defpath, 'GIT_OPTIONAL_LOCKS': '0', 'LC_ALL': 'C'}
+    environment = {'PATH': git_probe_path(), 'GIT_OPTIONAL_LOCKS': '0', 'LC_ALL': 'C'}
     try:
         commit = subprocess.run(['git', '-C', str(root), 'rev-parse', '--verify', 'HEAD^{commit}'],
             capture_output=True, text=True, timeout=5, check=True, env=environment).stdout.strip()

@@ -617,9 +617,11 @@ The panel shows **Accounted for**, **Not explained** and **Indexed folders**
 only from a walk that finished within the last 48 hours. Otherwise it shows
 "not measured yet" and says whether the last walk is too old, was cut short or
 never ran, and whether one is running now. Without this, a walk that was cut
-short made "Not explained" look like lost space. The
+short made "Not explained" look like lost space. A complete folder scan can
+still leave other checks partial. The breakdown names checks that were
+skipped, ran out of time, or could not be read. The
 [daily cleanup](#scheduled-safe-cleanup-on-a-remote) keeps the index current.
-A remote needs `sb remote service migrate` once for both.
+A remote needs `sb remote service migrate` to pick up these changes.
 
 
 The CLI treats a plan budget as an end-to-end deadline, including startup and
@@ -705,10 +707,12 @@ checkout. Once the checkout is gone, destroy drops the index record and reports
 ./sb workspace reap --remote R --confirm                       # reclaim all expired
 ```
 
-`<name>` is the checkout's directory name under `deploy-src`, as
-`reap --dry-run` lists it. `release` and `ttl` refuse any other name with
-`workspace_not_found` and write nothing. For a job's workspace label the refusal
-lists the checkouts its jobs ran in; release never picks one itself, because
+`<name>` is the checkout's directory name under `deploy-src`. Look for it
+in the on-disk section of `sb workspace list --remote R` (or use
+`sb workspace list --local` on the host). `reap --dry-run` previews cleanup
+eligibility. `release` and `ttl` refuse an unknown checkout name with
+`workspace_not_found` before writing a lease. For a job's workspace label
+the refusal lists matching checkouts. Select the directory yourself because
 jobs with other labels can share it. `--ttl default`
 removes a release or a ttl, also one whose checkout is gone.
 
@@ -777,11 +781,12 @@ service (`POST /resources`); no SSH is opened.
   balanced; else `invalid_exclusion`) plus the host's own
   `resources.reclaim_exclude`. An excluded workspace's package volume is kept
   too. Skipped items carry `excluded_by_request`.
-- **Storage scan**: every run, also a busy one, ends by starting the folder walk
-  that **Full rescan** uses, unless a complete index is younger than 20 hours.
-  The walk reads only, has its own unit and bound, and never changes the run's
-  outcome. The run record's `storage_index` says `started`, `running`, `fresh`
-  or `unavailable`.
+- **Storage scan**: each run checks the folder index before cleanup begins,
+  even if the reclaim guard is busy. If a complete index is at least 20 hours
+  old or missing, the run starts the same read-only background walk as
+  **Full rescan**. Its own unit and time limit let it continue if cleanup
+  times out. The run record's `storage_index` says `started`, `running`,
+  `fresh` or `unavailable`.
 - **Busy host**: the run checks the reclaim guard and the hosting apply locks
   first. If either is held it records `skipped_busy` and tries again at the
   next period; a run never waits.

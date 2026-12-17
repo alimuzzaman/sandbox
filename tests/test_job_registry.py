@@ -98,6 +98,15 @@ class JobRegistryTests(unittest.TestCase):
         self.assertEqual((outputs(gone), outputs(kept_logs), outputs(running)), (1, 4, 4))
         self.assertEqual(repo.prune_unavailable_output_events(limit=10), 0)
 
+    def test_backfill_without_candidates_does_not_wait_for_the_registry_writer(self):
+        from contextlib import closing
+
+        repo = self.repository()
+        repo.connection.execute("PRAGMA busy_timeout=0")
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertEqual(repo.prune_unavailable_output_events(), 0)
+
     def test_accept_is_durable_and_idempotent(self):
         repo = self.repository()
         first, replay = repo.accept(submission())

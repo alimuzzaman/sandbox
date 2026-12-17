@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { runInNewContext } from "node:vm";
 import { esc } from "../src/dom.ts";
-import { folderScan } from "../src/ui/hostlabels.ts";
+import { folderScan, storageEvidenceNotes } from "../src/ui/hostlabels.ts";
 
 const source = readFileSync(new URL("../src/pages/remote.ts", import.meta.url), "utf8")
   .replace(/^import[\s\S]*?;$/gm, "")
@@ -31,6 +31,7 @@ const renderRemoteView = (name: string, data: unknown, remotes: Array<{ name: st
       CPU_TITLE: "CPU title",
       snapshotLabel: () => "Live snapshot",
       folderScan,
+      storageEvidenceNotes,
     },
   ) as { remoteView: (n: string, d?: unknown, s?: string) => string };
   return remoteView(name, data);
@@ -96,4 +97,22 @@ test("the storage breakdown hides sums from an old or unfinished folder scan", (
   const fresh = view({ source: "cache", complete: true, stale: true, age_seconds: 12 * 3600 });
   assert.match(fresh, /125\.0 GiB/);
   assert.match(fresh, /last scanned 12 hours ago/);
+});
+
+test("the storage breakdown shows missing evidence beside a complete folder scan", () => {
+  const view = renderRemoteView("xspeed-dev", {
+    ...minimalInventory,
+    storage: {
+      ...minimalInventory.storage, status: "partial", attribution_status: "partial",
+      directory_index: { source: "cache", complete: true, age_seconds: 300 },
+      reconciliation: { accounted_bytes: 1024 },
+      category_outcomes: [{ category: "docker_images", status: "not_measured",
+        reason: "fast_mode_engine_inventory_skipped" }],
+      attribution_gaps: [{ category: "deleted_open", status: "unavailable", reason: "fast_mode_skipped" }],
+    },
+  });
+  assert.match(view, /Folders last scanned 5 minutes ago/);
+  assert.match(view, /Incomplete storage checks/);
+  assert.match(view, /The quick snapshot skips Docker inventory/);
+  assert.match(view, /Deleted files still open: skipped in the quick snapshot/);
 });

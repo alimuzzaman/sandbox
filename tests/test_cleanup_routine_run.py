@@ -395,13 +395,18 @@ class StorageIndexAfterRuns(RunCase):
             run = self.run_once()["run"]
         self.assertEqual((run["outcome"], run["storage_index"]), ("skipped_busy", "started"))
 
-    def test_the_finished_run_is_saved_before_the_scan_is_started(self):
-        saved = []
-        with self.own_runtime(), patch.object(
-                index_refresh, "start", side_effect=lambda: saved.append(self.store.runs()[0]) or "started"):
-            run = self.run_once()["run"]
-        self.assertEqual((saved[0]["outcome"], saved[0]["ended_at"]), (run["outcome"], run["ended_at"]))
-        self.assertIsNotNone(saved[0]["ended_at"])
+    def test_the_scan_launch_is_saved_before_cleanup_can_be_killed(self):
+        def interrupted(*args, **kwargs):
+            record = self.store.runs()[0]
+            self.assertEqual(record["outcome"], "running")
+            self.assertEqual(record["storage_index"], "started")
+            raise SystemExit(124)
+
+        with self.own_runtime(), patch.object(index_refresh, "start", return_value="started"), \
+                patch.object(routine_run, "_hosted_pass", side_effect=interrupted):
+            with self.assertRaises(SystemExit) as exited:
+                self.run_once()
+        self.assertEqual(exited.exception.code, 124)
 
     def test_another_home_or_a_failed_start_never_changes_the_run(self):
         with patch.object(index_refresh, "start", side_effect=AssertionError("foreign runtime")):

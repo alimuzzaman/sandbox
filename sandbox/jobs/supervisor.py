@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import selectors
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -172,7 +173,10 @@ def run_descriptor(path: str | Path) -> int:
     job_id = descriptor["job_id"]
     # A supervisor outlives installs and other short registry writers: wait
     # out a held write lock rather than fail the job with "database is locked".
-    repository = JobRepository(descriptor["registry_path"], busy_timeout_ms=SUPERVISOR_BUSY_TIMEOUT_MS)
+    # Admission already initialized this registry. Opening it must not take
+    # the global writer lock for schema initialization again.
+    repository = JobRepository.open_existing(
+        descriptor["registry_path"], read_only=False, busy_timeout_ms=SUPERVISOR_BUSY_TIMEOUT_MS)
     storage = JobStorage(descriptor["runtime_dir"], free_disk_reserve=descriptor.get("free_disk_reserve", 0))
     command = None
     selector = None
@@ -180,6 +184,7 @@ def run_descriptor(path: str | Path) -> int:
     observed_descendants: set[int] = set()
     exec_receipt = None
     exec_job = False
+    exec_registry_id = None
     try:
         current = repository.get(job_id)
         if current["lifecycle"] in {
@@ -227,7 +232,8 @@ def run_descriptor(path: str | Path) -> int:
             # The child labels its one-off container with this job and registry ID.
             exec_job = True
             try:
-                child_context["exec_registry_id"] = exec_reaper.registry_id(repository)
+                exec_registry_id = exec_reaper.registry_id(repository)
+                child_context["exec_registry_id"] = exec_registry_id
             except Exception:  # noqa: BLE001 - without it the child refuses to launch
                 pass
             child_context["exec_registry"] = str(repository.path)
@@ -463,7 +469,8 @@ def run_descriptor(path: str | Path) -> int:
                 completeness=("storage_pressure" if pressure else "write_failed")
                     if output_error else "partial",
                 detail={"error": type(exc).__name__, "detail": str(exc)},
-                observed_descendants=observed_descendants, exec_job=exec_job)
+                observed_descendants=observed_descendants, exec_job=exec_job,
+                exec_registry_id=exec_registry_id)
         except Exception:
             pass
         return 1
@@ -936,7 +943,8 @@ def _stop_failed_child(command: subprocess.Popen, grace_seconds: int) -> bool:
 
 
 def _finalize_failure(command, descriptor, repository, *, reason, completeness, detail,
-                      observed_descendants: set[int] | None = None, exec_job: bool = False) -> bool:
+                      observed_descendants: set[int] | None = None, exec_job: bool = False,
+                      exec_registry_id: str | None = None) -> bool:
     stopped = command is None
     stop_error = None
     if command is not None:
@@ -961,8 +969,15 @@ def _finalize_failure(command, descriptor, repository, *, reason, completeness, 
                 termination_reason=reason, output_completeness=completeness,
                 result_json=json.dumps(detail))
         return False
-    repository.transition(job_id, Lifecycle.FAILED, termination_reason=reason,
-        output_completeness=completeness, result_json=json.dumps(detail))
+    try:
+        repository.transition(job_id, Lifecycle.FAILED, termination_reason=reason,
+            output_completeness=completeness, result_json=json.dumps(detail))
+    except sqlite3.OperationalError as error:
+        code = getattr(error, "sqlite_errorcode", 0) & 0xff
+        if (command is not None and exec_registry_id is not None
+                and code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}):
+            exec_reaper.sweep_stopped_exec(job_id, exec_registry_id)
+        raise
     return True
 
 

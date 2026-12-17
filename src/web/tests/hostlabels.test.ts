@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { folderScan,
   applyLabel, timeLeft, lifetimeLabel, reapLabel, expiryTone, showBulkActions, hostedCountText,
   humanReason, compareLifetimes, CPU_LABEL, CPU_TITLE, type LifetimeLike,
-  cleanupDueCount, snapshotLabel, navOrder,
+  cleanupDueCount, snapshotLabel, navOrder, storageEvidenceNotes,
 } from "../src/ui/hostlabels.ts";
 
 const NOW = 1_800_000_000;
@@ -148,4 +148,22 @@ test("a running folder scan says when it started", () => {
   assert.match(folderScan(null, { running: true, started_at: "2026-12-13T11:55:00Z" }, now).note,
     /A new scan is running, started 5 minutes ago\.$/);
   assert.match(folderScan(null, { running: true, started_at: null }, now).note, /A new scan is running\.$/);
+});
+
+test("a complete folder scan still names incomplete storage checks", () => {
+  const notes = storageEvidenceNotes({
+    status: "partial", attribution_status: "partial", directory_index: { complete: true },
+    category_outcomes: [
+      { category: "docker_images", status: "not_measured", reason: "fast_mode_engine_inventory_skipped" },
+      { category: "docker_volumes", status: "not_measured", reason: "fast_mode_engine_inventory_skipped" },
+      { category: "reclaim_inventory", status: "partial", reason: "container_inventory_unavailable" },
+      { category: "job_registry", status: "complete" },
+    ],
+    attribution_gaps: [{ category: "deleted_open", status: "unavailable", reason: "fast_mode_skipped" }],
+  });
+  assert.deepEqual(notes, [
+    "The quick snapshot skips Docker inventory.",
+    "reclaim inventory: partial, container inventory unavailable.",
+    "Deleted files still open: skipped in the quick snapshot.",
+  ]);
 });

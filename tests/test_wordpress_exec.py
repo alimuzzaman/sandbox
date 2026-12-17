@@ -2026,12 +2026,42 @@ class ExecReaperTests(unittest.TestCase):
         popen.assert_not_called()
 
     def test_the_detached_startup_sweep_removes_ended_jobs_containers(self):
+        from contextlib import closing
+        import sqlite3
         from sandbox.jobs import exec_reaper
         ended = self._labelled(self.ended)
         running = self._labelled(self.running)
-        self.assertEqual(exec_reaper.main([str(self.repository.path)]), 0)
+        with closing(sqlite3.connect(self.repository.path, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertEqual(exec_reaper.main([str(self.repository.path)]), 0)
         self.assertEqual(self._left(), {running})
         self.assertNotIn(ended, self._left())
+
+    def test_failure_record_blocked_by_sqlite_removes_only_the_stopped_jobs_container(self):
+        from contextlib import closing
+        import sqlite3
+        from sandbox.jobs import supervisor
+
+        own = self._labelled(self.running)
+        foreign = self._labelled(self.running, registry="f" * 32)
+        neighbor = self._labelled(self.ended)
+        command = mock.Mock()
+        self.repository.connection.execute("PRAGMA busy_timeout=0")
+        with closing(sqlite3.connect(self.repository.path, isolation_level=None)) as writer, \
+                mock.patch.object(supervisor, "_stop_failed_child", side_effect=[False, True]):
+            writer.execute("BEGIN IMMEDIATE")
+            for stopped in (False, True):
+                with self.subTest(stopped=stopped), self.assertRaises(sqlite3.OperationalError) as locked:
+                    supervisor._finalize_failure(
+                        command, {"job_id": self.running}, self.repository,
+                        reason="supervisor_error", completeness="partial", detail={},
+                        exec_job=True, exec_registry_id=self.registry)
+                self.assertEqual(locked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                self.assertEqual(own not in self._left(), stopped)
+
+        self.assertEqual(self.repository.get(self.running)["lifecycle"], "running")
+        self.assertNotIn(own, self._left())
+        self.assertEqual(self._left(), {foreign, neighbor})
 
     def test_global_reconcile_reports_what_the_sweep_removed(self):
         from sandbox.jobs import exec_reaper

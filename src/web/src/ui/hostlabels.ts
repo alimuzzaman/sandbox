@@ -1,6 +1,8 @@
 // Plain-language labels for hosted targets and their spec 077 lifetimes
-// (spec 076 follow-up). No imports and no DOM, so `node --test` covers it.
+// (spec 076 follow-up). No runtime imports or DOM, so `node --test` covers it.
 // Every label here is read-only text: nothing in the panel acts on a hosted target.
+
+import type { RemoteStorage } from "../types";
 
 export type Tone = "good" | "warn" | "bad" | "quiet";
 
@@ -95,6 +97,41 @@ export function snapshotLabel(status: string | null | undefined, mode: string | 
   if (status === "complete") return scan;
   if (status === "partial") return `${scan} · some values unknown`;
   return "Snapshot unavailable";
+}
+
+const storageEvidenceLabels: Record<string, string> = {
+  attributed_drift: "Size changes during the scan",
+  capacity_drift: "Disk usage changes during the scan",
+  container_storage: "Container storage",
+  deleted_open: "Deleted files still open",
+  directory: "Folder sizes",
+  workspace_ownership: "Workspace ownership",
+};
+
+export function storageEvidenceNotes(storage: RemoteStorage | null | undefined): string[] {
+  if (!storage) return [];
+  const notes = new Set<string>();
+  for (const item of [...(storage.category_outcomes || []), ...(storage.attribution_gaps || [])]) {
+    const { category, status, reason } = item;
+    if (!category || status === "complete" || status === "measured" || status === "not_selected") continue;
+    if (reason === "fast_mode_engine_inventory_skipped") {
+      notes.add("The quick snapshot skips Docker inventory.");
+      continue;
+    }
+    const name = Object.prototype.hasOwnProperty.call(storageEvidenceLabels, category)
+      ? storageEvidenceLabels[category] : humanReason(category);
+    if (!name) continue;
+    const explanation = reason === "fast_mode_skipped" ? "skipped in the quick snapshot"
+      : [humanReason(status), humanReason(reason)].filter(Boolean).join(", ");
+    notes.add(`${name}: ${explanation || "unavailable"}.`);
+  }
+  if (storage.attribution_status === "partial" && !storage.attribution_gaps?.length) {
+    notes.add("The server did not report which disk measurements are incomplete.");
+  }
+  if (storage.status === "partial" && !notes.size) {
+    notes.add("The server did not report which storage checks are incomplete.");
+  }
+  return [...notes];
 }
 
 export interface FolderIndexLike { complete?: boolean; age_seconds?: number | null }

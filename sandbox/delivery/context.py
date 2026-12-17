@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,6 +9,7 @@ import subprocess
 from sandbox.config.facade import project_identity
 from sandbox.core._paths import RUNTIME_DIR
 from sandbox.core import _remote
+from sandbox.services.git_path import git_probe_path
 from .models import canonical_digest, validate_target, now, evidence
 from .repository import DeliveryRepository
 from .service import (DeliveryService, normalize_recovery_projection, normalize_activation_projection,
@@ -31,7 +31,7 @@ def source_commit(project_dir):
     import re
     result = subprocess.run(
         ['git', '-C', str(project_dir), 'rev-parse', '--verify', 'HEAD^{commit}'],
-        env={'PATH': os.defpath, 'LC_ALL': 'C', 'GIT_OPTIONAL_LOCKS': '0'},
+        env={'PATH': git_probe_path(), 'LC_ALL': 'C', 'GIT_OPTIONAL_LOCKS': '0'},
         capture_output=True, text=True, timeout=5, check=True)
     commit = result.stdout.strip()
     if re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit) is None:

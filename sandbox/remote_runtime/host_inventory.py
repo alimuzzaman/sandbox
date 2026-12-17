@@ -365,6 +365,7 @@ def _hosted_inventory_snapshot(*, deep: bool = False) -> dict:
                 "capacity": storage_probe.get("capacity"),
                 "capacity_scope_id": storage_probe.get("capacity_scope_id"),
                 "attribution_status": str(deep_block.get("status") or "unknown"),
+                "attribution_gaps": _attribution_gaps(deep_block.get("coverage")),
                 "reconciliation": _reconciliation_summary(deep_block.get("reconciliation")),
                 "directory_index": _directory_index_summary(deep_block.get("directory_index")),
                 "index_refresh": index_refresh.running(),
@@ -442,6 +443,16 @@ def _directory_index_summary(raw) -> dict | None:
         return None
     keys = ("source", "complete", "stale", "age_seconds", "mode")
     return {key: raw.get(key) for key in keys if key in raw}
+
+
+def _attribution_gaps(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    return [
+        {key: item.get(key) for key in ("category", "status", "reason")}
+        for item in raw if isinstance(item, dict)
+        and item.get("status") not in ("complete", "not_selected")
+    ][:50]
 
 
 def _top_findings(raw) -> list[dict]:

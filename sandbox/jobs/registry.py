@@ -425,7 +425,8 @@ def read_checkout_admissions(database, checkout, *, request_id=None, project_ide
 
 class JobRepository:
     @classmethod
-    def open_existing(cls, path: str | Path, *, read_only: bool = True):
+    def open_existing(cls, path: str | Path, *, read_only: bool = True,
+                      busy_timeout_ms: int = 5_000):
         """Open the current schema without creation, migration or reconciliation."""
         selected = Path(path).expanduser().absolute()
         info = selected.lstat()
@@ -437,7 +438,8 @@ class JobRepository:
         result.path = selected
         mode = "ro" if read_only else "rw"
         result.connection = sqlite3.connect(selected.as_uri() + "?mode=" + mode,
-            uri=True, timeout=5, isolation_level=None, check_same_thread=False)
+            uri=True, timeout=busy_timeout_ms / 1000, isolation_level=None,
+            check_same_thread=False)
         result.connection.row_factory = sqlite3.Row
         result._lock = threading.RLock()
         result._checkpoint_on_close = False
@@ -538,11 +540,10 @@ class JobRepository:
             self.connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             try:
                 yield self.connection
+                self.connection.commit()
             except BaseException:
                 self.connection.rollback()
                 raise
-            else:
-                self.connection.commit()
 
     def _migrate(self) -> None:
         schema = """
@@ -1505,18 +1506,27 @@ class JobRepository:
             Lifecycle.SUCCEEDED, Lifecycle.FAILED, Lifecycle.TIMED_OUT,
             Lifecycle.CANCELLED, Lifecycle.INTERRUPTED))
         marks = ",".join("?" * len(terminal))
-        with self.transaction(immediate=True) as connection:
+        # On a large registry, finding ten qualifying jobs can scan nearly
+        # all output rows. Let running supervisors write during that scan.
+        with self.transaction() as connection:
             jobs = [row[0] for row in connection.execute(
                 f"SELECT o.job_id FROM output_streams o JOIN jobs j ON j.job_id=o.job_id "
                 f"WHERE j.lifecycle IN ({marks}) GROUP BY o.job_id HAVING MAX(o.available)=0 "
                 "AND EXISTS (SELECT 1 FROM job_events e WHERE e.job_id=o.job_id AND e.kind='output' "
                 "AND e.sequence < (SELECT MAX(sequence) FROM job_events WHERE job_id=o.job_id)) "
                 "LIMIT ?", (*terminal, int(limit)))]
-            for job_id in jobs:
-                connection.execute(
+        pruned = 0
+        for job_id in jobs:
+            # Recheck the candidate under a short writer transaction.
+            with self.transaction(immediate=True) as connection:
+                removed = connection.execute(
                     "DELETE FROM job_events WHERE job_id=? AND kind='output' AND sequence < "
-                    "(SELECT MAX(sequence) FROM job_events WHERE job_id=?)", (job_id, job_id))
-        return len(jobs)
+                    "(SELECT MAX(sequence) FROM job_events WHERE job_id=?) "
+                    f"AND EXISTS (SELECT 1 FROM jobs WHERE job_id=? AND lifecycle IN ({marks})) "
+                    "AND (SELECT MAX(available) FROM output_streams WHERE job_id=?)=0",
+                    (job_id, job_id, job_id, *terminal, job_id))
+                pruned += bool(removed.rowcount)
+        return pruned
 
     def set_cleanup_state(self, job_id: str, state: str) -> None:
         if not isinstance(state, str) or not state or any(ord(char) < 32 for char in state):

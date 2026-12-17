@@ -99,13 +99,18 @@ def _to_cleanup_candidate(item: policy.ReclaimCandidate) -> CleanupCandidate:
     )
 
 
-def _unknown_workspace_message(name: str | None, response: Mapping) -> str:
+def _unknown_workspace_message(name: str | None, response: Mapping, target: StorageTarget) -> str:
     """Say that no checkout has this name and, for a job label, which to use."""
     message = f"no checkout is named {name}; nothing was changed"
     checkouts = [item for item in response.get("checkouts") or ()
                  if policy.valid_lease_name(item)]
     if not checkouts:
-        return message + ". Use the checkout name that workspace reap --dry-run lists"
+        from sandbox.remote_runtime.refusal import remote_name_or_none
+
+        selector = (f"--remote {remote_name_or_none(target.name) or 'REMOTE'}"
+                    if target.kind == "remote" else "--local")
+        return (f"{message}. Look for the checkout name under on-disk in "
+                f"`sb workspace list {selector}`")
     count = response.get("checkout_count")
     more = count - len(checkouts) if isinstance(count, int) and count > len(checkouts) else 0
     return (f"{message}. {name} is a job's workspace label; its jobs ran in: "
@@ -1171,7 +1176,7 @@ class ReclaimService:
             reason = (response or {}).get("reason") if isinstance(response, Mapping) else None
             if reason == "workspace_not_found":
                 return result(False, action, status="refused", error=ResourceError(
-                    _unknown_workspace_message(name, response), reason))
+                    _unknown_workspace_message(name, response, self.provider.target()), reason))
             if reason == "lease_not_found":
                 return result(False, action, status="refused", error=ResourceError(
                     f"{name} has no release or ttl to remove", reason))

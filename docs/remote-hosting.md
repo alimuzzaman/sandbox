@@ -3573,6 +3573,13 @@ running supervisor's registry write with `database is locked` (xspeed-dev,
 2026-11-17); supervisors now wait up to 60 s on a busy registry
 (`SUPERVISOR_BUSY_TIMEOUT_MS` in `sandbox/jobs/supervisor.py`).
 
+Supervisors and detached exec-container sweeps open the existing registry
+without a migration write. The retention pass searches for old output to prune
+before it takes the writer lock. If contention prevents a supervisor from
+recording a failed WordPress exec after it has proved its child stopped, it
+can still remove that job's labelled containers. Reconciliation handles the
+job record and its leases when the registry is available again.
+
 A queued job runs from the release that admitted it, even when another
 release's supervisor starts it on freeing a slot: the admitting release is
 recorded beside its descriptor (`release.json`). Only a complete release

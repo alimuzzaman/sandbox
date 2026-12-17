@@ -7,6 +7,18 @@ import unittest
 from unittest.mock import Mock, patch
 
 from sandbox.delivery import admission
+from sandbox.delivery import context
+from sandbox.services import git_path
+
+
+class GitSourceProbeTests(unittest.TestCase):
+    def test_deploy_picks_homebrew_git_on_macos_with_a_closed_environment(self):
+        with patch.object(git_path.sys, "platform", "darwin"), \
+                patch.object(context.subprocess, "run", return_value=SimpleNamespace(stdout="a" * 40)) as run:
+            self.assertEqual(context.source_commit(Path("/tmp/project")), "a" * 40)
+        environment = run.call_args.kwargs["env"]
+        self.assertEqual(environment["PATH"].split(":")[:2], ["/opt/homebrew/bin", "/usr/local/bin"])
+        self.assertEqual(set(environment), {"PATH", "LC_ALL", "GIT_OPTIONAL_LOCKS"})
 
 
 class DurableAdmissionTests(unittest.TestCase):
@@ -18,7 +30,7 @@ class DurableAdmissionTests(unittest.TestCase):
             source_identity=root_digest, source_commit='a' * 40, source_dirty_digest=None)
         environment = {'SANDBOX_DURABLE_' + key.upper(): value
                        for key, value in self.fields.items() if value is not None}
-        self.fake_os = SimpleNamespace(environ=environment, defpath='/usr/bin:/bin',
+        self.fake_os = SimpleNamespace(environ=environment,
             getpgid=lambda _pid: 101, getpgrp=lambda: 101)
         job = {key: self.fields[key] for key in (
             'job_id', 'request_id', 'project_identity', 'source_identity', 'source_commit', 'source_dirty_digest')}
@@ -54,7 +66,7 @@ class DurableAdmissionTests(unittest.TestCase):
         self.assertEqual(self.git.call_count, 2)
         for call in self.git.call_args_list:
             self.assertEqual(call.kwargs['env'],
-                {'PATH': '/usr/bin:/bin', 'GIT_OPTIONAL_LOCKS': '0', 'LC_ALL': 'C'})
+                {'PATH': git_path.git_probe_path(), 'GIT_OPTIONAL_LOCKS': '0', 'LC_ALL': 'C'})
 
     def test_missing_context_never_reads_owner_or_source(self):
         self.fake_os.environ.pop('SANDBOX_DURABLE_JOB_ID')

@@ -61,9 +61,16 @@ export interface StorageRoutineSummary {
     skipped?: number | null;
   } | null;
 }
+export interface StorageEvidence {
+  category?: string;
+  status?: string;
+  reason?: string | null;
+}
+
 export interface RemoteStorage {
   status: string;
   attribution_status: string;
+  attribution_gaps?: StorageEvidence[];
   capacity?: { total_bytes?: number; used_bytes?: number; available_bytes?: number } | null;
   reconciliation?: {
     used_bytes?: number;
@@ -93,7 +100,7 @@ export interface RemoteStorage {
     capacity_pressure?: { level?: string; free_ratio?: number | null; guidance?: string } | null;
   } | null;
   routine?: StorageRoutineSummary | null;
-  category_outcomes?: Array<Record<string, unknown>>;
+  category_outcomes?: StorageEvidence[];
   observed_age_seconds?: number | null;
 }
 export type CleanupTier = "safe" | "tmp" | "all";

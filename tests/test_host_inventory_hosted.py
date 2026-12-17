@@ -294,7 +294,15 @@ class SnapshotTest(unittest.TestCase):
     def test_storage_attribution_reports_the_deep_status(self):
         storage = mock.MagicMock()
         storage.return_value.observe_reclaim.return_value = {
-            "category_outcomes": [], "deep_attribution": {"status": "partial"}}
+            "category_outcomes": [], "deep_attribution": {
+                "status": "partial", "directory_index": {"complete": True},
+                "coverage": [
+                    {"category": "directory", "status": "complete", "reason": None},
+                    {"category": "directory", "status": "not_selected"},
+                    {"category": "deleted_open", "status": "unavailable",
+                     "reason": "fast_mode_skipped", "boundary_id": "/private"},
+                ],
+            }}
         diagnostics = mock.Mock(return_value={"containers": {"status": "complete", "rows": []}, "process_view": {}})
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch("sandbox.core._paths.RUNTIME_DIR", Path(tmp)), \
@@ -304,6 +312,10 @@ class SnapshotTest(unittest.TestCase):
                 mock.patch.object(host_inventory, "_diagnostic_process_snapshot", diagnostics):
             snapshot = host_inventory._hosted_inventory_snapshot(deep=True)
         self.assertEqual(snapshot["storage"]["attribution_status"], "partial")
+        self.assertTrue(snapshot["storage"]["directory_index"]["complete"])
+        self.assertEqual(snapshot["storage"]["attribution_gaps"], [{
+            "category": "deleted_open", "status": "unavailable", "reason": "fast_mode_skipped",
+        }])
 
     def test_no_hosted_targets_keeps_the_old_shape(self):
         with tempfile.TemporaryDirectory() as tmp:

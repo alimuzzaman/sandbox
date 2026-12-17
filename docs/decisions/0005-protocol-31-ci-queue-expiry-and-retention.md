@@ -2,7 +2,7 @@
 id: 0005
 title: Protocol 31 expires stale queued CI work and keeps CI job logs three days
 status: accepted
-updated: 2026-12-07
+updated: 2026-12-17
 paths:
   - sandbox/remote_runtime/protocol.py
   - sandbox/remote_runtime/control_shapes.json
@@ -93,3 +93,5 @@ non-CI jobs.
 - 2026-12-07: Accepted. A status read now settles a parent only under the
   membership guard, and expired matrices get their own oldest-first page;
   shared 31 bump with 0006 recorded.
+- 2026-12-17: Search for old output to prune in a read transaction. Recheck
+  each candidate before deleting its output events under the writer lock.

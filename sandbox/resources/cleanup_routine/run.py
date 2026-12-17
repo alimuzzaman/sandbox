@@ -139,8 +139,8 @@ def run_routine(
     With ``resources.cleanup_policy.mode: keep_set`` in the host config the
     general passes follow spec 090 (:func:`_keepset_pass`); otherwise the run
     is the spec 057 safe-tier pass, unchanged. Either way, a run that was not
-    skipped as busy ends with :func:`_job_retention_pass`. Every run starts a
-    new storage scan when the last complete one is old.
+    skipped as busy ends with :func:`_job_retention_pass`. Start any due
+    storage scan before cleanup can spend the run's time budget.
     """
     runtime = Path(runtime or host_runtime())
     store = store or RoutineStore(runtime / "resources" / "cleanup-routine")
@@ -176,10 +176,12 @@ def run_routine(
                 monotonic=monotonic, clock=clock, job_service_factory=job_service_factory)
         record.update({"outcome": outcome, "reason": reason,
                        "ended_at": utc_iso(clock())})
-        store.write_run(record)  # the run is over; a slow user manager cannot undo it
-        record["storage_index"] = _storage_index_pass(runtime)
         store.write_run(record)
         return {"ok": outcome in {"reclaimed", "nothing_to_do"}, "run": record}
+
+    store.write_run(record)
+    record["storage_index"] = _storage_index_pass(runtime)
+    store.write_run(record)
 
     # A busy host costs no inventory: check before planning.  The probe takes
     # the guard again for the removal itself, which closes the race.
@@ -190,7 +192,6 @@ def run_routine(
     if not acquired:
         return close("skipped_busy", "host_reclaim_busy")
 
-    store.write_run(record)
     host_config = _host_config() if host_config is None else host_config
     from ..keepset.policy import parse_policy
 

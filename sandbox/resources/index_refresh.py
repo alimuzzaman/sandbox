@@ -48,7 +48,7 @@ def running() -> dict:
     if shutil.which("systemctl") is None:
         return idle
     code, output = _run(["systemctl", "--user", "show", f"{UNIT}.service",
-                         "--property=ActiveState,ExecMainStartTimestamp"])
+                         "--property=ActiveState,ExecMainStartTimestamp"], timeout=5)
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
     if code != 0 or values.get("ActiveState") not in {"active", "activating"}:
         return idle
@@ -72,7 +72,7 @@ def start() -> str:
         f"--setenv=SANDBOX_HOME={host_runtime().parent}",
         f"--setenv=PATH={os.environ.get('PATH') or os.defpath}",
         "--", sys.executable, "-m", "sandbox.resources.index_refresh",
-    ], timeout=30)
+    ], timeout=10)
     if code == 0:
         return "started"
     # Another caller may have started it between the check and the launch.

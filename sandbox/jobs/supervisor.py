@@ -15,6 +15,7 @@ from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
+from . import digest
 from .models import CI_MAX_AGE_SECONDS, Health, Lifecycle
 from .output import JobOutputStore, OutputError
 from .process import capture_process_identity
@@ -1142,7 +1143,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("descriptor")
     args = parser.parse_args(argv)
-    return run_descriptor(args.descriptor)
+    code = run_descriptor(args.descriptor)
+    # The job has ended and its slot is free; a kill from here on loses only this.
+    digest.run(args.descriptor)
+    return code
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 Stdlib `unittest` only, no docker or act.
 """
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,25 @@ class OutputLimitFlagTests(unittest.TestCase):
                 self.assertRaises(Stop):
             ci.cmd_ci({}, self.run_args(path, run_async=False, output_limit=123))
         self.assertEqual(seen.get("output_limit"), 123)
+
+    def test_the_report_marks_a_cell_whose_output_was_cut(self):
+        for limit, marked in ((len(OUTPUT) - 1, True), (len(OUTPUT), False), (0, False)):
+            result = _run_cell(output_limit=limit)
+            unit = {"label": "a", "status": "failed", "result": result}
+            printed = io.StringIO()
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "ci.yml"
+                path.write_text(self.WORKFLOW)
+                args = self.run_args(path, run_async=False, output_limit=limit)
+                args.json = True
+                with patch("sandbox.commands.ci._act_binary", return_value="act"), \
+                        patch("sandbox.commands.ci.run_across_instances",
+                              return_value={"ok": False, "units": [unit]}), \
+                        patch("sys.stdout", printed), patch("sys.stderr", io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    ci.cmd_ci({}, args)
+            cell = json.loads(printed.getvalue().splitlines()[-1])["cells"][0]
+            self.assertEqual((cell["output"], cell.get("output_cut", False)), (OUTPUT[marked:], marked))
 
     def remote_argv(self, **extra):
         with tempfile.TemporaryDirectory() as temp:

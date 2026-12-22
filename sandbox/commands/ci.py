@@ -707,19 +707,22 @@ def _effective_container_limits(limits) -> tuple[str, ...]:
 DEFAULT_OUTPUT_LIMIT = 6000
 
 
-def _output_tail(stdout, stderr, limit: int) -> str:
+def _output_fields(stdout, stderr, limit: int) -> dict:
     """Join a cell's act stdout and stderr and keep the last ``limit``
-    characters; 0 keeps everything. A ``TimeoutExpired`` carries bytes even
-    under ``text=True``, so bytes are decoded with the locale encoding and
-    universal newlines, as ``text=True`` does; undecodable bytes become U+FFFD
-    because a cut can split a character."""
+    characters; 0 keeps everything. ``output_cut`` marks an output that lost its
+    start, so a job digest that quotes it can say so. A ``TimeoutExpired``
+    carries bytes even under ``text=True``, so bytes are decoded with the locale
+    encoding and universal newlines, as ``text=True`` does; undecodable bytes
+    become U+FFFD because a cut can split a character."""
     import locale
     encoding = locale.getpreferredencoding(False)
     stdout, stderr = ((part.decode(encoding, errors="replace")
                        .replace("\r\n", "\n").replace("\r", "\n")
                        if isinstance(part, bytes) else part) for part in (stdout, stderr))
     out = ((stdout or "") + "\n" + (stderr or "")).strip()
-    return out[-limit:] if limit else out
+    if limit and len(out) > limit:
+        return {"output": out[-limit:], "output_cut": True}
+    return {"output": out}
 
 
 def _run_cell_with_act(entry: dict, spec: dict, root: Path,
@@ -836,7 +839,7 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
     except subprocess.TimeoutExpired as exc:
         return {"status": "failed", "error": f"timed out after {timeout}s",
                 "cmd": " ".join(cmd),
-                "output": _output_tail(exc.stdout, exc.stderr, output_limit), **mark}
+                **_output_fields(exc.stdout, exc.stderr, output_limit), **mark}
     finally:
         if scratch:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -845,7 +848,7 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
         "exit_code": res.returncode,
         "matrix": cell, "url": url,
         "cmd": " ".join(cmd),
-        "output": _output_tail(res.stdout, res.stderr, output_limit),
+        **_output_fields(res.stdout, res.stderr, output_limit),
     }
 
 
@@ -1462,7 +1465,8 @@ def cmd_ci(cfg, args) -> None:
         cells_out.append({"label": u["label"], "matrix": (u.get("spec") or {}).get("cell"),
                           "status": status, "exit_code": r.get("exit_code"),
                           "url": r.get("url"),
-                          "output": r.get("output"), "error": u.get("error") or r.get("error")})
+                          "output": r.get("output"), "error": u.get("error") or r.get("error"),
+                          **({"output_cut": True} if r.get("output_cut") else {})})
 
     report = {"ok": result["ok"], "workflow": str(wf_path), "run_id": run_id,
               "jobs": job_ids, "cells": cells_out,

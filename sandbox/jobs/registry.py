@@ -617,6 +617,11 @@ class JobRepository:
         CREATE INDEX IF NOT EXISTS jobs_project_time ON jobs(project_identity, accepted_at);
         CREATE INDEX IF NOT EXISTS jobs_workspace_lifecycle ON jobs(workspace_label, lifecycle);
         CREATE INDEX IF NOT EXISTS jobs_parent_attempt ON jobs(parent_job_id, attempt);
+        -- Read by every command that opens the job services: the newest jobs, the
+        -- active or queued ones, and whether a kind ever ran.
+        CREATE INDEX IF NOT EXISTS jobs_accepted ON jobs(accepted_at, job_id);
+        CREATE INDEX IF NOT EXISTS jobs_lifecycle ON jobs(lifecycle, accepted_at, job_id);
+        CREATE INDEX IF NOT EXISTS jobs_kind ON jobs(kind);
         CREATE TABLE IF NOT EXISTS process_identities (
             job_id TEXT PRIMARY KEY REFERENCES jobs(job_id) ON DELETE CASCADE,
             host_boot_id TEXT NOT NULL,

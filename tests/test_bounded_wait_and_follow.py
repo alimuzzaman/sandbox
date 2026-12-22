@@ -9,13 +9,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sandbox.application.job_wait import (
-    JOB_START_WAIT_DEFAULT_SECONDS,
+    SHELL_WAIT_SECONDS,
+    WAIT_DEFAULT_SECONDS,
     PENDING_EXIT_CODE,
     WAIT_MAX_SECONDS,
     JobObserver,
     ObservationReadError,
     acceptance_unknown,
     clamp_wait_seconds,
+    with_wait_command,
     wait_exit_code,
     wait_failure_exit_code,
     wait_for_receipt,
@@ -86,10 +88,12 @@ CHILD_ENTRY = [{"job_id": CHILD, "lifecycle": "running", "request_id": "nested-1
 
 class BudgetTests(unittest.TestCase):
     def test_wait_budget_defaults_and_clamps(self):
-        self.assertEqual(clamp_wait_seconds(None), 20)
+        self.assertEqual(clamp_wait_seconds(None), 300)
         self.assertEqual(clamp_wait_seconds(0), 1)
         self.assertEqual(clamp_wait_seconds(10_000), WAIT_MAX_SECONDS)
-        self.assertLess(WAIT_MAX_SECONDS, 600)
+        self.assertEqual(WAIT_MAX_SECONDS, 7200)
+        self.assertLess(WAIT_DEFAULT_SECONDS, 600)
+        self.assertLess(SHELL_WAIT_SECONDS, 600)
 
     def test_budget_expiry_returns_pending_with_exact_resume_command(self):
         clock = FakeClock()
@@ -101,6 +105,54 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(summary["resume_cmd"],
                          f"sb job-status {PARENT} --remote vps --wait --follow-children")
         self.assertLessEqual(clock.now, 5)
+
+
+    def test_a_long_remote_wait_reads_less_often(self):
+        clock, reads = FakeClock(), []
+
+        def read(_job_id):
+            reads.append(clock.now)
+            return {"job_id": PARENT, "lifecycle": "running"}
+        start = clock.now
+        JobObserver(read, remote="vps", interval=2.0, clock=clock, sleep=clock.sleep).observe(
+            PARENT, budget_seconds=7200)
+        gaps = [(at - start, round(later - at, 3)) for at, later in zip(reads, reads[1:])]
+        self.assertTrue(all(gap <= 2 for at, gap in gaps if at < 118))
+        self.assertTrue(all(10 <= gap <= 20 for at, gap in gaps if 125 < at < 7100))
+        self.assertLess(len(reads), 460)
+        self.assertGreaterEqual(clock.now - start, 7200)
+
+    def test_receipts_name_a_foreground_and_a_background_wait(self):
+        receipt = {"ok": True, "job_id": PARENT, "deadline": {"seconds": 1800}}
+        named = with_wait_command(receipt, "vps")
+        self.assertEqual(named["resume_cmd"],
+                         f"sb job-status {PARENT} --remote vps --wait --follow-children")
+        self.assertEqual(named["background_wait_cmd"],
+                         f"sb job-status {PARENT} --remote vps --wait --max-seconds 1800 --follow-children")
+        self.assertNotIn("resume_cmd", receipt)
+        for command in (named["resume_cmd"], named["background_wait_cmd"]):
+            args = ns_parse(command)
+            self.assertEqual((args.job_id, args.remote, args.wait), (PARENT, "vps", True))
+        long_job = with_wait_command({**receipt, "deadline": {"seconds": 90_000}}, None)
+        self.assertIn("--local --wait --max-seconds 7200", long_job["background_wait_cmd"])
+        # A job that ends inside the default wait needs one command only.
+        self.assertNotIn("background_wait_cmd", with_wait_command(
+            {**receipt, "deadline": {"seconds": 60}}, "vps"))
+        self.assertEqual(with_wait_command({"ok": False, "job_id": PARENT}, "vps"),
+                         {"ok": False, "job_id": PARENT})
+        parent = with_wait_command({"ok": True, "parent_job_id": PARENT}, "vps", time_limit=900)
+        self.assertIn(PARENT, parent["background_wait_cmd"])
+
+
+def ns_parse(command):
+    import argparse
+    import shlex
+    from sandbox.commands.jobs_runtime import configure_status_parser
+    parser = argparse.ArgumentParser()
+    configure_status_parser(parser)
+    words = shlex.split(command)
+    assert words[:2] == ["sb", "job-status"]
+    return parser.parse_args(words[2:])
 
 
 class AcceptanceUnknownTests(unittest.TestCase):
@@ -188,6 +240,27 @@ class ChildFollowTests(unittest.TestCase):
                 summary = observer(reads, clock).observe(PARENT, budget_seconds=5, follow_children=True)
                 self.assertFalse(summary["ok"])
                 self.assertEqual(summary["error_code"], "child_lineage_invalid")
+
+    def test_a_follow_attempts_apply_may_have_its_own_commit(self):
+        from sandbox.application.server_cli import nested_request_id
+        attempt = "follow-shop-" + "ab" * 8
+        request = nested_request_id(PARENT, attempt + "-apply")
+        entry = [{"job_id": CHILD, "lifecycle": "running", "request_id": request}]
+
+        def outcome(parent_request, child, relation=entry):
+            clock = FakeClock()
+            return observer({PARENT: [parent_state(children=relation, request_id=parent_request)],
+                             CHILD: [child]}, clock).observe(
+                PARENT, budget_seconds=5, follow_children=True)
+        prepared = child_state(request_id=request, source_commit="d" * 40)
+        self.assertTrue(outcome(attempt, prepared)["ok"])
+        failed = child_state("failed", request_id=request, source_commit="d" * 40)
+        self.assertEqual(outcome(attempt, failed)["status"], "child_failed")
+        # Any other nested job of the same parent, and any other parent, keep the check.
+        other = [{"job_id": CHILD, "lifecycle": "running", "request_id": "nested-1"}]
+        self.assertEqual(outcome(attempt, child_state(source_commit="d" * 40), other)["error_code"],
+                         "child_lineage_invalid")
+        self.assertEqual(outcome("req-parent", prepared)["error_code"], "child_lineage_invalid")
 
     def test_malformed_child_relation_is_rejected(self):
         clock = FakeClock()
@@ -481,9 +554,8 @@ class WaitExitCodeTests(unittest.TestCase):
         for value in (None, 45, 9999):
             wait_for_receipt({"job_id": PARENT}, Recorder(), budget_seconds=value,
                              request_id="req-1", announce=False)
-        self.assertEqual(seen, [JOB_START_WAIT_DEFAULT_SECONDS, 45, WAIT_MAX_SECONDS])
-        self.assertEqual(JOB_START_WAIT_DEFAULT_SECONDS, 300)
-        self.assertEqual(clamp_wait_seconds(None), 20)
+        self.assertEqual(seen, [WAIT_DEFAULT_SECONDS, 45, WAIT_MAX_SECONDS])
+        self.assertEqual(clamp_wait_seconds(None), 300)
 
     def test_job_status_wait_exits_75_while_pending_and_1_on_failure(self):
         from sandbox.commands import jobs_runtime

@@ -26,18 +26,26 @@ parent, and reports ``ok: true`` only when every child succeeded.
 
 from __future__ import annotations
 
+import base64
 import json
+import re
 import shlex
 import sys
 import time
 import uuid
 from typing import Any, Callable
 
-WAIT_DEFAULT_SECONDS = 20
-# job-start --wait without --wait-timeout: long enough for most deploys, still
-# under a 10-minute agent shell limit.
-JOB_START_WAIT_DEFAULT_SECONDS = 300
-WAIT_MAX_SECONDS = 480
+# Long enough for most jobs and still under a 10-minute agent shell limit. A
+# shorter default made agents poll in a loop.
+WAIT_DEFAULT_SECONDS = 300
+# The longest wait inside one ordinary agent shell call (`host ... --wait`).
+SHELL_WAIT_SECONDS = 480
+# An explicit wait may be this long, for a caller that runs it in the background.
+WAIT_MAX_SECONDS = 7200
+# A remote read is an SSH call and a Python start on the server, so a long wait
+# reads less often: every 10 s after two minutes, every 20 s after four.
+STEADY_READ_SECONDS = 120
+MAX_READ_INTERVAL = 20.0
 # EX_TEMPFAIL: the job was accepted and is not finished (or not observable
 # yet). Resume with resume_cmd; a new submission would start a second job.
 PENDING_EXIT_CODE = 75
@@ -72,9 +80,47 @@ def new_request_id() -> str:
     return "req-" + uuid.uuid4().hex
 
 
-def resume_command(job_id: str, remote: str | None) -> str:
+def resume_command(job_id: str, remote: str | None, seconds: int | None = None) -> str:
+    """The one command that waits for an accepted job, by default for 300 s."""
     target = ["--remote", remote] if remote else ["--local"]
-    return shlex.join(["sb", "job-status", job_id, *target, "--wait", "--follow-children"])
+    budget = ["--max-seconds", str(seconds)] if seconds else []
+    return shlex.join(["sb", "job-status", job_id, *target, "--wait", *budget, "--follow-children"])
+
+
+def _time_limit(receipt: dict) -> int | None:
+    deadline = receipt.get("deadline")
+    seconds = deadline.get("seconds") if isinstance(deadline, dict) else None
+    return seconds if type(seconds) is int and seconds > 0 else None
+
+
+def with_wait_command(receipt: dict, remote: str | None, *, time_limit: int | None = None) -> dict:
+    """A copy of an accepted receipt that names both ways to wait for the job.
+
+    ``resume_cmd`` fits one shell call. ``background_wait_cmd`` lasts as long
+    as the job may run, for a caller that can leave a command in the
+    background. For the CLI the person runs, never for a receipt a server
+    returns to its controller: only the controller knows the remote's name.
+    """
+    job_id = receipt.get("job_id") or receipt.get("parent_job_id")
+    if (receipt.get("ok") is False or receipt.get("resume_cmd")
+            or not isinstance(job_id, str) or not job_id):
+        return receipt
+    commands = {"resume_cmd": resume_command(job_id, remote)}
+    limit = time_limit or _time_limit(receipt)
+    if limit and limit > WAIT_DEFAULT_SECONDS:
+        commands["background_wait_cmd"] = resume_command(
+            job_id, remote, min(limit, WAIT_MAX_SECONDS))
+    return {**receipt, **commands}
+
+
+def print_wait_command(receipt: dict, remote: str | None) -> None:
+    """Name the wait commands on stderr, so stdout keeps the bare job id."""
+    commands = with_wait_command(receipt, remote)
+    if commands.get("resume_cmd"):
+        print(f"accepted, not finished. Wait for it with: {commands['resume_cmd']}", file=sys.stderr)
+    if commands.get("background_wait_cmd"):
+        print(f"or in the background, until it ends: {commands['background_wait_cmd']}",
+              file=sys.stderr)
 
 
 def request_lookup_command(request_id: str | None, remote: str | None) -> str | None:
@@ -172,6 +218,7 @@ class JobObserver:
         # The parent's last good status read, kept for callers that also
         # report the raw retained snapshot.
         self.last_state: dict | None = None
+        self.started = clock()
 
     # -- reads -----------------------------------------------------------
     def _read(self, job_id: str) -> dict | None:
@@ -188,6 +235,12 @@ class JobObserver:
             return page_text(self.read_tail(job_id))
         except Exception:  # noqa: BLE001 - the tail is a courtesy, never the outcome
             return None
+
+    def _read_interval(self) -> float:
+        elapsed = self.clock() - self.started
+        if not self.remote or elapsed < STEADY_READ_SECONDS:
+            return self.interval
+        return max(self.interval, min(MAX_READ_INTERVAL, elapsed / 12))
 
     def _until_terminal(self, job_id: str, deadline: float,
                         first: dict | None = None) -> tuple[str, dict | None]:
@@ -214,14 +267,15 @@ class JobObserver:
             if remaining <= 0:
                 return ("unavailable" if state is None else "pending"), last_good
             # Back off on read failures, inside the same budget.
-            delay = self.interval * (2 ** (failures - 1)) if failures else self.interval
+            delay = self._read_interval() * (2 ** (failures - 1) if failures else 1)
             self.sleep(min(delay, remaining))
 
     # -- outcome -----------------------------------------------------------
     def observe(self, job_id: str, *, budget_seconds: int, request_id: str | None = None,
                 follow_children: bool = False, first: dict | None = None) -> dict:
         budget = clamp_wait_seconds(budget_seconds)
-        deadline = self.clock() + budget
+        self.started = self.clock()
+        deadline = self.started + budget
         resume = resume_command(job_id, self.remote)
         phase, state = self._until_terminal(job_id, deadline, first)
         self.last_state = state
@@ -323,9 +377,29 @@ def child_lineage_problem(parent: dict, entry: dict, child: dict) -> str | None:
         if field in parent and field in child and parent[field] != child[field]:
             return f"child {field} does not match the parent"
     parent_commit, child_commit = parent.get("source_commit"), child.get("source_commit")
-    if parent_commit and child_commit and parent_commit != child_commit:
+    if (parent_commit and child_commit and parent_commit != child_commit
+            and not _is_follow_apply(parent, expected_request)):
         return "child source_commit does not match the parent"
     return None
+
+
+_FOLLOW_ATTEMPT_REQUEST = re.compile(r"follow-[a-z0-9][a-z0-9-]*-[0-9a-f]{16}")
+
+
+def _is_follow_apply(parent: dict, expected_request: object) -> bool:
+    """Whether the retained child is the apply of this parent's follow attempt.
+
+    An attempt applies the commit it prepared in the stack's own clone, so
+    that child never has its parent's source commit. Its request id is a hash
+    of the parent job id and the attempt's request id, so it is recomputed
+    here and compared; it is not guessed from its shape.
+    """
+    parent_id, attempt = parent.get("job_id"), parent.get("request_id")
+    if (not isinstance(parent_id, str) or not isinstance(attempt, str)
+            or _FOLLOW_ATTEMPT_REQUEST.fullmatch(attempt) is None):
+        return False
+    from sandbox.application.server_cli import nested_request_id
+    return expected_request == nested_request_id(parent_id, f"{attempt}-apply")
 
 
 # -- CLI adapters ------------------------------------------------------------
@@ -365,12 +439,80 @@ def wait_for_receipt(accepted: dict, observer: JobObserver, *, budget_seconds: o
         # the wait so an interrupted wait can still be resumed.
         print(f"accepted job_id={accepted['job_id']} request_id={request_id}",
               file=sys.stderr, flush=True)
-    budget = clamp_wait_seconds(budget_seconds, default=JOB_START_WAIT_DEFAULT_SECONDS)
+    budget = clamp_wait_seconds(budget_seconds, default=WAIT_DEFAULT_SECONDS)
     summary = observer.observe(accepted["job_id"], budget_seconds=budget,
                                request_id=request_id, follow_children=True)
     accepted.update(summary)
     accepted["acceptance"] = "accepted"
     return observer.last_state or {}
+
+
+_REMOVED_MARKS = ("[REDACTED]", "[REDACTION_FAILED]")
+
+
+def _data_removed(page: dict) -> bool:
+    text = page_text(page)
+    if text is not None and page.get("encoding") == "base64":
+        try:
+            text = base64.b64decode(text).decode("utf-8", "replace")
+        except ValueError:
+            return False
+    return text is not None and any(mark in text for mark in _REMOVED_MARKS)
+
+
+DATA_REMOVED_WARNING = (
+    "Sandbox removed text that looks like a secret from this output and marked each place "
+    "[REDACTED] or [REDACTION_FAILED]. If the job printed base64 or another encoded file, "
+    "that copy is damaged: do not decode it. To fetch a file whole, add a test plan to the "
+    "project's sandbox.config.json: runtime.testPlans.fetch.steps = "
+    '[{"id": "file", "argv": [COMMAND...], "artifacts": ["PATH"]}]. Run '
+    "`sb test matrix --plan fetch`, then `sb job-artifacts CHILD_ID --json` and "
+    "`sb job-artifact-get CHILD_ID ARTIFACT_ID --output-file FILE` "
+    "(add --remote NAME to each for a remote job).")
+
+
+def marked_page(page: dict) -> dict:
+    """The page a person's own CLI prints, saying when data was removed from it."""
+    if not _data_removed(page):
+        return page
+    return {**page, "data_removed": True, "warning": DATA_REMOVED_WARNING}
+
+
+def next_page_command(page: dict, args: object) -> str | None:
+    """The command for the rest of a page that was cut at its size limit."""
+    cursor = page.get("cursor")
+    if not page.get("has_more") or not isinstance(cursor, str) or not cursor:
+        return None
+    remote = getattr(args, "remote", None)
+    command = ["sb", "job-output", args.job_id, *(["--remote", remote] if remote else ["--local"]),
+               "--stream", args.stream, "--cursor", cursor]
+    for option, value, default in (("--max-bytes", getattr(args, "max_bytes", None), 65536),
+                                   ("--encoding", args.encoding, "utf8"),
+                                   ("--profile", getattr(args, "profile", None), "full")):
+        if value not in (None, default):
+            command += [option, str(value)]
+    return shlex.join(command)
+
+
+def print_page_notes(page: dict, args: object, *, last: bool) -> None:
+    """Say on stderr what a plain page does not show: a cut, or removed data."""
+    if _data_removed(page):
+        print(f"warning: {DATA_REMOVED_WARNING}", file=sys.stderr)
+    command = next_page_command(page, args) if last else None
+    if command:
+        print(f"output cut here; more is retained. Next page: {command}", file=sys.stderr)
+
+
+def refusal_from_error(exc: BaseException, default_code: str) -> dict:
+    """A typed refusal for an error whose text may start with its own code."""
+    code, separator, detail = str(exc).partition(": ")
+    if not separator or re.fullmatch(r"[a-z][a-z0-9_]{2,63}", code) is None:
+        code, detail = default_code, str(exc)
+    return {"ok": False, "status": "refused", "code": code, "error": detail[:500]}
+
+
+def refusal_text(refusal: dict) -> str:
+    return f"{refusal['code']}: {refusal['error']}"
 
 
 def wait_succeeded(summary: dict) -> bool:

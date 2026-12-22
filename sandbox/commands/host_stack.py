@@ -14,6 +14,7 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
@@ -1347,13 +1348,22 @@ def _row_urls(hostnames) -> dict:
     return urls
 
 
-def _row_commands(remote_name: str, row: dict) -> dict:
-    """Copy-pasteable follow-up commands for one row; names only, never secrets."""
+def _row_commands(remote_name: str, row: dict, owner: str | None = None) -> dict:
+    """Copy-pasteable follow-up commands for one row; names only, never secrets.
+
+    ``owner`` is the caller's own label. ``delete_cmd`` names it on the
+    caller's own stacks, because the server that runs the removal has no git
+    name to read. Another person's stack keeps the plain command, which is
+    refused: a copied command must never act under someone else's name.
+    """
     from sandbox.hosting.server_login_url import follow_up_command
     slug = row.get("slug")
     if row.get("kind") == "stack" and isinstance(slug, str) and slug:
         select = ["--name", slug]
         delete = ["sb", "host", "stack", "down", "--remote", remote_name, *select, "--confirm"]
+        recorded = str((row.get("owner") or {}).get("label") or "")
+        if owner and recorded.lower() == owner.lower():
+            delete += ["--owner", recorded]
         login = follow_up_command(remote_name, slug)
     elif row.get("project") and row.get("environment"):
         select = ["--target", f"{row['project']}/{row['environment']}"]
@@ -1367,7 +1377,7 @@ def _row_commands(remote_name: str, row: dict) -> dict:
             "logs_cmd": shlex.join(["sb", "host", "logs", *base, "--lines", "200"])}
 
 
-def _enrich(remote_name: str, row: dict, panel_base: str | None) -> dict:
+def _enrich(remote_name: str, row: dict, panel_base: str | None, owner: str | None = None) -> dict:
     """Add urls, panel links and commands; existing keys keep their values."""
     from sandbox.hosting.panel_view import stack_page_path, target_page_path
     slug = row.get("slug")
@@ -1379,7 +1389,7 @@ def _enrich(remote_name: str, row: dict, panel_base: str | None) -> dict:
         page = None
     extra = {"urls": _row_urls(row.get("hostnames")), "panel_path": page,
              "panel_url": f"{panel_base}{page}" if panel_base and page else None,
-             "commands": _row_commands(remote_name, row)}
+             "commands": _row_commands(remote_name, row, owner)}
     if not row.get("compose_project") and row.get("project") and row.get("environment"):
         extra["compose_project"] = hosting.compose_project_name(
             {"project": row["project"], "environment": row["environment"]})
@@ -1407,12 +1417,21 @@ def _list_filters(args) -> tuple[str | None, str | None]:
     return name, query or None
 
 
+def _own_label(args) -> str | None:
+    """The caller's own owner label, or None when this folder and Git name nobody."""
+    try:
+        return naming.owner_label(Path.cwd(), getattr(args, "owner", None))
+    except (naming.HostingRefusal, OSError):
+        return None
+
+
 def _list(args) -> dict:
     name, query = _list_filters(args)
     payload, entry = _list_unfiltered(args)
     remote_name = payload["remote"]
     panel_base = _panel_base(entry)
-    payload["stacks"] = [row for row in (_enrich(remote_name, row, panel_base)
+    owner = _own_label(args)
+    payload["stacks"] = [row for row in (_enrich(remote_name, row, panel_base, owner)
                                          for row in payload["stacks"]) if _matches(row, name, query)]
     if "targets" in payload:
         payload["targets"] = [row for row in (_enrich(remote_name, row, panel_base)
@@ -1985,6 +2004,14 @@ def cmd_host_stack(args) -> None:
     except (hosting.HostingError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         _refuse(args, exc)
         return
-    if not getattr(args, "json", False) and action == "up" and payload["mode"] == "confirm":
+    submitted = action == "up" and payload["mode"] == "confirm"
+    if not getattr(args, "json", False) and submitted:
         info(f"host stack: submitted {payload['job_id']}")
+    if submitted and getattr(args, "wait", False):
+        # Every other form (a plan, `down`) has already finished here.
+        from sandbox.hosting import host_wait
+        if not getattr(args, "json", False):
+            print(_render_text(payload), file=sys.stderr)
+        host_wait.finish(payload, remote=None, as_json=bool(getattr(args, "json", False)))
+        return
     _emit(args, payload, _render_text(payload))

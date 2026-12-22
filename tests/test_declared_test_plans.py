@@ -66,6 +66,8 @@ class DeclaredTestPlanTests(unittest.TestCase):
         self.assertEqual(captured[0].cleanup_policy, "retain")
         self.assertEqual(captured[0].execution_policy_provenance["deadline"], "plan")
         self.assertIn('"plan": "verify"', output.getvalue())
+        self.assertIn(f'"resume_cmd": "sb job-status {"a" * 32} --local --wait --follow-children"',
+                      output.getvalue())
 
     def test_declared_plan_explicit_timeout_overrides_its_profile(self):
         captured = []

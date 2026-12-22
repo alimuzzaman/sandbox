@@ -366,8 +366,12 @@ def cmd_e2e(cfg, args) -> None:
             die(f"remote E2E acceptance failed: {exc}")
         accepted["workers"] = workers
         accepted.update(_selection(root, args, target))
+        from sandbox.application.job_wait import print_wait_command, with_wait_command
+        accepted = with_wait_command(accepted, target.remote_name)
         if getattr(args, "json", False): print(json.dumps(accepted, sort_keys=True))
-        else: print(accepted["parent_job_id"])
+        else:
+            print(accepted["parent_job_id"])
+            print_wait_command(accepted, target.remote_name)
         return
 
     preflight_error = _playwright_browser_preflight(root_path)

@@ -2879,9 +2879,9 @@ def _verify_remote_derived_environment(entry: dict, validated: dict,
     return classified
 
 
-def _read_host_logs(validated: dict, entry: dict, *, lines: int) -> str:
-    if not 1 <= lines <= 1000:
-        raise hosting.HostingError("--lines must be between 1 and 1000")
+def _read_host_logs(validated: dict, entry: dict, *, lines: int, service: str | None = None) -> str:
+    from sandbox.hosting.server_logs import check_lines, pick_service
+    check_lines(lines)
     home = remote.resolve_sandbox_home(entry)
     source_dir = f"{home}/deploy-src/hosts/{validated['project']}"
     runtime_dir = f"{home}/runtime/hosts/{validated['project']}/{validated['environment']}"
@@ -2909,13 +2909,15 @@ def _read_host_logs(validated: dict, entry: dict, *, lines: int) -> str:
         line.strip() for line in (declared or "").splitlines()
         if line.strip()
     }
-    present = [service for service in services if service in available]
-    missing = [service for service in services if service not in available]
+    if pick_service(service, available):
+        services = [service]
+    present = [name for name in services if name in available]
+    missing = [name for name in services if name not in available]
     chunks = [
-        f"[missing service: {service}]\n" for service in missing
+        f"[missing service: {name}]\n" for name in missing
     ]
     if present:
-        service_args = " ".join(shlex.quote(service) for service in present)
+        service_args = " ".join(shlex.quote(name) for name in present)
         chunks.append(_remote_checked(
             entry,
             f"{prefix} --profile '*' logs --no-color --tail {lines} {service_args}",
@@ -2924,6 +2926,56 @@ def _read_host_logs(validated: dict, entry: dict, *, lines: int) -> str:
     if not chunks:
         chunks.append("[no declared services found in deployed compose configuration]\n")
     return remote.redact_text("".join(chunks))
+
+
+def _host_logs_unavailable(args, exc: Exception) -> None:
+    message = remote.redact_text(str(exc))[:500]
+    if args.json:
+        print(json.dumps({"ok": False, "code": "host_logs_unavailable",
+                          "message": message}, sort_keys=True))
+        raise SystemExit(1)
+    die(message)
+
+
+def _print_host_logs(args, payload: dict) -> None:
+    output = payload["output"]
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        print(output, end="" if output.endswith("\n") or not output else "\n")
+
+
+def _server_recorded_logs(args) -> dict | None:
+    """``host logs`` for a target this controller never applied, or None.
+
+    Only the server's own record names the target; with no record there the
+    caller keeps its original refusal.
+    """
+    entry = remote.get_remote(args.remote)
+    if not isinstance(entry, dict) or not can_operate_host(entry):
+        return None
+    from sandbox.commands.host_stack import _store
+    from sandbox.hosting import server_logs
+    try:
+        listing = _store(entry, None).list()
+    except ValueError:
+        # No SSH address is registered, so the server cannot be asked.
+        return None
+    found = server_logs.recorded(
+        listing.get("records") or [], name=getattr(args, "name", None),
+        target=getattr(args, "target", None), environment=getattr(args, "environment", None))
+    if found is None:
+        return None
+    project, environment = found
+    if getattr(args, "apply_log", False):
+        home = remote.resolve_sandbox_home(entry)
+        output = _remote_checked(entry, _host_apply_log_read_command(
+            f"{home}/runtime/hosts/{project}/{environment}/apply.log", args.lines), timeout=60)
+    else:
+        output = remote.redact_text(server_logs.read_containers(
+            lambda command: _remote_checked(entry, command, timeout=60),
+            project, environment, lines=args.lines, service=getattr(args, "service", None)))
+    return {"ok": True, "project": project, "environment": environment, "output": output}
 
 
 def _host_apply_log_read_command(path: str, lines: int) -> str:
@@ -10190,6 +10242,14 @@ def _cmd_host(cfg, args) -> None:
                 name=getattr(args, "name", None), project_dir=args.project_dir,
                 environment=args.environment)
         except hosting.HostingError as exc:
+            if args.action == "logs" and getattr(exc, "code", None) == target_resolution.TARGET_UNKNOWN:
+                try:
+                    found = _server_recorded_logs(args)
+                except (hosting.HostingError, RuntimeError, subprocess.SubprocessError, OSError) as error:
+                    _host_logs_unavailable(args, error)
+                if found is not None:
+                    _print_host_logs(args, found)
+                    return
             if getattr(args, "json", False):
                 print(json.dumps({"ok": False, "code": getattr(exc, "code", None) or "host_target_invalid",
                                   "error": getattr(exc, "detail", None) or str(exc)}, sort_keys=True))
@@ -10389,19 +10449,12 @@ def _cmd_host(cfg, args) -> None:
                     timeout=60,
                 )
             else:
-                output = _read_host_logs(validated, entry, lines=args.lines)
+                output = _read_host_logs(validated, entry, lines=args.lines,
+                                         service=getattr(args, "service", None))
         except (hosting.HostingError, RuntimeError, subprocess.SubprocessError, OSError) as exc:
-            message = remote.redact_text(str(exc))[:500]
-            if args.json:
-                print(json.dumps({"ok": False, "code": "host_logs_unavailable",
-                                  "message": message}, sort_keys=True))
-                raise SystemExit(1)
-            die(message)
-        if args.json:
-            print(json.dumps({"ok": True, "project": validated["project"],
-                              "environment": validated["environment"], "output": output}))
-        else:
-            print(output, end="" if output.endswith("\n") or not output else "\n")
+            _host_logs_unavailable(args, exc)
+        _print_host_logs(args, {"ok": True, "project": validated["project"],
+                                "environment": validated["environment"], "output": output})
         return
     if args.action == "login-url":
         permanent = getattr(args, "permanent", False)

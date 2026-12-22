@@ -88,6 +88,29 @@ def _remote_job_transport_failure(exc, args, operation: str) -> None:
     _die(f"{payload['error']} ({payload['code']}). {suffix}")
 
 
+def _typed_refusals(default_code: str):
+    """Render a command's refusals as one typed line instead of a traceback."""
+    import functools
+
+    def wrap(command):
+        @functools.wraps(command)
+        def run(_cfg, args):
+            from sandbox.application.job_wait import refusal_from_error, refusal_text
+            from sandbox.transports.remote_jobs import RemoteJobTransportError
+            try:
+                return command(_cfg, args)
+            except RemoteJobTransportError as exc:
+                _remote_job_transport_failure(exc, args, "job-reconcile")
+            except ValueError as exc:
+                refusal = refusal_from_error(exc, default_code)
+            if getattr(args, "json", False):
+                _emit_json_line(refusal)
+                raise SystemExit(1)
+            _die(refusal_text(refusal))
+        return run
+    return wrap
+
+
 def _refuse_non_git_source(args) -> None:
     """Refuse a remote job whose ``--project-dir`` is not a git checkout.
 
@@ -295,7 +318,7 @@ def configure_start_parser(parser) -> None:
     parser.add_argument("--wait", action="store_true",
                         help="wait for the outcome inside a bounded budget (see --wait-timeout)")
     parser.add_argument("--wait-timeout", type=int, default=None, metavar="SECONDS",
-                        help="--wait budget in whole seconds (default 300, clamped to 1-480); "
+                        help="--wait budget in whole seconds (default 300, clamped to 1-7200); "
                              "a job still running returns status=pending with a resume_cmd and "
                              "exits 75 (EX_TEMPFAIL): resume it, never resubmit. Exit 0 = "
                              "succeeded, 1 = failed or refused")
@@ -310,8 +333,9 @@ def configure_status_parser(parser) -> None:
     _add_job_target_selectors(parser)
     parser.add_argument("--wait", action="store_true",
                         help="poll until the job ends or --max-seconds passes; returns a resumable summary")
-    parser.add_argument("--max-seconds", type=int, default=None, metavar="SECONDS",
-                        help="--wait budget in whole seconds (default 20, clamped to 1-480); "
+    parser.add_argument("--max-seconds", "--wait-timeout", dest="max_seconds", type=int,
+                        default=None, metavar="SECONDS",
+                        help="--wait budget in whole seconds (default 300, clamped to 1-7200); "
                              "exits 75 (EX_TEMPFAIL) while pending or unobservable, "
                              "1 on a failed job, 0 on success")
     parser.add_argument("--follow-children", action="store_true",
@@ -732,6 +756,12 @@ def cmd_job_start(_cfg, args) -> None:
             accepted, observer, budget_seconds=getattr(args, "wait_timeout", None),
             request_id=getattr(args, "request_id", None),
             announce=not getattr(args, "json", False))
+    if not waited and not server_cli and not remote_receiver:
+        # Only the CLI a person runs names the next command. A receipt that
+        # goes back to a controller keeps its recorded shape.
+        from sandbox.application.job_wait import with_wait_command
+        accepted = with_wait_command(
+            accepted, target.remote_name if target.kind == "remote" else None)
     if getattr(args, "json", False):
         _emit_json_line(accepted)
     else:
@@ -748,6 +778,9 @@ def cmd_job_start(_cfg, args) -> None:
             details = wait_details_text(accepted)
             if details:
                 print(details)
+        elif not server_cli and not remote_receiver:
+            from sandbox.application.job_wait import print_wait_command
+            print_wait_command(accepted, target.remote_name if target.kind == "remote" else None)
     # --wait reports the job's outcome: exit 0 only when the job (and every
     # followed child) succeeded inside the budget; 75 while it is resumable.
     if waited:
@@ -861,6 +894,7 @@ def cmd_job_output(_cfg, args) -> None:
             raise SystemExit(1)
         _die(str(exc))
     effective_wait_seconds = max(wait_seconds, 1) if getattr(args, "follow", False) else wait_seconds
+    from sandbox.application.job_wait import marked_page, print_page_notes
     if args.remote:
         from sandbox.core import _remote
         from sandbox.transports.remote_jobs import RemoteJobTransport, RemoteJobTransportError
@@ -877,8 +911,11 @@ def cmd_job_output(_cfg, args) -> None:
                     encoding=args.encoding, profile=getattr(args, "profile", "full"))
             except RemoteJobTransportError as exc:
                 _remote_job_transport_failure(exc, args, "job-output")
-            if args.json: print(json.dumps(result, sort_keys=True))
-            elif result.get("data"): print(result["data"], end="")
+            if args.json: print(json.dumps(marked_page(result), sort_keys=True))
+            else:
+                if result.get("data"): print(result["data"], end="")
+                sys.stdout.flush()
+                print_page_notes(result, args, last=not args.follow)
             if not args.follow: return
             try:
                 state = transport.status(
@@ -920,8 +957,11 @@ def cmd_job_output(_cfg, args) -> None:
             _die(str(exc))
         if args.json:
             print(json.dumps(result, sort_keys=True))
-        elif result["data"]:
-            print(result["data"], end="")
+        else:
+            if result["data"]:
+                print(result["data"], end="")
+            sys.stdout.flush()
+            print_page_notes(result, args, last=not args.follow)
         if not args.follow or service.get(args.job_id)["lifecycle"] in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}:
             return
         cursor = result["cursor"]
@@ -1079,7 +1119,13 @@ def cmd_job_retry(_cfg, args) -> None:
             remote_lookup=_remote.get_remote, remote_sb_path=_remote.remote_sb_path).retry(args.remote, args.job_id, request_id=args.request_id)
     else:
         result = durable_job_dependencies()["job_service"].retry(args.job_id, request_id=args.request_id)
+    from sandbox.application.job_wait import print_wait_command, with_wait_command
+    if args.remote:
+        # A local --json retry may be answering a controller; leave it alone.
+        result = with_wait_command(result, args.remote)
     print(json.dumps(result, sort_keys=True) if args.json else result["job_id"])
+    if not args.json:
+        print_wait_command(result, args.remote)
 
 
 @_remote_home_cached
@@ -1179,6 +1225,7 @@ def cmd_job_artifact_get(_cfg, args) -> None:
 
 
 @_remote_home_cached
+@_typed_refusals("job_reconcile_refused")
 def cmd_job_reconcile(_cfg, args) -> None:
     job_id = getattr(args, "job_id", None)
     confirm = getattr(args, "confirm", False)
@@ -1324,10 +1371,13 @@ def cmd_declared_test_plan(_cfg, args) -> None:
               "target": {"kind": target.kind, "remote": target.remote_name},
               "deadline": {"seconds": policy.deadline_seconds, "source": policy.deadline_source,
                            "reminder": policy.deadline_reminder}}
+    from sandbox.application.job_wait import print_wait_command, with_wait_command
+    result = with_wait_command(result, target.remote_name)
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:
         print(result.get("parent_job_id", ""))
+        print_wait_command(result, target.remote_name)
 
 
 def cmd_job_retention(_cfg, args) -> None:
@@ -1472,9 +1522,13 @@ def cmd_job_matrix(_cfg, args) -> None:
             if differences:
                 dependencies["job_service"].repository.record_compatibility_differences(
                     accepted["job_id"], list(differences))
+    from sandbox.application.job_wait import print_wait_command, with_wait_command
+    if target.kind == "remote":
+        result = with_wait_command(result, target.remote_name)
     if args.json: print(json.dumps(result, sort_keys=True))
     else:
         for child in result["children"]: print(child["job_id"])
+        print_wait_command(result, target.remote_name if target.kind == "remote" else None)
 
 
 def _remote_control_predispatch(args) -> bool:

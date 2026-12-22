@@ -50,13 +50,13 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "Deploy a per-slug stack from a committed stack template on a remote.",
             ("--remote", "--template", "--name", "--ref", "--port", "--plan", "--lifetime",
              "--ttl", "--owner", "--copy", "--environment", "--generate", "--request-id",
-             "--confirm", "--here", "--json"),
-            "sb host stack up --remote my-remote --template sandbox.hosting.yml --name pr-123",
+             "--confirm", "--wait", "--here", "--json"),
+            "sb host stack up --remote my-remote --template sandbox.hosting.yml --name pr-123 --confirm --wait",
         ),
         ("stack", "down"): Leaf(
             "Stop and remove one recorded stack on a remote.",
-            ("--remote", "--name", "--owner", "--force-owner", "--confirm", "--here", "--json"),
-            "sb host stack down --remote my-remote --name pr-123 --confirm",
+            ("--remote", "--name", "--owner", "--force-owner", "--confirm", "--wait", "--here", "--json"),
+            "sb host stack down --remote my-remote --name pr-123 --confirm --wait",
         ),
         ("stack", "list"): Leaf(
             "List the stacks recorded on a remote; runs from any directory.",
@@ -104,8 +104,8 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "Apply a manifest environment to its remote.",
             ("--remote", "--project-dir", "--environment", "--local-images", "--lock-wait",
              "--purge-edge-cache", "--allow-zone-ssl-change", "--allow-record-overwrite",
-             "--request-id", "--confirm", "--here", "--json"),
-            "sb host apply --project-dir . --environment production --remote my-remote --confirm",
+             "--request-id", "--confirm", "--wait", "--here", "--json"),
+            "sb host apply --project-dir . --environment production --remote my-remote --confirm --wait",
         ),
         ("plan",): Leaf(
             "Show what host apply would change, without changing anything.",
@@ -356,6 +356,31 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "sb feedback digest --since 14d --json",
         ),
     },
+    # job-start takes no action word, so its one leaf has an empty path.
+    "job-start": {
+        (): Leaf(
+            "Start a detached durable job; a --remote job uploads --project-dir, a git checkout.",
+            ("--remote", "--local", "--project-dir", "--workspace", "--cwd-relative", "--timeout",
+             "--stall-seconds", "--profile", "--output-profile", "--request-id", "--wait",
+             "--wait-timeout", "--json"),
+            "sb job-start --remote my-remote --timeout 1800 --json -- npm test",
+            args="-- COMMAND [ARG ...]",
+            json="{ok, job_id, request_id, deadline, resume_cmd, background_wait_cmd?}; "
+                 "run resume_cmd to wait for the job (exit 75: still running, run it again)",
+        ),
+    },
+    "ci": {
+        ("run",): Leaf(
+            "Run a GitHub Actions workflow locally, or as durable jobs with --remote.",
+            ("--remote", "--local", "--project-dir", "--workspace", "--job", "--matrix-filter",
+             "--runtime", "--as-runner", "--timeout", "--concurrency", "--list-secrets",
+             "--dry-run", "--json"),
+            "sb ci run .github/workflows/ci.yml --remote my-remote --timeout 1200 --json",
+            args="WORKFLOW",
+            json="with --remote: {ok, parent_job_id, children[], resume_cmd, background_wait_cmd}; "
+                 "run resume_cmd to wait for every child",
+        ),
+    },
     "delivery": {
         ("inspect",): Leaf(
             "Inspect a delivery record.",
@@ -559,7 +584,7 @@ def _flag_blocks(parser, actions, words, budget: int) -> list[list[str]]:
 
 def render(command: str, subparser: argparse.ArgumentParser, path: tuple[str, ...],
            leaf: Leaf) -> str:
-    lines = [f"usage: sb {command} {' '.join(path)} [options]"
+    lines = [f"usage: sb {' '.join((command, *path))} [options]"
              + (f" {leaf.args}" if leaf.args else ""),
              leaf.summary, "", "options:"]
     words = (command, *path)
@@ -606,9 +631,11 @@ def leaf_help(parser: argparse.ArgumentParser, argv: list[str]) -> str | None:
         return None
     subparser = sub.choices[command]
     found = [token for _, token in _positionals(subparser, after)]
+    table = LEAVES[command]
+    if () in table:
+        return render(command, subparser, (), table[()])
     if not found:
         return None
-    table = LEAVES[command]
     action = found[0]
     if len(found) > 1 and (action, found[1]) in table:
         path = (action, found[1])

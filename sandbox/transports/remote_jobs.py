@@ -251,6 +251,7 @@ _SAFE_ADMISSION_REASONS = frozenset({
     "probe_output_ambiguous",
     "probe_output_unavailable",
     "range_exhausted",
+    "range_store_unavailable",
 })
 _SAFE_ADMISSION_ID = re.compile(r"^pool-[0-9a-f]{16,64}$")
 _MAX_ADMISSION_INTEGER = 10**18
@@ -423,6 +424,12 @@ class RemoteJobAdmissionError(RemoteJobTransportError):
                 "network_allocation_started": False,
             },
         }
+        from sandbox.resources.network_capacity import UNCHECKED_GUIDANCE, unchecked_fields
+        unchecked = unchecked_fields(decision)
+        if unchecked:
+            payload.update(unchecked)
+            if target["remote"] is not None:
+                recovery.update(guidance=UNCHECKED_GUIDANCE)
         if table:
             payload["allocation_table"] = table
         return payload

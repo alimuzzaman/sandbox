@@ -18,7 +18,7 @@ BUDGETED = (
     "host stack down", "host stack up", "host stack list", "host destroy", "host exec",
     "host apply", "host login-url", "remote list", "remote ssh", "resources status",
     "resources routine", "workspace list", "workspace release", "instance delete",
-    "instance list", "feedback list",
+    "instance list", "feedback list", "host logs", "job-start", "ci run",
 )
 
 
@@ -62,10 +62,11 @@ class LeafHelpTableParityTest(unittest.TestCase):
             options = _subparser(self.parser, command)._option_string_actions
             positionals = [a for a in _subparser(self.parser, command)._actions
                            if not a.option_strings]
-            action_choices = set(positionals[0].choices)
+            action_choices = set(positionals[0].choices or ())
             for path, leaf in table.items():
                 with self.subTest(command=command, path=path):
-                    self.assertIn(path[0], action_choices)
+                    if path:
+                        self.assertIn(path[0], action_choices)
                     for flag in leaf.flags:
                         self.assertIn(flag, options)
                         self.assertNotEqual(options[flag].help, argparse.SUPPRESS)

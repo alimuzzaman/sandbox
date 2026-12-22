@@ -1080,18 +1080,22 @@ def _run_remote_ci(target, root: str, wf_path: Path, plan: dict, args, *, as_jso
               "children": result.get("children", []),
               "summary": result.get("summary", {"submitted": len(submissions)}),
               "source": result.get("source"),
-              "observation": "use job-status/job-output with parent_job_id; child logs remain retained remotely",
+              "observation": "wait with resume_cmd; read one child's log with job-output <child id>",
               "uncollectable_artifacts": sorted({
                   item["path"] for submission in submissions
                   for item in submission.compatibility_differences
                   if str(item.get("id", "")).startswith("sandbox.artifact-uncollectable:")}),
               **_selection(root, args, target)}
+    from sandbox.application.job_wait import print_wait_command, with_wait_command
+    report = with_wait_command(report, target.remote_name,
+                               time_limit=max(item.deadline_seconds for item in submissions))
     if as_json:
         print(json.dumps(report, sort_keys=True))
     else:
         print(f"remote CI accepted: {report['parent_job_id']}")
         for child in report["children"]:
             print(f"  {child['job_id']} {child.get('workspace', '')}")
+        print_wait_command(report, target.remote_name)
 
 
 def cmd_ci(cfg, args) -> None:

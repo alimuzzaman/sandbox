@@ -153,7 +153,28 @@ allowance. Retrieving the final output page can add at most one bounded
 deadline plus 30 seconds after acceptance. Live status and output requests also
 have finite transport timeouts. If the caller cannot observe a terminal result,
 it exits nonzero and prints the accepted job ID for later inspection. `--detach`
-returns the accepted job ID immediately; resume with `job-status` and `job-output`.
+returns the accepted job ID immediately; wait for it with the receipt's `resume_cmd`.
+
+### Wait for a job with one command
+
+Every accepted receipt that `sb` prints for a person or an agent carries two commands.
+Plain output prints them on stderr, so stdout keeps the bare job ID.
+
+- `resume_cmd` is `sb job-status JOB --remote NAME --wait --follow-children`. It waits up
+  to 300 seconds and follows the child jobs of a `host` command.
+- `background_wait_cmd` is the same command with `--max-seconds` set to the job's own
+  time limit, at most 7200. Use it where a command can run in the background. A job
+  whose limit is 300 seconds or less gets only `resume_cmd`.
+
+Both exit 0 when the job and its children succeeded, 1 when one failed, and 75 while the
+job is still running. After 75, run `resume_cmd` again; never submit the job again.
+`--wait-timeout` is another name for `--max-seconds`. A wait on a remote job reads the
+status every 2 seconds for the first two minutes, then every 10 to 20 seconds.
+
+`sb host stack up`, `sb host stack down` and `sb host apply` also accept `--wait`. It
+waits up to 480 seconds for the server job and its apply job, then prints one document:
+the receipt, the outcome, and the command's own result under `result`. The exit codes
+are the same. Without `--wait` these commands print the receipt and return at once.
 
 `job-output --stream` is for retained `combined`, `stdout`, and `stderr` logs.
 Resource samples are a separate bounded control-plane document retrieved with
@@ -176,7 +197,7 @@ A tag reference, or any other value under a secret-like name, is still refused.
 ./sb job-start --remote NAME --project-dir . --workspace pg-reopen-canary \
   --timeout 300 --request-id pg-reopen-canary-1 --cwd-relative . -- \
   python scripts/reopen_canary.py --fixture fixtures/reopen-canary.json
-./sb job-status <job-id> --remote NAME --json
+./sb job-status <job-id> --remote NAME --wait --follow-children
 ./sb job-output <job-id> --remote NAME --stream combined --max-bytes 65536
 ```
 
@@ -531,7 +552,11 @@ returns a stable `invalid_output_query` envelope instead of a traceback.
 zero into its one-second polling wait. `full`,
 `smart`, `errors`, `sampled`, `quiet`, and declarative custom profiles affect
 presentation only; complete output remains retained until cleanup/retention
-policy removes it. Output pages preserve the existing `bytes_read` page-accounting
+policy removes it. A plain page that was cut at its size limit says so on stderr, with
+the command for the next page. Sandbox removes text that looks like a secret when it
+stores output, and base64 often looks like one. A page with such a removal carries
+`data_removed: true` and a `warning` in JSON, or a warning on stderr; do not decode
+base64 from it. Output pages preserve the existing `bytes_read` page-accounting
 semantics and add `rendered_bytes` as the exact UTF-8 size of the final returned
 `data` string. This includes replacement characters and profile filtering; for
 base64 pages it counts the returned base64 text bytes.
@@ -600,6 +625,24 @@ a durable parent with independently inspectable isolated children:
 Steps serialize unless `parallelSafe: true`; declared `needs` and `maxParallel`
 become durable child dependencies. Sandbox never discovers package scripts or
 test commands automatically.
+
+A step's `artifacts` are project-relative paths that Sandbox keeps byte for byte
+when the step exits 0. Use them to fetch an image, archive or other file from a
+job, because `job-output` can remove parts of base64 text. For example, in
+`sandbox.config.json`:
+
+```json
+{"runtime": {"testPlans": {"fetch": {"steps": [
+  {"id": "file", "argv": ["sh", "-c", "make-report > report.pdf"],
+   "artifacts": ["report.pdf"]}
+]}}}}
+```
+
+```sh
+./sb test matrix --remote NAME --plan fetch --json   # children[].job_id is CHILD
+./sb job-artifacts CHILD --remote NAME --json
+./sb job-artifact-get CHILD ARTIFACT --remote NAME --output-file report.pdf
+```
 
 ## Health and recovery
 

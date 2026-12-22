@@ -214,6 +214,11 @@ to the reviewed plan workflow (`./sb remote docker-pool NAME --json`);
 operators must not remove Docker networks directly or treat disk capacity as a
 network-capacity fix.
 
+A check that gave no answer is reported apart from a shortage. When SSH or Docker timed
+out, the probe failed, or the development-range store could not be read, the refusal
+keeps the code `docker_network_capacity_unavailable` but says that Sandbox could not
+check, and sets `retryable: true`. Nothing was submitted, so run the same command again.
+
 A remote whose Docker daemon configures no address pools is refused as
 `missing_pool_evidence` (missing evidence, not exhausted capacity), and the
 refusal names the range remedy `./sb remote network-range propose <remote>`.
@@ -624,6 +629,11 @@ services after a deployment:
 ```bash
 ./sb host logs --remote myvps --project-dir /path/to/site --environment production
 ```
+
+Pass `--target PROJECT/ENVIRONMENT` or `--name SLUG` instead of a project directory for
+a recorded target. A stack that only the server has on record, such as one a joined
+remote deployed itself, is read from its containers there, so the `logs_cmd` that
+`host stack list` prints works from any directory. `--service NAME` reads one service.
 
 The command reads at most the requested tail for each service and redacts
 credential-shaped values. Failed one-shot initializer output appears when Compose

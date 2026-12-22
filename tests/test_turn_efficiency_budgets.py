@@ -135,6 +135,59 @@ class SecurityBoundaryBaselineTests(unittest.TestCase):
         self._assert_cases(_HOST_STACK_LIST, ("host", "stack"), "accepted")
 
 
+class DeployAndObserveBudgetTests(unittest.TestCase):
+    """What one submit and one wait may cost an agent to read."""
+
+    # Lines of help an agent reads before it can run each command.
+    HELP_LINES = {
+        "host stack up": 30, "host stack down": 30, "host apply": 30, "host logs": 30,
+        "job-start": 30, "ci run": 30, "job-status": 30, "job-output": 40, "deploy": 55,
+    }
+
+    def test_help_stays_within_its_line_budget(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as home:
+            def lines(command):
+                result = run_test_process(
+                    (sys.executable, str(ROOT / "sb"), *command.split(), "--help"),
+                    env={"SANDBOX_HOME": home, "SANDBOX_AUTO_UPDATE": "0", "COLUMNS": "100"},
+                    cwd=str(ROOT), capture_output=True, text=True)
+                return result.returncode, len(result.stdout.splitlines())
+            with ThreadPoolExecutor(4) as pool:
+                measured = dict(zip(self.HELP_LINES, pool.map(lines, self.HELP_LINES)))
+        for command, budget in self.HELP_LINES.items():
+            with self.subTest(command=command):
+                self.assertEqual(measured[command][0], 0)
+                self.assertLessEqual(measured[command][1], budget)
+
+    RECEIPT = {"ok": True, "status": "accepted", "job_id": "a" * 32, "request_id": "req-1",
+               "deadline": {"seconds": 1800}}
+
+    def test_every_receipt_carries_its_wait_command_within_a_byte_budget(self):
+        from sandbox.application.job_wait import with_wait_command
+        named = with_wait_command(self.RECEIPT, "my-remote")
+        self.assertIn("a" * 32, named["resume_cmd"])
+        added = len(json.dumps(named)) - len(json.dumps(self.RECEIPT))
+        self.assertLessEqual(added, 320)
+
+    def test_one_wait_command_covers_a_parent_and_its_child(self):
+        import shlex
+        from sandbox.application.job_wait import JobObserver, with_wait_command
+        parent, child = "a" * 32, "b" * 32
+        words = shlex.split(with_wait_command(self.RECEIPT, "r")["resume_cmd"])
+        self.assertIn("--follow-children", words)
+        states = {
+            parent: {"job_id": parent, "lifecycle": "succeeded",
+                     "child_jobs": [{"job_id": child, "request_id": "n"}]},
+            child: {"job_id": child, "lifecycle": "succeeded", "parent_job_id": parent,
+                    "request_id": "n"},
+        }
+        summary = JobObserver(states.__getitem__, remote="r").observe(
+            parent, budget_seconds=5, follow_children=True)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["child_job_id"], child)
+
+
 class SpecKitRetirementTests(unittest.TestCase):
     def test_spec_kit_tooling_is_absent(self):
         self.assertFalse((ROOT / ".specify").exists())

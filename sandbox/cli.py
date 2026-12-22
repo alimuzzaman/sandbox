@@ -1231,6 +1231,9 @@ Per-project (each plugin carries its own sandbox.config.json):
         help="host stack up: target your own existing copy of this stack from another controller")
     host_p.add_argument("--force-owner", dest="force_owner", action="store_true",
         help="host stack down/ttl, host classify: act on a stack or target another owner holds (recorded)")
+    host_p.add_argument("--wait", action="store_true",
+        help="host stack up|down, host apply: wait up to 480 s for the job to end and print its result; "
+             "exits 1 when it failed, 75 with a resume_cmd when it is still running")
     host_p.add_argument("--here", action="store_true",
         help="host stack reap, host login-url, host share, host follow tick, host busy: run on this host itself (the remote side of the --remote form). "
              "host stack up|list|down|ttl|sweep|limits, host apply --confirm, host follow owner commands: "
@@ -1311,7 +1314,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_login_lifetime.add_argument("--permanent", action="store_true",
         help="host login-url: reusable native WordPress link without expiry; replaces the previous link")
     host_p.add_argument("--service", default=None, metavar="ENTRY",
-        help="host login-url: declared autologin entry to issue a link for; host exec: deployed Compose service to run in")
+        help="host login-url: declared autologin entry to issue a link for; host exec: deployed Compose service to run in; "
+             "host logs: read only this service")
     host_p.add_argument("--email", default=None,
         help="host login-url: sign in as this address for this link only")
     host_p.add_argument("--save-email", action="store_true",

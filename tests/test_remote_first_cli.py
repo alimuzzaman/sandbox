@@ -138,7 +138,8 @@ class RemoteFirstCliTests(unittest.TestCase):
         with patch("sandbox.application.context.durable_job_dependencies", return_value=dependencies), \
              patch("sys.stdout", output):
             cmd_exec(None, self._args(local=True, detach=True, request_id="exec-local-1"))
-        self.assertEqual(json.loads(output.getvalue()), accepted)
+        self.assertEqual(json.loads(output.getvalue()), {
+            **accepted, "resume_cmd": f"sb job-status {'b' * 32} --local --wait --follow-children"})
         self.assertEqual(submissions[0].request_id, "exec-local-1")
 
     def test_explicit_named_remote_is_forwarded_to_the_shared_target_resolver(self):

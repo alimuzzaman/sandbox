@@ -54,7 +54,10 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(args[1][args[1].index("--template") + 1], "sandbox.hosting.yml")
         self.assertEqual(args[1][args[1].index("--project-dir") + 1], ".")
         self.assertEqual(kwargs["request_id"], "original")
-        self.assertEqual(json.loads(output.getvalue()), self.submit.return_value)
+        printed = json.loads(output.getvalue())
+        self.assertEqual(printed.pop("resume_cmd"), "sb job-status "
+                         + self.submit.return_value["job_id"] + " --remote box --wait --follow-children")
+        self.assertEqual(printed, self.submit.return_value)
 
     def test_unselected_commands_do_not_stage_cwd_or_consume_stdin(self):
         for action, subaction in (("logs", None), ("diagnose", None), ("validate", None)):

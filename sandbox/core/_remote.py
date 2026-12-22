@@ -4447,7 +4447,7 @@ class NetworkCapacityAdmissionError(RuntimeError):
             "capacity": decision.get("capacity"),
             "evidence": decision.get("evidence"),
             "recovery": decision.get("recovery"),
-            "retryable": False,
+            "retryable": decision.get("retryable") is True,
             "side_effects": decision.get("side_effects"),
         }, sort_keys=True))
 
@@ -4460,7 +4460,8 @@ def remote_network_capacity_admission(
     timeout: int = 60,
 ) -> dict:
     """Probe configured Docker pools and evaluate explicit usable capacity."""
-    from sandbox.resources.network_capacity import evaluate_network_capacity
+    from sandbox.resources.network_capacity import (
+        evaluate_network_capacity, mark_unchecked, range_store_unavailable)
 
     if isinstance(required_subnets, bool) or not isinstance(required_subnets, int) \
             or required_subnets < 0:
@@ -4517,16 +4518,18 @@ def remote_network_capacity_admission(
             (decision.get("evidence") or {}).get("reason") == "missing_pool_evidence" or \
             payload.get("code") == "docker_address_pools_unreadable":
         from sandbox.remote_network.ranges import RangeError
-        from sandbox.remote_network.store import RangeStore
+        from sandbox.remote_network.store import STORE_UNAVAILABLE, RangeStore
         try:
             ranged = RangeStore(remote, ssh_run).stats()
-        except RangeError:
+        except RangeError as exc:
+            if exc.code == STORE_UNAVAILABLE:
+                return range_store_unavailable(remote_name, required_subnets)
             return decision
         return evaluate_network_capacity(
             payload, required_subnets=required_subnets, remote_name=remote_name,
             range_evidence=ranged,
         )
-    return decision
+    return mark_unchecked(decision)
 
 
 # Short names make the pre-staging seam easy to inject in focused tests and

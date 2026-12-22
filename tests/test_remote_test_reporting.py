@@ -30,7 +30,7 @@ class RemoteTestReportingTests(unittest.TestCase):
                                       transport=None)
         self.assertEqual(out.getvalue(), "")
         self.assertIn("NOT a test result", err.getvalue())
-        self.assertIn("job-output " + "a" * 32 + " --remote vps --follow", err.getvalue())
+        self.assertIn("sb job-status " + "a" * 32 + " --remote vps --wait --follow-children", err.getvalue())
 
     def test_wait_exits_nonzero_when_remote_job_fails(self):
         transport = SimpleNamespace(status=lambda _r, _j: {"lifecycle": "failed", "exit_code": 1})

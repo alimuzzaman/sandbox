@@ -58,6 +58,11 @@ class GuideSearchTests(unittest.TestCase):
         self.assertTrue(commands)
         self.assertTrue(all(" exec " in command for command in commands), commands)
 
+    def test_mail_finds_the_local_and_the_hosted_inbox(self):
+        commands = self._commands("mail")
+        self.assertTrue(any("open mail" in command for command in commands), commands)
+        self.assertTrue(any("--service mailpit" in command for command in commands), commands)
+
     def test_wait_returns_the_resumable_job_wait_recipe(self):
         commands = self._commands("wait")
         self.assertIn("job-status <id> --remote <R> --wait --follow-children",

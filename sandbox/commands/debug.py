@@ -22,6 +22,7 @@ import ssl
 
 
 from sandbox.core import *  # noqa: F401,F403
+from sandbox.application.job_wait import print_wait_command, with_wait_command
 
 from sandbox.registry import register
 
@@ -99,7 +100,7 @@ def _announce_remote_test(remote_name: str | None, cli_json: bool) -> None:
 
 
 def _report_remote_test(job_id: str, remote_name: str | None, cli_json: bool,
-                        wait: bool, transport) -> None:
+                        wait: bool, transport, receipt: dict | None = None) -> None:
     """Print a remote submission so exit 0 is never mistaken for a pass.
 
     Without --wait, stdout stays the bare job id (scripts capture it) and
@@ -109,8 +110,8 @@ def _report_remote_test(job_id: str, remote_name: str | None, cli_json: bool,
     if not wait:
         if not cli_json:
             print(f"sb test: job {job_id} queued on remote '{remote_name}'. This is NOT a "
-                  f"test result. Follow it with: ./sb job-output {job_id} --remote "
-                  f"{remote_name} --follow (or rerun with --wait).", file=sys.stderr)
+                  "test result.", file=sys.stderr)
+            print_wait_command(receipt or {"job_id": job_id}, remote_name)
         return
     from sandbox.commands.jobs_runtime import cmd_job_output
     cmd_job_output(None, _types.SimpleNamespace(
@@ -418,8 +419,11 @@ def cmd_test(cfg, args) -> None:
             _announce_remote_test(target.remote_name, as_json)
             accepted = _submit_remote_test(lambda: transport.submit(submission),
                                            target.remote_name, as_json)
+            if not wait:
+                accepted = with_wait_command(accepted, target.remote_name)
             print(json.dumps(accepted, sort_keys=True) if as_json else accepted["job_id"])
-            _report_remote_test(accepted["job_id"], target.remote_name, as_json, wait, transport)
+            _report_remote_test(accepted["job_id"], target.remote_name, as_json, wait, transport,
+                                receipt=accepted)
             return
         entry = _local_test_entry(sc, pconf["root"], args)
         if not entry:
@@ -505,12 +509,14 @@ def cmd_test(cfg, args) -> None:
             _announce_remote_test(selected_target.remote_name, cli_json)
             accepted = _submit_remote_test(lambda: transport.submit_many(submissions),
                                            selected_target.remote_name, cli_json)
+            if not wait:
+                accepted = with_wait_command(accepted, selected_target.remote_name)
             if cli_json:
                 print(json.dumps(accepted, sort_keys=True))
             else:
                 print(accepted["parent_job_id"])
             _report_remote_test(accepted["parent_job_id"], selected_target.remote_name,
-                                cli_json, wait, transport)
+                                cli_json, wait, transport, receipt=accepted)
             return
         policy = _resolved_execution_policy(selected_target, _types.SimpleNamespace(
             execution_policy_json=None, profile=None, timeout=timeout, stall_seconds=None,
@@ -537,12 +543,14 @@ def cmd_test(cfg, args) -> None:
         _announce_remote_test(selected_target.remote_name, cli_json)
         accepted = _submit_remote_test(lambda: transport.submit(submission),
                                        selected_target.remote_name, cli_json)
+        if not wait:
+            accepted = with_wait_command(accepted, selected_target.remote_name)
         if cli_json:
             print(json.dumps(accepted, sort_keys=True))
         else:
             print(accepted["job_id"])
         _report_remote_test(accepted["job_id"], selected_target.remote_name,
-                            cli_json, wait, transport)
+                            cli_json, wait, transport, receipt=accepted)
         return
     entry = _local_test_entry(sc, pconf["root"], args)
     plugin_state_failure = None

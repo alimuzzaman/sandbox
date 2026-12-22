@@ -18,7 +18,7 @@ deferred verification does not count as passed verification.
 - **Runtime bug / error / "X doesn't work" →** read the `fix` skill and available evidence, implement the agreed changes, then verify the real stack through supported CLI operations. State unavailable runtime proof precisely and continue useful authorized work.
 - **Source/tooling bug →** read the `fix` skill and inspect the affected command/code, finish implementation, then run the actual command before writing regressions. Source-only fixes do not require a live WordPress stack.
 - **Anything runtime-touching →** `./sb` first. Use `./sb wp`, `./sb exec`, `./sb status`, and `./sb logs`; never substitute raw Docker, curl, or mysql.
-- **Long-running development/tests →** use durable jobs with finite `--timeout`. When configured, remote is the recommended default; use `--local` deliberately. Do not stream child stdio over SSH/MCP—use `job-status` and bounded `job-output` reads after detached submission.
+- **Long-running development/tests →** use durable jobs with finite `--timeout`. When configured, remote is the recommended default; use `--local` deliberately. Do not stream child stdio over SSH/MCP—run the receipt's `resume_cmd` once (`job-status --wait --follow-children`) and use bounded `job-output` reads after detached submission.
 - **Detached acceptance →** always supply a replay-safe `--request-id` and retain the returned `job_id`. Empty or malformed output is `acceptance_unknown`, never success; perform a read-only ledger lookup before an idempotent replay and never launch a second request identity.
 - **Disposable source sync →** require an explicit registered remote, durable
   workspace ID, and replay-safe request. Off/checkpoint never auto-transfer;

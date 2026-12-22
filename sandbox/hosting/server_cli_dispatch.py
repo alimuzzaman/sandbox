@@ -158,6 +158,11 @@ def bound_source_branch(checkout):
 
 
 def dispatch_host_if_selected(args) -> bool:
+    from sandbox.hosting import host_wait
+    waiting = host_wait.take(args)
+    if waiting and not host_wait.supported(args):
+        from sandbox.core import die
+        die(host_wait.UNSUPPORTED)
     if getattr(args, "action", None) == "login-url" and getattr(args, "here", False):
         # The installed owner's side of a joined remote's login-url. It runs
         # before configuration writers and answers with one JSON line.
@@ -180,7 +185,7 @@ def dispatch_host_if_selected(args) -> bool:
         return True
     generated_request_id = not getattr(args, "request_id", None)
     try:
-        return _dispatch_host_if_selected(args)
+        dispatched = _dispatch_host_if_selected(args)
     except Exception as error:
         code = getattr(error, "code", None)
         unknown = bool(getattr(error, "completion_unknown", False)) or (
@@ -213,6 +218,11 @@ def dispatch_host_if_selected(args) -> bool:
                            + type(error).__name__ + ")." + _source_failure_hint(args, error, detail))
         _failure(args, "server_cli_acceptance_unknown" if unknown else
                  "server_cli_execution_unavailable", unknown=unknown, busy=busy)
+    accepted = getattr(args, "_server_cli_receipt", None)
+    if waiting and accepted is not None:
+        # Outside the handler above: a failed wait never means a failed submission.
+        host_wait.finish(accepted, remote=args.remote, as_json=bool(getattr(args, "json", False)))
+    return dispatched
 
 
 def _tailnet_ssh_failure(args, error, *, fresh):
@@ -628,11 +638,16 @@ def _dispatch_host_if_selected(args) -> bool:
         unknown = receipt.get("acceptance") != "not_accepted"
         _failure(args, "server_cli_acceptance_unknown" if unknown else "server_cli_execution_unavailable",
                  unknown=unknown, receipt=receipt)
-    print(json.dumps(receipt, sort_keys=True))
+    from sandbox.application.job_wait import with_wait_command
+    waiting = bool(getattr(args, "wait", False))
+    if not waiting:
+        print(json.dumps(with_wait_command(receipt, remote_name), sort_keys=True))
     if action == 'stack' and stack_action == 'up' and source_ref is not None:
         from sandbox.commands.host_stack import dispatched_login_hint
         hint = dispatched_login_hint(args, source_ref)
         if hint:
             # stderr, so the receipt on stdout stays the one JSON document.
             print(hint, file=sys.stderr)
+    if waiting:
+        args._server_cli_receipt = receipt
     return True

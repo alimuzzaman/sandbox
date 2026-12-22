@@ -1,0 +1,270 @@
+"""One call instead of several: `host --wait`, server-recorded logs, and plain output notes."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import shlex
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sandbox.application import job_wait
+from sandbox.application.job_wait import JobObserver
+from sandbox.commands import host_stack, jobs_runtime
+from sandbox.commands import hosting as hosting_cmd
+from sandbox.hosting import host_wait, server_cli_dispatch, server_logs
+
+JOB, CHILD = "a" * 32, "b" * 32
+
+
+class HostWaitFlagTests(unittest.TestCase):
+    def test_the_flag_never_reaches_the_server_job(self):
+        args = SimpleNamespace(wait=True, _server_cli_argv=[
+            "host", "stack", "down", "--wait", "--name", "x", "--lock-wait", "5"])
+        self.assertTrue(host_wait.take(args))
+        self.assertEqual(args._server_cli_argv,
+                         ["host", "stack", "down", "--name", "x", "--lock-wait", "5"])
+        untouched = SimpleNamespace(wait=False, _server_cli_argv=["host", "plan"])
+        self.assertFalse(host_wait.take(untouched))
+        self.assertEqual(untouched._server_cli_argv, ["host", "plan"])
+
+    def test_other_host_commands_refuse_it(self):
+        for action, sub in (("plan", None), ("destroy", None), ("stack", "ttl"), ("logs", None)):
+            with self.subTest(action=action, sub=sub), redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as raised:
+                server_cli_dispatch.dispatch_host_if_selected(SimpleNamespace(
+                    action=action, image_action=sub, wait=True, remote="r", _server_cli_argv=[]))
+            self.assertNotEqual(raised.exception.code, 0)
+            self.assertIn("host stack up", err.getvalue())
+
+
+class HostWaitResultTests(unittest.TestCase):
+    RECEIPT = {"ok": True, "status": "accepted", "job_id": JOB, "request_id": "req-1",
+               "resume_cmd": "old", "deadline": {"seconds": 900}}
+
+    def finish(self, states, outputs, *, as_json=True):
+        """Run ``finish`` against scripted job states; returns (exit code, stdout, stderr)."""
+        now = [0.0]
+
+        class Owner:
+            def read_output(self, _remote, job_id, **_query):
+                return {"data": outputs.get(job_id, "")}
+
+        def read(job_id):
+            script = states[job_id]
+            return script.pop(0) if len(script) > 1 else script[0]
+
+        def observe(remote):
+            return JobObserver(read, remote=remote, interval=2.0, clock=lambda: now[0],
+                               sleep=lambda s: now.__setitem__(0, now[0] + s)), Owner()
+        out, err, code = io.StringIO(), io.StringIO(), 0
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                host_wait.finish(dict(self.RECEIPT), remote="box", as_json=as_json, observe=observe)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def parent(lifecycle="succeeded", child=False):
+        state = {"job_id": JOB, "lifecycle": lifecycle}
+        if child:
+            state["child_jobs"] = [{"job_id": CHILD, "request_id": "n"}]
+        return state
+
+    def test_success_prints_one_document_with_the_commands_own_result(self):
+        child = {"job_id": CHILD, "lifecycle": "succeeded", "parent_job_id": JOB, "request_id": "n"}
+        code, out, err = self.finish(
+            {JOB: [self.parent("running"), self.parent(child=True)], CHILD: [child]},
+            {JOB: '{"job_id": "outer"}\n', CHILD: 'building\n{"ok": true, "url": "https://x"}\n'})
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 1)
+        payload = json.loads(out)
+        self.assertEqual((payload["ok"], payload["status"]), (True, "succeeded"))
+        self.assertEqual(payload["result"], {"ok": True, "url": "https://x"})
+        self.assertIsNone(payload["resume_cmd"])
+        self.assertIn(JOB, err)
+
+    def test_failure_exits_one_and_keeps_the_commands_own_refusal(self):
+        code, out, _err = self.finish(
+            {JOB: [{**self.parent("failed"), "exit_code": 1}]},
+            {JOB: '{"ok": false, "code": "stack_not_owner", "error": "belongs to bob"}\n'})
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertIs(payload["ok"], False)
+        self.assertEqual((payload["code"], payload["error"]), ("stack_not_owner", "belongs to bob"))
+
+    def test_a_job_still_running_exits_75_with_the_wait_command(self):
+        code, out, _err = self.finish({JOB: [self.parent("running")]}, {})
+        self.assertEqual(code, 75)
+        self.assertEqual(json.loads(out)["resume_cmd"], job_wait.resume_command(JOB, "box"))
+
+    def test_human_output_names_the_outcome(self):
+        code, out, _err = self.finish({JOB: [self.parent()]}, {JOB: "{}\n"}, as_json=False)
+        self.assertEqual((code, out.strip()), (0, f"{JOB} status=succeeded"))
+
+
+class DeleteCommandOwnerTests(unittest.TestCase):
+    ROW = {"kind": "stack", "slug": "pr-7", "owner": {"label": "Ann Lee"}}
+
+    def command(self, owner):
+        return host_stack._row_commands("box", self.ROW, owner)["delete_cmd"]
+
+    def test_only_the_callers_own_stack_gets_the_owner(self):
+        words = shlex.split(self.command("ann lee"))
+        self.assertEqual(words[-2:], ["--owner", "Ann Lee"])
+        self.assertNotIn("--owner", self.command("Bob"))
+        self.assertNotIn("--owner", self.command(None))
+
+
+class ServerRecordedLogsTests(unittest.TestCase):
+    RECORDS = [
+        {"kind": "stack", "slug": "pr-7", "project": "site-pr-7", "environment": "sandbox",
+         "compose_project": "sandbox-host-site-pr-7-sandbox"},
+        {"kind": "stack", "slug": "odd", "project": "site", "environment": "sandbox",
+         "compose_project": "somebody-else"},
+    ]
+
+    def test_a_record_must_name_its_own_compose_project(self):
+        find = server_logs.recorded
+        self.assertEqual(find(self.RECORDS, name="pr-7", target=None), ("site-pr-7", "sandbox"))
+        self.assertEqual(find(self.RECORDS, name=None, target="site-pr-7/sandbox"),
+                         ("site-pr-7", "sandbox"))
+        self.assertIsNone(find(self.RECORDS, name="odd", target=None))
+        self.assertIsNone(find(self.RECORDS, name="nope", target=None))
+        self.assertIsNone(find(self.RECORDS, name="pr-7", target=None, environment="live"))
+
+    def read(self, **options):
+        commands = []
+
+        def run(command):
+            commands.append(command)
+            if command.startswith("docker ps"):
+                return (f"{'1' * 12} web\n{'2' * 12} db\n{'3' * 12} sandbox-login\n"
+                        "not-an-id web\n" + "4" * 12 + " bad;name\n")
+            return "web  | ready\n"
+        output = server_logs.read_containers(run, "site", "sandbox", **{
+            "lines": 20, "service": None, **options})
+        return output, commands
+
+    def test_reads_every_project_service_and_only_safe_names(self):
+        output, commands = self.read()
+        self.assertEqual(output, "web  | ready\n")
+        self.assertIn("label=com.docker.compose.project=sandbox-host-site-sandbox", commands[0])
+        self.assertIn(f"docker logs --tail 20 {'1' * 12} ", commands[1])
+        self.assertIn(f"docker logs --tail 20 {'2' * 12} ", commands[1])
+        for left_out in ("3" * 12, "4" * 12, "bad;name", "not-an-id"):
+            self.assertNotIn(left_out, commands[1])
+
+    def test_service_selects_one_and_an_unknown_one_lists_the_rest(self):
+        _output, commands = self.read(service="db")
+        self.assertNotIn("1" * 12, commands[1])
+        self.assertIn("2" * 12, commands[1])
+        with self.assertRaisesRegex(hosting_cmd.hosting.HostingError, "it has: db, sandbox-login, web"):
+            self.read(service="nope")
+
+    def test_logs_fall_back_to_the_servers_record_and_redact(self):
+        args = SimpleNamespace(
+            action="logs", image_action=None, remote="box", name="pr-7", target=None, project_dir=None,
+            environment=None, service="web", lines=5, apply_log=False, json=True)
+
+        def run(_entry, command, timeout=0):
+            return (f"{'1' * 12} web\n" if command.startswith("docker ps")
+                    else "web  | Authorization: Bearer abcdefghijklmnop123456\n")
+        out = io.StringIO()
+        with patch.object(hosting_cmd.remote, "get_remote", return_value={"ssh": "h", "provisioned": True}), \
+                patch.object(host_stack, "_store", return_value=SimpleNamespace(
+                    list=lambda: {"records": self.RECORDS})), \
+                patch("sandbox.hosting.stack_registry.read", return_value={"stacks": {}}), \
+                patch.object(hosting_cmd, "_remote_checked", side_effect=run), redirect_stdout(out):
+            hosting_cmd.cmd_host({}, args)
+        payload = json.loads(out.getvalue())
+        self.assertEqual((payload["ok"], payload["project"]), (True, "site-pr-7"))
+        self.assertNotIn("abcdefghijklmnop123456", payload["output"])
+
+    def test_a_manifest_target_reads_only_the_named_service(self):
+        validated = {"project": "site", "environment": "live", "compose": {
+            "service": "web", "background_services": ["worker"], "init_services": []}}
+        commands = []
+
+        def run(_entry, command, timeout=0):
+            commands.append(command)
+            return "web\nworker\ndb\n" if "config --services" in command else "db | ok\n"
+        with patch.object(hosting_cmd.remote, "resolve_sandbox_home", return_value="/srv"), \
+                patch.object(hosting_cmd, "_compose_prefix", return_value="docker compose"), \
+                patch.object(hosting_cmd, "_remote_checked", side_effect=run):
+            hosting_cmd._read_host_logs(validated, {}, lines=5, service="db")
+            self.assertTrue(commands[-1].endswith("--tail 5 db"))
+            with self.assertRaisesRegex(hosting_cmd.hosting.HostingError, "no service 'x'"):
+                hosting_cmd._read_host_logs(validated, {}, lines=5, service="x")
+
+
+class OutputNoteTests(unittest.TestCase):
+    ARGS = SimpleNamespace(job_id=JOB, remote="box", stream="stdout", max_bytes=1000,
+                           encoding="utf8", profile="full")
+
+    def notes(self, page, **options):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            job_wait.print_page_notes(page, self.ARGS, last=options.get("last", True))
+        return err.getvalue()
+
+    def test_a_cut_page_names_the_next_page(self):
+        page = {"data": "x", "has_more": True, "cursor": "c:1:2"}
+        text = self.notes(page)
+        self.assertIn("output cut here", text)
+        self.assertIn(f"sb job-output {JOB} --remote box --stream stdout --cursor c:1:2 --max-bytes 1000",
+                      text)
+        self.assertEqual(self.notes(page, last=False), "")
+        self.assertEqual(self.notes({"data": "x", "has_more": False, "cursor": "c:1:2"}), "")
+
+    def test_removed_data_is_named_in_both_forms_and_encodings(self):
+        encoded = base64.b64encode(b"aaaa[REDACTION_FAILED]bbbb").decode()
+        for page in ({"data": "x [REDACTED] y"}, {"data": encoded, "encoding": "base64"}):
+            with self.subTest(page=page):
+                self.assertIn("do not decode it", self.notes(page))
+                marked = job_wait.marked_page(page)
+                self.assertIs(marked["data_removed"], True)
+                # The warning names the way to get the file whole.
+                self.assertIn("sb job-artifact-get", marked["warning"])
+                self.assertIn('"artifacts": ["PATH"]', marked["warning"])
+                self.assertEqual(marked["data"], page["data"])
+        clean = {"data": base64.b64encode(b"plain").decode(), "encoding": "base64"}
+        self.assertIs(job_wait.marked_page(clean), clean)
+        self.assertEqual(self.notes(clean), "")
+
+    def test_a_long_base64_line_is_reported_as_damaged(self):
+        from sandbox.services.redaction import StreamingRedactor
+        redactor = StreamingRedactor()
+        kept = redactor.feed(base64.b64encode(bytes(range(256)) * 600)) + redactor.finish()
+        text = kept.decode() if isinstance(kept, bytes) else kept
+        self.assertIn("do not decode it", self.notes({"data": text}))
+
+
+class ReconcileRefusalTests(unittest.TestCase):
+    def run_reconcile(self, error, **options):
+        args = SimpleNamespace(**{"job_id": None, "confirm": False, "expected_plan": None,
+                                  "limit": 200, "remote": None, "json": True, **options})
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(jobs_runtime, "durable_job_dependencies", side_effect=error), \
+                redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            jobs_runtime.cmd_job_reconcile({}, args)
+        self.assertEqual(raised.exception.code, 1)
+        return out.getvalue(), err.getvalue()
+
+    def test_refusals_are_typed_not_tracebacks(self):
+        out, _ = self.run_reconcile(ValueError("some_code: what went wrong"))
+        self.assertEqual(json.loads(out), {"ok": False, "status": "refused", "code": "some_code",
+                                           "error": "what went wrong"})
+        out, _ = self.run_reconcile(None, confirm=True)
+        self.assertEqual(json.loads(out)["code"], "job_reconcile_refused")
+        _, err = self.run_reconcile(None, confirm=True, json=False)
+        self.assertIn("job_reconcile_refused: exact exec recovery", err)
+        self.assertNotIn("Traceback", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

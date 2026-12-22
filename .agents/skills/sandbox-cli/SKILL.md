@@ -59,9 +59,9 @@ sb snapshot <name>  /  sb restore <name>  /  sb reset   # before risky DB change
 
 ```sh
 sb exec --remote <R> --workspace <ws> --timeout 3600 --detach --request-id <id> -- <argv...>
-sb job-status <id> --remote <R> --wait --follow-children    # exit 75 = still pending
-sb job-start --remote <R> --wait --wait-timeout 300 -- <argv...>   # default 300 s, max 480
-sb job-status <id> --remote <R> --json
+sb job-status <id> --remote <R> --wait --follow-children    # one wait, up to 300 s; exit 75 = still pending
+sb job-status <id> --remote <R> --wait --max-seconds 1800 --follow-children   # same, run in the background (max 7200)
+sb job-start --remote <R> --wait -- <argv...>                # submit and wait up to 300 s
 sb job-output <id> --remote <R> --stream stderr --tail-bytes 8192 --wait-seconds 20 --json
 sb test --wait                               # follow a remote test job, exit with its code
 sb ci run .github/workflows/<f>.yml --remote <R> --workspace ci-run --timeout 1200 --json
@@ -72,8 +72,8 @@ sb deploy --remote <R> --ensure --expose
 - Remote submission deploys the exact local working tree first, including
   uncommitted and untracked files. Named workspaces are reusable; matrix cells
   use isolated labels and explicit cleanup.
-- `--detach` proves only acceptance. Poll to a terminal lifecycle; report failures
-  with their output. Exit 75 (`pending`) means run `resume_cmd`, never resubmit. Lost
+- Do not poll. Run the receipt's `resume_cmd` once, or its longer `background_wait_cmd` in
+  a background shell. Exit 75 (`pending`): run `resume_cmd` again, never resubmit. Lost
   output is `acceptance_unknown`: replay the identical `--request-id`, never a new one.
 - Prefer the co-located remote MCP server for live remote job status/output.
 - `sb ci preflight <workflow> --remote <R> --json` before `ci run`;
@@ -85,16 +85,16 @@ sb deploy --remote <R> --ensure --expose
 
 ```sh
 sb host stack up --remote <R> --template sandbox.hosting.yml --name <slug> --plan --json
-sb host stack up --remote <R> --template sandbox.hosting.yml --name <slug> --confirm --json
-sb host stack down --remote <R> --name <slug> --confirm
+sb host stack up --remote <R> --template sandbox.hosting.yml --name <slug> --confirm --wait --json
+sb host stack down --remote <R> --name <slug> --confirm --wait
 sb host status --remote <R> --name <slug> --json
-sb host logs --remote <R> --name <slug>
+sb host logs --remote <R> --name <slug> [--service <svc>]
 sb host share create --remote <R> --stack <slug> --json   # needs share.agent_mint: true
 sb host stack ttl --remote <R> --name <slug> --ttl 14d --confirm
 ```
 
-- On a joined remote, mutating `sb host ...` actions print a job receipt; read it with
-  `sb job-output <id> --remote <R>` (`not_accepted` is safe to rerun). `host stack list`
+- On a joined remote, mutating `sb host ...` actions print a job receipt (`not_accepted` is
+  safe to rerun). `--wait` on `stack up|down` and `apply` prints the final result instead. `host stack list`
   and `host status --all` read the server directly: no job, no receipt. Default TTL 3 days.
 - Front door, zones, lifetimes, sharing: [remote hosting](../../docs/remote-hosting.md),
   [login service](../../docs/login-service.md).

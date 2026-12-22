@@ -81,16 +81,25 @@ _GUIDE_INTENTS = (
          "snapshot restore rollback"),
         ("./sb apply --project-dir .", "Reconcile a live instance to its config in place.",
          "reconcile config update"),
+        ("./sb open mail", "Open the local instance's mail inbox (Mailpit).",
+         "mail email inbox mailpit"),
     )),
     ("remote-jobs", "Remote Jobs", (
         ("./sb job-status <id> --remote <R> --wait --follow-children",
-         "Wait for a durable job and its children to finish (exit 75 = still pending: rerun, never resubmit).",
+         "Wait up to 300 s for a job and its children (exit 75 = still pending: run it again, never resubmit).",
          "wait poll follow children nested job pending"),
-        ("./sb job-start --remote <R> --wait --wait-timeout 300 -- <argv...>",
-         "Submit and wait up to 300 s (max 480); needs a git checkout with a commit (--project-dir <git-repo>); exit 75 = pending: run resume_cmd.",
+        ("./sb job-status <id> --remote <R> --wait --max-seconds <time limit> --follow-children",
+         "The same wait as one background command, for a long job (at most 7200 s).",
+         "wait long background job"),
+        ("./sb job-start --remote <R> --wait -- <argv...>",
+         "Submit and wait up to 300 s; needs a git checkout with a commit (--project-dir <git-repo>); exit 75 = pending: run resume_cmd.",
          "wait timeout pending job start submit git checkout"),
         ("./sb job-status <id> --remote <R> --json", "Read one durable job's lifecycle.",
          "job poll state"),
+        ("./sb job-artifact-get <child-id> <artifact-id> --remote <R> --output-file <file>",
+         "Fetch a file a job made, whole: declare it in a test plan step's artifacts, run `./sb test matrix --plan <plan>`, "
+         "then list ids with job-artifacts. Never print base64: job-output may remove parts of it.",
+         "fetch download copy file image base64 artifact"),
         ("./sb job-output <id> --remote <R> --stream stderr --tail-bytes 8192 --wait-seconds 20 --json",
          "Read bounded retained job output.", "job output logs tail wait"),
         ("./sb ci run .github/workflows/<file>.yml --remote <R> --workspace ci-run --timeout 1200 --json",
@@ -99,13 +108,18 @@ _GUIDE_INTENTS = (
     ("hosted-stacks", "Hosted Stacks", (
         ("./sb host stack list --remote <R> --json", "List stacks on a remote.",
          "stacks hosted inventory"),
-        ("./sb host stack up --remote <R> --template sandbox.hosting.yml --name <slug> --confirm --json",
-         "Deploy a per-slug stack from a committed template (--plan previews).",
+        ("./sb host stack up --remote <R> --template sandbox.hosting.yml --name <slug> --confirm --wait --json",
+         "Deploy a per-slug stack from a committed template and wait for the result (--plan previews).",
          "deploy create start hosted"),
         ("./sb host stack down --remote <R> --name <slug> --confirm",
          "Stop and remove one stack.", "stop teardown hosted"),
-        ("./sb host logs --remote <R> --name <slug>", "Read a stack's recent service logs.",
+        ("./sb host logs --remote <R> --name <slug>",
+         "Read a stack's recent service logs (add --service <svc> for one service).",
          "logs debug hosted"),
+        ("./sb host exec --remote <R> --name <slug> --service mailpit -- "
+         "wget -qO- 'http://127.0.0.1:8025/api/v1/messages?limit=5'",
+         "List the newest mail a hosted stack caught in its Mailpit service.",
+         "mail email inbox mailpit hosted stack"),
         ("./sb host share create --remote <R> --stack <slug> --json",
          "Make a share link for a private stack.", "share link private hosted"),
     )),
@@ -1081,8 +1095,10 @@ def cmd_exec(cfg, args) -> None:
                     pass
                 return
         if args.detach:
+            from sandbox.application.job_wait import print_wait_command, with_wait_command
+            wait_remote = target.remote_name if target.kind == "remote" else None
             if args.json:
-                print(json.dumps(accepted))
+                print(json.dumps(with_wait_command(accepted, wait_remote)))
             else:
                 target_info = accepted.get("target", {})
                 target_name = target_info.get("remote") or target_info.get("kind") or target.remote_name or target.kind
@@ -1091,6 +1107,7 @@ def cmd_exec(cfg, args) -> None:
                       f"workspace={accepted.get('workspace', target.workspace_label)} "
                       f"deadline={deadline.get('seconds', policy.deadline_seconds)}s "
                       f"source={deadline.get('source', submission.deadline_source)}")
+                print_wait_command(accepted, wait_remote)
             return
         service = durable_job_dependencies()["job_service"]
         while True:

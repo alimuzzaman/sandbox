@@ -282,6 +282,36 @@ class JobCliTests(unittest.TestCase):
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
                 parser.parse_args(["a" * 32, "--local", "--remote", "r"])
 
+    def test_start_names_the_wait_command_but_a_controllers_receipt_stays_unchanged(self):
+        parser = __import__("argparse").ArgumentParser()
+        configure_start_parser(parser)
+        target = SimpleNamespace(kind="local", project_root="/project", remote_name=None,
+                                 workspace_label="default", runtime_policy={},
+                                 sources={"identity": "project:cli"})
+        receipt = {"ok": True, "job_id": "a" * 32, "deadline": {"seconds": 900}}
+
+        def start(*options):
+            out, err = StringIO(), StringIO()
+            with patch("sandbox.commands.jobs_runtime.durable_job_dependencies", return_value={
+                    "target_service": SimpleNamespace(resolve=lambda _request: target),
+                    "job_service": SimpleNamespace(submit=lambda _s: dict(receipt))}), \
+                    patch("sandbox.commands.jobs_runtime._require_local_executable"), \
+                    redirect_stdout(out), redirect_stderr(err):
+                cmd_job_start(None, parser.parse_args(
+                    ["--project-dir", "/project", "--local", *options, "--", "true"]))
+            return out.getvalue(), err.getvalue()
+        wait = "sb job-status " + "a" * 32 + " --local --wait"
+        printed = json.loads(start("--json")[0])
+        self.assertEqual(printed["resume_cmd"], wait + " --follow-children")
+        self.assertEqual(printed["background_wait_cmd"], wait + " --max-seconds 900 --follow-children")
+        out, err = start()
+        self.assertNotIn("job-status", out)
+        self.assertIn(printed["resume_cmd"], err)
+        self.assertIn(printed["background_wait_cmd"], err)
+        from_controller, err = start("--json", "--source-identity", "sha256:" + "a" * 64)
+        self.assertEqual(json.loads(from_controller), receipt)
+        self.assertEqual(err, "")
+
     def test_start_refuses_missing_local_executable_before_submission(self):
         parser = __import__("argparse").ArgumentParser()
         configure_start_parser(parser)

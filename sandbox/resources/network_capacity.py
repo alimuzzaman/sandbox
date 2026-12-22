@@ -129,6 +129,53 @@ def _release_commands(rows: list[dict], remote_name: str | None) -> list[str]:
             f"./sb workspace reap --remote {remote} --confirm" for workspace in seen]
 
 
+# The check gave no answer: SSH or Docker was slow, a probe command failed, or
+# the range store did not reply. None of these measured the capacity.
+_UNCHECKED_REASONS = frozenset({
+    "probe_output_unavailable", "probe_output_ambiguous", "probe_failed", "probe_not_successful",
+    "network_ipam_unavailable", "range_store_unavailable",
+})
+UNCHECKED_ERROR = (
+    "Sandbox could not check Docker network capacity on the remote; this does not mean the "
+    "remote is full. Nothing was submitted")
+UNCHECKED_GUIDANCE = (
+    "Run the same command again in a minute. If the check keeps failing, inspect the remote's "
+    "Docker address pools.")
+
+
+def could_not_check(decision: Any) -> bool:
+    """Whether a refusal means "no answer", as opposed to a measured shortage."""
+    evidence = decision.get("evidence") if isinstance(decision, dict) else None
+    return (isinstance(evidence, dict)
+            and decision.get("code") == "docker_network_capacity_unavailable"
+            and evidence.get("reason") in _UNCHECKED_REASONS)
+
+
+def unchecked_fields(decision: Any) -> dict:
+    """What a public refusal says differently when the check gave no answer."""
+    return {"error": UNCHECKED_ERROR, "retryable": True} if could_not_check(decision) else {}
+
+
+def mark_unchecked(decision: dict) -> dict:
+    """Make a refusal retryable when it only reports that the check failed."""
+    if not could_not_check(decision):
+        return decision
+    return {**decision, "retryable": True,
+            "recovery": {**decision["recovery"], "guidance": UNCHECKED_GUIDANCE}}
+
+
+def range_store_unavailable(remote_name: str | None, required_subnets: int) -> dict:
+    """The refusal when the pools do not cover the run and the ranges are unknown."""
+    return mark_unchecked(_blocked(
+        code="docker_network_capacity_unavailable",
+        state="unavailable",
+        remote_name=remote_name,
+        capacity={"status": "unavailable", "usable_subnets": None,
+                  "required_subnets": required_subnets},
+        evidence={"status": "unavailable", "reason": "range_store_unavailable"},
+    ))
+
+
 def _blocked(
     *,
     code: str,

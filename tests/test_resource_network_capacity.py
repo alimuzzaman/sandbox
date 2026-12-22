@@ -779,14 +779,47 @@ class RangeAdmissionTests(unittest.TestCase):
         self.assertEqual(result["release_commands"], ["./sb workspace release site-a --remote vps; ./sb workspace reap --remote vps --confirm"])
         self.assertNotIn("10.200", json.dumps(result))
 
-    def test_an_unreachable_range_store_keeps_the_pool_decision(self):
+    def test_a_failed_check_is_retryable_and_never_reads_as_a_shortage(self):
+        from sandbox.transports.remote_jobs import RemoteJobAdmissionError
+        answers = {
+            "timeout": lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("slow")),
+            "no output": lambda *_a, **_k: SimpleNamespace(returncode=255, stdout="", stderr=""),
+            "docker timed out": lambda *_a, **_k: SimpleNamespace(
+                returncode=0, stderr="", stdout=json.dumps(
+                    {"ok": False, "status": "unavailable", "code": "docker_timeout"}) + "\n"),
+        }
+        for name, answer in answers.items():
+            with self.subTest(name), patch.object(_remote, "ssh_run", side_effect=answer):
+                decision = _remote.remote_network_capacity_admission(
+                    {"ssh": "host"}, remote_name="vps")
+                payload = RemoteJobAdmissionError(decision).to_payload()
+                self.assertFalse(decision["ok"])
+                self.assertIs(decision["retryable"], True)
+                self.assertIs(payload["retryable"], True)
+                self.assertIn("could not check", payload["error"])
+                self.assertIn("Run the same command again", payload["recovery"]["guidance"])
+                self.assertIs(json.loads(str(
+                    _remote.NetworkCapacityAdmissionError(decision)))["retryable"], True)
+
+    def test_a_measured_shortage_is_not_retryable(self):
+        from sandbox.transports.remote_jobs import RemoteJobAdmissionError
+        for decision in (
+                evaluate_network_capacity(NO_POOLS, remote_name="vps"),
+                evaluate_network_capacity({"status": "partial"}, remote_name="vps")):
+            payload = RemoteJobAdmissionError(decision).to_payload()
+            self.assertIs(payload["retryable"], False)
+            self.assertIn("blocked by Docker network capacity", payload["error"])
+
+    def test_an_unreachable_range_store_is_reported_as_not_checked(self):
         def run(entry, command, timeout=30):
             if command.startswith("sudo -n "):
                 return SimpleNamespace(returncode=0, stdout=json.dumps(NO_POOLS) + "\n", stderr="")
             raise OSError("ssh: token=secret")
         with patch.object(_remote, "ssh_run", side_effect=run):
             result = _remote.remote_network_capacity_admission({"ssh": "host"}, remote_name="vps")
-        self.assertEqual(result["evidence"]["reason"], "missing_pool_evidence")
+        self.assertEqual(result["evidence"]["reason"], "range_store_unavailable")
+        self.assertIs(result["retryable"], True)
+        self.assertNotIn("network-range propose", json.dumps(result))
         self.assertNotIn("secret", json.dumps(result))
 
 

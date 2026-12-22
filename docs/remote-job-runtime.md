@@ -726,7 +726,11 @@ status and ownership. Active rows are scanned separately from finished rows.
 ### A stuck remote source lock
 
 Publishing a project's source to a remote takes a lock directory beside its
-`deploy-src` checkout. When the SSH session of that sync is lost (a timeout), its
+`deploy-src` checkout. While another start of the project copies its source, a new one
+is refused with `remote_materialization_busy` and `retryable: true`, and the message says
+to start it again in about 15 seconds. Nothing was accepted.
+
+When the SSH session of a sync is lost (a timeout), its
 completion is unknown and the lock stays, so every later `job-start` for that project
 gets `remote source materialization lock is busy`. The controller records that
 operation id under `$SANDBOX_HOME/runtime/remote-materialization/pending.json`.

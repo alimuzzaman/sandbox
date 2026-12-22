@@ -220,8 +220,9 @@ def _transient_remote_error(exc: BaseException, args) -> RemoteJobTransportError
         # The message names the local path; the fixed text does not.
         code, message, retryable = exc.error_code, exc.public_message, False
     elif isinstance(exc, RemoteMaterializationBusy):
-        # Names an unsettled operation to inspect; a plain retry does not clear it.
-        code, message, retryable = "remote_materialization_busy", str(exc), False
+        # Nothing was accepted. A holder at work releases the lock soon; an
+        # unsettled operation must be inspected, a plain retry does not clear it.
+        code, message, retryable = "remote_materialization_busy", str(exc), exc.live
         operation_id = getattr(exc, "operation_id", None)
         if operation_id is not None:
             detail = {"operation_id": operation_id}

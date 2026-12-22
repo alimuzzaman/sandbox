@@ -2933,6 +2933,25 @@ def _reconcile_recorded_materialization(remote, target_path: str) -> str | None:
     return operation_id
 
 
+def _materialization_holder_is_live(remote, target_path: str) -> bool:
+    """Whether the lock's holder runs a step now, wrote something in the last 30 s or is done.
+
+    Reads only: taking the flock, even for a moment, would fail the holder's next step.
+    Anything unclear is not live, and the refusal then says only what is known.
+    """
+    from sandbox.workspaces.checkout import materialization_lock_name
+
+    lock = shlex.quote(posixpath.join(posixpath.dirname(target_path.rstrip("/")),
+                                      materialization_lock_name(target_path)))
+    try:
+        return ssh_run(remote, (
+            f'test ! -e {lock} || '
+            f'{{ i=$(stat -c %i {lock}/control 2>/dev/null) && grep -q ":$i " /proc/locks; }} || '
+            f'find {lock} -maxdepth 1 -mmin -0.5 2>/dev/null | grep -q .'), timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 @contextmanager
 def _remote_materialization_lock(remote: dict, target_path: str):
     """Retain physical exclusion whenever remote cessation is unproven."""
@@ -2950,13 +2969,19 @@ def _remote_materialization_lock(remote: dict, target_path: str):
                 pending = recorded_materialization_operations(remote).get(target_path)
                 holder = pending or busy.operation_id
                 name = _materialization_key(remote) or "REMOTE"
-                raise RemoteMaterializationBusy(
+                live = pending is None and _materialization_holder_is_live(remote, target_path)
+                refusal = RemoteMaterializationBusy(
                     "remote source materialization lock is busy"
                     + (f" (operation {pending} of an earlier sync is still unsettled)" if pending
                        else f" (held by operation {holder})" if holder else "")
                     + f"; inspect with `sb remote materialization inspect {name}"
                     + (f" --operation-id {holder}" if holder else " --operation-id OPERATION_ID")
-                    + " --project-dir DIR`", operation_id=holder) from None
+                    + " --project-dir DIR`"
+                    + (". Another start of this project is copying its source right now; "
+                       "start this one again in about 15 seconds." if live else ""),
+                    operation_id=holder)
+                refusal.live = live
+                raise refusal from None
             # Bind the new lease before acquiring, so a lost response records
             # this operation, not the one just released.
             lease = RemoteMaterializationLease(remote, target_path, ssh_run)

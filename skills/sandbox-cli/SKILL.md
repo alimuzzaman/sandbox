@@ -69,12 +69,12 @@ sb job-retry <id> --remote <R> --request-id <new-id> --json   # terminal jobs on
 sb deploy --remote <R> --ensure --expose
 ```
 
-- Remote submission deploys the exact local working tree first, including
-  uncommitted and untracked files. Named workspaces are reusable; matrix cells
-  use isolated labels and explicit cleanup.
+- Remote submission deploys the exact local working tree first, with uncommitted and untracked
+  files. Named workspaces are reusable; matrix cells use isolated labels and explicit cleanup.
 - Do not poll. Run the receipt's `resume_cmd` once, or its longer `background_wait_cmd` in
   a background shell. Exit 75 (`pending`): run `resume_cmd` again, never resubmit. Lost
   output is `acceptance_unknown`: replay the identical `--request-id`, never a new one.
+- Read a finished job's `log_digest` (failed tests, summary and error lines) before its log.
 - Prefer the co-located remote MCP server for live remote job status/output.
 - `sb ci preflight <workflow> --remote <R> --json` before `ci run`;
   `--runtime none` for workflows that need no WordPress, `--as-runner` for

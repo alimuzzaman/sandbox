@@ -35,9 +35,13 @@ import time
 import uuid
 from typing import Any, Callable
 
+from sandbox.jobs import digest
+
 # Long enough for most jobs and still under a 10-minute agent shell limit. A
 # shorter default made agents poll in a loop.
 WAIT_DEFAULT_SECONDS = 300
+# How long a wait that saw a job fail looks again for the digest of its log.
+DIGEST_SECONDS = 2.0
 # The longest wait inside one ordinary agent shell call (`host ... --wait`).
 SHELL_WAIT_SECONDS = 480
 # An explicit wait may be this long, for a caller that runs it in the background.
@@ -247,6 +251,7 @@ class JobObserver:
         """Return ("terminal"|"pending"|"unavailable", last good state)."""
         last_good = None
         failures = 0
+        running = False
         offered = first
         while True:
             if offered is not None:
@@ -260,7 +265,8 @@ class JobObserver:
                 failures = 0
                 last_good = state
                 if state.get("lifecycle") in TERMINAL:
-                    return "terminal", state
+                    return "terminal", self._with_digest(job_id, state, deadline) if running else state
+                running = True
             remaining = deadline - self.clock()
             if failures >= self.max_read_failures:
                 return "unavailable", last_good
@@ -269,6 +275,16 @@ class JobObserver:
             # Back off on read failures, inside the same budget.
             delay = self._read_interval() * (2 ** (failures - 1) if failures else 1)
             self.sleep(min(delay, remaining))
+
+    def _with_digest(self, job_id: str, state: dict, deadline: float) -> dict:
+        """Look again, briefly: a job's end is published before the digest of its log."""
+        until = min(deadline, self.clock() + DIGEST_SECONDS)
+        while digest.pending(state) and self.clock() < until:
+            self.sleep(min(.25, until - self.clock()))
+            again = self._read(job_id)
+            if again is not None and again.get("lifecycle") == state["lifecycle"]:
+                state = again
+        return state
 
     # -- outcome -----------------------------------------------------------
     def observe(self, job_id: str, *, budget_seconds: int, request_id: str | None = None,
@@ -299,11 +315,11 @@ class JobObserver:
             output_cmd = shlex.join(["sb", "job-output", job_id,
                                      *(["--remote", self.remote] if self.remote else ["--local"])])
             return out(**delivery, status=lifecycle, error_code=f"job_{lifecycle}",
-                       error=_child_error(state), tail_output=self._tail(job_id),
+                       error=_child_error(state), tail_output=self._tail(job_id), **digest.field(state),
                        resume_cmd=None, next_step=f"Inspect `{output_cmd}`.")
         children = state.get("child_jobs") if follow_children else None
         if not children:
-            return out(**delivery, ok=True, status="succeeded", resume_cmd=None)
+            return out(**delivery, ok=True, status="succeeded", resume_cmd=None, **digest.field(state))
         return self._follow_children(state, children, deadline, out, delivery)
 
     def _follow_children(self, parent: dict, children: object, deadline: float,
@@ -343,7 +359,7 @@ class JobObserver:
                 return out(**merged, status="child_" + str(child.get("lifecycle")),
                            child_job_id=child_id, child_status=child.get("lifecycle"),
                            error_code=f"child_job_{child.get('lifecycle')}",
-                           error=_child_error(child), tail_output=self._tail(child_id),
+                           error=_child_error(child), tail_output=self._tail(child_id), **digest.field(child),
                            resume_cmd=None,
                            next_step=f"The parent was accepted but child job {child_id} "
                                      "did not succeed.")
@@ -559,8 +575,9 @@ def wait_details_text(summary: dict) -> str:
         lines.append(line)
         if summary.get("next_step"):
             lines.append(summary["next_step"])
-        if summary.get("tail_output"):
+        if summary.get("tail_output") and not digest.field(summary):
             lines.append(summary["tail_output"].rstrip())
+    lines.extend(digest.field(summary).values())
     lines.extend(url for url in summary.get("urls") or () if isinstance(url, str))
     return "\n".join(lines)
 

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from sandbox.application.context import durable_job_dependencies
 from sandbox.application.target_service import TargetResolutionError, exact_project_target
+from sandbox.jobs import digest
 from sandbox.jobs.models import (ArtifactQuery, JobSubmission, OutputQuery, SourceIdentity,
                                  TargetRequest, normalize_output_page_bytes,
                                  normalize_output_wait_seconds)
@@ -566,6 +567,8 @@ def _job_observer(read_state, owner, *, remote: str | None, interval: float):
         read_tail = lambda job_id: owner.read_output(remote, job_id, tail_bytes=TAIL_BYTES)
     else:
         read_tail = lambda job_id: owner.read_output(job_id, OutputQuery(tail_bytes=TAIL_BYTES))
+        read_local = read_state
+        read_state = lambda job_id: digest.attach(read_local(job_id), owner)
     return JobObserver(read_state, remote=remote, read_tail=read_tail, interval=interval)
 
 
@@ -852,7 +855,7 @@ def cmd_job_status(_cfg, args) -> None:
         owner, interval = service, .2
         read_state = lambda job_id: service.get(job_id)
         try:
-            result = read_state(args.job_id)
+            result = digest.attach(read_state(args.job_id), service)
         except JobNotFound:
             missing = _local_job_not_found(args.job_id)
             if args.json:
@@ -880,6 +883,8 @@ def cmd_job_status(_cfg, args) -> None:
                                             "source": result.get("deadline_source")}
     print(f"{result['job_id']} {result['lifecycle']} ({result['health']}) target={target_name} "
           f"workspace={workspace} deadline={deadline.get('seconds')}s source={deadline.get('source')}")
+    if details := digest.status_text(result):
+        print(details)
 
 
 @_remote_home_cached

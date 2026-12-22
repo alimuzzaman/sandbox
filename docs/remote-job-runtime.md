@@ -176,6 +176,31 @@ waits up to 480 seconds for the server job and its apply job, then prints one do
 the receipt, the outcome, and the command's own result under `result`. The exit codes
 are the same. Without `--wait` these commands print the receipt and return at once.
 
+### The digest of a finished job's log
+
+After a job has ended and its slot is free, its supervisor gives a child process 5 seconds
+to write a digest of the log, at most 4 KB, to `output/digest.json` in the job's folder. `sb job-status JOB` and a wait on the
+job print it, with `--json` as `log_digest`. In plain text it takes the place of the raw end
+of the log.
+
+- It quotes the log and judges nothing. The verdict is the job's state and exit code.
+- A job that did not succeed shows the names of the failed tests with their first error
+  line, the last summary lines of the test runners, the last error lines, and the last 5
+  lines of the log where those do not have them already. A job that succeeded shows only
+  the summary lines.
+- It knows PHPUnit, Vitest, Python `unittest`, Node's test runner and Playwright, also
+  inside the result of `sb ci run`.
+- The first line is `only the end of the log was read` when that is so: more than 1 MiB or
+  20,000 lines in a stream, output that was cut before it was stored, or a CI cell cut at
+  `--output-limit`.
+- It is redacted like the log, after CI JSON and colour codes are decoded, and again before
+  it is written. It has the log's permissions and is removed with the log.
+- Without a digest a status reads as before. That is the case when there was nothing to
+  quote, the disk was full, the 5 seconds were over, or the job ran on an older runtime.
+- A plain status never waits for a digest. A wait that saw the job fail looks again for up
+  to 2 seconds.
+- A matrix parent does not carry the digests of its children. Read the child's status.
+
 `job-output --stream` is for retained `combined`, `stdout`, and `stderr` logs.
 Resource samples are a separate bounded control-plane document retrieved with
 `job-metrics`; use `job-status` for the live health summary.

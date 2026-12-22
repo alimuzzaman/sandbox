@@ -60,6 +60,11 @@ RUNTIME_PRODUCERS = (
     "sandbox/workspaces/checkout.py",
 )
 
+# Receivers run only after they named the producer's contract in
+# ``job-capabilities``. An older runtime never gets the command, so its shape
+# does not raise the ``job.exec`` minimum; a change needs a new contract name.
+NEGOTIATED_PRODUCERS = ("sandbox/workspaces/staged_source.py",)
+
 # Controller-side transports plus the programs they execute on the remote,
 # then the runtime-side response producers.
 SHAPE_SOURCES = (
@@ -93,7 +98,7 @@ SHAPE_SOURCES = (
     "sandbox/hosting/coordination/program.py",
     "sandbox/hosting/server_login_url.py",
     "sandbox/hosting/server_share.py",
-) + RUNTIME_PRODUCERS
+) + NEGOTIATED_PRODUCERS + RUNTIME_PRODUCERS
 
 # Verbs whose own payloads decide whether an older runtime can serve them.
 # ``control_shapes.json`` records, per verb, the digest of these sources'

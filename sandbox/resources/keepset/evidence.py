@@ -36,6 +36,8 @@ import subprocess
 import time
 from typing import Any
 
+from sandbox.workspaces.staged_source import START_REFS, start_in_progress
+
 from .policy import parse_size, KeepSetPolicyError
 
 Runner = Callable[[list, float], tuple]
@@ -439,14 +441,16 @@ def git_state(path: str | Path, run: Runner = default_run) -> tuple[str, str]:
     head = out.strip().lower()
     if code != 0 or not _SHA.fullmatch(head):
         return "unverifiable", "head_unreadable"
-    code, out, _err = run([*git, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"],
-                          GIT_TIMEOUT)
+    code, out, _err = run([*git, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads",
+                           START_REFS], GIT_TIMEOUT)
     if code != 0:
         return "unverifiable", "refs_unreadable"
     tips: dict[str, list[str]] = {}
     for line in out.splitlines():
         sha, _, ref = line.strip().partition(" ")
-        if _SHA.fullmatch(sha) and ref:
+        if start_in_progress(ref):
+            return "unverifiable", "job_start_in_progress"
+        if _SHA.fullmatch(sha) and ref and not ref.startswith(START_REFS):
             tips.setdefault(sha, []).append(ref)
     code, out, _err = run([*git, "symbolic-ref", "-q", "HEAD"], GIT_TIMEOUT)
     symbolic = out.strip() if code == 0 else None

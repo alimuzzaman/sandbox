@@ -124,9 +124,10 @@ def adopt_execution_capabilities(name, record, request):
     from sandbox.hosting.server_cli_dispatch import STACK_REF_CONTRACT
     from sandbox.commands.preview_server import CONTRACT as PREVIEW_CONTRACT
     from sandbox.hosting.publisher_proof import CONTRACT as PUBLISHER_PROOF_CONTRACT
+    from sandbox.workspaces.staged_source import CAPABILITY_KEY, CONTRACT as STAGED_SOURCE_CONTRACT
     known = {'job.exec', 'job.execution-policy.v1', ACCEPTANCE_CONTRACT,
              'job.server-cli.v1', 'job.source-content.v1', STACK_REF_CONTRACT, PREVIEW_CONTRACT,
-             PUBLISHER_PROOF_CONTRACT}
+             PUBLISHER_PROOF_CONTRACT, STAGED_SOURCE_CONTRACT}
     if (observed.get('ok') is not True or not isinstance(values, list)
             or any(not isinstance(value, str) or value not in known for value in values)
             or len(set(values)) != len(values)
@@ -140,7 +141,8 @@ def adopt_execution_capabilities(name, record, request):
                                              reason=RECORD_INVALID)
     # Current discovery replaces known component claims. A prior installation
     # must not lend an absent contract to a downgraded/replaced service.
-    capabilities = sorted((set(old) - known) | set(values))
+    staged = {STAGED_SOURCE_CONTRACT} & set(observed.get(CAPABILITY_KEY) or ())
+    capabilities = sorted((set(old) - known) | set(values) | staged)
     if capabilities == old:
         return record
     from sandbox.core._remote import put_remote

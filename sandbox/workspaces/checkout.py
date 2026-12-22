@@ -389,119 +389,121 @@ def _remove_entry(parent_fd: int, name: str) -> None:
         os.unlink(name, dir_fd=parent_fd)
 
 
-def _move_children(source_fd: int, destination_fd: int, *,
-                   rename: Callable[..., object]) -> None:
-    for name in tuple(os.listdir(source_fd)):
-        rename(name, name, src_dir_fd=source_fd, dst_dir_fd=destination_fd)
+@contextmanager
+def _within(directory: str | None, *parents: int):
+    """Descriptors of this directory in each parent, or of the parents themselves."""
+    opened: list[int] = []
+    try:
+        if directory is not None:
+            for parent in parents:
+                opened.append(_open_directory(directory, parent))
+        yield opened or parents
+    finally:
+        for descriptor in opened:
+            os.close(descriptor)
 
 
 def _publish(staging_name: str, plan: MaterializationPlan, parent_fd: int, *,
              rename: Callable[..., object]) -> None:
+    """Replace every entry of the workspace, or undo exactly the moves that were made.
+
+    The workspace and the top-level directories on both sides keep their inodes:
+    Compose may have them mounted.
+    """
+    workspace_name = plan.workspace_path.name
     expected = plan.workspace_identity_fs
-    observed = _workspace_identity(parent_fd, plan.workspace_path.name)
-    if observed != expected:
+    if _workspace_identity(parent_fd, workspace_name) != expected:
         raise WorkspaceMaterializationError(
             "workspace_identity_changed", "workspace path identity changed")
-    if expected is None:
-        os.mkdir(plan.workspace_path.name, mode=0o700, dir_fd=parent_fd)
-        expected = _workspace_identity(parent_fd, plan.workspace_path.name)
-    backup_name = f".{plan.workspace_path.name}.backup-{secrets.token_hex(8)}"
-    os.mkdir(backup_name, mode=0o700, dir_fd=parent_fd)
-    workspace_fd = _open_directory(plan.workspace_path.name, parent_fd)
-    staging_fd = _open_directory(staging_name, parent_fd)
-    backup_fd = _open_directory(backup_name, parent_fd)
-    original_names: set[str] = set()
-    backed_entries: set[str] = set()
-    preserved_directories: set[str] = set()
-    preserved_original_children: dict[str, set[str]] = {}
-    preserved_backed_children: dict[str, set[str]] = {}
+    backup_name = f".{workspace_name}.backup-{secrets.token_hex(8)}"
+    moves: list[tuple[str | None, str, int, int]] = []
+
+    def move(directory: str | None, names: list[str] | None, source: int, target: int) -> None:
+        with _within(directory, source, target) as (source_fd, target_fd):
+            for name in os.listdir(source_fd) if names is None else names:
+                rename(name, name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+                moves.append((directory, name, source, target))
+
+    def is_directory(name: str, parent: int) -> bool:
+        return stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
+
+    descriptors = [_open_directory(staging_name, parent_fd)]
     try:
+        # Nothing below may fail for want of knowing what was there: read it all first.
+        staging_fd = descriptors[0]
+        staged = os.listdir(staging_fd)
+        if expected is None:
+            os.mkdir(workspace_name, mode=0o700, dir_fd=parent_fd)
+            expected = _workspace_identity(parent_fd, workspace_name)
+        workspace_fd = _open_directory(workspace_name, parent_fd)
+        descriptors.append(workspace_fd)
         if _identity(os.fstat(workspace_fd)) != expected:
             raise WorkspaceMaterializationError(
                 "workspace_identity_changed", "workspace path identity changed")
-        staged_names = set(os.listdir(staging_fd))
-        original_names = set(os.listdir(workspace_fd))
-        for name in tuple(original_names):
-            current = os.stat(name, dir_fd=workspace_fd, follow_symlinks=False)
-            incoming = None
-            if name in staged_names:
-                incoming = os.stat(name, dir_fd=staging_fd, follow_symlinks=False)
-            if (incoming is not None and stat.S_ISDIR(current.st_mode)
-                    and stat.S_ISDIR(incoming.st_mode)):
-                os.mkdir(name, mode=0o700, dir_fd=backup_fd)
-                current_fd = _open_directory(name, workspace_fd)
-                incoming_fd = _open_directory(name, staging_fd)
-                saved_fd = _open_directory(name, backup_fd)
-                preserved_directories.add(name)
-                preserved_original_children[name] = set(os.listdir(current_fd))
-                preserved_backed_children[name] = set()
-                try:
-                    for child in tuple(os.listdir(current_fd)):
-                        rename(child, child, src_dir_fd=current_fd,
-                               dst_dir_fd=saved_fd)
-                        preserved_backed_children[name].add(child)
-                    _move_children(incoming_fd, current_fd, rename=rename)
-                finally:
-                    os.close(saved_fd)
-                    os.close(incoming_fd)
-                    os.close(current_fd)
-                os.rmdir(name, dir_fd=staging_fd)
-                staged_names.remove(name)
-            else:
-                rename(name, name, src_dir_fd=workspace_fd, dst_dir_fd=backup_fd)
-                backed_entries.add(name)
-        _move_children(staging_fd, workspace_fd, rename=rename)
-        if _workspace_identity(parent_fd, plan.workspace_path.name) != expected:
-            raise WorkspaceMaterializationError(
-                "workspace_identity_changed", "workspace path identity changed")
-    except Exception:
+        original = os.listdir(workspace_fd)
+        shared = [name for name in original if name in staged
+                  and is_directory(name, workspace_fd) and is_directory(name, staging_fd)]
+        os.mkdir(backup_name, mode=0o700, dir_fd=parent_fd)
         try:
-            for name in tuple(os.listdir(workspace_fd)):
-                if name in preserved_directories:
-                    current_fd = _open_directory(name, workspace_fd)
-                    try:
-                        for child in tuple(os.listdir(current_fd)):
-                            if (child not in preserved_original_children[name]
-                                    or child in preserved_backed_children[name]):
-                                _remove_entry(current_fd, child)
-                    finally:
-                        os.close(current_fd)
-                elif name in backed_entries or name not in original_names:
-                    _remove_entry(workspace_fd, name)
-            for name in tuple(os.listdir(backup_fd)):
-                if name in preserved_directories:
-                    current_fd = _open_directory(name, workspace_fd)
-                    saved_fd = _open_directory(name, backup_fd)
-                    try:
-                        _move_children(saved_fd, current_fd, rename=os.rename)
-                    finally:
-                        os.close(saved_fd)
-                        os.close(current_fd)
-                    os.rmdir(name, dir_fd=backup_fd)
-                else:
-                    os.rename(name, name, src_dir_fd=backup_fd,
-                              dst_dir_fd=workspace_fd)
-            if plan.workspace_identity_fs is None:
-                os.close(workspace_fd)
-                workspace_fd = -1
-                os.rmdir(plan.workspace_path.name, dir_fd=parent_fd)
-            os.rmdir(backup_name, dir_fd=parent_fd)
+            backup_fd = _open_directory(backup_name, parent_fd)
+            descriptors.append(backup_fd)
+            for name in shared:
+                os.mkdir(name, mode=0o700, dir_fd=backup_fd)
+                move(name, None, workspace_fd, backup_fd)
+                move(name, None, staging_fd, workspace_fd)
+            move(None, [name for name in original if name not in shared], workspace_fd, backup_fd)
+            move(None, [name for name in staged if name not in shared], staging_fd, workspace_fd)
+            if _workspace_identity(parent_fd, workspace_name) != expected:
+                raise WorkspaceMaterializationError(
+                    "workspace_identity_changed", "workspace path identity changed")
         except Exception:
-            raise WorkspaceMaterializationError(
-                "workspace_publication_indeterminate",
-                "workspace publication rollback is indeterminate",
-            ) from None
-        raise
+            try:
+                for directory, name, source, target in reversed(moves):
+                    with _within(directory, target, source) as (target_fd, source_fd):
+                        if name in os.listdir(source_fd):  # A container wrote it since: keep both.
+                            raise FileExistsError(name)
+                        os.rename(name, name, src_dir_fd=target_fd, dst_dir_fd=source_fd)
+                with _within(backup_name, parent_fd) as (saved_fd,):
+                    for name in os.listdir(saved_fd):
+                        os.rmdir(name, dir_fd=saved_fd)
+                os.rmdir(backup_name, dir_fd=parent_fd)
+                if plan.workspace_identity_fs is None:
+                    os.rmdir(workspace_name, dir_fd=parent_fd)
+            except Exception:
+                raise WorkspaceMaterializationError(
+                    "workspace_publication_indeterminate",
+                    "workspace publication rollback is indeterminate",
+                ) from None
+            raise
     finally:
-        os.close(backup_fd)
-        os.close(staging_fd)
-        if workspace_fd >= 0:
-            os.close(workspace_fd)
-    try:
-        _remove_entry(parent_fd, backup_name)
-        os.rmdir(staging_name, dir_fd=parent_fd)
-    except OSError:
-        pass
+        for descriptor in descriptors:
+            os.close(descriptor)
+    # Whole again: this backup and those of killed publications are waste now.
+    retire_backups(parent_fd, workspace_name)
+    remove_waste(parent_fd, workspace_name)
+
+
+def retire_backups(parent_fd: int, name: str) -> None:
+    """Say that this workspace is whole, or gone; hold its admission guard.
+
+    A backup directory exists from before the first entry of a publication moves
+    until after the last. A killed publication leaves it, and ``verify_content``
+    then refuses the workspace until a later one has replaced every entry.
+    """
+    for entry in os.listdir(parent_fd):
+        if entry.startswith(f".{name}.backup-"):
+            os.rename(entry, f".{name}.staging-{secrets.token_hex(8)}",
+                      src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+
+
+def remove_waste(parent_fd: int, name: str) -> None:
+    """Delete this workspace's staging directories, never its backup; hold its guard."""
+    for entry in os.listdir(parent_fd):
+        if entry.startswith(f".{name}.staging-"):
+            try:
+                _remove_entry(parent_fd, entry)
+            except OSError:
+                pass  # The next start tries again.
 
 
 @contextmanager

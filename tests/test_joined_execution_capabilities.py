@@ -51,7 +51,20 @@ class JoinedExecutionCapabilityTest(unittest.TestCase):
                         side_effect=lambda name, **fields: {**self.record,
                             'capabilities': fields['capabilities']}):
             adopted = adopt_execution_capabilities('box', self.record, lambda argv: observed)
-        self.assertEqual(set(observed['capabilities']), set(adopted['capabilities']))
+        self.assertEqual({*observed['capabilities'], *observed['staged_source_capabilities']},
+                         set(adopted['capabilities']))
+        # An older controller refuses a server whose own list has a name it does not know.
+        self.assertNotIn('job.staged-source.v1', observed['capabilities'])
+
+    def test_staged_source_is_adopted_from_its_own_key_and_removed_on_downgrade(self):
+        staged = {**self.observed, 'staged_source_capabilities': ['job.staged-source.v1', 'job.staged-source.v9']}
+        with mock.patch('sandbox.core._remote.put_remote',
+                        side_effect=lambda name, **fields: {**self.record,
+                            'capabilities': fields['capabilities']}):
+            adopted = adopt_execution_capabilities('box', self.record, lambda argv: staged)
+            downgraded = adopt_execution_capabilities('box', adopted, lambda argv: self.observed)
+        self.assertEqual(set(adopted['capabilities']), {*self.observed['capabilities'], 'job.staged-source.v1'})
+        self.assertEqual(set(downgraded['capabilities']), set(self.observed['capabilities']))
 
     def setUp(self):
         self.record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',

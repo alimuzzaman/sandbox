@@ -397,6 +397,16 @@ class BoundTests(_Base):
             self.repository.mkdir()
             git(self.repository, "init", "-q", "-b", "main")
 
+    def test_a_repository_removed_during_the_planning_is_a_refusal_with_its_code(self):
+        printed, stdin = io.StringIO(), SimpleNamespace(buffer=io.BytesIO(b"[]\n"))
+        with patch("sandbox.resources.host_guard.host_runtime", return_value=self.root / "home" / "runtime"), \
+                patch("sandbox.workspaces.checkout.plan_materialization", side_effect=FileNotFoundError), \
+                patch.object(sys, "stdin", stdin), patch.object(sys, "stdout", printed):
+            status = staged_source._main([
+                "--project", "app", "--label", "remote", "--commit", self.commits[0], "--ref", "refs/x",
+                "--overlay-digest", str(dirty_overlay_fingerprint([], b"")), "--source-identity", "x"])
+        self.assertEqual((status, json.loads(printed.getvalue())["code"]), (1, "workspace_source_unavailable"))
+
 
 class CaptureTests(_Base):
     def deploy(self, during_push=lambda: None):

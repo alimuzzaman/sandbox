@@ -231,10 +231,15 @@ def stage(repository, workspace, *, commit: str, overlay_digest: str, deleted: l
     from sandbox.workspaces.content import content_digest, managed_checkout_publication
     if dirty_overlay_fingerprint(deleted, archive) != overlay_digest:
         raise WorkspaceMaterializationError("source_content_changed", "the uncommitted files did not arrive whole")
-    plan = plan_materialization(repository, workspace, source_identity=source_identity, source_commit=commit,
-                                workspace_label="remote", request_id=request_id,
-                                project_identity=project_identity)
-    parent_fd = os.open(plan.workspace_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    removed = WorkspaceMaterializationError(  # The clean-up was first.
+        "workspace_source_unavailable", "the project's repository was removed during this start")
+    try:
+        plan = plan_materialization(repository, workspace, source_identity=source_identity, source_commit=commit,
+                                    workspace_label="remote", request_id=request_id,
+                                    project_identity=project_identity)
+        parent_fd = os.open(plan.workspace_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise removed from None
     name = plan.workspace_path.name
     staging = plan.workspace_path.with_name(f".{name}.staging-{secrets.token_hex(8)}")
     step, published = "staging", None
@@ -262,9 +267,8 @@ def stage(repository, workspace, *, commit: str, overlay_digest: str, deleted: l
         _sweep(parent_fd, plan.workspace_path)
         return measured
     except (OSError, subprocess.SubprocessError, shutil.Error) as error:
-        if step == "staging" and not plan.source_path.exists():  # The clean-up was first.
-            raise WorkspaceMaterializationError(
-                "workspace_source_unavailable", "the project's repository was removed during this start") from None
+        if step == "staging" and not plan.source_path.exists():
+            raise removed from None
         if not isinstance(error, subprocess.SubprocessError):
             raise WorkspaceMaterializationError(
                 "workspace_materialization_failed", f"workspace materialization failed during {step}",

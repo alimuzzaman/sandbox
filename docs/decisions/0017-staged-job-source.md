@@ -102,6 +102,9 @@ jobs on a joined remote. Matrices, `sync`, server CLI jobs (`sb host`) and
 - Known limit: a push does not take the reclaim guard, so the cleanup can remove an idle
   repository between its last look and the push. That start is refused before a job is
   accepted, and the next one pushes everything again.
+- Known limit: what a container writes into a file of the new source while a failing
+  publication is undone is lost with that source. A start replaces the workspace's
+  source anyway, so such a write never outlived the next start.
 - After a kill a workspace can hold old and new entries until its next start. Its old
   entries are in the backup directory.
 - Ignored files that somebody put in the shared checkout, for example with

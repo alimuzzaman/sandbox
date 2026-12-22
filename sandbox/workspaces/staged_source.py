@@ -169,11 +169,15 @@ def _build(repository: Path, staging: Path, commit: str, deleted: list[str],
         path = _inside(staging, name)
         if path.is_symlink() or path.is_file():
             path.unlink()
+            for parent in path.parents:  # Git has no empty directories.
+                if parent == staging or os.listdir(parent):
+                    break
+                parent.rmdir()
     for member in files:
         path = _inside(staging, member.name)
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.is_dir() and not path.is_symlink():
-            path.rmdir()  # Emptied above; else it is an error.
+            path.rmdir()  # A submodule's; else it is an error.
         path.unlink(missing_ok=True)
         path.write_bytes(archive[member.offset_data:member.offset_data + member.size])
         path.chmod(member.mode & 0o755)

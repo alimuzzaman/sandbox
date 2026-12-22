@@ -23,7 +23,7 @@ from sandbox.transports.job_deploy import own_start_ref
 from sandbox.transports.remote_jobs import (
     RemoteJobTransport, RemoteJobTransportError, RemoteJobWorkspaceBusy)
 from sandbox.workspaces import content, staged_source
-from sandbox.workspaces.checkout import WorkspaceMaterializationError
+from sandbox.workspaces.checkout import WorkspaceMaterializationError, _publish, plan_materialization
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = "-workspace-0123456789abcd"
@@ -96,6 +96,17 @@ class ReceiverTests(_Base):
         after = self.repository.stat()
         self.assertEqual((tree(self.repository), after.st_mtime_ns), ({"work.txt": b"deployed"}, before.st_mtime_ns))
         self.assertEqual(self.leftovers(), [])
+
+    def test_a_tracked_directory_replaced_by_a_file_is_an_ordinary_edit(self):
+        (self.local / "docs" / "deep").mkdir(parents=True)
+        (self.local / "docs" / "deep" / "a.txt").write_text("a")
+        (self.local / "docs" / "b.txt").write_text("b")
+        commit = self.commit("three")
+        shutil.rmtree(self.local / "docs")
+        (self.local / "docs").write_text("a file now")
+        overlay = _remote.snapshot_dirty_overlay(self.local, *_remote.capture_uncommitted(self.local))
+        self.stage(commit, deleted=overlay["deleted"], archive=overlay["archive"])
+        self.assertEqual(tree(self.workspace()), tree(self.local))
 
     def test_an_unedited_workspace_reads_as_a_clean_pushed_commit_to_the_cleanup(self):
         from sandbox.resources.keepset.evidence import git_state
@@ -300,27 +311,49 @@ class BoundTests(_Base):
         self.stage(self.commits[0])
         self.assertEqual(self.leftovers(), [])
 
-    def test_the_cleanup_keeps_a_repository_with_a_start_and_lets_an_idle_one_go(self):
-        from sandbox.resources.keepset.evidence import activity_mtime, git_state
-        ref = self.push(self.commits[0])
+    def test_the_cleanup_keeps_a_repository_with_a_start_in_progress(self):
+        from sandbox.resources.keepset.evidence import git_state
+        self.assertEqual(git_state(self.repository)[0], "unverifiable")  # Nothing was ever checked out.
+        git(self.local, "push", "-q", str(self.repository), f"{self.commits[0]}:refs/heads/deployed")
+        git(self.repository, "checkout", "-q", "--detach", self.commits[0])
+        self.assertEqual(git_state(self.repository)[0], "clean")
+        ref = self.push(self.commits[1])
         self.assertEqual(git_state(self.repository), ("unverifiable", "job_start_in_progress"))
-        old = time.time() - 30 * 86400
+        self.stage(self.commits[1], ref=ref)
+        self.assertEqual(git_state(self.repository)[0], "clean")
 
-        def age():
-            for path in (self.repository, self.repository / ".git", *self.repository.glob(".git/refs/sandbox/*")):
-                os.utime(path, (old, old))
-        age()
-        self.assertLess(activity_mtime(self.repository), old + 60)
-        self.stage(self.commits[0], ref=ref)
-        # The probe reads the time of .git first, then this one: both say "in use".
-        self.assertGreater((self.repository / ".git").stat().st_mtime, old + 60)
-        self.assertGreater(activity_mtime(self.repository), old + 60)
-        self.assertEqual(git_state(self.repository), ("clean", "push_base_only"))
-        (self.repository / "note.txt").write_text("work")
-        self.assertEqual(git_state(self.repository)[0], "unverifiable")
-        (self.repository / "note.txt").unlink()
-        git(self.repository, "commit", "-qm", "local", "--allow-empty")
-        self.assertNotEqual(git_state(self.repository)[0], "clean")
+    def test_a_read_error_before_or_during_the_publication_loses_nothing(self):
+        workspace = self.workspace()
+        self.stage(self.commits[0])
+        (workspace / "result.log").write_text("output of the last job")
+        was, real = tree(workspace), os.listdir
+        plan = plan_materialization(self.repository, workspace)
+        parent = os.open(workspace.parent, os.O_RDONLY)
+        self.addCleanup(os.close, parent)
+        for failing in range(1, 7):
+            staging = workspace.with_name(f".{workspace.name}.staging-{'0' * 16}")
+            (staging / "src").mkdir(parents=True)
+            (staging / "src" / "new.txt").write_text("new")
+            calls = []
+
+            def listdir(path):
+                calls.append(path)
+                if len(calls) == failing:
+                    raise OSError(5, "Input/output error")
+                return real(path)
+            with self.subTest(failing=failing), patch.object(os, "listdir", listdir):
+                try:
+                    _publish(staging.name, plan, parent, rename=os.rename)
+                except OSError:
+                    pass
+            if len(calls) < failing:
+                break
+            with self.subTest(failing=failing):
+                kept = tree(workspace)
+                if kept != {"src/new.txt": b"new"}:  # Else it failed after the last move.
+                    self.assertEqual((kept, list(workspace.parent.glob(f".{workspace.name}.backup-*"))), (was, []))
+                self.assertTrue(failing > 4 or kept == was)
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 class CaptureTests(_Base):
@@ -456,6 +489,21 @@ class SubmitTests(_Base):
                     self.submit()
                 self.assertNotIsInstance(caught.exception, RemoteJobWorkspaceBusy)
                 self.assertEqual((self.kinds(), self.pushes), (["staged_source"], 1))
+
+    def test_a_repository_removed_after_the_push_refuses_the_start_and_the_next_one_works(self):
+        def removed(_words, run):
+            shutil.rmtree(self.repository)
+            return run()
+        self.answer = removed
+        with self.assertRaisesRegex(RemoteJobTransportError, "workspace_source_unavailable"):
+            self.submit()
+        self.assertEqual((self.kinds(), self.leftovers()), (["staged_source"], []))
+        self.repository.mkdir()  # What ensure_deploy_repo does before every push.
+        git(self.repository, "init", "-q")
+        self.answer = lambda _words, run: run()
+        with self.assertRaisesRegex(RemoteJobTransportError, "acceptance failed"):
+            self.submit()
+        self.assertEqual((self.staged() / "who.txt").read_text(), "edited")
 
     def test_a_second_ask_that_gets_no_answer_is_not_reported_as_busy(self):
         def answer(_words, run):

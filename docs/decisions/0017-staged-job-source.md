@@ -61,8 +61,11 @@ jobs on a joined remote. Matrices, `sync`, server CLI jobs (`sb host`) and
 - **Chosen: only exit status 1 with a payload is a refusal.** Any other status, or a
   timeout, is an unknown outcome. The command is not sent again.
 - **Chosen: a repository with a start in progress is not cleaned up.** `git_state`
-  reports it as `unverifiable` while a start ref is younger than two hours. The time of
-  the last push counts as use, and a repository that only ever got pushes is `clean`.
+  reports it as `unverifiable` while a start ref is younger than two hours. A repository
+  that only ever got pushes has no commit checked out and stays `unverifiable`, so it
+  is never removed.
+- **Chosen: a failed publication undoes the moves it recorded,** in reverse, and deletes
+  nothing. Everything that has to be read is read before the first move.
 - **Chosen: bounded refs.** A finished start turns its ref into
   `refs/sandbox/base/<time>-<commit>`, so that the next push only sends what
   changed. The newest 20 commits stay. A start ref older than two hours was left by a
@@ -96,6 +99,9 @@ jobs on a joined remote. Matrices, `sync`, server CLI jobs (`sb host`) and
 - `.NAME.staging-*` can always be deleted under the workspace's lock,
   `.NAME.backup-*` only when the workspace is whole or gone. A start deletes the waste
   of its own workspace and looks at up to five others.
+- Known limit: a push does not take the reclaim guard, so the cleanup can remove an idle
+  repository between its last look and the push. That start is refused before a job is
+  accepted, and the next one pushes everything again.
 - After a kill a workspace can hold old and new entries until its next start. Its old
   entries are in the backup directory.
 - Ignored files that somebody put in the shared checkout, for example with
@@ -113,4 +119,7 @@ jobs on a joined remote. Matrices, `sync`, server CLI jobs (`sb host`) and
 - 2026-12-22: Proposed.
 - 2026-12-22: After review, the journal and its undo are gone; the backup directory marks
   an unfinished publication. The archive, the ref and the paths are checked on the server,
-  only exit status 1 is a refusal, and the cleanup knows about starts and pushes.
+  only exit status 1 is a refusal, and the cleanup knows about starts.
+- 2026-12-22: After the second review, a failed publication undoes recorded moves only,
+  and a directory can be replaced by a file. The cleanup changes for repositories that
+  only get pushes were taken out again.

@@ -36,7 +36,7 @@ import subprocess
 import time
 from typing import Any
 
-from sandbox.workspaces.staged_source import start_in_progress
+from sandbox.workspaces.staged_source import START_REFS, start_in_progress
 
 from .policy import parse_size, KeepSetPolicyError
 
@@ -428,10 +428,6 @@ def git_state(path: str | Path, run: Runner = default_run) -> tuple[str, str]:
     that only receive-pack writes: an immutable ``sandbox-source-<sha>`` whose
     name matches its commit, or a branch whose newest reflog entry is a push.
     A commit on top of it (``HEAD`` at no such tip) is unpushed work.
-
-    A repository that only got the pushes of job starts has no commit checked
-    out: it is clean when nothing else is in it. While a start that pushed to
-    it has not finished, its state is ``unverifiable``.
     """
     root = Path(path)
     try:
@@ -441,27 +437,20 @@ def git_state(path: str | Path, run: Runner = default_run) -> tuple[str, str]:
     except OSError:
         return "unverifiable", "git_metadata_unreadable"
     git = ["git", *_GIT_SAFE, "-C", str(root)]
-    code, out, _err = run([*git, "for-each-ref", "--format=%(refname)", "refs"], GIT_TIMEOUT)
-    refs = out.split() if code == 0 else []
-    if any(map(start_in_progress, refs)):
-        return "unverifiable", "job_start_in_progress"
     code, out, _err = run([*git, "rev-parse", "--verify", "-q", "HEAD"], GIT_TIMEOUT)
     head = out.strip().lower()
     if code != 0 or not _SHA.fullmatch(head):
-        if (refs and all(ref.startswith("refs/sandbox/") for ref in refs)
-                and not (root / ".git" / "logs" / "HEAD").exists()
-                and run([*git, "symbolic-ref", "-q", "HEAD"], GIT_TIMEOUT)[0] == 0
-                and run([*git, "status", "--porcelain"], GIT_TIMEOUT)[:2] == (0, "")):
-            return "clean", "push_base_only"
         return "unverifiable", "head_unreadable"
-    code, out, _err = run([*git, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"],
-                          GIT_TIMEOUT)
+    code, out, _err = run([*git, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads",
+                           START_REFS], GIT_TIMEOUT)
     if code != 0:
         return "unverifiable", "refs_unreadable"
     tips: dict[str, list[str]] = {}
     for line in out.splitlines():
         sha, _, ref = line.strip().partition(" ")
-        if _SHA.fullmatch(sha) and ref:
+        if start_in_progress(ref):
+            return "unverifiable", "job_start_in_progress"
+        if _SHA.fullmatch(sha) and ref and not ref.startswith(START_REFS):
             tips.setdefault(sha, []).append(ref)
     code, out, _err = run([*git, "symbolic-ref", "-q", "HEAD"], GIT_TIMEOUT)
     symbolic = out.strip() if code == 0 else None
@@ -525,12 +514,11 @@ def activity_mtime(path: str | Path) -> float | None:
 
     The probe's own measure includes ``.git``, which any ``git status`` without
     ``--no-optional-locks`` rewrites (xspeed-dev, 2026-12-03: one read-only
-    survey made 1,240 idle checkouts look recent). Git metadata is not work,
-    except the refs that only a job start writes.
+    survey made 1,240 idle checkouts look recent). Git metadata is not work.
     """
     root = Path(path)
     try:
-        newest = max((entry.stat().st_mtime for entry in root.glob(".git/refs/sandbox/*")), default=None)
+        newest = None
         with os.scandir(root) as children:
             for child in children:
                 if child.name == ".git":

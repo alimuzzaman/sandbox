@@ -81,12 +81,22 @@ class DispatchTests(unittest.TestCase):
 
     def test_stack_down_carries_the_owners_git_name_to_the_server(self):
         argv, _ = self._stack_down(caller="Alice")
-        self.assertEqual(argv[-1], "--owner=Alice")
+        self.assertIn("--owner=Alice", argv)
         argv, _ = self._stack_down(caller="bob", force=True)
-        self.assertEqual(argv[-1], "--owner=bob")
+        self.assertIn("--owner=bob", argv)
         # The caller's own flag is sent as given, once.
         argv, _ = self._stack_down(caller="bob", owner="alice")
         self.assertEqual([item for item in argv if item.startswith("--owner")], ["--owner"])
+
+    def test_stack_down_carries_the_stack_the_controller_saw(self):
+        for values, seen in (({"caller": "alice"}, {"copy_id": "0000000a", "owner": "alice"}),
+                             ({"caller": "bob", "force": True}, {"copy_id": "0000000a", "owner": "alice"}),
+                             ({"caller": "bob", "owner": "alice"}, {"copy_id": "0000000a", "owner": "alice"}),
+                             ({"caller": "alice", "record": False}, {"copy_id": None, "owner": None})):
+            with self.subTest(values=values):
+                argv, _ = self._stack_down(**values)
+                option, _, packed = argv[-1].partition("=")
+                self.assertEqual((option, json.loads(packed)), ("--server-cli-stack-ref", seen))
 
     def test_stack_down_of_another_persons_stack_is_refused_before_submission(self):
         for values in ({"caller": "bob"}, {"caller": "alice", "owner": "bob"}):

@@ -74,6 +74,17 @@ def _error_detail(result) -> str:
     return ": " + redact_text(lines[-1])[:300]
 
 
+def _keep_error(store: hs.Store, key: str, reason: str) -> None:
+    """Put a failed teardown's reason on its record, so ``stack down`` can say why it still waits."""
+    try:
+        with store.lock():
+            record = store.load()[0].get(key)
+            if record is not None and record.state == "reaping":
+                store.write(replace(record, extra={**record.extra, hs.REAP_ERROR: reason}))
+    except (OSError, hs.StoreRefusal):
+        pass  # the manifest and the outcome already have it
+
+
 class Manifest:
     """Append-only deletion manifest, same record shape as the resources probe."""
 
@@ -501,11 +512,13 @@ def reap(home: Path, *, now: int | None = None, run_id: str | None = None, trigg
             result["outcomes"].append({"compose_project": key, "status": "failed", "reason": reason})
             manifest.append({"phase": "outcome", "path": key, "status": "failed", "reason": reason})
             result["ok"] = False
+            _keep_error(store, key, reason)
             continue
         with store.lock():
             records, _invalid = store.load()
             current = records.get(key) or record
-            finished = replace(current, state="reaped", updated_at=hs.to_rfc3339(now), reap_run=replace(
+            extra = {name: value for name, value in current.extra.items() if name != hs.REAP_ERROR}
+            finished = replace(current, state="reaped", extra=extra, updated_at=hs.to_rfc3339(now), reap_run=replace(
                 current.reap_run or record.reap_run, finished_at=hs.to_rfc3339(time.time()),
                 dns_left=current.dns_mode != "wildcard"))
             store.write(finished)

@@ -599,7 +599,7 @@ class Execution(unittest.TestCase):
             removed = log.read_text().split()
         self.assertEqual(removed, ["rmi", "sandbox-host-site-sandbox-web:latest"])
 
-    def _network_teardown(self, directory, rm):
+    def _network_teardown(self, directory, rm, ls='[ -e "$LOG.gone" ] || echo n1'):
         """The network step in real shell; ``rm`` is what ``docker network rm`` does."""
         root = Path(directory)
         fake = root / "bin" / "docker"
@@ -608,8 +608,8 @@ class Execution(unittest.TestCase):
             "#!/bin/sh\n"
             "echo \"$*\" >> \"$LOG\"\n"
             "case \"$1 $2\" in\n"
-            "  'network ls') [ -e \"$LOG.gone\" ] || echo n1 ;;\n"
-            "  'network inspect') [ ! -e \"$LOG.gone\" ] ;;\n"
+            f"  'network ls') {ls} ;;\n"
+            "  'network inspect') exit 1 ;;\n"
             f"  'network rm') {rm} ;;\n"
             "esac\n")
         fake.chmod(0o755)
@@ -645,6 +645,35 @@ class Execution(unittest.TestCase):
         self.assertEqual(result.stderr, "network n1 has active endpoints\n")
         self.assertEqual(calls.count("network rm n1"), 5)
         self.assertFalse([call for call in calls if "disconnect" in call])
+
+    def test_a_failed_listing_never_counts_as_removed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # Docker goes away after the first listing: rm, inspect and ls all fail.
+            result, _calls = self._network_teardown(
+                directory, "touch \"$LOG.down\"; echo 'Cannot connect to the Docker daemon' >&2; exit 1",
+                ls="[ -e \"$LOG.down\" ] && exit 1; echo n1")
+        self.assertEqual((result.returncode, result.stdout), (4, ""))
+
+    def test_the_final_check_includes_the_side_networks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = root / "bin" / "docker"
+            fake.parent.mkdir()
+            # A side network appears after the removal step, as from a second apply.
+            fake.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  images*) touch \"$LOG\" ;;\n"
+                "  'network ls'*sandbox.hostside=*) [ ! -e \"$LOG\" ] || echo side1 ;;\n"
+                "esac\n")
+            fake.chmod(0o755)
+            result = run_test_process(
+                ["bash", "-c", destroy._remote_teardown_command(
+                    "sandbox-host-site-sandbox", destroy._paths(directory, "site", "sandbox"))],
+                env={"LOG": str(root / "late"), "PATH": f"{fake.parent}:/usr/bin:/bin"},
+                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertNotIn("removed", result.stdout.split())
 
     def _named_image_teardown(self, directory):
         """Run the real teardown against a fake engine; return (result, docker calls)."""

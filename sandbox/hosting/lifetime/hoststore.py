@@ -74,6 +74,8 @@ PORT_UNAVAILABLE = "stack_port_unavailable"
 HOSTNAME_OWNED = "hostname_owned_by_other_project"
 REQUEST_INVALID = "stack_record_unavailable"
 COPY_CHANGED = "stack_copy_changed"
+# Record field: why the last cleanup of a ``reaping`` target failed (redacted by the reaper).
+REAP_ERROR = "reap_error"
 
 
 class StoreRefusal(Exception):

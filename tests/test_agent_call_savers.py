@@ -6,8 +6,10 @@ import base64
 import io
 import json
 import shlex
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,6 +18,7 @@ from sandbox.application.job_wait import JobObserver
 from sandbox.commands import host_stack, jobs_runtime
 from sandbox.commands import hosting as hosting_cmd
 from sandbox.hosting import host_wait, server_cli_dispatch, server_logs
+from tests.subprocess_support import run_test_process
 
 JOB, CHILD = "a" * 32, "b" * 32
 
@@ -185,6 +188,51 @@ class ServerRecordedLogsTests(unittest.TestCase):
         self.assertEqual((payload["ok"], payload["project"]), (True, "site-pr-7"))
         self.assertNotIn("abcdefghijklmnop123456", payload["output"])
 
+    def fallback(self, apply_log, text):
+        """``host logs --json`` through the server's record, with ``text`` as what the server sends."""
+        args = SimpleNamespace(
+            action="logs", image_action=None, remote="box", name="pr-7", target=None, project_dir=None,
+            environment=None, service=None, lines=50, apply_log=apply_log, json=True)
+        commands, out = [], io.StringIO()
+
+        def run(_entry, command, timeout=0):
+            commands.append(command)
+            return f"{'1' * 12} web\n" if command.startswith("docker ps") else text
+        with patch.object(hosting_cmd.remote, "get_remote", return_value={"ssh": "h", "provisioned": True}), \
+                patch.object(hosting_cmd.remote, "resolve_sandbox_home", return_value="/srv"), \
+                patch.object(host_stack, "_store", return_value=SimpleNamespace(
+                    list=lambda: {"records": self.RECORDS})), \
+                patch("sandbox.hosting.stack_registry.read", return_value={"stacks": {}}), \
+                patch.object(hosting_cmd, "_remote_checked", side_effect=run), redirect_stdout(out):
+            hosting_cmd.cmd_host({}, args)
+        return json.loads(out.getvalue())["output"], commands[-1]
+
+    def test_recorded_logs_and_old_apply_logs_are_redacted_and_bounded(self):
+        secret = "synthetic" + "Planted0123456789"
+        for apply_log in (False, True):
+            with self.subTest(apply_log=apply_log):
+                output, command = self.fallback(apply_log, f"start\nDB_PASSWORD={secret}\nend\n")
+                self.assertNotIn(secret, output)
+                self.assertIn("start", output)
+                self.assertIn("end", output)
+                self.assertIn(server_logs.CAPPED, command)
+                # The cut falls inside the secret's line, so its name is lost: the line goes.
+                tail = f"{secret}\n" + "x" * (server_logs.MAX_OUTPUT_BYTES - len(secret) - 5) + "\nend\n"
+                self.assertEqual(len(tail), server_logs.MAX_OUTPUT_BYTES + 1)
+                output, _command = self.fallback(apply_log, tail)
+                self.assertNotIn(secret[1:], output)
+                self.assertTrue(output.startswith("[older output not shown"))
+                self.assertTrue(output.endswith("end\n"))
+
+    def test_the_apply_log_command_sends_a_bounded_tail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "apply.log"
+            log.write_text(("y" * 999 + "\n") * 900)
+            result = run_test_process(
+                ["sh", "-c", hosting_cmd._host_apply_log_read_command(str(log), 900)],
+                capture_output=True, text=True)
+        self.assertEqual((result.returncode, len(result.stdout)), (0, server_logs.MAX_OUTPUT_BYTES + 1))
+
     def test_a_manifest_target_reads_only_the_named_service(self):
         validated = {"project": "site", "environment": "live", "compose": {
             "service": "web", "background_services": ["worker"], "init_services": []}}
@@ -211,6 +259,22 @@ class OutputNoteTests(unittest.TestCase):
         with redirect_stderr(err):
             job_wait.print_page_notes(page, self.ARGS, last=options.get("last", True))
         return err.getvalue()
+
+    def test_local_json_output_is_marked_for_a_person_and_not_for_a_controller(self):
+        page = {"ok": True, "data": "QUJD[REDACTED]", "encoding": "utf8", "cursor": None, "has_more": False}
+        service = SimpleNamespace(read_output=lambda *_args: dict(page))
+        for local, marked in ((True, True), (False, False)):
+            args = SimpleNamespace(
+                job_id=JOB, job_id_option=None, local=local, remote=None, stream="combined", cursor=None,
+                tail_bytes=None, encoding="utf8", follow=False, json=True)
+            out = io.StringIO()
+            with self.subTest(local=local), redirect_stdout(out), patch.object(
+                    jobs_runtime, "durable_job_dependencies", return_value={"job_service": service}):
+                jobs_runtime.cmd_job_output({}, args)
+            printed = json.loads(out.getvalue())
+            self.assertIs(printed.get("data_removed", False), marked)
+            if not marked:
+                self.assertEqual(printed, page)
 
     def test_a_cut_page_names_the_next_page(self):
         page = {"data": "x", "has_more": True, "cursor": "c:1:2"}

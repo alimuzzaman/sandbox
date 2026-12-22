@@ -2968,24 +2968,30 @@ def _server_recorded_logs(args) -> dict | None:
         return None
     project, environment = found
     if getattr(args, "apply_log", False):
-        home = remote.resolve_sandbox_home(entry)
-        output = _remote_checked(entry, _host_apply_log_read_command(
-            f"{home}/runtime/hosts/{project}/{environment}/apply.log", args.lines), timeout=60)
+        output = _read_apply_log(entry, project, environment, args.lines)
     else:
-        output = remote.redact_text(server_logs.read_containers(
+        output = server_logs.read_containers(
             lambda command: _remote_checked(entry, command, timeout=60),
-            project, environment, lines=args.lines, service=getattr(args, "service", None)))
+            project, environment, lines=args.lines, service=getattr(args, "service", None))
     return {"ok": True, "project": project, "environment": environment, "output": output}
+
+
+def _read_apply_log(entry: dict, project: str, environment: str, lines: int) -> str:
+    """The end of a target's apply log. Older logs were written before redaction, so redact here."""
+    from sandbox.hosting.server_logs import safe_output
+    path = f"{remote.resolve_sandbox_home(entry)}/runtime/hosts/{project}/{environment}/apply.log"
+    return safe_output(_remote_checked(entry, _host_apply_log_read_command(path, lines), timeout=60))
 
 
 def _host_apply_log_read_command(path: str, lines: int) -> str:
     """Read a bounded apply-log tail with an explicit missing-file failure."""
     if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= 1000:
         raise hosting.HostingError("--lines must be between 1 and 1000")
+    from sandbox.hosting.server_logs import CAPPED
     quoted_path = shlex.quote(path)
     return (
         f"if [ -f {quoted_path} ] && [ -r {quoted_path} ]; then "
-        f"tail -n {lines} {quoted_path}; else "
+        f"tail -n {lines} {quoted_path} | {CAPPED}; else "
         "printf '%s\\n' '[Sandbox] apply log unavailable: protected file is absent or unreadable' >&2; "
         "exit 44; fi"
     )
@@ -10441,13 +10447,7 @@ def _cmd_host(cfg, args) -> None:
             die(f"remote '{args.remote}' is not provisioned")
         try:
             if getattr(args, "apply_log", False):
-                home = remote.resolve_sandbox_home(entry)
-                path = f"{home}/runtime/hosts/{validated['project']}/{validated['environment']}/apply.log"
-                output = _remote_checked(
-                    entry,
-                    _host_apply_log_read_command(path, args.lines),
-                    timeout=60,
-                )
+                output = _read_apply_log(entry, validated["project"], validated["environment"], args.lines)
             else:
                 output = _read_host_logs(validated, entry, lines=args.lines,
                                          service=getattr(args, "service", None))

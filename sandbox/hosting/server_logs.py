@@ -19,6 +19,24 @@ _CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
 _SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 MAX_CONTAINERS = 40
+MAX_OUTPUT_BYTES = 262_144
+# One byte more than is shown tells a cut read from a complete one.
+CAPPED = f"tail -c {MAX_OUTPUT_BYTES + 1}"
+_CUT = "[older output not shown: ask for fewer --lines]\n"
+
+
+def safe_output(text: str | None) -> str:
+    """Log text to show: at most ``MAX_OUTPUT_BYTES`` read, and secrets redacted.
+
+    A cut can leave a value without the name that marks it as a secret, so the
+    line it falls in is dropped.
+    """
+    from sandbox.services.redaction import redact_text
+    data = (text or "").encode("utf-8", "replace")
+    if len(data) <= MAX_OUTPUT_BYTES:
+        return redact_text(text or "")
+    kept = data[-MAX_OUTPUT_BYTES:].partition(b"\n")[2].decode("utf-8", "replace")
+    return _CUT + redact_text(kept)
 
 
 def check_lines(lines: object) -> int:
@@ -77,7 +95,7 @@ def read_containers(run: Callable[[str], str], project: str, environment: str, *
     # Both parts match the patterns above, so neither needs shell or sed quoting.
     reads = [f"docker logs --tail {lines} {container} 2>&1 | sed 's/^/{name}  | /'"
              for name, container in chosen[:MAX_CONTAINERS]]
-    output = run("; ".join(reads)) or ""
+    output = safe_output(run("{ " + "; ".join(reads) + "; } | " + CAPPED))
     if len(chosen) > MAX_CONTAINERS:
         output += (f"[{len(chosen) - MAX_CONTAINERS} more containers not read; "
                    "name one with --service]\n")

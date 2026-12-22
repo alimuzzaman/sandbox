@@ -956,7 +956,9 @@ def cmd_job_output(_cfg, args) -> None:
                 return
             _die(str(exc))
         if args.json:
-            print(json.dumps(result, sort_keys=True))
+            # Only a person types --local. A controller reads this page without
+            # it and marks the page itself, so that answer keeps its shape.
+            print(json.dumps(marked_page(result) if getattr(args, "local", False) else result, sort_keys=True))
         else:
             if result["data"]:
                 print(result["data"], end="")

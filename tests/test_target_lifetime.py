@@ -1072,6 +1072,13 @@ class ReaperTests(unittest.TestCase):
         manifest = Path(result["manifest"]).read_text()
         self.assertIn("has active endpoints", manifest)
         self.assertNotIn("synthetic-secret-value", manifest)
+        # The record says why it still waits, until a later pass finishes it.
+        key = "sandbox-host-hub-demo-sandbox"
+        self.assertEqual(self.records()[0][key].extra[hs.REAP_ERROR], reason)
+        from sandbox.hosting.lifetime import reaper
+        reaper.reap(self.home, now=NOW + 60, run_id="run2", confirm=True, runner=FakeShell())
+        self.assertEqual(self.records()[0][key].state, "reaped")
+        self.assertNotIn(hs.REAP_ERROR, self.records()[0][key].extra)
 
     def test_reaping_record_made_permanent_by_hand_is_not_resumed(self):
         reap_run = {"run_id": "r1", "started_at": self.old, "reason": "expired"}

@@ -86,7 +86,7 @@ fence. It does not change what `--clear-fenced` does.
   behind pr-hub-710).
 - 2026-12-09: Review: a negative exit code (signal) no longer marks the fence;
   the dry run no longer lists a finished fence as needing `--clear-fenced`.
-- 2026-12-22: The teardown removes networks one by one, with five tries, treats a
-  vanished network as removed and never disconnects a foreign container. The reaper
-  keeps the last redacted stderr line. An owner's `stack down` may finish a `reaping`
-  record inside a server job while it holds the reclaim guard.
+- 2026-12-22: The teardown tries to remove networks five times and never disconnects a
+  foreign container. Only a successful listing proves a network is gone; the final
+  check lists side networks too. The reaper keeps the last redacted stderr line on the
+  record. `stack down` still refuses a `reaping` record: only the reaper retries it.

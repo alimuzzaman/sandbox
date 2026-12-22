@@ -800,16 +800,16 @@ def _runtime_dir_removal_shell(paths: dict) -> str:
 
 
 # Docker can report "active endpoints" for a moment after the last container is
-# gone, so each network gets five tries. One that disappeared meanwhile is done.
-# A container of another project still attached to it is never disconnected:
-# the step fails and Docker's own message, which names the network, is kept.
+# gone, so removal gets five tries. Only a successful listing without the network
+# proves that it is gone; a failed command proves nothing. A container of another
+# project still attached to it is never disconnected: the step fails and
+# Docker's own message, which names the network, is kept.
 _NETWORK_REMOVAL_SHELL = (
-    'remove_networks() { networks=$(docker network ls -q --filter "$1") || return 1; '
-    "for network in $networks; do for try in 1 2 3 4 5; do "
-    'said=$(docker network rm "$network" 2>&1) && continue 2; '
-    'docker network inspect "$network" >/dev/null 2>&1 || continue 2; '
-    '[ "$try" = 5 ] || sleep 1; done; '
-    "printf '%s\\n' \"$said\" | tail -n 1 >&2; return 1; done; }; ")
+    "remove_networks() { for try in 1 2 3 4 5 6; do "
+    'networks=$(docker network ls -q --filter "$1") || return 1; '
+    '[ -n "$networks" ] || return 0; [ "$try" != 6 ] || break; '
+    "said=$(docker network rm $networks 2>&1) || sleep 1; done; "
+    "printf '%s\\n' \"$said\" | tail -n 1 >&2; return 1; }; ")
 
 
 def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = False) -> str:
@@ -904,7 +904,7 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
         f"{source_cleanup}"
         f"c=$(docker ps -aq --filter {label}; docker ps -aq --filter {side}) || exit 3; "
         f"v=$(docker volume ls -q --filter {label}) || exit 3; "
-        f"n=$(docker network ls -q --filter {label}) || exit 3; "
+        f"n=$(docker network ls -q --filter {label} && docker network ls -q --filter {side_net}) || exit 3; "
         f"t=$({tags}) || exit 3; "
         f"i=$(printf '%s\\n' \"$t\" | grep -E {own} || true); "
         "[ -z \"$c$v$n$i\" ] || exit 7; echo removed"

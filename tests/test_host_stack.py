@@ -1803,51 +1803,54 @@ class StackCommandTests(unittest.TestCase):
             self.assertIn("--owner alice", str(caught.exception))
             execute.assert_not_called()
 
-    def reaping(self):
+    def test_down_refuses_a_stack_that_cleanup_is_removing(self):
+        from sandbox.hosting import destroy
+        self.created_stack()
         store = hoststore.Store(self.remote_home)
-        key = "sandbox-host-xspeed-hub-demo-sandbox"
         with store.lock():
             store.write(dataclasses.replace(
-                store.load()[0][key], state="reaping",
-                reap_run=hoststore.ReapInfo("run1", "2026-12-20T00:00:00Z", "expired")))
+                store.load()[0]["sandbox-host-xspeed-hub-demo-sandbox"], state="reaping",
+                reap_run=hoststore.ReapInfo("run1", "2026-12-20T00:00:00Z", "expired"),
+                extra={hoststore.REAP_ERROR: "network n1 has active endpoints"}))
+        for in_server_job in (False, True):
+            for force in (False, True):
+                with self.subTest(in_server_job=in_server_job, force=force), \
+                        patch.object(host_stack, "_in_server_job", return_value=in_server_job), \
+                        patch.object(destroy, "execute") as execute, \
+                        self.assertRaises(host_stack.StackCommandError) as caught:
+                    host_stack._down(self.args("down", confirm=True, force_owner=force))
+                self.assertEqual(caught.exception.code, "stack_reaping")
+                self.assertIn("nightly cleanup retries it", str(caught.exception))
+                self.assertIn("network n1 has active endpoints", str(caught.exception))
+                execute.assert_not_called()
+        self.assertEqual(len(self.remote_records()), 1)
 
-    def test_the_owner_can_finish_a_stack_that_cleanup_left_half_removed(self):
+    def test_a_queued_down_removes_only_the_stack_the_controller_saw(self):
         from sandbox.hosting import destroy
-        from sandbox.resources.host_guard import try_reclaim_guard
         self.created_stack()
-        self.reaping()
-        guard = self.runtime.runtime
-        self.enterContext(patch("sandbox.resources.host_guard.host_runtime", return_value=guard))
-        with patch.object(destroy, "execute") as execute:
-            # Not on the host: whether cleanup is still running cannot be known.
-            with self.assertRaises(host_stack.StackCommandError) as caught:
-                host_stack._down(self.args("down", confirm=True))
-            self.assertEqual(caught.exception.code, "stack_reaping")
-            # On the host while cleanup runs.
-            with self.server_job(), try_reclaim_guard(runtime=guard, holder="stack_reaper") as held, \
+        record = self.remote_records()["sandbox-host-xspeed-hub-demo-sandbox"]
+        seen = {"copy_id": record.stack.copy_id, "owner": "alice"}
+        # A newer copy, another owner, or a stack made after none was there. Force does not help.
+        for other in ({**seen, "copy_id": "ffffffff"}, {**seen, "owner": "bob"},
+                      {"copy_id": None, "owner": None}):
+            with self.subTest(other=other), self.server_job(), \
+                    patch.object(destroy, "execute") as execute, \
                     self.assertRaises(host_stack.StackCommandError) as caught:
-                self.assertTrue(held)
-                host_stack._down(self.args("down", confirm=True))
-            self.assertEqual(caught.exception.code, "stack_reaping")
-            # Another person.
-            self.owner = dict(OWNER_B)
-            with self.server_job(), self.assertRaises(host_stack.StackCommandError) as caught:
-                host_stack._down(self.args("down", confirm=True))
-            self.assertEqual(caught.exception.code, "stack_not_owner")
+                host_stack._down(self.args("down", confirm=True, force_owner=True,
+                                           server_cli_stack_ref=json.dumps(other)))
+            self.assertEqual(caught.exception.code, "stack_copy_changed")
             execute.assert_not_called()
-        self.owner = dict(OWNER_A)
-
-        def teardown(*args, **kwargs):
-            with try_reclaim_guard(runtime=guard) as free:
-                self.assertFalse(free)  # no cleanup can start meanwhile
-            return self.destroyed({"state": "destroyed"})(*args, **kwargs)
-
-        with self.server_job(), patch.object(destroy, "execute", side_effect=teardown) as execute:
-            host_stack._down(self.args("down", confirm=True))
+        for bad in ("[]", "no json", json.dumps({"copy_id": seen["copy_id"]})):
+            with self.subTest(bad=bad), self.server_job(), \
+                    self.assertRaises(host_stack.StackCommandError) as caught:
+                host_stack._down(self.args("down", confirm=True, server_cli_stack_ref=bad))
+            self.assertEqual(caught.exception.code, hoststore.REQUEST_INVALID)
+        self.assertEqual(len(self.remote_records()), 1)
+        with self.server_job(), patch.object(
+                destroy, "execute", side_effect=self.destroyed({"state": "destroyed"})) as execute:
+            host_stack._down(self.args("down", confirm=True, server_cli_stack_ref=json.dumps(seen)))
         execute.assert_called_once()
         self.assertEqual(self.remote_records(), {})
-        with try_reclaim_guard(runtime=guard) as free:
-            self.assertTrue(free)
 
     def test_list_shows_every_controllers_stacks(self):
         with patch.object(host_stack, "_submit", return_value="job-1"):

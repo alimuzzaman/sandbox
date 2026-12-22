@@ -389,6 +389,142 @@ def _remove_entry(parent_fd: int, name: str) -> None:
         os.unlink(name, dir_fd=parent_fd)
 
 
+def _move_children(source_fd: int, destination_fd: int, *,
+                   rename: Callable[..., object]) -> None:
+    for name in tuple(os.listdir(source_fd)):
+        rename(name, name, src_dir_fd=source_fd, dst_dir_fd=destination_fd)
+
+
+def _publish(staging_name: str, plan: MaterializationPlan, parent_fd: int, *,
+             rename: Callable[..., object]) -> None:
+    expected = plan.workspace_identity_fs
+    observed = _workspace_identity(parent_fd, plan.workspace_path.name)
+    if observed != expected:
+        raise WorkspaceMaterializationError(
+            "workspace_identity_changed", "workspace path identity changed")
+    if expected is None:
+        os.mkdir(plan.workspace_path.name, mode=0o700, dir_fd=parent_fd)
+        expected = _workspace_identity(parent_fd, plan.workspace_path.name)
+    backup_name = f".{plan.workspace_path.name}.backup-{secrets.token_hex(8)}"
+    os.mkdir(backup_name, mode=0o700, dir_fd=parent_fd)
+    workspace_fd = _open_directory(plan.workspace_path.name, parent_fd)
+    staging_fd = _open_directory(staging_name, parent_fd)
+    backup_fd = _open_directory(backup_name, parent_fd)
+    original_names: set[str] = set()
+    backed_entries: set[str] = set()
+    preserved_directories: set[str] = set()
+    preserved_original_children: dict[str, set[str]] = {}
+    preserved_backed_children: dict[str, set[str]] = {}
+    try:
+        if _identity(os.fstat(workspace_fd)) != expected:
+            raise WorkspaceMaterializationError(
+                "workspace_identity_changed", "workspace path identity changed")
+        staged_names = set(os.listdir(staging_fd))
+        original_names = set(os.listdir(workspace_fd))
+        for name in tuple(original_names):
+            current = os.stat(name, dir_fd=workspace_fd, follow_symlinks=False)
+            incoming = None
+            if name in staged_names:
+                incoming = os.stat(name, dir_fd=staging_fd, follow_symlinks=False)
+            if (incoming is not None and stat.S_ISDIR(current.st_mode)
+                    and stat.S_ISDIR(incoming.st_mode)):
+                os.mkdir(name, mode=0o700, dir_fd=backup_fd)
+                current_fd = _open_directory(name, workspace_fd)
+                incoming_fd = _open_directory(name, staging_fd)
+                saved_fd = _open_directory(name, backup_fd)
+                preserved_directories.add(name)
+                preserved_original_children[name] = set(os.listdir(current_fd))
+                preserved_backed_children[name] = set()
+                try:
+                    for child in tuple(os.listdir(current_fd)):
+                        rename(child, child, src_dir_fd=current_fd,
+                               dst_dir_fd=saved_fd)
+                        preserved_backed_children[name].add(child)
+                    _move_children(incoming_fd, current_fd, rename=rename)
+                finally:
+                    os.close(saved_fd)
+                    os.close(incoming_fd)
+                    os.close(current_fd)
+                os.rmdir(name, dir_fd=staging_fd)
+                staged_names.remove(name)
+            else:
+                rename(name, name, src_dir_fd=workspace_fd, dst_dir_fd=backup_fd)
+                backed_entries.add(name)
+        _move_children(staging_fd, workspace_fd, rename=rename)
+        if _workspace_identity(parent_fd, plan.workspace_path.name) != expected:
+            raise WorkspaceMaterializationError(
+                "workspace_identity_changed", "workspace path identity changed")
+    except Exception:
+        try:
+            for name in tuple(os.listdir(workspace_fd)):
+                if name in preserved_directories:
+                    current_fd = _open_directory(name, workspace_fd)
+                    try:
+                        for child in tuple(os.listdir(current_fd)):
+                            if (child not in preserved_original_children[name]
+                                    or child in preserved_backed_children[name]):
+                                _remove_entry(current_fd, child)
+                    finally:
+                        os.close(current_fd)
+                elif name in backed_entries or name not in original_names:
+                    _remove_entry(workspace_fd, name)
+            for name in tuple(os.listdir(backup_fd)):
+                if name in preserved_directories:
+                    current_fd = _open_directory(name, workspace_fd)
+                    saved_fd = _open_directory(name, backup_fd)
+                    try:
+                        _move_children(saved_fd, current_fd, rename=os.rename)
+                    finally:
+                        os.close(saved_fd)
+                        os.close(current_fd)
+                    os.rmdir(name, dir_fd=backup_fd)
+                else:
+                    os.rename(name, name, src_dir_fd=backup_fd,
+                              dst_dir_fd=workspace_fd)
+            if plan.workspace_identity_fs is None:
+                os.close(workspace_fd)
+                workspace_fd = -1
+                os.rmdir(plan.workspace_path.name, dir_fd=parent_fd)
+            os.rmdir(backup_name, dir_fd=parent_fd)
+        except Exception:
+            raise WorkspaceMaterializationError(
+                "workspace_publication_indeterminate",
+                "workspace publication rollback is indeterminate",
+            ) from None
+        raise
+    finally:
+        os.close(backup_fd)
+        os.close(staging_fd)
+        if workspace_fd >= 0:
+            os.close(workspace_fd)
+    # Whole again: this backup and those of killed publications are waste now.
+    retire_backups(parent_fd, plan.workspace_path.name)
+    remove_waste(parent_fd, plan.workspace_path.name)
+
+
+def retire_backups(parent_fd: int, name: str) -> None:
+    """Say that this workspace is whole, or gone; hold its admission guard.
+
+    A backup directory exists from before the first entry of a publication moves
+    until after the last. A killed publication leaves it, and ``verify_content``
+    then refuses the workspace until a later one has replaced every entry.
+    """
+    for entry in os.listdir(parent_fd):
+        if entry.startswith(f".{name}.backup-"):
+            os.rename(entry, f".{name}.staging-{secrets.token_hex(8)}",
+                      src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+
+
+def remove_waste(parent_fd: int, name: str) -> None:
+    """Delete this workspace's staging directories, never its backup; hold its guard."""
+    for entry in os.listdir(parent_fd):
+        if entry.startswith(f".{name}.staging-"):
+            try:
+                _remove_entry(parent_fd, entry)
+            except OSError:
+                pass  # The next start tries again.
+
+
 @contextmanager
 def _checkout_admission(root):
     from sandbox.workspaces.content import checkout_guard, CheckoutAdmissionError
@@ -412,7 +548,6 @@ def materialize(plan: MaterializationPlan, *,
     if type(plan) is not MaterializationPlan:
         raise WorkspaceMaterializationError('workspace_plan_invalid', 'materialization plan is invalid')
     from sandbox.workspaces.content import active_checkout_rows, managed_checkout_publication
-    from sandbox.workspaces.publication import recover_workspace
     with _checkout_admission(plan.workspace_path):
         live = active_checkout_rows(plan.workspace_path, request_id=plan.request_id,
                                     project_identity=plan.project_identity)
@@ -439,7 +574,6 @@ def materialize(plan: MaterializationPlan, *,
                 busy_detail(BUSY_ACTIVE_JOB_OWNS_WORKSPACE,
                             holder_job_id=verified_holder_job_id(live)))
         with managed_checkout_publication(plan.workspace_path):
-            recover_workspace(plan.workspace_path)
             return _materialize_locked(plan, link=link, publish_rename=publish_rename)
 
 
@@ -497,7 +631,6 @@ def _materialize_locked(plan: MaterializationPlan, *, link, publish_rename):
                         os.close(descriptor)
                     except OSError:
                         pass
-    from sandbox.workspaces.publication import discard_staging, publish
     staging_name = f".{plan.workspace_path.name}.staging-{secrets.token_hex(8)}"
     staging = plan.workspace_path.parent / staging_name
     source_view = plan.source_path
@@ -571,7 +704,7 @@ def _materialize_locked(plan: MaterializationPlan, *, link, publish_rename):
                 verify_content(staging, plan.content_digest, expected_commit=plan.source_commit)
             except ValueError:
                 raise WorkspaceMaterializationError('source_content_changed', 'copied source bytes changed') from None
-        publish(staging_name, plan, parent_fd, rename=publish_rename)
+        _publish(staging_name, plan, parent_fd, rename=publish_rename)
         receipt_fields = (
             1, str(plan.workspace_path), plan.source_identity, history_mode,
             linked, copied, fallback_reason, "content-verified" if plan.content_digest else "not_run",
@@ -591,7 +724,7 @@ def _materialize_locked(plan: MaterializationPlan, *, link, publish_rename):
         cleanup_failed = False
         try:
             if staging_created:
-                discard_staging(parent_fd, plan.workspace_path.name, staging_name)
+                _remove_entry(parent_fd, staging_name)
         except FileNotFoundError:
             pass
         except OSError:

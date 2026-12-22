@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -21,7 +22,7 @@ from sandbox.services.source_fingerprint import dirty_overlay_fingerprint
 from sandbox.transports.job_deploy import own_start_ref
 from sandbox.transports.remote_jobs import (
     RemoteJobTransport, RemoteJobTransportError, RemoteJobWorkspaceBusy)
-from sandbox.workspaces import content, publication, staged_source
+from sandbox.workspaces import content, staged_source
 from sandbox.workspaces.checkout import WorkspaceMaterializationError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +45,7 @@ def tree(root):
 class _Base(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.local, self.repository = self.root / "local", self.root / "srv" / "app"
+        self.local, self.repository = self.root / "local", self.root / "home" / "deploy-src" / "app"
         for path in (self.local, self.repository):
             path.mkdir(parents=True)
             git(path, "init", "-q", "-b", "main")
@@ -146,6 +147,59 @@ class ReceiverTests(_Base):
                                 ref=self.push(self.commits[0]), source_identity="sha256:" + "1" * 64)
         build.assert_not_called()
 
+    def refused(self, code, commit=None, **options):
+        with patch.object(staged_source, "_build") as build, self.assertRaises(WorkspaceMaterializationError) as caught:
+            self.stage(commit or self.commits[1], **options)
+        self.assertEqual((caught.exception.code, build.called), (code, False))
+
+    def test_an_archive_with_anything_but_plain_files_inside_the_tree_is_refused_before_building(self):
+        def member(name, kind=tarfile.REGTYPE, size=0, **fields):
+            info = tarfile.TarInfo(name)
+            info.type, info.size = kind, size
+            for key, value in fields.items():
+                setattr(info, key, value)
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w") as archive:
+                archive.addfile(info, io.BytesIO(b"x" * size))
+            return stream.getvalue()
+        for archive in (member("../out"), member("a/../../out"), member("/out"), member(".git/config"),
+                        member("sub/.GIT/hooks/x"), member("."), member("link", tarfile.SYMTYPE, linkname="/etc"),
+                        member("hard", tarfile.LNKTYPE, linkname="who.txt"), member("pipe", tarfile.FIFOTYPE),
+                        b"not a tar archive"):
+            self.refused("source_content_invalid", archive=archive)
+        for name in ("../out", "/out", ".git/HEAD", ""):
+            self.refused("source_content_invalid", deleted=[name])
+        with patch.object(staged_source, "MAX_OVERLAY_BYTES", 10):
+            self.refused("source_content_invalid", archive=member("big", size=11))
+
+    def test_nothing_is_written_or_deleted_below_a_symbolic_link_of_the_commit(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep")
+        (self.local / "linked").symlink_to(outside)
+        commit = self.commit("three")
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w") as archive:
+            info = tarfile.TarInfo("linked/keep.txt")
+            archive.addfile(info, io.BytesIO())
+        for overlay in ({"archive": stream.getvalue()}, {"deleted": ["linked/keep.txt"]}):
+            with self.assertRaises(WorkspaceMaterializationError):
+                self.stage(commit, **overlay)
+            self.assertEqual((outside / "keep.txt").read_text(), "keep")
+        self.assertEqual((self.workspace().exists(), self.leftovers()), (False, []))
+        # A link replaced by a directory of the same name is an ordinary edit.
+        self.stage(commit, deleted=["linked"], archive=stream.getvalue())
+        self.assertEqual((self.workspace() / "linked" / "keep.txt").read_bytes(), b"")
+
+    def test_a_ref_that_is_gone_or_names_another_commit_is_refused_and_stays(self):
+        ref = self.push(self.commits[1])
+        self.refused("source_ref_changed", self.commits[0], ref=ref)
+        self.assertEqual(git(self.repository, "rev-parse", ref), self.commits[1])
+        self.refused("source_ref_changed", ref=staged_source.new_start_ref())
+        self.refused("source_ref_changed", ref="refs/heads/main")
+        self.stage(self.commits[1], ref=ref)
+        self.refused("source_ref_changed", ref=ref)  # Published once.
+
     def test_an_object_moved_by_gc_during_the_copy_is_found_again(self):
         real, lost = os.link, []
 
@@ -180,25 +234,7 @@ class BoundTests(_Base):
         self.assertEqual((len(bases), len(names)), (3, 4))
         self.assertEqual(len({name.rpartition("-")[2] for name in bases}), 3)
 
-    def test_another_workspaces_killed_publication_is_put_right_by_the_next_start(self):
-        other = self.workspace("-workspace-ffffffffffffff")
-        self.stage(self.commits[0], workspace=other)
-        was = tree(other)
-        self.kill_at(4, self.commits[1], other)
-        self.assertTrue(self.leftovers())
-        self.stage(self.commits[1])
-        self.assertEqual((tree(other), self.leftovers()), (was, []))
-
-    def test_a_leftover_someone_removed_does_not_block_the_workspace(self):
-        workspace = self.workspace()
-        self.stage(self.commits[0])
-        self.kill_at(4, self.commits[1], workspace)
-        for path in workspace.parent.glob(f".{workspace.name}.staging-*"):
-            shutil.rmtree(path)
-        self.stage(self.commits[1])
-        self.assertEqual(((workspace / "who.txt").read_text(), self.leftovers()), ("two", []))
-
-    def kill_at(self, count, commit, workspace, target="publish"):
+    def kill_at(self, count, commit, workspace):
         """SIGKILL a real process just before its rename number ``count``; True if it was killed."""
         ref = self.push(commit)
         child = os.fork()
@@ -213,10 +249,7 @@ class BoundTests(_Base):
             status = 1
             try:
                 os.rename = rename
-                if target == "publish":
-                    self.stage(commit, workspace=workspace, ref=ref)
-                else:
-                    publication.recover_workspace(workspace)
+                self.stage(commit, workspace=workspace, ref=ref)
                 status = 0
             finally:
                 os._exit(status)
@@ -224,28 +257,70 @@ class BoundTests(_Base):
         self.assertIn(code, (0, -signal.SIGKILL))
         return code != 0
 
-    def test_a_kill_at_any_rename_leaves_the_old_workspace_or_the_new_one(self):
+    def accepts(self, workspace, digest):
+        try:
+            content.verify_content(workspace, digest)
+            return True
+        except ValueError:
+            return False
+
+    def test_no_job_is_accepted_after_a_kill_until_a_later_start_has_replaced_everything(self):
         workspace = self.workspace()
-        self.stage(self.commits[0])
-        (workspace / "result.log").write_text("output of the last job")
-        (workspace / "src" / "built.js").write_text("build output")
-        was, inode = tree(workspace), (workspace / "src").stat().st_ino
-        head = git(workspace, "rev-parse", "HEAD")
+        old = self.stage(self.commits[0])
+        inode = (workspace / "src").stat().st_ino
+        (workspace / "src" / "built.js").write_text("output of the last job")
         count = 0
         while self.kill_at(count + 1, self.commits[1], workspace):
             count += 1
-            # The recovery itself is killed too, at its first and at a later rename.
-            self.kill_at(1, self.commits[1], workspace, "recover")
-            self.kill_at(1 + count // 2, self.commits[1], workspace, "recover")
-            publication.recover_workspace(workspace)
             with self.subTest(killed_before_rename=count):
-                self.assertEqual((tree(workspace), git(workspace, "rev-parse", "HEAD")), (was, head))
-                self.assertEqual((workspace / "src").stat().st_ino, inode)
-                self.assertEqual(self.leftovers(), [])
+                try:
+                    mixed = content.content_digest(workspace)
+                except subprocess.CalledProcessError:  # Half of .git has moved.
+                    mixed = old
+                self.assertFalse(self.accepts(workspace, mixed))
+                self.assertEqual(len(list(self.repository.parent.rglob("built.js"))), 1)
+                self.assertTrue(self.accepts(workspace, self.stage(self.commits[0])))
+                self.assertEqual((tree(workspace), self.leftovers()),
+                                 ({"who.txt": b"one", "src/one.txt": b"one"}, []))
+                (workspace / "src" / "built.js").write_text("output of the last job")
         self.assertGreater(count, 8)
         self.assertEqual((workspace / "who.txt").read_text(), "two")
-        self.assertNotIn("result.log", tree(workspace))
         self.assertEqual((workspace / "src").stat().st_ino, inode)
+
+    def test_a_start_never_writes_in_another_workspace_or_drops_its_backup(self):
+        other = self.workspace("-workspace-ffffffffffffff")
+        self.stage(self.commits[0], workspace=other)
+        self.kill_at(4, self.commits[1], other)
+        backup = next(self.repository.parent.glob(f".{other.name}.backup-*"))
+        before = tree(other), tree(backup)
+        self.stage(self.commits[1])
+        self.assertEqual((tree(other), tree(backup)), before)
+        self.assertEqual(self.leftovers(), [backup.name])
+        shutil.rmtree(other)  # What the cleanup of old workspaces does.
+        self.stage(self.commits[0])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_the_cleanup_keeps_a_repository_with_a_start_and_lets_an_idle_one_go(self):
+        from sandbox.resources.keepset.evidence import activity_mtime, git_state
+        ref = self.push(self.commits[0])
+        self.assertEqual(git_state(self.repository), ("unverifiable", "job_start_in_progress"))
+        old = time.time() - 30 * 86400
+
+        def age():
+            for path in (self.repository, self.repository / ".git", *self.repository.glob(".git/refs/sandbox/*")):
+                os.utime(path, (old, old))
+        age()
+        self.assertLess(activity_mtime(self.repository), old + 60)
+        self.stage(self.commits[0], ref=ref)
+        # The probe reads the time of .git first, then this one: both say "in use".
+        self.assertGreater((self.repository / ".git").stat().st_mtime, old + 60)
+        self.assertGreater(activity_mtime(self.repository), old + 60)
+        self.assertEqual(git_state(self.repository), ("clean", "push_base_only"))
+        (self.repository / "note.txt").write_text("work")
+        self.assertEqual(git_state(self.repository)[0], "unverifiable")
+        (self.repository / "note.txt").unlink()
+        git(self.repository, "commit", "-qm", "local", "--allow-empty")
+        self.assertNotEqual(git_state(self.repository)[0], "clean")
 
 
 class CaptureTests(_Base):
@@ -298,9 +373,7 @@ class SubmitTests(_Base):
         (self.local / "who.txt").write_text("edited")
         self.capabilities = [*self.BASIC, staged_source.CONTRACT]
         self.commands, self.pushes, self.answer = [], 0, lambda words, run: run()
-        home = self.root / "home"
-        home.mkdir()
-        self.environment = {**os.environ, "SANDBOX_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"}
+        self.environment = {**os.environ, "SANDBOX_HOME": str(self.root / "home"), "PYTHONDONTWRITEBYTECODE": "1"}
 
     def ssh(self, _remote_record, command, timeout=30, input_data=None):
         words = shlex.split(command)
@@ -369,15 +442,32 @@ class SubmitTests(_Base):
             run()
             return SimpleNamespace(returncode=255, stdout=b"", stderr=b"ValueError: source_content_changed")
 
+        def busy(_words, run):
+            return SimpleNamespace(returncode=255, stderr=b"", stdout=json.dumps({
+                "ok": False, "code": "workspace_materialization_busy", "error": "busy",
+                "detail": {"busy_cause": "checkout_guard_held"}}).encode())
+
         def cut(_words, run):
             return SimpleNamespace(returncode=0, stdout=run().stdout[:20], stderr=b"")
-        for answer in (timeout, dropped, cut):
+        for answer in (timeout, dropped, busy, cut):
             with self.subTest(answer=answer.__name__):
                 self.commands, self.pushes, self.answer = [], 0, answer
                 with self.assertRaises(RemoteJobTransportError) as caught:
                     self.submit()
                 self.assertNotIsInstance(caught.exception, RemoteJobWorkspaceBusy)
                 self.assertEqual((self.kinds(), self.pushes), (["staged_source"], 1))
+
+    def test_a_second_ask_that_gets_no_answer_is_not_reported_as_busy(self):
+        def answer(_words, run):
+            if len(self.commands) == 1:
+                return SimpleNamespace(returncode=1, stderr=b"", stdout=json.dumps({
+                    "ok": False, "code": "workspace_materialization_busy", "error": "busy",
+                    "detail": {"busy_cause": "checkout_guard_held"}}).encode())
+            raise subprocess.TimeoutExpired("ssh", 1)
+        self.answer = answer
+        with self.assertRaises(RemoteJobTransportError) as caught:
+            self.submit()
+        self.assertEqual((caught.exception.code, self.kinds()), ("remote_ssh_timeout", ["staged_source"] * 2))
 
     def test_a_lost_acceptance_answer_starts_no_second_job(self):
         def lost(words, run):

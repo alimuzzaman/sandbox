@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import base64
 import os
-import hashlib
 import random
 import time
 import inspect
@@ -769,7 +768,7 @@ def refresh_with_self_heal(run: Callable[[str], object], refresh: str, sb: str,
                 and deadline_monotonic - time.monotonic() < 1)
 
     result = run(refresh)
-    if getattr(result, "returncode", 1) == 0 or not _foreign_owner_refusal(
+    if getattr(result, "returncode", 1) != 1 or not _foreign_owner_refusal(
             getattr(result, "stdout", "")):
         return result, False
     if expired():
@@ -1290,23 +1289,23 @@ class RemoteJobTransport:
                     raise
                 retry_deadline = deadline
             except RemoteJobTransportError as error:
-                if last_busy is None or error.code != RemoteSshTimeout.code:
+                if (last_busy is None or error.code != RemoteSshTimeout.code
+                        or staged_source.is_staged(source_proof)):  # May have published: unknown.
                     raise
                 raise last_busy from error
 
     def _prepare_workspace(self, remote: dict, source_path: str, label: str, *,
                            source_proof=None, request_id=None, project_identity=None,
                            deadline_monotonic: float | None = None) -> str:
-        suffix = hashlib.sha256(label.encode()).hexdigest()[:14]
         # Project resolution derives a slug from the deployed workspace name;
         # use hyphens so the copied path remains a valid project root.
-        workspace_path = f"{source_path}-workspace-{suffix}"
+        workspace_path = staged_source.workspace_path(source_path, label)
         # Preserve top-level directory inodes already used by nested Compose
         # bind mounts while replacing their contents and pruning stale dirs.
         sandbox_root = str(PurePosixPath(self.remote_sb_path(remote)).parent)
         if staged_source.is_staged(source_proof):
             command, payload = staged_source.stage_request(
-                source_path, workspace_path, sandbox_root=sandbox_root, deployed=source_proof,
+                source_path, label, sandbox_root=sandbox_root, deployed=source_proof,
                 request_id=request_id, project_identity=project_identity)
         else:
             payload, command = None, workspace_refresh_command(
@@ -1327,8 +1326,14 @@ class RemoteJobTransport:
                 dict(input_data=payload) if payload is not None and text == command else {})),
             command, self.remote_sb_path(remote), workspace_path,
             deadline_monotonic=deadline_monotonic)
-        if getattr(result, "returncode", 1) != 0:
-            failure = _materialization_failure(getattr(result, "stdout", ""))
+        code = getattr(result, "returncode", 1)
+        if payload is not None and code not in (0, 1):
+            raise RemoteJobTransportError(
+                f"no answer from the remote about the workspace (exit status {code}), so whether it was "
+                "built is unknown. No job was submitted: it is safe to start again")
+        if code != 0:
+            # The receiver refuses with 1; any other status is not its answer.
+            failure = _materialization_failure(getattr(result, "stdout", "")) if code == 1 else None
             if failure is not None:
                 message, retryable, detail = failure
                 if repaired:

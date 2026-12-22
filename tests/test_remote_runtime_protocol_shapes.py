@@ -247,7 +247,7 @@ class ShapeGuardTests(unittest.TestCase):
         flags = set()
         shapes._flags(ast.parse(source), flags, 1)
         observed = hashlib.sha256("\n".join(shapes.payload_keys(source) + sorted(flags)).encode()).hexdigest()
-        self.assertEqual({staged_source.CONTRACT: observed[:16]}, {"job.staged-source.v1": "317f8114d417ac8f"},
+        self.assertEqual({staged_source.CONTRACT: observed[:16]}, {"job.staged-source.v1": "7e2846a21408f5df"},
                          "an installed runtime serves the recorded shape under this contract name")
 
     def test_every_remote_entry_point_is_a_runtime_producer(self):

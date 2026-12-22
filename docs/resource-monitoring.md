@@ -919,7 +919,10 @@ as unknown ownership. Any other invalid value refuses the run
   push) and `git status --porcelain --untracked-files=normal` is empty; a
   commit on top of it is `unpushed`, a modified tracked file or an untracked
   (not ignored) file `uncommitted`, anything that cannot be read
-  `unverifiable`. Git runs only for planned candidates, with repository
+  `unverifiable`. A checkout to which a job start pushed less than two hours ago
+  and which that start has not used yet is `unverifiable` too. A repository that only
+  got such pushes and has nothing checked out is clean, and its last push counts as
+  its last use. Git runs only for planned candidates, with repository
   hooks and fsmonitor disabled.
 - **Idle dirty `deploy-src` checkouts (opt-in)**: remote jobs leave scratch
   output in their checkouts (`check-logs/`, archives, `deps/`, regenerated

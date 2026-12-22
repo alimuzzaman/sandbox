@@ -201,6 +201,9 @@ def managed_checkout_publication(root):
 
 
 def verify_content(root, expected, expected_commit=None):
+    path = Path(root).resolve()
+    if any(name.startswith(f'.{path.name}.backup-') for name in os.listdir(path.parent)):
+        raise ValueError('source_content_changed')  # A killed publication left it mixed.
     try:
         observed = content_digest(root, expected_commit=expected_commit)
     except ValueError:

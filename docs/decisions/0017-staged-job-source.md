@@ -5,7 +5,7 @@ status: proposed
 updated: 2026-12-22
 paths:
   - sandbox/workspaces/staged_source.py
-  - sandbox/workspaces/publication.py
+  - sandbox/workspaces/checkout.py
   - sandbox/transports/job_deploy.py
   - tests/test_staged_job_source.py
 ---
@@ -40,16 +40,29 @@ jobs on a joined remote. Matrices, `sync`, server CLI jobs (`sb host`) and
 - **Chosen: one server command.** `python3 -m sandbox.workspaces.staged_source`
   gets the commit, the archive of the uncommitted files, the deleted names and
   their fingerprint. It builds a private directory, measures it and publishes it to
-  the workspace. It holds the lock of that workspace only.
+  the workspace. It holds the lock of that workspace only. It works out both paths
+  from the project and workspace names, and refuses a ref that does not name the
+  commit.
+- **Chosen: the archive holds regular files only,** which is all the client sends.
+  Every name and size is checked before anything is written, and nothing is written
+  or deleted below a symbolic link.
 - **Chosen: the client checks what it sent, the server measures what it built.** The
   client cannot know the content digest before the tree exists. The server refuses an
   overlay whose fingerprint differs, and Git verifies the commit. The digest it measures
   goes back to the client and into the job, and acceptance measures the workspace again.
 - **Chosen: commit and files are read once,** and `HEAD` must be the same before
   and after the files are read (three tries).
-- **Chosen: a journal of inodes for the publication.** An existing workspace is
-  replaced entry by entry. The journal names the new entries, so the next start can
-  undo a killed publication from any point, also when that undo is killed.
+- **Chosen: the backup directory marks an unfinished publication.** An existing
+  workspace is replaced entry by entry; `.NAME.backup-*` holds its old entries from
+  before the first move until after the last. While it exists, `verify_content`
+  refuses the workspace, so no job is accepted there. The next start in that
+  workspace replaces every entry and then drops the backup. Nothing is ever rolled
+  back after a kill, and no start writes in another workspace.
+- **Chosen: only exit status 1 with a payload is a refusal.** Any other status, or a
+  timeout, is an unknown outcome. The command is not sent again.
+- **Chosen: a repository with a start in progress is not cleaned up.** `git_state`
+  reports it as `unverifiable` while a start ref is younger than two hours. The time of
+  the last push counts as use, and a repository that only ever got pushes is `clean`.
 - **Chosen: bounded refs.** A finished start turns its ref into
   `refs/sandbox/base/<time>-<commit>`, so that the next push only sends what
   changed. The newest 20 commits stay. A start ref older than two hours was left by a
@@ -67,8 +80,12 @@ jobs on a joined remote. Matrices, `sync`, server CLI jobs (`sb host`) and
   source it describes. Two reviews found further ways to mix them up.
 - **Rejected: `git worktree add` per job.** Worktrees share one administrative
   directory, which `git gc` and a killed start can leave inconsistent.
-- **Rejected: renaming the whole workspace.** Mounted directories would point to the
-  old inode.
+- **Rejected: swapping the whole directory** (`renameat2`, `RENAME_EXCHANGE`).
+  Containers of a kept instance have the workspace or its top-level directories mounted
+  by inode. After a swap they would show the old directory, which is then deleted.
+- **Rejected: a journal of inodes to undo a killed publication.** Undoing it later
+  could replace the source of a job accepted in between, and it lost the backup when the
+  staging directory was gone.
 
 ## Invariants / Traps
 
@@ -76,19 +93,17 @@ jobs on a joined remote. Matrices, `sync`, server CLI jobs (`sb host`) and
   `workspace_busy` sends the command again and needs the ref.
 - `_share_objects` reads packs last. A gc writes its pack before it removes the
   loose objects.
-- `discard_staging` keeps a staging directory while its journal exists.
-- Between a kill and the next start in the project's directory a workspace can hold
-  old and new entries. No job starts on it, because acceptance measures the content.
-  The next start repairs its own workspace and up to five others.
+- `.NAME.staging-*` can always be deleted under the workspace's lock,
+  `.NAME.backup-*` only when the workspace is whole or gone. A start deletes the waste
+  of its own workspace and looks at up to five others.
+- After a kill a workspace can hold old and new entries until its next start. Its old
+  entries are in the backup directory.
 - Ignored files that somebody put in the shared checkout, for example with
   `sb deploy --include vendor/`, no longer reach job workspaces.
-- Known limit: the host cleanup does not count a push as use of a deploy
-  repository. A checkout that only gets pushes can be removed as idle; the next start
-  then pushes the whole history again.
 
 ## Pointers
 
-- Code: `sandbox/workspaces/staged_source.py`, `sandbox/workspaces/publication.py`,
+- Code: `sandbox/workspaces/staged_source.py`, `sandbox/workspaces/checkout.py:_publish`,
   `sandbox/core/_remote.py:_deploy_exact_working_tree`
 - Tests: `tests/test_staged_job_source.py`
 - Docs: `docs/remote-job-runtime.md`
@@ -96,3 +111,6 @@ jobs on a joined remote. Matrices, `sync`, server CLI jobs (`sb host`) and
 ## Decision Log
 
 - 2026-12-22: Proposed.
+- 2026-12-22: After review, the journal and its undo are gone; the backup directory marks
+  an unfinished publication. The archive, the ref and the paths are checked on the server,
+  only exit status 1 is a refusal, and the cleanup knows about starts and pushes.

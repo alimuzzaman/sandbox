@@ -28,8 +28,9 @@ On a joined remote that names `job.staged-source.v1`, a single job (`job-start`,
 it and the uncommitted files, measures it and puts it in place. Starts of one project do not
 wait for each other or see each other's files. Files that Git ignores and that somebody put in
 the shared checkout (`sb deploy --include`) are not in the workspace. If a start
-is killed while it replaces a workspace, no job runs there until the next start puts it right:
-each start repairs its own workspace and up to five others. The newest 20
+is killed while it replaces a workspace, no job is accepted there until the next start in that
+workspace has replaced it completely. Until then the old files are in
+`deploy-src/.<workspace>.backup-*`. The newest 20
 commits stay under `refs/sandbox/base/`, so later pushes stay small. `job-matrix`,
 `sb ci run`, `sb e2e`, `sb host` and older remotes use the shared checkout.
 

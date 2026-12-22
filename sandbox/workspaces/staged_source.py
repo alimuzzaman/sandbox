@@ -13,15 +13,19 @@ its own key of ``job-capabilities``; any other receiver gets the shared checkout
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import random
 import re
 import secrets
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 
 from sandbox.services.source_fingerprint import dirty_overlay_fingerprint
@@ -35,8 +39,8 @@ KEPT_BASES = 20
 # Longer than the longest push (3600 s) and staging together.
 START_REF_SECONDS = 2 * 3600
 STAGE_SECONDS = 240
-# Killed publications of other workspaces put right by one start.
-RECOVERED_WORKSPACES = 5
+# Other workspaces one start looks at for leftovers of killed starts.
+SWEPT_WORKSPACES = 5
 MAX_OVERLAY_BYTES = 640 * 1024 * 1024
 
 
@@ -47,16 +51,25 @@ def new_start_ref() -> str:
     return f"{START_REFS}{int(time.time()):010d}-{secrets.token_hex(8)}"
 
 
+def start_in_progress(ref: str) -> bool:
+    match = _START_REF.fullmatch(ref)
+    return match is not None and abs(time.time() - int(match[1])) <= START_REF_SECONDS
+
+
+def workspace_path(source_path: str, label: str) -> str:
+    return f"{source_path}-workspace-{hashlib.sha256(label.encode()).hexdigest()[:14]}"
+
+
 def is_staged(deployed: object) -> bool:
     return isinstance(deployed, dict) and "start_ref" in deployed
 
 
-def stage_request(source_path: str, workspace_path: str, *, sandbox_root: str, deployed: dict,
+def stage_request(source_path: str, label: str, *, sandbox_root: str, deployed: dict,
                   request_id: str | None, project_identity: str | None) -> tuple[str, bytes]:
     """The command and its input for one deployment that only pushed its commit."""
     overlay = deployed["overlay"]
     argv = ["env", f"PYTHONPATH={sandbox_root}", "python3", "-m", "sandbox.workspaces.staged_source",
-            "--repository", source_path, "--workspace", workspace_path,
+            "--project", PurePosixPath(source_path).name, "--label", label,
             "--commit", deployed["commit"], "--ref", deployed["start_ref"],
             "--overlay-digest", deployed["dirty_digest"], "--source-identity", deployed["identity"]]
     if request_id:
@@ -113,7 +126,36 @@ def _share_objects(source: Path, target: Path) -> None:
                 raise
 
 
-def _build(repository: Path, staging: Path, commit: str, deleted: list[str], archive: bytes) -> None:
+def _overlay_files(deleted: list[str], archive: bytes) -> list[tarfile.TarInfo]:
+    """The files of the archive; ValueError for anything the controller never sends."""
+    files = []
+    if archive:
+        try:
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as listing:
+                files = listing.getmembers()
+        except tarfile.TarError:
+            raise ValueError("the archive of uncommitted files is unreadable") from None
+    for name in [*deleted, *(member.name for member in files)]:
+        parts = Path(name).parts
+        if (not parts or name.startswith("/") or "\0" in name or ".." in parts
+                or ".git" in (part.lower() for part in parts)):
+            raise ValueError("an uncommitted file has an unsafe path")
+    if any(not member.isreg() or member.issparse() for member in files):
+        raise ValueError("uncommitted files must be regular files")
+    if sum(member.size for member in files) > MAX_OVERLAY_BYTES:
+        raise ValueError("the uncommitted files are too large")
+    return files
+
+
+def _inside(staging: Path, name: str) -> Path:
+    path = staging / name
+    if any(parent.is_symlink() for parent in path.parents if parent.is_relative_to(staging)):
+        raise ValueError("an uncommitted file is below a symbolic link")
+    return path
+
+
+def _build(repository: Path, staging: Path, commit: str, deleted: list[str],
+           files: list[tarfile.TarInfo], archive: bytes) -> None:
     # The last branch marks HEAD as a pushed commit for the cleanup of old workspaces.
     own = f"refs/heads/sandbox-source-{commit}"
     branches = [line for line in _git(repository, "for-each-ref", "--format=update %(refname) %(objectname)",
@@ -123,13 +165,18 @@ def _build(repository: Path, staging: Path, commit: str, deleted: list[str], arc
     _git(staging, "update-ref", "--no-deref", "--stdin", input="\n".join(
         [*branches, f"update {own} {commit}", f"update HEAD {commit}", ""]))
     _git(staging, "reset", "-q", "--hard", commit)
-    if deleted:
-        names = "\0".join("./" + name for name in deleted).encode("utf-8", "surrogateescape")
-        subprocess.run(["xargs", "-0", "rm", "-f", "--"], input=names, cwd=staging,
-                       capture_output=True, timeout=30, check=True)
-    if archive:
-        subprocess.run(["tar", "-xf", "-", "-C", str(staging)], input=archive,
-                       capture_output=True, timeout=110, check=True)
+    for name in deleted:
+        path = _inside(staging, name)
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+    for member in files:
+        path = _inside(staging, member.name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_dir() and not path.is_symlink():
+            path.rmdir()  # Emptied above; else it is an error.
+        path.unlink(missing_ok=True)
+        path.write_bytes(archive[member.offset_data:member.offset_data + member.size])
+        path.chmod(member.mode & 0o755)
 
 
 def _tidy_refs(repository: Path, ref: str, commit: str | None) -> None:
@@ -138,32 +185,35 @@ def _tidy_refs(repository: Path, ref: str, commit: str | None) -> None:
     try:
         if commit is not None:
             _git(repository, "update-ref", "--stdin",
-                 input=f"update {BASE_REFS}{now:010d}-{commit} {commit}\ndelete {ref}\n")
-        names = _git(repository, "for-each-ref", "--format=%(refname)", "refs/sandbox").split()
-        stale = [name for name in names if (match := _START_REF.fullmatch(name))
-                 and now - int(match[1]) > START_REF_SECONDS]
+                 input=f"update {BASE_REFS}{now:010d}-{commit} {commit}\ndelete {ref} {commit}\n")
+        refs = dict(line.split() for line in _git(
+            repository, "for-each-ref", "--format=%(refname) %(objectname)", START_REFS, BASE_REFS).splitlines())
         newest: dict[str, str] = {}
-        bases = sorted((name for name in names if name.startswith(BASE_REFS)), reverse=True)
-        for name in bases:
-            newest.setdefault(name.rpartition("-")[2], name)
-        stale += set(bases) - set(list(newest.values())[:KEPT_BASES])
+        for name in sorted((name for name in refs if name.startswith(BASE_REFS)), reverse=True):
+            newest.setdefault(refs[name], name)
+        kept = {*list(newest.values())[:KEPT_BASES], *(name for name in refs if start_in_progress(name))}
+        stale = [f"delete {name} {refs[name]}\n" for name in refs if name not in kept]
         if stale:
-            _git(repository, "update-ref", "--stdin", input="".join(f"delete {name}\n" for name in stale))
+            _git(repository, "update-ref", "--stdin", input="".join(stale))
     except (OSError, subprocess.SubprocessError):
         pass  # Another start tidies at the same time, or the next one does it.
 
 
-def _recover_others(parent_fd: int, own: Path) -> None:
-    from sandbox.workspaces.checkout import WorkspaceMaterializationError
+_LEFTOVER = re.compile(r"\.(.+)\.(?:staging|backup)-[0-9a-f]{16}(?:\.clone)?")
+
+
+def _sweep(parent_fd: int, own: Path) -> None:
+    """Delete what killed starts of some other workspaces left beside them."""
+    from sandbox.workspaces.checkout import remove_waste, retire_backups
     from sandbox.workspaces.content import CheckoutAdmissionError, checkout_guard
-    from sandbox.workspaces.publication import publication_leftovers, recover_publication
-    left = publication_leftovers(parent_fd)
-    left.pop(own.name, None)
-    for name in sorted(left)[:RECOVERED_WORKSPACES]:
+    names = sorted({match[1] for entry in os.listdir(parent_fd) if (match := _LEFTOVER.fullmatch(entry))})
+    for name in random.sample(names, min(len(names), SWEPT_WORKSPACES)):
         try:
-            with checkout_guard(own.with_name(name)):  # Held: that publication is running.
-                recover_publication(parent_fd, name, publication_leftovers(parent_fd).get(name, {}))
-        except (CheckoutAdmissionError, WorkspaceMaterializationError, OSError, ValueError):
+            with checkout_guard(own.with_name(name)):  # Held: a publication is running.
+                if not own.with_name(name).exists():
+                    retire_backups(parent_fd, name)
+                remove_waste(parent_fd, name)
+        except (CheckoutAdmissionError, OSError):
             continue
 
 
@@ -172,51 +222,51 @@ def stage(repository, workspace, *, commit: str, overlay_digest: str, deleted: l
           project_identity: str | None = None) -> str:
     """Publish exactly this commit and overlay to the workspace; returns the measured digest."""
     from sandbox.workspaces.checkout import (
-        WorkspaceMaterializationError, _checkout_admission, _failure_detail, plan_materialization)
+        WorkspaceMaterializationError, _checkout_admission, _failure_detail, _publish,
+        plan_materialization, remove_waste)
     from sandbox.workspaces.content import content_digest, managed_checkout_publication
-    from sandbox.workspaces.publication import discard_staging, publish, recover_workspace
-    if (_START_REF.fullmatch(ref) is None or dirty_overlay_fingerprint(deleted, archive) != overlay_digest
-            or any(not name or "\0" in name or name.startswith("/") or ".." in Path(name).parts
-                   for name in deleted)):
+    if dirty_overlay_fingerprint(deleted, archive) != overlay_digest:
         raise WorkspaceMaterializationError("source_content_changed", "the uncommitted files did not arrive whole")
     plan = plan_materialization(repository, workspace, source_identity=source_identity, source_commit=commit,
                                 workspace_label="remote", request_id=request_id,
                                 project_identity=project_identity)
     parent_fd = os.open(plan.workspace_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    staging = plan.workspace_path.with_name(f".{plan.workspace_path.name}.staging-{secrets.token_hex(8)}")
+    name = plan.workspace_path.name
+    staging = plan.workspace_path.with_name(f".{name}.staging-{secrets.token_hex(8)}")
     step, published = "staging", None
     try:
+        files = _overlay_files(deleted, archive)
         with _checkout_admission(plan.workspace_path):
+            if (_START_REF.fullmatch(ref) is None
+                    or _git(plan.source_path, "for-each-ref", "--format=%(objectname)", ref).strip() != commit):
+                raise WorkspaceMaterializationError(
+                    "source_ref_changed", "the pushed ref is gone or names another commit")
             replayed = _replayed_content(plan)
             if replayed is not None:
                 return replayed
             with managed_checkout_publication(plan.workspace_path):
-                recover_workspace(plan.workspace_path)
                 try:
+                    remove_waste(parent_fd, name)
                     staging.mkdir(mode=0o700)
-                    _build(plan.source_path, staging, commit, deleted, archive)
+                    _build(plan.source_path, staging, commit, deleted, files, archive)
                     measured = content_digest(staging, expected_commit=commit)
                     step = "publish"
-                    publish(staging.name, plan, parent_fd, rename=os.rename)
+                    _publish(staging.name, plan, parent_fd, rename=os.rename)
                     published = commit
                 finally:
-                    try:
-                        discard_staging(parent_fd, plan.workspace_path.name, staging.name)
-                    except OSError:
-                        pass  # Published, or the next start removes it.
-        _recover_others(parent_fd, plan.workspace_path)
+                    remove_waste(parent_fd, name)
+        _sweep(parent_fd, plan.workspace_path)
         return measured
     except subprocess.SubprocessError as error:
-        output = getattr(error, "stderr", None) or b""
+        output = getattr(error, "stderr", None) or ""
         raise WorkspaceMaterializationError(
             "workspace_materialization_failed", "the job source could not be built",
-            {"stage": step, "error_type": type(error).__name__, "process_uid": os.geteuid(), "reason": (
-                output if isinstance(output, str) else output.decode(errors="replace")).strip()[-200:]}) from None
+            {"stage": step, "error_type": type(error).__name__, "process_uid": os.geteuid(),
+             "reason": str(output).strip()[-200:]}) from None
     except (OSError, shutil.Error) as error:
-        roots = (plan.workspace_path, staging)
         raise WorkspaceMaterializationError(
             "workspace_materialization_failed", f"workspace materialization failed during {step}",
-            _failure_detail(error, step, roots)) from None
+            _failure_detail(error, step, (plan.workspace_path, staging))) from None
     except ValueError as error:
         raise WorkspaceMaterializationError("source_content_invalid", str(error)) from None
     finally:
@@ -245,9 +295,10 @@ def _replayed_content(plan) -> str | None:
 
 
 def _main(argv: list[str] | None = None) -> int:
+    from sandbox.resources.host_guard import host_runtime
     from sandbox.workspaces.checkout import WorkspaceMaterializationError
     parser = argparse.ArgumentParser(add_help=False)
-    for name in ("--repository", "--workspace", "--commit", "--ref", "--overlay-digest", "--source-identity"):
+    for name in ("--project", "--label", "--commit", "--ref", "--overlay-digest", "--source-identity"):
         parser.add_argument(name, required=True)
     parser.add_argument("--request-id")
     parser.add_argument("--project-identity")
@@ -257,8 +308,12 @@ def _main(argv: list[str] | None = None) -> int:
         archive = sys.stdin.buffer.read(MAX_OVERLAY_BYTES)
         if not isinstance(deleted, list) or any(not isinstance(name, str) for name in deleted):
             raise ValueError
+        project = args.pop("project")
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", project) is None:
+            raise ValueError
+        repository = str(host_runtime().parent / "deploy-src" / project)
         payload = {"ok": True, "content_digest": stage(
-            args.pop("repository"), args.pop("workspace"), deleted=deleted, archive=archive, **args)}
+            repository, workspace_path(repository, args.pop("label")), deleted=deleted, archive=archive, **args)}
     except ValueError:
         payload = {"ok": False, "code": "source_content_changed", "error": "the staging input is incomplete"}
     except WorkspaceMaterializationError as error:

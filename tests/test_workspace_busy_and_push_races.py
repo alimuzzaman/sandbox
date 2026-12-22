@@ -1,6 +1,7 @@
 """Busy-workspace causes and push ref-lock races (plan task 2.4)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import threading
@@ -483,7 +484,7 @@ class TransportWorkspaceBusyTests(unittest.TestCase):
         ])
         with patch.object(remote_jobs.time, "sleep") as sleep:
             self.assertEqual(self.prepare(transport),
-                             "/srv/deploy/src-workspace-" + remote_jobs.hashlib.sha256(
+                             "/srv/deploy/src-workspace-" + hashlib.sha256(
                                  b"shared").hexdigest()[:14])
         self.assertEqual(self.calls, 3)
         self.assertEqual(sleep.call_count, 2)

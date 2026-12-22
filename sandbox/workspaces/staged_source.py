@@ -261,16 +261,19 @@ def stage(repository, workspace, *, commit: str, overlay_digest: str, deleted: l
                     remove_waste(parent_fd, name)
         _sweep(parent_fd, plan.workspace_path)
         return measured
-    except subprocess.SubprocessError as error:
+    except (OSError, subprocess.SubprocessError, shutil.Error) as error:
+        if step == "staging" and not plan.source_path.exists():  # The clean-up was first.
+            raise WorkspaceMaterializationError(
+                "workspace_source_unavailable", "the project's repository was removed during this start") from None
+        if not isinstance(error, subprocess.SubprocessError):
+            raise WorkspaceMaterializationError(
+                "workspace_materialization_failed", f"workspace materialization failed during {step}",
+                _failure_detail(error, step, (plan.workspace_path, staging))) from None
         output = getattr(error, "stderr", None) or ""
         raise WorkspaceMaterializationError(
             "workspace_materialization_failed", "the job source could not be built",
             {"stage": step, "error_type": type(error).__name__, "process_uid": os.geteuid(),
              "reason": str(output).strip()[-200:]}) from None
-    except (OSError, shutil.Error) as error:
-        raise WorkspaceMaterializationError(
-            "workspace_materialization_failed", f"workspace materialization failed during {step}",
-            _failure_detail(error, step, (plan.workspace_path, staging))) from None
     except ValueError as error:
         raise WorkspaceMaterializationError("source_content_invalid", str(error)) from None
     finally:

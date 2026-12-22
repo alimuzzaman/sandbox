@@ -460,6 +460,8 @@ def _publish(staging_name: str, plan: MaterializationPlan, parent_fd: int, *,
             try:
                 for directory, name, source, target in reversed(moves):
                     with _within(directory, target, source) as (target_fd, source_fd):
+                        if name in os.listdir(source_fd):  # A container wrote it since: keep both.
+                            raise FileExistsError(name)
                         os.rename(name, name, src_dir_fd=target_fd, dst_dir_fd=source_fd)
                 with _within(backup_name, parent_fd) as (saved_fd,):
                     for name in os.listdir(saved_fd):

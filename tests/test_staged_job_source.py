@@ -355,6 +355,48 @@ class BoundTests(_Base):
                 self.assertTrue(failing > 4 or kept == was)
             shutil.rmtree(staging, ignore_errors=True)
 
+    def test_a_file_a_container_writes_during_a_failing_publication_is_not_overwritten(self):
+        workspace = self.workspace()
+        old = self.stage(self.commits[0])
+        plan = plan_materialization(self.repository, workspace)
+        parent = os.open(workspace.parent, os.O_RDONLY)
+        self.addCleanup(os.close, parent)
+        staging = workspace.with_name(f".{workspace.name}.staging-{'0' * 16}")
+        staging.mkdir()
+        (staging / "new.txt").write_text("new")
+
+        def rename(source, target, **options):
+            if source == "new.txt":
+                raise OSError(5, "Input/output error")
+            os.rename(source, target, **options)
+            if source == "who.txt":
+                (workspace / "who.txt").write_text("written by a container")
+        with self.assertRaises(WorkspaceMaterializationError) as caught:
+            _publish(staging.name, plan, parent, rename=rename)
+        self.assertEqual(caught.exception.code, "workspace_publication_indeterminate")
+        backup = next(workspace.parent.glob(f".{workspace.name}.backup-*"))
+        self.assertEqual(((workspace / "who.txt").read_text(), (backup / "who.txt").read_text()),
+                         ("written by a container", "one"))
+        self.assertFalse(self.accepts(workspace, old))
+        self.assertTrue(self.accepts(workspace, self.stage(self.commits[1])))
+
+    def test_a_repository_removed_while_its_source_is_staged_is_named_as_such(self):
+        for step in ("_git", "_build"):
+            self.commit(step)
+            commit, real = git(self.local, "rev-parse", "HEAD"), getattr(staged_source, step)
+            ref = self.push(commit)
+
+            def removed_first(*args, **options):
+                shutil.rmtree(self.repository, ignore_errors=True)
+                return real(*args, **options)
+            with self.subTest(step), patch.object(staged_source, step, removed_first), \
+                    self.assertRaises(WorkspaceMaterializationError) as caught:
+                self.stage(commit, ref=ref)
+            self.assertEqual(caught.exception.code, "workspace_source_unavailable")
+            self.assertFalse(self.workspace().exists())
+            self.repository.mkdir()
+            git(self.repository, "init", "-q", "-b", "main")
+
 
 class CaptureTests(_Base):
     def deploy(self, during_push=lambda: None):

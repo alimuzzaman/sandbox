@@ -15,8 +15,7 @@ deferred verification does not count as passed verification.
 
 - **First contact →** run `./sb guide --project-dir .`, skim `git log -10`, then read the relevant skill with `./sb skill show <name>`. Use MCP only when the client specifically needs it.
 - **Skills / workflows → CLI-first.** Use `./sb skill show <name>` and the command catalog from `./sb guide`; `load_workflow` / `load_skill` remain MCP alternatives.
-- **Runtime bug / error / "X doesn't work" →** read the `fix` skill and available evidence, implement the agreed changes, then verify the real stack through supported CLI operations. State unavailable runtime proof precisely and continue useful authorized work.
-- **Source/tooling bug →** read the `fix` skill and inspect the affected command/code, finish implementation, then run the actual command before writing regressions. Source-only fixes do not require a live WordPress stack.
+- **Bug / error / "X doesn't work" →** reproduce first: a runtime bug on the live stack, a source or tooling bug by running the affected command (no live WordPress needed). Can't reproduce → `STATUS: BLOCKED`. Once reproduced, load the `fix` skill, fix it, then verify the same way.
 - **Anything runtime-touching →** `./sb` first. Use `./sb wp`, `./sb exec`, `./sb status`, and `./sb logs`; never substitute raw Docker, curl, or mysql.
 - **Long-running development/tests →** use durable jobs with finite `--timeout`. When configured, remote is the recommended default; use `--local` deliberately. Do not stream child stdio over SSH/MCP—run the receipt's `resume_cmd` once (`job-status --wait --follow-children`) and use bounded `job-output` reads after detached submission.
 - **Detached acceptance →** always supply a replay-safe `--request-id` and retain the returned `job_id`. Empty or malformed output is `acceptance_unknown`, never success; perform a read-only ledger lookup before an idempotent replay and never launch a second request identity.
@@ -121,7 +120,7 @@ State lives under `$SANDBOX_HOME` (`~/sandbox`), not the repo. Relocate: `./sb h
 | Role prompt for Codex | `skills/<role>/SKILL.md` |
 | Step-by-step playbook | `workflows/<flow>/WORKFLOW.md` |
 | Cross-plugin runtime finding | `memory/plugin-behavior/<note>.md` |
-| Screenshot / scratch artifact | `tmp/` (gitignored) — never repo root |
+| Screenshot / scratch artifact | `../.scratch/sandbox/<topic>/`, outside the checkout; nothing new in `tmp/` |
 
 ---
 

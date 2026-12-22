@@ -48,7 +48,9 @@
     "uninstall.sh",
     "Makefile",
     "README.md",
-    "CLAUDE.md"
+    "CLAUDE.md",
+    "docs/agent-gotchas.md",
+    "docs/mcp-tools.md"
   ],
   "dependencies": {
     "pixelmatch": "^7.2.0",

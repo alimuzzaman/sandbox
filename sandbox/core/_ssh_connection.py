@@ -12,10 +12,11 @@ open and the later ones use it.
   connects again and the policy is evaluated again. Sleep counts.
 - It closes when the process exits. After a kill it ends by itself once it has
   been idle for ``IDLE_SECONDS``.
+- A command goes to the open connection only after its master has answered.
+  Otherwise the command opens a new one, and the old one gets no more commands.
 - A command is never sent twice. ``ssh`` alone would connect again when its
   master fails while it takes the command, so a command on the open connection may
-  not connect (``ProxyCommand=false``). Whether the connection is there is asked
-  before the command is sent; if it is not, the command gets its own.
+  not connect (``ProxyCommand=false``).
 """
 from __future__ import annotations
 
@@ -41,6 +42,7 @@ IDLE_SECONDS = 40
 REUSE_IDLE_SECONDS = 30
 # sshd allows 10 sessions on a connection by default; more commands connect alone.
 MAX_SESSIONS = 8
+ANSWER_SECONDS = 2
 _PREFIX = "p-"
 _LEFTOVER_SECONDS = 3600
 
@@ -75,21 +77,26 @@ class _Connection:
         return self.active > 0 or _elapsed(self.ended, self.ended_wall) < REUSE_IDLE_SECONDS
 
     def answers(self) -> bool:
-        with socket.socket(socket.AF_UNIX) as probe:
-            probe.settimeout(1)
-            try:
-                probe.connect(self.path)
-                return True
-            except OSError:
-                return False
+        """The master itself replies; an accepted socket alone proves nothing."""
+        return self._ask("check")
 
     def close(self) -> None:
-        if os.path.lexists(self.path):
-            with suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(["ssh", "-F", "/dev/null", "-o", f"ControlPath={self.path}", "-O", "exit", self.target],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=2, check=False)
+        self._ask("exit")
+        self.forget()
+
+    def forget(self) -> None:
+        """Nobody can reach it any more; its master ends when idle."""
         shutil.rmtree(os.path.dirname(self.path), ignore_errors=True)
+
+    def _ask(self, request: str) -> bool:
+        if not os.path.lexists(self.path):
+            return False
+        with suppress(OSError, subprocess.SubprocessError):
+            return subprocess.run(
+                ["ssh", "-F", "/dev/null", "-o", f"ControlPath={self.path}", "-O", request, self.target],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=ANSWER_SECONDS, check=False).returncode == 0
+        return False
 
 
 _lock = threading.Lock()
@@ -102,10 +109,10 @@ def _elapsed(monotonic: float, wall: float) -> float:
 
 
 @contextmanager
-def lease(root: Path, target: str) -> Iterator[Control | None]:
+def lease(root: Path, target: str, *, may_open: bool = True) -> Iterator[Control | None]:
     """How one command to ``target`` connects; None: alone, as without this module."""
     with _lock:
-        connection, control = _take(root, target)
+        connection, control = _take(root, target, may_open)
     try:
         yield control
     finally:
@@ -117,7 +124,7 @@ def lease(root: Path, target: str) -> Iterator[Control | None]:
                     connection.opening = False
 
 
-def _take(root: Path, target: str) -> tuple[_Connection | None, Control | None]:
+def _take(root: Path, target: str, may_open: bool) -> tuple[_Connection | None, Control | None]:
     connection = _current.get(target)
     if connection is not None and connection.fresh():
         if connection.answers():
@@ -127,11 +134,12 @@ def _take(root: Path, target: str) -> tuple[_Connection | None, Control | None]:
             return connection, Control(connection.path, opens=False)
         if connection.opening:
             return None, None  # Another thread is logging in just now.
+        connection.forget()
     if connection is not None:
         del _current[target]
         _retired.append(connection)
     _close_unused(_retired)
-    path = _new_path(root)
+    path = _new_path(root) if may_open else None
     if path is None:
         return None, None
     _current[target] = connection = _Connection(path, target)

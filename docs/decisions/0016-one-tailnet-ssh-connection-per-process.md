@@ -41,9 +41,10 @@ or the upload-owned masters of `sandbox/transports/chunk_connections.py`.
 - **Chosen: the socket is in a new 0700 directory with a random name** under
   `RUNTIME_DIR/s`. The name is only in the memory of the process. A forked child
   forgets it.
-- **Chosen: ask before sending.** The process connects to the socket first. If
-  nothing answers, the command opens a new connection. If it answers, the command
-  is sent with `ProxyCommand=false`, so `ssh` cannot open a second connection by
+- **Chosen: ask before sending.** `ssh -O check` must get a reply from the master
+  within 2 seconds (it takes 5 to 10 ms). An accepted socket is not enough: the
+  kernel accepts for a master that hangs. Without a reply the command opens a new
+  connection and the old one gets no more commands. With one, the command is sent with `ProxyCommand=false`, so `ssh` cannot open a second connection by
   itself when the master fails while it takes the command. That command then
   fails with 255, like any lost connection.
 - **Chosen: 120 s age limit**, on the monotonic and the wall clock, because the
@@ -51,6 +52,8 @@ or the upload-owned masters of `sandbox/transports/chunk_connections.py`.
   connection finish there.
 - **Chosen: at most 8 commands at once**, below the 10 sessions sshd allows by
   default. Further ones connect alone.
+- **Chosen: SCP uses an open connection but never opens the shared one.** `scp`
+  puts `ControlMaster=no` before its options, so it cannot.
 - **Rejected: a shared `cm-%C` master with a short `ControlPersist`.** Another
   invocation would find it, also after a Tailnet switch.
 - **Rejected: `ssh -O stop` for a master that is too old.** It is closed when
@@ -68,6 +71,10 @@ or the upload-owned masters of `sandbox/transports/chunk_connections.py`.
 - `ControlPersist` puts the master in its own process group, so a runner that
   kills the group of a timed-out command does not end the others.
 
+- Known limit: the age is checked just before the command is sent. If the process
+  is suspended between the two, for example by sleep, that one command still goes
+  to the old connection. The next one connects again.
+
 ## Pointers
 
 - Code: `sandbox/core/_ssh_connection.py`, `sandbox/core/_remote.py:_ssh_session`
@@ -77,3 +84,5 @@ or the upload-owned masters of `sandbox/transports/chunk_connections.py`.
 ## Decision Log
 
 - 2026-12-22: Proposed.
+- 2026-12-22: After review, the master itself must reply (`ssh -O check`), SCP only uses
+  an open connection, and the suspend limit is written down.

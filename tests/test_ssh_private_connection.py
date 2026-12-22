@@ -42,12 +42,18 @@ class PrivateConnectionTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         self.during = lambda args: None
         self.returncode = 0
+        self.stalled = False
 
-    def fake_run(self, args, **_kwargs):
+    def fake_run(self, args, **kwargs):
         """OpenSSH as far as it matters here: an opener leaves a listening socket."""
         self.calls.append(args)
         if '-O' in args:
-            master = self.masters.pop(option(args, 'ControlPath'), None)
+            path = option(args, 'ControlPath')
+            if self.stalled:
+                raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+            if args[args.index('-O') + 1] == 'check':
+                return SimpleNamespace(returncode=0 if path in self.masters else 255)
+            master = self.masters.pop(path, None)
             if master is not None:
                 master.close()
             return SimpleNamespace(returncode=0)
@@ -71,17 +77,18 @@ class PrivateConnectionTest(unittest.TestCase):
     def test_later_commands_use_the_first_ones_connection_and_may_not_connect(self):
         first, second = self.run_one(), self.run_one()
         remote.scp_run(RECORD, '/synthetic/file', '/synthetic/remote')
+        scp = self.calls[-1]
         with remote._ssh_session(RECORD) as session:
             git = shlex.split(remote.git_ssh_command(RECORD, **session))
         path = option(first, 'ControlPath')
         self.assertIn('ControlMaster=auto', first)
         self.assertIn('ProxyCommand=none', first)
         self.assertEqual(option(first, 'ControlPersist'), str(connection.IDLE_SECONDS))
-        for args in (second, self.calls[-1], git):
+        for args in (second, scp, git):
             self.assertEqual(option(args, 'ControlPath'), path)
             self.assertIn('ControlMaster=no', args)
             self.assertIn('ProxyCommand=false', args)
-        for args in (first, second, self.calls[-1], git):
+        for args in (first, second, scp, git):
             for hardening in HARDENING:
                 self.assertIn(hardening, args)
             self.assertNotIn('203.0.113.20', ' '.join(args))
@@ -128,6 +135,26 @@ class PrivateConnectionTest(unittest.TestCase):
         self.assertIn('ControlMaster=auto', args)
         self.assertNotEqual(option(args, 'ControlPath'), path)
 
+    def test_command_does_not_go_to_a_master_that_accepts_but_does_not_answer(self):
+        path = option(self.run_one(), 'ControlPath')
+        self.stalled = True  # Its socket still accepts connections.
+        args = self.run_one('effect')
+        self.assertNotEqual(option(args, 'ControlPath'), path)
+        self.assertIn('ProxyCommand=none', args)
+        self.assertEqual([call for call in self.calls if call[-1] == 'effect'], [args])
+        self.stalled = False
+        self.assertEqual(option(self.run_one(), 'ControlPath'), option(args, 'ControlPath'))
+        connection.close()
+        self.assertFalse(any('exit' in call and option(call, 'ControlPath') == path for call in self.calls))
+
+    def test_scp_uses_an_open_connection_but_never_reserves_one(self):
+        remote.scp_run(RECORD, '/synthetic/file', '/synthetic/remote')
+        self.assert_alone(self.calls[-1])
+        self.assertEqual((connection._current, list(self.root.iterdir())), ({}, []))
+        path = option(self.run_one(), 'ControlPath')
+        remote.scp_run(RECORD, '/synthetic/file', '/synthetic/remote')
+        self.assertEqual(option(self.calls[-1], 'ControlPath'), path)
+
     def test_failed_command_is_sent_once(self):
         self.returncode = 255
         self.run_one('effect')
@@ -135,9 +162,8 @@ class PrivateConnectionTest(unittest.TestCase):
         self.returncode = 0
         self.run_one()
         self.returncode = 255
-        before = len(self.calls)
-        self.run_one('effect')
-        self.assertEqual(len(self.calls), before + 1)
+        self.run_one('effect again')
+        self.assertEqual([args[-1] for args in self.calls].count('effect again'), 1)
 
     def test_command_started_during_the_login_connects_alone(self):
         seen = []
@@ -198,7 +224,7 @@ class PrivateConnectionTest(unittest.TestCase):
         self.run_one()
         with connection.lease(self.root, 'deploy@100.64.0.20'):
             connection.close()
-            self.assertFalse(any('-O' in args for args in self.calls))
+            self.assertFalse(any('exit' in args for args in self.calls))
 
     def test_leftover_directory_of_a_killed_process_is_removed_later(self):
         for name, age in (('p-old', 2 * connection._LEFTOVER_SECONDS), ('p-new', 0), ('cm-other', 10 ** 6)):

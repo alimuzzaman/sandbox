@@ -1122,7 +1122,7 @@ def _ssh_transport_options(tailnet, multiplex, control=None):
 
 
 @contextmanager
-def _ssh_session(remote_or_target):
+def _ssh_session(remote_or_target, *, may_open=True):
     """The connection arguments of one short command, for the builders below.
 
     Long streams do not come here: they pass ``multiplex=False`` and connect
@@ -1137,7 +1137,7 @@ def _ssh_session(remote_or_target):
         yield {'multiplex': True}
         return
     target = _ssh_transport_parts(remote_or_target)[0]['target']
-    with _ssh_connection.lease(_ssh_control_dir(), target) as control:
+    with _ssh_connection.lease(_ssh_control_dir(), target, may_open=may_open) as control:
         yield {'multiplex': True, **({} if control is None else {'control': control})}
 
 
@@ -1386,7 +1386,8 @@ def ssh_process(remote_or_target, command: str, *, input_data=None,
 def scp_run(remote: dict, local_path: str, remote_path: str,
             timeout: int = 60) -> subprocess.CompletedProcess:
     """Copy one file over SCP, bypassing mux only if local setup fails."""
-    with _ssh_session(remote) as session:
+    # scp puts ControlMaster=no first, so it can use a connection but not open one.
+    with _ssh_session(remote, may_open=False) as session:
         return subprocess.run(
             scp_command_args(remote, local_path, remote_path, **session),
             capture_output=True, text=True, timeout=timeout, check=False,

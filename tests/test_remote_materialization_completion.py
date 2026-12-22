@@ -31,7 +31,7 @@ class ReceiptTransport:
 
     def __call__(self, remote, command, **kwargs):
         args = shlex.split(command)
-        if args[0] != "python3":
+        if _remote._LIVE_HOLDER in args:
             return subprocess.CompletedProcess(command, 1, b"", b"")  # a look at the lock: not live
         action, parent, name, token = args[3:7]
         self.calls.append(action)

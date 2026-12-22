@@ -123,7 +123,7 @@ class CoordinatorBusyTests(unittest.TestCase):
         self._assert_unknown_holder()
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc/locks and GNU find")
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc/locks")
 class LiveHolderTests(unittest.TestCase):
     _lease, _plant = CoordinatorBusyTests._lease, CoordinatorBusyTests._plant
     REMOTE = {"ssh": "owner@host", "_remote_name": "box"}
@@ -193,6 +193,29 @@ class LiveHolderTests(unittest.TestCase):
         self.assertTrue(self._refusal())
         self._age(600)
         self.assertFalse(self._refusal())
+
+    def test_a_dangling_link_in_the_locks_place_is_not_a_released_lock(self):
+        self.lock.symlink_to("missing")
+        self.assertFalse(self._refusal())
+
+    def test_another_kind_of_lock_on_the_control_file_is_no_running_step(self):
+        self._lease().acquire()
+        self._age(600)
+        with open(self.lock / "control", "r+") as control:
+            fcntl.lockf(control, fcntl.LOCK_EX)
+            self.assertFalse(self._refusal())
+
+    def test_a_look_that_fails_keeps_the_original_refusal(self):
+        self._lease().acquire()
+        shell = _remote.ssh_run
+        for error in (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"), OSError("no ssh"),
+                      subprocess.TimeoutExpired("ssh", 15)):
+            def fails_after_the_refusal(remote, command, **kwargs):
+                if "/proc/locks" in command:
+                    raise error
+                return shell(remote, command, **kwargs)
+            with self.subTest(type(error).__name__), patch.object(_remote, "ssh_run", fails_after_the_refusal):
+                self.assertFalse(self._refusal())
 
     def test_an_operation_this_controller_lost_is_never_called_live(self):
         holder = self._lease().acquire()

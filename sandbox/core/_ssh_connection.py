@@ -120,6 +120,7 @@ def lease(root: Path, target: str, *, may_open: bool = True) -> Iterator[Control
                 connection.ended, connection.ended_wall = time.monotonic(), time.time()
                 if control.opens:
                     connection.opening = False
+                _close_unused(_retired)
 
 
 def _take(root: Path, target: str, may_open: bool) -> tuple[_Connection | None, Control | None]:

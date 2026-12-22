@@ -156,6 +156,7 @@ class PrivateConnectionTest(unittest.TestCase):
             self.assertNotEqual(option(self.run_one(), 'ControlPath'), path)
             self.assertEqual(option(remote.ssh_command_args(RECORD, 'true', **first), 'ControlPath'), path)
             self.assertTrue(os.path.exists(path))
+        self.assertFalse(os.path.exists(os.path.dirname(path)))
         connection.close()
         self.assertEqual(list(self.root.iterdir()), [])
 

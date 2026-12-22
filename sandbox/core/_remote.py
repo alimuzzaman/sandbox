@@ -2933,6 +2933,28 @@ def _reconcile_recorded_materialization(remote, target_path: str) -> str | None:
     return operation_id
 
 
+# Exit 0: the lock in argv[1] is gone, its holder has the flock, or it wrote in the last 30 s.
+_LIVE_HOLDER = r"""
+import os, stat, sys, time
+try:
+    lock = os.lstat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(0)
+if not stat.S_ISDIR(lock.st_mode):
+    sys.exit(1)
+written = [lock.st_mtime]
+for entry in os.scandir(sys.argv[1]):
+    info = entry.stat(follow_symlinks=False)
+    written.append(info.st_mtime)
+    if entry.name == "control" and stat.S_ISREG(info.st_mode):
+        held = "%02x:%02x:%d" % (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+        with open("/proc/locks") as table:
+            if any(row.split()[1:2] == ["FLOCK"] and held in row.split() for row in table):
+                sys.exit(0)
+sys.exit(0 if -5 < time.time() - max(written) < 30 else 1)
+"""
+
+
 def _materialization_holder_is_live(remote, target_path: str) -> bool:
     """Whether the lock's holder runs a step now, wrote something in the last 30 s or is done.
 
@@ -2941,14 +2963,10 @@ def _materialization_holder_is_live(remote, target_path: str) -> bool:
     """
     from sandbox.workspaces.checkout import materialization_lock_name
 
-    lock = shlex.quote(posixpath.join(posixpath.dirname(target_path.rstrip("/")),
-                                      materialization_lock_name(target_path)))
+    lock = posixpath.join(posixpath.dirname(target_path.rstrip("/")), materialization_lock_name(target_path))
     try:
-        return ssh_run(remote, (
-            f'test ! -e {lock} || '
-            f'{{ i=$(stat -c %i {lock}/control 2>/dev/null) && grep -q ":$i " /proc/locks; }} || '
-            f'find {lock} -maxdepth 1 -mmin -0.5 2>/dev/null | grep -q .'), timeout=15).returncode == 0
-    except (OSError, subprocess.SubprocessError):
+        return ssh_run(remote, shlex.join(["python3", "-I", "-c", _LIVE_HOLDER, lock]), timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return False
 
 

@@ -658,6 +658,15 @@ def git_environment(*, overrides: dict[str, str] | None = None) -> dict[str, str
     return environment
 
 
+def _local_head(root) -> str:
+    result = subprocess.run(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=str(root),
+                            env=git_environment(), capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        current_branch(root, allow_detached=True)  # Says what is wrong with the checkout.
+        raise RuntimeError("could not resolve the committed source tree")
+    return result.stdout.strip()
+
+
 def deploy_exact_working_tree(
     remote: dict,
     project_root: str | Path,
@@ -671,6 +680,7 @@ def deploy_exact_working_tree(
     diverged_fallback: bool = False,
     pinned_commit: str | None = None,
     owned_native: bool = False,
+    start_ref: str | None = None,
 ) -> dict:
     """Deploy committed, modified, and untracked project state once.
 
@@ -683,6 +693,10 @@ def deploy_exact_working_tree(
     remote job) publish to the immutable ``sandbox-source-<sha>`` ref when the
     managed remote branch has diverged, instead of refusing. ``sb deploy``
     keeps the strict default: it never moves or forks a named branch.
+
+    ``start_ref`` pushes the commit to that ref and stops there: the shared
+    checkout is not touched, and the result carries the one captured overlay
+    for ``sandbox.workspaces.staged_source``. Its content is measured there.
 
     This is the reusable deploy primitive for remote jobs.  It intentionally
     returns identity metadata rather than a mutable instance record, allowing a
@@ -698,13 +712,13 @@ def deploy_exact_working_tree(
             required_subnets=required_subnets, remote_name=remote_name,
             push_timeout=push_timeout, committed_only=committed_only,
             diverged_fallback=diverged_fallback, pinned_commit=pinned_commit,
-            owned_native=owned_native)
+            owned_native=owned_native, start_ref=start_ref)
 
 
 def _deploy_exact_working_tree(remote, project_root, *, source_ref, source_root,
                                required_subnets, remote_name, push_timeout,
                                committed_only, diverged_fallback, pinned_commit,
-                               owned_native) -> dict:
+                               owned_native, start_ref=None) -> dict:
     root = Path(project_root).resolve()
     if type(committed_only) is not bool or (committed_only and source_ref is None):
         raise ValueError('committed-only publication requires an explicit source ref')
@@ -734,9 +748,15 @@ def _deploy_exact_working_tree(remote, project_root, *, source_ref, source_root,
             raise NetworkCapacityAdmissionError(network_capacity)
     resolved_source = (resolve_source_ref(root, source_ref,
         **({'require_clean': False} if committed_only else {})) if source_ref is not None else None)
-    diff_text, untracked = (capture_uncommitted(root)
-                            if resolved_source is None and pinned_commit is None else ("", []))
-    overlay = snapshot_dirty_overlay(root, diff_text, untracked)
+    for _attempt in range(3):
+        head = _local_head(root) if start_ref and pinned_commit is None else pinned_commit
+        diff_text, untracked = (capture_uncommitted(root)
+                                if resolved_source is None and pinned_commit is None else ("", []))
+        overlay = snapshot_dirty_overlay(root, diff_text, untracked)
+        if head == pinned_commit or head == _local_head(root):
+            break
+    else:
+        raise RuntimeError("the checkout's commit kept changing while its files were read; start again")
     # A detached HEAD (the normal PR-review checkout) is pushed to an
     # immutable sandbox-source-<sha> ref; only a named branch is pushed by name.
     # Resolved here, before the first remote operation, so a project without a
@@ -774,6 +794,14 @@ def _deploy_exact_working_tree(remote, project_root, *, source_ref, source_root,
     # Only a caller that accepts the exact tree instead of the named branch (a
     # remote job, ``diverged_fallback``) may publish to the SHA ref when the
     # branch stays locked; everyone else keeps the named-branch push.
+    if start_ref:
+        push_commits(remote, root, target, None, push_timeout=push_timeout,
+                     pinned_commit=head, destination=start_ref)
+        identity = hashlib.sha256(f"{head}:{overlay['digest']}:{target}".encode()).hexdigest()
+        return {"target_path": target, "commit": head, "dirty": bool(diff_text or untracked),
+                "dirty_digest": overlay["digest"], "identity": f"sha256:{identity}",
+                "network_capacity": network_capacity, "storage_floor": storage_floor,
+                "resolved_commit": head, "start_ref": start_ref, "overlay": overlay}
     push_options = dict(source_ref=source_ref, resolved_sha=resolved_source,
                         source_root=source_root, push_timeout=push_timeout,
                         allow_detached=True, fallback_to_sha_ref=diverged_fallback is True,
@@ -2691,13 +2719,15 @@ def push_commits(
     allow_detached: bool = False,
     fallback_to_sha_ref: bool = False,
     pinned_commit: str | None = None,
+    destination: str | None = None,
 ) -> str:
     """Push the committed source artifact to the deploy-target repo.
 
     ``pinned_commit`` names the exact local commit object to push. It must
     exist locally; it is pushed as ``<sha>:refs/heads/sandbox-source-<sha>``
     and ``HEAD`` and ``branch`` are never read, so a checkout that moves
-    during the push cannot change what is published.
+    during the push cannot change what is published. ``destination`` names
+    another ref for it, one that belongs to a single job start.
 
     ``allow_detached`` lets a call without a branch push the immutable
     ``sandbox-source-<sha>`` ref. ``fallback_to_sha_ref`` is separate: it lets
@@ -2757,7 +2787,7 @@ def push_commits(
         if not isinstance(branch, str) or not branch.strip():
             if not allow_detached:
                 raise ValueError("deploy branch is required for a working-tree source")
-            destination = f"refs/heads/sandbox-source-{source_commit}"
+            destination = destination or f"refs/heads/sandbox-source-{source_commit}"
             source_spec = f"{source_commit}:{destination}"
         else:
             source_spec = f"{source_commit}:refs/heads/{branch}"

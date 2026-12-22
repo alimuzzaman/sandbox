@@ -18,7 +18,8 @@ from typing import Any, Callable
 from sandbox.jobs.models import (normalize_output_page_bytes,
                                  normalize_output_wait_seconds, validate_ack_job_id)
 from sandbox.services.redaction import redact_structure, redact_text, require_safe_argv
-from sandbox.transports.job_deploy import job_deploy_options
+from sandbox.transports.job_deploy import job_deploy_options, own_start_ref, run_with_input
+from sandbox.workspaces import staged_source
 from sandbox.workspaces.checkout import BUSY_CAUSES, TRANSIENT_BUSY_CAUSES
 from sandbox.jobs.acceptance import CONTRACT as ACCEPTANCE_CONTRACT, deployed_source, require_retained_acceptance
 from sandbox.services.source_fingerprint import source_has_changes
@@ -852,13 +853,14 @@ class RemoteJobTransport:
             raise mapped from None
         return shlex.join([sb_path, *argv])
 
-    def _run(self, remote: dict, command: str, *, timeout: int):
+    def _run(self, remote: dict, command: str, *, timeout: int, input_data: bytes | None = None):
         """Sever arbitrary runner failures from the public transport error."""
         from sandbox.remote_runtime import tailnet_ssh
         failed = False
         refusal = None
         try:
-            result = self.ssh_run(remote, command, timeout=timeout)
+            result = (self.ssh_run(remote, command, timeout=timeout) if input_data is None
+                      else run_with_input(self.ssh_run, remote, command, timeout, input_data))
         except Exception as exc:
             # Raise after leaving the handler so the raw exception is neither
             # the cause nor context of the bounded public error.
@@ -926,7 +928,7 @@ class RemoteJobTransport:
 
     def _deploy(self, remote: dict, project_root: str,
                 *, deployment_timeout: int | None = None,
-                pinned_commit: str | None = None) -> dict:
+                pinned_commit: str | None = None, start_ref: str | None = None) -> dict:
         """Deploy once, translating only the policy admission refusal.
 
         ``pinned_commit`` (a ``--source-commit`` checked against the tree)
@@ -970,7 +972,7 @@ class RemoteJobTransport:
             deploy_kwargs["push_timeout"] = remote_push_timeout_for_deadline(
                 deployment_timeout
             )
-        deploy_kwargs.update(job_deploy_options(self.deploy))
+        deploy_kwargs.update(job_deploy_options(self.deploy, start_ref=start_ref))
         # A local keyword of the deploy call, not a remote payload key.
         pin = (dict(pinned_commit=pinned_commit) if pinned_commit is not None
                and self._accepts_keyword(self.deploy, "pinned_commit") else {})
@@ -1078,9 +1080,10 @@ class RemoteJobTransport:
         deployed = self._deploy(
             remote, submission.project_root,
             deployment_timeout=submission.deadline_seconds,
-            pinned_commit=pinned_commit,
+            pinned_commit=pinned_commit, start_ref=own_start_ref(remote),
         )
-        self._validate_deployment(deployed)
+        if not staged_source.is_staged(deployed):  # Else measured when it is staged.
+            self._validate_deployment(deployed)
         # Defense in depth: the staged receipt must still name the pinned
         # commit with a clean tree before any workspace or job write.
         return self._submit_deployed(remote, deployed, submission, pinned_commit=pinned_commit)
@@ -1301,19 +1304,27 @@ class RemoteJobTransport:
         # Preserve top-level directory inodes already used by nested Compose
         # bind mounts while replacing their contents and pruning stale dirs.
         sandbox_root = str(PurePosixPath(self.remote_sb_path(remote)).parent)
-        command = workspace_refresh_command(
-            source_path, workspace_path, sandbox_root=sandbox_root,
-            source_proof=source_proof, request_id=request_id, project_identity=project_identity,
-        )
+        if staged_source.is_staged(source_proof):
+            command, payload = staged_source.stage_request(
+                source_path, workspace_path, sandbox_root=sandbox_root, deployed=source_proof,
+                request_id=request_id, project_identity=project_identity)
+        else:
+            payload, command = None, workspace_refresh_command(
+                source_path, workspace_path, sandbox_root=sandbox_root,
+                source_proof=source_proof, request_id=request_id, project_identity=project_identity,
+            )
+
         def timeout_for(text: str) -> int:
-            base = OWNERSHIP_REPAIR_TIMEOUT + 60 if "repair-workspace-ownership" in text else 120
+            base = (OWNERSHIP_REPAIR_TIMEOUT + 60 if "repair-workspace-ownership" in text
+                    else 120 if payload is None else staged_source.STAGE_SECONDS)
             if deadline_monotonic is None:
                 return base
             remaining = max(1, int(deadline_monotonic - time.monotonic()))
             return min(base, remaining)
 
         result, repaired = refresh_with_self_heal(
-            lambda text: self._run(remote, text, timeout=timeout_for(text)),
+            lambda text: self._run(remote, text, timeout=timeout_for(text), **(
+                dict(input_data=payload) if payload is not None and text == command else {})),
             command, self.remote_sb_path(remote), workspace_path,
             deadline_monotonic=deadline_monotonic)
         if getattr(result, "returncode", 1) != 0:
@@ -1336,6 +1347,11 @@ class RemoteJobTransport:
             detail = _safe_remote_detail(detail, limit=4096)
             raise RemoteJobTransportError(
                 "remote workspace preparation failed" + (f": {detail}" if detail else ""))
+        if payload is not None:
+            try:
+                staged_source.record_measurement(source_proof, result.stdout)
+            except ValueError as error:
+                raise RemoteJobTransportError(f"remote workspace preparation failed: {error}") from None
         return workspace_path
 
     @staticmethod
@@ -1372,6 +1388,8 @@ class RemoteJobTransport:
         self._lap('workspace')
         workspace_path = self._prepare_workspace_waiting(remote, deployed["target_path"], submission.workspace_label,
             source_proof=deployed, request_id=submission.request_id, project_identity=submission.project_identity)
+        self._validate_deployment(deployed)
+        expected_source = deployed_source(deployed)
         args = ["job-start", "--local", "--project-dir", workspace_path,
                 "--kind", submission.kind,
                 "--materialization-source-root", deployed["target_path"],

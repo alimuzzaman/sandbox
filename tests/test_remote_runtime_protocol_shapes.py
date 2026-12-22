@@ -239,12 +239,24 @@ class ShapeGuardTests(unittest.TestCase):
             self.assertIn(producer, shapes.SHAPE_SOURCES)
             self.assertTrue((ROOT / producer).is_file(), producer)
 
+    def test_a_changed_staging_command_needs_a_new_contract_name(self):
+        import ast
+        import hashlib
+        from sandbox.workspaces import staged_source
+        source = (ROOT / "sandbox/workspaces/staged_source.py").read_text(encoding="utf-8")
+        flags = set()
+        shapes._flags(ast.parse(source), flags, 1)
+        observed = hashlib.sha256("\n".join(shapes.payload_keys(source) + sorted(flags)).encode()).hexdigest()
+        self.assertEqual({staged_source.CONTRACT: observed[:16]}, {"job.staged-source.v1": "317f8114d417ac8f"},
+                         "an installed runtime serves the recorded shape under this contract name")
+
     def test_every_remote_entry_point_is_a_runtime_producer(self):
         """Derived, not listed: a new remote module or sb command fails here (Sol R8-1)."""
         import re
         from sandbox.commands.manifest import LEGACY_BRIDGE_COMMANDS
         transports = [path for path in shapes.SHAPE_SOURCES
                       if path not in shapes.RUNTIME_PRODUCERS]
+        entry_points = shapes.RUNTIME_PRODUCERS + shapes.NEGOTIATED_PRODUCERS
         modules, commands = set(), set()
         for path in transports:
             text = (ROOT / path).read_text(encoding="utf-8")
@@ -254,7 +266,7 @@ class ShapeGuardTests(unittest.TestCase):
         self.assertIn("sandbox.workspaces.checkout", modules)
         self.assertIn("job-status", commands)
         for module in modules:
-            self.assertIn(module.replace(".", "/") + ".py", shapes.RUNTIME_PRODUCERS, module)
+            self.assertIn(module.replace(".", "/") + ".py", entry_points, module)
         for command in commands:
             handler = f"sandbox/commands/{LEGACY_BRIDGE_COMMANDS[command]}.py"
             self.assertIn(handler, shapes.RUNTIME_PRODUCERS, command)

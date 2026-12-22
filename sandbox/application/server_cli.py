@@ -221,6 +221,7 @@ def capabilities() -> dict:
     from sandbox.hosting.publisher_proof import contract_available as publisher_proof_available, CONTRACT as PUBLISHER_PROOF_CONTRACT
     from sandbox.hosting.server_login_url import CONTRACT as LOGIN_URL_CONTRACT
     from sandbox.hosting.server_share import CONTRACT as SHARE_CONTRACT, STACK_CONTRACT as SHARE_STACK_CONTRACT
+    from sandbox.workspaces.staged_source import CONTRACT as STAGED_SOURCE_CONTRACT
     return {'schema_version': 1, 'ok': True, 'target_identity': owner.target_identity,
             'ownership_marker': owner.ownership_marker, 'runtime_revision': revision,
             'executable': owner.executable, 'uid': owner.uid,
@@ -233,6 +234,7 @@ def capabilities() -> dict:
             # Its own key: `capabilities` admits only contracts every controller knows.
             'host_login_url_capabilities': [LOGIN_URL_CONTRACT],
             'host_share_capabilities': [SHARE_CONTRACT, SHARE_STACK_CONTRACT],
+            'staged_source_capabilities': [STAGED_SOURCE_CONTRACT],
             'capabilities': ['job.exec', 'job.execution-policy.v1', ACCEPTANCE_CONTRACT, CONTRACT] +
                 (['job.source-content.v1'] if '--source-content-digest' in parser._option_string_actions
                  and source_content_available() else []) +

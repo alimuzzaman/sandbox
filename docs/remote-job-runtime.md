@@ -22,6 +22,17 @@ pushed to an immutable `sandbox-source-<sha>` ref, so no branch has to be
 checked out. A project directory that is not a git checkout with a commit is
 refused with a message that says so; use `--local` for those.
 
+On a joined remote that names `job.staged-source.v1`, a single job (`job-start`, `exec`,
+`test`) does not use the shared checkout below. The commit is pushed to a ref of that start,
+`refs/sandbox/start/<time>-<random>`, and one command on the remote builds the workspace from
+it and the uncommitted files, measures it and puts it in place. Starts of one project do not
+wait for each other or see each other's files. Files that Git ignores and that somebody put in
+the shared checkout (`sb deploy --include`) are not in the workspace. If a start
+is killed while it replaces a workspace, no job runs there until the next start puts it right:
+each start repairs its own workspace and up to five others. The newest 20
+commits stay under `refs/sandbox/base/`, so later pushes stay small. `job-matrix`,
+`sb ci run`, `sb e2e`, `sb host` and older remotes use the shared checkout.
+
 Receivers supporting `job.source-content.v1` measure the deployed working-tree
 bytes, executable modes, symlink targets and detached Git HEAD under the source
 lease. Git pushes update objects/refs only; they cannot publish working-tree
@@ -725,8 +736,8 @@ status and ownership. Active rows are scanned separately from finished rows.
 
 ### A stuck remote source lock
 
-Publishing a project's source to a remote takes a lock directory beside its
-`deploy-src` checkout. While another start of the project copies its source, a new one
+Publishing a project's source to a remote's shared checkout takes a lock directory beside
+its `deploy-src` checkout. Single jobs on a remote with `job.staged-source.v1` do not take it. While another start of the project copies its source, a new one
 is refused with `remote_materialization_busy` and `retryable: true`, and the message says
 to start it again in about 15 seconds. Nothing was accepted.
 

@@ -88,3 +88,9 @@ releasing of another controller's lock, and no change to `retryable: false`.
 - 2026-12-07: Proposed. Bump to protocol 30 so `RemoteMaterializationBusy`
   carries the validated 32-hex lock holder `operation_id`.
 - 2026-12-07: Accepted after independent read-only review.
+- 2026-12-22: `retryable` is now true when the holder is live: it runs a step (its flock
+  is in `/proc/locks`), wrote to the lock in the last 30 s, or released it since. The refusal then also says
+  to start again in about 15 seconds. One more read-only command finds this out, so the
+  busy receipt and the protocol stay the same. An operation this controller lost, or a
+  look that fails, stays `retryable: false`. For its first 30 s, a lock that another
+  controller just lost also looks live; the next start then gets the plain refusal.

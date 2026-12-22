@@ -183,7 +183,10 @@ class RemoteMaterializationBusy(RuntimeError):
 
     ``operation_id`` names the holder when the coordinator could read it, so a
     caller can point at ``sb remote materialization inspect``; else None.
+    ``live``: the holder is at work right now, so a later retry can succeed.
     """
+
+    live = False
 
     def __init__(self, message: str = "remote source materialization lock is busy",
                  *, operation_id: str | None = None):

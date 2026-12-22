@@ -109,6 +109,7 @@ class TailnetOnlyTransportTest(unittest.TestCase):
 
     def test_failed_keyless_command_is_never_retried_with_another_transport(self):
         with mock.patch.object(remote, '_ensure_ssh_control_dir'), \
+                mock.patch.object(remote, '_ssh_control_dir', return_value=Path('/fixture/s')), \
                 mock.patch.object(remote.subprocess, 'run', return_value=SimpleNamespace(returncode=255)) as run:
             self.assertEqual(remote.ssh_run(self.record, 'single-effect', timeout=2).returncode, 255)
         self.assertEqual(run.call_count, 1)

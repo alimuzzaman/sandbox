@@ -204,13 +204,18 @@ to repair a join: it changes provisioning metadata.
 
 For joined Tailnet registrations, SSH, SCP and Git use the recorded private Tailnet
 address and selected Linux account (for xSpeed, `alim`). They exclude local SSH
-configuration, keys, agent, proxies and multiplexed sessions, so switching Tailnet
-identity cannot reuse an earlier login or fall back to public/key-based SSH.
+configuration, keys, agent and proxies, so they cannot fall back to public or
+key-based SSH. The short commands of one `sb` process share one connection, which
+no other process can find. It closes when the process exits (after a kill, once it
+has been idle for 40 seconds) and takes no new command after two minutes. A login
+from before a Tailnet switch is therefore never used by a later `sb` command. Long
+streams, and commands for which the connection cannot be prepared, connect on their
+own.
 HTTP control admission and Tailscale SSH policy remain separate prerequisites.
 An actual SSH policy denial is reported separately; timeout or missing profile
 facts are unavailable evidence. Owner registrations with Tailnet HTTP control
 keep their separate SSH transport; HTTP configuration alone does not enable
-Tailscale SSH on another server. Their multiplexing is disabled before launching a command when the
+Tailscale SSH on another server. Connection sharing is disabled before launching a command when the
 UNIX socket path, including OpenSSH's temporary suffix, cannot fit; no command is
 retried and no socket is moved to a shared directory.
 

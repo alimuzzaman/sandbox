@@ -487,7 +487,7 @@ class JobTraceSnapshotTests(unittest.TestCase):
             calls.append(length)
             if interrupt and len(calls) % 5 == 1:
                 raise InterruptedError()
-            return real(descriptor, min(length, 7), offset)
+            return real(descriptor, min(length, 61), offset)
 
         return patch.object(os, 'pread', side_effect=pread), calls
 
@@ -503,7 +503,7 @@ class JobTraceSnapshotTests(unittest.TestCase):
                     trace, legacy = self.readers()
                 self.assert_known(trace)
                 self.assert_known(legacy)
-                self.assertTrue(any(length > 7 for length in calls))
+                self.assertTrue(any(length > 61 for length in calls))
                 self.assertEqual(self.fingerprints(), before)
 
     def test_end_of_file_during_a_read_is_unavailable(self):

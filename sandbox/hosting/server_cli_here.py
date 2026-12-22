@@ -26,6 +26,9 @@ Bounds:
   commit is staged into an owner-private snapshot (``here_source``), as a
   controller stages it on the server.
 
+``host follow status`` passes the same checks and then reads the follow store
+itself: it changes nothing, and scripts poll it.
+
 Unlike the controller form, which prints the acceptance receipt, ``--here``
 waits for the job (and for the apply job ``stack up``/``apply`` submit) and
 prints the command's own last JSON line, exiting non-zero when the command or
@@ -43,7 +46,8 @@ import time
 
 _TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "interrupted"})
 STACK_ACTIONS = frozenset({"up", "list", "down", "ttl", "sweep", "limits"})
-FOLLOW_ACTIONS = frozenset({"add", "status", "pause", "resume", "remove", "run-now", "key"})
+# "status-direct" is a controller's own spelling of "status" (host_follow.DIRECT_READ).
+FOLLOW_ACTIONS = frozenset({"add", "status", "status-direct", "pause", "resume", "remove", "run-now", "key"})
 # `--here` already means something else for these: they run on the host directly.
 _EXISTING_HERE = {("login-url", None), ("busy", None), ("stack", "reap"), ("follow", "tick"),
                   ("follow", "apply")}
@@ -473,6 +477,16 @@ def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
     if remote is not None and remote != record["remote_name"]:
         raise HereRefusal("host_here_remote_mismatch",
                           f"this host is remote {record['remote_name']!r} to its controller, not {remote!r}")
+    if args.action == "follow" and args.image_action in ("status", "status-direct"):
+        if any(True for _ in _path_options(original)):
+            raise HereRefusal("host_here_argv_invalid", "--project-dir and --template do not apply to follow status")
+        # A read of this host's own follow store: polling it must not cost a job.
+        from sandbox.commands.host_follow import status_here
+        payload = status_here(args, owner)
+        if args.image_action == "status-direct":
+            # For the controller, which shows nothing until it has checked these.
+            payload.update(target_identity=owner.target_identity, ownership_marker=owner.ownership_marker)
+        return payload
     capability = capability or _capability(owner)
     request_id = getattr(args, "request_id", None) or "host-here-" + secrets.token_hex(12)
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", request_id) is None:

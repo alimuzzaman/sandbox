@@ -2,7 +2,7 @@
 id: 0002
 title: Reserved server-exec fast-lane slots and a tolerant remote-WP revision reader
 status: accepted
-updated: 2026-12-09
+updated: 2026-12-22
 paths:
   - sandbox/jobs/scheduler.py
   - sandbox/config/job_scheduler.py
@@ -248,3 +248,9 @@ Non-goals:
   normal slot is held, so a freed reserved slot reaches it without a status
   read. Reserved fast-lane slots stay -1..-4; decision 0015 adds a short lane
   numbered from -101.
+- 2026-12-22: `host follow status` no longer needs the lane on a current
+  runtime. It changes nothing, so the installed owner reads its follow store
+  directly (`host_follow.status_here`), and a controller asks for that read
+  over its transport. The controller checks the machine identity and marker in
+  the reply before it shows anything. It stays in the lane's command list for
+  older controllers and older runtimes, which still run it as a job.

@@ -240,6 +240,32 @@ class OwnerCommandTests(FollowCase):
         self.assertEqual(len(self.installs), 2)
         self.assertEqual(self.audit_events(), ["add", "status", "pause", "resume", "run_now"])
 
+    def test_the_installed_owner_reads_status_without_a_job(self):
+        """`--here` gives what the server CLI job gave, and audits it."""
+        self.add()
+        in_job = host_follow._status(owner_args("status"))
+        with patch.object(host_follow, "owner_context", side_effect=AssertionError("asked for a job")), \
+                patch.object(host_follow, "_store", side_effect=AssertionError("used the caller's store")):
+            direct = host_follow.status_here(owner_args("status"), self.context.owner)
+            for follow in (*in_job["follows"], *direct["follows"]):
+                follow.pop("audit")  # its own status lines
+            self.assertEqual(direct, in_job)
+            missing = host_follow.status_here(owner_args("status", name="gone"), self.context.owner)
+        self.assertEqual((missing["ok"], missing["code"]), (False, "follow_not_found"))
+        rows = [json.loads(line) for line in self.store.audit_path.read_text().splitlines()][-2:]
+        self.assertEqual([(row["event"], row["follow"], row["actor"]) for row in rows],
+                         [("status", "dev", "host-here"), ("refused", "gone", "host-here")])
+
+    def test_a_direct_status_is_redacted_like_a_jobs_output(self):
+        self.add()
+        with self.store.lock("dev"):
+            record = self.store.read("dev")
+            record["state"]["last_check"] = {"error": "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345"}
+            self.store.write(record)
+        payload = host_follow.status_here(owner_args("status"), self.context.owner)
+        self.assertTrue(payload["ok"])
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz012345", json.dumps(payload))
+
     def test_key_reprints_public_keys_only(self):
         self.add()
         payload = host_follow._key(owner_args("key"))

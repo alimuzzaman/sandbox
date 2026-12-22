@@ -799,6 +799,19 @@ def _runtime_dir_removal_shell(paths: dict) -> str:
     )
 
 
+# Docker can report "active endpoints" for a moment after the last container is
+# gone, so each network gets five tries. One that disappeared meanwhile is done.
+# A container of another project still attached to it is never disconnected:
+# the step fails and Docker's own message, which names the network, is kept.
+_NETWORK_REMOVAL_SHELL = (
+    'remove_networks() { networks=$(docker network ls -q --filter "$1") || return 1; '
+    "for network in $networks; do for try in 1 2 3 4 5; do "
+    'said=$(docker network rm "$network" 2>&1) && continue 2; '
+    'docker network inspect "$network" >/dev/null 2>&1 || continue 2; '
+    '[ "$try" = 5 ] || sleep 1; done; '
+    "printf '%s\\n' \"$said\" | tail -n 1 >&2; return 1; done; }; ")
+
+
 def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = False) -> str:
     """Remove the stack and directories; exit non-zero unless all of it is gone.
 
@@ -875,13 +888,14 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
     return (
         "set -u; docker info >/dev/null 2>&1 || exit 3; "
         f"{_dir_removal_functions(home)}"
+        f"{_NETWORK_REMOVAL_SHELL}"
         f'runtime_id=$(dir_identity {runtime}) || exit 6; '
         f'project_id=$(dir_identity {proj_rt}) || exit 6; '
         f"docker ps -aq --filter {side} | xargs -r docker rm -f -v >/dev/null || exit 4; "
         f"docker ps -aq --filter {label} | xargs -r docker rm -f -v >/dev/null || exit 4; "
-        f"docker network ls -q --filter {side_net} | xargs -r docker network rm >/dev/null || exit 4; "
+        f"remove_networks {side_net} || exit 4; "
         f"docker volume ls -q --filter {label} | xargs -r docker volume rm >/dev/null || exit 4; "
-        f"docker network ls -q --filter {label} | xargs -r docker network rm >/dev/null || exit 4; "
+        f"remove_networks {label} || exit 4; "
         f"t=$({tags}) || exit 3; "
         f"printf '%s\\n' \"$t\" | grep -E {own} | xargs -r docker rmi >/dev/null || exit 5; "
         f"{_recorded_images_shell(paths)}"

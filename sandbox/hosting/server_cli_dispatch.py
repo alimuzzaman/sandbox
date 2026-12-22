@@ -554,6 +554,14 @@ def _dispatch_host_if_selected(args) -> bool:
         argv.append('--server-cli-stack-ref=' + json.dumps({
             'ref': ref.ref, 'commit': ref.commit, 'ref_branch': ref.ref_branch},
             sort_keys=True, separators=(',', ':')))
+    if action == 'stack' and stack_action == 'down' and getattr(args, 'confirm', False):
+        from sandbox.commands.host_stack import dispatched_down_owner
+        from sandbox.core._hosting import HostingRefusal
+        try:
+            argv += dispatched_down_owner(args, entry, root)
+        except HostingRefusal as exc:
+            _failure(args, exc.code, unknown=False,
+                     error="Not submitted: " + _remote.redact_text(str(exc))[:500])
     source_branch_bound = False
     if action in _SOURCE_BRANCH_ACTIONS:
         if getattr(args, 'server_cli_source_branch', None) is not None or any(

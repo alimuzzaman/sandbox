@@ -43,6 +43,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A remote Docker capacity check that gave no answer is reported as a check that failed and can be retried. It was reported as missing capacity that a retry could not fix.
 - `sb job-status --follow-children` judges a follow's apply job by its own outcome. It reported every such job as `child_lineage_invalid`, because a follow applies a commit it prepared itself.
 - `delete_cmd` in `sb host stack list` includes `--owner` for the caller's own stacks, so the printed command works on a joined remote.
+- `sb host stack down` works on a joined remote without `--owner`. The controller sends your git name when it matches the recorded owner, and refuses before it submits a job when the stack belongs to someone else. The server now compares the owner before the teardown; it used to skip that check for stacks in its own registry and refuse only afterwards.
+- The owner can finish a stack left in `reaping` with `sb host stack down` on a joined remote. Stack cleanup keeps Docker's error text, tries a busy network five times, and treats a network that is already gone as removed.
+- A queued job that failed to launch stores the cause in `result_json`, and `sb job-status --wait` prints it.
+- `sb job-list` shows the same queue position as `sb job-status`. It showed the position from when the job was first queued.
 - `sb job-reconcile` prints a typed refusal instead of a traceback.
 - Plain `sb job-output` says when a page was cut and prints the command for the next one. It also says when text was removed from the page as a possible secret, because base64 there is damaged, and names the way to fetch the file whole.
 - A slow or failed `ps` no longer fails a healthy job or stops a job's stop signal from being sent, and a running job's processes are listed about once a second instead of 20 times. A job left `cancelling` because its stop could not be proven no longer holds its slot, workspace lease and instance lock for good: reconciliation ends it as `interrupted` once its recorded processes are proven gone or the host has restarted. Jobs already stuck this way clear after the update.

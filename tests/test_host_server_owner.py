@@ -59,6 +59,51 @@ class DispatchTests(unittest.TestCase):
                          + self.submit.return_value["job_id"] + " --remote box --wait --follow-children")
         self.assertEqual(printed, self.submit.return_value)
 
+    def _stack_down(self, *, caller, owner=None, force=False, record=True):
+        """Dispatch ``stack down`` on a stack that alice owns; return (argv or None, refusal or None)."""
+        self.submit.reset_mock()
+        rows = [{"kind": "stack", "slug": "demo", "copy_id": "0000000a", "owner": {"label": "alice"}}]
+        values = {"action": "stack", "image_action": "down", "name": "demo", "template": None,
+                  "owner": owner, "force_owner": force, "_server_cli_argv": (
+                      "host", "stack", "down", "--remote", "box", "--name", "demo", "--confirm",
+                      *(("--owner", owner) if owner else ()), *(("--force-owner",) if force else ()))}
+        output = io.StringIO()
+        with patch.dict(self.args.__dict__, values), redirect_stdout(output), \
+                patch.object(host_stack.naming, "_git", return_value=caller), \
+                patch.object(host_stack, "_store", return_value=Mock(
+                    list=lambda: {"records": rows if record else []})):
+            try:
+                dispatch.dispatch_host_if_selected(self.args)
+            except SystemExit:
+                self.submit.assert_not_called()
+                return None, json.loads(output.getvalue())
+        return self.submit.call_args.args[1], None
+
+    def test_stack_down_carries_the_owners_git_name_to_the_server(self):
+        argv, _ = self._stack_down(caller="Alice")
+        self.assertEqual(argv[-1], "--owner=Alice")
+        argv, _ = self._stack_down(caller="bob", force=True)
+        self.assertEqual(argv[-1], "--owner=bob")
+        # The caller's own flag is sent as given, once.
+        argv, _ = self._stack_down(caller="bob", owner="alice")
+        self.assertEqual([item for item in argv if item.startswith("--owner")], ["--owner"])
+
+    def test_stack_down_of_another_persons_stack_is_refused_before_submission(self):
+        for values in ({"caller": "bob"}, {"caller": "alice", "owner": "bob"}):
+            with self.subTest(values=values):
+                argv, refusal = self._stack_down(**values)
+                self.assertIsNone(argv)
+                self.assertEqual((refusal["code"], refusal["acceptance"]), ("stack_not_owner", "not_accepted"))
+                self.assertIn("belongs to alice", refusal["error"])
+
+    def test_stack_down_never_guesses_an_owner(self):
+        # No git name, or no record to compare with: the server decides, and it refuses.
+        for values in ({"caller": ""}, {"caller": "bob", "record": False}):
+            with self.subTest(values=values):
+                argv, refusal = self._stack_down(**values)
+                self.assertIsNone(refusal)
+                self.assertFalse([item for item in argv if item.startswith("--owner")])
+
     def test_unselected_commands_do_not_stage_cwd_or_consume_stdin(self):
         for action, subaction in (("logs", None), ("diagnose", None), ("validate", None)):
             with self.subTest(action=action):

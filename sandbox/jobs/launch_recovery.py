@@ -73,6 +73,11 @@ def slot_held(repository, job_id: str) -> bool:
             "SELECT 1 FROM workspace_leases WHERE job_id=?", (job_id,)).fetchone() is not None)
 
 
+def failed_launch_result(failure: dict) -> str:
+    """The result record of a job whose supervisor could not be started."""
+    return json.dumps({"launch_failure": failure}, sort_keys=True)
+
+
 def lost_launch_result() -> str:
     """The result record of a job failed for a lost launch."""
     return json.dumps({"reconciled": True,

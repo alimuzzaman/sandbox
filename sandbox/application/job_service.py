@@ -38,7 +38,7 @@ from sandbox.sync.projection import ProjectionPending, ProjectionTerminal
 MAX_AGGREGATE_RESULT_BYTES = 262_144
 SOURCE_CONTENT_VERSION = 1
 SYNC_LAUNCH_HANDOFF_GRACE_SECONDS = 30
-from sandbox.jobs.launch_recovery import launch_lost, lost_launch_result, slot_held
+from sandbox.jobs.launch_recovery import failed_launch_result, launch_lost, lost_launch_result, slot_held
 from sandbox.jobs.stop_recovery import settle_uncertain_stop
 
 QUEUE_EXPIRY_GRACE_SECONDS = 24 * 60 * 60
@@ -626,6 +626,7 @@ class JobService:
                 return snapshot
             if snapshot["lifecycle"] == Lifecycle.QUEUED.value:
                 claimed_here = False
+                stage = "scheduling"
                 try:
                     if (
                         snapshot.get("sync_relationship_id") is not None
@@ -665,6 +666,7 @@ class JobService:
                                 self.scheduler.release(job_id)
                             return self.repository.snapshot(job_id)
                         snapshot = committed
+                    stage = "supervisor_spawn"
                     self._launch(self.storage.job_dir(job_id) / "descriptor.json")
                     snapshot = self.repository.snapshot(job_id)
                 except WorkspaceBusy as busy:
@@ -682,6 +684,7 @@ class JobService:
                     self.repository.transition(
                         job_id, Lifecycle.FAILED,
                         termination_reason="supervisor_launch_failed",
+                        result_json=failed_launch_result(_launch_failure(stage, exc)),
                     )
                     self._finalize_terminal_workspace(job_id)
                     raise RuntimeError("supervisor_launch_failed") from exc
@@ -1049,7 +1052,10 @@ class JobService:
 
     def list(self, query=None):
         query = dict(query or {})
-        return self.repository.list(**query)
+        rows = self.repository.list(**query)
+        if self.scheduler is not None:
+            self.scheduler.refresh_list_queue_positions(rows)
+        return rows
 
     @staticmethod
     def _queue_expired(row: dict, *, now: datetime | None = None) -> bool:

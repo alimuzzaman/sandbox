@@ -314,7 +314,8 @@ job id, whichever client is polling (spec 083). An older job that cannot start f
 reason of its own does not hold up younger jobs: one whose workspace is busy (under the
 normal sharing rules), one waiting on a dependency or a sync generation, or a matrix or
 plan parent. A younger job waits only for older jobs that could take a free slot now,
-and `queue.position` counts exactly those, host-wide.
+and `queue.position` counts exactly those, host-wide. `job-list` shows the same number as
+`queue_position`, or null for a queued job that waits for something other than a slot.
 
 A nested job (one with a parent job, such as the apply a `server-cli` stack job
 submits) runs on its parent's slot when the parent is running with a slot of its own
@@ -583,6 +584,11 @@ Queued jobs expose advisory scheduler evidence in `job-status --json` and the
 acceptance envelope. `queue.position` follows durable acceptance order, while
 `queue.blocking_jobs` contains bounded opaque job IDs and workspace labels.
 Terminal or expired leases are reaped on the next admission.
+
+A job whose supervisor could not be started ends `failed` with
+`termination_reason: supervisor_launch_failed`. Its `result_json` holds
+`launch_failure` with the stage, the exception class and the errno, also when the job
+was queued first. It is not started again.
 
 Synchronized-generation job execution remains fail closed unless an authoritative
 sync gateway and controller adapter are composed. The local policy gate requires

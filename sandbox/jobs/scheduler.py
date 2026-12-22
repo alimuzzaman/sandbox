@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import threading
+from bisect import bisect_left
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
@@ -303,13 +304,17 @@ _CANDIDATES = (
 _SHORT_CANDIDATES = _CANDIDATES.replace("ORDER BY", "AND " + _SHORT_LANE_SQL + " ORDER BY")
 
 
-def _older_candidates(connection, row, query=_CANDIDATES):
-    """Older queued jobs that could take a free slot now (contracts/admission.md)."""
+def _compatible_candidates(connection, row, query=_CANDIDATES):
     key = (row["accepted_at"], row["accepted_at"], row["job_id"])
     for candidate in connection.execute(query, key).fetchall():
         own_parallel_safe = bool(candidate["parallel_safe"]) or candidate["workspace_mode"] == "isolated"
         if workspace_compatible(connection, candidate, parallel_safe=own_parallel_safe):
-            yield candidate["job_id"]
+            yield candidate
+
+
+def _older_candidates(connection, row, query=_CANDIDATES):
+    """Older queued jobs that could take a free slot now (contracts/admission.md)."""
+    return (candidate["job_id"] for candidate in _compatible_candidates(connection, row, query))
 
 
 def older_candidate(connection, row) -> str | None:
@@ -606,6 +611,21 @@ class JobScheduler:
         row = self.repository.connection.execute(
             "SELECT lifecycle FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         return row is not None and row[0] == "queued"
+
+    def refresh_list_queue_positions(self, rows: list[dict]) -> None:
+        """Give listed queued jobs the position ``queue_details`` gives, with one candidate read."""
+        queued = [row for row in rows if row["lifecycle"] == "queued"]
+        waiting = [row for row in queued if row["queue_reason"] in BUSY_QUEUE_REASONS]
+        for row in queued:
+            # A job that waits for a dependency has no place in the slot queue yet.
+            row["queue_position"] = None
+        if not waiting:
+            return
+        youngest = max(waiting, key=lambda row: (row["accepted_at"], row["job_id"]))
+        candidates = [(item["accepted_at"], item["job_id"])
+                      for item in _compatible_candidates(self.repository.connection, youngest)]
+        for row in waiting:
+            row["queue_position"] = bisect_left(candidates, (row["accepted_at"], row["job_id"])) + 1
 
     def queue_details(self, row: dict) -> dict:
         """Return bounded, advisory scheduler evidence for a queued job."""

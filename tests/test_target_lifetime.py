@@ -645,6 +645,8 @@ class HostStoreTests(unittest.TestCase):
 class FakeShell:
     """Records reaper commands; answers the inventory like a host with one stack."""
 
+    stderr = "boom"
+
     def __init__(self, *, fail=None, inventory=None):
         self.commands = []
         self.fail = fail or ()
@@ -653,7 +655,7 @@ class FakeShell:
     def __call__(self, command, timeout):
         self.commands.append(command)
         if any(token in command for token in self.fail):
-            return subprocess.CompletedProcess(command, 7, "", "boom")
+            return subprocess.CompletedProcess(command, 7, "", self.stderr)
         if "echo done=1" in command:
             lines = self.inventory if self.inventory is not None else [
                 "container=c1", "volume=sandbox-host-hub-demo-sandbox_db", "network=n1",
@@ -1055,6 +1057,21 @@ class ReaperTests(unittest.TestCase):
         later = reaper.reap(self.home, now=NOW + 60, run_id="run2", confirm=True, runner=FakeShell())
         self.assertEqual([item["status"] for item in later["outcomes"]], ["reaped"])
         self.assertEqual(self.records()[0]["sandbox-host-hub-demo-sandbox"].state, "reaped")
+
+    def test_a_failed_teardown_keeps_dockers_redacted_error(self):
+        _write_record(self.home, self.expired())
+        shell = FakeShell(fail=("remove_networks label=com",))
+        stderr = ("warning: first line\nError response from daemon: network n1 id " + "a" * 64
+                  + " has active endpoints TOKEN=synthetic-secret-value-123456\n")
+        with unittest.mock.patch.object(shell, "stderr", stderr):
+            result = self.reap(shell)
+        reason = result["outcomes"][0]["reason"]
+        self.assertIn("stack teardown incomplete (exit 7): Error response from daemon: network n1", reason)
+        self.assertIn("has active endpoints", reason)
+        self.assertNotIn("synthetic-secret-value", reason)
+        manifest = Path(result["manifest"]).read_text()
+        self.assertIn("has active endpoints", manifest)
+        self.assertNotIn("synthetic-secret-value", manifest)
 
     def test_reaping_record_made_permanent_by_hand_is_not_resumed(self):
         reap_run = {"run_id": "r1", "started_at": self.old, "reason": "expired"}

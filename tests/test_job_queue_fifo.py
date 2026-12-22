@@ -363,6 +363,26 @@ class PositionTests(HostCase):
         younger = self.host.submit("x")      # waiting for a slot
         self.assertEqual(self.host.service.get(younger)["queue"]["position"], 1)
 
+    def test_list_reports_the_current_position_that_status_reports(self):
+        holder = self.host.submit("holder")
+        jobs = [self.host.submit("a"), self.host.submit("b")]
+        for job_id in jobs:
+            self.host.repo.connection.execute(
+                "UPDATE jobs SET queue_position=16 WHERE job_id=?", (job_id,))
+        listed = {row["job_id"]: row["queue_position"] for row in self.host.service.list()}
+        self.assertEqual([listed[job_id] for job_id in jobs], [1, 2])
+        self.assertEqual([self.host.service.get(job_id)["queue"]["position"] for job_id in jobs], [1, 2])
+        # Jobs that are not queued keep what the registry holds.
+        self.assertEqual(listed[holder], self.host.repo.get(holder)["queue_position"])
+
+    def test_list_gives_a_job_waiting_for_a_dependency_no_position(self):
+        self.host.submit("holder")
+        waiting = self.host.submit("a")
+        self.host.repo.connection.execute(
+            "UPDATE jobs SET queue_reason='dependency', queue_position=3 WHERE job_id=?", (waiting,))
+        listed = {row["job_id"]: row["queue_position"] for row in self.host.service.list()}
+        self.assertIsNone(listed[waiting])
+
 
 class ProvedGoneTests(HostCase):
     def _running_with_slot(self):
@@ -401,7 +421,14 @@ class EdgeCaseTests(HostCase):
         self.host.fail_launch.add(broken)
         self.host.free_without_drain(holder)
         self.host.service.drain_queue()
-        self.assertEqual(self.host.repo.get(broken)["termination_reason"], "supervisor_launch_failed")
+        row = self.host.repo.get(broken)
+        self.assertEqual(row["termination_reason"], "supervisor_launch_failed")
+        # The stored result says why, without the message, which can hold a path.
+        failure = json.loads(row["result_json"])["launch_failure"]
+        self.assertEqual(failure["stage"], "supervisor_spawn")
+        self.assertTrue(failure["error_class"].endswith("Error"))
+        from sandbox.application.job_wait import _child_error
+        self.assertIn(f"launch_error_class={failure['error_class']}", _child_error(row))
         self.assertEqual(self.host.launched, [holder, healthy])
 
     def test_a_floor_refusal_admits_nothing(self):

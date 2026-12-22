@@ -599,6 +599,53 @@ class Execution(unittest.TestCase):
             removed = log.read_text().split()
         self.assertEqual(removed, ["rmi", "sandbox-host-site-sandbox-web:latest"])
 
+    def _network_teardown(self, directory, rm):
+        """The network step in real shell; ``rm`` is what ``docker network rm`` does."""
+        root = Path(directory)
+        fake = root / "bin" / "docker"
+        fake.parent.mkdir()
+        fake.write_text(
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$LOG\"\n"
+            "case \"$1 $2\" in\n"
+            "  'network ls') [ -e \"$LOG.gone\" ] || echo n1 ;;\n"
+            "  'network inspect') [ ! -e \"$LOG.gone\" ] ;;\n"
+            f"  'network rm') {rm} ;;\n"
+            "esac\n")
+        fake.chmod(0o755)
+        (root / "bin" / "sleep").write_text("#!/bin/sh\n")
+        (root / "bin" / "sleep").chmod(0o755)
+        log = root / "docker.log"
+        result = run_test_process(
+            ["sh", "-c", "set -u; " + destroy._NETWORK_REMOVAL_SHELL
+             + "remove_networks label=x || exit 4; echo removed"],
+            env={"LOG": str(log), "PATH": f"{fake.parent}:/usr/bin:/bin"}, capture_output=True, text=True)
+        return result, log.read_text().splitlines()
+
+    def test_a_network_that_is_already_gone_counts_as_removed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls = self._network_teardown(
+                directory, "touch \"$LOG.gone\"; echo 'No such network: n1' >&2; exit 1")
+        self.assertEqual((result.returncode, result.stdout), (0, "removed\n"), result.stderr)
+        self.assertEqual(calls.count("network rm n1"), 1)
+
+    def test_a_network_that_is_busy_for_a_moment_is_tried_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls = self._network_teardown(
+                directory, "[ -e \"$LOG.busy\" ] && { touch \"$LOG.gone\"; exit 0; }; "
+                "touch \"$LOG.busy\"; echo 'has active endpoints' >&2; exit 1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls.count("network rm n1"), 2)
+
+    def test_a_network_in_use_fails_with_dockers_message_and_is_not_disconnected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, calls = self._network_teardown(
+                directory, "echo 'network n1 has active endpoints' >&2; exit 1")
+        self.assertEqual(result.returncode, 4)
+        self.assertEqual(result.stderr, "network n1 has active endpoints\n")
+        self.assertEqual(calls.count("network rm n1"), 5)
+        self.assertFalse([call for call in calls if "disconnect" in call])
+
     def _named_image_teardown(self, directory):
         """Run the real teardown against a fake engine; return (result, docker calls)."""
         root = Path(directory)

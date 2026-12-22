@@ -2,7 +2,7 @@
 id: 0008
 title: A destroy may retry over the fence of an earlier destroy whose teardown script exited
 status: proposed
-updated: 2026-12-09
+updated: 2026-12-22
 paths:
   - sandbox/hosting/destroy.py
   - tests/test_hosting_destroy.py
@@ -86,3 +86,7 @@ fence. It does not change what `--clear-fenced` does.
   behind pr-hub-710).
 - 2026-12-09: Review: a negative exit code (signal) no longer marks the fence;
   the dry run no longer lists a finished fence as needing `--clear-fenced`.
+- 2026-12-22: The teardown removes networks one by one, with five tries, treats a
+  vanished network as removed and never disconnects a foreign container. The reaper
+  keeps the last redacted stderr line. An owner's `stack down` may finish a `reaping`
+  record inside a server job while it holds the reclaim guard.

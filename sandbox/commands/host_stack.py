@@ -7,6 +7,7 @@ except through that path (`up`) and the existing destroy (`down`).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -1533,6 +1534,53 @@ def _destroy(entry, remote_name, project, environment, lock_wait, after_removal=
             "the stack and its ports are kept") from None
 
 
+def _in_server_job() -> bool:
+    """Whether this command runs inside a server CLI job on the stack's own host."""
+    from sandbox.application.server_cli import server_cli_context_if_selected
+    return server_cli_context_if_selected() is not None
+
+
+def _change_caller(record: dict | None, remote_item: dict | None, args) -> dict:
+    """The person who asked for a ``down`` or ``ttl``.
+
+    The copy of a checkout on a server has no git name. The recorded owner is
+    named in the refusal, never assumed: it is not who asked.
+    """
+    try:
+        return _caller(_owner_checkout(record), args)
+    except naming.HostingRefusal as exc:
+        owner = str(((remote_item or {}).get("owner") or {}).get("label") or "")
+        if exc.code != naming.OWNER_UNKNOWN or not owner:
+            raise
+        raise StackCommandError(
+            naming.OWNER_UNKNOWN,
+            f"this command does not know who you are; stack {remote_item.get('slug')} belongs to "
+            f"{owner}. If that is you, pass --owner {shlex.quote(owner)}") from None
+
+
+def dispatched_down_owner(args, entry: dict, root: Path) -> list[str]:
+    """``--owner`` for a ``stack down`` that a joined remote runs as a server job.
+
+    The controller knows the caller's git name and the server does not, so the
+    name goes with the command. It goes only when it is the recorded owner's,
+    or with ``--force-owner``. Anyone else is refused here, before a job
+    starts: an older server compares the owner only after its teardown.
+    """
+    try:
+        caller = naming.owner_label(root, getattr(args, "owner", None))
+    except naming.HostingRefusal as exc:
+        if exc.code != naming.OWNER_UNKNOWN:
+            raise
+        return []
+    remote_item = _remote_stack(_store(entry, None).list(), getattr(args, "name", None) or "")
+    if remote_item is None:
+        # No recorded owner to compare with, so the server is told nothing.
+        return []
+    _check_owner(remote_item, {"label": caller}, None, bool(getattr(args, "force_owner", False)),
+                 "tear down")
+    return [] if getattr(args, "owner", None) else ["--owner=" + caller]
+
+
 def _check_owner(remote_item: dict | None, caller: dict, local: dict | None, force: bool, action: str) -> None:
     if not remote_item:
         return
@@ -1713,6 +1761,22 @@ def forget_destroyed_target(entry: dict, remote_name: str, project: str, environ
     return out
 
 
+def _take_over_reaping(held: contextlib.ExitStack, slug: str, in_server_job: bool) -> None:
+    """Let ``down`` finish a stack whose server cleanup stopped part way.
+
+    The cleanup holds the host's reclaim guard while it runs. Holding it here
+    proves no cleanup is at work on the stack and keeps the next one out.
+    Only a command on the host itself can take it.
+    """
+    refusal = StackCommandError(hoststore.REAPING, f"stack {slug} is being torn down by server cleanup; "
+                                "retry in a few minutes")
+    if not in_server_job:
+        raise refusal
+    from sandbox.resources.host_guard import host_runtime, try_reclaim_guard
+    if not held.enter_context(try_reclaim_guard(runtime=host_runtime(), holder="stack_down")):
+        raise refusal
+
+
 def _down(args) -> dict:
     if not getattr(args, "confirm", False):
         raise StackCommandError(CONFIRMATION_REQUIRED,
@@ -1724,13 +1788,12 @@ def _down(args) -> dict:
     force = bool(getattr(args, "force_owner", False))
     from sandbox.commands import hosting as hosting_cmd
     lock_wait = hosting_cmd._host_apply_lock_wait(args)
-    with stack_registry.locked() as registry:
+    in_server_job = _in_server_job()
+    with stack_registry.locked() as registry, contextlib.ExitStack() as held:
         record = registry.get(remote_name, slug)
         used_by = sorted(item["slug"] for item in stack_registry.records_for_remote(registry.data, remote_name)
                          if slug in (item.get("uses") or []))
-        caller = _caller(_owner_checkout(record), args)
-        store = _store(entry, caller)
-        remote_item = _remote_stack(store.list(), slug)
+        remote_item = _remote_stack(_store(entry, None).list(), slug)
         if not record and not remote_item:
             raise StackCommandError(NOT_FOUND, f"no stack {slug!r} is recorded on remote {remote_name}")
         if record and remote_item and (remote_item.get("project"), remote_item.get("environment")) != (
@@ -1738,10 +1801,13 @@ def _down(args) -> dict:
             raise StackCommandError(SLUG_IN_USE, f"stack {slug} on {remote_name} is "
                                     f"{remote_item.get('project')}/{remote_item.get('environment')}, "
                                     f"not this controller's {record.get('project')}/{record.get('environment')}")
-        _check_owner(remote_item, caller, record, force, "tear down")
+        caller = _change_caller(record, remote_item, args)
+        store = _store(entry, caller)
+        # Every stack on a server is in the server's own registry, so there a
+        # matching copy says nothing about who asked: only the owner counts.
+        _check_owner(remote_item, caller, None if in_server_job else record, force, "tear down")
         if remote_item and remote_item.get("state") == "reaping":
-            raise StackCommandError(hoststore.REAPING, f"stack {slug} is being torn down by server cleanup; "
-                                    "retry when it is reaped")
+            _take_over_reaping(held, slug, in_server_job)
         _refuse_if_active(record)
         project = (record or remote_item)["project"]
         environment = (record or remote_item)["environment"]
@@ -1796,11 +1862,11 @@ def _ttl(args) -> dict:
     remote_name, slug = args.remote, args.name
     with stack_registry.locked() as registry:
         record = registry.get(remote_name, slug)
-        store = _store(entry, _caller(_owner_checkout(record), args))
-        remote_item = _remote_stack(store.list(), slug)
+        remote_item = _remote_stack(_store(entry, None).list(), slug)
         if not remote_item:
             raise StackCommandError(NOT_FOUND, f"no stack {slug!r} has a lifetime record on {remote_name}"
                                     + ("; re-run stack up to claim it" if record else ""))
+        store = _store(entry, _change_caller(record, remote_item, args))
         fields = {"compose_project": remote_item["compose_project"],
                   "force_owner": bool(getattr(args, "force_owner", False))}
         if ttl is not None:

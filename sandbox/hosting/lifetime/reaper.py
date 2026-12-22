@@ -61,6 +61,19 @@ def _lines(result) -> list[str]:
     return [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
 
 
+# Long enough for one Docker message, which names a network and its 64-character id.
+_REASON_CHARS = 400
+
+
+def _error_detail(result) -> str:
+    """The last line a failed step wrote on stderr, redacted, or nothing."""
+    lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    from sandbox.core._remote import redact_text
+    return ": " + redact_text(lines[-1])[:300]
+
+
 class Manifest:
     """Append-only deletion manifest, same record shape as the resources probe."""
 
@@ -418,7 +431,7 @@ def _teardown(home: Path, record: hs.TargetRecord, store: hs.Store, manifest: Ma
     result = runner(destroy._remote_teardown_command(name, paths, remove_source=remove_source), 900)
     lines = _lines(result)
     if result.returncode != 0 or "removed" not in lines:
-        raise RuntimeError(f"stack teardown incomplete (exit {result.returncode})")
+        raise RuntimeError(f"stack teardown incomplete (exit {result.returncode})" + _error_detail(result))
     source_state = next((line[len("source="):] for line in lines if line.startswith("source=")),
                         "kept:not_planned")
     removed = {kind: len(items) for kind, items in found.items()}
@@ -484,7 +497,7 @@ def reap(home: Path, *, now: int | None = None, run_id: str | None = None, trigg
                    for row in removed["host_stacks"]):
                 raise RuntimeError("local stack cleanup incomplete")
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            reason = str(exc)[:200]
+            reason = str(exc)[:_REASON_CHARS]
             result["outcomes"].append({"compose_project": key, "status": "failed", "reason": reason})
             manifest.append({"phase": "outcome", "path": key, "status": "failed", "reason": reason})
             result["ok"] = False

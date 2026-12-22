@@ -360,7 +360,19 @@ def _child_error(child: dict) -> str | None:
         parts.append(f"reason={reason}")
     if exit_code is not None:
         parts.append(f"exit={exit_code}")
-    return " ".join(parts)
+    return " ".join([*parts, *_launch_cause(child)])
+
+
+def _launch_cause(state: dict) -> list[str]:
+    """Why a job's supervisor never started, from its stored result."""
+    try:
+        failure = json.loads(state.get("result_json") or "{}").get("launch_failure")
+    except (AttributeError, TypeError, ValueError):
+        return []
+    if not isinstance(failure, dict):
+        return []
+    return [f"launch_{key}={failure[key]}" for key in ("stage", "error_class", "errno")
+            if isinstance(failure.get(key), (str, int))]
 
 
 def child_lineage_problem(parent: dict, entry: dict, child: dict) -> str | None:

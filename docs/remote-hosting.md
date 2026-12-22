@@ -2287,6 +2287,10 @@ no `--name`, `up` generates `<branch>-<owner>-<n>` (the lowest free `n`, shorten
 the template's slug rule), so every copy gets its own hostnames, ports, volumes,
 database and Mailpit. `down` and `ttl` refuse a stack another owner holds
 (`stack_not_owner`) unless `--force-owner` is given; the override is recorded.
+On a joined remote the controller sends your `git config user.name` with `down`, and
+refuses before it submits a job when the stack belongs to someone else. The server
+compares the owner again before it removes anything. When neither knows who you are,
+the refusal is `stack_owner_unknown` and names the recorded owner; pass `--owner`.
 
 **Hosted.** `--lifetime hosted` needs the ref to be the template's `stack.dev_branch`
 (default `dev`), and only one hosted stack per repo exists on a remote
@@ -2326,7 +2330,12 @@ through a remote name this host itself registers (another machine, `other_remote
 whose remote registry cannot be read (`remote_unverified`). The slug directory stays
 while another record uses it. The
 record becomes `reaped`; an interrupted pass leaves `reaping` and the next run finishes
-it. A target the pass skips (an unsupported front door, an apply in the last two hours,
+it. The outcome's `reason` ends with Docker's own last error line, redacted. A network
+that is busy is tried five times, one second apart, and one that is already gone counts
+as removed. A container of another project that is still attached to the network is never
+disconnected, so the pass fails and names the network. On a joined remote the owner can
+also finish a `reaping` stack with `sb host stack down`; while a cleanup is running that
+is refused with `stack_reaping`. A target the pass skips (an unsupported front door, an apply in the last two hours,
 an invalid record) is listed under `skipped` and counted in the routine's run record as
 `hosted_<reason>`. Shared wildcard coverage and the fallback route are never touched.
 A `reaped` record that left no DNS behind can be pruned by an explicit reap or

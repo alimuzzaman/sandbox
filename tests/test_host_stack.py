@@ -1,6 +1,7 @@
 """Spec 071: `sb host stack` templates, ports, hostname ownership and commands."""
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -1759,6 +1760,94 @@ class StackCommandTests(unittest.TestCase):
         execute.assert_called_once()
         self.assertTrue(down["forced_owner"])
         self.assertEqual(self.remote_records(), {})
+
+    def server_job(self):
+        """Run what follows as a server CLI job, whose registry holds everyone's stacks."""
+        return patch.object(host_stack, "_in_server_job", return_value=True)
+
+    def created_stack(self):
+        self.enterContext(patch.object(host_stack, "job_view", return_value={"lifecycle": "succeeded"}))
+        with patch.object(host_stack, "_submit", return_value="job-1"):
+            host_stack._up(self.args("up", confirm=True))
+
+    def test_down_in_a_server_job_compares_only_the_owner(self):
+        from sandbox.hosting import destroy
+        self.created_stack()
+        self.owner = dict(OWNER_B)
+        # The server's registry has this very copy, which says nothing about who asked.
+        with self.server_job(), patch.object(destroy, "execute") as execute, \
+                self.assertRaises(host_stack.StackCommandError) as caught:
+            host_stack._down(self.args("down", confirm=True))
+        self.assertEqual(caught.exception.code, "stack_not_owner")
+        execute.assert_not_called()
+        self.assertIn("r/demo", stack_registry.read()["stacks"])
+        self.assertEqual(len(self.remote_records()), 1)
+        self.owner = dict(OWNER_A)
+        with self.server_job(), patch.object(
+                destroy, "execute", side_effect=self.destroyed({"state": "destroyed"})) as execute:
+            host_stack._down(self.args("down", confirm=True))
+        execute.assert_called_once()
+        self.assertEqual(self.remote_records(), {})
+
+    def test_down_and_ttl_without_a_name_say_whose_stack_it_is(self):
+        from sandbox.hosting import destroy
+        self.created_stack()
+        unknown = host_stack.naming.HostingRefusal(host_stack.naming.OWNER_UNKNOWN, "no owner")
+        for action, values in ((host_stack._down, {}), (host_stack._ttl, {"ttl": "2d"})):
+            with self.subTest(action=action.__name__), self.server_job(), \
+                    patch.object(host_stack, "_caller", side_effect=unknown), \
+                    patch.object(destroy, "execute") as execute, \
+                    self.assertRaises(host_stack.StackCommandError) as caught:
+                action(self.args("x", confirm=True, **values))
+            self.assertEqual(caught.exception.code, "stack_owner_unknown")
+            self.assertIn("--owner alice", str(caught.exception))
+            execute.assert_not_called()
+
+    def reaping(self):
+        store = hoststore.Store(self.remote_home)
+        key = "sandbox-host-xspeed-hub-demo-sandbox"
+        with store.lock():
+            store.write(dataclasses.replace(
+                store.load()[0][key], state="reaping",
+                reap_run=hoststore.ReapInfo("run1", "2026-12-20T00:00:00Z", "expired")))
+
+    def test_the_owner_can_finish_a_stack_that_cleanup_left_half_removed(self):
+        from sandbox.hosting import destroy
+        from sandbox.resources.host_guard import try_reclaim_guard
+        self.created_stack()
+        self.reaping()
+        guard = self.runtime.runtime
+        self.enterContext(patch("sandbox.resources.host_guard.host_runtime", return_value=guard))
+        with patch.object(destroy, "execute") as execute:
+            # Not on the host: whether cleanup is still running cannot be known.
+            with self.assertRaises(host_stack.StackCommandError) as caught:
+                host_stack._down(self.args("down", confirm=True))
+            self.assertEqual(caught.exception.code, "stack_reaping")
+            # On the host while cleanup runs.
+            with self.server_job(), try_reclaim_guard(runtime=guard, holder="stack_reaper") as held, \
+                    self.assertRaises(host_stack.StackCommandError) as caught:
+                self.assertTrue(held)
+                host_stack._down(self.args("down", confirm=True))
+            self.assertEqual(caught.exception.code, "stack_reaping")
+            # Another person.
+            self.owner = dict(OWNER_B)
+            with self.server_job(), self.assertRaises(host_stack.StackCommandError) as caught:
+                host_stack._down(self.args("down", confirm=True))
+            self.assertEqual(caught.exception.code, "stack_not_owner")
+            execute.assert_not_called()
+        self.owner = dict(OWNER_A)
+
+        def teardown(*args, **kwargs):
+            with try_reclaim_guard(runtime=guard) as free:
+                self.assertFalse(free)  # no cleanup can start meanwhile
+            return self.destroyed({"state": "destroyed"})(*args, **kwargs)
+
+        with self.server_job(), patch.object(destroy, "execute", side_effect=teardown) as execute:
+            host_stack._down(self.args("down", confirm=True))
+        execute.assert_called_once()
+        self.assertEqual(self.remote_records(), {})
+        with try_reclaim_guard(runtime=guard) as free:
+            self.assertTrue(free)
 
     def test_list_shows_every_controllers_stacks(self):
         with patch.object(host_stack, "_submit", return_value="job-1"):

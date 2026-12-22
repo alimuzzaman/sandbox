@@ -2,7 +2,7 @@
 id: 0015
 title: A reserved short lane for short exec jobs, and queue reasons that name the cause
 status: accepted
-updated: 2026-12-13
+updated: 2026-12-22
 paths:
   - sandbox/jobs/scheduler.py
   - sandbox/config/job_scheduler.py
@@ -121,3 +121,5 @@ rules, nested-slot borrowing, or any wire shape.
 - 2026-12-10: Proposed.
 - 2026-12-13: accepted. The owner accepted the decision and approved its
   rollout to xspeed-dev.
+- 2026-12-22: `job-list` computes queue positions from the same candidates as
+  `queue_details`. Admission order is unchanged.

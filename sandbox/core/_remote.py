@@ -64,6 +64,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from sandbox.core import *  # noqa: F401,F403
+from sandbox.core import _ssh_connection
 from sandbox.core._config import _local_yaml, _write_local_yaml
 from sandbox.core._paths import RUNTIME_DIR
 from sandbox.services.redaction import redact_structure, redact_text
@@ -1102,18 +1103,42 @@ def _ssh_transport_parts(remote_or_target):
     return {'target': target, 'host': host, 'port': None}, True
 
 
-def _ssh_transport_options(tailnet, multiplex):
+def _ssh_transport_options(tailnet, multiplex, control=None):
     options = _ssh_connection_options(False if tailnet else multiplex)
     if tailnet:
         # OpenSSH to a Tailnet address reaches the Tailscale SSH server. Ignore
-        # client config/keys and force a fresh policy evaluation per command;
-        # never reuse a master authenticated before a local Tailnet switch.
+        # client config/keys and never reuse a login of another invocation, which
+        # may be older than a local Tailnet switch. ``control`` is this
+        # process's own connection (_ssh_connection); without it the command
+        # connects alone.
         options = ['-F', '/dev/null', *options,
             '-o', 'IdentityAgent=none', '-o', 'IdentitiesOnly=yes', '-o', 'PubkeyAuthentication=no',
             '-o', 'PasswordAuthentication=no', '-o', 'KbdInteractiveAuthentication=no',
-            '-o', 'PreferredAuthentications=none', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none',
-            '-o', 'ControlMaster=no', '-o', 'ControlPath=none']
+            '-o', 'PreferredAuthentications=none',
+            *(control.options() if control is not None else
+              ('-o', 'ProxyCommand=none', '-o', 'ControlMaster=no', '-o', 'ControlPath=none')),
+            '-o', 'ProxyJump=none']
     return options
+
+
+@contextmanager
+def _ssh_session(remote_or_target):
+    """The connection arguments of one short command, for the builders below.
+
+    Long streams do not come here: they pass ``multiplex=False`` and connect
+    alone, so a lost shared connection never ends them.
+    """
+    try:
+        _ensure_ssh_control_dir()
+    except OSError:
+        yield {'multiplex': False}
+        return
+    if not (isinstance(remote_or_target, dict) and remote_or_target.get('joined') is True):
+        yield {'multiplex': True}
+        return
+    target = _ssh_transport_parts(remote_or_target)[0]['target']
+    with _ssh_connection.lease(_ssh_control_dir(), target) as control:
+        yield {'multiplex': True, **({} if control is None else {'control': control})}
 
 
 def remote_ssh_transport_parts(remote_or_target) -> dict:
@@ -1121,9 +1146,10 @@ def remote_ssh_transport_parts(remote_or_target) -> dict:
     return _ssh_transport_parts(remote_or_target)[0]
 
 
-def ssh_command_args(remote_or_target, command: str, *, multiplex: bool = True) -> list[str]:
+def ssh_command_args(remote_or_target, command: str, *, multiplex: bool = True,
+                     control=None) -> list[str]:
     parts, tailnet = _ssh_transport_parts(remote_or_target)
-    args = ["ssh", *_ssh_transport_options(tailnet, multiplex)]
+    args = ["ssh", *_ssh_transport_options(tailnet, multiplex, control)]
     if parts["port"]:
         args.extend(["-p", str(parts["port"])])
     args.extend([parts["target"], command])
@@ -1131,19 +1157,19 @@ def ssh_command_args(remote_or_target, command: str, *, multiplex: bool = True) 
 
 
 def scp_command_args(remote_or_target, local_path: str, remote_path: str,
-                     *, multiplex: bool = True) -> list[str]:
+                     *, multiplex: bool = True, control=None) -> list[str]:
     parts, tailnet = _ssh_transport_parts(remote_or_target)
-    args = ["scp", *_ssh_transport_options(tailnet, multiplex)]
+    args = ["scp", *_ssh_transport_options(tailnet, multiplex, control)]
     if parts["port"]:
         args.extend(["-P", str(parts["port"])])
     args.extend([local_path, f"{parts['target']}:{remote_path}"])
     return args
 
 
-def git_ssh_command(remote_or_target, *, multiplex: bool = True) -> str:
+def git_ssh_command(remote_or_target, *, multiplex: bool = True, control=None) -> str:
     """Shell-safe SSH command for Git's direct VPS transport."""
     parts, tailnet = _ssh_transport_parts(remote_or_target)
-    args = ["ssh", *_ssh_transport_options(tailnet, multiplex)]
+    args = ["ssh", *_ssh_transport_options(tailnet, multiplex, control)]
     if tailnet:
         args.extend(['-o', 'HostName=' + parts['host']])
     if parts["port"]:
@@ -1203,16 +1229,11 @@ def ssh_run_bounded(remote_or_target, command: str, *, timeout: int = 30,
         return owner.process_bounded(command, timeout=timeout, max_output=max_output,
                                      terminate_on_output_limit=terminate_on_output_limit)
 
-    multiplex = True
-    try:
-        _ensure_ssh_control_dir()
-    except OSError:
-        multiplex = False
-    args = ssh_command_args(remote_or_target, command, multiplex=multiplex)
-    return BoundedProcessRunner(
-        max_output=max_output,
-        terminate_on_output_limit=terminate_on_output_limit,
-    ).run(tuple(args), timeout=timeout)
+    with _ssh_session(remote_or_target) as session:
+        return BoundedProcessRunner(
+            max_output=max_output,
+            terminate_on_output_limit=terminate_on_output_limit,
+        ).run(tuple(ssh_command_args(remote_or_target, command, **session)), timeout=timeout)
 
 
 def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
@@ -1347,12 +1368,6 @@ def ssh_process(remote_or_target, command: str, *, input_data=None,
     owner = _owner_host_target(remote_or_target)
     if owner is not None:
         return owner.process(command, timeout=timeout, input_data=input_data)
-    multiplex = True
-    try:
-        _ensure_ssh_control_dir()
-    except OSError:
-        multiplex = False
-    args = ssh_command_args(remote_or_target, command, multiplex=multiplex)
     is_text = input_data is None or isinstance(input_data, str)
     # A timeout is ambiguous: the remote command may still be running after the
     # local SSH client is terminated. Never replay it automatically, because a
@@ -1360,24 +1375,22 @@ def ssh_process(remote_or_target, command: str, *, input_data=None,
     # With no input, the child must not read the caller's stdin: ssh would swallow
     # the rest of a `while read` loop around this command.
     stdin = {} if input_data is not None else {"stdin": subprocess.DEVNULL}
-    return subprocess.run(
-        args, input=input_data, capture_output=True, text=is_text,
-        timeout=timeout, check=False, **stdin,
-    )
+    with _ssh_session(remote_or_target) as session:
+        return subprocess.run(
+            ssh_command_args(remote_or_target, command, **session),
+            input=input_data, capture_output=True, text=is_text,
+            timeout=timeout, check=False, **stdin,
+        )
 
 
 def scp_run(remote: dict, local_path: str, remote_path: str,
             timeout: int = 60) -> subprocess.CompletedProcess:
     """Copy one file over SCP, bypassing mux only if local setup fails."""
-    try:
-        _ensure_ssh_control_dir()
-    except OSError:
-        args = scp_command_args(remote, local_path, remote_path, multiplex=False)
-    else:
-        args = scp_command_args(remote, local_path, remote_path)
-    return subprocess.run(
-        args, capture_output=True, text=True, timeout=timeout, check=False,
-    )
+    with _ssh_session(remote) as session:
+        return subprocess.run(
+            scp_command_args(remote, local_path, remote_path, **session),
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
 
 
 def classify_ssh_failure(text: str) -> str:
@@ -2758,13 +2771,6 @@ def push_commits(
         # returned subtree SHA below.
         destination = f"refs/heads/sandbox-source-{tree_commit}"
         source_spec = f"{tree_commit}:{destination}"
-    try:
-        _ensure_ssh_control_dir()
-    except OSError:
-        git_ssh = git_ssh_command(remote, multiplex=False)
-    else:
-        git_ssh = git_ssh_command(remote)
-    env = git_environment(overrides={"GIT_SSH_COMMAND": git_ssh})
     deadline = time.monotonic() + push_timeout
 
     def push(spec: str):
@@ -2776,12 +2782,14 @@ def push_commits(
             if remaining <= 0:
                 raise RemotePushTimeout(push_timeout)
             try:
-                result = subprocess.run(
-                    ["git", "push", "--receive-pack=git -c receive.denyCurrentBranch=ignore receive-pack",
-                     push_url, spec],
-                    cwd=str(push_cwd), env=env, capture_output=True, text=True,
-                    timeout=max(1, math.ceil(remaining)), check=False,
-                )
+                with _ssh_session(remote) as session:
+                    env = git_environment(overrides={"GIT_SSH_COMMAND": git_ssh_command(remote, **session)})
+                    result = subprocess.run(
+                        ["git", "push", "--receive-pack=git -c receive.denyCurrentBranch=ignore receive-pack",
+                         push_url, spec],
+                        cwd=str(push_cwd), env=env, capture_output=True, text=True,
+                        timeout=max(1, math.ceil(remaining)), check=False,
+                    )
             except subprocess.TimeoutExpired:
                 raise RemotePushTimeout(push_timeout) from None
             if not _is_ref_lock_contention(result) or attempt + 1 >= _PUSH_REF_LOCK_ATTEMPTS:

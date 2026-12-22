@@ -483,6 +483,17 @@ DATA_REMOVED_WARNING = (
     "(add --remote NAME to each for a remote job).")
 
 
+def transport_read(args: object) -> bool:
+    """Whether another machine's Sandbox asked for this page, by the options it always sends first.
+
+    That reader marks the page itself and keeps the stored bytes, so it gets
+    the page unchanged. Older controllers send the same options.
+    """
+    argv = tuple(getattr(args, "_server_cli_argv", None) or ())
+    return argv[:1] == ("job-output",) and argv[2:7:2] in (
+        ("--stream", "--max-bytes", "--encoding"), ("--stream", "--encoding", "--max-bytes"))
+
+
 def marked_page(page: dict) -> dict:
     """The page a person's own CLI prints, saying when data was removed from it."""
     if not _data_removed(page):

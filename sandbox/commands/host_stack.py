@@ -1557,53 +1557,25 @@ def _change_caller(record: dict | None, remote_item: dict | None, args) -> dict:
             f"{owner}. If that is you, pass --owner {shlex.quote(owner)}") from None
 
 
-def _stack_identity(remote_item: dict | None) -> dict:
-    """Which copy of a stack a lifetime record describes, and whose it is."""
-    item = remote_item or {}
-    return {"copy_id": item.get("copy_id"), "owner": (item.get("owner") or {}).get("label")}
+def dispatched_down_owner(args, entry: dict, root: Path) -> list[str]:
+    """``--owner`` for a ``stack down`` that a joined remote runs as a server job.
 
-
-def dispatched_down_options(args, entry: dict, root: Path) -> list[str]:
-    """What a ``stack down`` that a joined remote runs as a server job takes along.
-
-    The recorded stack as it is now, so a job that waits in the queue cannot
-    remove a newer stack of the same name (``_check_unchanged``). Also the
-    caller's git name, which the server does not know. The name goes only when
-    it is the recorded owner's, or with ``--force-owner``. Anyone else is
-    refused here, before a job starts.
+    The controller knows the caller's git name and the server does not, so the
+    name goes with the command. It does not depend on the stack's record: a
+    repeat with the same request id must send the same command after the record
+    is gone. Someone else's stack is refused here, before a job starts,
+    because an older server compares the owner only after its teardown.
     """
-    remote_item = _remote_stack(_store(entry, None).list(), getattr(args, "name", None) or "")
-    options = ["--server-cli-stack-ref=" + json.dumps(
-        _stack_identity(remote_item), sort_keys=True, separators=(",", ":"))]
     try:
         caller = naming.owner_label(root, getattr(args, "owner", None))
     except naming.HostingRefusal as exc:
         if exc.code != naming.OWNER_UNKNOWN:
             raise
-        return options
-    if remote_item is None:
-        # No recorded owner to compare with, so the server is told nothing.
-        return options
+        return []
+    remote_item = _remote_stack(_store(entry, None).list(), getattr(args, "name", None) or "")
     _check_owner(remote_item, {"label": caller}, None, bool(getattr(args, "force_owner", False)),
                  "tear down")
-    return options if getattr(args, "owner", None) else ["--owner=" + caller, *options]
-
-
-def _check_unchanged(args, remote_item: dict | None, in_server_job: bool) -> None:
-    """Refuse when the stack is not the one the controller saw. A client that sent nothing passes."""
-    packed = getattr(args, "server_cli_stack_ref", None)
-    if packed is None:
-        return
-    try:
-        seen = json.loads(packed)
-    except (TypeError, ValueError):
-        seen = None
-    if not in_server_job or not isinstance(seen, dict) or set(seen) != {"copy_id", "owner"}:
-        raise StackCommandError(hoststore.REQUEST_INVALID, "the stack binding of this command is invalid")
-    if seen != _stack_identity(remote_item):
-        raise StackCommandError(
-            hoststore.COPY_CHANGED, f"stack {args.name} changed after this command was given; nothing was "
-            "removed. Check it with `sb host stack list`, then run stack down again")
+    return [] if getattr(args, "owner", None) else ["--owner=" + caller]
 
 
 def _check_owner(remote_item: dict | None, caller: dict, local: dict | None, force: bool, action: str) -> None:
@@ -1805,7 +1777,6 @@ def _down(args) -> dict:
         remote_item = _remote_stack(_store(entry, None).list(), slug)
         if not record and not remote_item:
             raise StackCommandError(NOT_FOUND, f"no stack {slug!r} is recorded on remote {remote_name}")
-        _check_unchanged(args, remote_item, in_server_job)
         if record and remote_item and (remote_item.get("project"), remote_item.get("environment")) != (
                 record.get("project"), record.get("environment")):
             raise StackCommandError(SLUG_IN_USE, f"stack {slug} on {remote_name} is "
@@ -1815,7 +1786,8 @@ def _down(args) -> dict:
         store = _store(entry, caller)
         # Every stack on a server is in the server's own registry, so there a
         # matching copy says nothing about who asked: only the owner counts.
-        _check_owner(remote_item, caller, None if in_server_job else record, force, "tear down")
+        # A stack without a lifetime record has its owner in the registry.
+        _check_owner(remote_item or record, caller, None if in_server_job else record, force, "tear down")
         if remote_item and remote_item.get("state") == "reaping":
             cause = str(remote_item.get(hoststore.REAP_ERROR) or "")
             raise StackCommandError(

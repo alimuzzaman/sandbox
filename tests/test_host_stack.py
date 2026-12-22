@@ -1825,32 +1825,24 @@ class StackCommandTests(unittest.TestCase):
                 execute.assert_not_called()
         self.assertEqual(len(self.remote_records()), 1)
 
-    def test_a_queued_down_removes_only_the_stack_the_controller_saw(self):
+    def test_a_stack_without_a_lifetime_record_still_has_its_owner(self):
         from sandbox.hosting import destroy
         self.created_stack()
-        record = self.remote_records()["sandbox-host-xspeed-hub-demo-sandbox"]
-        seen = {"copy_id": record.stack.copy_id, "owner": "alice"}
-        # A newer copy, another owner, or a stack made after none was there. Force does not help.
-        for other in ({**seen, "copy_id": "ffffffff"}, {**seen, "owner": "bob"},
-                      {"copy_id": None, "owner": None}):
-            with self.subTest(other=other), self.server_job(), \
-                    patch.object(destroy, "execute") as execute, \
-                    self.assertRaises(host_stack.StackCommandError) as caught:
-                host_stack._down(self.args("down", confirm=True, force_owner=True,
-                                           server_cli_stack_ref=json.dumps(other)))
-            self.assertEqual(caught.exception.code, "stack_copy_changed")
-            execute.assert_not_called()
-        for bad in ("[]", "no json", json.dumps({"copy_id": seen["copy_id"]})):
-            with self.subTest(bad=bad), self.server_job(), \
-                    self.assertRaises(host_stack.StackCommandError) as caught:
-                host_stack._down(self.args("down", confirm=True, server_cli_stack_ref=bad))
-            self.assertEqual(caught.exception.code, hoststore.REQUEST_INVALID)
-        self.assertEqual(len(self.remote_records()), 1)
+        store = hoststore.Store(self.remote_home)
+        with store.lock():
+            store.delete("sandbox-host-xspeed-hub-demo-sandbox")
+        self.assertEqual(self.remote_records(), {})
+        self.owner = dict(OWNER_B)
+        with self.server_job(), patch.object(destroy, "execute") as execute, \
+                self.assertRaises(host_stack.StackCommandError) as caught:
+            host_stack._down(self.args("down", confirm=True))
+        self.assertEqual(caught.exception.code, "stack_not_owner")
+        execute.assert_not_called()
+        self.owner = dict(OWNER_A)
         with self.server_job(), patch.object(
                 destroy, "execute", side_effect=self.destroyed({"state": "destroyed"})) as execute:
-            host_stack._down(self.args("down", confirm=True, server_cli_stack_ref=json.dumps(seen)))
+            host_stack._down(self.args("down", confirm=True))
         execute.assert_called_once()
-        self.assertEqual(self.remote_records(), {})
 
     def test_list_shows_every_controllers_stacks(self):
         with patch.object(host_stack, "_submit", return_value="job-1"):

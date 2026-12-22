@@ -88,15 +88,31 @@ class DispatchTests(unittest.TestCase):
         argv, _ = self._stack_down(caller="bob", owner="alice")
         self.assertEqual([item for item in argv if item.startswith("--owner")], ["--owner"])
 
-    def test_stack_down_carries_the_stack_the_controller_saw(self):
-        for values, seen in (({"caller": "alice"}, {"copy_id": "0000000a", "owner": "alice"}),
-                             ({"caller": "bob", "force": True}, {"copy_id": "0000000a", "owner": "alice"}),
-                             ({"caller": "bob", "owner": "alice"}, {"copy_id": "0000000a", "owner": "alice"}),
-                             ({"caller": "alice", "record": False}, {"copy_id": None, "owner": None})):
+    def test_a_repeated_stack_down_returns_the_original_receipt(self):
+        """The first ``down`` removed the stack and its record; the repeat must be the same request."""
+        from sandbox.jobs.models import JobSubmission, SourceIdentity
+        from sandbox.jobs.registry import JobRepository, RequestIdConflict
+        jobs = JobRepository(self.root / "jobs")
+
+        def accept(argv):
+            return jobs.accept(JobSubmission(
+                "server_cli", str(self.root), "project", "local", "original", tuple(argv), 60,
+                SourceIdentity("sha256:" + "e" * 64, "f" * 40),
+                request_id=self.submit.call_args.kwargs["request_id"]))
+        for values in ({"caller": "Alice"}, {"caller": "alice", "owner": "alice"}, {"caller": ""},
+                       {"caller": "bob", "force": True}):
             with self.subTest(values=values):
-                argv, _ = self._stack_down(**values)
-                option, _, packed = argv[-1].partition("=")
-                self.assertEqual((option, json.loads(packed)), ("--server-cli-stack-ref", seen))
+                self.args.request_id = "down-" + "-".join(map(str, values.values()))
+                first, _ = self._stack_down(**values)
+                receipt, replayed = accept(first)
+                self.assertFalse(replayed)
+                again, refusal = self._stack_down(**values, record=False)
+                self.assertIsNone(refusal)
+                repeated, replayed = accept(again)
+                self.assertTrue(replayed)
+                self.assertEqual(repeated["job_id"], receipt["job_id"])
+                with self.assertRaises(RequestIdConflict):
+                    accept([*again, "--force-owner"])
 
     def test_stack_down_of_another_persons_stack_is_refused_before_submission(self):
         for values in ({"caller": "bob"}, {"caller": "alice", "owner": "bob"}):
@@ -107,12 +123,10 @@ class DispatchTests(unittest.TestCase):
                 self.assertIn("belongs to alice", refusal["error"])
 
     def test_stack_down_never_guesses_an_owner(self):
-        # No git name, or no record to compare with: the server decides, and it refuses.
-        for values in ({"caller": ""}, {"caller": "bob", "record": False}):
-            with self.subTest(values=values):
-                argv, refusal = self._stack_down(**values)
-                self.assertIsNone(refusal)
-                self.assertFalse([item for item in argv if item.startswith("--owner")])
+        # No git name: the server decides, and it refuses.
+        argv, refusal = self._stack_down(caller="")
+        self.assertIsNone(refusal)
+        self.assertFalse([item for item in argv if item.startswith("--owner")])
 
     def test_unselected_commands_do_not_stage_cwd_or_consume_stdin(self):
         for action, subaction in (("logs", None), ("diagnose", None), ("validate", None)):

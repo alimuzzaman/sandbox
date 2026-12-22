@@ -79,6 +79,13 @@ CFE delivery, runtime secret uptake and original-operation recovery remain with
 their existing owners. Miu baseline/reset and other larger features are separate,
 not silently added to these seven stack items.
 
+## `sb host stack down` gaps (2026-12-22)
+
+- `down` can read `active` just before the nightly cleanup marks the stack, so both tear down the same stack.
+  Fix: hold the host reclaim guard from before that read until the teardown ends.
+- A queued `down` can remove a newer stack with the same name.
+  Fix: bind the request to `target_binding.incarnation`, for `--here` too, and look up the retained request before reading the live stack.
+
 ## Status Audit (2026-12-07)
 
 Read-only check of this plan against `origin/latest` = `51934b64d` (also `HEAD`

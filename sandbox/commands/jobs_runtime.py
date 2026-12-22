@@ -894,7 +894,7 @@ def cmd_job_output(_cfg, args) -> None:
             raise SystemExit(1)
         _die(str(exc))
     effective_wait_seconds = max(wait_seconds, 1) if getattr(args, "follow", False) else wait_seconds
-    from sandbox.application.job_wait import marked_page, print_page_notes
+    from sandbox.application.job_wait import marked_page, print_page_notes, transport_read
     if args.remote:
         from sandbox.core import _remote
         from sandbox.transports.remote_jobs import RemoteJobTransport, RemoteJobTransportError
@@ -956,9 +956,7 @@ def cmd_job_output(_cfg, args) -> None:
                 return
             _die(str(exc))
         if args.json:
-            # Only a person types --local. A controller reads this page without
-            # it and marks the page itself, so that answer keeps its shape.
-            print(json.dumps(marked_page(result) if getattr(args, "local", False) else result, sort_keys=True))
+            print(json.dumps(result if transport_read(args) else marked_page(result), sort_keys=True))
         else:
             if result["data"]:
                 print(result["data"], end="")

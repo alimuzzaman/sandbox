@@ -20,23 +20,61 @@ _SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 MAX_CONTAINERS = 40
 MAX_OUTPUT_BYTES = 262_144
-# One byte more than is shown tells a cut read from a complete one.
-CAPPED = f"tail -c {MAX_OUTPUT_BYTES + 1}"
+# More is read than is shown, so secrets are redacted before the output is cut.
+MAX_READ_BYTES = 1_048_576
+# One byte more than is used tells a cut read from a complete one.
+CAPPED = f"tail -c {MAX_READ_BYTES + 1}"
+_SOURCE = re.compile(rb"([A-Za-z0-9][A-Za-z0-9._-]*) *\| ")
+_KEY_MARKER = re.compile(rb"(?i)-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----")
 _CUT = "[older output not shown: ask for fewer --lines]\n"
 
 
+def _without_cut_keys(data: bytes) -> bytes:
+    """Drop the rest of a private key whose BEGIN line is not in ``data``.
+
+    The redactor knows a key by its BEGIN line, and ``--lines`` or the read
+    limit can cut that line off. Everything the same service printed before
+    such an END line goes, back to its last complete key.
+    """
+    lines = data.split(b"\n")
+    since: dict[bytes, list[int]] = {}  # per service, its lines after its last complete key
+    opened: set[bytes] = set()
+    dropped: set[int] = set()
+    for index, line in enumerate(lines):
+        prefix = _SOURCE.match(line)
+        source = prefix[1] if prefix else b""
+        for marker in _KEY_MARKER.finditer(line):
+            if marker[1].upper() == b"BEGIN":
+                opened.add(source)
+                continue
+            if source not in opened:
+                dropped.update(since.get(source, ()))
+                lines[index] = (prefix[0] if prefix else b"") + b"[REDACTED]" + line[marker.end():]
+            opened.discard(source)
+            since[source] = []
+        since.setdefault(source, []).append(index)
+    return b"\n".join(line for index, line in enumerate(lines) if index not in dropped)
+
+
 def safe_output(text: str | None) -> str:
-    """Log text to show: at most ``MAX_OUTPUT_BYTES`` read, and secrets redacted.
+    """Log text to show: secrets redacted first, then the last ``MAX_OUTPUT_BYTES``.
 
     A cut can leave a value without the name that marks it as a secret, so the
-    line it falls in is dropped.
+    line that the read limit falls in is dropped.
     """
-    from sandbox.services.redaction import redact_text
+    from sandbox.services.redaction import StreamingRedactor
     data = (text or "").encode("utf-8", "replace")
-    if len(data) <= MAX_OUTPUT_BYTES:
-        return redact_text(text or "")
-    kept = data[-MAX_OUTPUT_BYTES:].partition(b"\n")[2].decode("utf-8", "replace")
-    return _CUT + redact_text(kept)
+    cut = len(data) > MAX_READ_BYTES
+    if cut:
+        data = data[-MAX_READ_BYTES:].partition(b"\n")[2]
+    data = _without_cut_keys(data)
+    redactor, shown = StreamingRedactor(), b""
+    for start in range(0, len(data), 65_536):
+        shown += redactor.feed(data[start:start + 65_536])
+    shown += redactor.finish()
+    if len(shown) > MAX_OUTPUT_BYTES:
+        cut, shown = True, shown[-MAX_OUTPUT_BYTES:].partition(b"\n")[2]
+    return (_CUT if cut else "") + shown.decode("utf-8", "replace")
 
 
 def check_lines(lines: object) -> int:

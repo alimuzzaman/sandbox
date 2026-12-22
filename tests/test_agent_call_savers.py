@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import io
 import json
@@ -217,21 +218,58 @@ class ServerRecordedLogsTests(unittest.TestCase):
                 self.assertIn("end", output)
                 self.assertIn(server_logs.CAPPED, command)
                 # The cut falls inside the secret's line, so its name is lost: the line goes.
-                tail = f"{secret}\n" + "x" * (server_logs.MAX_OUTPUT_BYTES - len(secret) - 5) + "\nend\n"
-                self.assertEqual(len(tail), server_logs.MAX_OUTPUT_BYTES + 1)
+                filler = ("x" * 99 + "\n") * (server_logs.MAX_READ_BYTES // 100)
+                tail = f"{secret}\n" + filler + "end\n"
+                tail = tail[:len(secret)] + "z" * (server_logs.MAX_READ_BYTES + 1 - len(tail)) + tail[len(secret):]
+                self.assertEqual(len(tail), server_logs.MAX_READ_BYTES + 1)
                 output, _command = self.fallback(apply_log, tail)
+                self.assertLessEqual(len(output), server_logs.MAX_OUTPUT_BYTES + 100)
                 self.assertNotIn(secret[1:], output)
                 self.assertTrue(output.startswith("[older output not shown"))
                 self.assertTrue(output.endswith("end\n"))
 
+    def test_a_private_key_that_a_limit_cuts_is_never_shown(self):
+        kind = " PRIVATE KEY-----"
+        body = [f"SyntheticKeyLine{index:02d}" + "Ab9" * 15 for index in range(26)]
+        key = ["-----BEGIN RSA" + kind, *body, "-----END RSA" + kind]
+        filler = ["x" * 99] * (server_logs.MAX_OUTPUT_BYTES // 100)
+        shown_cut = server_logs.MAX_OUTPUT_BYTES
+        read_cut = server_logs.MAX_READ_BYTES
+        cases = {
+            # --lines cut the BEGIN line off.
+            "lines": ["mid " + body[9], *key[11:], "after"],
+            # The limit on what is shown falls inside the key.
+            "shown": [*key, *["y" * (shown_cut - 600)], "after"],
+            # The limit on what is read falls inside the key.
+            "read": [*key, *filler, "y" * (read_cut - len("\n".join(filler)) - 600), "after"],
+            # The log ends inside a key.
+            "open": ["after", *key[:12]],
+        }
+        for name, lines in cases.items():
+            for prefix in ("", "web  | "):
+                with self.subTest(case=name, prefix=prefix):
+                    text = "".join(f"{prefix}{line}\n" for line in lines)
+                    output = server_logs.safe_output(text[-(read_cut + 1):])
+                    self.assertNotIn("SyntheticKeyLine", output)
+                    self.assertIn("after", output)
+                    self.assertLessEqual(len(output), shown_cut + 100)
+
+    def test_a_cut_key_removes_only_its_own_services_lines(self):
+        end = "-----END PRIVATE KEY-----"
+        text = ("db   | ready\n\n"
+                "web  | -----BEGIN PRIVATE KEY-----\nweb  | QUJD\nweb  | " + end + "\nweb  | kept\n"
+                "api  | SyntheticKeyLine\napi  | " + end + " tail\napi  | up\n")
+        self.assertEqual(server_logs.safe_output(text), (
+            "db   | ready\n\nweb  | [REDACTED]\nweb  | kept\napi  | [REDACTED] tail\napi  | up\n"))
+
     def test_the_apply_log_command_sends_a_bounded_tail(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "apply.log"
-            log.write_text(("y" * 999 + "\n") * 900)
+            log.write_text(("y" * 1999 + "\n") * 900)
             result = run_test_process(
                 ["sh", "-c", hosting_cmd._host_apply_log_read_command(str(log), 900)],
                 capture_output=True, text=True)
-        self.assertEqual((result.returncode, len(result.stdout)), (0, server_logs.MAX_OUTPUT_BYTES + 1))
+        self.assertEqual((result.returncode, len(result.stdout)), (0, server_logs.MAX_READ_BYTES + 1))
 
     def test_a_manifest_target_reads_only_the_named_service(self):
         validated = {"project": "site", "environment": "live", "compose": {
@@ -260,20 +298,47 @@ class OutputNoteTests(unittest.TestCase):
             job_wait.print_page_notes(page, self.ARGS, last=options.get("last", True))
         return err.getvalue()
 
-    def test_local_json_output_is_marked_for_a_person_and_not_for_a_controller(self):
+    def printed(self, *options):
+        """The JSON page that ``sb job-output JOB options --json`` prints on the machine that ran the job."""
         page = {"ok": True, "data": "QUJD[REDACTED]", "encoding": "utf8", "cursor": None, "has_more": False}
         service = SimpleNamespace(read_output=lambda *_args: dict(page))
-        for local, marked in ((True, True), (False, False)):
-            args = SimpleNamespace(
-                job_id=JOB, job_id_option=None, local=local, remote=None, stream="combined", cursor=None,
-                tail_bytes=None, encoding="utf8", follow=False, json=True)
-            out = io.StringIO()
-            with self.subTest(local=local), redirect_stdout(out), patch.object(
-                    jobs_runtime, "durable_job_dependencies", return_value={"job_service": service}):
-                jobs_runtime.cmd_job_output({}, args)
-            printed = json.loads(out.getvalue())
-            self.assertIs(printed.get("data_removed", False), marked)
-            if not marked:
+        parser = argparse.ArgumentParser()
+        jobs_runtime.configure_output_parser(parser)
+        argv = [JOB, *options, *(() if "--json" in options else ("--json",))]
+        args = parser.parse_args(argv)
+        args._server_cli_argv = ("job-output", *argv)
+        out = io.StringIO()
+        with redirect_stdout(out), patch.object(
+                jobs_runtime, "durable_job_dependencies", return_value={"job_service": service}):
+            jobs_runtime.cmd_job_output({}, args)
+        return json.loads(out.getvalue()), page
+
+    def test_json_output_is_marked_for_everyone_who_types_the_command(self):
+        for options in ((), ("--local",), ("--encoding", "base64"), ("--max-bytes", "1000"),
+                        ("--encoding", "base64", "--max-bytes", "262144")):
+            with self.subTest(options=options):
+                self.assertIs(self.printed(*options)[0].get("data_removed"), True)
+
+    def test_a_controllers_own_read_keeps_the_stored_page(self):
+        from sandbox.transports.remote_jobs import RemoteJobTransport
+        sent = []
+
+        def ssh_run(_remote, command, **_options):
+            sent.append(shlex.split(command)[1:])
+            return SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="")
+        transport = RemoteJobTransport(
+            deploy=None, ssh_run=ssh_run, remote_lookup=lambda _name: {"ssh": "h", "provisioned": True},
+            remote_sb_path=lambda _remote: "sb")
+        transport.read_output("box", JOB)
+        transport.read_output("box", JOB, stream="stdout", encoding="base64", wait_seconds=3)
+        # The options sandbox.application.server_cli_exec reads a result with.
+        transport.control("box", ["job-output", JOB, "--stream", "stdout", "--encoding", "base64",
+                                  "--max-bytes", "65536"])
+        self.assertEqual(len(sent), 3)
+        for command in sent:
+            with self.subTest(command=command):
+                self.assertEqual(command[:2], ["job-output", JOB])
+                printed, page = self.printed(*command[2:])
                 self.assertEqual(printed, page)
 
     def test_a_cut_page_names_the_next_page(self):

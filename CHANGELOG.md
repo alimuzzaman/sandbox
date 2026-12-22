@@ -43,8 +43,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A remote Docker capacity check that gave no answer is reported as a check that failed and can be retried. It was reported as missing capacity that a retry could not fix.
 - `sb job-status --follow-children` judges a follow's apply job by its own outcome. It reported every such job as `child_lineage_invalid`, because a follow applies a commit it prepared itself.
 - `delete_cmd` in `sb host stack list` includes `--owner` for the caller's own stacks, so the printed command works on a joined remote.
-- `sb host stack down` works on a joined remote without `--owner`. The controller sends your git name when it matches the recorded owner, and refuses before it submits a job when the stack belongs to someone else. The server now compares the owner before the teardown; it used to skip that check for stacks in its own registry and refuse only afterwards.
-- A `sb host stack down` that waited in the queue of a joined remote refuses with `stack_copy_changed` when the stack was replaced or changed owner in the meantime.
+- `sb host stack down` works on a joined remote without `--owner`. The controller sends your git name, and refuses before it submits a job when the stack belongs to someone else. The server now compares the owner before the teardown; it used to skip that check for stacks in its own registry and refuse only afterwards.
 - Stack cleanup keeps Docker's error text and tries a busy network five times. A network counts as removed only when Docker's network list no longer has it. `sb host stack down` shows that error when it refuses a stack in `reaping`.
 - `sb host logs --apply-log` redacts secrets that older apply logs still hold, and shows at most 256 KiB.
 - A queued job that failed to launch stores the cause in `result_json`, and `sb job-status --wait` prints it.

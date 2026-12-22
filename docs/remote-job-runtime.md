@@ -556,7 +556,7 @@ presentation only; complete output remains retained until cleanup/retention
 policy removes it. A plain page that was cut at its size limit says so on stderr, with
 the command for the next page. Sandbox removes text that looks like a secret when it
 stores output, and base64 often looks like one. A page with such a removal carries
-`data_removed: true` and a `warning` in JSON (with `--remote` or `--local`), or a warning on stderr; do not decode
+`data_removed: true` and a `warning` in JSON, or a warning on stderr; do not decode
 base64 from it. Output pages preserve the existing `bytes_read` page-accounting
 semantics and add `rendered_bytes` as the exact UTF-8 size of the final returned
 `data` string. This includes replacement characters and profile filtering; for

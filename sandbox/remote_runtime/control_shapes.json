@@ -1479,6 +1479,8 @@
    "WorkspaceService._materialize_ci_checkout:receipt_payload#2[lock]={acquired,key,released}",
    "WorkspaceService._materialize_ci_checkout:receipt_payload={copied_git_entries,fallback_reason,hardlinked_files,history_mode,lock,schema,source_identity,source_mutation_check,workspace_path}",
    "WorkspaceService._materialize_ci_checkout:receipt_payload[lock]={acquired,key,released}",
+   "WorkspaceService._mutate:read[checkout_locator]",
+   "WorkspaceService._mutate:read[kind]",
    "WorkspaceService._mutate:read[ok]",
    "WorkspaceService._mutate:return#2={code,ok}",
    "WorkspaceService._mutate:return#3={code,ok,workspace_id}",
@@ -6337,10 +6339,10 @@
    "content_digest.head:subprocess.run(env=)={GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM,GIT_NO_REPLACE_OBJECTS,GIT_OPTIONAL_LOCKS,HOME,PATH}"
   ]
  },
- "spoken": 36,
+ "spoken": 37,
  "verbs": {
   "job.exec": {
-   "digest": "8f06d8f231f8e48630adb4ef11e2c0b0c2b0de1f9799c1c71e9d7d04db633207",
+   "digest": "ecd14b68cc93a7d3940f678eb48afcf524d344e9b18e03e35caca1479245c61f",
    "files": [
     "mcp/wp-server/tools/jobs.py",
     "mcp/wp-server/tools/wp.py",
@@ -6369,7 +6371,7 @@
     "sandbox/workspaces/checkout.py",
     "sandbox/workspaces/content.py"
    ],
-   "since": 33
+   "since": 37
   }
  }
 }

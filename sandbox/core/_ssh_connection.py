@@ -69,6 +69,7 @@ class _Connection:
     ended: float = 0.0
     ended_wall: float = 0.0
     opening: bool = True
+    answered: bool = True
     active: int = 1
 
     def fresh(self) -> bool:
@@ -81,11 +82,8 @@ class _Connection:
         return self._ask("check")
 
     def close(self) -> None:
-        self._ask("exit")
-        self.forget()
-
-    def forget(self) -> None:
-        """Nobody can reach it any more; its master ends when idle."""
+        if self.answered:  # Else its master ends by itself when idle.
+            self._ask("exit")
         shutil.rmtree(os.path.dirname(self.path), ignore_errors=True)
 
     def _ask(self, request: str) -> bool:
@@ -134,7 +132,7 @@ def _take(root: Path, target: str, may_open: bool) -> tuple[_Connection | None, 
             return connection, Control(connection.path, opens=False)
         if connection.opening:
             return None, None  # Another thread is logging in just now.
-        connection.forget()
+        connection.answered = False
     if connection is not None:
         del _current[target]
         _retired.append(connection)
@@ -180,7 +178,7 @@ def _remove_leftovers(root: Path) -> None:
 
 
 def _close_unused(connections: list[_Connection]) -> None:
-    """One that still carries a command stays, and ends by itself when idle."""
+    """One with a lease keeps its socket: that command may not have connected yet."""
     for connection in [item for item in connections if item.active == 0]:
         connections.remove(connection)
         connection.close()

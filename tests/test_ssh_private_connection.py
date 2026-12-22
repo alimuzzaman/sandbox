@@ -147,6 +147,18 @@ class PrivateConnectionTest(unittest.TestCase):
         connection.close()
         self.assertFalse(any('exit' in call and option(call, 'ControlPath') == path for call in self.calls))
 
+    def test_failed_check_keeps_the_socket_until_the_last_lease_on_it_ends(self):
+        path = option(self.run_one(), 'ControlPath')
+        with remote._ssh_session(RECORD) as first:  # Has the path, has not connected yet.
+            self.stalled = True
+            self.assertNotEqual(option(self.run_one(), 'ControlPath'), path)
+            self.stalled = False
+            self.assertNotEqual(option(self.run_one(), 'ControlPath'), path)
+            self.assertEqual(option(remote.ssh_command_args(RECORD, 'true', **first), 'ControlPath'), path)
+            self.assertTrue(os.path.exists(path))
+        connection.close()
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_scp_uses_an_open_connection_but_never_reserves_one(self):
         remote.scp_run(RECORD, '/synthetic/file', '/synthetic/remote')
         self.assert_alone(self.calls[-1])

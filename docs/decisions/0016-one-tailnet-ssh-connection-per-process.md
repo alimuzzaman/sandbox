@@ -41,12 +41,13 @@ or the upload-owned masters of `sandbox/transports/chunk_connections.py`.
 - **Chosen: the socket is in a new 0700 directory with a random name** under
   `RUNTIME_DIR/s`. The name is only in the memory of the process. A forked child
   forgets it.
-- **Chosen: ask before sending.** `ssh -O check` must get a reply from the master
-  within 2 seconds (it takes 5 to 10 ms). An accepted socket is not enough: the
-  kernel accepts for a master that hangs. Without a reply the command opens a new
-  connection and the old one gets no more commands. With one, the command is sent with `ProxyCommand=false`, so `ssh` cannot open a second connection by
-  itself when the master fails while it takes the command. That command then
-  fails with 255, like any lost connection.
+- **Chosen: ask before sending.** `ssh -O check` must get a reply from the master within
+  2 seconds (it takes 5 to 10 ms). An accepted socket is not enough: the kernel accepts
+  for a master that hangs. Without a reply the command opens a new connection and the
+  old one gets no more commands. Its socket stays until the last command that was given
+  it has ended. With a reply, the command is sent with `ProxyCommand=false`, so `ssh`
+  cannot open a second connection by itself when the master fails while it takes the
+  command. That command then fails with 255, like any lost connection.
 - **Chosen: 120 s age limit**, on the monotonic and the wall clock, because the
   monotonic clock of macOS stops during sleep. Commands that run on an old
   connection finish there.
@@ -86,3 +87,5 @@ or the upload-owned masters of `sandbox/transports/chunk_connections.py`.
 - 2026-12-22: Proposed.
 - 2026-12-22: After review, the master itself must reply (`ssh -O check`), SCP only uses
   an open connection, and the suspend limit is written down.
+- 2026-12-22: After the second review, a master that did not reply keeps its socket
+  until the commands that already have it end.

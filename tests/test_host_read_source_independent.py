@@ -1,6 +1,7 @@
 """Read-only ``host stack`` forms run from any directory; mutating forms keep source."""
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -138,15 +139,118 @@ class JoinedDispatchTests(unittest.TestCase):
                 submit.assert_not_called()
 
 
+class FollowStatusReadTests(unittest.TestCase):
+    """`host follow status --remote` is one read on the server; no source, no job."""
+
+    OWNER = {"target_identity": "a" * 24, "ownership_marker": "marker-1"}
+    PINNED = {**JOINED, "control_identity": {"schema_version": 1, "target_identity": "a" * 24},
+              "mcp_service": {"ownership_marker": "marker-1"}}
+    ANSWER = {"ok": True, "action": "follow-status", "follows": [], "timer": {}}
+
+    def dispatch(self, reply, *, name=None, json_output=True, error=None, code=0, stderr="", entry=None):
+        calls, out = [], []
+
+        def ssh_run(entry, command, **_kwargs):
+            calls.append(command)
+            if error:
+                raise error
+            return SimpleNamespace(returncode=code, stderr=stderr,
+                                   stdout=reply if isinstance(reply, str) else json.dumps(reply))
+        args = _args("follow", "status", project_dir=None, name=name, json=json_output)
+        with patch("sandbox.core._remote.get_remote", return_value=entry or self.PINNED), \
+                patch("sandbox.core._remote.ssh_run", ssh_run), \
+                patch.object(dispatch, "control_source_checkout", return_value=Path(__file__).parent), \
+                patch("sandbox.application.server_cli_source_repair.dispatch_if_selected", return_value=False), \
+                patch("sandbox.application.server_cli.server_cli_context_if_selected", return_value=None), \
+                patch("sandbox.application.server_cli.dispatch_server_cli",
+                      return_value={"ok": True, "job_id": "b" * 32}) as submit, \
+                patch("builtins.print", side_effect=lambda text="", **_kw: out.append(text)):
+            try:
+                handled = dispatch.dispatch_host_if_selected(args)
+            except SystemExit as exc:
+                handled = f"exit {exc.code}"
+        return handled, calls, out, submit
+
+    def test_the_answer_is_printed_and_nothing_is_submitted(self):
+        handled, calls, out, submit = self.dispatch(
+            "a warning\n" + json.dumps({**self.ANSWER, **self.OWNER}) + "\n", name="dev")
+        self.assertIs(handled, True)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].endswith(
+            "/sb-src/sb\" host follow status-direct --here --json --name dev"), calls)
+        self.assertEqual(json.loads(out[0]), self.ANSWER)
+        submit.assert_not_called()
+        self.assertEqual(self.dispatch({**self.ANSWER, **self.OWNER}, json_output=False)[2],
+                         ["no follows on this remote"])
+
+    def test_another_owner_is_an_error_and_its_follows_are_not_shown(self):
+        follows = {**self.ANSWER, "follows": [{"name": "private-follow"}]}
+        refused = {"ok": False, "code": "follow_not_found", "error": "private-follow"}
+        for label, reply in (
+                ("machine", {**follows, **self.OWNER, "target_identity": "c" * 24}),
+                ("marker", {**follows, **self.OWNER, "ownership_marker": "marker-2"}),
+                ("no identity", follows), ("half", {**follows, "ownership_marker": "marker-1"}),
+                ("refusal", {**refused, **self.OWNER, "ownership_marker": "marker-2"})):
+            with self.subTest(label):
+                handled, _, out, submit = self.dispatch(reply)
+                self.assertEqual((handled, json.loads(out[0])["code"]), ("exit 1", "follow_owner_mismatch"))
+                self.assertNotIn("private-follow", "".join(out))
+                submit.assert_not_called()
+        # A registration without a marker proves nothing either.
+        unmarked = {**self.PINNED, "mcp_service": {}}
+        self.assertEqual(self.dispatch({**follows, **self.OWNER}, entry=unmarked)[0], "exit 1")
+
+    def test_a_registration_without_a_pinned_identity_reads_the_authenticated_one(self):
+        entry = {key: value for key, value in self.PINNED.items() if key != "control_identity"}
+        for identity, handled in (("a" * 24, True), ("c" * 24, "exit 1")):
+            with patch("sandbox.resources.context.authenticated_target_identity",
+                       return_value={"target_identity": identity}) as read:
+                self.assertEqual(self.dispatch({**self.ANSWER, **self.OWNER}, entry=entry)[0], handled)
+                read.assert_called_once_with("box")
+
+    def test_only_a_server_that_does_not_know_the_read_gets_the_job(self):
+        handled, _, out, submit = self.dispatch(
+            "", code=2, stderr="usage: sandbox host\nsandbox host: error: argument image_action: "
+                                "invalid choice: 'status-direct' (choose from 'status', 'add')\n")
+        self.assertIs(handled, True)
+        submit.assert_called_once()
+        self.assertEqual(json.loads(out[0])["job_id"], "b" * 32)
+
+    def test_every_other_failure_is_shown_and_never_replaced_by_a_job(self):
+        unreadable = {"ok": False, "code": "host_here_result_unreadable", "error": "read it", "job_id": "d" * 32,
+                      "acceptance": "accepted"}
+        for label, reply, options, code in (
+                ("job result", unreadable, {"code": 1}, "host_here_result_unreadable"),
+                ("follow refusal", {"ok": False, "code": "follow_not_found", "error": "x", **self.OWNER},
+                 {"code": 1}, "follow_not_found"),
+                ("no owner record", {"ok": False, "code": "host_here_origin_unavailable", "error": "x"},
+                 {"code": 1}, "host_here_origin_unavailable"),
+                ("no output", "", {}, "follow_status_unavailable"),
+                ("traceback", "", {"code": 1, "stderr": "ValueError: invalid choice: 'status-direct'"},
+                 "follow_status_unavailable"),
+                ("another argument", "", {"code": 2, "stderr": "error: argument action: invalid choice: 'follow'"},
+                 "follow_status_unavailable"),
+                ("not found", "", {"code": 127, "stderr": "sb: not found"}, "follow_status_unavailable"),
+                ("unreachable", "", {"error": OSError("no route")}, "server_cli_execution_unavailable")):
+            with self.subTest(label):
+                handled, _, out, submit = self.dispatch(reply, **options)
+                self.assertEqual((handled, json.loads(out[0])["code"]), ("exit 1", code))
+                submit.assert_not_called()
+        self.assertEqual(json.loads(self.dispatch(unreadable, code=1)[2][0]), unreadable)
+        with patch("sandbox.commands.host_follow.die", side_effect=SystemExit(1)) as die:
+            self.dispatch(unreadable, code=1, json_output=False)
+        self.assertEqual(die.call_args.args[0], f"host_here_result_unreadable: read it (job {'d' * 32})")
+
+
 class FollowControlSourceTests(unittest.TestCase):
     """host follow reads no checkout: it stages the fixed one-file control source."""
 
-    def test_follow_status_stages_the_control_source_from_any_directory(self):
+    def test_follow_command_stages_the_control_source_from_any_directory(self):
         import os
         import subprocess
         import tempfile
         with tempfile.TemporaryDirectory() as runtime, tempfile.TemporaryDirectory() as cwd:
-            args = _args("follow", "status", project_dir=None)
+            args = _args("follow", "pause", project_dir=None, name="dev")
             previous = os.getcwd()
             os.chdir(cwd)
             try:

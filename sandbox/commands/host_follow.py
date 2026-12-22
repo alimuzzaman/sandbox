@@ -1,14 +1,16 @@
 """`sb host follow add|status|pause|resume|remove|run-now|key` (spec 089).
 
-For a joined remote every owner command is dispatched as a server CLI durable
-job (`sandbox/hosting/server_cli_dispatch.py`) and this handler runs on the
-remote inside it, against that host's follow store. Without that job context
-the command is refused before any write. `tick --here` (the timer's poll) and
+For a joined remote every owner command that changes something is dispatched as
+a server CLI durable job (`sandbox/hosting/server_cli_dispatch.py`) and this
+handler runs on the remote inside it, against that host's follow store. Without
+that job context the command is refused before any write. `status` only reads,
+so the host's installed owner reads the store directly (`status_here`). `tick --here` (the timer's poll) and
 `apply` (one attempt, inside its own server CLI job) are internal.
 """
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 
 from sandbox.core import die
@@ -16,8 +18,10 @@ from sandbox.hosting.follow import git, units
 from sandbox.hosting.follow import spec as follow_spec
 from sandbox.hosting.follow.spec import FollowError
 from sandbox.hosting.follow.store import FollowStore, empty_state, utc_now
+from sandbox.services.redaction import redact_structure
 
 FOLLOW_ACTIONS = ("add", "status", "pause", "resume", "remove", "run-now", "key", "tick", "apply")
+STATUS_READ_SECONDS = 60
 OWNER_ACTIONS = frozenset({"add", "status", "pause", "resume", "remove", "run-now", "key"})
 
 
@@ -164,13 +168,34 @@ def _key(args) -> dict:
 
 
 def _status(args) -> dict:
-    context = _context(args)
-    store = _store()
+    return _status_payload(args, _store(), _actor(_context(args)))
+
+
+def _status_payload(args, store: FollowStore, actor: str) -> dict:
     names = [_name(args)] if getattr(args, "name", None) else store.names()
     follows = [_view(store, _read(store, name)) for name in names]
-    store.audit("status", getattr(args, "name", None) or "*", actor=_actor(context))
+    store.audit("status", getattr(args, "name", None) or "*", actor=actor)
     return {"ok": True, "action": "follow-status", "follows": follows,
             "timer": {"name": units.TIMER, "installed": units.installed(), "interval": units.INTERVAL}}
+
+
+def status_here(args, owner) -> dict:
+    """``follow status`` read directly by this host's installed owner, with no job.
+
+    ``server_cli_here.run`` has proven ``owner``. The payload, its redaction, the
+    refusal codes and the audit line are the ones the same command has inside a
+    server CLI job, apart from the audit's actor.
+    """
+    actor = "host-here"
+    # The owner's own store, whatever SANDBOX_HOME the caller has.
+    store = FollowStore(Path(owner.sandbox_home) / "runtime" / "hosting" / "follow")
+    try:
+        # A job's stored output is redacted; so is this, value by value so it stays JSON.
+        return redact_structure(_status_payload(args, store, actor))
+    except Exception as exc:  # noqa: BLE001 -- every refusal is one JSON line, never a traceback
+        payload = _refusal(exc)
+        _audit(store, args, "status", payload["code"], actor)
+        return payload
 
 
 def _set_state(args, event: str, change) -> dict:
@@ -321,10 +346,14 @@ def _audit_refusal(args, action: str, code: str) -> None:
     context = getattr(args, "_follow_context", None)
     if context is None or action not in OWNER_ACTIONS:
         return
+    _audit(_store(), args, action, code, _actor(context))
+
+
+def _audit(store: FollowStore, args, action: str, code: str, actor: str) -> None:
     name = getattr(args, "name", None)
     try:
-        _store().audit("refused", name if isinstance(name, str) and name else "*", actor=_actor(context),
-                       command=action, code=code)
+        store.audit("refused", name if isinstance(name, str) and name else "*", actor=actor,
+                    command=action, code=code)
     except Exception:  # noqa: BLE001 -- never mask the refusal itself
         pass
 
@@ -332,6 +361,12 @@ def _audit_refusal(args, action: str, code: str) -> None:
 def _redact(text: object) -> str:
     from sandbox.core import _remote
     return _remote.redact_text(str(text))[:300]
+
+
+def _refusal(exc: Exception) -> dict:
+    if isinstance(exc, FollowError):
+        return {"ok": False, "code": exc.code, "error": exc.message}
+    return {"ok": False, "code": "follow_internal_error", "error": f"{type(exc).__name__}: {_redact(exc)}"}
 
 
 def cmd_host_follow(args) -> None:
@@ -343,17 +378,12 @@ def cmd_host_follow(args) -> None:
     try:
         payload = HANDLERS[action](args)
     except Exception as exc:  # noqa: BLE001 -- every refusal is one JSON line, never a traceback
-        if isinstance(exc, FollowError):
-            code, message = exc.code, exc.message
-        else:
-            code = "follow_internal_error"
-            message = f"{type(exc).__name__}: {_redact(exc)}"
-        _audit_refusal(args, action, code)
-        payload = {"ok": False, "code": code, "error": message}
+        payload = _refusal(exc)
+        _audit_refusal(args, action, payload["code"])
         if getattr(args, "json", False) or action in ("tick", "apply"):
             print(json.dumps(payload, sort_keys=True))
             raise SystemExit(1)
-        die(f"{code}: {message}")
+        die(f"{payload['code']}: {payload['error']}")
         return
     if getattr(args, "json", False) or action in ("tick", "apply"):
         print(json.dumps(payload, sort_keys=True))
@@ -361,3 +391,59 @@ def cmd_host_follow(args) -> None:
         print(_render(payload))
     if payload.get("ok") is False:
         raise SystemExit(1)
+
+
+# Internal verb, only with --here. A server that predates the direct read rejects
+# it while parsing: it has run nothing, and the controller submits the job instead.
+DIRECT_READ = "status-direct"
+
+
+def read_remote_status(args, entry: dict) -> bool:
+    """Print ``follow status`` of a joined remote from one read over its transport.
+
+    False only when the installed ``sb`` does not know the read: the caller then
+    submits the job it replaces. Everything else ends here, as an answer or as
+    the failure it is. Nothing is shown unless the reply names the registered
+    owner: the same machine identity and ownership marker the job path requires.
+    """
+    from sandbox.core import _remote
+    from sandbox.hosting.server_login_url import _SB
+    from sandbox.transports.remote_jobs import RemoteJobTransport, _last_json
+    argv = ["host", "follow", DIRECT_READ, "--here", "--json"]
+    if getattr(args, "name", None):
+        argv += ["--name", _name(args)]
+    transport = RemoteJobTransport(deploy=None, ssh_run=_remote.ssh_run, remote_lookup=_remote.get_remote)
+    # Raises on a transport failure or a Tailscale refusal; the dispatcher reports both.
+    result = transport._run(entry, _SB + shlex.join(argv), timeout=STATUS_READ_SECONDS)
+    payload = _last_json(getattr(result, "stdout", "") or "")
+    stderr = getattr(result, "stderr", "") or ""
+    if payload is None:
+        if result.returncode == 2 and f"invalid choice: '{DIRECT_READ}'" in stderr:
+            return False
+        payload = {"ok": False, "code": "follow_status_unavailable",
+                   "error": f"{args.remote} gave no result (exit {result.returncode}): {_redact(stderr.strip()[-250:])}"}
+    owner = (payload.pop("target_identity", None), payload.pop("ownership_marker", None))
+    if (payload.get("ok") is True or any(owner)) and not (
+            all(owner) and owner == _registered_owner(args.remote, entry)):
+        payload = {"ok": False, "code": "follow_owner_mismatch",
+                   "error": f"{args.remote} did not answer as its registered owner; nothing was shown. "
+                            f"Check it with `sb remote service status {args.remote}`"}
+    if payload.get("ok") is not True:
+        payload["ok"] = False
+        if not getattr(args, "json", False):
+            job = f" (job {payload['job_id']})" if payload.get("job_id") else ""
+            die(f"{payload.get('code')}: {payload.get('error')}{job}")
+        print(json.dumps(payload, sort_keys=True))
+        raise SystemExit(1)
+    print(json.dumps(payload, sort_keys=True) if getattr(args, "json", False) else _render(payload))
+    return True
+
+
+def _registered_owner(remote_name: str, entry: dict) -> tuple:
+    """(machine identity, ownership marker) this controller's registration is bound to."""
+    identity = (entry.get("control_identity") or {}).get("target_identity")
+    if not identity:
+        # An older join pinned no identity: read the authenticated one, as the job path does.
+        from sandbox.resources.context import authenticated_target_identity
+        identity = authenticated_target_identity(remote_name)["target_identity"]
+    return identity, (entry.get("mcp_service") or {}).get("ownership_marker")

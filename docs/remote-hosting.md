@@ -2380,7 +2380,14 @@ sb host follow key     --remote R --name NAME
 sb host follow remove  --remote R --name NAME [--missing-ok]
 ```
 
-Each command runs on the remote as a server CLI durable job (like `host stack up`). It
+`status` is one read on the remote: it starts no job, prints the follows themselves, and
+is safe to poll. The reply must name the owner this controller registered, by machine
+identity and ownership marker; any other reply ends in `follow_owner_mismatch` and shows
+nothing. Only a remote whose release predates this read runs `status` as a job, like the
+other commands. Every other failure is reported as it is and starts no job. On the host
+itself, `sb host follow status --here` is the same read.
+
+Every other command runs on the remote as a server CLI durable job (like `host stack up`). It
 reads no local checkout, so it stages a fixed one-file source
 (`$SANDBOX_HOME/runtime/server-cli/control-source`) instead of the current directory and
 works from any directory. Each one, `status` included, appends a line to the remote's follow audit

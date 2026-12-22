@@ -176,6 +176,37 @@ class HereSubmissionTests(unittest.TestCase):
         self.assertEqual(inner, ["host", "follow", "add", "--name", "pr-free-1", "--owner", "miu",
                                  "--json", "--remote", "xspeed-dev"])
 
+    def test_follow_status_reads_the_store_and_submits_no_job(self):
+        """Scripts poll it: 9,766 of 12,461 jobs on one server in a week were this read."""
+        argv = ["host", "follow", "status", "--name", "pr-free-1", "--here", "--json"]
+        with mock.patch("sandbox.commands.host_follow.status_here",
+                        return_value={"ok": True, "follows": []}) as read:
+            self.assertEqual(self.run_here(_args(argv, name="pr-free-1")), {"ok": True, "follows": []})
+            read.assert_called_once()
+            self.assertIs(read.call_args.args[1], self.owner)
+            # The same bounds as before: this host's record, the right remote, no paths.
+            for code, values in (("host_here_remote_mismatch", {"remote": "other"}),
+                                 ("host_here_argv_invalid", {"_server_cli_argv": [*argv, "--template", "x"]})):
+                with self.subTest(code), self.assertRaises(here.HereRefusal) as caught:
+                    self.run_here(_args(argv, **values))
+                self.assertEqual(caught.exception.code, code)
+            read.assert_called_once()
+            # A controller also gets the owner that answered, to check before it shows anything.
+            direct = _args(["host", "follow", "status-direct", "--here", "--json"])
+            read.return_value = {"ok": True, "follows": []}
+            self.assertEqual(self.run_here(direct), {
+                "ok": True, "follows": [], "target_identity": self.owner.target_identity,
+                "ownership_marker": self.owner.ownership_marker})
+        self.assertEqual(self.submitted, [])
+        self.assertFalse((self.home / "sandbox/runtime/hosting/here").exists())
+
+    def test_a_follow_status_that_is_refused_exits_1(self):
+        refusal = {"ok": False, "code": "follow_not_found", "error": "no follow named x on this remote"}
+        with mock.patch.object(here, "run", return_value=refusal), \
+                mock.patch("builtins.print") as printed, self.assertRaises(SystemExit):
+            here.dispatch(_args(["host", "follow", "status", "--here", "--json"]))
+        self.assertEqual(json.loads(printed.call_args.args[0]), refusal)
+
     def test_stack_down_relays_the_commands_refusal_and_exit(self):
         argv = ["host", "stack", "down", "--name", "pr-free-1", "--owner", "miu", "--confirm", "--here", "--json"]
         result = self.run_here(_args(argv), lifecycle="failed",

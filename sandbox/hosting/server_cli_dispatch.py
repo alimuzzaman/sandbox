@@ -369,8 +369,8 @@ def source_independent_read(args) -> bool:
     without ``set``), and ``host stack reap --plan`` without ``--confirm`` (the
     remote's ``reap --here --plan``, which returns before any manifest or write).
 
-    ``host follow status`` is not one: it reads the server's own follow store
-    and needs the retained server CLI job's owner context. ``host status``
+    ``host follow status`` is not one: only the server's installed owner may
+    read its follow store (``host_follow.read_remote_status``). ``host status``
     without ``--all`` validates the local ``sandbox.hosting.yml``.
     """
     action = getattr(args, "action", None)
@@ -523,6 +523,10 @@ def _dispatch_host_if_selected(args) -> bool:
                 "credential_project", "credential_source", "credential_source_revision",
                 "credential_profile", "credential_profile_revision")):
         raise ValueError("joined hosting requires server-held credentials")
+    if action == "follow" and stack_action == "status":
+        from sandbox.commands.host_follow import read_remote_status
+        if read_remote_status(args, entry):
+            return True
     try:
         from sandbox.application.server_cli import dispatch_server_cli
     except ModuleNotFoundError as exc:

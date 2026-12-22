@@ -160,7 +160,8 @@ def _build(repository: Path, staging: Path, commit: str, deleted: list[str],
     own = f"refs/heads/sandbox-source-{commit}"
     branches = [line for line in _git(repository, "for-each-ref", "--format=update %(refname) %(objectname)",
                                       "refs/heads").splitlines() if line.split()[1] != own]
-    _git(staging, "init", "-q")
+    # HEAD must not start on a branch that is set below: Git refuses both in one transaction.
+    _git(staging, "init", "-q", "--initial-branch=sandbox-unborn")
     _share_objects(repository / ".git" / "objects", staging / ".git" / "objects")
     _git(staging, "update-ref", "--no-deref", "--stdin", input="\n".join(
         [*branches, f"update {own} {commit}", f"update HEAD {commit}", ""]))

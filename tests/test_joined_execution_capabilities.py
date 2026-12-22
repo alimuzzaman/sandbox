@@ -56,6 +56,18 @@ class JoinedExecutionCapabilityTest(unittest.TestCase):
         # An older controller refuses a server whose own list has a name it does not know.
         self.assertNotIn('job.staged-source.v1', observed['capabilities'])
 
+    def test_two_starts_that_learn_the_same_after_an_update_both_go_on(self):
+        observed = {**self.observed, 'capabilities': [*self.observed['capabilities'], 'job.source-content.v1']}
+        written = {**self.record, 'capabilities': sorted(observed['capabilities']), '_remote_name': 'box'}
+        changed = mock.patch('sandbox.core._remote.put_remote', side_effect=RuntimeError('remote_registration_changed'))
+        with changed, mock.patch('sandbox.core._remote.get_remote', return_value=written):
+            self.assertEqual(adopt_execution_capabilities('box', self.record, lambda argv: observed), written)
+        for other in ({**written, 'ssh': 'other@host'}, {**written, 'capabilities': []}, None):
+            with self.subTest(other=other), changed, \
+                    mock.patch('sandbox.core._remote.get_remote', return_value=other), \
+                    self.assertRaisesRegex(RuntimeError, 'remote_registration_changed'):
+                adopt_execution_capabilities('box', self.record, lambda argv: observed)
+
     def test_staged_source_is_adopted_from_its_own_key_and_removed_on_downgrade(self):
         staged = {**self.observed, 'staged_source_capabilities': ['job.staged-source.v1', 'job.staged-source.v9']}
         with mock.patch('sandbox.core._remote.put_remote',

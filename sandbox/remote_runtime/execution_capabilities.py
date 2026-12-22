@@ -145,6 +145,13 @@ def adopt_execution_capabilities(name, record, request):
     capabilities = sorted((set(old) - known) | set(values) | staged)
     if capabilities == old:
         return record
-    from sandbox.core._remote import put_remote
-    saved = put_remote(name, _expected=record, capabilities=capabilities)
+    from sandbox.core._remote import get_remote, put_remote
+    try:
+        saved = put_remote(name, _expected=record, capabilities=capabilities)
+    except RuntimeError as error:
+        # Two starts right after an update both learn the same; the first one wrote it.
+        saved = get_remote(name, adopt_joined=False) if str(error) == 'remote_registration_changed' else None
+        same = {**record, 'capabilities': capabilities, '_remote_name': name}
+        if saved is None or {**saved, '_remote_name': name} != same:
+            raise
     return {**saved, '_remote_name': name}

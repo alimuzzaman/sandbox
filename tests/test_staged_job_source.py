@@ -131,6 +131,19 @@ class ReceiverTests(_Base):
         for commit, path in jobs:
             self.assertEqual((path / "who.txt").read_text(), ("one", "two")[self.commits.index(commit)])
 
+    def test_a_project_with_a_branch_of_git_s_default_name_starts(self):
+        self.push(self.commits[0])
+        for branch in ("master", "main", "trunk"):
+            git(self.repository, "update-ref", f"refs/heads/{branch}", self.commits[0])
+        home = self.root / "gitconfig"
+        for default in ("master", "main", "trunk"):
+            home.mkdir(exist_ok=True)
+            (home / ".gitconfig").write_text(f"[init]\n\tdefaultBranch = {default}\n")
+            with self.subTest(default), patch.dict(os.environ, {"HOME": str(home)}):
+                self.stage(self.commits[1])
+                self.assertEqual(git(self.workspace(), "rev-parse", "HEAD", "master"), "\n".join(self.commits[::-1]))
+                self.assertEqual((self.workspace() / ".git" / "HEAD").read_text().strip(), self.commits[1])
+
     def test_a_start_in_a_workspace_being_published_is_refused(self):
         with content.checkout_guard(self.workspace()), patch.object(content, "_held", threading.local()), \
                 self.assertRaises(WorkspaceMaterializationError) as caught:

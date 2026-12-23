@@ -1328,7 +1328,7 @@ def _list_row(local: dict | None, remote_item: dict | None, remote_state: str) -
 
 
 MAX_QUERY_CHARS = 200
-_PANEL_BASE_RE = re.compile(r"https?://[A-Za-z0-9.-]+(?::\d{1,5})?/?")
+_PANEL_BASE_RE = re.compile(r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/?")
 
 
 def _panel_base(entry) -> str | None:

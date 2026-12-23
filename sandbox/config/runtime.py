@@ -31,7 +31,8 @@ BUILTIN_EXECUTION_PROFILES = {
                     "cancelOnStall": False, "cleanup": "retain"},
     "e2e": {"timeoutSeconds": 14400, "stallSeconds": 900, "cancelGraceSeconds": 60,
             "cancelOnStall": False, "cleanup": "retain"},
-    "ci": {"timeoutSeconds": 14400, "stallSeconds": 900, "cancelGraceSeconds": 60,
+    # act gets 120 s of it to end and remove its containers (sandbox.ci.act).
+    "ci": {"timeoutSeconds": 14400, "stallSeconds": 900, "cancelGraceSeconds": 150,
            "cancelOnStall": False, "cleanup": "ephemeral"},
     "overall": {"timeoutSeconds": 21600, "stallSeconds": 1200, "cancelGraceSeconds": 60,
                 "cancelOnStall": False, "cleanup": "retain"},

@@ -4219,9 +4219,12 @@ class HostRuntimeApplyRefused(RuntimeError):
     def __init__(self, detail: dict):
         self.detail = detail
         self.code = detail.get("code") or "runtime_apply_refused"
+        # Already redacted by the caller. Without it the refusal hides its cause.
+        cause = detail.get("evidence_error")
         super().__init__(
             f"{detail['code']}: existing runtime identity/topology is not fully "
             "proven; refusing Compose or initializer replay"
+            + (f" (the check of the running stack failed: {cause})" if cause else "")
         )
 
 

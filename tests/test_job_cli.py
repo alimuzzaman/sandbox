@@ -382,6 +382,9 @@ class JobCliTests(unittest.TestCase):
                 refused, errors = start(project_dir, "--exact-project-dir", kind=kind)
                 self.assertEqual(refused, [])
                 self.assertIn("invalid_project", errors)
+                if kind == "remote":
+                    self.assertIn("leave it out for a remote job", errors)
+        self.assertIn("local jobs only", " ".join(parser.format_help().split()))
 
     def test_start_reports_workspace_ownership_refusal_as_typed_json(self):
         from sandbox.workspaces.repository import WorkspaceIndexError

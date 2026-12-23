@@ -51,6 +51,7 @@ class ArchiveRunnerError(ValueError):
 
     def __init__(self, code: str, message: str):
         self.code = code
+        self.message = message
         super().__init__(f"{code}: {message}")
 
 
@@ -107,9 +108,40 @@ def _git_revision(root: Path) -> str:
     except (OSError, subprocess.SubprocessError):
         result = None
     revision = (result.stdout or "").strip() if result is not None and result.returncode == 0 else ""
-    if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+    if not _REVISION_RE.fullmatch(revision):
+        revision = _release_revision(root)
+    if not _REVISION_RE.fullmatch(revision):
         raise ArchiveRunnerError("archive_provenance_missing", "Sandbox revision is unavailable")
     return revision.lower()
+
+
+def _release_revision(root: Path) -> str:
+    """The commit an installed server release was built from; it has no ``.git``."""
+    try:
+        receipt = json.loads((root / ".source-revision.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    value = receipt.get("source_revision") if isinstance(receipt, dict) else None
+    return value if isinstance(value, str) else ""
+
+
+PROVENANCE_HELP = (
+    "Archive mode needs exact versions: set source (HTTPS ZIP URL), version, sha256, wordpressVersion "
+    "and phpVersion under pluginCheck.archive in sandbox.config.json. "
+    "./sb plugin-check --help shows an example.")
+
+
+def _public_cause(text: str) -> str:
+    """One bounded line about a failure: secrets redacted, every path left out."""
+    from sandbox.services.redaction import redact_text
+
+    line = " ".join(redact_text(text).split())
+    return re.sub(r"\S*[/\\\\]\S*", "[path]", line)[:300]
+
+
+def _died(output: str) -> str:
+    """What ``die()`` printed last; everything before it is progress output."""
+    return output[output.rfind("error: ") + len("error: "):] if "error: " in output else ""
 
 
 def resolve_archive_provenance(
@@ -501,8 +533,14 @@ def _cleanup_planes(
 def run_archive_child(
     descriptor_path: os.PathLike[str] | str,
     journal_path: os.PathLike[str] | str,
+    *,
+    printed=lambda: "",
 ) -> dict[str, object]:
-    """Run the disposable runtime and always attempt journaled cleanup."""
+    """Run the disposable runtime and always attempt journaled cleanup.
+
+    ``printed`` returns what this process has printed so far; a runtime command
+    that calls ``die()`` leaves its reason only there.
+    """
 
     descriptor = _load_descriptor(descriptor_path)
     review = descriptor["archiveReview"]
@@ -646,15 +684,18 @@ def run_archive_child(
             "boot": "archive_isolation_failed",
             "check": "archive_check_failed",
         }.get(exc.phase, "archive_check_failed")
-        error_message = f"archive phase {exc.phase} failed"
+        error_message = f"archive phase {exc.phase} failed: {_public_cause(str(exc.__cause__ or ''))}"
     except ArchiveRunnerError as exc:
         error_code, error_message = exc.code, str(exc)
     except (ArchiveResultError, ArchiveTargetError) as exc:
         error_code, error_message = getattr(exc, "code", "archive_artifact_failed"), type(exc).__name__
     except SystemExit:
-        error_code, error_message = "archive_check_failed", "disposable Plugin Check command failed"
-    except Exception:
-        error_code, error_message = "archive_check_failed", "disposable Plugin Check runtime failed"
+        phase = str(journal.data.get("phase") or "check").split(":", 1)[0]
+        error_code = "archive_isolation_failed" if phase == "boot" else "archive_check_failed"
+        error_message = f"archive phase {phase} failed: {_public_cause(_died(printed()))}"
+    except Exception as exc:
+        error_code = "archive_check_failed"
+        error_message = f"disposable Plugin Check runtime failed: {_public_cause(str(exc))}"
 
     result["error"] = error_code
     if error_message is not None:
@@ -801,7 +842,7 @@ def _main(argv: list[str]) -> int:
     output = io.StringIO()
     try:
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-            result = run_archive_child(args.descriptor, args.journal)
+            result = run_archive_child(args.descriptor, args.journal, printed=output.getvalue)
     except BaseException:
         result = {
             "ok": False,

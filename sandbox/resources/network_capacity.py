@@ -151,6 +151,12 @@ def could_not_check(decision: Any) -> bool:
             and evidence.get("reason") in _UNCHECKED_REASONS)
 
 
+def worth_a_second_probe(decision: Any) -> bool:
+    """Whether the probe was slow or cut off, so that asking again can help."""
+    return could_not_check(decision) and decision["evidence"]["reason"] in {
+        "probe_output_unavailable", "probe_failed", "probe_not_successful", "network_ipam_unavailable"}
+
+
 def unchecked_fields(decision: Any) -> dict:
     """What a public refusal says differently when the check gave no answer."""
     return {"error": UNCHECKED_ERROR, "retryable": True} if could_not_check(decision) else {}

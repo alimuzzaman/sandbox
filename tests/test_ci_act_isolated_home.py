@@ -113,7 +113,7 @@ def _run_cell(isolated, base, act_args=("--network=fixture",)):
             patch.dict(os.environ, base, clear=True), \
             patch.object(ci, "_core") as core, \
             patch.object(ci, "_act_binary", return_value="act"), \
-            patch("sandbox.commands.ci.subprocess.run", side_effect=run):
+            patch("sandbox.ci.act.run", side_effect=run):
         core.return_value.project_lock.return_value = nullcontext()
         result = ci._run_cell_with_act({"wordpress_port": 8197, "instance": "ci"},
                                        {"cell": {}, "job_id": "build"}, Path(root),

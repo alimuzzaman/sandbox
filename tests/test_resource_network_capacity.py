@@ -801,6 +801,21 @@ class RangeAdmissionTests(unittest.TestCase):
                 self.assertIs(json.loads(str(
                     _remote.NetworkCapacityAdmissionError(decision)))["retryable"], True)
 
+    def test_a_probe_without_an_answer_runs_once_more(self):
+        silent = SimpleNamespace(returncode=255, stdout="", stderr="")
+        slow = SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+            {"ok": False, "status": "unavailable", "code": "docker_timeout"}) + "\n")
+        complete = SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+            {"ok": True, **evidence(total=2, allocated=1, sandbox=1, foreign=0)}) + "\n")
+        for first in (silent, slow, TimeoutError("slow")):
+            with self.subTest(first=str(first)), patch.object(
+                    _remote, "ssh_run", side_effect=(first, complete)) as probe:
+                self.assertTrue(_remote.remote_network_capacity_admission({"ssh": "host"})["ok"])
+                self.assertEqual(probe.call_count, 2)
+        with patch.object(_remote, "ssh_run", return_value=silent) as probe:
+            self.assertFalse(_remote.remote_network_capacity_admission({"ssh": "host"})["ok"])
+            self.assertEqual(probe.call_count, 2)
+
     def test_a_measured_shortage_is_not_retryable(self):
         from sandbox.transports.remote_jobs import RemoteJobAdmissionError
         for decision in (

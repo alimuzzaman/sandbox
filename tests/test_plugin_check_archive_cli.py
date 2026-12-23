@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 import sandbox.commands.plugin_check as plugin_check
 from sandbox.plugin_check import PluginCheckPin
@@ -102,6 +102,29 @@ class TestPluginCheckArchiveCli(unittest.TestCase):
              redirect_stdout(output):
             plugin_check.cmd_plugin_check({}, args)
         return json.loads(output.getvalue())
+
+    def test_a_missing_pin_names_the_value_and_where_to_set_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _caller, _archive, pconf, fake_core, args, _pin, _child = self._setup(directory)
+            pconf["pluginCheck"]["archive"] = {
+                "source": "https://downloads.wordpress.org/plugin/plugin-check.2.0.0.zip"}
+            output = io.StringIO()
+            with patch.object(plugin_check, "_core", return_value=fake_core), \
+                    redirect_stdout(output), self.assertRaises(SystemExit):
+                plugin_check._cmd_plugin_check_archive({}, args, pconf, Path(directory), {})
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["error"], "archive_provenance_missing")
+            self.assertIn("SHA-256 digest is missing", result["message"])
+            self.assertIn("pluginCheck.archive in sandbox.config.json", result["message"])
+
+    def test_a_missing_checker_plugin_names_the_install_command(self):
+        answer = SimpleNamespace(returncode=1, stdout="", stderr=(
+            "Error: 'check' is not a registered subcommand of 'plugin'."))
+        errors = io.StringIO()
+        with patch.object(plugin_check, "wpcli", return_value=answer), \
+                redirect_stderr(errors), self.assertRaises(SystemExit):
+            plugin_check._run_wp_plugin_check("demo", "my-plugin", [])
+        self.assertIn("./sb wp --instance demo plugin install plugin-check --activate", errors.getvalue())
 
     def test_archive_check_gates_against_caller_baseline_without_mutating_source(self):
         with tempfile.TemporaryDirectory() as directory:

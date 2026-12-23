@@ -174,8 +174,14 @@ Sandbox report directory (20 runs or 7 days, whichever is smaller).
 Archive mode requires the `pluginCheck.archive` block shown above. The checker URL
 must be HTTPS and end in `.zip`; its version and SHA-256 digest are pinned, as are
 the WordPress and PHP versions. `sandboxRevision` is a 40-hex Git SHA; if omitted,
-the current Sandbox checkout revision is used. Missing or malformed provenance fails
-before the ZIP is opened or any runtime state is created.
+the commit of the running Sandbox is used (its checkout, or the source receipt of a
+server release). Missing or malformed provenance fails before the ZIP is opened or any
+runtime state is created, and the error names the value that is missing.
+
+To get the digest: `curl -fsSL <source URL> | shasum -a 256`.
+
+When the disposable run fails, `message` names the phase (`boot`, `target` or `check`) and
+its error. Secrets are redacted and paths are shown as `[path]`.
 
 Archive mode has an explicit threat-model contract in
 `specs/013-plugin-check/archive-mode-design.md`: exact size/member/path/expansion

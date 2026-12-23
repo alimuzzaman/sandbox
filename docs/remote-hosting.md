@@ -3103,6 +3103,10 @@ the server's tailnet IPv4 address only, so nothing is opened on the public addre
 # open http://<server>.<tailnet>.ts.net:8780 from any device on the tailnet
 ```
 
+Record that address on your machine once with
+`./sb remote set-panel NAME http://<server>.<tailnet>.ts.net:8780`. `sb host stack list
+--json` then gives each stack's page as `panel_url`; without it, `panel_url` is null.
+
 On a server where `sb remote provision` installed the control service, the dashboard's
 remote list starts with **this-server**: the same apps, containers, jobs, memory, disk and
 storage view a controller gets for this remote, built locally from the same code as the

@@ -573,7 +573,7 @@ codes are:
 `exact_runtime_proven: false` with `observed_runtime_revision: null` means the
 controller could not read the running revision at all; that is an observation
 failure, not a drift finding. When the observation itself raised, the redacted
-text is kept as `evidence_error` inside `detail`.
+text is kept as `evidence_error` inside `detail`, and the message ends with it.
 
 ## Diagnosis guidance compatibility
 

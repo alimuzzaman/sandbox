@@ -131,6 +131,15 @@ class RemoteHomeResolutionTimeout(RuntimeError):
         super().__init__(message + "; no deploy mutation was attempted")
 
 
+class RemoteHostKeyRejected(RuntimeError):
+    """SSH refused the remote's host key, so no retry can work."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "SSH does not trust this remote's host key: it is unknown or it changed. Ask the server's "
+            "operator to confirm the key, then update known_hosts. A retry cannot help")
+
+
 class SourceNotGitCheckout(RuntimeError):
     """A remote deploy source that is not a git checkout with a commit.
 
@@ -1778,6 +1787,15 @@ def _transient_ssh_failure(res) -> str | None:
     return None
 
 
+def _host_key_rejected(res) -> bool:
+    """Whether ssh itself ended the connection over the host key."""
+    text = getattr(res, "stderr", "")
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    return (getattr(res, "returncode", None) == 255 and isinstance(text, str)
+            and "host key verification failed" in text.lower())
+
+
 def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) -> str:
     """One validated home path; transient ssh failures get two more tries.
 
@@ -1812,6 +1830,8 @@ def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) ->
                                              timeout=tailnet_ssh.PROBE_TIMEOUT)))
             if refusal is not None:
                 raise refusal
+            if _host_key_rejected(res):
+                raise RemoteHostKeyRejected()
             cause = _transient_ssh_failure(res)
             if cause is not None:
                 if attempt >= attempts:
@@ -3512,6 +3532,13 @@ def update_target_to(remote: dict, target_path: str, sha: str, *,
 DEFAULT_MCP_PORT = 9174
 _MCP_PIDFILE = "/tmp/sandbox-mcp-remote.pid"
 REMOTE_MCP_SERVICE = "sandbox-mcp-remote.service"
+# A service that dies while it starts is "active" for a moment, then waits
+# RestartSec=5 for its next try. Five seconds of checks see that gap.
+SERVICE_STAYS_UP_SH = (
+    "service_stays_up() { for check in 1 2 3 4 5 6; do "
+    f"systemctl --user is-active --quiet {REMOTE_MCP_SERVICE} || return 1; "
+    "test \"$check\" = 6 || sleep 1; done; }; "
+)
 _REMOTE_MCP_ENV = "$HOME/.sandbox/mcp-remote.env"
 _REMOTE_MCP_UNIT_ENV = "%h/.sandbox/mcp-remote.env"
 _REMOTE_MCP_REVISION_RE = re.compile(r"[0-9a-f]{24}")
@@ -4565,7 +4592,22 @@ def remote_network_capacity_admission(
     remote_name: str | None = None,
     timeout: int = 60,
 ) -> dict:
-    """Probe configured Docker pools and evaluate explicit usable capacity."""
+    """Probe configured Docker pools and evaluate explicit usable capacity.
+
+    A probe that gave no answer is read-only and runs once more: a busy Docker
+    or a dropped SSH connection usually answers the second time.
+    """
+    from sandbox.resources.network_capacity import worth_a_second_probe
+
+    probe = functools.partial(
+        _network_capacity_decision, remote, required_subnets=required_subnets,
+        remote_name=remote_name, timeout=timeout)
+    decision = probe()
+    return probe() if worth_a_second_probe(decision) else decision
+
+
+def _network_capacity_decision(remote: dict, *, required_subnets: int,
+                               remote_name: str | None, timeout: int) -> dict:
     from sandbox.resources.network_capacity import (
         evaluate_network_capacity, mark_unchecked, range_store_unavailable)
 
@@ -6194,7 +6236,8 @@ def migrate_remote_mcp_service(remote: dict, bind: str, port: int, token: str | 
         # environment. The job admission lock is released between the two.
         f"if ! systemctl --user enable {REMOTE_MCP_SERVICE} || ! systemctl --user stop {REMOTE_MCP_SERVICE} "
         "|| ! release_jobs_gate; then exit 1; fi; "
-        f"if ! systemctl --user start {REMOTE_MCP_SERVICE} || ! systemctl --user is-active --quiet {REMOTE_MCP_SERVICE}; then "
+        + SERVICE_STAYS_UP_SH +
+        f"if ! systemctl --user start {REMOTE_MCP_SERVICE} || ! service_stays_up; then "
         "exit 1; fi; trap - EXIT; activation=''; "
         # Spec 072: leave the installed git source revision where the status
         # probe can read it. A reused release names the source it was built
@@ -6332,7 +6375,8 @@ def rollback_remote_mcp_service(remote: dict, *, confirm: bool = False,
         "|| { activated_rc=$?; if test \"$activated_rc\" = 3; then activation_attempted=0; fi; exit 1; }; "
         "test -n \"$activation\"; systemctl --user daemon-reload; "
         f"systemctl --user stop {service}; release_jobs_gate; "
-        f"systemctl --user start {service}; systemctl --user is-active --quiet {service}; "
+        + SERVICE_STAYS_UP_SH +
+        f"systemctl --user start {service}; service_stays_up; "
         # Best effort, after the service is live: move an active panel unit
         # (sandbox-web) onto the restored release.
         + releases.call("panels") + " </dev/null || true"

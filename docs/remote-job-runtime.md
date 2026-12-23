@@ -799,6 +799,18 @@ fails `aggregate_retry_unsupported` until scoped graph retry exists. Failed reus
 workspaces are retained by default. Reset and destroy are explicit and refuse active
 workspace leases.
 
+A container that a job starts with `docker run` belongs to the Docker daemon, so a
+cancel or a deadline does not stop it. Label it with the job's ID and Sandbox removes
+it when the job ends, however it ends:
+
+```sh
+./sb job-start --remote NAME -- sh -c \
+  'docker run --rm --label "sandbox.job.cleanup=$SANDBOX_DURABLE_JOB_ID" node:22 npm test'
+```
+
+`sb job-reconcile` removes the ones a lost supervisor left. Containers without this
+label are never touched. `sb ci run` needs no label: its containers go with the job.
+
 Remote CI uses the built-in `ci` execution profile when no project/workspace profile
 is declared; that profile requests `ephemeral` cleanup for its isolated cells. After
 the job has a durable terminal row and complete retained output/artifact evidence, the

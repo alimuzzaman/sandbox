@@ -483,6 +483,21 @@ class TestProjectConfig(unittest.TestCase):
             (home / "sandbox.config.json").write_text(json.dumps({"slug": "nested-plugin"}))
             self.assertEqual(sandbox_core.find_project_root(nested), root)
 
+    def test_home_is_not_the_root_of_a_plain_folder_below_it(self):
+        import sandbox_core
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            (home / ".git").mkdir()
+            (home / ".config" / "sandbox").mkdir(parents=True)
+            plain = home / "exports" / "snapshot"
+            plain.mkdir(parents=True)
+            with patch.object(sandbox_core.Path, "home", return_value=home):
+                self.assertEqual(sandbox_core.find_project_root(plain), plain)
+                self.assertEqual(sandbox_core.find_project_root(home), home)
+                (home / ".config" / "sandbox" / "sandbox.config.json").write_text("{}")
+                self.assertEqual(sandbox_core.find_project_root(plain), home)
+
     def test_wordpress_test_suite_config_is_validated(self):
         from sandbox.config.facade import resolve_project_config
 

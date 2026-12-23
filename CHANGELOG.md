@@ -49,7 +49,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
-- A remote Docker capacity check that gave no answer is reported as a check that failed and can be retried. It was reported as missing capacity that a retry could not fix.
+- A refused re-apply of the same revision says why the running stack could not be checked. Only `--json` showed that before.
+- `sb job-start --help` says that `--exact-project-dir` is for local jobs only, and the refusal says to leave it out.
+- `sb remote provision` and `sb remote service migrate` watch the new service for five seconds before they report success, and `rollback` does too. A service that stopped right after its start counted as running, so the old version was never put back.
+- A plain folder below your home directory is its own project. An empty `~/.git` or `~/.config/sandbox`, which other tools and Sandbox itself can leave there, made the whole home directory its project root.
+- `sb job-matrix --spec-json` accepts an entry without `output_profile` and uses the project's default. It failed with "output profile is invalid".
+- `panel_url` in `sb host stack list --json` was always null, because nothing could record the panel's address. `sb remote set-panel NAME URL` does that now.
+- A container that a job starts with `docker run --label "sandbox.job.cleanup=$SANDBOX_DURABLE_JOB_ID"` is removed when the job ends, is cancelled or runs out of time. Without the label it keeps running, as before.
+- `sb ci run` leaves no containers, networks or volumes behind when a job fails or runs out of time. Leftover service containers kept host ports busy, so the next run could not start.
+- `sb hermes` reports a rejected SSH host key as `host_key_mismatch`, which is not retryable. It was a retryable `sandbox_home_unavailable` with a cut message.
+- `sb ci run --remote` names the jobs the remote accepted when its answer was lost, instead of only reporting a transport error, and waits longer for the answer when it starts many cells.
+- `sb plugin-check --archive` names the missing pin and where to set it, works on a server release that has no `.git`, and reports the phase and error behind a failed disposable run. `sb plugin-check` on an instance without the Plugin Check plugin prints the command that installs it.
+- A remote Docker capacity check that gave no answer is reported as a check that failed and can be retried. It was reported as missing capacity that a retry could not fix. Sandbox now runs such a check once more itself before it refuses.
 - `sb job-status --follow-children` judges a follow's apply job by its own outcome. It reported every such job as `child_lineage_invalid`, because a follow applies a commit it prepared itself.
 - `delete_cmd` in `sb host stack list` includes `--owner` for the caller's own stacks, so the printed command works on a joined remote.
 - `sb host stack down` works on a joined remote without `--owner`. The controller sends your git name, and refuses before it submits a job when the stack belongs to someone else. The server now compares the owner before the teardown; it used to skip that check for stacks in its own registry and refuse only afterwards.

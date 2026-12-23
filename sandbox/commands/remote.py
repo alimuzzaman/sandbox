@@ -260,6 +260,7 @@ def cmd_remote(cfg, args) -> None:
         "remove": _cmd_remove,
         "set-origin": _cmd_set_origin,
         "set-storage-floor": _cmd_set_storage_floor,
+        "set-panel": _cmd_set_panel,
         "rebind-host": _cmd_rebind_host,
         "join": _cmd_join,
         "tailnet-access": _cmd_tailnet_access,
@@ -1458,6 +1459,23 @@ def _cmd_set_origin(args, as_json: bool) -> None:
         print(json.dumps(result))
     else:
         ok(f"stored public origin address for '{name}'")
+
+
+def _cmd_set_panel(args, as_json: bool) -> None:
+    """Record the origin of the server's web panel; stack rows build panel_url from it."""
+    from sandbox.commands.host_stack import _panel_base
+    name = _require_name(args)
+    if not sr.get_remote(name):
+        die(f"no remote named '{name}'")
+    url = _panel_base({"panel_url": getattr(args, "ssh_url", None)})
+    if url is None:
+        die("remote set-panel requires the panel's address without a path or login, "
+            "such as http://my-server.my-tailnet.ts.net:8780")
+    sr.put_remote(name, panel_url=url)
+    if as_json:
+        print(json.dumps({"ok": True, "name": name, "panel_url": url, "error": None}))
+    else:
+        ok(f"stored the web panel address for '{name}'")
 
 
 def _cmd_set_storage_floor(args, as_json: bool) -> None:

@@ -168,6 +168,43 @@ class RemoteCIJobTests(unittest.TestCase):
         self.assertEqual([item["workspace"] for item in plan], ["a", "b"])
         self.assertEqual(plan[0]["argv"], ["/srv/sandbox/sb-src/sb", "ci", "run", "workflow.yml"])
 
+    def test_a_lost_matrix_answer_names_the_jobs_the_remote_accepted(self):
+        import subprocess
+        from dataclasses import replace
+        from sandbox.jobs.models import JobSubmission, SourceIdentity
+        from sandbox.transports.remote_jobs import RemoteJobTransportError
+        rows = [{"job_id": "a" * 32, "request_id": "ci-one", "workspace_label": "a", "lifecycle": "running"},
+                {"job_id": "b" * 32, "request_id": "someone-else", "workspace_label": "b", "lifecycle": "running"}]
+
+        def ssh_run(_remote, command, timeout):
+            if "job-matrix" in command:
+                raise subprocess.TimeoutExpired("ssh", timeout)
+            if "job-list" in command:
+                return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"ok": True, "jobs": rows}))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        transport = RemoteJobTransport(
+            deploy=lambda *_: {"target_path": "/srv/p", "commit": _SOURCE_COMMIT, "dirty": False,
+                               "dirty_digest": None, "identity": "sha256:i", "content_digest": _CONTENT_DIGEST},
+            ssh_run=ssh_run,
+            remote_lookup=lambda _name: {"provisioned": True,
+                                         "capabilities": ["job.exec", "job.execution-policy.v1", "job.acceptance-receipt.v1", "job.source-content.v1"]},
+        )
+        one = JobSubmission("ci", "/p", "identity", "remote", "a", ("echo", "a"), 60, SourceIdentity("s"),
+                            remote_name="r", workspace_mode="isolated", request_id="ci-one")
+        two = replace(one, workspace_label="b", request_id="ci-two")
+        with patch.object(transport, "_prepare_workspace", return_value="/srv/p-workspace-a"):
+            with self.assertRaises(RemoteJobTransportError) as caught:
+                transport.submit_many([one, two])
+            self.assertIn("accepted 1 of 2 jobs", str(caught.exception))
+            self.assertIn("a" * 32, str(caught.exception))
+            self.assertNotIn("b" * 32, str(caught.exception))
+            self.assertFalse(caught.exception.retryable)
+            self.assertEqual(caught.exception.detail["accepted_jobs"][0]["request_id"], "ci-one")
+            rows.clear()
+            with self.assertRaisesRegex(RemoteJobTransportError, "acceptance response is unavailable"):
+                transport.submit_many([one, two])
+
     def test_legacy_encoded_matrix_plan_defaults_remain_readable(self):
         plan = [{
             "kind": "ci", "workspace": "legacy-cell", "argv": ["echo", "legacy"],
@@ -194,6 +231,23 @@ class RemoteCIJobTests(unittest.TestCase):
         self.assertEqual(captured[0].execution_profile, "exec")
         self.assertEqual(captured[0].stall_seconds, 300)
         self.assertEqual(captured[0].environment_keys, ())
+
+    def test_encoded_matrix_entry_may_leave_out_its_output_profile(self):
+        encoded = base64.b64encode(json.dumps([{
+            "kind": "test", "workspace": "cell", "argv": ["echo", "ok"], "timeout": 60,
+            "source": {"identity": "source"}}]).encode()).decode()
+        captured = []
+        service = SimpleNamespace(submit_matrix=lambda submissions, **_kwargs: captured.extend(submissions) or {
+            "ok": True, "parent_job_id": "p" * 32, "children": []})
+        target = ResolvedTarget("/tmp/project", "local", None, "default", "local:p",
+                                {"identity": "project:profile"})
+        args = SimpleNamespace(spec_json=encoded, command=[], workspace=None, project_dir="/tmp/project",
+                               local=True, remote=None, timeout=60, output_profile=None, json=True)
+        with patch("sandbox.commands.jobs_runtime.durable_job_dependencies", return_value={
+                "target_service": SimpleNamespace(resolve=lambda _request: target),
+                "job_service": service}), redirect_stdout(StringIO()):
+            cmd_job_matrix(None, args)
+        self.assertEqual(captured[0].output_profile, "smart")
 
     def test_encoded_matrix_allows_sibling_of_declared_deployment_root(self):
         plan = [{

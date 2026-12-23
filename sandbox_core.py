@@ -50,6 +50,8 @@ WPENV_BASENAMES = (".wp-env.json",)
 # checkout metadata (for example a source archive or copied fixture).
 CONFIG_SUBDIRECTORY = (".config", "sandbox")
 ROOT_MARKERS = CONFIG_BASENAMES + WPENV_BASENAMES + (".git", ".config/sandbox")
+HOME_MARKERS = (CONFIG_BASENAMES + WPENV_BASENAMES
+                + tuple("/".join((*CONFIG_SUBDIRECTORY, name)) for name in CONFIG_BASENAMES))
 
 # Per-label config layer (multi-instance-per-root, docs/multi-instance-spec.md):
 # sandbox.config.<label>.json optionally sits ABOVE sandbox.config.override.json
@@ -177,7 +179,11 @@ def _is_allowed(path: Path) -> bool:
 def find_project_root(start) -> Path:
     """Walk up from `start` to the nearest dir holding a project marker
     (sandbox.config.* / .wp-env.json / .git). Falls back to `start` itself if
-    none is found. Rejects paths outside the allowlist (no projectDir=/etc)."""
+    none is found. Rejects paths outside the allowlist (no projectDir=/etc).
+
+    The home directory is a folder's root only when it holds a descriptor:
+    ``~/.config/sandbox`` is the user-wide config home, and other tools leave a
+    ``~/.git`` that is no repository."""
     start = Path(start).expanduser().resolve()
     if start.is_file():
         start = start.parent
@@ -189,6 +195,7 @@ def find_project_root(start) -> Path:
             f"(must be under $HOME or a SANDBOX_PROJECT_ROOTS entry)"
         )
     cur = start
+    home = Path.home().resolve()
     while True:
         # A descriptor below the conventional project-local home belongs to
         # its containing project root, not to ``.config/sandbox`` itself.
@@ -198,7 +205,8 @@ def find_project_root(start) -> Path:
                 and cur.parent.name == CONFIG_SUBDIRECTORY[-2]
                 and any((cur / m).exists() for m in CONFIG_BASENAMES)):
             return cur.parent.parent
-        if any((cur / m).exists() for m in ROOT_MARKERS):
+        markers = ROOT_MARKERS if cur != home or cur == start else HOME_MARKERS
+        if any((cur / m).exists() for m in markers):
             return cur
         if cur.parent == cur:
             return start  # nothing found — treat the start dir as the root

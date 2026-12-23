@@ -971,7 +971,15 @@ Per-project (each plugin carries its own sandbox.config.json):
 
     pcheck = sub.add_parser("plugin-check",
         help="Run WordPress.org's Plugin Check, gated by a committed baseline "
-             "(see docs/plugin-check.md, specs/013-plugin-check/)")
+             "(see docs/plugin-check.md, specs/013-plugin-check/)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+--archive needs exact versions in the project's sandbox.config.json:
+  "pluginCheck": {"archive": {
+    "source": "https://downloads.wordpress.org/plugin/plugin-check.2.0.0.zip",
+    "version": "2.0.0", "sha256": "<sha256 of that zip>",
+    "wordpressVersion": "6.8.2", "phpVersion": "8.3"}}
+""")
     pcheck.add_argument("--project-dir", dest="project_dir", default=None,
         help="project to check (default: current directory)")
     pcheck.add_argument("--update", action="store_true",
@@ -1029,11 +1037,13 @@ Per-project (each plugin carries its own sandbox.config.json):
             "Readiness (spec 063):\n"
             "  ./sb remote readiness [NAME] [--project-dir DIR] [--json]"
         ))
-    remote_p.add_argument("action", choices=["add", "list", "provision", "up", "down", "remove", "set-origin", "set-storage-floor", "rebind-host", "tailscale-ssh", "tailnet-access", "join", "service", "docker-pool", "domains", "plugins", "ssh", "edge", "pin", "network-range", "readiness", "coverage", "materialization"],
+    remote_p.add_argument("action", choices=["add", "list", "provision", "up", "down", "remove", "set-origin", "set-storage-floor", "set-panel", "rebind-host", "tailscale-ssh", "tailnet-access", "join", "service", "docker-pool", "domains", "plugins", "ssh", "edge", "pin", "network-range", "readiness", "coverage", "materialization"],
         help="add: register a VPS; list: show configured remotes + reachability; "
              "provision: install everything needed on a registered remote (idempotent); "
              "plugins: mirror the local pro-plugin store to the host so every remote "
              "instance offers those slugs on its wp-admin On-Demand page; "
+             "set-panel: record where the server's web panel answers (set-panel NAME URL), "
+             "so `host stack list` can give each stack's panel_url; "
              "rebind-host: keep recorded deployments valid after this remote's connection changed; "
              "tailscale-ssh: optional status/enable/disable of Tailscale SSH on the remote; "
              "tailnet-access: status/enable/disable letting every tailnet member use the "

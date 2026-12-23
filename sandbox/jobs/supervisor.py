@@ -529,6 +529,13 @@ def run_descriptor(path: str | Path) -> int:
             # The job has ended: remove its own container at any age (one the
             # child could not), and other ended jobs' leftovers.
             exec_reaper.sweep_quietly(repository, ended_job=job_id)
+        if command is not None and release_authority:
+            # Containers the command labelled as this job's own.
+            from sandbox.jobs import labelled_containers
+            swept = labelled_containers.remove_for_job(job_id)
+            if swept["removed"] or swept["failed"]:
+                with suppress(Exception):
+                    repository.append_event(job_id, "job_containers_removed", swept)
         try:
             from sandbox.application.workspace_service import finalize_terminal_workspace
             if release_authority:

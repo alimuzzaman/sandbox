@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import sandbox.commands.ci as ci  # noqa: E402
+from sandbox.ci import act  # noqa: E402
 from sandbox.jobs.models import ResolvedTarget  # noqa: E402
 from tests.subprocess_support import synthetic_environment  # noqa: E402
 
@@ -26,7 +27,7 @@ OUTPUT = "".join(f"{n:05d}\n"[-6:] for n in range(1666)) + "TAIL"
 
 def _run_cell(stdout=OUTPUT, side_effect=None, **kwargs):
     with patch("sandbox.commands.ci._core") as core, \
-            patch("sandbox.commands.ci.subprocess.run") as run, \
+            patch("sandbox.ci.act.run") as run, \
             patch("sandbox.commands.ci._act_binary", return_value="act"), \
             tempfile.TemporaryDirectory() as temp:
         core.return_value.project_lock.return_value = nullcontext()
@@ -68,6 +69,39 @@ class CellOutputLimitTests(unittest.TestCase):
         limited = _run_cell(side_effect=subprocess.TimeoutExpired(
             ["act"], 30, output=OUTPUT.encode(), stderr=None))
         self.assertEqual(limited["output"], OUTPUT[-6000:])
+
+
+class ActCleanupTests(unittest.TestCase):
+    """act removes its own containers, but only with --rm and when it is not killed."""
+
+    def test_act_removes_the_containers_of_a_failed_job(self):
+        with patch("sandbox.commands.ci._core") as core, \
+                patch("sandbox.commands.ci._act_binary", return_value="act"), \
+                patch("sandbox.ci.act.run",
+                      return_value=SimpleNamespace(returncode=1, stdout="", stderr="")) as run, \
+                tempfile.TemporaryDirectory() as temp:
+            core.return_value.project_lock.return_value = nullcontext()
+            root = Path(temp)
+            ci._run_cell_with_act({}, {"cell": {}, "job_id": "build"}, root, root / "w.yml",
+                                  root / "s.env", False, 30)
+        self.assertIn("--rm", run.call_args.args[0])
+
+    def test_a_timed_out_act_may_clean_up_before_it_ends(self):
+        with tempfile.TemporaryDirectory() as temp:
+            script = Path(temp) / "act.sh"
+            script.write_text("trap 'echo removed > cleaned; echo bye; exit 1' TERM\n"
+                              "echo started\nwhile :; do sleep 0.05; done\n")
+            with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                act.run(["sh", str(script)], cwd=temp, timeout=1, env=synthetic_environment())
+            self.assertTrue((Path(temp) / "cleaned").is_file())
+        self.assertEqual(raised.exception.output, "started\nbye\n")
+
+    def test_an_act_that_ignores_the_stop_is_killed(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(act, "STOP_SECONDS", 0.3):
+            script = Path(temp) / "act.sh"
+            script.write_text("trap '' TERM\nwhile :; do sleep 0.05; done\n")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                act.run(["sh", str(script)], cwd=temp, timeout=0.5, env=synthetic_environment())
 
 
 class OutputLimitFlagTests(unittest.TestCase):

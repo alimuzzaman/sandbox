@@ -278,7 +278,8 @@ def configure_start_parser(parser) -> None:
                              "with at least one commit (--project-dir <git-repo>)")
     parser.add_argument("--exact-project-dir", action="store_true",
                         help="record --project-dir itself as the job's project root instead of "
-                             "the project root above it; it must lie inside that project")
+                             "the project root above it; it must lie inside that project (local jobs "
+                             "only: leave it out with --remote)")
     parser.add_argument("--project-identity",
                         help="canonical project identity supplied by a detached controller")
     parser.add_argument("--kind", default="exec", help=argparse.SUPPRESS)
@@ -494,7 +495,8 @@ def configure_matrix_parser(parser) -> None:
     parser.add_argument("--project-dir", default=".")
     parser.add_argument("--exact-project-dir", action="store_true",
                         help="record --project-dir itself as the job's project root instead of "
-                             "the project root above it; it must lie inside that project")
+                             "the project root above it; it must lie inside that project (local jobs "
+                             "only: leave it out with --remote)")
     parser.add_argument("--project-identity",
                         help="canonical project identity supplied by a detached controller")
     target = parser.add_mutually_exclusive_group()
@@ -1474,7 +1476,9 @@ def cmd_job_matrix(_cfg, args) -> None:
                     workspace_mode=item.get("workspace_mode", "isolated"),
                     cwd_relative=item.get("cwd_relative", "."),
                     execution_profile=policy.execution_profile,
-                    output_profile=item.get("output_profile", args.output_profile),
+                    # Resolved like a plain matrix: an entry may leave it out.
+                    output_profile=_resolved_output_profile(
+                        target, item.get("output_profile", args.output_profile)),
                     deadline_source=policy.deadline_source, deadline_reminder=policy.deadline_reminder,
                     stall_seconds=policy.stall_seconds, cancel_grace_seconds=policy.cancel_grace_seconds,
                     cancel_on_stall=policy.cancel_on_stall, cleanup_policy=policy.cleanup_policy,

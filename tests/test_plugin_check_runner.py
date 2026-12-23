@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import json
+import contextlib
 import importlib.util
+import io
+import json
 import sys
 import tempfile
 import unittest
@@ -88,6 +90,16 @@ class TestArchiveProvenance(unittest.TestCase):
             )
         self.assertEqual(raised.exception.code, "archive_provenance_missing")
 
+    def test_a_server_release_without_git_uses_its_source_receipt(self):
+        pins = {"sha256": "a" * 64, "wordpressVersion": "6.8.2", "phpVersion": "8.3"}
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ArchiveRunnerError):
+                resolve_archive_provenance(_config(**pins), sandbox_root=directory)
+            (Path(directory) / ".source-revision.json").write_text(
+                json.dumps({"schema_version": 1, "source_revision": "c" * 40}))
+            _pin, provenance = resolve_archive_provenance(_config(**pins), sandbox_root=directory)
+        self.assertEqual(provenance["sandbox"], "c" * 40)
+
 
 class TestArchiveRunnerLaunch(unittest.TestCase):
     def test_safe_runtime_config_uses_distinct_port_lanes_per_review(self):
@@ -170,10 +182,9 @@ class TestArchiveRunnerLaunch(unittest.TestCase):
             self.assertEqual(result["error"], "archive_cleanup_unknown")
             self.assertTrue(result["cleanup"]["recovery_required"])
 
-    def test_child_checks_inactive_target_and_returns_complete_cleanup(self):
-        """A fake runtime proves the child ordering without starting Docker."""
+    @contextlib.contextmanager
+    def _child(self):
         from sandbox.plugin_check import ArchiveReviewJournal, PluginCheckPin, build_archive_review_target, preflight_archive
-        from sandbox.plugin_check.runner import run_archive_child
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -206,7 +217,13 @@ class TestArchiveRunnerLaunch(unittest.TestCase):
                 run_id="run-child",
                 target=target.contract_dict(),
             )
+            yield root, target, journal
 
+    def test_child_checks_inactive_target_and_returns_complete_cleanup(self):
+        """A fake runtime proves the child ordering without starting Docker."""
+        from sandbox.plugin_check.runner import run_archive_child
+
+        with self._child() as (root, target, journal):
             import sandbox.core as core
             import sandbox_core as legacy_core
             import sandbox.commands.plugin_check as command
@@ -228,6 +245,35 @@ class TestArchiveRunnerLaunch(unittest.TestCase):
             self.assertFalse((target.extraction_root).exists())
             self.assertTrue((target.artifact_dir / "plugin-check-report.html").is_file())
             self.assertIs(legacy_core.load_project_config, original_loader)
+
+    def test_a_failed_child_names_the_phase_and_its_error_without_paths_or_secrets(self):
+        from sandbox.plugin_check.runner import run_archive_child
+        import sandbox.core as core
+        import sandbox_core as legacy_core
+
+        def dies(*_args, **_kwargs):
+            print("progress line")
+            core.die("PHP extension planes are not verified in /private/tmp/run-1 password=hunter2")
+
+        def fails(*_args, **_kwargs):
+            raise RuntimeError("port 18001 is taken by /private/tmp/other")
+
+        for boot, expected in ((dies, "PHP extension planes are not verified in [path]"),
+                               (fails, "port 18001 is taken by [path]")):
+            printed = io.StringIO()
+            with self.subTest(expected), self._child() as (root, target, journal), \
+                    patch.object(core, "ensure_instance", side_effect=boot), \
+                    patch.object(core, "compose_file", return_value=root / "missing-compose.yml"), \
+                    patch.object(legacy_core, "registry_remove"), \
+                    contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+                result = run_archive_child(
+                    target.descriptor_path, journal.path, printed=printed.getvalue)
+                retained = json.loads((target.artifact_dir / "result.json").read_text())
+            self.assertEqual(result["error"], "archive_isolation_failed")
+            self.assertIn(f"archive phase boot failed: {expected}", result["message"])
+            self.assertEqual(retained["message"], result["message"])
+            self.assertNotIn("hunter2", result["message"])
+            self.assertNotIn("progress line", result["message"])
 
 
 if __name__ == "__main__":

@@ -214,6 +214,12 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "sb remote set-storage-floor my-remote --gb 30",
             args="NAME",
         ),
+        ("set-panel",): Leaf(
+            "Record where the server's web panel answers, so `host stack list` can give panel_url.",
+            ("--json",),
+            "sb remote set-panel my-remote http://my-server.my-tailnet.ts.net:8780",
+            args="NAME URL",
+        ),
         ("edge",): Leaf(
             "Inspect or remove Sandbox nginx routes on a remote.",
             ("--remove-route", "--confirm", "--json"),
@@ -359,7 +365,9 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
     # job-start takes no action word, so its one leaf has an empty path.
     "job-start": {
         (): Leaf(
-            "Start a detached durable job; a --remote job uploads --project-dir, a git checkout.",
+            "Start a detached durable job; a --remote job uploads --project-dir, a git checkout. "
+            "A container COMMAND starts with docker run --label "
+            "sandbox.job.cleanup=$SANDBOX_DURABLE_JOB_ID is removed when the job ends.",
             ("--remote", "--local", "--project-dir", "--workspace", "--cwd-relative", "--timeout",
              "--stall-seconds", "--profile", "--output-profile", "--request-id", "--wait",
              "--wait-timeout", "--json"),

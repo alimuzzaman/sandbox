@@ -5385,6 +5385,9 @@ class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
         self.assertEqual(error.code, "unproven_staged_revision")
         self.assertIn("unproven_staged_revision", str(error))
         self.assertIsInstance(error, RuntimeError)
+        self.assertNotIn("check of the running stack", str(error))
+        named = hosting_cmd.HostRuntimeApplyRefused({**reason, "evidence_error": "docker ps timed out"})
+        self.assertIn("the check of the running stack failed: docker ps timed out", str(named))
 
     def test_host_recovery_eligibility_surfaces_revision_mismatch(self):
         from sandbox.resources.host_memory.remote import RemoteProtocolError

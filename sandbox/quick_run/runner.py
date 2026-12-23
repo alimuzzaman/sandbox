@@ -509,6 +509,7 @@ class Run:
         self.containers, self.stopping, self.serial, self.slot = {}, False, 0, None
         self.used = []  # Locks on the packages this run uses, held to its end.
         self.got = set()  # The --get paths where a step made something.
+        self.workers = []
 
     def save(self, target=None, **fields):
         with self.guard:
@@ -547,23 +548,26 @@ class Run:
     def take_slot(self):
         deadline, told = time.time() + QUEUE_SECONDS, False
         turn = None
-        while True:
-            # One waiting run looks for a slot, the others for its place, so ~/bin/testq gets its share.
-            turn = turn or lock(os.path.join(ROOT, "locks", "queue"), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            for number in SLOTS if turn else ():
-                handle = lock(os.path.join(QUEUE, "slot%d.lock" % number), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if handle is not None:
-                    os.close(turn)
-                    self.slot = (number, handle)
-                    self.queue_log("slot%d pid=%d sb-run %s %s" % (number, os.getpid(), self.id,
-                                                                   self.state["project"]))
-                    return
-            if not told:
-                self.save(waiting_for=self.holders())
-                told = True
-            if time.time() > deadline:
-                raise Refused("no free slot in %d minutes" % (QUEUE_SECONDS // 60))
-            time.sleep(QUEUE_STEP + random.random() if turn else .5)
+        try:
+            while True:
+                # One waiting run looks for a slot, the others for its place, so ~/bin/testq gets its share.
+                turn = turn or lock(os.path.join(ROOT, "locks", "queue"), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for number in SLOTS if turn else ():
+                    handle = lock(os.path.join(QUEUE, "slot%d.lock" % number), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if handle is not None:
+                        self.slot = (number, handle)
+                        self.queue_log("slot%d pid=%d sb-run %s %s" % (number, os.getpid(), self.id,
+                                                                       self.state["project"]))
+                        return
+                if not told:
+                    self.save(waiting_for=self.holders())
+                    told = True
+                if time.time() > deadline:
+                    raise Refused("no free slot in %d minutes" % (QUEUE_SECONDS // 60))
+                time.sleep(QUEUE_STEP + random.random() if turn else .5)
+        finally:
+            if turn is not None:
+                os.close(turn)
 
     def free_slot(self, code):
         if self.slot is not None:
@@ -688,6 +692,7 @@ class Run:
                 except Exception as error:  # noqa: BLE001 - raised again below, in the main thread
                     failed.append(error)
         threads = [threading.Thread(target=work, daemon=True) for _ in range(min(parallel, len(waiting)))]
+        self.workers += threads
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -799,6 +804,8 @@ class Run:
                     os.rename(source, target)
                 folders.remove(MADE[kind])
         write_json(os.path.join(new, "about.json"), {"folder": folder, "kind": kind})
+        if self.stopping:  # The end of the run may have removed a part of it.
+            return False
         os.rename(new, layer)
         return True
 
@@ -832,7 +839,7 @@ class Run:
         place = own_path(upper, inside)
         if place is None or not os.path.lexists(place):
             return []
-        found, total, skipped = [], 0, 0
+        found, total, skipped, clash = [], 0, 0, 0
         for parent, folders, names in os.walk(place) if os.path.isdir(place) else [
                 (os.path.dirname(place), [], [os.path.basename(place)])]:
             for name in names:
@@ -852,7 +859,11 @@ class Run:
             os.makedirs(os.path.dirname(copy), exist_ok=True)
             if not os.path.lexists(copy):
                 os.link(source, copy)
-        return ["--get %s: %d links left out" % (path, skipped)] if skipped else []
+            elif not os.path.samefile(source, copy):
+                clash += 1
+        return (["--get %s: %d links left out" % (path, skipped)] if skipped else []) + (
+            ["--get %s: %d files left out, another --get has files with the same names" % (path, clash)]
+            if clash else [])
 
     def work(self):
         result, code, message = "finished", 125, None
@@ -883,12 +894,14 @@ class Run:
 
     def finish(self, result, code, message):
         """The slot is free only after the containers are gone and their files are removed."""
-        if not containers_gone(self.id, tries=5):
+        if self.serial and not containers_gone(self.id, tries=5):  # Without a layer no container was started.
             try:
                 self.save(status="ending")
             except OSError:
                 pass
             containers_gone(self.id)
+        for worker in self.workers:  # After a stop they may still copy logs and files.
+            worker.join(120)
         end = dict(status="done", result=result, exit_code=code, ended=time.time(), waiting_for=None,
                    notes=self.state["notes"] + ([message] if message else []))
         try:
@@ -898,7 +911,8 @@ class Run:
             saved = False
         try:
             remove_work(self.dir, self.id, [step["image"] for step in self.request["steps"]])
-            containers_gone(self.id)
+            if self.serial:
+                containers_gone(self.id)
         finally:
             self.free_slot(code)
         if not saved:  # The disk was full, and has room now.
@@ -992,7 +1006,17 @@ def remove_work(run, run_id, images):
 
 def clean_up(own_id):
     """Remove folders of this tool that nobody used for three days, and what a killed run left."""
-    now = time.time()
+    turn = lock(os.path.join(ROOT, "locks", "clean-up"), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if turn is None:  # Another run is doing it.
+        return
+    try:
+        _clean_up(own_id)
+    finally:
+        os.close(turn)
+
+
+def _clean_up(own_id):
+    now, busy = time.time(), False
     parent = os.path.join(ROOT, "runs")
     for name in os.listdir(parent):
         run = os.path.join(parent, name)
@@ -1005,14 +1029,18 @@ def clean_up(own_id):
             continue
         # A process that was killed leaves its containers running; without its record nobody would find them.
         if not containers_gone(name, tries=5):
+            busy = True
             continue
         if left and (age > 600 or os.path.isfile(os.path.join(run, "state.json"))):
             request = read_json(os.path.join(run, "request.json"), {})
             remove_work(run, name, [step["image"] for step in request.get("steps", ())] or [NODE_IMAGE])
             if not containers_gone(name, tries=5):
+                busy = True
                 continue
         if age > KEEP_SECONDS:
             wipe(run)
+    if busy:  # A container that is still there may use the packages.
+        return
     parent = os.path.join(ROOT, "trees")
     for name in os.listdir(parent):
         tree = os.path.join(parent, name)

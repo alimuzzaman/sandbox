@@ -17,7 +17,7 @@ from typing import BinaryIO, Callable, Iterator
 import sandbox.core._remote as remote_core
 from sandbox.services.redaction import StreamingRedactor, redact_text
 
-from .source import Tree, reachable
+from .source import Tree, open_inside
 
 RUNNER = Path(__file__).with_name("runner.py")
 # Reads the runner and starts it; everything else travels as data on stdin.
@@ -178,10 +178,10 @@ def upload(channel: Channel, trees: list[Tree], wanted: list[list[str]]) -> tupl
             stream.write(json.dumps(fields).encode() + b"\n")
         for number, (tree, paths) in enumerate(zip(trees, wanted)):
             for path in paths:
+                if tree.files.get(path, ("",))[0] != "file":
+                    raise RunError("the remote asked for a file that is not in the list")
                 try:
-                    if not reachable(tree.root, path):
-                        raise FileNotFoundError(path)
-                    handle = os.open(tree.root / path, os.O_RDONLY | os.O_NOFOLLOW)
+                    handle = open_inside(tree.root, path)
                 except OSError:
                     head(tree=number, path=path, gone=True)
                     continue

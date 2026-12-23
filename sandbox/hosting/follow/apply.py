@@ -336,7 +336,7 @@ class Attempt:
         stack = self.stack_lookup(record["remote"], record["name"])
         gone, busy, _held = follow_tick.target_state(
             stack, seen=bool(record["state"].get("stack_seen")), home=self.home(),
-            busy=self.busy, lifetime=self.lifetime, renews=bool(record.get("ttl")))
+            busy=self.busy, lifetime=self.lifetime, renewer=record["owner"] if record.get("ttl") else None)
         if gone is not None:
             raise _Stop("removed", gone)
         if busy is not None:

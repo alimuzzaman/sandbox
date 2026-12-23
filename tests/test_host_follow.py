@@ -518,7 +518,7 @@ class TickTests(FollowCase):
                    "unused_change": lambda _repo, _old, _new: False,
                    "stack_lookup": lambda _remote, _name: self.stack,
                    "busy": lambda _record, home: self.busy_reason,
-                   "lifetime": lambda _record, home: self.lifetime_value, "home": lambda: str(self.home)}
+                   "lifetime": lambda _record, home, renewer=None: self.lifetime_value, "home": lambda: str(self.home)}
         options.update(overrides)
         return follow_tick.Tick(self.store, **options).run()["follows"][0]
 
@@ -786,12 +786,14 @@ class TickTests(FollowCase):
 
     def test_a_follow_with_its_own_time_limit_renews_an_expired_stack_with_the_next_commit(self):
         self.stack = {"project": "p", "environment": "e"}
-        self.lifetime_value = "expired"
         with self.store.lock("dev"):
             record = self.store.read("dev")
             record["ttl"] = "30d"
             self.store.write(record)
-        self.assertEqual(self.tick()["reason"], "submitted")
+        self.lifetime_value = "expired"  # It belongs to somebody else.
+        self.assertEqual(self.tick()["reason"], "stack_expired")
+        self.assertEqual(self.tick(lifetime=lambda _record, home, renewer=None: (
+            "active" if renewer == record["owner"] else "expired"))["reason"], "submitted")
         namespace = follow_apply.stack_namespace(record, Path("t.yml"), "a" * 16, plan=False)
         self.assertEqual(namespace.ttl, "30d")
 
@@ -812,6 +814,11 @@ class TickTests(FollowCase):
             with patch.object(hoststore.Store, "peek", return_value={"records": [row]}):
                 seen.append(follow_tick.lifetime_state({"project": "p", "environment": "e"}, home=str(self.home)))
         self.assertEqual(seen, ["expired", "active", "reaping"])
+        rows[0]["owner"] = {"label": "Miu"}
+        with patch.object(hoststore.Store, "peek", return_value={"records": [rows[0]]}):
+            self.assertEqual([follow_tick.lifetime_state({"project": "p", "environment": "e"}, home=str(self.home),
+                                                         renewer=who) for who in ("miu", "alim", None)],
+                             ["active", "expired", "expired"])
 
     def test_lifetime_state_reads_this_hosts_lifetime_record(self):
         from sandbox.hosting.lifetime import hoststore
@@ -837,7 +844,7 @@ class TickTests(FollowCase):
             return None
         options = {"submit": self.submit, "capability": lambda: CAPABILITY, "job_view": lambda _j: None,
                    "fetch": self.fetch, "checkout": lambda *a, **k: None, "stack_lookup": lookup,
-                   "busy": lambda _r, home: (None, None), "lifetime": lambda _r, home: None,
+                   "busy": lambda _r, home: (None, None), "lifetime": lambda _r, home, renewer=None: None,
                    "home": lambda: str(self.home)}
         result = follow_tick.Tick(self.store, **options).run()
         rows = {row["name"]: row for row in result["follows"]}
@@ -903,7 +910,7 @@ class AttemptTests(FollowCase):
                           head=lambda directory: self.heads[Path(directory).name],
                           environment=lambda _context: {"PATH": "/usr/bin"}, sleep=lambda _s: None,
                           stack_lookup=lambda _remote, _name: self.stack, busy=self.busy,
-                          lifetime=lambda _record, home: self.lifetime_value, home=lambda: str(self.home),
+                          lifetime=lambda _record, home, renewer=None: self.lifetime_value, home=lambda: str(self.home),
                           predecessor=lambda _record, _stack: self.predecessor_value, retire=self.retire)
         return attempt.run("xspeed-dev", "dev", self.attempt_id)
 
@@ -995,7 +1002,7 @@ class AttemptTests(FollowCase):
         row = follow_tick.Tick(self.store, submit=lambda argv: "job-2", capability=lambda: CAPABILITY,
                                job_view=lambda _job: None, fetch=lambda *a, **k: HEAD_A,
                                checkout=lambda *a, **k: None, stack_lookup=lambda *_a: self.stack,
-                               busy=lambda _r, home: (None, None), lifetime=lambda _r, home: None,
+                               busy=lambda _r, home: (None, None), lifetime=lambda _r, home, renewer=None: None,
                                home=lambda: str(self.home)).run()["follows"][0]
         self.assertEqual((row["action"], row["reason"]), ("start", "submitted"))
 
@@ -1125,7 +1132,7 @@ class InterruptedPredecessorTests(AttemptTests):
         row = follow_tick.Tick(self.store, submit=lambda argv: "job-2", capability=lambda: CAPABILITY,
                                job_view=lambda _job: None, fetch=lambda *a, **k: HEAD_A,
                                checkout=lambda *a, **k: None, stack_lookup=lambda *_a: self.stack,
-                               busy=lambda _r, home: (None, None), lifetime=lambda _r, home: None,
+                               busy=lambda _r, home: (None, None), lifetime=lambda _r, home, renewer=None: None,
                                home=lambda: str(self.home)).run()["follows"][0]
         self.assertEqual(row["action"], "skip")
         self.assertIn(command, row["reason"])

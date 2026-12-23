@@ -73,11 +73,12 @@ def sandbox_home() -> str:
     return str(Path(_paths.RUNTIME_DIR).parent)
 
 
-def lifetime_state(record: dict | None, *, home: str) -> str | None:
+def lifetime_state(record: dict | None, *, home: str, renewer: str | None = None) -> str | None:
     """The stack's lifetime record state on this host (``active``, ``expired``,
     ``reaping``, ``reaped``), or None when there is no readable record.
 
     ``expired`` is an active record past its time: ``stack up`` refuses it.
+    One that belongs to ``renewer`` is ``active``: its next apply sets a new time.
 
     Server cleanup marks a reaped stack here and leaves its stack registry
     record until ``stack down``. Read-only: ``Store.peek`` takes no lock.
@@ -97,31 +98,33 @@ def lifetime_state(record: dict | None, *, home: str) -> str | None:
         if isinstance(view, dict) and view.get("compose_project") == compose_project:
             state = view.get("state")
             if state == "active" and (view.get("reap") or {}).get("reason") == "expired":
-                return "expired"
+                owner = (view.get("owner") or {}).get("label") or ""
+                return "active" if renewer and owner.lower() == renewer.lower() else "expired"
             return state if isinstance(state, str) else None
     return None
 
 
 def target_state(stack: dict | None, *, seen: bool, home: str, busy: Callable = None,
                  lifetime: Callable = None,
-                 renews: bool = False) -> tuple[str | None, str | None, int | None]:
+                 renewer: str | None = None) -> tuple[str | None, str | None, int | None]:
     """(gone, busy, seconds held) for the follow's stack.
 
     ``gone`` is ``stack_removed`` once a stack the follow applied has no stack
     record (``stack down``), or ``stack_reaped`` when server cleanup reaped it.
     A stack being torn down (``reaping``) or past its time (``expired``) is busy, not gone.
-    ``renews``: the follow has its own ``--ttl``, so its next apply renews an expired one.
+    ``renewer``: the owner of a follow with its own ``--ttl``, whose next apply renews an
+    expired stack of the same owner.
     """
     busy = busy or target_busy
     lifetime = lifetime or lifetime_state
     if stack is None and seen:
         return "stack_removed", None, None
-    state = lifetime(stack, home=home)
+    state = lifetime(stack, home=home, renewer=renewer)
     if state == "reaped":
         return "stack_reaped", None, None
     if state == "reaping":
         return None, "stack_reaping", None
-    if state == "expired" and not renews:
+    if state == "expired":
         # Said before the prepare step: it builds for minutes, then ``stack up`` refuses.
         return None, "stack_expired", None
     reason, held = busy(stack, home=home)
@@ -457,7 +460,7 @@ class Tick:
         stack = self.stack_lookup(record["remote"], name)
         gone, busy, held = target_state(stack, seen=bool(record["state"].get("stack_seen")),
                                         home=self.home(), busy=self.busy, lifetime=self.lifetime,
-                                        renews=bool(record.get("ttl")))
+                                        renewer=record["owner"] if record.get("ttl") else None)
         pending = None
         with self.store.lock(name):
             record = self.store.read(name)

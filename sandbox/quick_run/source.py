@@ -88,6 +88,20 @@ def reachable(root: Path, path: str, known: dict[str, bool] | None = None) -> bo
     return known[parent]
 
 
+def open_inside(root: Path, path: str) -> int:
+    """Open the file ``path`` for reading, without following a link anywhere below ``root``."""
+    *folders, name = path.split("/")
+    place = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for folder in folders:
+            inner = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=place)
+            os.close(place)
+            place = inner
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=place)
+    finally:
+        os.close(place)
+
+
 def _add_repository(tree: Tree, prefix: str) -> None:
     root = tree.root / prefix
     tracked = _git(root, "ls-files", "-z", "--cached")

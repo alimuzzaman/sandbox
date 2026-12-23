@@ -188,6 +188,21 @@ class Files(unittest.TestCase):
             client.upload(channel, [tree], [["dir/a.txt"]])
             self.assertIn(b'"gone": true', gzip.decompress(b"".join(sent)))
 
+    def test_the_remote_gets_only_files_from_the_list(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve() / "shop"
+            root.mkdir()
+            (root / "a.txt").write_text("a")
+            (root / ".env").write_text("key")
+            (root / "link").symlink_to("a.txt")
+            (root.parent / "key").write_text("key")
+            tree = source.collect(root)
+            for path in ("../key", ".env", "link", str(root.parent / "key")):
+                sent = []
+                channel = mock.Mock(write=lambda data: sent.append(data) or len(data))
+                with self.subTest(path=path), self.assertRaisesRegex(client.RunError, "not in the list"):
+                    client.upload(channel, [tree], [[path]])
+
 
 class Result(unittest.TestCase):
     def test_the_failed_step_gets_the_room_and_the_whole_stays_short(self):
@@ -318,6 +333,7 @@ class Server(unittest.TestCase):
             Path(folder, "layers/1").mkdir(parents=True)
             run, said = object.__new__(runner.Run), []
             run.id, run.dir, run.state = "1223-000000-abcdef", folder, {"notes": []}
+            run.serial, run.workers = 1, []
             run.request = {"steps": [{"image": "php:8.3-cli"}]}
             run.guard = threading.Lock()
             run.free_slot = lambda code: said.append(("free", code))
@@ -339,7 +355,7 @@ class Server(unittest.TestCase):
         run.save = run.holders = lambda **_fields: []
 
         def lock(path, _flags):
-            return None if "slot" in path else 9
+            return None if "slot" in path else os.open(os.devnull, os.O_RDONLY)
 
         def sleep(seconds):
             naps.append(seconds)
@@ -348,6 +364,60 @@ class Server(unittest.TestCase):
         with mock.patch.object(runner, "lock", lock), mock.patch.object(runner.time, "sleep", sleep):
             self.assertRaises(runner.Stopped, run.take_slot)
         self.assertTrue(all(10 <= nap <= 11 for nap in naps) and len(set(naps)) > 1, naps)
+
+    def test_a_run_that_stops_waiting_gives_its_place_to_the_next(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "locks").mkdir()
+            take, handles = runner.lock, []
+
+            def lock(path, flags):
+                if "slot" in path:
+                    return None
+                handles.append(take(path, flags))
+                return handles[-1]
+            run = object.__new__(runner.Run)
+            run.save = run.holders = lambda **_fields: []
+            with mock.patch.object(runner, "ROOT", folder), mock.patch.object(runner, "lock", lock), \
+                    mock.patch.object(runner.time, "sleep", side_effect=runner.Stopped):
+                self.assertRaises(runner.Stopped, run.take_slot)
+            self.assertRaises(OSError, os.fstat, handles[0])
+
+    def test_a_run_ends_after_its_workers_and_asks_docker_only_about_a_container(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run, order = object.__new__(runner.Run), []
+            run.id, run.dir, run.serial, run.state = "1223-000000-abcdef", folder, 0, {"notes": []}
+            run.request = {"steps": []}
+            run.workers = [threading.Thread(target=lambda: (time.sleep(.2), order.append("worker")))]
+            run.workers[0].start()
+            run.free_slot = lambda _code: order.append("free")
+            run.save = lambda **fields: order.append(fields["status"])
+            with mock.patch.object(runner, "docker", side_effect=AssertionError("no container was started")):
+                run.finish("stopped", 143, None)
+        self.assertEqual(order, ["worker", "done", "free"])
+
+    def test_two_files_with_one_name_are_told(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = object.__new__(runner.Run)
+            run.dir, run.got = folder, set()
+            run.request = {"trees": [{"name": "shop"}], "steps": [{}]}
+            for path in ("shop/core/out", "core/out"):
+                Path(folder, "upper", path).parent.mkdir(parents=True)
+                Path(folder, "upper", path).write_text(path)
+            upper = os.path.join(folder, "upper")
+            self.assertEqual(run.collect(upper, "core/out", "run"), [])
+            self.assertEqual(run.collect(upper, "core/out", "run"), [])
+            self.assertIn("1 files left out", run.collect(upper, "../core/out", "run")[0])
+
+    def test_one_run_at_a_time_cleans_up(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "locks").mkdir()
+            with mock.patch.object(runner, "ROOT", folder), mock.patch.object(runner, "_clean_up") as work:
+                held = runner.lock(os.path.join(folder, "locks/clean-up"), runner.fcntl.LOCK_EX)
+                runner.clean_up("x")
+                work.assert_not_called()
+                os.close(held)
+                runner.clean_up("x")
+                work.assert_called_once_with("x")
 
 
 @unittest.skipIf(os.getuid() == 0, "sb run refuses a root login on the remote")
@@ -415,7 +485,7 @@ class EndToEnd(unittest.TestCase):
         (self.project / "new;touch evil $(id)").write_text("new\n")
         (self.project / ".env").write_text("x")
         code, answer, said = self.json("--php", "8.3", "--",
-                                       "ls -A; echo changed > a.txt; cat a.txt; mkdir x; echo y > x/y")
+                                       "LC_ALL=C ls -A; echo changed > a.txt; cat a.txt; mkdir x; echo y > x/y")
         self.assertEqual((code, answer["ok"]), (0, True), answer)
         self.assertEqual(self.log(answer).splitlines(),
                          [".gitignore", "a.txt", "new;touch evil $(id)", "old.txt", "changed"])

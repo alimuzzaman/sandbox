@@ -4541,7 +4541,22 @@ def remote_network_capacity_admission(
     remote_name: str | None = None,
     timeout: int = 60,
 ) -> dict:
-    """Probe configured Docker pools and evaluate explicit usable capacity."""
+    """Probe configured Docker pools and evaluate explicit usable capacity.
+
+    A probe that gave no answer is read-only and runs once more: a busy Docker
+    or a dropped SSH connection usually answers the second time.
+    """
+    from sandbox.resources.network_capacity import worth_a_second_probe
+
+    probe = functools.partial(
+        _network_capacity_decision, remote, required_subnets=required_subnets,
+        remote_name=remote_name, timeout=timeout)
+    decision = probe()
+    return probe() if worth_a_second_probe(decision) else decision
+
+
+def _network_capacity_decision(remote: dict, *, required_subnets: int,
+                               remote_name: str | None, timeout: int) -> dict:
     from sandbox.resources.network_capacity import (
         evaluate_network_capacity, mark_unchecked, range_store_unavailable)
 

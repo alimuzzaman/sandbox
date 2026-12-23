@@ -46,7 +46,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
-- A remote Docker capacity check that gave no answer is reported as a check that failed and can be retried. It was reported as missing capacity that a retry could not fix.
+- A remote Docker capacity check that gave no answer is reported as a check that failed and can be retried. It was reported as missing capacity that a retry could not fix. Sandbox now runs such a check once more itself before it refuses.
 - `sb job-status --follow-children` judges a follow's apply job by its own outcome. It reported every such job as `child_lineage_invalid`, because a follow applies a commit it prepared itself.
 - `delete_cmd` in `sb host stack list` includes `--owner` for the caller's own stacks, so the printed command works on a joined remote.
 - `sb host stack down` works on a joined remote without `--owner`. The controller sends your git name, and refuses before it submits a job when the stack belongs to someone else. The server now compares the owner before the teardown; it used to skip that check for stacks in its own registry and refuse only afterwards.

@@ -26,8 +26,9 @@ Bounds:
   commit is staged into an owner-private snapshot (``here_source``), as a
   controller stages it on the server.
 
-``host follow status`` passes the same checks and then reads the follow store
-itself: it changes nothing, and scripts poll it.
+``host follow status`` and ``host stack list`` pass the same checks and then read
+the owner's follow store, or lifetime store and stack registry, themselves: they
+change nothing, scripts poll them, and a queued job made a file read take minutes.
 
 Unlike the controller form, which prints the acceptance receipt, ``--here``
 waits for the job (and for the apply job ``stack up``/``apply`` submit) and
@@ -487,10 +488,18 @@ def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
             # For the controller, which shows nothing until it has checked these.
             payload.update(target_identity=owner.target_identity, ownership_marker=owner.ownership_marker)
         return payload
-    capability = capability or _capability(owner)
     request_id = getattr(args, "request_id", None) or "host-here-" + secrets.token_hex(12)
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", request_id) is None:
         raise HereRefusal("host_here_argv_invalid", "--request-id is invalid")
+    if args.action == "stack" and args.image_action == "list":
+        if any(True for _ in _path_options(original)):
+            raise HereRefusal("host_here_argv_invalid",
+                              "--project-dir and --template apply only to stack up and apply with --here")
+        from sandbox.commands.host_stack import list_here
+        payload = list_here(args, owner, record["remote_name"], _no_source_root(owner))
+        if payload is not None:
+            return payload
+    capability = capability or _capability(owner)
     if not _needs_source(args):
         if any(True for _ in _path_options(original)):
             raise HereRefusal("host_here_argv_invalid",

@@ -200,6 +200,33 @@ class HereSubmissionTests(unittest.TestCase):
         self.assertEqual(self.submitted, [])
         self.assertFalse((self.home / "sandbox/runtime/hosting/here").exists())
 
+    def test_stack_list_reads_the_owners_store_and_submits_no_job(self):
+        """A file read that waited in the job queue took minutes on a busy host."""
+        from sandbox.commands import host_stack
+        argv = ["host", "stack", "list", "--here", "--json"]
+        folder = (self.home / "sandbox/runtime/hosting/here").resolve()
+        with mock.patch("sandbox.core._paths.RUNTIME_DIR", self.home / "sandbox" / "runtime"), \
+                mock.patch.object(host_stack.remote, "get_remote", return_value=None), \
+                mock.patch.object(host_stack.naming, "owner_label", return_value="miu") as label:
+            result = self.run_here(_args(argv))
+            self.assertEqual((result["ok"], result["remote"], result["stacks"]), (True, "xspeed-dev", []))
+            self.assertNotIn("job_id", result)
+            # The folder the job ran in, not the caller's, names the caller's label.
+            self.assertEqual(label.call_args.args[0], folder)
+            refused = self.run_here(_args(argv, query="x" * 500))
+            self.assertEqual((refused["ok"], refused["code"]), (False, host_stack.QUERY_INVALID))
+            for code, values in (("host_here_remote_mismatch", {"remote": "other"}),
+                                 ("host_here_argv_invalid", {"_server_cli_argv": [*argv, "--template", "x"]})):
+                with self.subTest(code), self.assertRaises(here.HereRefusal) as caught:
+                    self.run_here(_args(argv, **values))
+                self.assertEqual(caught.exception.code, code)
+        self.assertEqual(self.submitted, [])
+
+    def test_stack_list_from_another_sandbox_home_still_asks_the_job(self):
+        with mock.patch("sandbox.core._paths.RUNTIME_DIR", self.home / "elsewhere"):
+            result = self.run_here(_args(["host", "stack", "list", "--here", "--json"]))
+        self.assertEqual((result["job_id"], len(self.submitted)), ("f" * 32, 1))
+
     def test_a_follow_status_that_is_refused_exits_1(self):
         refusal = {"ok": False, "code": "follow_not_found", "error": "no follow named x on this remote"}
         with mock.patch.object(here, "run", return_value=refusal), \

@@ -19,11 +19,13 @@ from contextlib import redirect_stdout, redirect_stderr
 
 
 from sandbox.core import *  # noqa: F401,F403
-from sandbox.core._config import ConfigParseError, ConfigWriteError
+from sandbox.core._config import ConfigParseError, ConfigWriteError, _is_cli_process
 
 from sandbox.registry import COMMANDS, COMMAND_SPECS, compose_missing_parsers
 from sandbox.application.context import preflight_instance_capability
-from sandbox.commands.manifest import load_builtin_commands
+from sandbox.commands.manifest import (
+    BUILTIN_COMMAND_MODULES, JOB_READ_COMMANDS, load_builtin_commands, sufficient_modules,
+)
 from sandbox.transports.remote_jobs import (
     RemoteJobAdmissionError,
     RemoteJobTransportError,
@@ -31,7 +33,28 @@ from sandbox.transports.remote_jobs import (
 
 
 
-load_builtin_commands()
+# ``python -X sandbox_all_commands sb ...``: set by _start_again_with_all_commands,
+# and unlike an environment variable not inherited by any child process.
+_ALL_COMMANDS_OPTION = "sandbox_all_commands"
+# Only the real ``sb`` process may load less: an embedding process keeps COMMANDS.
+_PARTLY_LOADED = (_is_cli_process() and _ALL_COMMANDS_OPTION not in sys._xoptions
+                  and sufficient_modules(sys.argv[1:]) != BUILTIN_COMMAND_MODULES)
+load_builtin_commands(sufficient_modules(sys.argv[1:]) if _PARTLY_LOADED else None)
+
+
+def _start_again_with_all_commands() -> None:
+    """Replace this process, before it had any effect, by one that loaded every command."""
+    os.execv(sys.executable, [sys.executable, "-X", _ALL_COMMANDS_OPTION, str(ENTRY), *sys.argv[1:]])
+
+
+def _parse_partly_loaded(parser, argv):
+    """Parse for a CLI that did not load every command; any help or error starts again."""
+    try:
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv)
+    except SystemExit:
+        _start_again_with_all_commands()
+        raise
 
 
 # Capability gates for historical handlers whose parsers remain in the
@@ -193,9 +216,7 @@ def _dispatch_remote_transport_error(exc: RemoteJobTransportError, args) -> None
 
 
 # Read-only job commands: a timeout there changed nothing, so it is safe to retry.
-_READ_ONLY_JOB_COMMANDS = frozenset({
-    "job-status", "job-list", "job-output", "job-artifacts", "job-artifact-get", "job-metrics",
-})
+_READ_ONLY_JOB_COMMANDS = JOB_READ_COMMANDS
 
 
 def _transient_remote_error(exc: BaseException, args) -> RemoteJobTransportError | None:
@@ -1744,6 +1765,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     from sandbox.remote_runtime.verdict import strict_requested
     forwarded_argv = _forwarded_cli_argv(normalized_argv, strict=strict_requested())
     from sandbox import cli_help
+    if _PARTLY_LOADED:
+        _parse_partly_loaded(p, raw_argv)
     concise_help = cli_help.leaf_help(p, raw_argv)
     if concise_help is not None:
         sys.stdout.write(concise_help)
@@ -2300,12 +2323,15 @@ Per-project (each plugin carries its own sandbox.config.json):
     # those writes can block on an unavailable network even when the registry
     # query itself is local and read-only.
     bounded_instance_inventory = args.cmd == "instances"
+    # The guide and the job reads use no Compose file either: rendering them all
+    # was most of the time of a `job-status` on a server.
+    file_free_read = args.cmd == "guide" or args.cmd in _READ_ONLY_JOB_COMMANDS
     # Project-routed ensure owns its ready-path attestation.  Pre-writing
     # Compose or the legacy environment here would mutate persistent state
     # before it can refuse a stale live mount set.
     ensure_attestation_gate = args.cmd == "ensure" and args.cmd in PROJECT_ROUTED
     if (not predispatch_skip and not bounded_resource_status and
-            not bounded_instance_inventory and
+            not bounded_instance_inventory and not file_free_read and
             args.cmd != "secrets" and not ensure_attestation_gate):
         if not auto_migration_finalized:
             write_compose_files(cfg)

@@ -66,13 +66,9 @@ for sb_candidate in python3.14 python3.13 python3.12 python3 "$sb_self_dir/.cli-
         command -v "$sb_candidate" >/dev/null 2>&1 || continue
     fi
     # Execute every candidate, including the repo-local venv, and keep the
-    # Python >= 3.12 contract at the bootstrap boundary.
-    sb_major=$("$sb_candidate" -c 'import sys;print(sys.version_info[0])' 2>/dev/null) || continue
-    sb_minor=$("$sb_candidate" -c 'import sys;print(sys.version_info[1])' 2>/dev/null) || continue
-    if [ "${sb_major:-0}" -lt 3 ] 2>/dev/null \
-        || { [ "$sb_major" -eq 3 ] 2>/dev/null && [ "${sb_minor:-0}" -lt 12 ] 2>/dev/null; }; then
-        continue
-    fi
+    # Python >= 3.12 contract at the bootstrap boundary. One start per
+    # candidate; -S skips site-packages, which the version does not need.
+    "$sb_candidate" -S -c 'import sys;sys.exit(sys.version_info<(3,12))' >/dev/null 2>&1 || continue
     SB_PY="$sb_candidate"
     break
 done
@@ -92,7 +88,10 @@ INVOCATION_STARTED_MONOTONIC = time.monotonic()
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+
 if __name__ == "__main__":
+    from sandbox.ready_venv import enter_ready_venv
+    enter_ready_venv(ROOT)
     import fcntl
     from sandbox.controller_update.usage import open_lock
 

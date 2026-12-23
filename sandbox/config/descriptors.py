@@ -29,10 +29,11 @@ def _load_mapping(path: Path) -> dict[str, Any]:
     text = path.read_text()
     if path.suffix in {".yml", ".yaml"}:
         try:
-            import yaml
+            import yaml  # noqa: F401
         except ModuleNotFoundError as exc:  # pragma: no cover - environment dependent
             raise ValueError(f"{path.name} requires PyYAML") from exc
-        value = yaml.safe_load(text) or {}
+        from sandbox.yaml_text import safe_load
+        value = safe_load(text) or {}
     else:
         value = json.loads(text) if text.strip() else {}
     if not isinstance(value, dict):

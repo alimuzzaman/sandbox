@@ -78,6 +78,10 @@ Bounds, all checked before submission (`sandbox/hosting/server_cli_here.py`):
   with `--here` refuses `host_here_unsupported`. The older meanings of `--here`
   (`login-url`, `stack reap`, `follow tick|apply`) are unchanged, and `host busy
   --here` reads this host's state directly (below).
+- `host follow status` and `host stack list` submit no job. After the checks
+  below they read the owner's own records and print the same result as the job
+  did, redacted the same way and without a `job_id`. If the process uses another
+  Sandbox home than the owner's, `stack list` still submits the job.
 - Caller: `read_current_server_owner()` must succeed, the real and effective
   UID must both be that owner's, and `$HOME` and the Sandbox home must be the
   owner's (`host_here_owner_unavailable`; use `sudo -H -u <owner>`, not `-E`).

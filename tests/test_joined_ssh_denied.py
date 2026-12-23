@@ -194,13 +194,20 @@ class SshOnlyCommandRefusalTest(unittest.TestCase):
 
     def test_cold_home_lookup_names_the_ssh_refusal_and_the_check(self):
         with self.assertRaises(TailnetSshDenied) as failure:
-            self.control(Ssh())
+            self.control(Ssh(), ('job-cancel', 'f' * 16))
         error = failure.exception
         self.assertEqual((error.code, error.retryable), ('tailnet_ssh_denied', False))
         self.assertIn(CHECK, str(error))
         self.assertIn('remote service status', str(error))
         # Classified at the home lookup, confirmed by a bare `true` session.
         self.assertTrue(self.ssh.calls[0].startswith('echo ${SANDBOX_HOME'))
+        self.assertEqual(self.ssh.calls[1:], ['true'])
+
+    def test_a_refused_one_trip_read_names_the_refusal_too(self):
+        with self.assertRaises(TailnetSshDenied) as failure:
+            self.control(Ssh())
+        self.assertEqual(failure.exception.code, 'tailnet_ssh_denied')
+        self.assertIn('job-status', self.ssh.calls[0])
         self.assertEqual(self.ssh.calls[1:], ['true'])
 
     def test_job_status_reports_the_refusal_code_not_unknown_transport(self):

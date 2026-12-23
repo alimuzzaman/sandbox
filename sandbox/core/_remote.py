@@ -1900,6 +1900,30 @@ def remote_sb_path(remote: dict) -> str:
     return f"{resolve_sandbox_home(remote)}/sb-src/sb"
 
 
+# The same path, expanded by the remote's own shell (one shell word).
+_REMOTE_SB_WORD = '"${SANDBOX_HOME:-$HOME/sandbox}/sb-src/sb"'
+
+
+def _remote_sb_word(remote: dict) -> str | None:
+    """The staged ``sb`` as a word the remote shell expands, or None.
+
+    A read-only command that needs nothing else from $SANDBOX_HOME goes out at
+    once with it, instead of after one round trip that asks for the path. None
+    when the path is known without asking: an owner target, or a home this
+    command already resolved.
+    """
+    if _owner_host_target(remote) is not None:
+        return None
+    cache = _HOME_CACHE.get()
+    if cache is not None and _home_cache_key(remote) in cache:
+        return None
+    return _REMOTE_SB_WORD
+
+
+# RemoteJobTransport looks for this on the path policy it is given.
+remote_sb_path.shell_word = _remote_sb_word
+
+
 def deploy_repo_init_command(target: str) -> str:
     """Shell that creates the deploy-target repo once, safe to run concurrently.
 

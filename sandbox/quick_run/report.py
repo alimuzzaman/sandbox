@@ -33,6 +33,23 @@ def log_digest(path: Path, failed: bool, cut: bool) -> str:
     return "\n".join(lines)
 
 
+def exit_code(state: dict) -> int:
+    """The code of the run: 0 only when it finished and every step has a recorded 0."""
+    code = state.get("exit_code")
+    if type(code) is not int or not 0 <= code <= 255:
+        return 125
+    clean = state.get("result") == "finished" and state.get("steps") and all(
+        step.get("status") == "done" and type(step.get("exit_code")) is int and step["exit_code"] == 0
+        for step in state["steps"])
+    return code if code or clean else 125
+
+
+def _wants_git(path: Path) -> bool:
+    with open(path, "rb") as stream:
+        stream.seek(max(0, path.stat().st_size - TAIL_BYTES))
+        return b"not a git repository" in stream.read().lower()
+
+
 def steps(state: dict, folder: Path) -> list[dict]:
     """The steps with their local log and digest."""
     found = []
@@ -43,13 +60,15 @@ def steps(state: dict, folder: Path) -> list[dict]:
         if log.is_file():
             row["log"] = str(log)
             row["digest"] = log_digest(log, bool(step.get("exit_code")), bool(step.get("log_cut")))
+            if step.get("exit_code") and _wants_git(log):
+                row["note"] = "; ".join([*filter(None, [row.get("note")]), "it asked Git, and .git is not sent"])
         found.append(row)
     return found
 
 
 def text(state: dict, rows: list[dict], folder: Path, files: int) -> str:
     """At most ``MAX_LINES`` lines; the failed steps get the room."""
-    code, result = state["exit_code"], state.get("result")
+    code, result = exit_code(state), state.get("result")
     verdict = "passed" if code == 0 else {"stopped": "stopped", "lost": "lost", "refused": "nothing ran",
                                           "error": "broken off"}.get(result, "FAILED")
     out = [f"{verdict}: exit {code}, run {state['id']}"]
@@ -63,17 +82,17 @@ def text(state: dict, rows: list[dict], folder: Path, files: int) -> str:
     failed = [row for row in rows if row.get("exit_code")]
     for row in sorted(rows, key=lambda item: not item.get("exit_code")):
         if row["status"] != "done":
-            out.append(f"{row['name']}: did not run")
+            out.append(f"{row['name']}: " + ("has no result" if row["status"] == "running" else "did not run"))
             continue
-        out.append(f"{row['name']}: exit {row['exit_code']}, {row['seconds']} s"
+        out.append(f"{row['name']}: exit {row.get('exit_code', 'unknown')}, {row.get('seconds', '?')} s"
                    + (f" ({row['note']})" if row.get("note") else ""))
-        lines = [line for line in row.get("digest", "").splitlines() if row["exit_code"] or not line.endswith(":")]
-        share = max(3, room // len(failed)) if row["exit_code"] else min(3, max(0, room))
+        lines = [line for line in row.get("digest", "").splitlines() if row.get("exit_code") or not line.endswith(":")]
+        share = max(3, room // len(failed)) if row.get("exit_code") else min(3, max(0, room))
         if len(lines) > share:
             # A report starts with the names of the failed tests; a plain log ends with the reason.
-            lines = lines[-share:] if lines[0] == _UNREADABLE or not row["exit_code"] else [
+            lines = lines[-share:] if lines[0] == _UNREADABLE or not row.get("exit_code") else [
                 *lines[:share - 1], "(more in the log)"]
-        if not row["exit_code"]:
+        if not row.get("exit_code"):
             room -= len(lines)
         out += ["  " + line for line in lines]
     return "\n".join([*out, *(f"note: {note}" for note in notes), *end])

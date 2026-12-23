@@ -456,6 +456,17 @@ acceptance is not relabeled as a new unknown submission. Compatible service
 updates may permit reading an older job's ledger without rewriting that job's
 original revision or granting it a new execution context.
 
+A caller that has just observed the target can pass three things on so the same
+facts are not read twice. `submit_server_cli_exec(..., installed=...)` takes the
+answer of `read_exec_capabilities_beside`, started before the target observation,
+and does not authenticate the identity again: the receiver refuses before
+acceptance when identity, marker or revision differ from the request.
+`read_server_cli_exec_result(..., wait_seconds=N)` asks for the output first and
+lets the server hold that read until the job prints its result, up to N seconds
+(`job-output --wait-seconds`). The result still counts only after `job-status`
+shows the job ended with the receipt's whole provenance. `target_identity=...` is
+the identity observed before the submission. No command, flag or reply field is new.
+
 The shared `job-artifact-get` service also gates private capture bytes on a
 succeeded or failed original job, before and after reading. Running, uncertain,
 cancelled, timed-out or interrupted jobs refuse, including a durable cancellation

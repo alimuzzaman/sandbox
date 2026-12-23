@@ -318,14 +318,34 @@ class ServerCLIExecObservationUnavailable(RuntimeError):
         super().__init__('original server exec is retained; its current result could not be validated, so do not replay it')
 
 
+def _transport(remote_name, record):
+    from sandbox.core import _remote
+    from sandbox.transports.remote_jobs import RemoteJobTransport
+    return RemoteJobTransport(deploy=None, ssh_run=_remote.ssh_run,
+        remote_lookup=lambda name: record if name == remote_name else None, remote_sb_path=_remote.remote_sb_path)
+
+
+def read_exec_capabilities_beside(remote_name, record):
+    """Start the server's capability read; submission waits for it with ``installed``."""
+    from sandbox.application.server_cli_result_wait import read_beside
+    return read_beside(lambda: _transport(remote_name, record).control(
+        remote_name, ['job-capabilities'], timeout=15))
+
+
 def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, request_id,
-                           timeout_seconds=300, output_mode='artifact', reobserve=None):
+                           timeout_seconds=300, output_mode='artifact', reobserve=None, installed=None):
     """Send original stdin by FD, without a controller checkout or secret source.
 
     ``reobserve`` (optional) returns a fresh target snapshot. It is used only
     after the server explicitly refused with ``server_cli_exec_target_changed``:
     that refusal proves no job was accepted, so the same request id is sent
     again with the same retained stdin, bounded by the original deadline.
+
+    ``installed`` (optional) is ``read_exec_capabilities_beside``'s answer. It
+    says this same command also just observed ``snapshot``, which proves the
+    target's authenticated identity, so that is not read a second time: the
+    server refuses before acceptance when identity, marker or revision differ
+    from the selector sent here.
     """
     import os
     from sandbox.core import _remote
@@ -334,7 +354,7 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
     from sandbox.services.process import BoundedProcessRunner
     from sandbox.remote_runtime.verdict import strict_requested
     from types import SimpleNamespace
-    from sandbox.transports.remote_jobs import RemoteJobTransport, RemoteJobTransportError
+    from sandbox.transports.remote_jobs import RemoteJobTransportError
     from sandbox.hosting.host_exec import (SERVER_POST_COMMAND_SECONDS, SERVER_STDIN_INTAKE_SECONDS,
         SERVER_WIRE_MAX_BYTES, TIMEOUT_MIN, named_refusal, named_refusal_reason)
     if (not isinstance(output_mode, str) or output_mode not in {'artifact', 'utf8'} or type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 3600
@@ -350,7 +370,8 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
         seconds=min(timeout_seconds + SERVER_POST_COMMAND_SECONDS, 3600))
     def remaining():
         return remaining_deadline(deadline.isoformat())
-    identity = authenticated_target_identity(remote_name, budget_seconds=min(15, remaining()))
+    identity = (authenticated_target_identity(remote_name, budget_seconds=min(15, remaining()))
+                if installed is None else snapshot)
     record = _remote.get_remote(remote_name, budget_seconds=min(15, remaining()))
     if (not isinstance(record, dict) or record.get('joined') is not True
             or record.get('control_transport') != 'tailscale'):
@@ -359,10 +380,9 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
     owner = SimpleNamespace(target_identity=identity['target_identity'],
         ownership_marker=binding.get('ownership_marker'), runtime_revision=binding.get('runtime_revision'))
     validate_target_snapshot(snapshot, owner=owner, origin_remote_name=remote_name)
-    transport = RemoteJobTransport(deploy=None, ssh_run=_remote.ssh_run,
-        remote_lookup=lambda name: record if name == remote_name else None, remote_sb_path=_remote.remote_sb_path)
     try:
-        installed = transport.control(remote_name, ['job-capabilities'], timeout=min(15, remaining()))
+        installed = (installed() if installed is not None else _transport(remote_name, record).control(
+            remote_name, ['job-capabilities'], timeout=min(15, remaining())))
     except RemoteJobTransportError:
         raise ServerCLIExecRefused('server_cli_exec_capability_unavailable',
             'installed server exec capability could not be observed; no job was submitted') from None
@@ -434,7 +454,12 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
                 'job-start', '--local', '--server-cli', '--request-id', request_id,
                 '--server-cli-exec-selector', json.dumps(selector, sort_keys=True, separators=(',', ':')),
                 '--', *values]
-            wire = shlex.join([_remote.remote_sb_path(record), *command])
+            # The word the capability read just ran with, when there is one: the
+            # remote shell expands it, so no round trip asks for the path first.
+            offer = getattr(_remote.remote_sb_path, 'shell_word', None)
+            word = offer(record) if callable(offer) else None
+            wire = ((word if isinstance(word, str) else shlex.quote(_remote.remote_sb_path(record)))
+                    + ' ' + shlex.join(command))
             if len(wire.encode()) > SERVER_WIRE_MAX_BYTES:
                 # Quoting can grow a command under the argv bound past what the
                 # remote shell takes as one argument. Nothing was sent.
@@ -554,11 +579,20 @@ def recover_server_cli_exec_acceptance(remote_name, unknown, *, budget_seconds=A
             'source': dict(source), 'execution_policy': {'provenance': retained}}
 
 
-def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15):
-    """One bounded retained observation, never child-stdio streaming or replay."""
+def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait_seconds=0,
+                                target_identity=None):
+    """One bounded retained observation, never child-stdio streaming or replay.
+
+    ``wait_seconds`` lets the server hold the first output read until the job
+    prints its result, which it does last. The job's status still decides.
+    ``target_identity`` is the identity this same command authenticated before
+    it submitted; the job row must still carry the receipt's whole provenance,
+    which names that target, so no other server can answer for it.
+    """
     from sandbox.core import _remote
+    from sandbox.application.server_cli_result_wait import EarlyResult
     from sandbox.resources.context import authenticated_target_identity
-    from sandbox.transports.remote_jobs import RemoteJobTransport, RemoteJobTransportError
+    from sandbox.transports.remote_jobs import RemoteJobTransportError
     from sandbox.resources.host_memory.remote import RemoteProtocolError
     if (not isinstance(receipt, dict) or not isinstance(receipt.get('job_id'), str)
             or re.fullmatch(r'[0-9a-f]{32}', receipt['job_id']) is None
@@ -580,16 +614,20 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15):
             raise ServerCLIExecObservationUnavailable(receipt)
         return value
     try:
-        identity = authenticated_target_identity(remote_name, budget_seconds=remaining())
+        if target_identity is None:
+            target_identity = authenticated_target_identity(
+                remote_name, budget_seconds=remaining())['target_identity']
         record = _remote.get_remote(remote_name, budget_seconds=remaining())
         if (not isinstance(record, dict) or record.get('joined') is not True
                 or record.get('control_transport') != 'tailscale'
-                or identity['target_identity'] != proof.get('server_cli.target_identity')
+                or target_identity != proof.get('server_cli.target_identity')
                 or (record.get('mcp_service') or {}).get('ownership_marker') != proof.get('server_cli.ownership_marker')):
             raise ServerCLIExecObservationUnavailable(receipt)
-        transport = RemoteJobTransport(deploy=None, ssh_run=_remote.ssh_run,
-            remote_lookup=lambda name: record if name == remote_name else None,
-            remote_sb_path=_remote.remote_sb_path)
+        transport = _transport(remote_name, record)
+        output = ['job-output', receipt['job_id'], '--stream', 'stdout', '--encoding', 'base64', '--max-bytes', '65536']
+        def control(argv):
+            return transport.control(remote_name, argv, timeout=remaining())
+        early = EarlyResult(control, receipt['job_id'], output, wait_seconds) if wait_seconds else None
         state = transport.control(remote_name, ['job-status', receipt['job_id']], timeout=remaining())
         if not isinstance(state, dict):
             raise ServerCLIExecObservationUnavailable(receipt)
@@ -615,10 +653,8 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15):
                 'before the deadline, so nothing ran; retry when running jobs finish or raise --timeout'}}
         chunks, cursor, seen, total = [], None, set(), 0
         for _page in range(256):
-            argv = ['job-output', receipt['job_id'], '--stream', 'stdout', '--encoding', 'base64', '--max-bytes', '65536']
-            if cursor is not None:
-                argv.extend(['--cursor', cursor])
-            page = transport.control(remote_name, argv, timeout=remaining())
+            page = (early.page if cursor is None and early is not None and early.page is not None else
+                    control(output if cursor is None else [*output, '--cursor', cursor]))
             if (not isinstance(page, dict) or page.get('ok') is not True or page.get('job_id') != receipt['job_id']
                     or page.get('stream') != 'stdout' or page.get('encoding') != 'base64'
                     or type(page.get('has_more')) is not bool or not isinstance(page.get('data'), str)):
@@ -656,7 +692,7 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15):
             from sandbox.application.server_cli_capture import read_server_cli_capture, CaptureUnavailable
             try:
                 decoded = read_server_cli_capture(outcome, receipt=receipt, state=state,
-                    control=lambda argv: transport.control(remote_name, argv, timeout=remaining()))
+                    control=control if early is None else early.control)
             except CaptureUnavailable:
                 raise ServerCLIExecObservationUnavailable(receipt) from None
             return {**result, 'result': decoded}

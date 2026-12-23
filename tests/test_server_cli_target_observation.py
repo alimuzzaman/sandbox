@@ -54,16 +54,16 @@ class TargetObservationTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(server_cli.ServerCLIUnavailable):
                 targets.validate_target_snapshot({**snapshot(), **change}, owner=OWNER, origin_remote_name='box')
 
-    def observe(self, response, returncode=0):
+    def observe(self, response, returncode=0, identity=None, **changes):
         record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',
             'control_identity': {'schema_version': 1, 'target_identity': OWNER.target_identity},
-            'mcp_service': {'ownership_marker': OWNER.ownership_marker, 'runtime_revision': OWNER.runtime_revision}}
+            'mcp_service': {'ownership_marker': OWNER.ownership_marker, 'runtime_revision': OWNER.runtime_revision}, **changes}
         self.ssh = mock.Mock(return_value=SimpleNamespace(returncode=returncode, stdout=json.dumps(response), stderr=''))
         with mock.patch.object(_remote, 'get_remote', return_value=record), \
                 mock.patch.object(_remote, 'ssh_run', self.ssh), \
                 mock.patch.object(_remote, 'remote_sb_path', return_value=OWNER.executable), \
                 mock.patch('sandbox.resources.context.authenticated_target_identity',
-                    return_value={'target_identity': OWNER.target_identity}), \
+                    side_effect=identity, return_value={'target_identity': OWNER.target_identity}), \
                 mock.patch.object(_remote, 'deploy_exact_working_tree', side_effect=AssertionError('no staging')), \
                 mock.patch('sandbox.application.job_service.JobService.submit', side_effect=AssertionError('no job')):
             return targets.observe_server_cli_target('box', name='fixture', budget_seconds=2)
@@ -76,6 +76,21 @@ class TargetObservationTests(unittest.TestCase):
         self.assertIn('job-capabilities --inspect-host-target --origin-remote-name box --name fixture', command)
         self.assertNotIn('job-start', command)
         self.assertLessEqual(self.ssh.call_args.kwargs['timeout'], 2)
+
+    def test_answer_read_beside_the_identity_counts_only_when_that_identity_is_proven(self):
+        def unproven(*args, **kwargs):
+            raise server_cli.ServerCLIUnavailable('identity was not proven')
+        def another(*args, **kwargs):
+            return {'target_identity': 'f' * 24}
+        for identity in (unproven, another):
+            with self.subTest(identity=identity.__name__), self.assertRaises(server_cli.ServerCLIUnavailable):
+                self.observe({'ok': True, **snapshot()}, identity=identity)
+
+    def test_a_remote_that_is_not_joined_over_the_tailnet_is_sent_nothing(self):
+        for change in ({'joined': False}, {'control_transport': 'ssh'}):
+            with self.subTest(change=change), self.assertRaises(server_cli.ServerCLIUnavailable):
+                self.observe({'ok': True, **snapshot()}, **change)
+            self.ssh.assert_not_called()
 
     def test_wrong_target_response_and_extra_authority_fields_refuse(self):
         for change in ({'name': 'another'}, {'origin_remote_name': 'other'}, {'actor': 'owner'}):

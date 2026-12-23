@@ -23,6 +23,7 @@ from sandbox.jobs.output import JobOutputStore
 from sandbox.jobs.registry import JobRepository, RequestIdConflict
 from sandbox.jobs.storage import JobStorage, StoragePressureError
 from sandbox.services.redaction import StreamingRedactor
+from sandbox.transports.remote_jobs import RemoteJobTransportError
 
 
 class CaptureArtifactsTests(unittest.TestCase):
@@ -239,6 +240,48 @@ class CaptureArtifactsTests(unittest.TestCase):
         self.assertEqual(result['result']['stderr_bytes'], b'\x80stderr')
         self.assertNotIn('stdout', result['result'])
         self.assertNotIn('stderr', result['result'])
+
+    def test_waiting_read_takes_the_rows_from_the_status_and_the_manifest_beside_it(self):
+        envelope = self.publish(b'out', b'err')
+        body = json.dumps(envelope).encode()
+        self.repository.transition(self.job_id, 'succeeded', exit_code=0)
+        manifest = capture.artifact_id(self.job_id, 'manifest')
+        # Read here: the registry of this test belongs to this thread.
+        page = self.control(['job-artifact-get', self.job_id, manifest, '--offset', '0',
+                             '--max-bytes', str(envelope['capture']['size_bytes'])])
+        for early_manifest in (True, False):
+            asked = []
+            def control(remote_name, argv, *, timeout):
+                asked.append(argv[0])
+                if argv[0] == 'job-status':
+                    return {'ok': True, **self.repository.snapshot(self.job_id)}
+                if argv[0] == 'job-output':
+                    return {'ok': True, 'job_id': self.job_id, 'stream': 'stdout', 'encoding': 'base64',
+                        'data': base64.b64encode(body).decode(), 'bytes_read': len(body), 'has_more': False}
+                if not early_manifest and asked.count('job-artifact-get') == 1:
+                    raise RemoteJobTransportError('the job has not ended')
+                return page if manifest in argv else self.control(argv)
+            with self.subTest(early_manifest=early_manifest), mock.patch.object(_remote, 'get_remote', return_value={
+                    'joined': True, 'control_transport': 'tailscale',
+                    'mcp_service': {'ownership_marker': self.context.owner.ownership_marker}}), \
+                    mock.patch('sandbox.transports.remote_jobs.RemoteJobTransport.control', side_effect=control):
+                result = server_cli_exec.read_server_cli_exec_result('box', self.receipt, budget_seconds=5,
+                    wait_seconds=10, target_identity=self.context.target_identity)
+            self.assertEqual((result['result']['stdout_bytes'], result['result']['stderr_bytes']), (b'out', b'err'))
+            self.assertNotIn('job-artifacts', asked)
+            # The manifest, stdout and stderr, and the manifest again when it was asked too early.
+            self.assertEqual(asked.count('job-artifact-get'), 3 if early_manifest else 4)
+
+    def test_server_whose_status_has_no_artifact_rows_is_asked_for_them(self):
+        envelope = self.publish(b'out')
+        self.repository.transition(self.job_id, 'succeeded', exit_code=0)
+        state = self.repository.snapshot(self.job_id)
+        self.assertEqual(self.decode(envelope, state=state)['stdout_bytes'], b'out')
+        self.assertNotIn('job-artifacts', [item[0] for item in self.commands])
+        self.commands.clear()
+        state.pop('artifacts')
+        self.assertEqual(self.decode(envelope, state=state)['stdout_bytes'], b'out')
+        self.assertEqual([item[0] for item in self.commands][0], 'job-artifacts')
 
     def test_changed_source_target_job_or_cancelled_state_never_returns_bytes(self):
         envelope = self.publish()

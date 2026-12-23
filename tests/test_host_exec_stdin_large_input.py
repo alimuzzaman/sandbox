@@ -303,6 +303,10 @@ class CallerSeesTheNamedCause(unittest.TestCase):
                 self.assertEqual((payload['code'], payload['acceptance'], code), (expected, 'not_accepted', exit_code))
                 self.assertNotIn('untrusted raw', json.dumps(payload))
 
+    def test_unused_open_stdin_names_the_redirect(self):
+        self.submit.side_effect = anonymous_input.AnonymousInputTimeout('x')
+        self.assertIn('</dev/null', self.run_cli()[0]['hint'])
+
     def test_every_closed_code_has_a_message(self):
         for code in sorted(execute.REFUSAL_CODES):
             with self.subTest(code=code):

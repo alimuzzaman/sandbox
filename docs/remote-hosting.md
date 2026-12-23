@@ -2647,6 +2647,9 @@ before it submits anything:
 | argv after `--` | 256 arguments and 64 KiB | `host_exec_argv_too_large` (exit 2) |
 | quoted command line | 124 KiB (Linux takes one argument of at most 128 KiB) | `host_exec_argv_too_large` (exit 2) |
 
+A command that needs no input still waits for stdin to end. If the caller holds a
+pipe open, as some agent shells do, add `</dev/null` to the `sb` command.
+
 Send large input on stdin, not as argv chunks:
 `sb host exec --remote R --name S --service web -- sh -c 'cat > /tmp/in' < FILE`.
 stdin is read once into an anonymous file and only its size and SHA-256 travel

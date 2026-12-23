@@ -79,6 +79,7 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
     """No local checkout, staging, secret preflight, job or execution grant."""
     import math
     from types import SimpleNamespace
+    from sandbox.application.server_cli_result_wait import read_beside
     from sandbox.core import _remote
     from sandbox.resources.context import authenticated_target_identity
     from sandbox.transports.remote_jobs import RemoteJobTransport
@@ -92,6 +93,20 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
         if left <= 0:
             raise ServerCLIUnavailable('owner target observation budget expired')
         return left
+    argv = ['job-capabilities', '--inspect-host-target', '--origin-remote-name', remote_name,
+            '--target' if target else '--name', target or name]
+    if environment is not None:
+        argv.extend(['--environment', environment])
+    selected = _remote.get_remote(remote_name, budget_seconds=remaining())
+    if (not isinstance(selected, dict) or selected.get('joined') is not True
+            or selected.get('control_transport') != 'tailscale'):
+        raise ServerCLIUnavailable('joined owner target identity is unavailable')
+    transport = RemoteJobTransport(deploy=None, ssh_run=_remote.ssh_run,
+        remote_lookup=lambda name: selected if name == remote_name else None,
+        remote_sb_path=_remote.remote_sb_path)
+    # Metadata only, so it may run beside the identity read. Its answer counts
+    # only after that identity is proven, and only if it names the same one.
+    inspected = read_beside(lambda: transport.control(remote_name, argv, timeout=remaining()))
     identity = authenticated_target_identity(remote_name, budget_seconds=remaining())
     record = _remote.get_remote(remote_name, budget_seconds=remaining())
     if (not isinstance(record, dict) or record.get('joined') is not True
@@ -101,16 +116,9 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
     service = record.get('mcp_service') or {}
     expected = SimpleNamespace(target_identity=identity['target_identity'],
         ownership_marker=service.get('ownership_marker'), runtime_revision=service.get('runtime_revision'))
-    argv = ['job-capabilities', '--inspect-host-target', '--origin-remote-name', remote_name,
-            '--target' if target else '--name', target or name]
-    if environment is not None:
-        argv.extend(['--environment', environment])
-    transport = RemoteJobTransport(deploy=None, ssh_run=_remote.ssh_run,
-        remote_lookup=lambda selected: record if selected == remote_name else None,
-        remote_sb_path=_remote.remote_sb_path)
     from sandbox.transports.remote_jobs import RemoteJobTransportError
     try:
-        result = transport.control(remote_name, argv, timeout=remaining())
+        result = inspected()
     except RemoteJobTransportError as error:
         if error.remote_code in TARGET_REFUSAL_CODES:
             raise ServerTargetRefused(error.remote_code, reason=getattr(error, 'remote_reason', None),

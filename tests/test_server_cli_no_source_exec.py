@@ -107,7 +107,8 @@ class NoSourceReceiverTests(unittest.TestCase):
 
 
 class NoSourceClientTests(unittest.TestCase):
-    def invoke(self, *, payload=None, terminated=None, output_mode='utf8'):
+    def invoke(self, *, payload=None, terminated=None, output_mode='utf8', installed=None,
+               sb_path=None, target=None):
         record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',
             'ssh': 'deploy@203.0.113.20', 'tailscale_host': '100.64.1.2', 'front_door': 'nginx',
             'mcp_service': {'ownership_marker': OWNER.ownership_marker, 'runtime_revision': OWNER.runtime_revision}}
@@ -141,19 +142,41 @@ class NoSourceClientTests(unittest.TestCase):
             original.write(b'original synthetic stdin')
             original.seek(0)
             with mock.patch.object(_remote, 'get_remote', return_value=record), \
-                    mock.patch.object(_remote, 'remote_sb_path', return_value=OWNER.executable), \
-                    mock.patch('sandbox.resources.context.authenticated_target_identity', return_value={'target_identity': OWNER.target_identity}), \
+                    mock.patch.object(_remote, 'remote_sb_path', sb_path or mock.Mock(return_value=OWNER.executable, shell_word=None)), \
+                    mock.patch('sandbox.resources.context.authenticated_target_identity', return_value={'target_identity': OWNER.target_identity}) as self.identity, \
                     mock.patch('sandbox.services.process.BoundedProcessRunner.run', side_effect=run), \
                     mock.patch('sandbox.transports.remote_jobs.RemoteJobTransport.control', return_value={
                         'ok': True, 'target_identity': OWNER.target_identity,
                         'ownership_marker': OWNER.ownership_marker, 'runtime_revision': OWNER.runtime_revision,
                         'server_exec_capabilities': [execute.CONTRACT],
-                        'server_exec_capture_capabilities': ['job.server-cli.capture-artifact.v1']}), \
+                        'server_exec_capture_capabilities': ['job.server-cli.capture-artifact.v1']}) as self.control, \
                     mock.patch('sandbox.remote_runtime.verdict.strict_requested', return_value=False), \
                     mock.patch.object(_remote, 'deploy_exact_working_tree', side_effect=AssertionError('no controller source')):
-                return execute.submit_server_cli_exec('box', snapshot=snapshot(), service='wordpress',
+                return execute.submit_server_cli_exec('box', snapshot=target or snapshot(), service='wordpress',
                     argv=['cat'], stdin_fd=original.fileno(), request_id='original-exec', timeout_seconds=30,
-                    output_mode=output_mode)
+                    output_mode=output_mode, installed=installed)
+
+    def capabilities(self, **changes):
+        return lambda: {'ok': True, 'target_identity': OWNER.target_identity,
+            'ownership_marker': OWNER.ownership_marker, 'runtime_revision': OWNER.runtime_revision,
+            'server_exec_capabilities': [execute.CONTRACT], **changes}
+
+    def test_submission_beside_an_observation_repeats_neither_read_nor_path_lookup(self):
+        sb_path = mock.Mock(side_effect=AssertionError('no path lookup'))
+        sb_path.shell_word = lambda record: '"$HOME"/sandbox/current/sb'
+        self.assertEqual(self.invoke(installed=self.capabilities(), sb_path=sb_path)['job_id'], 'a' * 32)
+        self.identity.assert_not_called()
+        self.control.assert_not_called()
+        self.assertTrue(self.calls[0][0][-1].startswith('"$HOME"/sandbox/current/sb job-start '))
+
+    def test_submission_beside_an_observation_still_refuses_another_owner(self):
+        for change in ({'target_identity': 'f' * 24}, {'ownership_marker': 'f' * 24}, {'runtime_revision': 'f' * 24}):
+            with self.subTest(answer=change), self.assertRaises(ServerCLIUnavailable):
+                self.invoke(installed=self.capabilities(**change))
+            self.assertEqual(self.calls, [])
+        with self.assertRaises(ServerCLIUnavailable):
+            self.invoke(installed=self.capabilities(), target={**snapshot(), 'runtime_revision': 'f' * 24})
+        self.assertEqual(self.calls, [])
 
     def test_no_source_submission_uses_private_keyless_tailnet_and_exact_original_stdin_once(self):
         receipt = self.invoke()

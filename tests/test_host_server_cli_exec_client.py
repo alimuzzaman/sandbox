@@ -31,6 +31,9 @@ class ExecClientTests(unittest.TestCase):
         self.receipt = {"job_id": "a" * 32, "request_id": "original-exec",
             "execution_policy": {"provenance": {"server_cli.absolute_deadline_at":
                 (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()}}}
+        self.installed = object()
+        self.capabilities = self.enterContext(patch.object(execute, "read_exec_capabilities_beside",
+            return_value=self.installed))
         self.submit = self.enterContext(patch.object(execute, "submit_server_cli_exec", return_value=self.receipt))
         self.outcome = {"ok": True, "code": "ok", "exit_code": 0,
             "remote": "box", "target": "project/dev", "service": "web", "duration_ms": 1,
@@ -54,7 +57,10 @@ class ExecClientTests(unittest.TestCase):
     def test_normal_joined_exec_uses_server_selector_original_command_and_receipt(self):
         result = self.invoke()
         self.observe.assert_called_once_with("box", target=None, name="named", environment=None)
+        self.capabilities.assert_called_once()
         kwargs = self.submit.call_args.kwargs
+        self.assertIs(kwargs["installed"], self.installed)
+        self.assertEqual(self.read.call_args.kwargs["wait_seconds"], client.RESULT_WAIT_SECONDS)
         self.assertEqual(kwargs["argv"], ["printf", "--", "hello"])
         self.assertEqual(kwargs["request_id"], "original-exec")
         self.assertEqual(kwargs["output_mode"], "artifact")

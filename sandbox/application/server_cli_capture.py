@@ -304,9 +304,12 @@ def read_server_cli_capture(envelope, *, receipt, state, control):
                 or type(capture['size_bytes']) is not int or not 1 <= capture['size_bytes'] <= MAX_MANIFEST_BYTES
                 or not isinstance(capture['sha256'], str) or re.fullmatch(r'[0-9a-f]{64}', capture['sha256']) is None):
             raise ValueError()
-        response = control(['job-artifacts', job_id])
-        rows = response.get('artifacts') if isinstance(response, dict) else None
-        if response.get('ok') is not True or not isinstance(rows, list) or len(rows) > 50:
+        # The terminal status lists the same rows; job-artifacts only repeats them.
+        rows = state.get('artifacts')
+        if not isinstance(rows, list):
+            response = control(['job-artifacts', job_id])
+            rows = response.get('artifacts') if response.get('ok') is True else None
+        if not isinstance(rows, list) or len(rows) > 50:
             raise ValueError()
         selected = {}
         expected_ids = {artifact_id(job_id, name) for name in ('stdout', 'stderr', 'manifest')}

@@ -803,7 +803,7 @@ def workspace_refresh_command(source_path: str, workspace_path: str, *,
 # Control commands that change nothing on the remote, so one may be sent again.
 READ_ONLY_CONTROLS = frozenset({
     "job-status", "job-list", "job-metrics", "job-artifacts", "job-artifact-get",
-    "job-capabilities",
+    "job-capabilities", "job-output",
 })
 # resolve_sandbox_home's default budget, which a one-trip read no longer spends apart.
 HOME_LOOKUP_TIMEOUT = 15

@@ -151,6 +151,15 @@ def build(args, *, origin: str, routing: dict) -> dict:
     lifetime = getattr(args, "lifetime", None)
     if lifetime is not None and lifetime not in LIFETIMES:
         raise FollowError("follow_lifetime_invalid", "--lifetime must be temporary, hosted or permanent")
+    ttl = getattr(args, "ttl", None)
+    if ttl is not None:
+        from sandbox.hosting.lifetime import hoststore
+        if lifetime not in (None, "temporary"):
+            raise FollowError("follow_ttl_invalid", "--ttl is only for a temporary stack")
+        try:
+            hoststore.parse_ttl(ttl)
+        except hoststore.StoreRefusal as exc:
+            raise FollowError("follow_ttl_invalid", exc.message) from None
     environment = getattr(args, "environment", None)
     if environment is not None and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", environment):
         raise FollowError("follow_environment_invalid", "--environment is not a valid environment name")
@@ -168,7 +177,7 @@ def build(args, *, origin: str, routing: dict) -> dict:
         "name": name, "remote": origin, "routing": kept,
         "repos": repos,
         "template": template, "ref": ref, "owner": owner.strip(),
-        "environment": environment, "lifetime": lifetime,
+        "environment": environment, "lifetime": lifetime, "ttl": ttl,
         "generate": bool(getattr(args, "generate_secrets", False)),
         "prepare": parse_prepare(getattr(args, "prepare", None), set(names)),
         "prepare_timeout": timeout,

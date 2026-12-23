@@ -70,7 +70,7 @@ def _view(store: FollowStore, record: dict) -> dict:
     return {
         "name": record["name"], "remote": record["remote"], "template": record["template"],
         "ref": record["ref"], "owner": record["owner"], "environment": record.get("environment"),
-        "lifetime": record.get("lifetime"), "generate": record.get("generate"),
+        "lifetime": record.get("lifetime"), "ttl": record.get("ttl"), "generate": record.get("generate"),
         "prepare": record.get("prepare"), "prepare_timeout": record.get("prepare_timeout"),
         "repos": [{**repo, **git.key_status(store.keys, repo["github"])} for repo in record["repos"]],
         "paused": state.get("paused"), "pause_reason": state.get("pause_reason"),

@@ -2408,8 +2408,9 @@ shell would but run without one, with `{dir}` (the follow's directory), `{name}`
 `SANDBOX_FOLLOW_DIR`, `SANDBOX_FOLLOW_REPO_<NAME>` and `SANDBOX_FOLLOW_COMMIT_<NAME>`, and
 `--prepare-timeout` (60-7200 s, default 1200) bounds it. `--stack-template` must start
 with `{dir}` or `{repo:NAME}` and resolve inside the follow's directory after the
-prepare step ran. `--ref`, `--owner` (required), `--environment`, `--lifetime` and
-`--generate` are passed to `host stack up` unchanged. Running `add` again for a name
+prepare step ran. `--ref`, `--owner` (required), `--environment`, `--lifetime`, `--ttl` and
+`--generate` are passed to `host stack up` unchanged, so with `--ttl 30d` every apply
+gives the stack 30 more days. Running `add` again for a name
 replaces the declaration and keeps its state. One follow per stack name.
 
 **Branch and lifetime.** Each clone is checked out on a local branch named after its
@@ -2452,7 +2453,7 @@ decides. An unexpected error in one follow is recorded as that follow's last che
 | `unused_change` | a repository moved, but none of [the paths its followers use](#paths-a-follow-uses) changed since the last applied heads |
 | `waiting_after_failure` | heads equal the heads of the last failed attempt |
 | `target_lease_held`, `stack_apply_active`, `stack_apply_outcome_unknown`, `stack_reaping` | busy: skipped, checked again next poll; the follow never breaks a lease. A lease whose holder is a recorded apply or destroy job with a proven end is not busy: the attempt's apply [takes it over](#taking-over-an-ended-jobs-lease) under the same proof. An apply that was stopped (deadline, cancel, supervisor failure) stays busy until the host restarts or a person applies: a container it ran may still be working, so check `docker ps` first. The follow's own apply keeps this rule when it takes the lease |
-| `stack_expired` | the temporary stack is past its time, and `host stack up` would refuse it: nothing is built. `sb host stack ttl --name NAME --ttl 7d --confirm` renews it, and the next poll goes on |
+| `stack_expired` | the temporary stack is past its time, and `host stack up` would refuse it: nothing is built. `sb host stack ttl --name NAME --ttl 7d --confirm` renews it, and the next poll goes on. A follow added with `--ttl` renews it itself with its next new commit |
 | `heads_changed`, `retry_requested` | an attempt starts |
 
 <a id="paths-a-follow-uses"></a>**Paths a follow uses.** By default every new commit of a

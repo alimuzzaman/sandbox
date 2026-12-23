@@ -66,7 +66,7 @@ def fake_ssh_keygen(argv, **_kwargs):
 def owner_args(action, **fields):
     base = {"image_action": action, "remote": "xspeed-dev", "name": "dev", "json": True, "here": False,
             "follow_repo": None, "stack_template": None, "prepare": None, "prepare_timeout": None,
-            "owner": None, "ref": None, "lifetime": None, "environment": None, "generate_secrets": False,
+            "owner": None, "ref": None, "lifetime": None, "ttl": None, "environment": None, "generate_secrets": False,
             "attempt": None}
     base.update(fields)
     return Namespace(**base)
@@ -783,6 +783,25 @@ class TickTests(FollowCase):
         self.assertEqual((self.submitted, self.state()["attempt"], self.state()["paused"]), ([], None, False))
         self.lifetime_value = "active"
         self.assertEqual(self.tick()["reason"], "submitted")
+
+    def test_a_follow_with_its_own_time_limit_renews_an_expired_stack_with_the_next_commit(self):
+        self.stack = {"project": "p", "environment": "e"}
+        self.lifetime_value = "expired"
+        with self.store.lock("dev"):
+            record = self.store.read("dev")
+            record["ttl"] = "30d"
+            self.store.write(record)
+        self.assertEqual(self.tick()["reason"], "submitted")
+        namespace = follow_apply.stack_namespace(record, Path("t.yml"), "a" * 16, plan=False)
+        self.assertEqual(namespace.ttl, "30d")
+
+    def test_add_checks_and_keeps_the_time_limit(self):
+        spec = follow_spec.build(add_args(ttl="30d"), origin="xspeed-dev", routing={"front_door": "caddy"})
+        self.assertEqual(spec["ttl"], "30d")
+        for bad in ({"ttl": "91d"}, {"ttl": "soon"}, {"ttl": "30d", "lifetime": "permanent"}):
+            with self.subTest(bad=bad), self.assertRaises(FollowError) as refused:
+                follow_spec.build(add_args(**bad), origin="xspeed-dev", routing={"front_door": "caddy"})
+            self.assertEqual(refused.exception.code, "follow_ttl_invalid")
 
     def test_lifetime_state_names_an_active_record_past_its_time(self):
         from sandbox.hosting.lifetime import hoststore

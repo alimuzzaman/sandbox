@@ -103,12 +103,14 @@ def lifetime_state(record: dict | None, *, home: str) -> str | None:
 
 
 def target_state(stack: dict | None, *, seen: bool, home: str, busy: Callable = None,
-                 lifetime: Callable = None) -> tuple[str | None, str | None, int | None]:
+                 lifetime: Callable = None,
+                 renews: bool = False) -> tuple[str | None, str | None, int | None]:
     """(gone, busy, seconds held) for the follow's stack.
 
     ``gone`` is ``stack_removed`` once a stack the follow applied has no stack
     record (``stack down``), or ``stack_reaped`` when server cleanup reaped it.
     A stack being torn down (``reaping``) or past its time (``expired``) is busy, not gone.
+    ``renews``: the follow has its own ``--ttl``, so its next apply renews an expired one.
     """
     busy = busy or target_busy
     lifetime = lifetime or lifetime_state
@@ -119,7 +121,7 @@ def target_state(stack: dict | None, *, seen: bool, home: str, busy: Callable = 
         return "stack_reaped", None, None
     if state == "reaping":
         return None, "stack_reaping", None
-    if state == "expired":
+    if state == "expired" and not renews:
         # Said before the prepare step: it builds for minutes, then ``stack up`` refuses.
         return None, "stack_expired", None
     reason, held = busy(stack, home=home)
@@ -454,7 +456,8 @@ class Tick:
                 break
         stack = self.stack_lookup(record["remote"], name)
         gone, busy, held = target_state(stack, seen=bool(record["state"].get("stack_seen")),
-                                        home=self.home(), busy=self.busy, lifetime=self.lifetime)
+                                        home=self.home(), busy=self.busy, lifetime=self.lifetime,
+                                        renews=bool(record.get("ttl")))
         pending = None
         with self.store.lock(name):
             record = self.store.read(name)

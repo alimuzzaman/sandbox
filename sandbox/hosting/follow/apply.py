@@ -161,7 +161,7 @@ def stack_namespace(record: dict, template: Path, attempt_id: str, *, plan: bool
     return argparse.Namespace(
         action="stack", image_action="up", stack_action="up", template=str(template),
         remote=record["remote"], name=record["name"], ref=record["ref"], owner=record["owner"],
-        environment=record.get("environment"), lifetime=record.get("lifetime"), ttl=None, copy=None,
+        environment=record.get("environment"), lifetime=record.get("lifetime"), ttl=record.get("ttl"), copy=None,
         port=None, generate_secrets=bool(record.get("generate")),
         request_id=apply_request_id(record["name"], attempt_id), json=True,
         server_cli_stack_ref=None, follow_source=source, plan=plan, confirm=not plan)
@@ -336,7 +336,7 @@ class Attempt:
         stack = self.stack_lookup(record["remote"], record["name"])
         gone, busy, _held = follow_tick.target_state(
             stack, seen=bool(record["state"].get("stack_seen")), home=self.home(),
-            busy=self.busy, lifetime=self.lifetime)
+            busy=self.busy, lifetime=self.lifetime, renews=bool(record.get("ttl")))
         if gone is not None:
             raise _Stop("removed", gone)
         if busy is not None:

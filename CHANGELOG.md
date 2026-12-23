@@ -8,6 +8,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- `sb host follow add --ttl 30d` sets the time limit of the followed stack: every apply gives it that long again, and the next commit renews one that has expired.
+- A repository can commit a `.sandbox-follow-paths` that names the paths its followers use. A commit that changes none of them no longer rebuilds their stacks. An expired stack is refused before it is built, not after.
 - `sb run --remote R --php 8.3 -- <command>` runs a command on a server in a throwaway container with the current files, committed or not, waits for it and prints a short result: exit code, seconds, test counts and failed tests. `--step NAME=COMMAND` runs several side by side, `--install` installs Composer and npm packages when a lock file changed, `--with PATH` sends a second checkout and `--get PATH` brings files back. The run goes on when the connection drops, and `--wait`, `--log`, `--stop` and `--list` work on it later. See [docs/quick-run.md](docs/quick-run.md).
 - Accepted job receipts name the command that waits for the job. `resume_cmd` waits up to 300 seconds, and `background_wait_cmd` waits as long as the job may run (at most 7200 seconds). `job-start`, `job-retry`, `job-matrix`, `exec --detach`, `test`, `test matrix`, `e2e`, `ci run` and `host` commands on a joined remote print both; plain output puts them on stderr.
 - `sb host stack up`, `sb host stack down` and `sb host apply` accept `--wait`: wait up to 480 seconds for the job, print its result, and exit 1 when it failed or 75 when it is still running.

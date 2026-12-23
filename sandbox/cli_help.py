@@ -214,6 +214,12 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "sb remote set-storage-floor my-remote --gb 30",
             args="NAME",
         ),
+        ("set-panel",): Leaf(
+            "Record where the server's web panel answers, so `host stack list` can give panel_url.",
+            ("--json",),
+            "sb remote set-panel my-remote http://my-server.my-tailnet.ts.net:8780",
+            args="NAME URL",
+        ),
         ("edge",): Leaf(
             "Inspect or remove Sandbox nginx routes on a remote.",
             ("--remove-route", "--confirm", "--json"),

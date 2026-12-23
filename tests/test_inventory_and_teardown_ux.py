@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -82,6 +82,25 @@ class StackListTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 payload = self.listed(_list_args(), entry={"panel_url": bad})
                 self.assertIsNone(payload["stacks"][0]["panel_url"])
+
+    def test_set_panel_records_the_address_the_rows_use(self):
+        from sandbox.commands import remote as remote_command
+        stored = {}
+        with patch.object(remote_command.sr, "get_remote", return_value={"ssh": "x"}), \
+                patch.object(remote_command.sr, "put_remote",
+                             side_effect=lambda name, **fields: stored.update({name: fields})):
+            def set_panel(url):
+                with redirect_stdout(io.StringIO()):
+                    remote_command.cmd_remote({}, SimpleNamespace(
+                        action="set-panel", name="box", ssh_url=url, json=True))
+            set_panel("http://box.tail.ts.net:8780/")
+            payload = self.listed(_list_args(), entry=stored["box"])
+            self.assertEqual(payload["stacks"][0]["panel_url"], "http://box.tail.ts.net:8780/hosting/box/pr-7")
+            stored.clear()
+            for bad in (None, "http://user:pw@box/", "http://box/path", "box:8780"):
+                with self.subTest(bad=bad), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    set_panel(bad)
+            self.assertEqual(stored, {})
 
     def test_name_and_query_filter_rows_and_are_reported(self):
         payload = self.listed(_list_args(name="pr-7"))

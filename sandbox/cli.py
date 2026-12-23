@@ -1016,11 +1016,13 @@ Per-project (each plugin carries its own sandbox.config.json):
             "Readiness (spec 063):\n"
             "  ./sb remote readiness [NAME] [--project-dir DIR] [--json]"
         ))
-    remote_p.add_argument("action", choices=["add", "list", "provision", "up", "down", "remove", "set-origin", "set-storage-floor", "rebind-host", "tailscale-ssh", "tailnet-access", "join", "service", "docker-pool", "domains", "plugins", "ssh", "edge", "pin", "network-range", "readiness", "coverage", "materialization"],
+    remote_p.add_argument("action", choices=["add", "list", "provision", "up", "down", "remove", "set-origin", "set-storage-floor", "set-panel", "rebind-host", "tailscale-ssh", "tailnet-access", "join", "service", "docker-pool", "domains", "plugins", "ssh", "edge", "pin", "network-range", "readiness", "coverage", "materialization"],
         help="add: register a VPS; list: show configured remotes + reachability; "
              "provision: install everything needed on a registered remote (idempotent); "
              "plugins: mirror the local pro-plugin store to the host so every remote "
              "instance offers those slugs on its wp-admin On-Demand page; "
+             "set-panel: record where the server's web panel answers (set-panel NAME URL), "
+             "so `host stack list` can give each stack's panel_url; "
              "rebind-host: keep recorded deployments valid after this remote's connection changed; "
              "tailscale-ssh: optional status/enable/disable of Tailscale SSH on the remote; "
              "tailnet-access: status/enable/disable letting every tailnet member use the "

@@ -359,7 +359,9 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
     # job-start takes no action word, so its one leaf has an empty path.
     "job-start": {
         (): Leaf(
-            "Start a detached durable job; a --remote job uploads --project-dir, a git checkout.",
+            "Start a detached durable job; a --remote job uploads --project-dir, a git checkout. "
+            "A container COMMAND starts with docker run --label "
+            "sandbox.job.cleanup=$SANDBOX_DURABLE_JOB_ID is removed when the job ends.",
             ("--remote", "--local", "--project-dir", "--workspace", "--cwd-relative", "--timeout",
              "--stall-seconds", "--profile", "--output-profile", "--request-id", "--wait",
              "--wait-timeout", "--json"),

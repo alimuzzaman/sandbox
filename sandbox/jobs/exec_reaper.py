@@ -359,12 +359,19 @@ def main(argv=None) -> int:
 def reconcile_into(result: dict, repository, **options) -> dict:
     """Add the outcome of the sweep run here (``options`` as for ``sweep``) to a reconcile result.
 
+    Ended jobs' labelled containers (``labelled_containers``) go in the same
+    pass and the same lists.
     ``exec_containers_removed`` lists the containers this sweep removed,
     ``exec_sweep_failures`` each one Docker did not remove (with its error),
     and ``exec_sweep_error`` why the sweep did not finish.
     """
     if isinstance(result, dict) and repository is not None:
+        from . import labelled_containers
         swept = sweep_quietly(repository, **options)
+        labelled = labelled_containers.remove_for_ended_jobs(repository)
+        swept = {"removed": [*(swept.get("removed") or []), *labelled["removed"]],
+                 "failed": [*(swept.get("failed") or []), *labelled["failed"]],
+                 "error": swept.get("error") or labelled["error"]}
         result["exec_containers_removed"] = swept.get("removed") or []
         if swept.get("failed"):
             result["exec_sweep_failures"] = swept["failed"]

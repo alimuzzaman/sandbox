@@ -16,6 +16,7 @@ from pathlib import Path
 
 from sandbox.core import *  # noqa: F401,F403
 
+from sandbox.ci import act
 from sandbox.registry import register
 from sandbox.jobs.models import CI_MAX_AGE_SECONDS
 
@@ -798,6 +799,7 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
            "--container-options", " ".join(["--add-host=host.docker.internal:host-gateway",
                                             *_container_limit_options(
                                                 _effective_container_limits(container_limits))]),
+           *act.CLEANUP_OPTIONS,
            "--pull=false"]
     for k, v in cell.items():
         cmd += ["--matrix", f"{k}:{v}"]
@@ -835,7 +837,7 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(cwd, 0o700)
         with sc.project_lock(RUNTIME_DIR / ".ci-act"):
-            res = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=timeout, env=env)
+            res = act.run(cmd, cwd=cwd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as exc:
         return {"status": "failed", "error": f"timed out after {timeout}s",
                 "cmd": " ".join(cmd),

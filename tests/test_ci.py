@@ -276,7 +276,7 @@ class TestNeutralizeWorkflowForSafety(unittest.TestCase):
 
 class TestActInvocation(unittest.TestCase):
     @patch("sandbox.commands.ci._core")
-    @patch("sandbox.commands.ci.subprocess.run")
+    @patch("sandbox.ci.act.run")
     @patch("sandbox.commands.ci._act_binary", return_value="act")
     def test_bind_keeps_declared_artifacts_in_the_workspace(self, _act, run, core):
         core.return_value.project_lock.return_value = nullcontext()
@@ -291,7 +291,7 @@ class TestActInvocation(unittest.TestCase):
         self.assertIn("--bind", run.call_args.args[0])
 
     @patch("sandbox.commands.ci._core")
-    @patch("sandbox.commands.ci.subprocess.run")
+    @patch("sandbox.ci.act.run")
     @patch("sandbox.commands.ci._act_binary", return_value="act")
     def test_event_is_passed_as_acts_first_positional(self, _act, run, core):
         core.return_value.project_lock.return_value = nullcontext()
@@ -305,7 +305,7 @@ class TestActInvocation(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][:2], ["act", "workflow_dispatch"])
 
     @patch("sandbox.commands.ci._core")
-    @patch("sandbox.commands.ci.subprocess.run")
+    @patch("sandbox.ci.act.run")
     @patch("sandbox.commands.ci._act_binary", return_value="act")
     def test_compose_http_port_is_available_to_act(self, _act, run, core):
         core.return_value.project_lock.return_value = nullcontext()
@@ -320,7 +320,7 @@ class TestActInvocation(unittest.TestCase):
         self.assertIn("WP_BASE_URL=http://host.docker.internal:8173", run.call_args.args[0])
 
     @patch("sandbox.commands.ci._core")
-    @patch("sandbox.commands.ci.subprocess.run")
+    @patch("sandbox.ci.act.run")
     @patch("sandbox.commands.ci._act_binary", return_value="act")
     def test_runtime_none_does_not_inject_runtime_environment(self, _act, run, core):
         core.return_value.project_lock.return_value = nullcontext()
@@ -360,7 +360,7 @@ class TestContainerLimits(unittest.TestCase):
             self.options("memory=2g", "memory=4g")
 
     @patch("sandbox.commands.ci._core")
-    @patch("sandbox.commands.ci.subprocess.run")
+    @patch("sandbox.ci.act.run")
     @patch("sandbox.commands.ci._act_binary", return_value="act")
     def test_limits_reach_the_job_container_with_the_host_gateway(self, _act, run, core):
         core.return_value.project_lock.return_value = nullcontext()
@@ -379,7 +379,7 @@ class TestContainerLimits(unittest.TestCase):
 
     def container_options(self, slice_unit, container_limits=None):
         with patch("sandbox.commands.ci._core") as core, \
-                patch("sandbox.commands.ci.subprocess.run") as run, \
+                patch("sandbox.ci.act.run") as run, \
                 patch("sandbox.commands.ci._act_binary", return_value="act"), \
                 patch("sandbox.commands.ci._CI_SLICE_UNIT", slice_unit), \
                 __import__("tempfile").TemporaryDirectory() as temp:
@@ -449,7 +449,7 @@ class TestAsRunner(unittest.TestCase):
 
     def act_command(self, **kwargs):
         with patch("sandbox.commands.ci._core") as core, \
-                patch("sandbox.commands.ci.subprocess.run") as run, \
+                patch("sandbox.ci.act.run") as run, \
                 patch("sandbox.commands.ci._act_binary", return_value="act"):
             core.return_value.project_lock.return_value = nullcontext()
             run.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")

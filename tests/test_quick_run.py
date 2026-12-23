@@ -3,6 +3,7 @@ in a folder made from the overlay's layers."""
 from __future__ import annotations
 
 import fcntl
+import gzip
 import json
 import os
 import re
@@ -10,12 +11,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from sandbox.commands import run as command
-from sandbox.quick_run import report, source
+from sandbox.quick_run import client, report, runner, source
 from tests.subprocess_support import run_test_process, synthetic_environment
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +35,7 @@ main()
 SSH = """#!/bin/sh
 for last; do :; done
 if [ -e "$FAKE/cut" ]; then rm "$FAKE/cut"; ( sleep 2; kill -9 $$ ) >/dev/null 2>&1 & fi
+if [ -e "$FAKE/slow" ]; then exec sleep 30; fi
 if [ -e "$FAKE/down" ]; then echo "ssh: connect to host box.test: refused" >&2; exit 255; fi
 HOME="$FAKE/server" exec sh -c "$last"
 """
@@ -40,11 +44,20 @@ DOCKER = r"""#!/usr/bin/env python3
 import os, re, shutil, signal, subprocess, sys
 fake, args = os.environ["FAKE"], sys.argv[1:]
 box = lambda name: os.path.join(fake, "containers", name)
+if os.path.exists(os.path.join(fake, "docker-broken")):
+    if args[0] != "run" and open(os.path.join(fake, "docker-broken")).read() in " ".join(args):
+        sys.exit(1)  # It does not answer for this run.
 if args[0] in ("kill", "rm"):
-    try:
-        os.killpg(int(open(box(args[-1])).read()), signal.SIGKILL)
-    except (OSError, ValueError):
-        pass
+    for name in args[1:]:
+        try:
+            os.killpg(int(open(box(name)).read()), signal.SIGKILL)
+            os.unlink(box(name))
+        except (OSError, ValueError):
+            pass
+    sys.exit(0)
+if args[0] == "ps":
+    run = args[-1].split("=")[-1]
+    print("\n".join(name for name in os.listdir(box("")) if name.startswith("sb-run-" + run)))
     sys.exit(0)
 if args[0] != "run":
     sys.exit(0)
@@ -67,11 +80,17 @@ for parent, _, names in os.walk(merged):
     for name in names:
         path = os.path.join(parent, name)
         before[path] = os.lstat(path).st_mtime_ns
-child = subprocess.Popen(argv, cwd=merged + options["--workdir"][0][len("/work"):], start_new_session=True)
-name = options["--name"][0]
-with open(box(name), "w") as stream:
+child = subprocess.Popen(argv, cwd=merged + options["--workdir"][0][len("/work"):], start_new_session=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # Its output ends with this process.
+title = options["--name"][0]
+with open(box(title), "w") as stream:
     stream.write(str(child.pid))
+while data := child.stdout.read1(1 << 16):
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
 code = child.wait()
+if os.path.exists(box(title)):
+    os.unlink(box(title))
 for parent, _, names in os.walk(merged):
     for name in names:
         path = os.path.join(parent, name)
@@ -122,19 +141,52 @@ class Arguments(unittest.TestCase):
             with self.assertRaises(command.Usage):
                 command.inner_paths([value], "--get")
 
+    def test_a_secret_inside_a_shell_line_is_seen_as_in_an_argv(self):
+        for argv in (["--step", "a=tool --password hunter2pass"], ["--", "tool --password hunter2pass; ls"],
+                     ["--", "sh", "-c", "tool --password hunter2pass"]):
+            with self.subTest(argv=argv), self.assertRaisesRegex(command.Usage, "secret"):
+                command.parse_steps(self.parse("--php", "8.3", *argv))
+        command.parse_steps(self.parse("--php", "8.3", "--step", "a=echo 'an open quote"))
+
+    def test_get_ends_in_a_sent_folder(self):
+        command.check_inside(["out", ".", "../core/out", "a/../b"], ["shop", "core"])
+        for path in ("..", "../other/x", "../../etc", "out/../../other"):
+            with self.subTest(path=path), self.assertRaises(command.Usage):
+                command.check_inside([path], ["shop", "core"])
+
 
 class Files(unittest.TestCase):
     def test_environment_files_and_new_credentials_stay_here(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
-            for name in ("a.php", ".env", ".env.local", ".env.example", "sub/.env.prod", "sub/service-account.json",
-                         "node_modules/x.js"):
+            logins = [".npmrc", ".netrc", ".pypirc", "sub/auth.json", "sub/service-account.json"]
+            for name in ("a.php", ".env", ".env.local", ".env.example", "sub/.env.prod", *logins, "node_modules/x.js"):
                 (root / name).parent.mkdir(exist_ok=True)
                 (root / name).write_text("x")
             tree = source.collect(root)
             self.assertEqual(sorted(tree.files), [".env.example", "a.php"])
-            self.assertEqual(sorted(tree.left_out), [".env", ".env.local", "sub/.env.prod",
-                                                     "sub/service-account.json"])
+            self.assertEqual(sorted(tree.left_out), sorted([".env", ".env.local", "sub/.env.prod", *logins]))
+
+    def test_a_file_behind_a_linked_folder_is_deleted_as_for_git(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, outside = Path(folder).resolve() / "shop", Path(folder).resolve() / "outside"
+            for place in (root / "dir", outside):
+                place.mkdir(parents=True)
+                (place / "a.txt").write_text(place.name)
+            for args in (["init", "-q"], ["add", "-A"]):
+                subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True,
+                               env=synthetic_environment({"HOME": folder}))
+            tree = source.collect(root)
+            self.assertEqual(list(tree.files), ["dir/a.txt"])
+            (root / "dir/a.txt").unlink()
+            (root / "dir").rmdir()
+            (root / "dir").symlink_to(outside)
+            self.assertEqual({path: entry[0] for path, entry in source.collect(root).files.items()}, {"dir": "link"})
+
+            sent = []  # The folder became a link after the files were listed.
+            channel = mock.Mock(write=lambda data: sent.append(data) or len(data))
+            client.upload(channel, [tree], [["dir/a.txt"]])
+            self.assertIn(b'"gone": true', gzip.decompress(b"".join(sent)))
 
 
 class Result(unittest.TestCase):
@@ -152,6 +204,150 @@ class Result(unittest.TestCase):
         self.assertTrue(lines[1].startswith("bad: exit 3"))
         self.assertIn("  line 499", text)
         self.assertIn("OK (12 tests, 30 assertions)", text)
+
+
+    def test_zero_needs_a_recorded_zero_of_every_step(self):
+        def code(code, *steps, result="finished"):
+            return report.exit_code({"exit_code": code, "result": result, "steps": [
+                {"name": "a", "status": "done", **step} for step in steps]})
+        self.assertEqual(code(0, {"exit_code": 0}), 0)
+        self.assertEqual(code(0, {"exit_code": 0}, {"exit_code": -9}), 125)
+        self.assertEqual(code(0, {"exit_code": 0}, {}), 125)
+        self.assertEqual(code(0), 125)
+        self.assertEqual(code(0, {"exit_code": 0}, result="lost"), 125)
+        self.assertEqual(code(-9, {"exit_code": 0}), 125)
+        self.assertEqual(code(None, {"exit_code": 0}), 125)
+        for steps, expected in (([0, 0], 0), ([0, 3], 3), ([0, -9], 125), ([0, None], 125), ([], 125),
+                                ([1, None], 125)):
+            self.assertEqual(runner.worst([{"exit_code": step} for step in steps]), expected, steps)
+
+    def test_a_step_of_a_lost_run_did_run(self):
+        state = {"id": "x", "exit_code": 125, "result": "lost", "steps": [{"name": "a", "status": "running"},
+                                                                          {"name": "b", "status": "waiting"}]}
+        shown = report.text(state, report.steps(state, Path("/nowhere")), Path("/nowhere"), 0)
+        self.assertIn("a: has no result\nb: did not run", shown)
+
+    def test_a_step_that_asked_git_is_told_that_git_is_not_sent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "a.log").write_text("fatal: not a git repository (or any of the parent directories): .git\n")
+            state = {"steps": [{"name": "a", "status": "done", "exit_code": 128}]}
+            self.assertIn(".git is not sent", report.steps(state, Path(folder))[0]["note"])
+            state["steps"][0]["exit_code"] = 0
+            self.assertNotIn("note", report.steps(state, Path(folder))[0])
+
+
+class Connection(unittest.TestCase):
+    def test_a_greeting_is_no_progress(self):
+        clock = [0.0]
+
+        class Greets:
+            def __init__(self, *_args):
+                self.left = [{"event": "hello"}, {"event": "state", "state": {"id": "x"}}]
+
+            def event(self):
+                if not self.left:
+                    raise client.ConnectionLost("cut")
+                return self.left.pop(0)
+
+            def close(self):
+                clock[0] += 5
+        with mock.patch.object(client, "Channel", Greets), mock.patch.object(client, "time", mock.Mock(
+                monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))):
+            with self.assertRaises(client.ConnectionLost):
+                client.follow({}, "x", started=True, folder=Path("/nowhere"), on_state=lambda _state: clock[0] < 5000
+                              or self.fail("it goes on for ever"))
+        self.assertLess(clock[0], 700)
+
+    def test_max_wait_holds_while_data_is_sent_and_fetched(self):
+        channel = object.__new__(client.Channel)
+        channel.buffer, channel.errors = b"", tempfile.TemporaryFile()
+        channel.process = subprocess.Popen(["sleep", "30"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(channel.process.wait)
+        self.addCleanup(channel.close)
+        os.set_blocking(channel.process.stdin.fileno(), False)
+        for act in (lambda: channel.write(b"x" * 10_000_000), channel.read, channel.event):
+            began = time.monotonic()
+            channel.until = began + .3
+            with self.assertRaises(client.WaitOver):
+                act()
+            self.assertLess(time.monotonic() - began, 5)
+
+    def test_nothing_is_written_through_a_link(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run, outside = Path(folder, "run"), Path(folder, "outside")
+            run.mkdir()
+            outside.mkdir()
+            (run / "files").symlink_to(outside)
+            with self.assertRaisesRegex(client.RunError, "is a link"):
+                client._place(run, "files/a/b.txt")
+            self.assertEqual(list(outside.iterdir()), [])
+
+
+class Server(unittest.TestCase):
+    """Parts of the runner that the end-to-end tests cannot see from outside."""
+
+    def request(self, **changes):
+        return {"trees": [{"key": "0" * 32, "name": "shop", "install": ["."]},
+                          {"key": "1" * 32, "name": "core", "install": ["."]}],
+                "get": [], "steps": [{"name": "run"}], **changes}
+
+    def test_the_runner_refuses_paths_outside_the_sent_folders_itself(self):
+        runner.check_request(self.request(get=["../core/x", "."]))
+        for get in ("..", "../other", "/etc/passwd", "a/../../../x"):
+            with self.subTest(get=get), self.assertRaises(runner.Refused):
+                runner.check_request(self.request(get=[get]))
+        for folder in ("..", "../core", "/etc", "a/../.."):
+            request = self.request()
+            request["trees"][0]["install"] = [folder]
+            with self.subTest(install=folder), self.assertRaises(runner.Refused):
+                runner.check_request(request)
+
+    def test_a_path_through_a_link_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "real/sub").mkdir(parents=True)
+            Path(folder, "real/composer.json").write_text('{"secret": 1}')
+            Path(folder, "link").symlink_to(Path(folder, "real"))
+            Path(folder, "linked.json").symlink_to(Path(folder, "real/composer.json"))
+            self.assertTrue(runner.own_path(folder, "real/sub"))
+            for path in ("link/sub", "link", "../x", "/etc", "real/../../x"):
+                self.assertIsNone(runner.own_path(folder, path), path)
+            self.assertEqual(runner.read_own(os.path.join(folder, "linked.json")), {})
+
+    def test_the_slot_is_freed_last_and_the_clean_up_container_is_shut_in(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "layers/1").mkdir(parents=True)
+            run, said = object.__new__(runner.Run), []
+            run.id, run.dir, run.state = "1223-000000-abcdef", folder, {"notes": []}
+            run.request = {"steps": [{"image": "php:8.3-cli"}]}
+            run.guard = threading.Lock()
+            run.free_slot = lambda code: said.append(("free", code))
+
+            def docker(*args, **_options):
+                said.append(args)
+                return subprocess.CompletedProcess(args, 0, "", "")
+            with mock.patch.object(runner, "docker", docker), mock.patch.object(runner, "wipe"):
+                run.finish("finished", 0, None)
+        self.assertEqual([item[0] for item in said], ["ps", "run", "ps", "free"])
+        clean = " ".join(said[1])
+        for option in ("--network none", "--cap-drop ALL", "--entrypoint sh", "no-new-privileges", "--read-only"):
+            self.assertIn(option, clean)
+        self.assertEqual(re.findall("--(?:volume|mount|cap-add) (\\S+)", clean),
+                         ["DAC_OVERRIDE", "FOWNER", f"{folder}/layers:/layers"])
+
+    def test_the_queue_is_asked_as_often_as_testq_does(self):
+        run, naps = object.__new__(runner.Run), []
+        run.save = run.holders = lambda **_fields: []
+
+        def lock(path, _flags):
+            return None if "slot" in path else 9
+
+        def sleep(seconds):
+            naps.append(seconds)
+            if len(naps) == 20:
+                raise runner.Stopped()
+        with mock.patch.object(runner, "lock", lock), mock.patch.object(runner.time, "sleep", sleep):
+            self.assertRaises(runner.Stopped, run.take_slot)
+        self.assertTrue(all(10 <= nap <= 11 for nap in naps) and len(set(naps)) > 1, naps)
 
 
 @unittest.skipIf(os.getuid() == 0, "sb run refuses a root login on the remote")
@@ -189,6 +385,27 @@ class EndToEnd(unittest.TestCase):
         done = self.sb("--json", *args, cwd=cwd)
         self.assertTrue(done.stdout, done.stderr)
         return done.returncode, json.loads(done.stdout), done.stderr
+
+    def settle(self):
+        """Until the processes of all runs have ended, clean-up included."""
+        for _ in range(200):
+            if not any(runner.alive(str(run)) for run in (self.server / "runs").iterdir()):
+                return
+            time.sleep(.1)
+        self.fail("a run does not end")
+
+    def until(self, path):
+        for _ in range(200):
+            if path.exists():
+                return
+            time.sleep(.1)
+        self.fail(f"no {path}")
+
+    def begin(self, *args, cwd=None):
+        """A run in the background, in the state that its command makes known with a file."""
+        return subprocess.Popen([sys.executable, "-c", DRIVER, "run", "--remote", "box", "--json", *args],
+                                env=self.env, cwd=cwd or self.project, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
 
     def log(self, answer, step="run"):
         return Path(answer["folder"], step + ".log").read_text()
@@ -256,7 +473,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("refused", answer["error"])
 
     def test_max_wait_leaves_it_running_and_stop_ends_only_an_own_run(self):
-        code, answer, _ = self.json("--php", "8.3", "--max-wait", "1", "--", "echo here; sleep 50")
+        code, answer, _ = self.json("--php", "8.3", "--max-wait", "12", "--", "echo here; sleep 50")
         self.assertEqual(code, 75)
         self.assertEqual(answer["wait_cmd"], f"sb run --remote box --wait {answer['id']}")
         done = self.sb("--stop", answer["id"], cwd=self.fake / "home")
@@ -290,11 +507,9 @@ class EndToEnd(unittest.TestCase):
     def test_two_runs_of_one_folder_at_once_do_not_see_each_other(self):
         """Each waits until the other has written its file, so they do overlap."""
         def begin(mine, other):
-            return subprocess.Popen(
-                [sys.executable, "-c", DRIVER, "run", "--remote", "box", "--json", "--timeout", "20", "--php", "8.3",
-                 "--", f"echo {mine} | tee a.txt {mine}.mark; touch $FAKE/{mine}; "
-                       f"while [ ! -e $FAKE/{other} ]; do sleep .1; done; cat *.mark a.txt"],
-                env=self.env, cwd=self.project, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            return self.begin("--timeout", "20", "--php", "8.3", "--",
+                              f"echo {mine} | tee a.txt {mine}.mark; touch $FAKE/{mine}; "
+                              f"while [ ! -e $FAKE/{other} ]; do sleep .1; done; cat *.mark a.txt")
         runs = {"first": begin("first", "second"), "second": begin("second", "first")}
         for name, process in runs.items():
             answer = json.loads(process.communicate(timeout=60)[0])
@@ -315,7 +530,7 @@ class EndToEnd(unittest.TestCase):
         for stream in held:
             self.addCleanup(stream.close)
             fcntl.flock(stream, fcntl.LOCK_EX)
-        code, answer, said = self.json("--php", "8.3", "--max-wait", "2", "--", "true")
+        code, answer, said = self.json("--php", "8.3", "--max-wait", "15", "--", "true")
         self.assertEqual(code, 75)
         self.assertIn("slot 1: /x/hub.sh since", said)
         self.assertFalse((self.fake / "docker.log").exists())
@@ -348,6 +563,125 @@ class EndToEnd(unittest.TestCase):
         self.json("--php", "8.3", "--", "sleep 1")
         self.assertFalse(run.exists())
         self.assertTrue(foreign.exists())
+
+
+    def test_other_bytes_with_the_same_size_and_time_are_sent(self):
+        file = self.project / "a.txt"
+        self.json("--php", "8.3", "--", "true")
+        info = file.stat()
+        file.write_text("two\n")
+        os.utime(file, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertEqual((file.stat().st_size, file.stat().st_mtime_ns), (info.st_size, info.st_mtime_ns))
+        self.assertEqual(self.log(self.json("--php", "8.3", "--", "cat", "a.txt")[1]), "two\n")
+
+    def test_a_step_ended_by_a_signal_fails_the_run_and_leaves_no_container(self):
+        code, answer, _ = self.json("--php", "8.3", "--step", "good=true", "--step",
+                                    "bad=echo $$ > $FAKE/pid; kill -9 $PPID; sleep 60")
+        self.assertEqual((code, answer["exit_code"]), (137, 137))
+        self.assertEqual(list((self.fake / "containers").iterdir()), [])
+        self.assertRaises(ProcessLookupError, os.kill, int((self.fake / "pid").read_text()), 0)
+
+    def test_a_failed_write_on_the_server_ends_the_container_before_the_run(self):
+        runs = self.server / "runs"
+        self.addCleanup(lambda: [run.chmod(0o700) for run in runs.iterdir()])
+        code, answer, _ = self.json("--php", "8.3", "--",
+                                    f"echo $$ > $FAKE/pid; chmod 500 {runs}/*; echo out; exec sleep 60")
+        self.assertEqual((code, answer["ok"]), (125, False))
+        self.assertRaises(ProcessLookupError, os.kill, int((self.fake / "pid").read_text()), 0)
+
+    def test_a_dead_runner_loses_its_containers_before_its_record(self):
+        process = self.begin("--php", "8.3", "--max-wait", "15", "--", "echo $$ > $FAKE/pid; exec sleep 60")
+        self.until(self.fake / "pid")
+        run = next((self.server / "runs").iterdir())
+        broken = self.fake / "docker-broken"
+        broken.write_text(run.name)
+        os.kill(json.loads((run / "state.json").read_text())["pid"], signal.SIGKILL)
+        self.assertEqual(json.loads(process.communicate(timeout=40)[0])["exit_code"], 125)
+        old = time.time() - 4 * 86400
+        os.utime(run, (old, old))
+        self.json("--php", "8.3", "--", "true")  # Docker does not answer: the record must stay.
+        self.settle()
+        self.assertTrue((run / "state.json").exists())
+        os.kill(int((self.fake / "pid").read_text()), 0)
+        broken.unlink()
+        os.utime(run, (old, old))
+        self.json("--php", "8.3", "--", "true")
+        self.settle()
+        self.assertRaises(ProcessLookupError, os.kill, int((self.fake / "pid").read_text()), 0)
+        self.assertFalse(run.exists())
+
+    def test_it_says_that_docker_does_not_answer(self):
+        broken = self.fake / "docker-broken"
+        broken.write_text("sb-run")
+        done = self.sb("--php", "8.3", "--max-wait", "15", "--", "true")
+        self.assertEqual(done.returncode, 75)
+        self.assertIn("Docker on the remote does not answer", done.stderr)
+        broken.unlink()
+        self.settle()
+
+    def test_clean_up_leaves_packages_that_a_run_uses(self):
+        (self.project / "composer.lock").write_text('{"packages": []}')
+        (self.project / "composer.json").write_text("{}")
+        process = self.begin("--php", "8.3", "--install", "--",
+                             "touch $FAKE/uses; until [ -e $FAKE/go ]; do sleep .1; done")
+        self.until(self.fake / "uses")
+        tree = next((self.server / "trees").iterdir())
+        layer = next((tree / "packages").iterdir())
+        other = self.fake / "core"
+        other.mkdir()
+        (other / "x").write_text("x")
+
+        def clean_up_much_later():
+            old = time.time() - 4 * 86400
+            for path in (layer, tree / ".sandbox-run"):
+                os.utime(path, (old, old))
+            self.json("--php", "8.3", "--", "sleep 1", cwd=other)
+        clean_up_much_later()
+        self.assertTrue((layer / "files/shop/vendor/autoload.php").exists())
+        (self.fake / "go").touch()
+        self.assertEqual(json.loads(process.communicate(timeout=40)[0])["exit_code"], 0)
+        self.settle()
+        clean_up_much_later()
+        self.settle()
+        self.assertFalse(tree.exists())
+
+    def test_install_does_not_follow_a_link_out_of_the_folder(self):
+        outside = self.fake / "outside"
+        outside.mkdir()
+        (outside / "composer.lock").write_text('{"packages": []}')
+        (self.project / "app").symlink_to(outside)
+        code, answer, _ = self.json("--php", "8.3", "--install", "app", "--", "true")
+        self.assertEqual((code, answer["result"]), (125, "refused"))
+        self.assertFalse((self.fake / "composer.log").exists())
+
+    def test_get_of_a_link_brings_nothing(self):
+        (self.fake / "outside").mkdir()
+        (self.fake / "outside/key").write_text("key")
+        code, answer, _ = self.json("--php", "8.3", "--get", "out", "--get", "in", "--",
+                                    "ln -s $FAKE/outside out; mkdir in; ln -s $FAKE/outside/key in/key; echo a > in/a")
+        self.assertEqual((code, [Path(path).name for path in answer["files"]]), (0, ["a"]))
+
+    def test_files_with_names_like_a_temporary_one_all_come_back(self):
+        _, answer, _ = self.json("--php", "8.3", "--get", "out", "--",
+                                 "mkdir out; echo whole > out/report; echo part > out/report.partial")
+        self.assertEqual({Path(path).name: Path(path).read_text() for path in answer["files"]},
+                         {"report": "whole\n", "report.partial": "part\n"})
+
+    def test_logs_on_the_server_are_for_their_owner_only(self):
+        self.server.mkdir()
+        (self.server / ".sandbox-run").touch()
+        self.server.chmod(0o755)
+        self.json("--php", "8.3", "--", "true")
+        for folder in (self.server, self.server / "runs", next((self.server / "runs").iterdir())):
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700, folder)
+
+    def test_max_wait_holds_while_the_connection_opens(self):
+        (self.fake / "slow").touch()
+        began = time.monotonic()
+        code, answer, _ = self.json("--php", "8.3", "--max-wait", "2", "--", "true")
+        self.assertEqual(code, 125)
+        self.assertIn("nothing ran", answer["error"])
+        self.assertLess(time.monotonic() - began, 12)
 
 
 class Registration(unittest.TestCase):

@@ -37,8 +37,8 @@ It does not run a site, a database, or a command on the host.
   call, so there is nothing to install or to keep compatible. The same connection
   carries the file list, the changed files, the events, the logs and the results.
 - **Rejected: rsync.** It needs its own connection, and macOS ships a version
-  without exact deletions for a file list. Comparing size, time and mode of each
-  file and sending the changed ones is little code.
+  without exact deletions for a file list. Comparing size, times, inode and mode of
+  each file, as Git does, and sending the changed ones is little code.
 - **Chosen: an overlay per step.** Hard links of the sent files are the read-only
   layer, the installed packages are another, and each step writes to its own. Docker
   mounts it, so the runner needs no root. A copy per step took longer and more disk;
@@ -53,7 +53,16 @@ It does not run a site, a database, or a command on the host.
 - A sent file is replaced, never written in place. Writing in place would change
   the files of a run that is using them.
 - The supervisor takes the locks with `flock`, like `testq`, and closes nothing
-  early: the slot is free only when its containers are gone.
+  early: the slot is free only when Docker says that its containers are gone and
+  the clean-up container has ended. A full disk changes nothing in that order.
+- A run whose process was killed keeps its record until its containers are gone.
+- It looks for a slot every 10 seconds, as `testq` does. Looking more often would
+  take the slot from people who wait with `testq`.
+- A run holds a shared lock on the packages of its folders to its end. Clean-up
+  removes packages only with the exclusive one.
+- The exit code is 0 only when every step has a recorded 0.
+- The runner checks `--get` and `--install` paths itself, and follows no link when
+  it copies on the host. A step can leave links to any path of the server.
 - A container's overlay folder may belong to root. It is removed with a container,
   not with `rm`.
 - Clean-up touches only folders below `~/.sandbox-run` that hold its marker file.
@@ -76,3 +85,7 @@ that is the SSH handshake, which 0016 does not let runs share.
 ## Decision Log
 
 - 2026-12-23: Proposed. Needs an independent review before merge.
+- 2026-12-23: Reviewed. Fixed paths and links that left the sent folders, the order
+  of clean-up, exit codes, the queue step and the limits of waiting.
+- 2026-12-23: Logs stay on the server as printed, in a folder only their owner can
+  open. Files Git tracks are sent whatever their name, except `.env*`.

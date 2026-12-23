@@ -93,6 +93,14 @@ def default_image(args) -> str | None:
     return image_name(value if name == "image" else name + value)
 
 
+def shell_words(line: str) -> list[str]:
+    """The words of a shell line, so that ``--password x`` is seen in it as in an argv."""
+    try:
+        return shlex.split(line)
+    except ValueError:  # A quote that is not closed; the shell says so.
+        return line.split()
+
+
 def parse_steps(args) -> list[dict]:
     from sandbox.services.redaction import argv_credential_classes
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -115,7 +123,8 @@ def parse_steps(args) -> list[dict]:
     for step in steps:
         if not step["image"]:
             raise Usage("say where to run it: --php 8.3, --node 22 or --image IMAGE")
-        found = argv_credential_classes(step.get("argv") or [step["shell"]])
+        argv = step.get("argv") or [step["shell"]]
+        found = {name: None for words in [argv, *map(shell_words, argv)] for name in argv_credential_classes(words)}
         if found:
             raise Usage(f"the command of step {step['name']!r} seems to hold a secret ({', '.join(found)}); "
                         "sb run does not send secrets")
@@ -141,6 +150,13 @@ def inner_paths(values: list[str], option: str) -> list[str]:
         if not value or value.startswith("/") or "\0" in value:
             raise Usage(f"{option} takes a path relative to the project, not {value!r}")
     return [os.path.normpath(value) for value in values]
+
+
+def check_inside(paths: list[str], names: list[str]) -> None:
+    """Each --get path, from the first folder, must end in one of the folders that are sent."""
+    for path in paths:
+        if os.path.normpath(os.path.join(names[0], path)).split("/")[0] not in names:
+            raise Usage(f"--get {path} is outside the folders that are sent")
 
 
 def beside(value: str) -> tuple[Path, str | None]:
@@ -200,6 +216,8 @@ def local_folder(run_id: str) -> Path:
     if not re.fullmatch(r"[0-9]{4}-[0-9]{6}-[0-9a-f]{6}", run_id):
         raise Usage(f"{run_id!r} is not the id of a run; sb run --list shows them")
     folder = runs_folder() / run_id
+    if folder.is_symlink():
+        raise Usage(f"{folder} is a link; sb run writes nothing through it")
     folder.mkdir(exist_ok=True, mode=0o700)
     (folder / MARKER).touch()
     return folder
@@ -223,7 +241,7 @@ class Progress:
     """Two or three lines on stderr: that it waits for a slot, and that it runs."""
 
     def __init__(self) -> None:
-        self.waited = self.accepted = self.running = False
+        self.waited = self.accepted = self.running = self.ending = False
 
     def __call__(self, state: dict) -> None:
         self.accepted = True
@@ -233,6 +251,9 @@ class Progress:
         if state["status"] == "running" and not self.running:
             self.running = True
             say("running")
+        if state["status"] == "ending" and not self.ending:
+            self.ending = True
+            say("Docker on the remote does not answer; the run ends when its containers are gone")
 
 
 def again(name: str, run_id: str, action: str = "--wait") -> str:
@@ -242,9 +263,9 @@ def again(name: str, run_id: str, action: str = "--wait") -> str:
 def finish(args, name: str, state: dict, folder: Path) -> int:
     from sandbox.quick_run import report
     from sandbox.services.redaction import redact_structure, redact_text
+    code = report.exit_code(state)
     rows = report.steps(state, folder)
     files = sorted(str(path) for path in (folder / "files").rglob("*") if path.is_file())
-    code = state["exit_code"]
     if args.json:
         print(json.dumps(redact_structure({
             "ok": code == 0, "id": state["id"], "remote": name, "result": state.get("result"), "exit_code": code,
@@ -252,27 +273,32 @@ def finish(args, name: str, state: dict, folder: Path) -> int:
             "folder": str(folder), "files": files}), sort_keys=True))
     else:
         print(redact_text(report.text(state, rows, folder, len(files))))
-    return min(code, 255)
-
-
-def pending(args, name: str, run_id: str, reason: str, code: int) -> int:
-    command = again(name, run_id)
-    if args.json:
-        print(json.dumps({"ok": False, "id": run_id, "remote": name, "result": "running", "reason": reason,
-                          "exit_code": code, "wait_cmd": command, "stop_cmd": again(name, run_id, "--stop")},
-                         sort_keys=True))
-    else:
-        print(f"{reason}; run {run_id} goes on.\nwait for it: {command}\nstop it:     {again(name, run_id, '--stop')}")
     return code
 
 
-def watch(args, name: str, target: dict, run_id: str, folder: Path, channel=None) -> int:
+def pending(args, name: str, run_id: str, reason: str, code: int, ended: bool = False) -> int:
+    command = again(name, run_id)
+    if args.json:
+        print(json.dumps({"ok": False, "id": run_id, "remote": name, "reason": reason,
+                          "result": "ended" if ended else "running",
+                          "exit_code": code, "wait_cmd": command, "stop_cmd": again(name, run_id, "--stop")},
+                         sort_keys=True))
+    else:
+        print(f"{reason}; run {run_id} {'has ended' if ended else 'goes on'}.\nwait for it: {command}\n"
+              f"stop it:     {again(name, run_id, '--stop')}")
+    return code
+
+
+def wait_limit(args) -> float | None:
+    return None if args.max_wait is None else time.monotonic() + args.max_wait
+
+
+def watch(args, name: str, target: dict, run_id: str, folder: Path, until: float | None, **started) -> int:
     from sandbox.quick_run import client
-    progress = Progress()
     try:
-        state = client.follow(target, run_id, channel, max_wait=args.max_wait, folder=folder, on_state=progress)
-    except client.WaitOver:
-        return pending(args, name, run_id, f"not finished after {args.max_wait} s", PENDING)
+        state = client.follow(target, run_id, until=until, folder=folder, on_state=Progress(), **started)
+    except client.WaitOver as over:
+        return pending(args, name, run_id, f"no result after {args.max_wait} s", PENDING, over.ended)
     except client.ConnectionLost as error:
         return pending(args, name, run_id, str(error), PENDING)
     except client.Interrupted:
@@ -288,6 +314,9 @@ def start(args) -> int:
                "get": inner_paths(args.get, "--get"),
                "id": time.strftime("%m%d-%H%M%S-") + secrets.token_hex(3)}
     install = inner_paths(args.install, "--install")
+    if any(path.split("/")[0] == ".." for path in install):
+        raise Usage("--install takes a folder of the project; the folders of --with are installed too")
+    until = wait_limit(args)
     name, target = choose_remote(args)
     folder = local_folder(request["id"])
 
@@ -300,6 +329,7 @@ def start(args) -> int:
             found.append((tree, {"key": folder_key(tree.root), "install": asked}))
         if len({tree.name for tree, _ in found}) != len(found):
             raise Usage("two folders have the same name; name one: --with PATH=NAME")
+        check_inside(request["get"], [tree.name for tree, _ in found])
         return found
 
     def told(count: int, size: int, sent: list) -> None:
@@ -312,8 +342,8 @@ def start(args) -> int:
                 + (f" and {len(left_out) - 8} more" if len(left_out) > 8 else ""))
 
     clean_up()
-    channel = client.start(target, request, trees, told)
-    return watch(args, name, target, request["id"], folder, channel)
+    channel = client.start(target, request, trees, told, until)
+    return watch(args, name, target, request["id"], folder, until, channel=channel, started=True)
 
 
 def show_log(args, name: str, target: dict) -> int:
@@ -344,7 +374,7 @@ def stop(args, name: str, target: dict) -> int:
                 raise client.RunError(f"there is no run {args.stop} on {name}")
         client.receive(channel, local_folder(args.stop))
     state = message["state"]
-    said = "stopped" if state.get("result") == "stopped" else f"had already ended (exit {state['exit_code']})"
+    said = "stopped" if state.get("result") == "stopped" else f"had already ended (exit {state.get('exit_code')})"
     print(json.dumps({"ok": True, "id": args.stop, "result": state.get("result")}) if args.json
           else f"run {args.stop} {said}")
     return 0
@@ -377,7 +407,7 @@ def cmd_run(_cfg, args) -> None:
             if args.command or args.step:
                 raise Usage("--wait, --log, --stop and --list take no command")
             name, target = choose_remote(args)
-            code = (watch(args, name, target, args.wait, local_folder(args.wait)) if args.wait else
+            code = (watch(args, name, target, args.wait, local_folder(args.wait), wait_limit(args)) if args.wait else
                     show_log(args, name, target) if args.log else
                     stop(args, name, target) if args.stop else show_list(args, name, target))
         else:
@@ -387,7 +417,7 @@ def cmd_run(_cfg, args) -> None:
     except (client.RunError, OSError, EOFError) as error:
         code = _fail(args, str(error) or type(error).__name__, FAILED)
     except client.Interrupted:
-        code = _fail(args, "stopped before the run began", INTERRUPTED)
+        code = _fail(args, "stopped while sending the files; sb run --list shows whether it began", INTERRUPTED)
     raise SystemExit(code)
 
 

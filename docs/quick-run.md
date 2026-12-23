@@ -36,13 +36,19 @@ log and its own exit code. A step may name its image: `--step lint@php7.4='php -
 - The worktree you are in, or `--project-dir`: tracked files and new files. The
   next run sends only what changed, and deletes what you deleted.
 - Not sent: files Git ignores, `.env*` files (unless the name says example or
-  sample), new files that look like credentials, and other repositories inside
-  the folder. The command names the last three.
+  sample), new files that look like credentials (such as `.npmrc`, `auth.json`,
+  `.netrc` or `.pypirc`), and other repositories inside the folder. The command
+  names the last three.
+- A file that Git tracks is sent even if its name looks like a credential, as
+  with `sb job-start`. Only `.env*` files are always held back.
+- `.git` is not sent. A tool that asks Git for the current commit fails there.
+- A link is sent as a link. What lies behind it is not sent.
 - `--with ../xspeed` sends a second folder and puts it beside the first one, as
   `../xspeed`. `--with PATH=NAME` gives it another name.
 - A folder without Git works too. `node_modules` is left out there.
 
-A command that seems to hold a password or token is refused.
+A command that seems to hold a password or token is refused, also inside a
+`--step` line.
 
 ## Packages
 
@@ -53,8 +59,10 @@ and the result says so.
 
 ## Files back
 
-`--get PATH` (repeatable) copies what a run made or changed there. Whole logs
-always come back. The result prints the folder; it is deleted after 3 days.
+`--get PATH` (repeatable) copies what a run made or changed there. The path must
+be in a folder that was sent; `../xspeed/x` works with `--with ../xspeed`. Links
+are left out. Whole logs always come back. The result prints the folder; it is
+deleted after 3 days.
 
 ## Waiting
 
@@ -62,7 +70,7 @@ A run goes on when the connection drops, and `sb run` connects again by itself.
 
 | | |
 |---|---|
-| `--max-wait 480` | stop waiting after 480 s; exit 75 and the command to wait again |
+| `--max-wait 480` | stop after 480 s, sending and fetching files included; exit 75 and the command to wait again |
 | `sb run --wait ID` | wait again and print the result |
 | `sb run --log ID` | fetch the logs so far and print the end |
 | `sb run --stop ID` | stop a run of this folder |
@@ -73,7 +81,8 @@ Ctrl-C ends the waiting, not the run.
 
 A server takes two runs at a time. `sb run` uses the two slots of `~/bin/testq`
 (`~/testq/slot1.lock` and `slot2.lock`), so runs by hand count too. When both are
-taken it says who has them and waits up to two hours.
+taken it says who has them and waits up to two hours. It looks every 10 seconds,
+as `testq` does, so neither gets a free slot more easily.
 
 ## Exit codes
 
@@ -83,7 +92,7 @@ taken it says who has them and waits up to two hours.
 | 2 | wrong use of `sb run` |
 | 75 | still running: run the printed command, do not start it again |
 | 124 | a step reached its time limit |
-| 125 | nothing ran, or the server lost the run |
+| 125 | nothing ran, the server lost the run, or a step has no known result |
 | 130 | you stopped waiting |
 | 143 | the run was stopped |
 
@@ -101,6 +110,9 @@ workspace and no Sandbox service on the server, only Docker and Python 3.8, and 
 runs are gone after 3 days. For a WordPress site, a database, a host command, or a
 result that must be kept, use `sb test`, `sb job-start` or `sb ci run`.
 
-On the server everything is in `~/.sandbox-run/`. A finished run's containers and
-copies go at once, and its state and logs after 3 days. So do sent files that no
-run used for 3 days.
+On the server everything is in `~/.sandbox-run/`, which only your server user can
+open. A finished run's containers and copies go at once, and its state and logs
+after 3 days. So do sent files that no run used for 3 days.
+
+The logs there are kept as the commands printed them. Secrets are blanked out only
+in what comes back to you, so do not print any.

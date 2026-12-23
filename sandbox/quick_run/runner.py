@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import json
 import os
+import random
 import re
 import select
 import shutil
@@ -34,12 +35,14 @@ SLOTS = (1, 2)
 MARKER = ".sandbox-run"
 KEEP_SECONDS = 3 * 86400
 QUEUE_SECONDS = 2 * 3600
+QUEUE_STEP = 10  # As ~/bin/testq, so neither gets a free slot first more often.
 INSTALL_SECONDS = 1800
 IDLE_SECONDS = 120  # An upload that stops this long is given up.
 MIN_FREE_BYTES = 3 * 1024 ** 3
 LOG_HEAD, LOG_TAIL = 40 * 1024 ** 2, 1024 ** 2
 FILES_BYTES = 500 * 1024 ** 2
 RUN_ID = re.compile(r"[0-9]{4}-[0-9]{6}-[0-9a-f]{6}")
+STEP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 COMPOSER_IMAGE = "composer:2"
 NODE_IMAGE = "node:22-bookworm"
 # The same way of starting a command in every image, with bash where it exists.
@@ -63,9 +66,13 @@ def emit(event, **fields):
 
 def write_json(path, value):
     temporary = "%s.%d.%d" % (path, os.getpid(), threading.get_ident())
-    with open(temporary, "w") as stream:
-        json.dump(value, stream)
-    os.replace(temporary, path)
+    try:
+        with open(temporary, "w") as stream:
+            json.dump(value, stream)
+        os.replace(temporary, path)
+    except OSError:
+        wipe(temporary)
+        raise
 
 
 def read_json(path, default=None):
@@ -119,8 +126,10 @@ def prepare_root():
             raise Refused("%s exists and was not made by sb run" % ROOT)
         os.makedirs(ROOT, 0o700, exist_ok=True)
         open(marker, "w").close()
+    os.chmod(ROOT, 0o700)  # Logs are kept here as they were printed.
     for name in ("trees", "runs", "cache", "locks"):
         os.makedirs(os.path.join(ROOT, name), exist_ok=True)
+        os.chmod(os.path.join(ROOT, name), 0o700)
     os.makedirs(QUEUE, exist_ok=True)
 
 
@@ -148,7 +157,66 @@ def docker(*args, **options):
                           stderr=subprocess.DEVNULL, universal_newlines=True, **options)
 
 
+def containers_gone(run_id, tries=None):
+    """Remove the containers of a run. True when Docker says that none is left.
+
+    Without ``tries`` it does not give up."""
+    attempt = 0
+    while True:
+        try:
+            found = docker("ps", "--all", "--quiet", "--filter", "label=sb-run.id=" + run_id, timeout=60)
+            if found.returncode == 0:
+                if not found.stdout.split():
+                    return True
+                docker("rm", "--force", *found.stdout.split(), timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        attempt += 1
+        if attempt == tries:
+            return False
+        time.sleep(min(.2 * attempt, 30))
+
+
 # -- the files ----------------------------------------------------------------
+
+def own_path(root, relative):
+    """The path below ``root``, or None when it leaves ``root`` or goes through a link."""
+    relative = os.path.normpath(relative)
+    if relative.startswith("/") or relative.split("/")[0] == "..":
+        return None
+    place = root
+    for part in relative.split("/"):
+        place = os.path.join(place, part)
+        if os.path.islink(place):
+            return None
+    return place
+
+
+def is_file(path):
+    """A file itself, not a link to one."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def check_request(request):
+    """What the client has checked too: names that become paths here stay below the sent folders."""
+    names = [tree["name"] for tree in request["trees"]]
+    if len(set(names)) != len(names) or len(set(tree["key"] for tree in request["trees"])) != len(names):
+        raise Refused("the same folder is given twice")
+    for tree in request["trees"]:
+        tree_dir(tree)
+        for folder in tree["install"]:
+            if "\0" in folder or os.path.normpath(folder).split("/")[0] in ("", ".."):
+                raise Refused("--install %r is outside the sent folder" % folder)
+    for path in request["get"]:
+        if "\0" in path or os.path.normpath(os.path.join(names[0], path)).split("/")[0] not in names:
+            raise Refused("--get %r is outside the sent folders" % path)
+    for step in request["steps"]:
+        if not STEP_NAME.fullmatch(step["name"]):
+            raise Refused("unsafe step name %r" % step["name"])
+
 
 def safe_path(path):
     if not isinstance(path, str) or not path or path.startswith("/") or "\0" in path \
@@ -158,7 +226,7 @@ def safe_path(path):
 
 
 def checked(files):
-    """{path: [kind, executable, size, mtime, link target]} with names that stay in their folder."""
+    """{path: [kind, executable, size, mtime, link target, ctime, inode]} with names that stay in their folder."""
     for path in files:
         safe_path(path)
         parent = os.path.dirname(path)
@@ -215,6 +283,7 @@ def receive(trees, incoming):
                 del files[head["path"]]
                 continue
             entry[1], entry[2], entry[3] = head["executable"], head["size"], head["mtime"]
+            entry[5], entry[6] = head["ctime"], head["inode"]
             name = os.path.join(incoming, "%d-%s" % (head["tree"], digest(head["path"])))
             with open(name, "wb") as target:
                 read_exact(stream, head["size"], target)
@@ -281,9 +350,8 @@ def start(request):
     prepare_root()
     if shutil.disk_usage(ROOT).free < MIN_FREE_BYTES:
         raise Refused("the remote has less than 3 GB of free disk space")
+    check_request(request)
     trees, run = request["trees"], run_dir(request["id"])
-    if len(set(tree["key"] for tree in trees)) != len(trees):
-        raise Refused("the same folder is given twice")
     os.mkdir(run, 0o700)
     lease = lock(os.path.join(run, "alive.lock"), fcntl.LOCK_EX)
     open(os.path.join(run, MARKER), "w").close()
@@ -330,14 +398,22 @@ def start(request):
 
 def watch(request, seconds=None):
     """Send each change of the state, then the logs and files. Ends when the client is gone."""
-    run, last, said, began = run_dir(request["id"]), None, 0, time.time()
-    if not os.path.isfile(os.path.join(run, "state.json")):
-        emit("unknown")
-        return
+    run, last, began = run_dir(request["id"]), None, time.time()
+    said = began
     while True:
         living = alive(run)
         state = read_json(os.path.join(run, "state.json"))
+        if state is None and living:  # The files have arrived and are being put in place.
+            time.sleep(.1)
+            if time.time() - said > 10:
+                emit("tick")
+                said = time.time()
+            continue
+        if state is None:
+            emit("unknown")
+            return
         if state["status"] != "done" and not living:
+            containers_gone(request["id"], tries=5)
             state.update(status="done", result="lost", exit_code=125)
             state["notes"].append("the run ended without a result; the server may have restarted")
         if state != last:
@@ -405,7 +481,7 @@ def stop(request):
                 os.kill(state["pid"], signal.SIGTERM)
                 break
             time.sleep(.1)
-    watch(request, seconds=45)
+    watch(request, seconds=45)  # Also removes the containers of a run that lost its process.
 
 
 def show_list(request):
@@ -431,6 +507,7 @@ class Run:
         self.state = read_json(os.path.join(self.dir, "state.json"))
         self.guard = threading.Lock()
         self.containers, self.stopping, self.serial, self.slot = {}, False, 0, None
+        self.used = []  # Locks on the packages this run uses, held to its end.
         self.got = set()  # The --get paths where a step made something.
 
     def save(self, target=None, **fields):
@@ -486,7 +563,7 @@ class Run:
                 told = True
             if time.time() > deadline:
                 raise Refused("no free slot in %d minutes" % (QUEUE_SECONDS // 60))
-            time.sleep(2 if turn else .5)
+            time.sleep(QUEUE_STEP + random.random() if turn else .5)
 
     def free_slot(self, code):
         if self.slot is not None:
@@ -517,7 +594,8 @@ class Run:
                    "--user", "%d:%d" % (os.getuid(), os.getgid()), "--cap-drop", "ALL",
                    "--security-opt", "no-new-privileges",
                    "--cpus", str(min(float(limits["cpus"]), os.cpu_count() or 1)),
-                   "--memory", limits["memory"], "--memory-swap", limits["memory"], "--pids-limit", "4096", "--shm-size", "1g",
+                   "--memory", limits["memory"], "--memory-swap", limits["memory"], "--pids-limit", "4096",
+                   "--shm-size", "1g",
                    "--cpu-shares", "256", "--oom-score-adj", "500", "--log-driver", "none", "--mount", mount,
                    "--workdir", os.path.join("/work", folder), "--env", "HOME=/tmp", "--env", "NO_COLOR=1",
                    *extra, "--entrypoint", "", image, *argv]
@@ -540,6 +618,12 @@ class Run:
         try:
             self.copy_log(process.stdout, os.path.join(self.dir, "logs", name + ".log"), step)
             code = process.wait()
+            if code < 0:  # The docker command was killed, not its container.
+                self.kill(title, process)
+                code = 128 - code
+        except BaseException:  # A full disk, for one: nobody would read the output or the time any more.
+            self.kill(title, process)
+            raise
         finally:
             timer.cancel()
             with self.guard:
@@ -580,10 +664,9 @@ class Run:
                 docker(*args, timeout=30)
                 process.wait(5)
                 return
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 continue
-        process.kill()  # It was still fetching the image or creating the container.
-        docker("rm", "--force", title, timeout=30)
+        process.kill()  # It was still fetching the image or creating the container. The end of the run looks again.
 
     def stop(self):
         with self.guard:
@@ -629,17 +712,25 @@ class Run:
                 read_json(os.path.join(known, name, "about.json"), {"folder": "."})
                 for name in (os.listdir(known) if os.path.isdir(known) else ()))} | {"."}
             for folder in sorted(folders):
-                base = os.path.normpath(os.path.join(self.dir, "src", tree["name"], folder))
+                source = os.path.join(self.dir, "src")
+                base = own_path(source, os.path.join(tree["name"], folder))
+                if base is None:
+                    if folder in asked:
+                        raise Refused("--install %s is a link; name the folder itself" % folder)
+                    continue
                 for kind, image, wanted in (("composer", COMPOSER_IMAGE, not node), ("npm", node_image, not php)):
-                    if wanted and os.path.isfile(os.path.join(base, LOCKS[kind])) \
+                    if wanted and is_file(os.path.join(base, LOCKS[kind])) \
                             and not os.path.isdir(os.path.join(base, MADE[kind])):
                         key = digest(json.dumps([kind, image, tree["name"], folder, tree["patches"],
-                                                 package_identity(base, kind)]))[:32]
+                                                 package_identity(source, base, kind)]))[:32]
                         yield tree, folder, kind, image, key, folder in asked
 
     def packages(self):
         """The layers with installed packages; installs what is asked for and not there yet."""
         layers, missing = [], []
+        # Shared by all runs that use these packages; clean_up removes none while one holds it.
+        self.used += [lock(os.path.join(ROOT, "locks", key + "-packages"), fcntl.LOCK_SH)
+                      for key in sorted(tree["key"] for tree in self.request["trees"])]
         for tree, folder, kind, image, key, asked in self.package_sets():
             layer = os.path.join(tree_dir(tree), "packages", key)
             if asked and not os.path.isdir(layer):
@@ -652,7 +743,8 @@ class Run:
                     % (os.path.normpath(os.path.join(tree["name"], folder)), MADE[kind])])
         if missing:
             self.save(status="installing")
-            turns = [lock(os.path.join(ROOT, "locks", key + "-packages"), fcntl.LOCK_EX)
+            self.used.append(lock(os.path.join(ROOT, "locks", "cache"), fcntl.LOCK_SH))
+            turns = [lock(os.path.join(ROOT, "locks", key + "-install"), fcntl.LOCK_EX)
                      for key in sorted({item[0]["key"] for item in missing})]
             results = []
             self.side_by_side([lambda item=item: results.append(self.install(*item)) for item in missing], 2)
@@ -697,7 +789,8 @@ class Run:
         new = layer + ".new"
         wipe(new)
         os.makedirs(os.path.join(new, "files"))
-        for parent, folders, _names in os.walk(os.path.join(upper, place)):
+        made = own_path(upper, place)  # The packages' own scripts ran there, and may have left links.
+        for parent, folders, _names in os.walk(made) if made else ():
             if MADE[kind] in folders:
                 source = os.path.join(parent, MADE[kind])
                 target = os.path.join(new, "files", os.path.relpath(source, upper))
@@ -736,11 +829,9 @@ class Run:
         inside = os.path.normpath(os.path.join(project, path))
         shown = os.path.relpath(inside, project) if inside == project or inside.startswith(project + "/") else inside
         target = os.path.join(self.dir, "get", *([step_name] if len(self.request["steps"]) > 1 else []))
-        place = upper
-        for part in inside.split("/"):
-            place = os.path.join(place, part)
-            if os.path.islink(place) or not os.path.lexists(place):
-                return []
+        place = own_path(upper, inside)
+        if place is None or not os.path.lexists(place):
+            return []
         found, total, skipped = [], 0, 0
         for parent, folders, names in os.walk(place) if os.path.isdir(place) else [
                 (os.path.dirname(place), [], [os.path.basename(place)])]:
@@ -764,7 +855,7 @@ class Run:
         return ["--get %s: %d links left out" % (path, skipped)] if skipped else []
 
     def work(self):
-        result, code = "finished", 125
+        result, code, message = "finished", 125, None
         try:
             self.save(pid=os.getpid())
             self.take_slot()
@@ -774,59 +865,90 @@ class Run:
             count = len(self.request["steps"])
             self.side_by_side([lambda number=number: self.step(number, layers) for number in range(count)],
                               self.request["limits"]["parallel"])
-            code = max(step["exit_code"] for step in self.state["steps"])
+            code = worst(self.state["steps"])
             for path in self.request["get"]:
                 if path not in self.got:
                     self.note("--get %s: nothing was made or changed there" % path)
         except Stopped:
             self.stop()
-            for process in list(self.containers.values()):
-                try:
-                    process.wait(40)
-                except subprocess.TimeoutExpired:
-                    pass
             result, code = "stopped", 143
         except Refused as error:
-            result = "refused"
-            self.note(str(error))
+            result, message = "refused", str(error)
         except Exception as error:  # noqa: BLE001 - the waiting client must get an answer
-            result = "error"
-            self.note("sb run failed on the remote: %s: %s" % (type(error).__name__, error))
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        self.free_slot(code)
-        self.save(status="done", result=result, exit_code=code, ended=time.time(), waiting_for=None)
-        remove_work(self.dir, self.id, self.request["steps"][0]["image"])
+            result, code = "error", 125
+            message = "sb run failed on the remote: %s: %s" % (type(error).__name__, error)
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            self.finish(result, code, message)
+
+    def finish(self, result, code, message):
+        """The slot is free only after the containers are gone and their files are removed."""
+        if not containers_gone(self.id, tries=5):
+            try:
+                self.save(status="ending")
+            except OSError:
+                pass
+            containers_gone(self.id)
+        end = dict(status="done", result=result, exit_code=code, ended=time.time(), waiting_for=None,
+                   notes=self.state["notes"] + ([message] if message else []))
+        try:
+            self.save(**end)
+            saved = True
+        except OSError:
+            saved = False
+        try:
+            remove_work(self.dir, self.id, [step["image"] for step in self.request["steps"]])
+            containers_gone(self.id)
+        finally:
+            self.free_slot(code)
+        if not saved:  # The disk was full, and has room now.
+            self.save(**end)
+
+
+def worst(steps):
+    """The exit code of the run: 0 only when every step has a recorded 0."""
+    codes = [step.get("exit_code") for step in steps]
+    known = [code for code in codes if type(code) is int and 0 <= code <= 255]
+    return max(known + ([] if known and len(known) == len(codes) else [125]))
 
 
 LOCKS = {"composer": "composer.lock", "npm": "package-lock.json"}
 MADE = {"composer": "vendor", "npm": "node_modules"}
 
 
-def package_identity(base, kind):
+def read_own(path):
+    """A JSON file of the sent folder; a link could lead anywhere on this host."""
+    return read_json(path, {}) if is_file(path) else {}
+
+
+def package_identity(source, base, kind):
     """What the installed packages depend on; an edit elsewhere in the package file installs nothing."""
     with open(os.path.join(base, LOCKS[kind]), "rb") as stream:
         parts = [hashlib.sha256(stream.read()).hexdigest()]
-    about = read_json(os.path.join(base, "composer.json" if kind == "composer" else "package.json"), {})
+    about = read_own(os.path.join(base, "composer.json" if kind == "composer" else "package.json"))
     if kind == "npm":
         parts += [about.get(name) for name in ("dependencies", "devDependencies", "optionalDependencies",
                                                "peerDependencies", "overrides", "workspaces")]
-        parts += [(about.get("scripts") or {}).get(name) for name in ("preinstall", "install", "postinstall", "prepare")]
+        parts += [(about.get("scripts") or {}).get(name)
+                  for name in ("preinstall", "install", "postinstall", "prepare")]
         return parts
     parts += [about.get(name) for name in ("require", "require-dev", "autoload", "autoload-dev", "config")]
     for section in ("autoload", "autoload-dev"):  # Composer writes the names of these classes into vendor/.
         for place in (about.get(section) or {}).get("classmap") or ():
-            place = os.path.join(base, place)
-            for parent, _folders, names in os.walk(place):
-                parts += sorted([os.path.join(parent, name)[len(base):],
-                                 os.stat(os.path.join(parent, name)).st_mtime_ns]
-                                for name in names if name.endswith((".php", ".inc")))
+            place = own_path(source, os.path.relpath(os.path.join(base, place), source))
+            found = [place] if place and is_file(place) else [
+                os.path.join(parent, name) for parent, _folders, names in os.walk(place or "")
+                for name in names if name.endswith((".php", ".inc"))]
+            for path in sorted(filter(is_file, found)):
+                with open(path, "rb") as stream:
+                    parts.append([os.path.relpath(path, base), hashlib.sha256(stream.read()).hexdigest()])
     return parts
 
 
 def without_private(source, target):
     """Put composer files without the packages that need an SSH key into the install layer; their names."""
-    lock_file = read_json(os.path.join(source, "composer.lock"), {})
-    about = read_json(os.path.join(source, "composer.json"), {})
+    lock_file = read_own(os.path.join(source, "composer.lock"))
+    about = read_own(os.path.join(source, "composer.json"))
     private = {package["name"]: package["source"]["url"]
                for part in ("packages", "packages-dev") for package in lock_file.get(part) or ()
                if re.match(r"git@|ssh://", (package.get("source") or {}).get("url") or "")}
@@ -849,16 +971,22 @@ def without_private(source, target):
     return sorted(private)
 
 
-def remove_work(run, run_id, image):
+def remove_work(run, run_id, images):
     """Remove the files of an ended run; its state, logs and requested files stay."""
     layers = os.path.join(run, "layers")
     wipe(os.path.join(run, "src"))
     wipe(layers)
-    if os.path.isdir(layers):
-        # Overlay leaves folders of root in its work folder. Only root in a container can remove them.
-        docker("run", "--rm", "--network", "none", "--user", "0:0", "--label", "sb-run.id=" + run_id,
-               "--log-driver", "none", "--volume", layers + ":/layers", "--entrypoint", "", image,
-               "sh", "-c", "rm -rf /layers/*", timeout=300)
+    # Overlay leaves folders of root in its work folder. Only root in a container can remove them.
+    for image in dict.fromkeys(images):
+        if not os.path.isdir(layers) or os.path.islink(layers):
+            return
+        try:
+            docker("run", "--rm", "--network", "none", "--user", "0:0", "--cap-drop", "ALL",
+                   "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--security-opt", "no-new-privileges",
+                   "--read-only", "--label", "sb-run.id=" + run_id, "--log-driver", "none",
+                   "--volume", layers + ":/layers", "--entrypoint", "sh", image, "-c", "rm -rf /layers/*", timeout=300)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         wipe(layers)
 
 
@@ -872,15 +1000,19 @@ def clean_up(own_id):
                 or not os.path.isfile(os.path.join(run, MARKER)) or alive(run):
             continue
         age = now - os.stat(run).st_mtime
+        left = [part for part in ("layers", "src") if os.path.isdir(os.path.join(run, part))]
+        if not left and age <= KEEP_SECONDS:
+            continue
+        # A process that was killed leaves its containers running; without its record nobody would find them.
+        if not containers_gone(name, tries=5):
+            continue
+        if left and (age > 600 or os.path.isfile(os.path.join(run, "state.json"))):
+            request = read_json(os.path.join(run, "request.json"), {})
+            remove_work(run, name, [step["image"] for step in request.get("steps", ())] or [NODE_IMAGE])
+            if not containers_gone(name, tries=5):
+                continue
         if age > KEEP_SECONDS:
             wipe(run)
-        elif age > 600 and (os.path.isdir(os.path.join(run, "layers")) or os.path.isdir(os.path.join(run, "src"))):
-            left = docker("ps", "--all", "--quiet", "--filter", "label=sb-run.id=" + name, timeout=60).stdout.split()
-            if left:
-                docker("rm", "--force", *left, timeout=60)
-            request = read_json(os.path.join(run, "request.json"), {})
-            image = request["steps"][0]["image"] if request.get("steps") else NODE_IMAGE
-            remove_work(run, name, image)
     parent = os.path.join(ROOT, "trees")
     for name in os.listdir(parent):
         tree = os.path.join(parent, name)
@@ -890,20 +1022,28 @@ def clean_up(own_id):
         handle = lock(os.path.join(ROOT, "locks", name), fcntl.LOCK_EX | fcntl.LOCK_NB)
         if handle is None:
             continue
+        unused = lock(os.path.join(ROOT, "locks", name + "-packages"), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
+            if unused is None:
+                continue
             if now - os.stat(marker).st_mtime > KEEP_SECONDS:
                 wipe(tree)
                 continue
             known = os.path.join(tree, "packages")
             for key in os.listdir(known) if os.path.isdir(known) else ():
-                if now - os.stat(os.path.join(known, key)).st_mtime > KEEP_SECONDS:
+                if key.endswith(".new") or now - os.stat(os.path.join(known, key)).st_mtime > KEEP_SECONDS:
                     wipe(os.path.join(known, key))
         finally:
-            os.close(handle)
-    for name in os.listdir(os.path.join(ROOT, "cache")):
-        path = os.path.join(ROOT, "cache", name)
-        if now - os.stat(path).st_mtime > KEEP_SECONDS:
-            wipe(path)
+            for held in (handle, unused):
+                if held is not None:
+                    os.close(held)
+    unused = lock(os.path.join(ROOT, "locks", "cache"), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if unused is not None:
+        for name in os.listdir(os.path.join(ROOT, "cache")):
+            path = os.path.join(ROOT, "cache", name)
+            if now - os.stat(path).st_mtime > KEEP_SECONDS:
+                wipe(path)
+        os.close(unused)
 
 
 def supervise(run_id, lease):

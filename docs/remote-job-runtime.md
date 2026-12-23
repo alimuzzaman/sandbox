@@ -156,7 +156,8 @@ development, and isolated labels for matrix cells:
 
 `sb e2e --remote` needs Node.js on the server. It asks first, and without Node it
 fails with `playwright_node_missing` (exit 1) before it uploads anything or starts a
-job. Otherwise it returns when the jobs are accepted, not when the tests end; run the
+job. The Node has to be on the PATH of a plain `ssh` command: these jobs do not read
+login files such as `~/.profile`. Otherwise it returns when the jobs are accepted, not when the tests end; run the
 wait command it prints to get the result.
 
 Remote `exec` without `--detach` waits for the accepted job's terminal status and

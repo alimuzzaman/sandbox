@@ -56,10 +56,14 @@ class ExecClientTests(unittest.TestCase):
 
     def test_normal_joined_exec_uses_server_selector_original_command_and_receipt(self):
         result = self.invoke()
-        self.observe.assert_called_once_with("box", target=None, name="named", environment=None)
+        record = self.lookup.return_value
+        self.observe.assert_called_once_with("box", target=None, name="named", environment=None,
+                                             registration=record)
         self.capabilities.assert_called_once()
         kwargs = self.submit.call_args.kwargs
         self.assertIs(kwargs["installed"], self.installed)
+        self.assertIs(kwargs["registration"], record)
+        self.assertIs(self.read.call_args.kwargs["registration"], record)
         self.assertEqual(self.read.call_args.kwargs["wait_seconds"], client.RESULT_WAIT_SECONDS)
         self.assertEqual(kwargs["argv"], ["printf", "--", "hello"])
         self.assertEqual(kwargs["request_id"], "original-exec")
@@ -491,3 +495,79 @@ class ExecClientTests(unittest.TestCase):
         self.submit.assert_called_once()
         self.read.assert_called_once()
         self.sleep.assert_not_called()
+
+
+class ReboundAliasTests(unittest.TestCase):
+    """The alias starts to name another machine while one command runs."""
+
+    def run_command(self, rebound_at):
+        from tests.test_server_cli import OWNER
+        from tests.test_server_cli_target_observation import snapshot
+        from sandbox.application import server_cli_targets as targets
+        first = {"joined": True, "provisioned": True, "control_transport": "tailscale",
+            "ssh": "deploy@203.0.113.20", "tailscale_host": "100.64.1.2",
+            "control_identity": {"schema_version": 1, "target_identity": OWNER.target_identity},
+            "mcp_service": {"ownership_marker": OWNER.ownership_marker, "runtime_revision": OWNER.runtime_revision}}
+        seen, sent = set(), []
+
+        def get_remote(_name, **_options):
+            return {**first, "tailscale_host": "100.64.9.9"} if rebound_at in seen else first
+
+        def control(_self, _name, argv, **_options):
+            if "--inspect-host-target" in argv:
+                return {"ok": True, **snapshot()}
+            return {"ok": True, "target_identity": OWNER.target_identity,
+                "ownership_marker": OWNER.ownership_marker, "runtime_revision": OWNER.runtime_revision,
+                "server_exec_capabilities": [execute.CONTRACT],
+                "server_exec_capture_capabilities": ["job.server-cli.capture-artifact.v1"]}
+
+        def identity(*_args, **_options):
+            seen.add("authenticated")
+            return {"target_identity": OWNER.target_identity}
+        observe = targets.observe_server_cli_target
+
+        def observed(*args, **options):
+            value = observe(*args, **options)
+            seen.add("observed")
+            return value
+
+        def send(_self, argv, **options):
+            sent.append((argv, os.read(options["stdin"], 64)))
+            return SimpleNamespace(returncode=1, stdout='{"ok": false, "status": "refused"}', stderr="",
+                termination_reason=None, stdout_truncated=False, stderr_truncated=False)
+        args = Namespace(action="exec", remote="box", name="fixture", target=None, environment=None,
+            service="wordpress", exec_argv=["cat"], timeout=30, json=True, request_id="original-exec")
+        output, (read_fd, write_fd) = io.StringIO(), os.pipe()
+        os.write(write_fd, b"private input")
+        os.close(write_fd)
+        self.addCleanup(os.close, read_fd)
+        lookup = lambda _record: "/srv/sb"
+        lookup.shell_word = lambda _record: "/srv/sb"
+        with patch.object(sdk, "server_cli_context_if_selected", return_value=None), \
+                patch("sandbox.core._remote.get_remote", side_effect=get_remote), \
+                patch("sandbox.core._remote.remote_sb_path", lookup), \
+                patch("sandbox.transports.remote_jobs.RemoteJobTransport.control", control), \
+                patch("sandbox.resources.context.authenticated_target_identity", side_effect=identity), \
+                patch.object(targets, "observe_server_cli_target", observed), \
+                patch("sandbox.services.process.BoundedProcessRunner.run", send), \
+                patch("sandbox.hosting.host_exec.stdin_source", return_value=read_fd), \
+                redirect_stdout(output), self.assertRaises(SystemExit):
+            client.dispatch_exec_if_selected(args)
+        return json.loads(output.getvalue()), sent
+
+    def test_stdin_never_reaches_a_machine_that_was_not_authenticated(self):
+        for moment, code in (("authenticated", "server_cli_exec_unavailable"),
+                             ("observed", "server_cli_exec_identity_changed")):
+            with self.subTest(moment=moment):
+                payload, sent = self.run_command(moment)
+                self.assertEqual(sent, [])
+                self.assertEqual((payload["code"], payload["acceptance"]), (code, "not_accepted"))
+
+    def test_an_unchanged_alias_is_sent_the_input_once(self):
+        payload, sent = self.run_command("never")
+        self.assertEqual([item[1] for item in sent], [b"private input"])
+        self.assertEqual(payload["code"], "server_cli_exec_refused")
+
+
+if __name__ == "__main__":
+    unittest.main()

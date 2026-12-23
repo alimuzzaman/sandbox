@@ -256,7 +256,7 @@ class DockerEngineReadTests(unittest.TestCase):
                 patch.object(gate, "_environment", return_value={"DOCKER_HOST": "unix://" + sock_path}), \
                 patch.object(gate.subprocess, "run", side_effect=AssertionError("docker CLI should not run")):
             ids, lines = selection._compose_containers_socket(sock_path, owner.uid, proj, check=lambda: None)
-            self.assertEqual(ids, [wp_id[:12], db_id[:12]])
+            self.assertEqual(ids, [wp_id, db_id])
             self.assertEqual(len(lines), 2)
             observed = gate._observe_bound(owner, snapshot)
             self.assertEqual(observed[0][0], "wordpress")
@@ -306,7 +306,7 @@ class DockerEngineReadTests(unittest.TestCase):
 
         def run(argv):
             if argv[:2] == ["docker", "ps"]:
-                out = full_id[:12] + "\n"
+                out = (full_id if "--no-trunc" in argv else full_id[:12]) + "\n"
             elif argv[:2] == ["docker", "inspect"]:
                 out = json.dumps([labels[k] for k in selection._COMPOSE_PROJECTION_LABELS]) + "\n"
             elif "rev-parse" in argv:
@@ -335,6 +335,8 @@ class DockerEngineReadTests(unittest.TestCase):
                 docker_socket=(sock_path, owner.uid))
         self.assertEqual(sock_snap["services"], cli_snap["services"])
         self.assertEqual(sock_snap["services"], (("web", 1, full_id[:12]),))
+        self.assertEqual(sock_snap["containers"], (("web", 1, full_id),))
+        self.assertEqual(cli_snap["containers"], sock_snap["containers"])
         self.assertEqual(sock_snap["fingerprint"], cli_snap["fingerprint"])
 
 

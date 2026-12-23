@@ -108,9 +108,10 @@ class NoSourceReceiverTests(unittest.TestCase):
 
 class NoSourceClientTests(unittest.TestCase):
     def invoke(self, *, payload=None, terminated=None, output_mode='utf8', installed=None,
-               sb_path=None, target=None):
+               sb_path=None, target=None, started_with=None):
         record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',
             'ssh': 'deploy@203.0.113.20', 'tailscale_host': '100.64.1.2', 'front_door': 'nginx',
+            'control_identity': {'schema_version': 1, 'target_identity': OWNER.target_identity},
             'mcp_service': {'ownership_marker': OWNER.ownership_marker, 'runtime_revision': OWNER.runtime_revision}}
         self.calls = []
         def run(argv, **kwargs):
@@ -154,7 +155,8 @@ class NoSourceClientTests(unittest.TestCase):
                     mock.patch.object(_remote, 'deploy_exact_working_tree', side_effect=AssertionError('no controller source')):
                 return execute.submit_server_cli_exec('box', snapshot=target or snapshot(), service='wordpress',
                     argv=['cat'], stdin_fd=original.fileno(), request_id='original-exec', timeout_seconds=30,
-                    output_mode=output_mode, installed=installed)
+                    output_mode=output_mode, installed=installed,
+                    registration={**record, **(started_with or {})})
 
     def capabilities(self, **changes):
         return lambda: {'ok': True, 'target_identity': OWNER.target_identity,
@@ -177,6 +179,20 @@ class NoSourceClientTests(unittest.TestCase):
         with self.assertRaises(ServerCLIUnavailable):
             self.invoke(installed=self.capabilities(), target={**snapshot(), 'runtime_revision': 'f' * 24})
         self.assertEqual(self.calls, [])
+
+    def test_stdin_is_never_sent_to_a_registration_other_than_the_observed_one(self):
+        for change in ({'tailscale_host': '100.64.9.9'}, {'ssh': 'other@203.0.113.20'},
+                       {'control_url': 'http://100.64.9.9:9000'}, {'control_identity': None},
+                       {'control_identity': {'schema_version': 1, 'target_identity': 'f' * 24}}):
+            with self.subTest(change=change), self.assertRaises(execute.ServerCLIExecRefused) as refused:
+                self.invoke(installed=self.capabilities(), started_with=change)
+            self.assertEqual(refused.exception.code, 'server_cli_exec_identity_changed')
+            self.assertEqual(self.calls, [])
+
+    def test_a_newer_recorded_revision_or_capability_is_still_the_same_registration(self):
+        change = {'capabilities': ['job.exec'], 'mcp_service': {
+            'ownership_marker': OWNER.ownership_marker, 'runtime_revision': '1' * 24}}
+        self.assertEqual(self.invoke(installed=self.capabilities(), started_with=change)['job_id'], 'a' * 32)
 
     def test_no_source_submission_uses_private_keyless_tailnet_and_exact_original_stdin_once(self):
         receipt = self.invoke()

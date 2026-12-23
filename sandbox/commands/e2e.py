@@ -95,8 +95,10 @@ def _playwright_browser_preflight(
 def _remote_node_preflight(remote_name: str) -> dict | None:
     """Refuse a remote that has no Node before anything is uploaded or accepted.
 
-    Its jobs run with the PATH of the same non-interactive shell. Only a clear
-    "no" refuses; without an answer the submission reports its own failure.
+    Its jobs are matrix jobs: the server starts their argv directly, with the
+    PATH of the plain ssh shell that submits them, never through ``sh -lc``. So
+    Node that only a login shell finds does not help them. Only a clear "no"
+    refuses; without an answer the submission reports its own failure.
     """
     from sandbox.core import _remote
     try:

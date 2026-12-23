@@ -333,7 +333,8 @@ def read_exec_capabilities_beside(remote_name, record):
 
 
 def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, request_id,
-                           timeout_seconds=300, output_mode='artifact', reobserve=None, installed=None):
+                           timeout_seconds=300, output_mode='artifact', reobserve=None, installed=None,
+                           registration=None):
     """Send original stdin by FD, without a controller checkout or secret source.
 
     ``reobserve`` (optional) returns a fresh target snapshot. It is used only
@@ -341,15 +342,16 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
     that refusal proves no job was accepted, so the same request id is sent
     again with the same retained stdin, bounded by the original deadline.
 
-    ``installed`` (optional) is ``read_exec_capabilities_beside``'s answer. It
-    says this same command also just observed ``snapshot``, which proves the
-    target's authenticated identity, so that is not read a second time: the
-    server refuses before acceptance when identity, marker or revision differ
-    from the selector sent here.
+    ``installed`` (optional) is ``read_exec_capabilities_beside``'s answer, and
+    ``registration`` the record both it and ``snapshot`` were read with. That
+    observation authenticated the target's identity, so it is not read a second
+    time. It proves nothing about another machine: if the alias names a
+    different endpoint or pin by now, this refuses before any stdin leaves.
     """
     import os
     from sandbox.core import _remote
     from sandbox.resources.context import authenticated_target_identity
+    from sandbox.application.server_cli_registration import same_registration
     from sandbox.application.server_cli_targets import validate_target_snapshot
     from sandbox.services.process import BoundedProcessRunner
     from sandbox.remote_runtime.verdict import strict_requested
@@ -376,6 +378,9 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
     if (not isinstance(record, dict) or record.get('joined') is not True
             or record.get('control_transport') != 'tailscale'):
         raise ServerCLIUnavailable('server exec requires the admitted joined Tailnet target')
+    if installed is not None and not same_registration(registration, record):
+        raise ServerCLIExecRefused('server_cli_exec_identity_changed',
+                                   'the remote registration changed; no job was submitted')
     binding = record.get('mcp_service') or {}
     owner = SimpleNamespace(target_identity=identity['target_identity'],
         ownership_marker=binding.get('ownership_marker'), runtime_revision=binding.get('runtime_revision'))
@@ -580,16 +585,19 @@ def recover_server_cli_exec_acceptance(remote_name, unknown, *, budget_seconds=A
 
 
 def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait_seconds=0,
-                                target_identity=None):
+                                registration=None):
     """One bounded retained observation, never child-stdio streaming or replay.
 
     ``wait_seconds`` lets the server hold the first output read until the job
     prints its result, which it does last. The job's status still decides.
-    ``target_identity`` is the identity this same command authenticated before
-    it submitted; the job row must still carry the receipt's whole provenance,
-    which names that target, so no other server can answer for it.
+    That hold has its own share of the budget, so the status and an ordinary
+    output read always have time left.
+    ``registration`` is the record this same command authenticated before it
+    submitted. While the alias still names that endpoint and machine, its pin is
+    the identity; otherwise the identity is authenticated again.
     """
     from sandbox.core import _remote
+    from sandbox.application.server_cli_registration import pinned_machine, same_registration
     from sandbox.application.server_cli_result_wait import EarlyResult
     from sandbox.resources.context import authenticated_target_identity
     from sandbox.transports.remote_jobs import RemoteJobTransportError
@@ -614,10 +622,14 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait
             raise ServerCLIExecObservationUnavailable(receipt)
         return value
     try:
-        if target_identity is None:
+        record = (_remote.get_remote(remote_name, budget_seconds=remaining())
+                  if registration is not None else None)
+        if same_registration(registration, record):
+            target_identity = pinned_machine(record)
+        else:
             target_identity = authenticated_target_identity(
                 remote_name, budget_seconds=remaining())['target_identity']
-        record = _remote.get_remote(remote_name, budget_seconds=remaining())
+            record = _remote.get_remote(remote_name, budget_seconds=remaining())
         if (not isinstance(record, dict) or record.get('joined') is not True
                 or record.get('control_transport') != 'tailscale'
                 or target_identity != proof.get('server_cli.target_identity')
@@ -625,9 +637,9 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait
             raise ServerCLIExecObservationUnavailable(receipt)
         transport = _transport(remote_name, record)
         output = ['job-output', receipt['job_id'], '--stream', 'stdout', '--encoding', 'base64', '--max-bytes', '65536']
-        def control(argv):
-            return transport.control(remote_name, argv, timeout=remaining())
-        early = EarlyResult(control, receipt['job_id'], output, wait_seconds) if wait_seconds else None
+        def control(argv, limit=None):
+            return transport.control(remote_name, argv, timeout=remaining() if limit is None else limit)
+        early = EarlyResult(control, receipt['job_id'], output, wait_seconds, remaining) if wait_seconds else None
         state = transport.control(remote_name, ['job-status', receipt['job_id']], timeout=remaining())
         if not isinstance(state, dict):
             raise ServerCLIExecObservationUnavailable(receipt)

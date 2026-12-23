@@ -273,6 +273,25 @@ class TestDurableRemoteE2EShards(unittest.TestCase):
                 self.node = answer
                 self.assertIsNone(e2e._remote_node_preflight("vps"))
 
+    def test_node_only_a_login_shell_finds_counts_as_missing(self):
+        # Matrix jobs start their argv directly with the plain ssh shell's PATH
+        # (tests/test_remote_ci_jobs.py pins that argv), so such a Node cannot run them.
+        import subprocess
+        tools = self.root / "login-tools"
+        tools.mkdir()
+        (tools / "node").write_text("#!/bin/sh\n")
+        (tools / "node").chmod(0o755)
+        (self.root / ".profile").write_text(f"PATH={tools}:$PATH\n")
+
+        def answer(_remote, command, **_options):
+            return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=20,
+                                  env={"HOME": str(self.root), "PATH": self.path})
+        with patch("sandbox.core._remote.ssh_run", answer):
+            self.path = str(self.root)
+            self.assertEqual(e2e._remote_node_preflight("vps")["code"], "playwright_node_missing")
+            self.path = str(tools)
+            self.assertIsNone(e2e._remote_node_preflight("vps"))
+
     def test_remote_capacity_admission_is_rethrown_for_the_cli_boundary(self):
         decision = evaluate_network_capacity({"status": "partial"}, remote_name="vps")
         admission = RemoteJobAdmissionError(decision)

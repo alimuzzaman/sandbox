@@ -2,6 +2,7 @@
 import base64
 import copy
 import json
+import threading
 import unittest
 from unittest import mock
 
@@ -40,26 +41,30 @@ def page(data, *, more=False, cursor='next-page'):
         'data': base64.b64encode(data).decode(), 'bytes_read': len(data), 'has_more': more, 'cursor': cursor}
 
 
+def registration(**changes):
+    # A new compatible service revision does not rewrite the original
+    # job's revision; read-only ledger observation must keep that binding.
+    return {'joined': True, 'control_transport': 'tailscale', 'tailscale_host': '100.64.1.2',
+        'control_identity': {'schema_version': 1, 'target_identity': OWNER.target_identity},
+        'mcp_service': {'ownership_marker': OWNER.ownership_marker, 'runtime_revision': '1' * 24}, **changes}
+
+
 class ExecResultTests(unittest.TestCase):
-    def observe(self, responses, **options):
-        # A new compatible service revision does not rewrite the original
-        # job's revision; read-only ledger observation must keep that binding.
-        record = {'joined': True, 'control_transport': 'tailscale',
-            'mcp_service': {'ownership_marker': OWNER.ownership_marker, 'runtime_revision': '1' * 24}}
-        with mock.patch.object(_remote, 'get_remote', return_value=record), \
+    def observe(self, responses, *, budget_seconds=2, record=None, **options):
+        with mock.patch.object(_remote, 'get_remote', return_value=record or registration()), \
                 mock.patch('sandbox.resources.context.authenticated_target_identity', return_value={'target_identity': OWNER.target_identity}) as self.identity, \
                 mock.patch('sandbox.transports.remote_jobs.RemoteJobTransport.control', side_effect=responses) as control, \
                 mock.patch.object(_remote, 'deploy_exact_working_tree', side_effect=AssertionError('no staging')), \
                 mock.patch.object(execute, 'submit_server_cli_exec', side_effect=AssertionError('never replay')):
             self.control = control
-            return execute.read_server_cli_exec_result('box', receipt(), budget_seconds=2, **options)
+            return execute.read_server_cli_exec_result('box', receipt(), budget_seconds=budget_seconds, **options)
 
     def reads(self):
         return [call.args[1][0] for call in self.control.call_args_list]
 
     def test_waiting_read_reuses_the_printed_result_and_still_asks_for_the_status(self):
         result = self.observe([page(json.dumps(outcome(7)).encode()), state('failed', 7)],
-            wait_seconds=10, target_identity=OWNER.target_identity)
+            budget_seconds=60, wait_seconds=10, registration=registration())
         self.assertEqual(result['result'], outcome(7))
         self.assertEqual(self.reads(), ['job-output', 'job-status'])
         argv = self.control.call_args_list[0].args[1]
@@ -83,9 +88,32 @@ class ExecResultTests(unittest.TestCase):
 
     def test_printed_result_of_another_job_or_target_is_refused(self):
         printed = page(json.dumps(outcome()).encode())
-        for early, options in (({**printed, 'job_id': 'b' * 32}, {}), (printed, {'target_identity': 'f' * 24})):
+        other = registration(control_identity={'schema_version': 1, 'target_identity': 'f' * 24})
+        for early, options in (({**printed, 'job_id': 'b' * 32}, {}),
+                               (printed, {'record': other, 'registration': other})):
             with self.subTest(options=options), self.assertRaises(execute.ServerCLIExecObservationUnavailable):
                 self.observe([early, state()], wait_seconds=10, **options)
+
+    def test_a_changed_registration_is_authenticated_again_before_the_read(self):
+        for change in ({'tailscale_host': '100.64.9.9'}, {'ssh': 'other@203.0.113.20'}, {'control_identity': None}):
+            with self.subTest(change=change):
+                self.observe([state('running')], registration=registration(), record=registration(**change))
+                self.identity.assert_called_once()
+
+    def test_a_stuck_waiting_read_leaves_time_for_the_status_and_an_ordinary_read(self):
+        # A lost connection can keep one read busy past its own timeout.
+        for past_timeout in (0, 3):
+            stuck = threading.Event()
+            self.addCleanup(stuck.set)
+            def control(_remote_name, argv, *, timeout):
+                if '--wait-seconds' in argv:
+                    stuck.wait(timeout + past_timeout)
+                    raise RemoteJobTransportError('dropped')
+                return state() if argv[0] == 'job-status' else page(json.dumps(outcome()).encode())
+            with self.subTest(past_timeout=past_timeout):
+                result = self.observe(control, wait_seconds=10)
+                self.assertEqual(result['result'], outcome())
+                self.assertEqual(self.reads(), ['job-output', 'job-status', 'job-output'])
 
     def test_running_job_is_observed_without_reading_child_output(self):
         result = self.observe([state('running')])

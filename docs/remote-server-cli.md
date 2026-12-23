@@ -337,7 +337,7 @@ The schema1 response includes service name/index/container ID and a selector
 digest. It excludes container environments and provider values.
 
 `sandbox.application.server_cli_targets.observe_server_cli_target(remote_name,
-*, target=None, name=None, environment=None, budget_seconds=45)` performs that
+*, target=None, name=None, environment=None, budget_seconds=45, registration=None)` performs that
 fixed read through the joined keyless Tailnet transport, after authenticated
 machine identity and current owner/revision validation. It needs no controller
 project directory or local stack history. The returned metadata cannot select a
@@ -457,15 +457,19 @@ updates may permit reading an older job's ledger without rewriting that job's
 original revision or granting it a new execution context.
 
 A caller that has just observed the target can pass three things on so the same
-facts are not read twice. `submit_server_cli_exec(..., installed=...)` takes the
-answer of `read_exec_capabilities_beside`, started before the target observation,
-and does not authenticate the identity again: the receiver refuses before
-acceptance when identity, marker or revision differ from the request.
+facts are not read twice. `registration=...` is the remote's record the command
+started with; `observe_server_cli_target`, `submit_server_cli_exec` and
+`read_server_cli_exec_result` take it. With it, `submit_server_cli_exec(...,
+installed=...)` takes the answer of `read_exec_capabilities_beside`, started before
+the target observation, and does not authenticate the identity again. If the alias
+names another endpoint, machine pin or marker by then, it refuses with
+`server_cli_exec_identity_changed` before it sends any stdin. A result read
+authenticates again in that case.
 `read_server_cli_exec_result(..., wait_seconds=N)` asks for the output first and
 lets the server hold that read until the job prints its result, up to N seconds
-(`job-output --wait-seconds`). The result still counts only after `job-status`
-shows the job ended with the receipt's whole provenance. `target_identity=...` is
-the identity observed before the submission. No command, flag or reply field is new.
+(`job-output --wait-seconds`). That read may use at most half of the budget. The
+result still counts only after `job-status` shows the job ended with the receipt's
+whole provenance. No command, flag or reply field is new.
 
 The shared `job-artifact-get` service also gates private capture bytes on a
 succeeded or failed original job, before and after reading. Running, uncertain,

@@ -484,7 +484,7 @@ class ServerSelectionTests(OwnerTargetTests):
             elif 'hash-object' in argv:
                 value = "\n".join('a' * 40 for _ in argv[argv.index('--') + 1:])
             elif argv[:2] == ["docker", "ps"]:
-                value = "f" * 12
+                value = "f" * (64 if "--no-trunc" in argv else 12)
             elif argv[:2] == ["docker", "inspect"]:
                 value = json.dumps(self.labels)
             else:
@@ -521,6 +521,10 @@ class ServerSelectionTests(OwnerTargetTests):
             by_socket = self.selected()
             self.assertEqual(by_socket, by_command)
             self.assertIs(by_socket.require_current(), by_socket)
+            # Docker takes a container named like a short ID before that ID, so
+            # only the whole ID may reach docker exec. The selector stays short.
+            self.assertEqual(by_socket.services, (("web", 1, "f" * 12),))
+            self.assertEqual(shlex.split(by_socket.exec_prefix("web")), ["docker", "exec", "-i", full_id])
             self.assertEqual(listed.call_args.args[:2], ("/run/engine.sock", self.owner.uid))
             # A replaced container is still refused, now from the socket's answer.
             listed.return_value = ["a" * 64]
@@ -654,7 +658,7 @@ class ServerSelectionTests(OwnerTargetTests):
             request, entry, prefix = host_exec._prepare(args)
         self.assertIsNotNone(request.owner_selection)
         self.assertEqual(request.target.project, "project")
-        self.assertEqual(shlex.split(prefix), ["docker", "exec", "-i", "f" * 12])
+        self.assertEqual(shlex.split(prefix), ["docker", "exec", "-i", "f" * 64])
         self.assertNotIn("environment.env", prefix)
         self.assertIs(type(entry), targets.OwnerHostTarget)
 

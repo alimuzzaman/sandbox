@@ -54,7 +54,7 @@ class TargetObservationTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(server_cli.ServerCLIUnavailable):
                 targets.validate_target_snapshot({**snapshot(), **change}, owner=OWNER, origin_remote_name='box')
 
-    def observe(self, response, returncode=0, identity=None, **changes):
+    def observe(self, response, returncode=0, identity=None, started_with=None, **changes):
         record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',
             'control_identity': {'schema_version': 1, 'target_identity': OWNER.target_identity},
             'mcp_service': {'ownership_marker': OWNER.ownership_marker, 'runtime_revision': OWNER.runtime_revision}, **changes}
@@ -66,7 +66,8 @@ class TargetObservationTests(unittest.TestCase):
                     side_effect=identity, return_value={'target_identity': OWNER.target_identity}), \
                 mock.patch.object(_remote, 'deploy_exact_working_tree', side_effect=AssertionError('no staging')), \
                 mock.patch('sandbox.application.job_service.JobService.submit', side_effect=AssertionError('no job')):
-            return targets.observe_server_cli_target('box', name='fixture', budget_seconds=2)
+            return targets.observe_server_cli_target('box', name='fixture', budget_seconds=2,
+                registration=None if started_with is None else {**record, **started_with})
 
     def test_client_uses_fixed_control_command_without_local_project_or_job(self):
         value = self.observe({'ok': True, **snapshot()})
@@ -85,6 +86,11 @@ class TargetObservationTests(unittest.TestCase):
         for identity in (unproven, another):
             with self.subTest(identity=identity.__name__), self.assertRaises(server_cli.ServerCLIUnavailable):
                 self.observe({'ok': True, **snapshot()}, identity=identity)
+
+    def test_answer_counts_only_for_the_registration_the_command_started_with(self):
+        self.assertEqual(self.observe({'ok': True, **snapshot()}, started_with={}), snapshot())
+        with self.assertRaises(server_cli.ServerCLIUnavailable):
+            self.observe({'ok': True, **snapshot()}, started_with={'tailscale_host': '100.64.9.9'})
 
     def test_a_remote_that_is_not_joined_over_the_tailnet_is_sent_nothing(self):
         for change in ({'joined': False}, {'control_transport': 'ssh'}):

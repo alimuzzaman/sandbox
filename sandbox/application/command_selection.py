@@ -94,7 +94,11 @@ def host_positionals_first(parser, argv):
 
 class _Selector:
     """One bound grammar. Parsing never changes its silent copy, so it is made
-    once, and again when a command was added to the grammar since."""
+    once, and again when a command was added to the grammar since.
+
+    An option added to a known command later would be missed. None is: ``main``
+    binds after its last ``add_argument``, and a CLI that loaded only some
+    commands starts again as a new process instead of loading more."""
 
     def __init__(self, parser, normalize):
         self._original, self.normalize, self._copied, self._silent = parser, normalize, None, None

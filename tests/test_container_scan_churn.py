@@ -381,30 +381,34 @@ class ExecSnapshotScanTests(unittest.TestCase):
         return "".join(json.dumps(["proj", "f", "/w", "web", "1"]) + "\n" for _ in ids)
 
     def test_a_vanished_container_restarts_from_a_fresh_list(self):
-        short_a, short_b = A[:12], B[:12]
-
         def inspect(ids):
-            if short_b in ids:
-                return subprocess.CompletedProcess(ids, 1, self.labels([short_a]),
-                                                   f"Error: No such object: {short_b}\n")
+            if B in ids:
+                return subprocess.CompletedProcess(ids, 1, self.labels([A]),
+                                                   f"Error: No such object: {B}\n")
             return subprocess.CompletedProcess(ids, 0, self.labels(ids), "")
-        run, calls = self.run_with([[short_a, short_b], [short_a], [short_a]], inspect)
+        run, calls = self.run_with([[A, B], [A], [A]], inspect)
         ids, lines = selection._compose_containers(run, "proj", self.PROJECTION)
-        self.assertEqual((ids, len(lines)), ([short_a], 1))
+        self.assertEqual((ids, len(lines)), ([A], 1))
         self.assertEqual(calls.count(["docker", "ps"]), 3)
 
     def test_other_failures_refuse(self):
         for code, err in ((1, "Error response from daemon: connection refused\n"),
-                          (1, "Error: No such object: " + C[:12] + "\n"),
+                          (1, "Error: No such object: " + C + "\n"),
                           (0, "warning\n"), (1, "")):
             with self.subTest(err=err):
-                run, _ = self.run_with([[A[:12]]] * 10, lambda ids, code=code, err=err:
+                run, _ = self.run_with([[A]] * 10, lambda ids, code=code, err=err:
                                        subprocess.CompletedProcess(ids, code, "", err))
                 with self.assertRaises(TargetRefusal):
                     selection._compose_containers(run, "proj", self.PROJECTION)
 
+    def test_a_cut_container_id_refuses(self):
+        run, _ = self.run_with([[A[:12]]] * 2, lambda ids: subprocess.CompletedProcess(
+            ids, 0, self.labels(ids), ""))
+        with self.assertRaises(TargetRefusal):
+            selection._compose_containers(run, "proj", self.PROJECTION)
+
     def test_churn_that_never_settles_refuses(self):
-        listings = [[A[:12]] if index % 2 == 0 else [A[:12], B[:12]] for index in range(40)]
+        listings = [[A] if index % 2 == 0 else [A, B] for index in range(40)]
         run, calls = self.run_with(listings, lambda ids: subprocess.CompletedProcess(
             ids, 0, self.labels(ids), ""))
         with self.assertRaises(TargetRefusal):

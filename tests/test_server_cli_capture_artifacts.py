@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import threading
 from types import MappingProxyType
 import unittest
 from unittest import mock
@@ -249,7 +250,9 @@ class CaptureArtifactsTests(unittest.TestCase):
         # Read here: the registry of this test belongs to this thread.
         page = self.control(['job-artifact-get', self.job_id, manifest, '--offset', '0',
                              '--max-bytes', str(envelope['capture']['size_bytes'])])
-        for early_manifest in (True, False):
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+        for early_manifest in ('ready', 'too early', 'stuck'):
             asked = []
             def control(remote_name, argv, *, timeout):
                 asked.append(argv[0])
@@ -258,19 +261,22 @@ class CaptureArtifactsTests(unittest.TestCase):
                 if argv[0] == 'job-output':
                     return {'ok': True, 'job_id': self.job_id, 'stream': 'stdout', 'encoding': 'base64',
                         'data': base64.b64encode(body).decode(), 'bytes_read': len(body), 'has_more': False}
-                if not early_manifest and asked.count('job-artifact-get') == 1:
+                if early_manifest != 'ready' and asked.count('job-artifact-get') == 1:
+                    if early_manifest == 'stuck':
+                        stuck.wait(timeout + 3)
                     raise RemoteJobTransportError('the job has not ended')
                 return page if manifest in argv else self.control(argv)
             with self.subTest(early_manifest=early_manifest), mock.patch.object(_remote, 'get_remote', return_value={
                     'joined': True, 'control_transport': 'tailscale',
                     'mcp_service': {'ownership_marker': self.context.owner.ownership_marker}}), \
+                    mock.patch('sandbox.resources.context.authenticated_target_identity',
+                        return_value={'target_identity': self.context.target_identity}), \
                     mock.patch('sandbox.transports.remote_jobs.RemoteJobTransport.control', side_effect=control):
-                result = server_cli_exec.read_server_cli_exec_result('box', self.receipt, budget_seconds=5,
-                    wait_seconds=10, target_identity=self.context.target_identity)
+                result = server_cli_exec.read_server_cli_exec_result('box', self.receipt, budget_seconds=5, wait_seconds=10)
             self.assertEqual((result['result']['stdout_bytes'], result['result']['stderr_bytes']), (b'out', b'err'))
             self.assertNotIn('job-artifacts', asked)
             # The manifest, stdout and stderr, and the manifest again when it was asked too early.
-            self.assertEqual(asked.count('job-artifact-get'), 3 if early_manifest else 4)
+            self.assertEqual(asked.count('job-artifact-get'), 3 if early_manifest == 'ready' else 4)
 
     def test_server_whose_status_has_no_artifact_rows_is_asked_for_them(self):
         envelope = self.publish(b'out')

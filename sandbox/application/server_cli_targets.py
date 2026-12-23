@@ -75,10 +75,16 @@ def inspect_current_server_target(*, origin_remote_name, target=None, name=None,
     return {'ok': True, **validate_target_snapshot(value, owner=owner, origin_remote_name=origin_remote_name)}
 
 
-def observe_server_cli_target(remote_name, *, target=None, name=None, environment=None, budget_seconds=45):
-    """No local checkout, staging, secret preflight, job or execution grant."""
+def observe_server_cli_target(remote_name, *, target=None, name=None, environment=None, budget_seconds=45,
+                              registration=None):
+    """No local checkout, staging, secret preflight, job or execution grant.
+
+    ``registration`` (optional) is the alias's record this command started with.
+    The answer then holds for that record, or the observation is refused.
+    """
     import math
     from types import SimpleNamespace
+    from sandbox.application.server_cli_registration import same_registration
     from sandbox.application.server_cli_result_wait import read_beside
     from sandbox.core import _remote
     from sandbox.resources.context import authenticated_target_identity
@@ -97,7 +103,8 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
             '--target' if target else '--name', target or name]
     if environment is not None:
         argv.extend(['--environment', environment])
-    selected = _remote.get_remote(remote_name, budget_seconds=remaining())
+    selected = (_remote.get_remote(remote_name, budget_seconds=remaining())
+                if registration is None else registration)
     if (not isinstance(selected, dict) or selected.get('joined') is not True
             or selected.get('control_transport') != 'tailscale'):
         raise ServerCLIUnavailable('joined owner target identity is unavailable')
@@ -111,7 +118,8 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
     record = _remote.get_remote(remote_name, budget_seconds=remaining())
     if (not isinstance(record, dict) or record.get('joined') is not True
             or record.get('control_transport') != 'tailscale'
-            or (record.get('control_identity') or {}).get('target_identity') != identity['target_identity']):
+            or (record.get('control_identity') or {}).get('target_identity') != identity['target_identity']
+            or not same_registration(selected, record)):
         raise ServerCLIUnavailable('joined owner target identity is unavailable')
     service = record.get('mcp_service') or {}
     expected = SimpleNamespace(target_identity=identity['target_identity'],

@@ -86,6 +86,8 @@ class OwnerExecSelection:
     compose_files: tuple[str, ...]
     native_keys: tuple[str, ...]
     services: tuple[tuple[str, int, str], ...]
+    # ``services`` with the whole 64-character IDs, for ``docker exec`` only.
+    containers: tuple[tuple[str, int, str], ...]
     fingerprint: str
     _entry: object = field(repr=False, compare=False)
     _seal: object = field(repr=False, compare=False)
@@ -103,7 +105,9 @@ class OwnerExecSelection:
 
     def exec_prefix(self, service):
         self.require_current()
-        matches = [identifier for name, index, identifier in self.services
+        # Docker takes an exact container name before an ID prefix, so only the
+        # whole ID is sure to name the container that was inspected.
+        matches = [identifier for name, index, identifier in self.containers
                    if name == service and index == 1]
         if len(matches) != 1:
             raise TargetRefusal("host_exec_unknown_service", "selected service has no unique running first container")
@@ -118,6 +122,7 @@ def _output(run, argv, reason="probe_failed", locator=None):
 
 
 _GONE = re.compile(r"(?i)(?:error: no such object|error response from daemon: no such container): ([0-9a-f]{12,64})")
+_FULL_ID = re.compile(r"[0-9a-f]{64}")
 _SCANS = 8
 
 
@@ -159,7 +164,7 @@ def _compose_containers_socket(socket_path: str, owner_uid: int, compose_project
             _refuse(reason="container_inspect_failed")
         if not ids:
             _refuse(reason="containers_missing")
-        if len(ids) > 64 or any(re.fullmatch(r"[0-9a-f]{12,64}", item) is None for item in ids):
+        if len(ids) > 64 or any(_FULL_ID.fullmatch(item) is None for item in ids):
             _refuse(reason="container_inspect_failed")
         try:
             records = docker_engine_read.inspect_containers(
@@ -180,10 +185,7 @@ def _compose_containers_socket(socket_path: str, owner_uid: int, compose_project
         if sorted(relisted) != sorted(ids):
             continue
         check()
-        short_ids = [item[:12] for item in ids]
-        if len(set(short_ids)) != len(ids):
-            _refuse(reason="container_inspect_failed")
-        return short_ids, lines
+        return ids, lines
     _refuse(reason="containers_unsettled")
 
 
@@ -197,12 +199,12 @@ def _compose_containers(run, compose_project, projection):
     never settles within _SCANS refuses.
     """
     listing = ["docker", "ps", "--filter", "label=com.docker.compose.project=" + compose_project,
-               "--format", "{{.ID}}"]
+               "--no-trunc", "--format", "{{.ID}}"]
     for _ in range(_SCANS):
         ids = _output(run, listing, reason="container_inspect_failed").splitlines()
         if not ids:
             _refuse(reason="containers_missing")
-        if len(ids) > 64 or any(re.fullmatch(r"[0-9a-f]{12,64}", item) is None for item in ids):
+        if len(ids) > 64 or any(_FULL_ID.fullmatch(item) is None for item in ids):
             _refuse(reason="container_inspect_failed")
         result = run(["docker", "inspect", "--format", projection, *ids])
         if result.returncode or result.stderr:
@@ -391,16 +393,21 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
         paths = layouts[0]
     except (ValueError, TypeError, AttributeError):
         _refuse(reason="container_label_mismatch")
-    services = []
+    containers = []
     for identifier, row in zip(ids, labels):
         service, index = row[3:]
         if (not isinstance(service, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", service) is None
                 or not isinstance(index, str) or re.fullmatch(r"[1-9][0-9]{0,3}", index) is None):
             _refuse(reason="container_label_mismatch")
-        services.append((service, int(index), identifier))
-    services = tuple(sorted(services))
-    if len({(name, index) for name, index, _ in services}) != len(services):
+        containers.append((service, int(index), identifier))
+    containers = tuple(sorted(containers))
+    if len({(name, index) for name, index, _ in containers}) != len(containers):
         _refuse(reason="container_duplicate_service")
+    # The snapshot and the selector keep Docker's short IDs: the other side may
+    # be an older version that computes the selector from those.
+    services = tuple((name, index, identifier[:12]) for name, index, identifier in containers)
+    if len({identifier for _, _, identifier in services}) != len(services):
+        _refuse(reason="container_inspect_failed")
     # The selector binds who runs the target and which containers serve it: the
     # deferred job must exec into what the controller inspected, nothing more.
     digest = hashlib.sha256(json.dumps({"machine": owner.target_identity, "marker": owner.ownership_marker,
@@ -412,4 +419,5 @@ def _read_exec_snapshot(owner, remote_name, *, target, name, environment, run, c
     native_keys = tuple(sorted(set(keys + [resolved.state_key])))
     return {"target": resolved, "copy_id": lifetime.get("copy_id"), "source_commit": commit,
         "source_origin_commit": lifetime.get("commit"), "source_dir": str(source),
-        "compose_files": paths, "native_keys": native_keys, "services": services, "fingerprint": digest}
+        "compose_files": paths, "native_keys": native_keys, "services": services,
+        "containers": containers, "fingerprint": digest}

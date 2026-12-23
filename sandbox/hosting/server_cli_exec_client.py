@@ -327,7 +327,7 @@ def dispatch_exec_if_selected(args) -> bool:
         installed = read_exec_capabilities_beside(args.remote, record)
         from sandbox.application.server_cli_targets import observe_server_cli_target
         snapshot = observe_server_cli_target(args.remote, target=target, name=name,
-            environment=getattr(args, "environment", None))
+            environment=getattr(args, "environment", None), registration=record)
     except host_exec.ExecRefusal:
         _fail(args, "host_exec_usage", request_id, acceptance="not_accepted", exit_code=2)
     except Exception as error:
@@ -352,12 +352,13 @@ def dispatch_exec_if_selected(args) -> bool:
         # Only after the server's explicit "target changed" refusal (no job).
         return observe_server_cli_target(args.remote, target=target, name=name,
                                          environment=getattr(args, "environment", None),
-                                         budget_seconds=budget_seconds)
+                                         budget_seconds=budget_seconds, registration=record)
     try:
         with _original_stdin() as descriptor:
             receipt = submit_server_cli_exec(args.remote, snapshot=snapshot, service=service,
                 argv=command, stdin_fd=descriptor, request_id=request_id, timeout_seconds=timeout,
-                output_mode="artifact", reobserve=reobserve, installed=installed)
+                output_mode="artifact", reobserve=reobserve, installed=installed,
+                registration=record)
     except (ServerCLIUnavailable, AnonymousInputUnavailable) as refused:
         code = refusal_code(refused)
         reason, locator = refusal_reason(refused)
@@ -400,7 +401,7 @@ def dispatch_exec_if_selected(args) -> bool:
             # deadline passes with no valid observation.
             try:
                 observed = read_server_cli_exec_result(args.remote, receipt, budget_seconds=60,
-                    wait_seconds=RESULT_WAIT_SECONDS, target_identity=snapshot.get("target_identity"))
+                    wait_seconds=RESULT_WAIT_SECONDS, registration=record)
             except ServerCLIExecObservationUnavailable:
                 if stop - time.monotonic() <= 0:
                     raise

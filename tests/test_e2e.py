@@ -138,6 +138,18 @@ class TestDurableRemoteE2EShards(unittest.TestCase):
                                       sources={"identity": "project:e2e"})
         self.args = SimpleNamespace(concurrency=2, grep="smoke", keep_on_fail=True,
                                     strict_provision=True, passthrough=["--", "--headed"])
+        # The remote is asked for Node before anything is sent; never over real SSH here.
+        self.node = "node=yes\n"
+        for name, value in (("get_remote", lambda _name: {}),
+                            ("ssh_run", lambda *_args, **_kwargs: self.answer())):
+            patcher = patch(f"sandbox.core._remote.{name}", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def answer(self):
+        if isinstance(self.node, Exception):
+            raise self.node
+        return SimpleNamespace(returncode=0, stdout=self.node, stderr="")
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -229,6 +241,37 @@ class TestDurableRemoteE2EShards(unittest.TestCase):
         self.assertEqual(payload["parent_job_id"], "parent-1")
         self.assertEqual(payload["workers"], 2)
         self.assertEqual(len(captured), 2)
+
+    def test_remote_without_node_is_refused_before_anything_is_sent(self):
+        args = SimpleNamespace(project_dir=str(self.root), playwright_config=None,
+                               local=False, remote="vps", workspace=None, timeout=120,
+                               workers=1, concurrency=None, grep=None, keep_on_fail=False,
+                               strict_provision=False, passthrough=[], json=True,
+                               shard_index=None, shard_total=None)
+        self.node = "node=no\n"
+        with patch.object(e2e, "_core", return_value=SimpleNamespace(
+                load_project_config=lambda _path: {"root": str(self.root)})), \
+                patch("sandbox.application.context.durable_job_dependencies", return_value={
+                    "target_service": SimpleNamespace(resolve=lambda _request: SimpleNamespace(
+                        kind="remote", project_root=str(self.root), remote_name="vps",
+                        workspace_label="e2e-dev", sources={"identity": "project:e2e"})),
+                }), \
+                patch("sandbox.transports.remote_jobs.RemoteJobTransport",
+                      side_effect=AssertionError("nothing may be sent")):
+            output = StringIO()
+            with redirect_stdout(output), self.assertRaises(SystemExit) as stopped:
+                e2e.cmd_e2e({}, args)
+        self.assertEqual(stopped.exception.code, 1)
+        payload = __import__("json").loads(output.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "playwright_node_missing")
+        self.assertIn("No job was started", payload["error"]["message"])
+
+    def test_only_a_clear_no_counts_as_missing_node(self):
+        for answer in ("node=yes\n", "", None, RuntimeError("ssh failed")):
+            with self.subTest(answer=answer):
+                self.node = answer
+                self.assertIsNone(e2e._remote_node_preflight("vps"))
 
     def test_remote_capacity_admission_is_rethrown_for_the_cli_boundary(self):
         decision = evaluate_network_capacity({"status": "partial"}, remote_name="vps")

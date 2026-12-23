@@ -154,6 +154,11 @@ development, and isolated labels for matrix cells:
 ./sb job-metrics JOB --remote NAME --limit 500 --json
 ```
 
+`sb e2e --remote` needs Node.js on the server. It asks first, and without Node it
+fails with `playwright_node_missing` (exit 1) before it uploads anything or starts a
+job. Otherwise it returns when the jobs are accepted, not when the tests end; run the
+wait command it prints to get the result.
+
 Remote `exec` without `--detach` waits for the accepted job's terminal status and
 exits nonzero unless the job succeeded. On an attached human terminal it prints
 bounded retained-output pages as they arrive. JSON and non-terminal callers wait

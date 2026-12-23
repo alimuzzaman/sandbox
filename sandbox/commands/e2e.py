@@ -92,6 +92,29 @@ def _playwright_browser_preflight(
     return None
 
 
+def _remote_node_preflight(remote_name: str) -> dict | None:
+    """Refuse a remote that has no Node before anything is uploaded or accepted.
+
+    Its jobs run with the PATH of the same non-interactive shell. Only a clear
+    "no" refuses; without an answer the submission reports its own failure.
+    """
+    from sandbox.core import _remote
+    try:
+        answer = _remote.ssh_run(_remote.get_remote(remote_name),
+            "if command -v node >/dev/null 2>&1; then echo node=yes; else echo node=no; fi", timeout=20)
+    except Exception:  # noqa: BLE001 - the submission right after names the real problem
+        return None
+    if (answer.stdout or "").strip() != "node=no":
+        return None
+    return {
+        "code": "playwright_node_missing",
+        "message": (
+            f"{remote_name} has no Node.js, which Playwright needs. No job was started. "
+            "Install Node there, or run sb e2e --local on a machine that has it."
+        ),
+    }
+
+
 def _find_playwright_config(root: Path, explicit: str | None = None) -> Path | None:
     if explicit:
         cand = (root / explicit) if not Path(explicit).is_absolute() else Path(explicit)
@@ -240,6 +263,15 @@ def _aggregate_result(result: dict, workers: int) -> dict:
             "passed": passed, "failed": failed, "by_worker": by_worker}
 
 
+def _refuse(problem: dict | None, as_json: bool) -> None:
+    if problem is None:
+        return
+    if as_json:
+        print(json.dumps({"ok": False, "error": problem}, sort_keys=True))
+        raise SystemExit(1)
+    die(problem["message"])
+
+
 def _remote_shard_submissions(*, target, config_path: Path, root_path: Path,
                               workers: int, timeout: int | None, args) -> list:
     """Build one isolated durable job per requested Playwright shard."""
@@ -347,6 +379,7 @@ def cmd_e2e(cfg, args) -> None:
         raise_registration_refusal(exc)
         die(f"{exc.code}: {exc}")
     if target.kind == "remote":
+        _refuse(_remote_node_preflight(target.remote_name), as_json)
         timeout = getattr(args, "timeout", None)
         workers = max(1, int(getattr(args, "workers", None) or 2))
         submissions = _remote_shard_submissions(
@@ -374,12 +407,7 @@ def cmd_e2e(cfg, args) -> None:
             print_wait_command(accepted, target.remote_name)
         return
 
-    preflight_error = _playwright_browser_preflight(root_path)
-    if preflight_error:
-        if as_json:
-            print(json.dumps({"ok": False, "error": preflight_error}, sort_keys=True))
-            raise SystemExit(1)
-        die(preflight_error["message"])
+    _refuse(_playwright_browser_preflight(root_path), as_json)
 
     workers = max(1, int(getattr(args, "workers", None) or 2))
     write_wp_env_port = _detect_wp_env_port_convention(config_path)

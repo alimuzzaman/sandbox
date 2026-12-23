@@ -871,7 +871,8 @@ Per-project (each plugin carries its own sandbox.config.json):
              "(default: continue with the healthy workers)")
     e2_target = e2.add_mutually_exclusive_group()
     e2_target.add_argument("--local", action="store_true", help="run the E2E coordinator locally")
-    e2_target.add_argument("--remote", help="run the detached E2E coordinator on a named remote")
+    e2_target.add_argument("--remote", help="run on a named remote, which needs Node.js; returns when the jobs are accepted, "
+             "not when the tests end: run the printed wait command for the result")
     e2.add_argument("--workspace", default=None,
         help="logical remote workspace label; each E2E worker gets an isolated leaf")
     e2.add_argument("--timeout", type=int, default=None,

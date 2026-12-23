@@ -221,13 +221,19 @@ def _compose_containers(run, compose_project, projection):
 def read_owner_exec_selection(entry, *, target=None, name=None, environment=None,
                               expected_selector_digest=None):
     from sandbox.hosting.server_cli_target import require_owner_target
+    from sandbox.application.server_cli import owner_environment
+    from sandbox.hosting import docker_engine_read
     context = require_owner_target(entry)
     if expected_selector_digest is not None and (not isinstance(expected_selector_digest, str)
             or re.fullmatch(r"sha256:[0-9a-f]{64}", expected_selector_digest) is None):
         raise TargetRefusal("host_target_invalid", "expected server selector digest is invalid")
+    # One exec job reads this evidence eight times. The engine socket answers it
+    # without starting three docker commands each time, as the inspect path does.
+    sock = docker_engine_read.resolve_owner_socket(context.owner, owner_environment(context.owner))
     snapshot = _read_exec_snapshot(context.owner, entry.remote_name,
         target=target, name=name, environment=environment,
-        run=lambda argv: entry.process(shlex.join(argv), timeout=30), check=entry.require_current)
+        run=lambda argv: entry.process(shlex.join(argv), timeout=30), check=entry.require_current,
+        docker_socket=(sock, context.owner.uid) if sock is not None else None)
     entry.require_current()
     if expected_selector_digest is not None and expected_selector_digest != "sha256:" + snapshot["fingerprint"]:
         _refuse("host_server_target_changed", reason="selector_changed")

@@ -259,7 +259,10 @@ class RetainedServerCLIContextTest(unittest.TestCase):
                     mock.patch('sandbox.services.process.BoundedProcessRunner.run', return_value=SimpleNamespace(
                         returncode=0, argv=('/bin/sh', '-c', 'single-effect'), stdout='', stderr='',
                         stdout_truncated=False, stderr_truncated=False, termination_reason=None)) as run:
-                repository.return_value.snapshot.return_value = row
+                repository.return_value.get.return_value = row
+                repository.return_value.process_identity.return_value = row['process']
+                # It reads every artifact row, so no repeated check may use it.
+                repository.return_value.snapshot.side_effect = AssertionError('full snapshot read')
                 repository.return_value.server_cli_ancestry.return_value = [{
                     **row, 'job_id': 'd' * 32, 'parent_job_id': None, 'server_cli_cancel_requested': False}]
                 try:

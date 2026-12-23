@@ -1436,6 +1436,16 @@ class JobRepository:
                    job_id, difference_id, workflow_path, location, severity,
                    accepted, detail, catalog_version) VALUES(?,?,?,?,?,?,?,?)""", rows)
 
+    def process_identity(self, job_id: str) -> dict[str, Any] | None:
+        """The process row alone, for a check that repeats many times per job.
+
+        ``snapshot`` also lists the artifacts, which scans that whole table:
+        about 20 ms per call on a large registry.
+        """
+        return self._row(self.connection.execute(
+            "SELECT * FROM process_identities WHERE job_id=?", (validate_job_id(job_id),)
+        ).fetchone())
+
     def snapshot(self, job_id: str) -> dict[str, Any]:
         job = self.get(job_id)
         process = self._row(self.connection.execute(

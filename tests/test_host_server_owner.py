@@ -491,6 +491,9 @@ class ServerSelectionTests(OwnerTargetTests):
                 value = ""
             return subprocess.CompletedProcess(argv, 0, stdout=value, stderr="")
         self.process = self.enterContext(patch.object(sdk, "owner_process", side_effect=output))
+        # A Linux machine running these tests has a real engine socket.
+        self.socket = self.enterContext(patch(
+            "sandbox.hosting.docker_engine_read.resolve_owner_socket", return_value=None))
 
     def selected(self):
         return selection.read_owner_exec_selection(self.entry, name="named")
@@ -502,6 +505,29 @@ class ServerSelectionTests(OwnerTargetTests):
         self.selected_context.return_value = self.context
         self.entry = targets.selected_owner_target("box")
         return digest
+
+    def test_job_selection_reads_the_engine_socket_and_starts_no_docker_command(self):
+        from sandbox.hosting import docker_engine_read
+        by_command = self.selected()
+        self.process.reset_mock()
+        self.socket.return_value = "/run/engine.sock"
+        names = ("com.docker.compose.project", "com.docker.compose.project.config_files",
+                 "com.docker.compose.project.working_dir", "com.docker.compose.service",
+                 "com.docker.compose.container-number")
+        full_id = "f" * 64
+        with patch.object(docker_engine_read, "list_project_containers", return_value=[full_id]) as listed, \
+                patch.object(docker_engine_read, "inspect_containers",
+                             return_value=[{"labels": dict(zip(names, self.labels))}]):
+            by_socket = self.selected()
+            self.assertEqual(by_socket, by_command)
+            self.assertIs(by_socket.require_current(), by_socket)
+            self.assertEqual(listed.call_args.args[:2], ("/run/engine.sock", self.owner.uid))
+            # A replaced container is still refused, now from the socket's answer.
+            listed.return_value = ["a" * 64]
+            with self.assertRaises(TargetRefusal) as refused:
+                by_socket.require_current()
+            self.assertEqual(refused.exception.reason, "selection_changed")
+        self.process.assert_not_called()
 
     def test_exec_selection_runs_no_git_and_ignores_compose_file_state(self):
         # Fragile-gates finding 3: a follow-generated or hand-edited compose file, or

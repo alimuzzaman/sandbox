@@ -426,7 +426,7 @@ def _read_server_cli_context() -> ServerCLIContext:
     try:
         limit = time.monotonic() + 1
         while True:
-            row = repository.snapshot(job_id)
+            row = dict(repository.get(job_id), process=repository.process_identity(job_id))
             process = row.get('process') or {}
             if process.get('child_pid') is not None or time.monotonic() >= limit:
                 break

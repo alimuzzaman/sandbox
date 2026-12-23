@@ -46,6 +46,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
+- A plain folder below your home directory is its own project. An empty `~/.git` or `~/.config/sandbox`, which other tools and Sandbox itself can leave there, made the whole home directory its project root.
 - `sb job-matrix --spec-json` accepts an entry without `output_profile` and uses the project's default. It failed with "output profile is invalid".
 - `panel_url` in `sb host stack list --json` was always null, because nothing could record the panel's address. `sb remote set-panel NAME URL` does that now.
 - A container that a job starts with `docker run --label "sandbox.job.cleanup=$SANDBOX_DURABLE_JOB_ID"` is removed when the job ends, is cancelled or runs out of time. Without the label it keeps running, as before.

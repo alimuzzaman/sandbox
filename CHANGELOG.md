@@ -46,6 +46,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
+- `sb job-start --help` says that `--exact-project-dir` is for local jobs only, and the refusal says to leave it out.
 - `sb remote provision` and `sb remote service migrate` watch the new service for five seconds before they report success, and `rollback` does too. A service that stopped right after its start counted as running, so the old version was never put back.
 - A plain folder below your home directory is its own project. An empty `~/.git` or `~/.config/sandbox`, which other tools and Sandbox itself can leave there, made the whole home directory its project root.
 - `sb job-matrix --spec-json` accepts an entry without `output_profile` and uses the project's default. It failed with "output profile is invalid".

@@ -39,7 +39,9 @@ def exact_project_target(target: ResolvedTarget, project_dir) -> ResolvedTarget:
     exact = Path(project_dir).expanduser().resolve()
     resolved = Path(target.project_root)
     if target.kind != "local":
-        raise TargetResolutionError("invalid_project", "--exact-project-dir needs a local job")
+        raise TargetResolutionError("invalid_project",
+            "--exact-project-dir works for local jobs only; leave it out for a remote job, "
+            "which uploads --project-dir")
     if exact != resolved and resolved not in exact.parents:
         raise TargetResolutionError(
             "invalid_project", f"--exact-project-dir must lie inside the project root {resolved}")

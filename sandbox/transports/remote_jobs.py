@@ -1203,10 +1203,12 @@ class RemoteJobTransport:
             'requests': [{'request_id': item.request_id, 'workspace': item.workspace_label}
                          for item in submissions[:32]], 'truncated': len(submissions) > 32}
         try:
-            result = self._run(remote, self._remote_command(remote, args), timeout=30)
+            result = self._run(remote, self._remote_command(remote, args),
+                               timeout=30 + 10 * len(submissions))
         except RemoteJobTransportError:
-            raise RemoteJobTransportError('remote matrix acceptance response is unavailable',
-                retryable=False, detail=unknown) from None
+            from sandbox.transports import lost_matrix_answer
+            message, detail = lost_matrix_answer.describe(self, submissions, unknown)
+            raise RemoteJobTransportError(message, retryable=False, detail=detail) from None
         payload = _last_json(getattr(result, "stdout", ""))
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
             raise RemoteJobTransportError(

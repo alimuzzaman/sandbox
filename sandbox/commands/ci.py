@@ -1049,6 +1049,8 @@ def _remote_ci_submissions(target, root: str, wf_path: Path, plan: dict, args) -
                 kind="ci", project_root=target.project_root,
                 project_identity=_resolved_project_identity(target),
                 target_kind="remote", remote_name=target.remote_name,
+                # Finds this job again when the remote's answer is lost.
+                request_id=f"ci-{_secretsmod.token_hex(12)}",
                 workspace_label=label, workspace_mode="isolated", argv=tuple(command),
                 deadline_seconds=timeout, source=_source_identity(target.project_root),
                 output_profile=output_profile, execution_profile=policy.execution_profile,

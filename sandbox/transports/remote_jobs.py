@@ -800,6 +800,15 @@ def workspace_refresh_command(source_path: str, workspace_path: str, *,
     return shlex.join(argv)
 
 
+# Control commands that change nothing on the remote, so one may be sent again.
+READ_ONLY_CONTROLS = frozenset({
+    "job-status", "job-list", "job-metrics", "job-artifacts", "job-artifact-get",
+    "job-capabilities",
+})
+# resolve_sandbox_home's default budget, which a one-trip read no longer spends apart.
+HOME_LOOKUP_TIMEOUT = 15
+
+
 class RemoteJobTransport:
     """Deploy then exchange compact job-control JSON, never child stdio pipes."""
 
@@ -882,6 +891,25 @@ class RemoteJobTransport:
             if refusal is not None:
                 raise refusal
         return result
+
+    def _read(self, remote: dict, argv: list[str], *, timeout: int):
+        """Run one read-only ``sb`` command, in one round trip when possible.
+
+        The path policy may offer a ``shell_word`` for the staged CLI. A lost
+        connection is then handled by the ordinary way below, which looks the
+        path up first with its retries and typed errors. That may send the
+        command a second time, so only commands that change nothing use this.
+        """
+        from sandbox.core._remote import _transient_ssh_failure
+        offer = getattr(self.remote_sb_path, "shell_word", None)
+        word = offer(remote) if callable(offer) else None
+        if isinstance(word, str):
+            # The budgets of the lookup and of the command, now one trip.
+            result = self._run(remote, f"{word} {shlex.join(argv)}",
+                               timeout=timeout + HOME_LOOKUP_TIMEOUT)
+            if _transient_ssh_failure(result) is None:
+                return result
+        return self._run(remote, self._remote_command(remote, argv), timeout=timeout)
 
     def _execution_remote(self, name: str) -> dict:
         """Resolve a provisioned execution target before any deployment side effect."""
@@ -1557,7 +1585,7 @@ class RemoteJobTransport:
         # retained output. SSH carries only the resulting page, never child IO.
         if wait_seconds:
             args += ["--wait-seconds", str(wait_seconds)]
-        result = self._run(remote, self._remote_command(remote, args), timeout=25)
+        result = self._read(remote, args, timeout=25)
         payload = _last_json(getattr(result, "stdout", ""))
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
             raise RemoteJobTransportError(
@@ -1569,9 +1597,11 @@ class RemoteJobTransport:
         remote = self.remote_lookup(remote_name)
         if not isinstance(remote, dict) or not remote.get("provisioned"):
             raise RemoteJobTransportError("unknown or unprovisioned remote")
-        result = self._run(
-            remote, self._remote_command(remote, [*argv, "--json"]), timeout=timeout,
-        )
+        command = [*argv, "--json"]
+        if argv and argv[0] in READ_ONLY_CONTROLS:
+            result = self._read(remote, command, timeout=timeout)
+        else:
+            result = self._run(remote, self._remote_command(remote, command), timeout=timeout)
         payload = _last_json(getattr(result, "stdout", ""))
         if getattr(result, "returncode", 1) != 0 or not payload or not _control_succeeded(payload):
             error = RemoteJobTransportError(

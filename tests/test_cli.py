@@ -436,7 +436,7 @@ class TestResolutionGate(unittest.TestCase):
                 auto_migrate.assert_not_called()
                 finalize.assert_not_called()
 
-    def test_local_job_control_keeps_its_predispatch(self):
+    def test_local_job_read_migrates_but_writes_no_compose_files(self):
         import sandbox.cli as cli
         import sandbox.commands.migrate as migrate
 
@@ -455,6 +455,30 @@ class TestResolutionGate(unittest.TestCase):
             cli.main()
 
         self.assertEqual(len(observed), 1)
+        auto_migrate.assert_called_once()
+        compose.assert_not_called()
+        env.assert_not_called()
+
+    def test_local_job_control_that_changes_a_job_keeps_its_predispatch(self):
+        import sandbox.cli as cli
+        import sandbox.commands.migrate as migrate
+
+        observed = []
+        with mock.patch.object(sys, "argv", ["sb", "job-cancel", "f" * 16]), \
+                mock.patch.object(cli, "COMMANDS", {
+                    "job-cancel": lambda cfg, args: observed.append((cfg, args)),
+                }), \
+                mock.patch.object(cli, "load_config", return_value={}), \
+                mock.patch.object(cli, "resolve_instances", return_value={}), \
+                mock.patch.object(cli, "_cwd_instance", return_value=None), \
+                mock.patch.object(cli, "write_compose_files") as compose, \
+                mock.patch.object(cli, "write_env_for_compose") as env, \
+                mock.patch.object(migrate, "maybe_auto_migrate") as auto_migrate, \
+                mock.patch.object(migrate, "finalize_auto_migration", return_value=False):
+            cli.main()
+
+        self.assertEqual(len(observed), 1)
+        auto_migrate.assert_called_once()
         compose.assert_called_once()
         env.assert_called_once()
 

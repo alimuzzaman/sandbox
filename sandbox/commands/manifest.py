@@ -92,10 +92,31 @@ LEGACY_BRIDGE_COMMANDS = {
 }
 
 
-def load_builtin_commands() -> tuple[str, ...]:
-    for module_name in BUILTIN_COMMAND_MODULES:
-        importlib.import_module(module_name)
+# The job reads that scripts and agents poll. Their module needs none of the others,
+# and importing the others was a third of the time of one read on a server.
+_JOB_READS_MODULE = "sandbox.commands.jobs_runtime"
+JOB_READ_COMMANDS = frozenset({
+    "job-status", "job-list", "job-output", "job-artifacts", "job-artifact-get", "job-metrics",
+})
+
+
+def sufficient_modules(argv) -> tuple[str, ...]:
+    """The modules an ``sb`` command line needs: one for a job read, else all.
+
+    Only a line that starts with the command's exact name qualifies. The caller
+    must start again with every module when that line does not parse, because
+    usage text lists every command.
+    """
+    if argv and argv[0] in JOB_READ_COMMANDS:
+        return (_JOB_READS_MODULE,)
     return BUILTIN_COMMAND_MODULES
+
+
+def load_builtin_commands(modules: tuple[str, ...] | None = None) -> tuple[str, ...]:
+    modules = BUILTIN_COMMAND_MODULES if modules is None else modules
+    for module_name in modules:
+        importlib.import_module(module_name)
+    return modules
 
 
 def validate_builtin_command_coverage() -> tuple[str, ...]:

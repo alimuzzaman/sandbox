@@ -343,8 +343,9 @@ def _set_owner_only(descriptor: int, path: Path) -> None:
 def _parse_yaml_mapping(text: str, path: Path,
                         backup_path: Path | None = None) -> dict:
     import yaml
+    from sandbox.yaml_text import safe_load
     try:
-        value = yaml.safe_load(text)
+        value = safe_load(text)
     except yaml.YAMLError as exc:
         mark = (getattr(exc, "problem_mark", None)
                 or getattr(exc, "context_mark", None))

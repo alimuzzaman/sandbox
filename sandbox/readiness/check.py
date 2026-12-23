@@ -12,6 +12,7 @@ that is never reused.
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -291,7 +292,9 @@ def _evaluate(registration: dict, name: str, probes: Probes,
 
     # Daemon threads: a probe still running at the deadline neither delays the
     # answer nor keeps the CLI process alive at interpreter exit.
-    threads = [threading.Thread(target=worker, args=(task,), daemon=True,
+    # Each probe runs in a copy of this context, so the remote home this command
+    # already resolved (remote_home_cache) is not asked again per thread.
+    threads = [threading.Thread(target=contextvars.copy_context().run, args=(worker, task), daemon=True,
                                 name=f"readiness-{aspect}") for aspect, task in tasks.items()]
     for thread in threads:
         thread.start()

@@ -308,6 +308,8 @@ the owner label from the local `git config user.name` (or `--owner`), and
 return their result directly. Their rows report `commit_source: "claim"` (the commit recorded
 in the lifetime claim) and `last_apply_source: "unavailable_joined"` (no
 controller-local apply record exists for a joined remote).
+On the host itself, `host stack list --here` reads that store and the host's own apply
+records, also without a job.
 Their existing plan/confirmation requirements still apply in the receiver.
 `host plan --name STACK` resolves the server's recorded rendered manifest.
 `host status --target PROJECT/ENVIRONMENT` reads the selected server's record;

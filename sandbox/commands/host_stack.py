@@ -445,11 +445,16 @@ def _emit(args, payload: dict, text: str) -> None:
         print(text)
 
 
-def _refuse(args, exc: Exception) -> None:
+def _refusal(exc: Exception) -> dict:
     code = getattr(exc, "code", None) or stack_template.TEMPLATE_INVALID
-    message = remote.redact_text(str(exc))[:2000]
+    return {"ok": False, "code": code, "error": remote.redact_text(str(exc))[:2000]}
+
+
+def _refuse(args, exc: Exception) -> None:
+    refusal = _refusal(exc)
+    code, message = refusal["code"], refusal["error"]
     if getattr(args, "json", False):
-        print(json.dumps({"ok": False, "code": code, "error": message}, sort_keys=True))
+        print(json.dumps(refusal, sort_keys=True))
         raise SystemExit(1)
     die(message if message.startswith(code) else f"{code}: {message}")
 
@@ -1417,20 +1422,50 @@ def _list_filters(args) -> tuple[str | None, str | None]:
     return name, query or None
 
 
-def _own_label(args) -> str | None:
+def _own_label(args, folder: Path | None = None) -> str | None:
     """The caller's own owner label, or None when this folder and Git name nobody."""
     try:
-        return naming.owner_label(Path.cwd(), getattr(args, "owner", None))
+        return naming.owner_label(folder or Path.cwd(), getattr(args, "owner", None))
     except (naming.HostingRefusal, OSError):
         return None
 
 
-def _list(args) -> dict:
+def list_here(args, owner, origin: str, folder: Path) -> dict | None:
+    """``stack list`` read directly by this host's installed owner, with no job.
+
+    ``server_cli_here.run`` has proven ``owner`` and ``origin``. The payload, its
+    redaction and the refusal codes are the ones the same command has inside a
+    server CLI job, which runs in ``folder``. None when this process does not use
+    the owner's Sandbox home: the job, which does, must answer then.
+    """
+    from sandbox.services.redaction import redact_structure
+    home = Path(owner.sandbox_home)
+    try:
+        if stack_registry.stacks_dir().resolve() != (home / "runtime" / "stacks").resolve():
+            return None
+    except OSError:
+        return None
+
+    def run_here(_command: str, payload: str):
+        # The program the client would send, already imported.
+        answer = hoststore.handle(json.loads(payload), str(home))
+        return subprocess.CompletedProcess((), 0, stdout=json.dumps(answer) + "\n", stderr="")
+
+    store = lifetime_client.StoreClient(run_here, None)
+    here_args = SimpleNamespace(**{**vars(args), "remote": origin})
+    try:
+        # A job's stored output is redacted; so is this, value by value so it stays JSON.
+        return redact_structure(_list(here_args, store=store, folder=folder))
+    except (hosting.HostingError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return _refusal(exc)
+
+
+def _list(args, *, store=None, folder: Path | None = None) -> dict:
     name, query = _list_filters(args)
-    payload, entry = _list_unfiltered(args)
+    payload, entry = _list_unfiltered(args, store)
     remote_name = payload["remote"]
     panel_base = _panel_base(entry)
-    owner = _own_label(args)
+    owner = _own_label(args, folder)
     payload["stacks"] = [row for row in (_enrich(remote_name, row, panel_base, owner)
                                          for row in payload["stacks"]) if _matches(row, name, query)]
     if "targets" in payload:
@@ -1456,18 +1491,19 @@ def _joined_remote(name: str, entry) -> bool:
     return isinstance(registered, dict) and registered.get("joined") is True
 
 
-def _list_unfiltered(args) -> tuple[dict, dict]:
+def _list_unfiltered(args, store=None) -> tuple[dict, dict | None]:
+    """``store`` is this host's own lifetime store; without it the remote's is read."""
     entry_name = getattr(args, "remote", None)
     if not entry_name:
         raise StackCommandError(REMOTE_UNKNOWN, "--remote is required")
-    entry = _entry(entry_name)
+    entry = _entry(entry_name) if store is None else None
     data = stack_registry.read()
     local = {(record.get("project"), record.get("environment")): record
              for record in stack_registry.records_for_remote(data, entry_name)}
     payload: dict = {"ok": True, "action": "stack-list", "remote": entry_name}
     joined = _joined_remote(entry_name, entry)
     try:
-        listing = _store(entry, None).list()
+        listing = (_store(entry, None) if store is None else store).list()
     except lifetime_client.LifetimeRefusal as exc:
         # The remote record cannot be read: show this controller's stacks only.
         listing = None

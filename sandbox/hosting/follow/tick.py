@@ -276,13 +276,14 @@ class Tick:
     def __init__(self, store: FollowStore | None = None, *, submit: Callable = default_submit,
                  capability: Callable = default_capability, job_view: Callable = default_job_view,
                  fetch: Callable = git.fetch, checkout: Callable = git.checkout,
+                 unused_change: Callable = git.unused_change,
                  stack_lookup: Callable = stack_record, busy: Callable = target_busy,
                  lifetime: Callable = lifetime_state,
                  home: Callable = sandbox_home, budget_seconds: float = 600,
                  monotonic: Callable = time.monotonic):
         self.store = store or FollowStore()
         self.submit, self.capability, self.job_view = submit, capability, job_view
-        self.fetch, self.checkout = fetch, checkout
+        self.fetch, self.checkout, self.unused_change = fetch, checkout, unused_change
         self.stack_lookup, self.busy, self.lifetime, self.home = stack_lookup, busy, lifetime, home
         self.budget_seconds, self.monotonic = budget_seconds, monotonic
         self._capability = None
@@ -404,6 +405,22 @@ class Tick:
             self.store.audit("attempt_submitted", name, actor=ACTOR, attempt=attempt_id, job_id=job_id)
         return {"action": "start", "reason": "submitted", "attempt": attempt_id, "job_id": job_id}
 
+    def _settled(self, record: dict, heads: dict) -> dict:
+        """The applied or last failed heads when nothing this follow uses changed since, else ``heads``.
+
+        The comparison always starts at the heads of that attempt, never at the
+        last poll, so small changes add up. One used change starts an attempt
+        with every new head.
+        """
+        for key in ("applied", "failed_heads"):
+            known = record["state"].get(key)
+            if known and known != heads and set(known) == set(heads) and all(
+                    heads[name] == commit
+                    or self.unused_change(self.store.repo_dir(record["name"], name), commit, heads[name])
+                    for name, commit in known.items()):
+                return known
+        return heads
+
     # ---------------------------------------------------------------- one
     def one(self, name: str) -> dict:
         settled = self._settle_in_flight(name)
@@ -438,8 +455,11 @@ class Tick:
             attempt = state.get("attempt")
             if attempt and attempt.get("status") in IN_FLIGHT:
                 return {"name": name, "action": "skip", "reason": "attempt_running"}
-            action, reason = decide(state, heads=None if fetch_error else heads, fetch_error=fetch_error,
+            settled = heads if fetch_error else self._settled(record, heads)
+            action, reason = decide(state, heads=None if fetch_error else settled, fetch_error=fetch_error,
                                     busy=busy, gone=gone)
+            if reason == "up_to_date" and settled != heads:
+                reason = "unused_change"
             row = {"name": name, "action": action, "reason": reason,
                    "heads": None if fetch_error else heads}
             if fetch_error:

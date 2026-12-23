@@ -10,7 +10,7 @@ import unittest
 from tests.subprocess_support import run_test_process
 
 ROOT = Path(__file__).resolve().parents[1]
-INTENTS = ["discover", "local-dev", "remote-jobs", "hosted-stacks", "exec-debug", "teardown"]
+INTENTS = ["discover", "run-tests", "local-dev", "remote-jobs", "hosted-stacks", "exec-debug", "teardown"]
 
 
 def _guide(*argv: str, cwd: str) -> "object":
@@ -105,7 +105,7 @@ class GuideIntentGroupTests(unittest.TestCase):
     def test_human_guide_prints_intent_headings_in_order(self):
         result = _guide("--project-dir", ".", cwd=str(ROOT))
         self.assertEqual(result.returncode, 0, result.stderr)
-        headings = ["Discover / Inventory:", "Local Dev:", "Remote Jobs:", "Hosted Stacks:",
+        headings = ["Discover / Inventory:", "Run Tests And Checks:", "Local Dev:", "Remote Jobs:", "Hosted Stacks:",
                     "Exec / Debug:", "Teardown:"]
         positions = [result.stdout.index(heading) for heading in headings]
         self.assertEqual(positions, sorted(positions))

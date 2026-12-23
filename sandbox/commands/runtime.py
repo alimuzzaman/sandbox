@@ -74,6 +74,12 @@ _GUIDE_INTENTS = (
         ("./sb job-list --remote <R> --active-only --json", "List running durable jobs on a remote.",
          "jobs inventory running"),
     )),
+    ("run-tests", "Run Tests And Checks", (
+        ("./sb run --remote <R> --php 8.3 --install -- vendor/bin/phpunit",
+         "Test the current files, committed or not, in a throwaway container and wait for a short result "
+         "(--node 22; --step NAME=COMMAND for several side by side; --get PATH for files; exit 75 = run the printed command).",
+         "run test tests check phpunit vitest lint build quick container uncommitted worktree"),
+    )),
     ("local-dev", "Local Dev", (
         ("./sb snapshot <name>", "Save DB + uploads before a risky change.",
          "snapshot backup save"),

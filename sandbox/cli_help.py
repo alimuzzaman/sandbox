@@ -369,6 +369,17 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
                  "run resume_cmd to wait for the job (exit 75: still running, run it again)",
         ),
     },
+    "run": {
+        (): Leaf(
+            "Run commands in throwaway containers on a remote with the current files, and wait for a short result.",
+            ("--remote", "--php", "--node", "--image", "--step", "--install", "--with", "--get", "--timeout",
+             "--max-wait", "--wait", "--log", "--stop", "--list", "--json"),
+            "sb run --remote my-remote --php 8.3 --install -- vendor/bin/phpunit",
+            args="-- COMMAND [ARG ...]",
+            json="{ok, id, result, exit_code, steps[], notes[], folder, files[], wait_cmd?}; "
+                 "exit 75: still running, run wait_cmd",
+        ),
+    },
     "ci": {
         ("run",): Leaf(
             "Run a GitHub Actions workflow locally, or as durable jobs with --remote.",

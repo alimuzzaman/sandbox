@@ -1,0 +1,78 @@
+---
+id: 0018
+title: "`sb run` runs the current files in throwaway containers, outside the job registry"
+status: proposed
+updated: 2026-12-23
+paths:
+  - sandbox/quick_run/
+  - sandbox/commands/run.py
+  - tests/test_quick_run.py
+---
+
+# 0018: `sb run` runs the current files outside the job registry
+
+## Scope & Non-Goals
+
+Agents tested a change by hand: commit, copy over SSH, `nohup`, `docker run`,
+`sleep`, read the log. `sb run` does it in one call that ends with the result.
+It does not run a site, a database, or a command on the host.
+
+## Hard Constraints
+
+- Never more than two heavy runs on a host, counting those started by hand
+  with `~/bin/testq`.
+- A joined remote allows no shared SSH connection between processes
+  ([0016](0016-one-tailnet-ssh-connection-per-process.md)), and connecting takes
+  1.5 to 3 seconds.
+- Runs of one folder at the same time never see each other's files.
+- A lost connection never ends or repeats a run.
+- Nobody's run is stopped from another folder.
+
+## Decisions & Rejected Alternatives
+
+- **Chosen: not a durable job.** A job needs a commit, a workspace, the installed
+  service and its protocol version. A quick run is worth nothing after a few
+  days. It keeps its state in one file per run.
+- **Chosen: one SSH connection carries everything.** `runner.py` is sent with each
+  call, so there is nothing to install or to keep compatible. The same connection
+  carries the file list, the changed files, the events, the logs and the results.
+- **Rejected: rsync.** It needs its own connection, and macOS ships a version
+  without exact deletions for a file list. Comparing size, time and mode of each
+  file and sending the changed ones is little code.
+- **Chosen: an overlay per step.** Hard links of the sent files are the read-only
+  layer, the installed packages are another, and each step writes to its own. Docker
+  mounts it, so the runner needs no root. A copy per step took longer and more disk;
+  hard links alone would let a test change the shared copy.
+- **Chosen: a supervisor process per run**, in its own session. It holds the queue
+  slot, starts the containers and writes the state. Waiting only reads that state.
+- **Chosen: refuse a command that looks like it holds a secret**, as `job-start`
+  does. `.env*` files are never sent.
+
+## Invariants / Traps
+
+- A sent file is replaced, never written in place. Writing in place would change
+  the files of a run that is using them.
+- The supervisor takes the locks with `flock`, like `testq`, and closes nothing
+  early: the slot is free only when its containers are gone.
+- A container's overlay folder may belong to root. It is removed with a container,
+  not with `rm`.
+- Clean-up touches only folders below `~/.sandbox-run` that hold its marker file.
+- `--stop` needs the key of the folder that started the run. It guards against
+  mistakes, not against someone with the same account on the server.
+
+## Pointers
+
+- Code: `sandbox/quick_run/runner.py` (server), `client.py`, `source.py`,
+  `report.py`, `sandbox/commands/run.py`
+- Tests: `tests/test_quick_run.py`
+- Guide: [quick-run.md](../quick-run.md)
+
+## Measured
+
+xspeed-dev, 2026-12-23, load 8 to 12, 897 files, one file changed, a free slot:
+4.1 to 4.6 seconds from Enter to the first line of the command. About 2 seconds of
+that is the SSH handshake, which 0016 does not let runs share.
+
+## Decision Log
+
+- 2026-12-23: Proposed. Needs an independent review before merge.

@@ -879,7 +879,7 @@ class TestResolutionGate(unittest.TestCase):
         from sandbox.registry import COMMANDS, COMMAND_SPECS
 
         load_builtin_commands()
-        self.assertEqual(len(COMMANDS), 97)  # 95 + notes, mockups (sandbox.commands.notes)
+        self.assertEqual(len(COMMANDS), 98)  # 95 + notes, mockups (sandbox.commands.notes), run
         self.assertEqual(tuple(sorted(COMMANDS)), tuple(sorted(COMMAND_SPECS.names())))
         self.assertEqual(validate_builtin_command_coverage(), ())
 

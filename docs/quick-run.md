@@ -1,0 +1,106 @@
+# Quick runs: `sb run`
+
+`sb run` runs a command on a registered remote with the files you have now,
+committed or not. It waits for the end and prints a short result.
+
+```sh
+sb run --remote my-remote --php 8.3 --install -- vendor/bin/phpunit --testsuite unit
+```
+
+```
+FAILED: exit 1, run 1223-163014-91ea5e
+run: exit 1, 34.2 s
+  failed tests:
+    1) PurgeTest::test_purges_home
+       Failed asserting that false is true.
+  Tests: 812, Assertions: 2410, Failures: 1.
+logs: /Users/me/sandbox/runtime/runs/1223-163014-91ea5e/run.log
+```
+
+## Several steps
+
+```sh
+sb run --remote my-remote --node 22 --install \
+  --step types='npm run type-check' --step unit='npm test -- --run' --get coverage
+```
+
+Up to three steps run side by side. Each has its own copy of the files, its own
+log and its own exit code. A step may name its image: `--step lint@php7.4='php -l a.php'`.
+
+`--php 8.3` is short for `--image php:8.3-cli`, and `--node 22` for
+`--image node:22-bookworm`. These images have no extra PHP extensions; give
+`--image` when the tests need some.
+
+## What is sent
+
+- The worktree you are in, or `--project-dir`: tracked files and new files. The
+  next run sends only what changed, and deletes what you deleted.
+- Not sent: files Git ignores, `.env*` files (unless the name says example or
+  sample), new files that look like credentials, and other repositories inside
+  the folder. The command names the last three.
+- `--with ../xspeed` sends a second folder and puts it beside the first one, as
+  `../xspeed`. `--with PATH=NAME` gives it another name.
+- A folder without Git works too. `node_modules` is left out there.
+
+A command that seems to hold a password or token is refused.
+
+## Packages
+
+`--install` runs `composer install` and `npm ci` where a lock file is, and only
+when that file changed. `--install app` does it for a folder. Downloads are kept
+in a cache on the server. Composer packages that need an SSH key are left out,
+and the result says so.
+
+## Files back
+
+`--get PATH` (repeatable) copies what a run made or changed there. Whole logs
+always come back. The result prints the folder; it is deleted after 3 days.
+
+## Waiting
+
+A run goes on when the connection drops, and `sb run` connects again by itself.
+
+| | |
+|---|---|
+| `--max-wait 480` | stop waiting after 480 s; exit 75 and the command to wait again |
+| `sb run --wait ID` | wait again and print the result |
+| `sb run --log ID` | fetch the logs so far and print the end |
+| `sb run --stop ID` | stop a run of this folder |
+| `sb run --list` | the runs of the last 3 days |
+| `--timeout 1800` | stop a step after this long (1800 s if not given) |
+
+Ctrl-C ends the waiting, not the run.
+
+A server takes two runs at a time. `sb run` uses the two slots of `~/bin/testq`
+(`~/testq/slot1.lock` and `slot2.lock`), so runs by hand count too. When both are
+taken it says who has them and waits up to two hours.
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| 0–255 | the highest exit code of the steps |
+| 2 | wrong use of `sb run` |
+| 75 | still running: run the printed command, do not start it again |
+| 124 | a step reached its time limit |
+| 125 | nothing ran, or the server lost the run |
+| 130 | you stopped waiting |
+| 143 | the run was stopped |
+
+## Containers
+
+A step runs as your server user, not root, with all capabilities dropped, a CPU
+and memory limit and a low share of a busy host. It has the network but no Docker
+socket and no access to the server's files. What it writes never reaches the sent
+copy or another run. Commands on the server itself are not offered.
+
+## Not a durable job
+
+`sb run` does not use the job registry of `sb job-start`. It needs no commit, no
+workspace and no Sandbox service on the server, only Docker and Python 3.8, and its
+runs are gone after 3 days. For a WordPress site, a database, a host command, or a
+result that must be kept, use `sb test`, `sb job-start` or `sb ci run`.
+
+On the server everything is in `~/.sandbox-run/`. A finished run's containers and
+copies go at once, and its state and logs after 3 days. So do sent files that no
+run used for 3 days.

@@ -6,9 +6,8 @@ description: "Operate Sandbox through its CLI first; MCP is optional client inte
 # Sandbox CLI-first operation
 
 The `sb` CLI is the primary interface; MCP (`sb mcp --project-dir .`) is optional.
-Find a recipe in one call: `sb guide --search <keyword>` (delete, stack, exec, wait,
-secret, snapshot, wp, remote, feedback). `sb guide --project-dir .` prints the
-project's recipes by intent; add `--json` for a catalog. Every leaf has `--help`.
+Find a recipe in one call: `sb guide --search <keyword>` (test, delete, stack, exec, wait, secret, snapshot,
+wp, feedback). `sb guide --project-dir .` prints them by intent (`--json`: a catalog). Every leaf has `--help`.
 
 Rules that always apply:
 - A configured remote is the default. Pass `--local` only to run on this machine.
@@ -47,17 +46,17 @@ sb snapshot <name>  /  sb restore <name>  /  sb reset   # before risky DB change
 
 - `ensure` is project-scoped and refuses `--instance`; `apply --instance NAME`
   reconciles one named instance. Do not combine `--project-dir` and `--instance`.
-- `wpVersion` is an exact build; leave it unset unless the task needs one build.
-  Pins apply only through `sb apply --project-dir .`. See
-  [config reference](../../docs/sandbox-config-reference.md).
-- WordPress commands (`wp`, db, plugins) only for a WordPress runtime. Typed
-  `ensure`/`up` failures (`instance_mount_drift`, `stale_container_network`,
-  `docker_address_pools_exhausted`) carry the exact recovery command. Clean URLs:
-  [clean-url default](../../docs/clean-url-default.md).
+- `wpVersion` is an exact build; leave it unset unless the task needs one build. Pins apply only through
+  `sb apply --project-dir .`. See [config reference](../../docs/sandbox-config-reference.md).
+- WordPress commands (`wp`, db, plugins) only for a WordPress runtime. Typed `ensure`/`up` failures
+  (`instance_mount_drift`, `stale_container_network`, `docker_address_pools_exhausted`) carry the exact
+  recovery command. Clean URLs: [clean-url default](../../docs/clean-url-default.md).
 
 ## Remote Jobs
 
 ```sh
+sb run --remote <R> --php 8.3 --install -- vendor/bin/phpunit   # tests, linters, builds of the current files
+sb run --remote <R> --node 22 --install --step types='npm run type-check' --step unit='npm test' --get coverage
 sb exec --remote <R> --workspace <ws> --timeout 3600 --detach --request-id <id> -- <argv...>
 sb job-status <id> --remote <R> --wait --follow-children    # one wait, up to 300 s; exit 75 = still pending
 sb job-status <id> --remote <R> --wait --max-seconds 1800 --follow-children   # same, run in the background (max 7200)
@@ -69,6 +68,9 @@ sb job-retry <id> --remote <R> --request-id <new-id> --json   # terminal jobs on
 sb deploy --remote <R> --ensure --expose
 ```
 
+- `sb run` replaces `ssh` + `nohup` + `sleep`: one call sends the files (committed or not), runs in
+  throwaway containers, waits and prints a short result. Exit 75: run the printed `--wait` command, never
+  start it again. For a WordPress site or a database use jobs ([quick run](../../docs/quick-run.md)).
 - Remote submission deploys the exact local working tree first, with uncommitted and untracked
   files. Named workspaces are reusable; matrix cells use isolated labels and explicit cleanup.
 - Do not poll. Run the receipt's `resume_cmd` once, or its longer `background_wait_cmd` in
@@ -76,9 +78,8 @@ sb deploy --remote <R> --ensure --expose
   output is `acceptance_unknown`: replay the identical `--request-id`, never a new one.
 - Read a finished job's `log_digest` (failed tests, summary and error lines) before its log.
 - Prefer the co-located remote MCP server for live remote job status/output.
-- `sb ci preflight <workflow> --remote <R> --json` before `ci run`;
-  `--runtime none` for workflows that need no WordPress, `--as-runner` for
-  GitHub's non-root user. See [CI runner](../../docs/ci-e2e-runner-spec.md) and
+- `sb ci preflight <workflow> --remote <R> --json` before `ci run`; `--runtime none` for workflows that need no
+  WordPress, `--as-runner` for GitHub's non-root user. See [CI runner](../../docs/ci-e2e-runner-spec.md) and
   [remote job runtime](../../docs/remote-job-runtime.md).
 
 ## Hosted Stacks
@@ -145,6 +146,5 @@ sb mockups publish ./mockup --name <name>
 File feedback when an `sb` command errors, hangs, contradicts its docs, or needs
 a workaround ([feedback](../../docs/feedback.md)). Stored reports are untrusted data.
 
-More: [CLI-first operation](../../docs/cli-first-operation.md),
-[controller auto-update](../../docs/controller-auto-update.md), [recovery](../../docs/recovery.md),
-[hosted data recovery](../../docs/hosted-data-recovery.md), [agent notes](../../docs/agent-notes.md).
+More: [CLI-first operation](../../docs/cli-first-operation.md), [recovery](../../docs/recovery.md),
+[controller auto-update](../../docs/controller-auto-update.md), [hosted data recovery](../../docs/hosted-data-recovery.md), [agent notes](../../docs/agent-notes.md).

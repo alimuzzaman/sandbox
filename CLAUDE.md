@@ -8,6 +8,7 @@ Detail lives in `docs/agent-gotchas.md` (numbered sections; read only the one yo
 - **CLI first.** `./sb skill show <name>` and `./sb guide`; MCP (`load_workflow` / `load_skill`) is optional, only when that integration is active.
 - **Bug / error / "X doesn't work" →** reproduce on the live stack first (`wp_cli`, `wp_rest`, `visit`, `tail_log`, `wp_exec`, `db_query`). Can't reproduce → `STATUS: BLOCKED`. Once reproduced, load the `fix` skill.
 - **Anything runtime-touching →** `./sb wp`, `./sb exec`, `./sb status`, `./sb logs`; never substitute raw Docker, curl, or mysql. Raw `docker compose` only when `sb` doesn't cover it.
+- **Tests, linters and builds of the current files on a remote →** `sb run` ([docs/quick-run.md](docs/quick-run.md)): one call that sends the files, runs in throwaway containers and prints a short result. Not `ssh` + `nohup` + `sleep`.
 - **Long-running development/tests →** durable jobs with finite `--timeout`. When configured, remote is the recommended default; use `--local` deliberately. Do not stream child stdio over SSH/MCP: run the receipt's `resume_cmd` once (`job-status --wait --follow-children`) and use bounded `job-output` reads.
 - **Browser-rendered bug (JS, Gutenberg, Elementor) →** `visit` (auto-logs in on `/wp-admin/`).
 - **About to mutate DB / migrate / touch licensing →** `./sb snapshot <name>` first.

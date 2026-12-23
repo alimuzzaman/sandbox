@@ -92,9 +92,40 @@ def host_positionals_first(parser, argv):
     return [*values[:index + 1], *positionals, *options, *values[end:]]
 
 
+class _Selector:
+    """One bound grammar. Its silent copy is made once: parsing never changes it."""
+
+    def __init__(self, parser, normalize):
+        self._original, self.normalize, self._silent = parser, normalize, None
+
+    def parser(self):
+        if self._silent is None:
+            silent = copy.deepcopy(self._original)
+            _silence(silent)
+            self._silent = silent
+        return self._silent
+
+
+def _silence(parser):
+    visited = set()
+    def refuse(*args, **kwargs):
+        raise CommandSelectionUnavailable('retained CLI command does not match the installed grammar')
+    def quiet(item):
+        if id(item) in visited:
+            return
+        visited.add(id(item))
+        item._print_message = lambda *args, **kwargs: None
+        item.exit = refuse
+        for action in item._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for child in action.choices.values():
+                    quiet(child)
+    quiet(parser)
+
+
 def bind_cli_command_parser(parser, normalize):
     """CLI composition supplies its completed real parser, never a client claim."""
-    return _SELECTOR.set((parser, normalize))
+    return _SELECTOR.set(_Selector(parser, normalize))
 
 
 def reset_cli_command_parser(token):
@@ -111,23 +142,8 @@ def selected_invocation(argv):
     selected = _SELECTOR.get()
     if selected is None:
         return None
-    original, normalize = selected
-    parser = copy.deepcopy(original)
-    visited = set()
-    def refuse(*args, **kwargs):
-        raise CommandSelectionUnavailable('retained CLI command does not match the installed grammar')
-    def quiet(item):
-        if id(item) in visited:
-            return
-        visited.add(id(item))
-        item._print_message = lambda *args, **kwargs: None
-        item.exit = refuse
-        for action in item._actions:
-            if isinstance(action, argparse._SubParsersAction):
-                for child in action.choices.values():
-                    quiet(child)
-    quiet(parser)
-    values = host_positionals_first(parser, normalize(list(argv)))
+    parser = selected.parser()
+    values = host_positionals_first(parser, selected.normalize(list(argv)))
     try:
         args = parser.parse_args(values)
     except (argparse.ArgumentError, SystemExit, CommandSelectionUnavailable):

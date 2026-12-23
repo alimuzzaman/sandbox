@@ -28,6 +28,15 @@ class CanonicalSelectionTests(unittest.TestCase):
         self.token = command_selection.bind_cli_command_parser(parser, cli._selection_argv)
         self.addCleanup(command_selection.reset_cli_command_parser, self.token)
 
+    def test_one_command_copies_the_grammar_once_and_no_parse_leaks_into_the_next(self):
+        with mock.patch.object(command_selection.copy, 'deepcopy', wraps=command_selection.copy.deepcopy) as copied:
+            for _again in range(2):
+                self.assertEqual(command_selection.selected_command(('--label', 'x', 'host', 'stack')), ('host', 'stack'))
+                with self.assertRaises(command_selection.CommandSelectionUnavailable):
+                    command_selection.selected_command(('host', 'unknown'))
+                self.assertTrue(command_selection.selected_invocation(('host', 'exec', '--', 'cat')))
+        copied.assert_called_once()
+
     def test_valid_options_before_host_action_keep_original_argv(self):
         values = ('--strict-runtime', 'host', '--remote', 'box', 'stack', 'list')
         with mock.patch.object(server_cli, 'installed_cli', return_value=Path('/fixed/sb')):

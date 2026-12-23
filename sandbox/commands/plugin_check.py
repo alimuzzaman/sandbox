@@ -24,6 +24,7 @@ from sandbox.plugin_check import (
     update_caller_baseline_atomic,
 )
 from sandbox.plugin_check.runner import (
+    PROVENANCE_HELP,
     ArchiveRunnerError,
     launch_archive_runner,
     resolve_archive_provenance,
@@ -170,6 +171,11 @@ def _run_wp_plugin_check(instance: str, slug: str, exclude_dirs: list[str],
         args.append(f"--exclude-directories={','.join(exclude_dirs)}")
     res = wpcli(args, instance=instance, check=False, capture=True, timeout=timeout)
     out = res.stdout or ""
+    if not out.strip() and "'check' is not a registered subcommand" in (res.stderr or ""):
+        die(f"the Plugin Check plugin is not active on instance {instance}. Run "
+            f"`./sb wp --instance {instance} plugin install plugin-check --activate`, then run this "
+            "again. To have it on every new instance, add plugin-check to `plugins` in "
+            "sandbox.config.json")
     if not out.strip():
         die(
             f"`wp plugin check {slug}` produced no output — the command itself "
@@ -326,8 +332,12 @@ def _archive_failure(
     message: str,
     *,
     preflight=None,
+    public_message: str | None = None,
 ) -> None:
-    """Emit one typed archive error without falling through to source mode."""
+    """Emit one typed archive error without falling through to source mode.
+
+    ``public_message`` is Sandbox's own fixed text, safe for the JSON result.
+    """
 
     result = {
         "ok": False,
@@ -339,7 +349,7 @@ def _archive_failure(
         "new_count": 0,
         "violations": [],
         "baseline_exists": None,
-        "message": None,
+        "message": public_message,
         "report_path": None,
         "error": code,
         "input_mode": "archive",
@@ -438,7 +448,10 @@ def _cmd_plugin_check_archive(cfg, args, pconf: dict, root: Path, pc: dict) -> N
             root=Path(__file__).resolve().parents[2],
         )
     except ArchiveRunnerError as exc:
-        _archive_failure(args, exc.code, exc.code, preflight=preflight)
+        message = exc.message
+        if exc.code == "archive_provenance_missing":
+            message = f"{message}. {PROVENANCE_HELP}"
+        _archive_failure(args, exc.code, message, preflight=preflight, public_message=message)
     except (ArchivePreflightError, ArchiveTargetError, ArchiveResultError) as exc:
         # A target may have been allocated before journal creation failed. It
         # has no recoverable ledger, so remove only that exact run directory and
@@ -557,7 +570,8 @@ def _cmd_plugin_check_archive(cfg, args, pconf: dict, root: Path, pc: dict) -> N
             raise SystemExit(1)
         return
     if result.get("error"):
-        die(f"{result['error']}: archive review did not complete")
+        cause = result.get("message")
+        die(f"{result['error']}: archive review did not complete" + (f": {cause}" if cause else ""))
     if not had_baseline and not getattr(args, "update", False):
         info("no baseline found — archive run is NOT gated; run `./sb plugin-check --archive FILE --update` to establish one")
     elif violations:

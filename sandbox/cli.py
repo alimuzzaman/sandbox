@@ -950,7 +950,15 @@ Per-project (each plugin carries its own sandbox.config.json):
 
     pcheck = sub.add_parser("plugin-check",
         help="Run WordPress.org's Plugin Check, gated by a committed baseline "
-             "(see docs/plugin-check.md, specs/013-plugin-check/)")
+             "(see docs/plugin-check.md, specs/013-plugin-check/)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+--archive needs exact versions in the project's sandbox.config.json:
+  "pluginCheck": {"archive": {
+    "source": "https://downloads.wordpress.org/plugin/plugin-check.2.0.0.zip",
+    "version": "2.0.0", "sha256": "<sha256 of that zip>",
+    "wordpressVersion": "6.8.2", "phpVersion": "8.3"}}
+""")
     pcheck.add_argument("--project-dir", dest="project_dir", default=None,
         help="project to check (default: current directory)")
     pcheck.add_argument("--update", action="store_true",

@@ -3508,6 +3508,13 @@ def update_target_to(remote: dict, target_path: str, sha: str, *,
 DEFAULT_MCP_PORT = 9174
 _MCP_PIDFILE = "/tmp/sandbox-mcp-remote.pid"
 REMOTE_MCP_SERVICE = "sandbox-mcp-remote.service"
+# A service that dies while it starts is "active" for a moment, then waits
+# RestartSec=5 for its next try. Five seconds of checks see that gap.
+SERVICE_STAYS_UP_SH = (
+    "service_stays_up() { for check in 1 2 3 4 5 6; do "
+    f"systemctl --user is-active --quiet {REMOTE_MCP_SERVICE} || return 1; "
+    "test \"$check\" = 6 || sleep 1; done; }; "
+)
 _REMOTE_MCP_ENV = "$HOME/.sandbox/mcp-remote.env"
 _REMOTE_MCP_UNIT_ENV = "%h/.sandbox/mcp-remote.env"
 _REMOTE_MCP_REVISION_RE = re.compile(r"[0-9a-f]{24}")
@@ -6205,7 +6212,8 @@ def migrate_remote_mcp_service(remote: dict, bind: str, port: int, token: str | 
         # environment. The job admission lock is released between the two.
         f"if ! systemctl --user enable {REMOTE_MCP_SERVICE} || ! systemctl --user stop {REMOTE_MCP_SERVICE} "
         "|| ! release_jobs_gate; then exit 1; fi; "
-        f"if ! systemctl --user start {REMOTE_MCP_SERVICE} || ! systemctl --user is-active --quiet {REMOTE_MCP_SERVICE}; then "
+        + SERVICE_STAYS_UP_SH +
+        f"if ! systemctl --user start {REMOTE_MCP_SERVICE} || ! service_stays_up; then "
         "exit 1; fi; trap - EXIT; activation=''; "
         # Spec 072: leave the installed git source revision where the status
         # probe can read it. A reused release names the source it was built
@@ -6343,7 +6351,8 @@ def rollback_remote_mcp_service(remote: dict, *, confirm: bool = False,
         "|| { activated_rc=$?; if test \"$activated_rc\" = 3; then activation_attempted=0; fi; exit 1; }; "
         "test -n \"$activation\"; systemctl --user daemon-reload; "
         f"systemctl --user stop {service}; release_jobs_gate; "
-        f"systemctl --user start {service}; systemctl --user is-active --quiet {service}; "
+        + SERVICE_STAYS_UP_SH +
+        f"systemctl --user start {service}; service_stays_up; "
         # Best effort, after the service is live: move an active panel unit
         # (sandbox-web) onto the restored release.
         + releases.call("panels") + " </dev/null || true"

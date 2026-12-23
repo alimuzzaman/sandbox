@@ -131,6 +131,15 @@ class RemoteHomeResolutionTimeout(RuntimeError):
         super().__init__(message + "; no deploy mutation was attempted")
 
 
+class RemoteHostKeyRejected(RuntimeError):
+    """SSH refused the remote's host key, so no retry can work."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "SSH does not trust this remote's host key: it is unknown or it changed. Ask the server's "
+            "operator to confirm the key, then update known_hosts. A retry cannot help")
+
+
 class SourceNotGitCheckout(RuntimeError):
     """A remote deploy source that is not a git checkout with a commit.
 
@@ -1778,6 +1787,15 @@ def _transient_ssh_failure(res) -> str | None:
     return None
 
 
+def _host_key_rejected(res) -> bool:
+    """Whether ssh itself ended the connection over the host key."""
+    text = getattr(res, "stderr", "")
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    return (getattr(res, "returncode", None) == 255 and isinstance(text, str)
+            and "host key verification failed" in text.lower())
+
+
 def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) -> str:
     """One validated home path; transient ssh failures get two more tries.
 
@@ -1812,6 +1830,8 @@ def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) ->
                                              timeout=tailnet_ssh.PROBE_TIMEOUT)))
             if refusal is not None:
                 raise refusal
+            if _host_key_rejected(res):
+                raise RemoteHostKeyRejected()
             cause = _transient_ssh_failure(res)
             if cause is not None:
                 if attempt >= attempts:

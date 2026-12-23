@@ -46,6 +46,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
+- `sb hermes` reports a rejected SSH host key as `host_key_mismatch`, which is not retryable. It was a retryable `sandbox_home_unavailable` with a cut message.
 - `sb ci run --remote` names the jobs the remote accepted when its answer was lost, instead of only reporting a transport error, and waits longer for the answer when it starts many cells.
 - `sb plugin-check --archive` names the missing pin and where to set it, works on a server release that has no `.git`, and reports the phase and error behind a failed disposable run. `sb plugin-check` on an instance without the Plugin Check plugin prints the command that installs it.
 - A remote Docker capacity check that gave no answer is reported as a check that failed and can be retried. It was reported as missing capacity that a retry could not fix. Sandbox now runs such a check once more itself before it refuses.

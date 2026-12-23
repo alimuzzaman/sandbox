@@ -1354,6 +1354,18 @@ class TestPublicExposureLifecycle(unittest.TestCase):
         self.assertEqual(caught.exception.code, "sandbox_home_unavailable")
         self.assertTrue(caught.exception.retryable)
 
+    @patch("sandbox.core._remote.ssh_run")
+    def test_a_rejected_host_key_is_named_and_not_retryable(self, ssh_run):
+        ssh_run.return_value = SimpleNamespace(
+            returncode=255, stdout="", stderr="It is also possible that a host key has just been "
+            "changed.\nHost key verification failed.\r\n")
+        with self.assertRaises(hermes.HermesError) as caught:
+            hermes._sandbox_home({"ssh": "ubuntu@example.test"})
+        self.assertEqual(caught.exception.code, "host_key_mismatch")
+        self.assertFalse(caught.exception.retryable)
+        self.assertIn("host key", str(caught.exception))
+        ssh_run.assert_called_once()
+
     def test_job_payload_keeps_the_public_result_envelope(self):
         payload = _job_payload("test", "status", {
             "job_id": "0123456789abcdef", "status": "running", "stdout": "safe",

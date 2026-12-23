@@ -97,7 +97,8 @@ class StackListTests(unittest.TestCase):
             payload = self.listed(_list_args(), entry=stored["box"])
             self.assertEqual(payload["stacks"][0]["panel_url"], "http://box.tail.ts.net:8780/hosting/box/pr-7")
             stored.clear()
-            for bad in (None, "http://user:pw@box/", "http://box/path", "box:8780"):
+            for bad in (None, "http://user:pw@box/", "http://box/path", "box:8780",
+                        "http://box:99999", "http://box:0", "http://box..ts.net", "http://-box"):
                 with self.subTest(bad=bad), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     set_panel(bad)
             self.assertEqual(stored, {})

@@ -198,6 +198,17 @@ def unused_change(repo: Path, old: str, new: str) -> bool:
     """
     if not (_COMMIT.fullmatch(old or "") and _COMMIT.fullmatch(new or "")):
         return False
+    try:
+        return _unused_change(repo, old, new)
+    except ValueError:  # a paths file that is not UTF-8, or a path no command line can carry
+        return False
+
+
+def _unused_change(repo: Path, old: str, new: str) -> bool:
+    # Asked on its own: a ``!pattern`` must not hide a change of the rules.
+    if _git(repo, "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--no-renames", old, new, "--",
+            f":(top,literal){PATHS_FILE}").returncode != 0:
+        return False
     listed = _git(repo, "show", f"{new}:{PATHS_FILE}")
     if listed.returncode != 0:
         return False
@@ -210,7 +221,7 @@ def unused_change(repo: Path, old: str, new: str) -> bool:
     if any(_git(repo, "cat-file", "-e", f"{new}:{path}").returncode != 0 for path in used):
         return False
     result = _git(repo, "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--no-renames", old, new, "--",
-                  f":(top,literal){PATHS_FILE}", *(f":(top,literal){path}" for path in used),
+                  *(f":(top,literal){path}" for path in used),
                   *(f":(top,exclude){pattern}" for pattern in ignored))
     return result.returncode == 0
 

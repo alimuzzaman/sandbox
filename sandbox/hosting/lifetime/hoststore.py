@@ -21,6 +21,7 @@ import secrets
 import stat
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -732,16 +733,23 @@ class Store:
         self.free_paths = tuple(free_paths) if free_paths is not None else (str(self.home), DOCKER_ROOT)
 
     @contextmanager
-    def lock(self, blocking=True):
+    def lock(self, blocking=True, wait_seconds=None):
+        """Yield True while held, else False (``wait_seconds``: how long to try)."""
         self.root.mkdir(parents=True, exist_ok=True)
         os.chmod(str(self.root), 0o700)
         handle = open(str(self.root / ".lock"), "a+")
         try:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-            except BlockingIOError:
-                yield False
-                return
+            deadline = None if wait_seconds is None else time.monotonic() + wait_seconds
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX |
+                                (0 if blocking and deadline is None else fcntl.LOCK_NB))
+                    break
+                except BlockingIOError:
+                    if deadline is None or time.monotonic() >= deadline:
+                        yield False
+                        return
+                    time.sleep(0.05)
             try:
                 yield True
             finally:
@@ -1517,15 +1525,22 @@ _OPS = {"list": False, "check": False, "claim": True, "update": True, "release":
         "record_merge": True, "classify": True, "record_apply": True, "policy": True}
 
 
-def handle(request, home, *, free_paths=None):
-    """Run one request against the store at ``home``; always returns an envelope."""
+def handle(request, home, *, free_paths=None, wait_seconds=None):
+    """Run one request against the store at ``home``; always returns an envelope.
+
+    ``wait_seconds`` bounds the wait for the store lock. A caller that runs this
+    in its own process needs it; one that sends the program has a timeout.
+    """
     try:
         if not isinstance(request, dict) or request.get("op") not in _OPS:
             raise StoreRefusal(REQUEST_INVALID, "unknown store operation")
         op = request["op"]
         now = _now(request)
         store = Store(home, free_paths=free_paths)
-        with store.lock():
+        with store.lock(wait_seconds=wait_seconds) as held:
+            if not held:
+                raise StoreRefusal(REQUEST_INVALID, "the stack records were locked for %d seconds; try again"
+                                   % wait_seconds)
             if op == "list":
                 result = _list(store, request, now)
             elif op in ("check", "claim"):

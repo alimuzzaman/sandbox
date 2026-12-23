@@ -9,8 +9,9 @@ import subprocess
 # Without --rm act keeps a failed job's containers, network and volumes, and
 # the next job on the same host port cannot start.
 CLEANUP_OPTIONS = ("--rm",)
-# How long act gets to remove its containers after it is told to stop.
-STOP_SECONDS = 30
+# How long act gets to end after it is told to stop: it still runs the job's
+# post steps, then removes its containers.
+STOP_SECONDS = 120
 
 
 def run(cmd: list[str], *, cwd: str, timeout: int, env: dict | None) -> subprocess.CompletedProcess:

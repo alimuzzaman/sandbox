@@ -49,7 +49,8 @@ def decide(state: dict, *, heads: dict | None, fetch_error: str | None, busy: st
     retry = bool(state.get("retry"))
     if gone is not None:
         return "pause", gone
-    if not retry and heads == state.get("applied"):
+    # A failed attempt after the last good one may have changed part of the stack.
+    if not retry and heads == state.get("applied") and not state.get("failed_heads"):
         return "skip", "up_to_date"
     if not retry and heads == state.get("failed_heads"):
         return "skip", "waiting_after_failure"
@@ -413,19 +414,21 @@ class Tick:
         return {"action": "start", "reason": "submitted", "attempt": attempt_id, "job_id": job_id}
 
     def _settled(self, record: dict, heads: dict) -> dict:
-        """The applied or last failed heads when nothing this follow uses changed since, else ``heads``.
+        """The heads of the last finished attempt when nothing this follow uses changed since, else ``heads``.
+
+        After a failed attempt only its heads count: it may have changed part of
+        the stack, so the applied heads no longer say what runs.
 
         The comparison always starts at the heads of that attempt, never at the
         last poll, so small changes add up. One used change starts an attempt
         with every new head.
         """
-        for key in ("applied", "failed_heads"):
-            known = record["state"].get(key)
-            if known and known != heads and set(known) == set(heads) and all(
-                    heads[name] == commit
-                    or self.unused_change(self.store.repo_dir(record["name"], name), commit, heads[name])
-                    for name, commit in known.items()):
-                return known
+        known = record["state"].get("failed_heads") or record["state"].get("applied")
+        if known and known != heads and set(known) == set(heads) and all(
+                heads[name] == commit
+                or self.unused_change(self.store.repo_dir(record["name"], name), commit, heads[name])
+                for name, commit in known.items()):
+            return known
         return heads
 
     # ---------------------------------------------------------------- one

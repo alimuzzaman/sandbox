@@ -176,8 +176,12 @@ class RemoteCIJobTests(unittest.TestCase):
         rows = [{"job_id": "a" * 32, "request_id": "ci-one", "workspace_label": "a", "lifecycle": "running"},
                 {"job_id": "b" * 32, "request_id": "someone-else", "workspace_label": "b", "lifecycle": "running"}]
 
+        answers = {"matrix": None}
+
         def ssh_run(_remote, command, timeout):
             if "job-matrix" in command:
+                if answers["matrix"] is not None:
+                    return answers["matrix"]
                 raise subprocess.TimeoutExpired("ssh", timeout)
             if "job-list" in command:
                 return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"ok": True, "jobs": rows}))
@@ -201,6 +205,16 @@ class RemoteCIJobTests(unittest.TestCase):
             self.assertNotIn("b" * 32, str(caught.exception))
             self.assertFalse(caught.exception.retryable)
             self.assertEqual(caught.exception.detail["accepted_jobs"][0]["request_id"], "ci-one")
+            # ssh lost the connection, or the answer is cut off: also maybe accepted.
+            for result in (SimpleNamespace(returncode=255, stdout="", stderr="Connection reset"),
+                           SimpleNamespace(returncode=0, stdout='{"ok": tr', stderr="")):
+                with self.subTest(result=result), patch.dict(answers, matrix=result), \
+                        self.assertRaisesRegex(RemoteJobTransportError, "accepted 1 of 2 jobs"):
+                    transport.submit_many([one, two])
+            refusal = SimpleNamespace(returncode=1, stdout='{"ok": false, "error": "no room"}', stderr="")
+            with patch.dict(answers, matrix=refusal), \
+                    self.assertRaisesRegex(RemoteJobTransportError, "matrix acceptance failed"):
+                transport.submit_many([one, two])
             rows.clear()
             with self.assertRaisesRegex(RemoteJobTransportError, "acceptance response is unavailable"):
                 transport.submit_many([one, two])
@@ -248,6 +262,16 @@ class RemoteCIJobTests(unittest.TestCase):
                 "job_service": service}), redirect_stdout(StringIO()):
             cmd_job_matrix(None, args)
         self.assertEqual(captured[0].output_profile, "smart")
+        # Its own workspace's profile, as in a plain matrix.
+        captured.clear()
+        target = ResolvedTarget("/tmp/project", "local", None, "default", "local:p",
+                                {"identity": "project:profile"},
+                                runtime_policy={"workspaces": {"cell": {"outputProfile": "full"}}})
+        with patch("sandbox.commands.jobs_runtime.durable_job_dependencies", return_value={
+                "target_service": SimpleNamespace(resolve=lambda _request: target),
+                "job_service": service}), redirect_stdout(StringIO()):
+            cmd_job_matrix(None, args)
+        self.assertEqual(captured[0].output_profile, "full")
 
     def test_encoded_matrix_allows_sibling_of_declared_deployment_root(self):
         plan = [{

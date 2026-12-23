@@ -1300,5 +1300,16 @@ class MergeSweepTests(unittest.TestCase):
         store.call.assert_not_called()
 
 
+class BoundedStoreWaitTests(unittest.TestCase):
+    def test_a_held_lock_is_refused_after_the_wait_instead_of_waited_on_for_ever(self):
+        with tempfile.TemporaryDirectory() as home:
+            request = {"op": "list", "now": "2026-12-23T12:00:00Z"}
+            with hs.Store(home).lock():
+                answer = hs.handle(request, home, wait_seconds=0.1)
+            self.assertEqual((answer["ok"], answer["code"]), (False, hs.REQUEST_INVALID))
+            self.assertIn("locked", answer["error"])
+            self.assertTrue(hs.handle(request, home, wait_seconds=0.1)["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

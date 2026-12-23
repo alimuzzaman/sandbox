@@ -1450,14 +1450,14 @@ def cmd_job_matrix(_cfg, args) -> None:
                     )
                     if deployed_root not in candidate_root.parents and not isolated_sibling:
                         raise ValueError("matrix project directory must remain under the deployed project")
+                policy_target = type("PolicyTarget", (), {
+                    "runtime_policy": getattr(target, "runtime_policy", None),
+                    "workspace_label": item.get("workspace"),
+                })()
                 if "execution_policy" in item:
                     from sandbox.config.runtime import execution_policy_from_wire
                     policy = execution_policy_from_wire(item["execution_policy"])
                 else:
-                    policy_target = type("PolicyTarget", (), {
-                        "runtime_policy": getattr(target, "runtime_policy", None),
-                        "workspace_label": item.get("workspace"),
-                    })()
                     policy = _resolved_execution_policy(policy_target, type("PolicyArgs", (), {
                         "execution_policy_json": None,
                         "profile": item.get("execution_profile"),
@@ -1478,7 +1478,7 @@ def cmd_job_matrix(_cfg, args) -> None:
                     execution_profile=policy.execution_profile,
                     # Resolved like a plain matrix: an entry may leave it out.
                     output_profile=_resolved_output_profile(
-                        target, item.get("output_profile", args.output_profile)),
+                        policy_target, item.get("output_profile", args.output_profile)),
                     deadline_source=policy.deadline_source, deadline_reminder=policy.deadline_reminder,
                     stall_seconds=policy.stall_seconds, cancel_grace_seconds=policy.cancel_grace_seconds,
                     cancel_on_stall=policy.cancel_on_stall, cleanup_policy=policy.cleanup_policy,

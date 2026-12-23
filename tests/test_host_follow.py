@@ -464,6 +464,16 @@ class UnusedChangeTests(unittest.TestCase):
         self.assertFalse(self.unused(added))
         self.assertFalse(self.unused(self.commit(**{"stacks/new.sh": None, "miu/new.sh": "1"}), old=added))
 
+    def test_a_pattern_cannot_hide_a_change_of_the_rules(self):
+        before = self.commit(**{git.PATHS_FILE: "stacks/\n!.sandbox*\n", "miu/a": "2"})
+        self.assertTrue(self.unused(self.commit(**{"miu/a": "3"}), old=before))
+        self.assertFalse(self.unused(self.commit(**{git.PATHS_FILE: "miu/\n!.sandbox*\n"}), old=before))
+
+    def test_a_paths_file_that_is_not_utf8_rebuilds(self):
+        (self.repo / git.PATHS_FILE).write_bytes(b"stacks/\n\xff\xfe\n")
+        before = self.commit(**{"miu/a": "2"})
+        self.assertFalse(self.unused(self.commit(**{"miu/a": "3"}), old=before))
+
     def test_every_doubt_rebuilds(self):
         self.assertFalse(self.unused("f" * 40))
         self.assertFalse(self.unused(self.base, old="f" * 40))
@@ -609,6 +619,23 @@ class TickTests(FollowCase):
         row = self.tick(unused_change=lambda *_a: True)
         self.assertEqual(row["reason"], "submitted")
         self.assertEqual(self.state()["attempt"]["heads"], {"hub": HEAD_A, "setup": HEAD_B})
+
+    def test_after_a_failed_attempt_the_applied_heads_no_longer_count(self):
+        self.tick()
+        self.finish_attempt("succeeded")
+        self.heads["setup"] = HEAD_B
+        self.tick()
+        self.finish_attempt("failed")
+        # C has the files of A again, but B may have changed part of the stack.
+        self.heads["setup"] = HEAD_C
+        row = self.tick(unused_change=lambda _repo, old, _new: old == HEAD_A)
+        self.assertEqual(row["reason"], "submitted")
+        self.finish_attempt("failed")
+        # So does the exact applied commit itself, once.
+        self.heads["setup"] = HEAD_A
+        self.assertEqual(self.tick()["reason"], "submitted")
+        self.finish_attempt("failed")
+        self.assertEqual(self.tick()["reason"], "waiting_after_failure")
 
     def test_a_busy_target_is_skipped_and_never_waited_on(self):
         self.busy_reason = ("target_lease_held", 42)

@@ -25,11 +25,15 @@ def accepted_matrix_jobs(transport, submissions: list) -> list[dict]:
             for row in rows if row.get("request_id") in wanted and isinstance(row.get("job_id"), str)]
 
 
-def describe(transport, submissions: list, unknown: dict) -> tuple[str, dict]:
-    """The message and detail of the error for a lost matrix answer."""
+def describe(transport, submissions: list, unknown: dict,
+             otherwise: str = "remote matrix acceptance response is unavailable") -> tuple[str, dict]:
+    """The message and detail of the error for a lost matrix answer.
+
+    ``otherwise`` is the message when the remote names no accepted job.
+    """
     found = accepted_matrix_jobs(transport, submissions)
     if not found:
-        return "remote matrix acceptance response is unavailable", unknown
+        return otherwise, unknown
     message = (f"the remote accepted {len(found)} of {len(submissions)} jobs, but its answer "
                "was lost; do not submit again. Jobs: "
                + ", ".join(item["job_id"] for item in found[:8])

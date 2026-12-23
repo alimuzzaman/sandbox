@@ -1230,18 +1230,20 @@ class RemoteJobTransport:
         unknown = {'acceptance': 'unknown', 'request_count': len(submissions),
             'requests': [{'request_id': item.request_id, 'workspace': item.workspace_label}
                          for item in submissions[:32]], 'truncated': len(submissions) > 32}
+        from sandbox.transports import lost_matrix_answer
         try:
             result = self._run(remote, self._remote_command(remote, args),
                                timeout=30 + 10 * len(submissions))
         except RemoteJobTransportError:
-            from sandbox.transports import lost_matrix_answer
             message, detail = lost_matrix_answer.describe(self, submissions, unknown)
             raise RemoteJobTransportError(message, retryable=False, detail=detail) from None
         payload = _last_json(getattr(result, "stdout", ""))
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
-            raise RemoteJobTransportError(
-                f"remote matrix acceptance failed: {_error_detail(payload, result)}",
-                retryable=False, detail=unknown)
+            message, detail = f"remote matrix acceptance failed: {_error_detail(payload, result)}", unknown
+            if getattr(result, "returncode", 1) == 255 or not payload:
+                # Not a refusal: the connection or the answer was lost, maybe after acceptance.
+                message, detail = lost_matrix_answer.describe(self, submissions, unknown, message)
+            raise RemoteJobTransportError(message, retryable=False, detail=detail)
         try:
             require_retained_acceptance(payload, request_id=None, source=expected_source)
             children = payload.get('children')

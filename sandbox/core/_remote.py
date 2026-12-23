@@ -6196,7 +6196,7 @@ def migrate_remote_mcp_service(remote: dict, bind: str, port: int, token: str | 
         # file exists (pins.INSTALL_GATE). Release it only once the old service
         # is stopped and before any service starts: a starting service writes
         # the registry, so it would wait on the lock.
-        + RELEASE_JOBS_GATE_SH +
+        + RELEASE_JOBS_GATE_SH + SERVICE_STAYS_UP_SH +
         "rollback() { set +e; failed=0; "
         f"systemctl --user stop {REMOTE_MCP_SERVICE}; release_jobs_gate || failed=1; "
         f"if test \"$had_active\" = 0; then systemctl --user stop {REMOTE_MCP_SERVICE}; stop_rc=$?; "
@@ -6209,6 +6209,9 @@ def migrate_remote_mcp_service(remote: dict, bind: str, port: int, token: str | 
         f"if test \"$failed\" = 0 && test \"$had_active\" = 1; then systemctl --user restart {REMOTE_MCP_SERVICE} && systemctl --user is-active --quiet {REMOTE_MCP_SERVICE} || failed=1; fi; "
         "if test \"$failed\" = 0 && test \"$legacy_stopped\" = 1; then " + legacy_restart + " || failed=1; fi; "
         f"if test \"$failed\" != 0; then systemctl --user stop {REMOTE_MCP_SERVICE} || failed=1; fi; "
+        # Watched after the stop above: a restored service that dies stays under
+        # systemd's own restarts, and the backup is kept (exit 44).
+        "if test \"$failed\" = 0 && test \"$had_active\" = 1; then service_stays_up || failed=1; fi; "
         "if test -n \"$unit_tmp\"; then rm -f -- \"$unit_tmp\" || failed=1; fi; "
         "if test -n \"$env_tmp\"; then rm -f -- \"$env_tmp\" || failed=1; fi; "
         "if test \"$failed\" = 0; then rm -rf -- \"$backup\" || failed=1; test ! -e \"$backup\" || failed=1; fi; "
@@ -6236,7 +6239,6 @@ def migrate_remote_mcp_service(remote: dict, bind: str, port: int, token: str | 
         # environment. The job admission lock is released between the two.
         f"if ! systemctl --user enable {REMOTE_MCP_SERVICE} || ! systemctl --user stop {REMOTE_MCP_SERVICE} "
         "|| ! release_jobs_gate; then exit 1; fi; "
-        + SERVICE_STAYS_UP_SH +
         f"if ! systemctl --user start {REMOTE_MCP_SERVICE} || ! service_stays_up; then "
         "exit 1; fi; trap - EXIT; activation=''; "
         # Spec 072: leave the installed git source revision where the status
@@ -6356,7 +6358,7 @@ def rollback_remote_mcp_service(remote: dict, *, confirm: bool = False,
         "mkdir -p \"$HOME/.sandbox\"; backup=$(mktemp -d \"$HOME/.sandbox/mcp-rollback-XXXXXX\"); "
         "for f in unit_path receipt origin_path; do eval p=\\$$f; "
         "if test -f \"$p\"; then cp -p \"$p\" \"$backup/$f\"; fi; done; "
-        + RELEASE_JOBS_GATE_SH +
+        + RELEASE_JOBS_GATE_SH + SERVICE_STAYS_UP_SH +
         "activation=''; activation_attempted=0; "
         "undo() { set +e; failed=0; systemctl --user stop " + service + "; release_jobs_gate || failed=1; "
         "for f in unit_path receipt origin_path; do eval p=\\$$f; "
@@ -6364,7 +6366,7 @@ def rollback_remote_mcp_service(remote: dict, *, confirm: bool = False,
         "systemctl --user daemon-reload || failed=1; "
         "if test -n \"$activation\"; then " + releases.call("revert", "$activation") + " </dev/null || failed=1; "
         "elif test \"$activation_attempted\" = 1; then failed=1; fi; "
-        "if test \"$failed\" = 0; then systemctl --user start " + service + " || failed=1; fi; "
+        "if test \"$failed\" = 0; then systemctl --user start " + service + " && service_stays_up || failed=1; fi; "
         "test \"$failed\" = 0; }; "
         # The backup is the only recovery copy: keep it when undo failed.
         "on_exit() { rc=$?; trap - EXIT; if test \"$rc\" != 0; then undo || rc=44; fi; "
@@ -6375,7 +6377,6 @@ def rollback_remote_mcp_service(remote: dict, *, confirm: bool = False,
         "|| { activated_rc=$?; if test \"$activated_rc\" = 3; then activation_attempted=0; fi; exit 1; }; "
         "test -n \"$activation\"; systemctl --user daemon-reload; "
         f"systemctl --user stop {service}; release_jobs_gate; "
-        + SERVICE_STAYS_UP_SH +
         f"systemctl --user start {service}; service_stays_up; "
         # Best effort, after the service is live: move an active panel unit
         # (sandbox-web) onto the restored release.

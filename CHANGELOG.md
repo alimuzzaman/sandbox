@@ -51,7 +51,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 - A refused re-apply of the same revision says why the running stack could not be checked. Only `--json` showed that before.
 - `sb job-start --help` says that `--exact-project-dir` is for local jobs only, and the refusal says to leave it out.
-- `sb remote provision` and `sb remote service migrate` watch the new service for five seconds before they report success, and `rollback` does too. A service that stopped right after its start counted as running, so the old version was never put back.
+- `sb remote provision` and `sb remote service migrate` watch the new service for five seconds before they report success, and `rollback` does too. A service that stopped right after its start counted as running, so the old version was never put back. The old version is watched the same way when it is put back; if it does not stay up, the backup is kept.
 - A plain folder below your home directory is its own project. An empty `~/.git` or `~/.config/sandbox`, which other tools and Sandbox itself can leave there, made the whole home directory its project root.
 - `sb job-matrix --spec-json` accepts an entry without `output_profile` and uses the project's default. It failed with "output profile is invalid".
 - `panel_url` in `sb host stack list --json` was always null, because nothing could record the panel's address. `sb remote set-panel NAME URL` does that now.

@@ -2470,6 +2470,8 @@ A commit that changes none of them starts nothing (`unused_change`), and `applie
 the commit the stack was built from. The next attempt, whatever starts it, uses the newest
 head. Any doubt rebuilds: no such file, a change to the file itself, a named path that the
 new commit does not have, or a commit the clone no longer holds. `run-now` always builds.
+After a failed attempt a new head is compared with the failed one, because that attempt
+may have changed part of the stack. Going back to the applied commit then builds it again.
 
 Nothing counts as applied after `add`, so the first poll applies once. Starting an
 attempt checks every clone out at its fetched head, records the attempt (heads, request

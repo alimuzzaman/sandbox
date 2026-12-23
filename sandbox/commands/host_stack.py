@@ -1334,9 +1334,13 @@ _PANEL_BASE_RE = re.compile(r"https?://[A-Za-z0-9.-]+(?::\d{1,5})?/?")
 def _panel_base(entry) -> str | None:
     """The remote's registered Sandbox web panel origin, when one is recorded."""
     value = entry.get("panel_url") if isinstance(entry, dict) else None
-    if isinstance(value, str) and _PANEL_BASE_RE.fullmatch(value):
-        return value.rstrip("/")
-    return None
+    if not isinstance(value, str) or not _PANEL_BASE_RE.fullmatch(value):
+        return None
+    base = value.rstrip("/")
+    host, _colon, port = base.split("://", 1)[1].partition(":")
+    if not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label) for label in host.split(".")):
+        return None
+    return base if not port or 1 <= int(port) <= 65535 else None
 
 
 def _row_urls(hostnames) -> dict:
@@ -1448,7 +1452,7 @@ def list_here(args, owner, origin: str, folder: Path) -> dict | None:
 
     def run_here(_command: str, payload: str):
         # The program the client would send, already imported.
-        answer = hoststore.handle(json.loads(payload), str(home))
+        answer = hoststore.handle(json.loads(payload), str(home), wait_seconds=60)
         return subprocess.CompletedProcess((), 0, stdout=json.dumps(answer) + "\n", stderr="")
 
     store = lifetime_client.StoreClient(run_here, None)

@@ -2861,15 +2861,16 @@ class TestStartRemoteMcpServer(unittest.TestCase):
                 {"ssh": "host"}, "127.0.0.1", 9174, "d" * 64, confirm=True,
                 source_revision="f" * 40, staged_source=_staged_source())
         command = remote.call_args.args[1]
-        for fail_start, fail_restart, fail_restore, lost_activation, dies_later, expected_rc in (
-                (False, False, False, False, False, 0), (True, False, False, False, False, 1),
-                (True, True, False, False, False, 44), (True, False, True, False, False, 44),
-                (False, False, False, True, False, 44), (False, False, False, False, True, 1)):
+        for fail_start, fail_restart, fail_restore, lost_activation, dies_later, restored_dies, expected_rc in (
+                (False, False, False, False, False, False, 0), (True, False, False, False, False, False, 1),
+                (True, True, False, False, False, False, 44), (True, False, True, False, False, False, 44),
+                (False, False, False, True, False, False, 44), (False, False, False, False, True, False, 1),
+                (True, False, False, False, False, True, 44)):
             # The migration deliberately refuses world-writable ancestors such
             # as /tmp. Model a private home, not an unsafe deployment root.
             with self.subTest(fail_start=fail_start, fail_restart=fail_restart,
                               fail_restore=fail_restore, lost_activation=lost_activation,
-                              dies_later=dies_later), \
+                              dies_later=dies_later, restored_dies=restored_dies), \
                  tempfile.TemporaryDirectory(dir=Path.home()) as directory:
                 home = Path(directory).resolve(); sandbox = home / "sandbox"
                 runtime = sandbox / "sb-src"; runtime.mkdir(parents=True)
@@ -2914,7 +2915,11 @@ class TestStartRemoteMcpServer(unittest.TestCase):
                     "*'--user start '*) test \"${FAIL_START:-0}\" = 0;; "
                     # The new service answers "active" twice, then is gone.
                     "*is-active*) test \"${DIES_LATER:-0}\" = 0 || grep -q 'user restart ' \"$SYSTEMCTL_LOG\" "
-                    "|| test \"$(grep -c is-active \"$SYSTEMCTL_LOG\")\" -lt 3;; *) exit 0;; esac\n")
+                    "|| test \"$(grep -c is-active \"$SYSTEMCTL_LOG\")\" -lt 3; rc=$?; "
+                    # So does the restored one: two answers after its restart.
+                    "test \"${RESTORED_DIES:-0}\" = 0 || ! grep -q 'user restart ' \"$SYSTEMCTL_LOG\" "
+                    "|| test \"$(sed '1,/user restart /d' \"$SYSTEMCTL_LOG\" | grep -c is-active)\" -lt 3 || rc=3; "
+                    "exit $rc;; *) exit 0;; esac\n")
                 systemctl.chmod(0o700)
                 sleep = fake_bin / "sleep"; sleep.write_text("#!/bin/sh\nexit 0\n"); sleep.chmod(0o700)
                 move = fake_bin / "mv"
@@ -2929,7 +2934,8 @@ class TestStartRemoteMcpServer(unittest.TestCase):
                     "FAIL_RESTART": "1" if fail_restart else "0",
                     "FAIL_RESTORE": "1" if fail_restore else "0",
                     "LOST_ACTIVATION": "1" if lost_activation else "0",
-                    "DIES_LATER": "1" if dies_later else "0"}, timeout=60)
+                    "DIES_LATER": "1" if dies_later else "0",
+                    "RESTORED_DIES": "1" if restored_dies else "0"}, timeout=60)
                 self.assertEqual(result.returncode, expected_rc, result.stderr.decode(errors="replace"))
                 converted = expected_rc == 0 or lost_activation
                 self.assertEqual(runtime.is_symlink(), converted)

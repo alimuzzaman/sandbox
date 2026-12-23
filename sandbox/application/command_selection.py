@@ -93,16 +93,19 @@ def host_positionals_first(parser, argv):
 
 
 class _Selector:
-    """One bound grammar. Its silent copy is made once: parsing never changes it."""
+    """One bound grammar. Parsing never changes its silent copy, so it is made
+    once, and again when a command was added to the grammar since."""
 
     def __init__(self, parser, normalize):
-        self._original, self.normalize, self._silent = parser, normalize, None
+        self._original, self.normalize, self._copied, self._silent = parser, normalize, None, None
 
     def parser(self):
-        if self._silent is None:
+        commands = [name for action in self._original._actions
+                    if isinstance(action, argparse._SubParsersAction) for name in action.choices]
+        if self._copied != commands:
             silent = copy.deepcopy(self._original)
             _silence(silent)
-            self._silent = silent
+            self._copied, self._silent = commands, silent
         return self._silent
 
 

@@ -747,6 +747,26 @@ class TickTests(FollowCase):
         self.assertEqual((self.state()["paused"], self.state()["pause_reason"]), (True, "stack_reaped"))
         self.assertEqual(self.submitted, [])
 
+    def test_an_expired_stack_builds_nothing_until_it_is_renewed(self):
+        self.stack = {"project": "p", "environment": "e"}
+        self.lifetime_value = "expired"
+        for _ in range(2):
+            row = self.tick()
+            self.assertEqual((row["action"], row["reason"]), ("skip", "stack_expired"))
+        self.assertEqual((self.submitted, self.state()["attempt"], self.state()["paused"]), ([], None, False))
+        self.lifetime_value = "active"
+        self.assertEqual(self.tick()["reason"], "submitted")
+
+    def test_lifetime_state_names_an_active_record_past_its_time(self):
+        from sandbox.hosting.lifetime import hoststore
+        rows = [{"compose_project": "sandbox-host-p-e", "state": state, "reap": {"eligible": True, "reason": reason}}
+                for state, reason in (("active", "expired"), ("active", "merged"), ("reaping", "expired"))]
+        seen = []
+        for row in rows:
+            with patch.object(hoststore.Store, "peek", return_value={"records": [row]}):
+                seen.append(follow_tick.lifetime_state({"project": "p", "environment": "e"}, home=str(self.home)))
+        self.assertEqual(seen, ["expired", "active", "reaping"])
+
     def test_lifetime_state_reads_this_hosts_lifetime_record(self):
         from sandbox.hosting.lifetime import hoststore
         listing = {"records": [{"compose_project": "sandbox-host-other-e", "state": "active"},

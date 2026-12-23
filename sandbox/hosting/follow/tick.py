@@ -73,8 +73,10 @@ def sandbox_home() -> str:
 
 
 def lifetime_state(record: dict | None, *, home: str) -> str | None:
-    """The stack's lifetime record state on this host (``active``, ``reaping``,
-    ``reaped``), or None when there is no readable record.
+    """The stack's lifetime record state on this host (``active``, ``expired``,
+    ``reaping``, ``reaped``), or None when there is no readable record.
+
+    ``expired`` is an active record past its time: ``stack up`` refuses it.
 
     Server cleanup marks a reaped stack here and leaves its stack registry
     record until ``stack down``. Read-only: ``Store.peek`` takes no lock.
@@ -93,6 +95,8 @@ def lifetime_state(record: dict | None, *, home: str) -> str | None:
     for view in listing.get("records") or []:
         if isinstance(view, dict) and view.get("compose_project") == compose_project:
             state = view.get("state")
+            if state == "active" and (view.get("reap") or {}).get("reason") == "expired":
+                return "expired"
             return state if isinstance(state, str) else None
     return None
 
@@ -103,7 +107,7 @@ def target_state(stack: dict | None, *, seen: bool, home: str, busy: Callable = 
 
     ``gone`` is ``stack_removed`` once a stack the follow applied has no stack
     record (``stack down``), or ``stack_reaped`` when server cleanup reaped it.
-    A stack being torn down (``reaping``) is busy, not gone.
+    A stack being torn down (``reaping``) or past its time (``expired``) is busy, not gone.
     """
     busy = busy or target_busy
     lifetime = lifetime or lifetime_state
@@ -114,6 +118,9 @@ def target_state(stack: dict | None, *, seen: bool, home: str, busy: Callable = 
         return "stack_reaped", None, None
     if state == "reaping":
         return None, "stack_reaping", None
+    if state == "expired":
+        # Said before the prepare step: it builds for minutes, then ``stack up`` refuses.
+        return None, "stack_expired", None
     reason, held = busy(stack, home=home)
     return None, reason, held
 

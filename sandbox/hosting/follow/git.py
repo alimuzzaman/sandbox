@@ -184,6 +184,37 @@ def head(repo: Path) -> str | None:
     return commit if _COMMIT.fullmatch(commit) else None
 
 
+# A followed repository may name the paths its followers use, one per line:
+# a plain path (a file or a folder), or ``!pattern`` for files that never matter.
+PATHS_FILE = ".sandbox-follow-paths"
+
+
+def unused_change(repo: Path, old: str, new: str) -> bool:
+    """True when the repository says that nothing its followers use changed.
+
+    Every doubt answers False, which rebuilds: no paths file, a paths file that
+    itself changed, a named path that the new commit does not have, a commit
+    this clone no longer holds, or a git error.
+    """
+    if not (_COMMIT.fullmatch(old or "") and _COMMIT.fullmatch(new or "")):
+        return False
+    listed = _git(repo, "show", f"{new}:{PATHS_FILE}")
+    if listed.returncode != 0:
+        return False
+    lines = [line.strip() for line in listed.stdout.splitlines()]
+    lines = [line for line in lines if line and not line.startswith("#")]
+    used = [line.rstrip("/") for line in lines if not line.startswith("!")]
+    ignored = [line[1:].strip() for line in lines if line.startswith("!")]
+    if not used or not all(ignored):
+        return False
+    if any(_git(repo, "cat-file", "-e", f"{new}:{path}").returncode != 0 for path in used):
+        return False
+    result = _git(repo, "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--no-renames", old, new, "--",
+                  f":(top,literal){PATHS_FILE}", *(f":(top,literal){path}" for path in used),
+                  *(f":(top,exclude){pattern}" for pattern in ignored))
+    return result.returncode == 0
+
+
 def checkout_argv(commit: str, branch: str | None) -> list[str]:
     """``checkout`` arguments: the tracked branch's name at the fetched commit.
 

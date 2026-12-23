@@ -423,6 +423,60 @@ class FetchDetailTests(unittest.TestCase):
         self.assertEqual(self.detail(""), "exit 128")
 
 
+class UnusedChangeTests(unittest.TestCase):
+    """``git.unused_change`` on a real repository."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        self.git("init", "-q")
+        self.base = self.commit(**{git.PATHS_FILE: "# used\nstacks/\n!*.md\n", "stacks/up.sh": "1", "miu/a": "1"})
+
+    def git(self, *argv):
+        result = run_test_process(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                   "-c", "commit.gpgsign=false", "-C", str(self.repo), *argv],
+                                  capture_output=True, text=True, env=synthetic_environment())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def commit(self, **files):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink(missing_ok=True) if text is None else path.write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "x")
+        return self.git("rev-parse", "HEAD")
+
+    def unused(self, new, old=None):
+        return git.unused_change(self.repo, old or self.base, new)
+
+    def test_only_a_change_outside_the_used_paths_is_unused(self):
+        notes = self.commit(**{"miu/a": "2", "README.md": "x", "stacks/NOTES.md": "x"})
+        self.assertTrue(self.unused(notes))
+        used = self.commit(**{"stacks/up.sh": "2"})
+        self.assertFalse(self.unused(used))
+        self.assertTrue(self.unused(self.commit(**{"miu/a": "3"}), old=used))
+        self.assertFalse(self.unused(self.git("rev-parse", "HEAD")), "small changes add up from the built commit")
+
+    def test_a_file_added_removed_or_moved_out_of_a_used_path_counts(self):
+        added = self.commit(**{"stacks/new.sh": "1"})
+        self.assertFalse(self.unused(added))
+        self.assertFalse(self.unused(self.commit(**{"stacks/new.sh": None, "miu/new.sh": "1"}), old=added))
+
+    def test_every_doubt_rebuilds(self):
+        self.assertFalse(self.unused("f" * 40))
+        self.assertFalse(self.unused(self.base, old="f" * 40))
+        self.assertFalse(self.unused(self.base, old="main"))
+        for text in ("stacks/\n", "stacks/\nmissing/\n!*.md\n", "!*.md\n", "stacks/\n!\n", "../x\n", None):
+            before = self.commit(**{git.PATHS_FILE: text, "miu/a": str(text)})
+            if text == "stacks/\n":
+                self.assertFalse(self.unused(before), "the paths file itself changed")
+                self.assertTrue(self.unused(self.commit(**{"miu/a": "same rule"}), old=before))
+                continue
+            self.assertFalse(self.unused(self.commit(**{"miu/a": f"{text} again"}), old=before), repr(text))
+
+
 class TickTests(FollowCase):
     def setUp(self):
         super().setUp()
@@ -451,6 +505,7 @@ class TickTests(FollowCase):
         options = {"submit": self.submit, "capability": lambda: CAPABILITY,
                    "job_view": lambda job_id: self.jobs.get(job_id), "fetch": self.fetch,
                    "checkout": lambda repo, commit, branch=None: self.checked_out.append((Path(repo).name, commit)),
+                   "unused_change": lambda _repo, _old, _new: False,
                    "stack_lookup": lambda _remote, _name: self.stack,
                    "busy": lambda _record, home: self.busy_reason,
                    "lifetime": lambda _record, home: self.lifetime_value, "home": lambda: str(self.home)}
@@ -510,6 +565,50 @@ class TickTests(FollowCase):
         self.assertEqual(row["heads"], {"hub": HEAD_B, "setup": HEAD_A})
         self.assertEqual(len(self.submitted), 2)
         self.assertEqual(self.state()["attempt"]["trigger"], "change")
+
+    def test_a_change_the_followers_do_not_use_starts_nothing_until_a_used_one_comes(self):
+        asked = []
+
+        def unused(repo, old, new):
+            asked.append((Path(repo).name, old, new))
+            return Path(repo).name == "setup" and new == HEAD_B
+
+        self.tick()
+        self.finish_attempt("succeeded")
+        self.heads["setup"] = HEAD_B
+        row = self.tick(unused_change=unused)
+        self.assertEqual((row["action"], row["reason"]), ("skip", "unused_change"))
+        self.assertEqual(row["heads"], {"hub": HEAD_A, "setup": HEAD_B})
+        self.assertEqual(self.state()["applied"], {"hub": HEAD_A, "setup": HEAD_A})
+        self.assertEqual(asked, [("setup", HEAD_A, HEAD_B)])
+        # The next change is again compared with what the stack was built from.
+        self.heads["setup"] = HEAD_C
+        row = self.tick(unused_change=unused)
+        self.assertEqual(row["reason"], "submitted")
+        self.assertEqual(asked[-1], ("setup", HEAD_A, HEAD_C))
+        self.assertEqual(self.state()["attempt"]["heads"], {"hub": HEAD_A, "setup": HEAD_C})
+
+    def test_a_used_change_elsewhere_builds_every_new_head(self):
+        self.tick()
+        self.finish_attempt("succeeded")
+        self.heads = {"hub": HEAD_B, "setup": HEAD_B}
+        row = self.tick(unused_change=lambda repo, _old, _new: Path(repo).name == "setup")
+        self.assertEqual(row["reason"], "submitted")
+        self.assertEqual(self.state()["attempt"]["heads"], {"hub": HEAD_B, "setup": HEAD_B})
+
+    def test_a_failed_attempt_is_not_repeated_for_an_unused_change_but_run_now_is(self):
+        self.tick()
+        self.finish_attempt("failed")
+        self.heads["setup"] = HEAD_B
+        row = self.tick(unused_change=lambda *_a: True)
+        self.assertEqual((row["action"], row["reason"]), ("skip", "waiting_after_failure"))
+        with self.store.lock("dev"):
+            record = self.store.read("dev")
+            record["state"]["retry"] = True
+            self.store.write(record)
+        row = self.tick(unused_change=lambda *_a: True)
+        self.assertEqual(row["reason"], "submitted")
+        self.assertEqual(self.state()["attempt"]["heads"], {"hub": HEAD_A, "setup": HEAD_B})
 
     def test_a_busy_target_is_skipped_and_never_waited_on(self):
         self.busy_reason = ("target_lease_held", 42)
@@ -647,6 +746,26 @@ class TickTests(FollowCase):
         self.assertEqual((row["action"], row["reason"]), ("pause", "stack_reaped"))
         self.assertEqual((self.state()["paused"], self.state()["pause_reason"]), (True, "stack_reaped"))
         self.assertEqual(self.submitted, [])
+
+    def test_an_expired_stack_builds_nothing_until_it_is_renewed(self):
+        self.stack = {"project": "p", "environment": "e"}
+        self.lifetime_value = "expired"
+        for _ in range(2):
+            row = self.tick()
+            self.assertEqual((row["action"], row["reason"]), ("skip", "stack_expired"))
+        self.assertEqual((self.submitted, self.state()["attempt"], self.state()["paused"]), ([], None, False))
+        self.lifetime_value = "active"
+        self.assertEqual(self.tick()["reason"], "submitted")
+
+    def test_lifetime_state_names_an_active_record_past_its_time(self):
+        from sandbox.hosting.lifetime import hoststore
+        rows = [{"compose_project": "sandbox-host-p-e", "state": state, "reap": {"eligible": True, "reason": reason}}
+                for state, reason in (("active", "expired"), ("active", "merged"), ("reaping", "expired"))]
+        seen = []
+        for row in rows:
+            with patch.object(hoststore.Store, "peek", return_value={"records": [row]}):
+                seen.append(follow_tick.lifetime_state({"project": "p", "environment": "e"}, home=str(self.home)))
+        self.assertEqual(seen, ["expired", "active", "reaping"])
 
     def test_lifetime_state_reads_this_hosts_lifetime_record(self):
         from sandbox.hosting.lifetime import hoststore

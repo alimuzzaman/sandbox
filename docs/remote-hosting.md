@@ -2449,9 +2449,27 @@ decides. An unexpected error in one follow is recorded as that follow's last che
 | `stack_removed` | the follow had applied the stack and its stack record is gone (`stack down`): the follow pauses itself; it never recreates it |
 | `stack_reaped` | server cleanup reaped the stack (its lifetime record on the remote says `reaped`): the follow pauses itself |
 | `up_to_date` | heads equal the last applied heads |
+| `unused_change` | a repository moved, but none of [the paths its followers use](#paths-a-follow-uses) changed since the last applied heads |
 | `waiting_after_failure` | heads equal the heads of the last failed attempt |
 | `target_lease_held`, `stack_apply_active`, `stack_apply_outcome_unknown`, `stack_reaping` | busy: skipped, checked again next poll; the follow never breaks a lease. A lease whose holder is a recorded apply or destroy job with a proven end is not busy: the attempt's apply [takes it over](#taking-over-an-ended-jobs-lease) under the same proof. An apply that was stopped (deadline, cancel, supervisor failure) stays busy until the host restarts or a person applies: a container it ran may still be working, so check `docker ps` first. The follow's own apply keeps this rule when it takes the lease |
+| `stack_expired` | the temporary stack is past its time, and `host stack up` would refuse it: nothing is built. `sb host stack ttl --name NAME --ttl 7d --confirm` renews it, and the next poll goes on |
 | `heads_changed`, `retry_requested` | an attempt starts |
+
+<a id="paths-a-follow-uses"></a>**Paths a follow uses.** By default every new commit of a
+followed branch starts an attempt. A repository can say what its followers really use, in
+a committed `.sandbox-follow-paths` at its root: one plain path (file or folder) per
+line, and `!pattern` for files below them that never matter.
+
+```
+# only the stack files; not their notes
+stacks/
+!*.md
+```
+
+A commit that changes none of them starts nothing (`unused_change`), and `applied` keeps
+the commit the stack was built from. The next attempt, whatever starts it, uses the newest
+head. Any doubt rebuilds: no such file, a change to the file itself, a named path that the
+new commit does not have, or a commit the clone no longer holds. `run-now` always builds.
 
 Nothing counts as applied after `add`, so the first poll applies once. Starting an
 attempt checks every clone out at its fetched head, records the attempt (heads, request

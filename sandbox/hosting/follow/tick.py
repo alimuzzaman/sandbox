@@ -73,8 +73,10 @@ def sandbox_home() -> str:
 
 
 def lifetime_state(record: dict | None, *, home: str) -> str | None:
-    """The stack's lifetime record state on this host (``active``, ``reaping``,
-    ``reaped``), or None when there is no readable record.
+    """The stack's lifetime record state on this host (``active``, ``expired``,
+    ``reaping``, ``reaped``), or None when there is no readable record.
+
+    ``expired`` is an active record past its time: ``stack up`` refuses it.
 
     Server cleanup marks a reaped stack here and leaves its stack registry
     record until ``stack down``. Read-only: ``Store.peek`` takes no lock.
@@ -93,6 +95,8 @@ def lifetime_state(record: dict | None, *, home: str) -> str | None:
     for view in listing.get("records") or []:
         if isinstance(view, dict) and view.get("compose_project") == compose_project:
             state = view.get("state")
+            if state == "active" and (view.get("reap") or {}).get("reason") == "expired":
+                return "expired"
             return state if isinstance(state, str) else None
     return None
 
@@ -103,7 +107,7 @@ def target_state(stack: dict | None, *, seen: bool, home: str, busy: Callable = 
 
     ``gone`` is ``stack_removed`` once a stack the follow applied has no stack
     record (``stack down``), or ``stack_reaped`` when server cleanup reaped it.
-    A stack being torn down (``reaping``) is busy, not gone.
+    A stack being torn down (``reaping``) or past its time (``expired``) is busy, not gone.
     """
     busy = busy or target_busy
     lifetime = lifetime or lifetime_state
@@ -114,6 +118,9 @@ def target_state(stack: dict | None, *, seen: bool, home: str, busy: Callable = 
         return "stack_reaped", None, None
     if state == "reaping":
         return None, "stack_reaping", None
+    if state == "expired":
+        # Said before the prepare step: it builds for minutes, then ``stack up`` refuses.
+        return None, "stack_expired", None
     reason, held = busy(stack, home=home)
     return None, reason, held
 
@@ -276,13 +283,14 @@ class Tick:
     def __init__(self, store: FollowStore | None = None, *, submit: Callable = default_submit,
                  capability: Callable = default_capability, job_view: Callable = default_job_view,
                  fetch: Callable = git.fetch, checkout: Callable = git.checkout,
+                 unused_change: Callable = git.unused_change,
                  stack_lookup: Callable = stack_record, busy: Callable = target_busy,
                  lifetime: Callable = lifetime_state,
                  home: Callable = sandbox_home, budget_seconds: float = 600,
                  monotonic: Callable = time.monotonic):
         self.store = store or FollowStore()
         self.submit, self.capability, self.job_view = submit, capability, job_view
-        self.fetch, self.checkout = fetch, checkout
+        self.fetch, self.checkout, self.unused_change = fetch, checkout, unused_change
         self.stack_lookup, self.busy, self.lifetime, self.home = stack_lookup, busy, lifetime, home
         self.budget_seconds, self.monotonic = budget_seconds, monotonic
         self._capability = None
@@ -404,6 +412,22 @@ class Tick:
             self.store.audit("attempt_submitted", name, actor=ACTOR, attempt=attempt_id, job_id=job_id)
         return {"action": "start", "reason": "submitted", "attempt": attempt_id, "job_id": job_id}
 
+    def _settled(self, record: dict, heads: dict) -> dict:
+        """The applied or last failed heads when nothing this follow uses changed since, else ``heads``.
+
+        The comparison always starts at the heads of that attempt, never at the
+        last poll, so small changes add up. One used change starts an attempt
+        with every new head.
+        """
+        for key in ("applied", "failed_heads"):
+            known = record["state"].get(key)
+            if known and known != heads and set(known) == set(heads) and all(
+                    heads[name] == commit
+                    or self.unused_change(self.store.repo_dir(record["name"], name), commit, heads[name])
+                    for name, commit in known.items()):
+                return known
+        return heads
+
     # ---------------------------------------------------------------- one
     def one(self, name: str) -> dict:
         settled = self._settle_in_flight(name)
@@ -438,8 +462,11 @@ class Tick:
             attempt = state.get("attempt")
             if attempt and attempt.get("status") in IN_FLIGHT:
                 return {"name": name, "action": "skip", "reason": "attempt_running"}
-            action, reason = decide(state, heads=None if fetch_error else heads, fetch_error=fetch_error,
+            settled = heads if fetch_error else self._settled(record, heads)
+            action, reason = decide(state, heads=None if fetch_error else settled, fetch_error=fetch_error,
                                     busy=busy, gone=gone)
+            if reason == "up_to_date" and settled != heads:
+                reason = "unused_change"
             row = {"name": name, "action": action, "reason": reason,
                    "heads": None if fetch_error else heads}
             if fetch_error:

@@ -1474,7 +1474,9 @@ def cmd_job_matrix(_cfg, args) -> None:
                     workspace_mode=item.get("workspace_mode", "isolated"),
                     cwd_relative=item.get("cwd_relative", "."),
                     execution_profile=policy.execution_profile,
-                    output_profile=item.get("output_profile", args.output_profile),
+                    # Resolved like a plain matrix: an entry may leave it out.
+                    output_profile=_resolved_output_profile(
+                        target, item.get("output_profile", args.output_profile)),
                     deadline_source=policy.deadline_source, deadline_reminder=policy.deadline_reminder,
                     stall_seconds=policy.stall_seconds, cancel_grace_seconds=policy.cancel_grace_seconds,
                     cancel_on_stall=policy.cancel_on_stall, cleanup_policy=policy.cleanup_policy,

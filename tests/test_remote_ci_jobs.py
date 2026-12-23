@@ -232,6 +232,23 @@ class RemoteCIJobTests(unittest.TestCase):
         self.assertEqual(captured[0].stall_seconds, 300)
         self.assertEqual(captured[0].environment_keys, ())
 
+    def test_encoded_matrix_entry_may_leave_out_its_output_profile(self):
+        encoded = base64.b64encode(json.dumps([{
+            "kind": "test", "workspace": "cell", "argv": ["echo", "ok"], "timeout": 60,
+            "source": {"identity": "source"}}]).encode()).decode()
+        captured = []
+        service = SimpleNamespace(submit_matrix=lambda submissions, **_kwargs: captured.extend(submissions) or {
+            "ok": True, "parent_job_id": "p" * 32, "children": []})
+        target = ResolvedTarget("/tmp/project", "local", None, "default", "local:p",
+                                {"identity": "project:profile"})
+        args = SimpleNamespace(spec_json=encoded, command=[], workspace=None, project_dir="/tmp/project",
+                               local=True, remote=None, timeout=60, output_profile=None, json=True)
+        with patch("sandbox.commands.jobs_runtime.durable_job_dependencies", return_value={
+                "target_service": SimpleNamespace(resolve=lambda _request: target),
+                "job_service": service}), redirect_stdout(StringIO()):
+            cmd_job_matrix(None, args)
+        self.assertEqual(captured[0].output_profile, "smart")
+
     def test_encoded_matrix_allows_sibling_of_declared_deployment_root(self):
         plan = [{
             "kind": "test", "workspace": "cell", "argv": ["echo", "ok"],

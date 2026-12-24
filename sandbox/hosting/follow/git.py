@@ -24,6 +24,7 @@ GITHUB_HOST_KEY = ("github.com ssh-ed25519 "
                    "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
 FETCH_TIMEOUT = 120
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_ED25519_HEAD = b"\0\0\0\x0bssh-ed25519\0\0\0\x20"  # The key type, then the length of the 32-byte key.
 _SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]+$")
 
 
@@ -85,14 +86,14 @@ def write_known_hosts(path: Path) -> None:
 
 
 def fingerprint(public_path: Path) -> str | None:
-    """What ``ssh-keygen -l`` prints; it is asked only for a file this cannot read."""
+    """What ``ssh-keygen -l`` prints; it is run for all but a plain ed25519 key."""
     try:
-        kind, blob = public_path.read_text(encoding="ascii").split()[:2]
+        (line,) = public_path.read_text(encoding="ascii").splitlines()
+        kind, blob = line.split()[:2]
         key = base64.b64decode(blob, validate=True)
     except (OSError, ValueError):
-        key = b""
-    # The key data starts with its own type, so a damaged line does not pass.
-    if key and key[4:4 + int.from_bytes(key[:4], "big")] == kind.encode():
+        kind, key = "", b""
+    if kind == "ssh-ed25519" and len(key) == 51 and key.startswith(_ED25519_HEAD):
         return "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
     result = _run(["ssh-keygen", "-l", "-E", "sha256", "-f", str(public_path)], timeout=15)
     fields = (result.stdout or "").split()

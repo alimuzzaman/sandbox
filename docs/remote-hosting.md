@@ -3021,7 +3021,8 @@ provide hostile-code containment or tenant isolation.
 When the control service binds to a Tailscale address, it records each authenticated
 request in `$SANDBOX_HOME/runtime/logs/control-access.jsonl` (mode 0600, rotated at 10 MB
 with three old files kept). Each line is JSON with the UTC time, Tailscale login, device
-name, HTTP method, path, status and, for an MCP tool call, the tool name:
+name, HTTP method, path, status and, for an MCP tool call or a job read, the name of the
+tool or command:
 
 ```bash
 tail -n 20 ~/sandbox/runtime/logs/control-access.jsonl

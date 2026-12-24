@@ -24,6 +24,7 @@ from pathlib import Path
 _TAILNET_RANGES = (ipaddress.ip_network("100.64.0.0/10"),
                    ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_JOB_READ = re.compile(r"job-[a-z-]{1,40}")
 _MAX_FIELD = 256
 _MAX_TOOL_BODY = 1024 * 1024
 _WHOIS_TIMEOUT_SECONDS = 2
@@ -55,6 +56,18 @@ def tool_from_body(body: bytes) -> str | None:
     params = message.get("params")
     name = params.get("name") if isinstance(params, dict) else None
     return name if isinstance(name, str) and _TOOL_NAME.fullmatch(name) else None
+
+
+def job_read_from_body(body: bytes) -> str | None:
+    """The command of a ``/job-read`` request, without its job ID or options."""
+    try:
+        argv = json.loads(body)["argv"]
+        return argv[0] if _JOB_READ.fullmatch(argv[0]) else None
+    except (ValueError, RecursionError, LookupError, TypeError):
+        return None
+
+
+_NAME_READERS = {"/mcp": tool_from_body, "/job-read": job_read_from_body}
 
 
 def _clean(value) -> str:
@@ -280,11 +293,12 @@ class Attribution:
     @staticmethod
     async def _tool(request) -> str | None:
         length = request.headers.get("content-length", "")
-        if (request.method != "POST" or request.url.path.rstrip("/") != "/mcp"
+        name_from = _NAME_READERS.get(request.url.path.rstrip("/"))
+        if (request.method != "POST" or name_from is None
                 or not length.isdigit() or int(length) > _MAX_TOOL_BODY):
             return None
         try:
-            return tool_from_body(await request.body())
+            return name_from(await request.body())
         except Exception:
             return None
 

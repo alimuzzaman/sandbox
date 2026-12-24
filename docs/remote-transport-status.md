@@ -215,7 +215,8 @@ own.
 Reading a job (`job-status`, `job-output`, `job-list`, `job-metrics` and the artifact reads)
 asks the control service first, which needs no SSH login. The answer counts only when it
 names the recorded account, service and machine. Otherwise, or when the server is older
-than this route, the same command runs over SSH.
+than this route or does not answer in time (3 seconds, plus the wait `job-output` asked
+for), the same command runs over SSH.
 
 HTTP control admission and Tailscale SSH policy remain separate prerequisites.
 An actual SSH policy denial is reported separately; timeout or missing profile

@@ -243,6 +243,13 @@ class ObserveTest(Base):
         self.assertNotIn("argument-sentinel", raw)
         self.assertNotIn(SECRET, raw)
 
+    def test_a_job_read_is_recorded_without_its_job_or_options(self):
+        body = json.dumps({"argv": ["job-output", "job-id-sentinel", "--cursor", "option-sentinel"]}).encode()
+        self.observe(self.attribution(FakeRun()), method="POST", path="/job-read", body=body)
+        raw = self.path.read_text()
+        self.assertEqual(self.records()[0]["tool"], "job-output")
+        self.assertNotIn("sentinel", raw)
+
     def test_bodies_on_other_routes_are_not_read_or_logged(self):
         self.observe(self.attribution(FakeRun()), method="POST", path="/wp-cli",
                      body=b'{"method":"tools/call","params":{"name":"body-sentinel"}}')
@@ -259,6 +266,13 @@ class ToolNameTest(unittest.TestCase):
                      b'{"method":"tools/call","params":{"name":"a b\\n"}}',
                      b'{"method":"tools/call","params":{"name":5}}'):
             self.assertIsNone(access.tool_from_body(body), body)
+
+    def test_only_a_job_command_yields_a_name(self):
+        self.assertEqual(access.job_read_from_body(b'{"argv":["job-list","--json"]}'), "job-list")
+        for body in (b"", b"not json", b"[]", b"5", b"{}", b'{"argv":[]}', b'{"argv":"job-list"}',
+                     b'{"argv":{"0":"job-list"}}', b'{"argv":[5]}', b'{"argv":["secret"]}',
+                     b'{"argv":["job-list x"]}'):
+            self.assertIsNone(access.job_read_from_body(body), body)
 
 
 @unittest.skipUnless(HAS_STARLETTE, "needs the MCP service dependencies")

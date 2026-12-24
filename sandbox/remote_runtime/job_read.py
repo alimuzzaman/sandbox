@@ -24,6 +24,7 @@ import zlib
 from pathlib import Path
 
 from sandbox.commands.manifest import JOB_READ_COMMANDS
+from sandbox.jobs.models import MAX_OUTPUT_WAIT_SECONDS
 
 PATH = "/job-read"
 SCHEMA = 1
@@ -35,9 +36,10 @@ OPTIONS = frozenset({
 })
 MAX_RUNNING = 16
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024
-RUN_SECONDS = 45
-# How long a read may take besides the wait it asks for, before SSH is tried.
-REPLY_SECONDS = 10
+# Both come on top of the wait a read asks for. The client gives up first and
+# asks over SSH, so the server must not keep working on that read for long.
+REPLY_SECONDS = 3
+RUN_SECONDS = 10
 RETRY_SECONDS = 60
 _HEX24 = re.compile(r"[0-9a-f]{24}")
 
@@ -84,10 +86,21 @@ def checked_argv(body) -> list[str]:
     return argv
 
 
+def requested_wait(argv: list[str]) -> int:
+    if "--wait-seconds" not in argv:
+        return 0
+    value = [*argv, ""][argv.index("--wait-seconds") + 1]
+    return min(max(int(value), 0), MAX_OUTPUT_WAIT_SECONDS)
+
+
 async def serve(body, *, home: Path, marker: str, target_identity: str) -> dict:
     """Run one job read with the ``sb`` an SSH login of this account would run."""
     global _running
     argv = checked_argv(body)
+    try:
+        limit = requested_wait(argv) + RUN_SECONDS
+    except ValueError:
+        raise ReadRefused(400, "not a job read") from None
     account = pwd.getpwuid(os.getuid())
     if Path(home) != Path(account.pw_dir) / "sandbox":
         raise ReadRefused(404, "an SSH login may use another Sandbox home")
@@ -95,7 +108,7 @@ async def serve(body, *, home: Path, marker: str, target_identity: str) -> dict:
         raise ReadRefused(503, "too many job reads")
     _running += 1
     try:
-        code, out, err = await _run([str(Path(home) / "sb-src" / "sb"), *argv], account)
+        code, out, err = await _run([str(Path(home) / "sb-src" / "sb"), *argv], account, limit)
     finally:
         _running -= 1
     if len(out) + len(err) > MAX_OUTPUT_BYTES:
@@ -105,7 +118,7 @@ async def serve(body, *, home: Path, marker: str, target_identity: str) -> dict:
             "output": pack(out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))}
 
 
-async def _run(command: list[str], account) -> tuple[int, bytes, bytes]:
+async def _run(command: list[str], account, limit: float) -> tuple[int, bytes, bytes]:
     import asyncio  # Only the server needs it; it would slow every client start.
 
     # A login's environment: the service's own holds the control token.
@@ -115,7 +128,7 @@ async def _run(command: list[str], account) -> tuple[int, bytes, bytes]:
         *command, cwd=account.pw_dir, env=environment, start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        out, err = await asyncio.wait_for(process.communicate(), RUN_SECONDS)
+        out, err = await asyncio.wait_for(process.communicate(), limit)
     except TimeoutError:
         raise ReadRefused(504, "the job read took too long") from None
     finally:
@@ -148,8 +161,7 @@ def read(remote, argv: list[str], *, timeout: float, request) -> subprocess.Comp
     expected = {"job_read_schema": SCHEMA, "account": account, "ownership_marker": marker,
                 "target_identity": identity}
     try:
-        wait = int(argv[argv.index("--wait-seconds") + 1]) if "--wait-seconds" in argv else 0
-        answer = request(remote, PATH, timeout=min(timeout, wait + REPLY_SECONDS),
+        answer = request(remote, PATH, timeout=min(timeout, requested_wait(argv) + REPLY_SECONDS),
                          payload={"argv": list(argv)})
         if (any(answer.get(name) != value for name, value in expected.items())
                 or type(answer.get("returncode")) is not int):

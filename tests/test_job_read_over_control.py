@@ -1,10 +1,15 @@
 """Job reads over the control service (docs/decisions/0020)."""
 import asyncio
+import contextlib
+import io
+import json
 import os
 import pwd
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -104,10 +109,106 @@ class ClientTest(unittest.TestCase):
 
     def test_the_wait_of_an_output_read_extends_its_timeout(self):
         request = mock.Mock(return_value=answer())
-        for wait, expected in ((0, 10), (8, 18), (20, 25)):
+        for wait, expected in ((0, 3), (8, 11), (20, 23)):
             job_read.read(REMOTE, ["job-output", JOB, "--wait-seconds", str(wait), "--json"],
                           timeout=25, request=request)
             self.assertEqual(request.call_args.kwargs["timeout"], expected)
+
+
+class BadReplyTest(unittest.TestCase):
+    """The real HTTP client against a real socket that answers wrongly."""
+
+    HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    REPLIES = {
+        "not HTTP": b"SSH-2.0-OpenSSH_9.9\r\n",
+        "a broken chunk": HEAD + b"Transfer-Encoding: chunked\r\n\r\nzz\r\n{}\r\n",
+        "a short body": HEAD + b"Content-Length: 500\r\n\r\n{",
+        "an endless header": b"HTTP/1.1 200 OK\r\nX: " + b"a" * 70000 + b"\r\n\r\n",
+        "nothing": b"",
+    }
+
+    def setUp(self):
+        job_read._retry_at.clear()
+        self.addCleanup(job_read._retry_at.clear)
+        self.ssh, self.requests, self.hold = [], [], threading.Event()
+
+    def listen(self, reply):
+        """Send every control connection to a socket that sends ``reply`` (None: stays silent)."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        self.addCleanup(self.hold.set)
+        connect = socket.create_connection
+
+        def answer_one():
+            connection, _peer = listener.accept()
+            with connection:
+                received = b""
+                while b'"argv"' not in received or not received.endswith(b"}"):
+                    received += connection.recv(65536)
+                self.requests.append(received)
+                if reply is None:
+                    self.hold.wait(10)
+                else:
+                    connection.sendall(reply)
+        threading.Thread(target=answer_one, daemon=True).start()
+        patcher = mock.patch("socket.create_connection", side_effect=lambda _address, *args, **kwargs:
+                             connect(listener.getsockname(), *args, **kwargs))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ssh_run(self, _remote_record, command, timeout):
+        self.ssh.append(command)
+        return subprocess.CompletedProcess([], 0, json.dumps(
+            {"ok": True, "job_id": JOB, "lifecycle": "succeeded", "exit_code": 0}) + "\n", "")
+
+    def transport(self):
+        return RemoteJobTransport(deploy=None, ssh_run=self.ssh_run, remote_lookup=lambda _name: REMOTE,
+                                  remote_sb_path=_remote.remote_sb_path)
+
+    def test_a_bad_reply_is_asked_over_ssh(self):
+        for label, reply in self.REPLIES.items():
+            with self.subTest(label):
+                self.setUp()
+                self.listen(reply)
+                self.assertEqual(self.transport().status("box", JOB)["lifecycle"], "succeeded")
+                self.assertEqual((len(self.requests), len(self.ssh)), (1, 1))
+                mock.patch.stopall()
+
+    def test_a_silent_service_costs_the_short_limit(self):
+        self.listen(None)
+        with mock.patch.object(job_read, "REPLY_SECONDS", 0.3):
+            started = time.monotonic()
+            self.assertEqual(self.transport().status("box", JOB)["lifecycle"], "succeeded")
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual((len(self.requests), len(self.ssh)), (1, 1))
+
+    def test_a_start_with_a_wait_still_names_the_accepted_job(self):
+        from sandbox.commands import jobs_runtime
+        target = SimpleNamespace(kind="remote", target_kind="remote", project_root="/srv/project",
+                                 project_identity="p", workspace_label="default", remote_name="box")
+        args = SimpleNamespace(
+            local=False, remote="box", project_dir=".", workspace="default", request_id="r-1",
+            source_identity="sha256:" + "a" * 64, project_identity="p", kind="exec", timeout=60,
+            profile="exec", output_profile=None, command=["true"], wait=True, wait_timeout=20, json=True)
+        for label in ("not HTTP", "a broken chunk"):
+            with self.subTest(label):
+                self.setUp()
+                self.listen(self.REPLIES[label])
+                printed = io.StringIO()
+                with mock.patch.object(jobs_runtime, "durable_job_dependencies", return_value={
+                            "target_service": SimpleNamespace(resolve=lambda _request: target)}), \
+                        mock.patch.object(jobs_runtime, "_refuse_non_git_source"), \
+                        mock.patch.object(RemoteJobTransport, "submit",
+                                          return_value={"ok": True, "job_id": JOB, "request_id": "r-1"}), \
+                        mock.patch.object(_remote, "get_remote", return_value=REMOTE), \
+                        mock.patch.object(_remote, "ssh_run", self.ssh_run), \
+                        contextlib.redirect_stdout(printed):
+                    jobs_runtime.cmd_job_start(None, args)
+                receipt = json.loads(printed.getvalue())
+                self.assertEqual((receipt["job_id"], receipt["status"], receipt["ok"]),
+                                 (JOB, "succeeded", True))
+                self.assertEqual((len(self.requests), len(self.ssh)), (1, 1))
+                mock.patch.stopall()
 
 
 class ServerTest(unittest.TestCase):
@@ -193,6 +294,21 @@ class ServerTest(unittest.TestCase):
                 self.assertRaises(job_read.ReadRefused) as caught:
             self.serve("job-list", "--json")
         self.assertEqual(caught.exception.status, 503)
+
+    def test_a_run_ends_ten_seconds_after_the_wait_it_was_asked_for(self):
+        limits = []
+
+        async def run(_command, _account, limit):
+            limits.append(limit)
+            return 0, b"", b""
+        with mock.patch.object(job_read, "_run", run):
+            for wait in ([], ["--wait-seconds", "8"], ["--wait-seconds", "99999"]):
+                self.serve("job-output", JOB, *wait, "--json")
+            for wait in (["--wait-seconds"], ["--wait-seconds", "x"]):
+                with self.assertRaises(job_read.ReadRefused) as caught:
+                    self.serve("job-output", JOB, "--json", *wait)
+                self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(limits, [10, 18, 30])
 
     def test_a_read_that_hangs_is_ended_with_its_children(self):
         self.sb(f"sleep 30 & echo $! > {self.home}/child; wait\n")

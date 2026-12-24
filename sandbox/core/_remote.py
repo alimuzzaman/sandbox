@@ -3890,7 +3890,7 @@ def _remote_control_request(remote: dict, path: str, *, timeout: float = 10,
     except urllib.error.HTTPError as exc:
         # The service answered: say what it said rather than "unreachable".
         raise RuntimeError(f"remote control returned HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError) as exc:
         raise RuntimeError("remote control endpoint is unreachable" + _dns_detail(exc)) from exc
     if not isinstance(result, dict):
         raise RuntimeError("remote control returned an invalid payload")

@@ -7,6 +7,7 @@ paths:
   - sandbox/remote_runtime/job_read.py
   - sandbox/transports/remote_jobs.py
   - mcp/wp-server/server.py
+  - mcp/wp-server/tailnet_access.py
   - tests/test_job_read_over_control.py
   - tests/test_tailnet_member_access.py
 ---
@@ -38,8 +39,13 @@ commands on a joined remote. Every other command keeps using SSH.
 - **Chosen: the answer names account, service marker and machine.** The client
   uses it only when all three equal the recorded ones. In every other case it
   asks over SSH as before, and skips HTTP for that remote for 60 seconds in this
-  process. That covers an older server, a refusal, a lost reply and a busy
-  service.
+  process. That covers an older server, a refusal, a lost or damaged reply and a
+  busy service.
+- **Chosen: the client gives up 3 seconds after the wait it asked for, the server
+  ends the command after 10.** The answer normally comes within a second. The
+  limits bound what a slow or blocked service costs (see Traps).
+- **Chosen: the access log names the command**, as it names the tool for `/mcp`.
+  It never has the job ID or an option.
 - **Chosen: the reply is compressed.** A list of 50 jobs is 59 KB. Sent plain it
   needs several more round trips.
 - **Chosen: load config and runtime modules only when a command needs them.** A
@@ -61,14 +67,26 @@ commands on a joined remote. Every other command keeps using SSH.
   the control token.
 - The request, with the job ID in it, leaves before the answer proves who
   answered. It carries no secret on a joined remote, which has no token.
-- A server without the route costs one refused request, about 0.4 s, for each
-  `sb` process that reads a job.
+- The three names catch a wrong or replaced machine. They do not authenticate
+  the answer: they are not secret, and whoever knows them can send them. What
+  ties the answer to the server is the Tailnet: within one tailnet the address
+  belongs to one node, and WireGuard encrypts the way to it. A registration used
+  while signed in to another tailnet has only the names.
+- Going to SSH after a failed try has a price, for every new `sb` process:
+  - A server without the route refuses at once: about 0.4 s.
+  - A port that is blocked without a reply: 3 s. For a `job-output` that waits,
+    it is the wait plus 3 s, at most 23 s.
+  - A service that is too slow: the same seconds, and the server does the read
+    twice, because its `sb` runs for up to 7 s after the client went to SSH.
+  The 60 second pause holds in one process only, so a loop of single `sb` calls
+  pays each time.
 
 ## Pointers
 
 - Code: `sandbox/remote_runtime/job_read.py`, `sandbox/transports/remote_jobs.py:_read`,
   `mcp/wp-server/server.py:read_job`
-- Tests: `tests/test_job_read_over_control.py`, `tests/test_tailnet_member_access.py`
+- Tests: `tests/test_job_read_over_control.py`, `tests/test_tailnet_member_access.py`,
+  `tests/test_tailscale_access_log.py`
 - Related: `docs/decisions/0016-one-tailnet-ssh-connection-per-process.md`
 
 ## Decision Log
@@ -76,3 +94,7 @@ commands on a joined remote. Every other command keeps using SSH.
 - 2026-12-24: Proposed. Measured from a Mac at a 200 ms ping, three runs each:
   `job-status` 3.15 to 3.48 s, now 1.47 to 1.59 s; `job-output` 3.10 to 3.26 s,
   now 1.48 to 1.50 s; `job-list` 3.41 to 4.24 s, now 1.54 to 1.67 s.
+- 2026-12-24: After review. A damaged HTTP reply goes to SSH too. The client limit
+  is 3 s and the server limit 10 s, both plus the wait (they were 10 s and a fixed
+  45 s). The access log names the command. Added what the three names do not
+  prove, and what a failed try costs.

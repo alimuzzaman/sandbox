@@ -16,14 +16,16 @@ import json
 from sandbox.application import job_wait
 
 WAIT_FLAG = "--wait"
-UNSUPPORTED = "--wait is only available with `host stack up`, `host stack down` and `host apply`"
+UNSUPPORTED = "--wait is only available with `host stack up`, `host stack down`, `host apply` and `host follow kick`"
 _RESULT_BYTES = 65536
 
 
 def supported(args) -> bool:
     action = getattr(args, "action", None)
-    return action == "apply" or (
-        action == "stack" and getattr(args, "image_action", None) in {"up", "down"})
+    sub = getattr(args, "image_action", None)
+    # `host follow kick` does its own waiting (commands/host_follow_kick.py).
+    return action == "apply" or (action == "stack" and sub in {"up", "down"}) or (
+        action == "follow" and sub == "kick")
 
 
 def take(args) -> bool:

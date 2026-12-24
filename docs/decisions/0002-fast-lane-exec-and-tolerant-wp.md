@@ -2,7 +2,7 @@
 id: 0002
 title: Reserved server-exec fast-lane slots and a tolerant remote-WP revision reader
 status: accepted
-updated: 2026-12-22
+updated: 2026-12-24
 paths:
   - sandbox/jobs/scheduler.py
   - sandbox/config/job_scheduler.py
@@ -127,7 +127,7 @@ Non-goals:
 
 - **Chosen:** a top-level server CLI job (`workspace_label='server-cli'`)
   whose stored fixed argv is `<installed sb> host follow
-  status|pause|resume|run-now|key ...`, whose provenance carries
+  status|pause|resume|run-now|kick|key ...`, whose provenance carries
   `server_cli.target_identity` (recorded only by the fixed server CLI
   contract in `job-start --server-cli`), and whose `deadline_seconds` is 1 to
   120 is fast-lane eligible on the same terms as a short server exec. These
@@ -254,3 +254,8 @@ Non-goals:
   over its transport. The controller checks the machine identity and marker in
   the reply before it shows anything. It stays in the lane's command list for
   older controllers and older runtimes, which still run it as a job.
+- 2026-12-24: `host follow kick` joins the lane's command list. It is more than
+  a flag: its job runs the timer's poll for one follow, in a transient systemd
+  unit that ends after 100 s, and returns what the poll found. It fits the
+  120 s limit, and the wait for the build stays with the caller, so no slot is
+  held for it. An older runtime does not know the command and refuses it.

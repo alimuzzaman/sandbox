@@ -739,6 +739,63 @@ class TickTests(FollowCase):
         self.assertEqual(result["status"], "skipped_busy")
         self.assertEqual(self.submitted, [])
 
+    def test_the_timer_waits_for_a_kick_instead_of_losing_its_round(self):
+        held, release = threading.Event(), threading.Event()
+
+        def kick():
+            with self.store.host_lock():
+                held.set()
+                release.wait(5)
+        other = threading.Thread(target=kick)
+        other.start()
+        self.assertTrue(held.wait(5))
+        threading.Timer(0.3, release.set).start()
+        try:
+            self.assertEqual(self.tick(lock_wait=5)["reason"], "submitted")
+        finally:
+            release.set()
+            other.join()
+        with patch.object(follow_tick, "Tick") as tick:
+            follow_tick.run_here("dev")
+        tick.assert_called_once_with(lock_wait=follow_tick.HOST_LOCK_WAIT_SECONDS)
+
+    def kick(self):
+        """The command inside its server job; the poll it runs is the timer's own."""
+        with patch.object(units, "poll_now", side_effect=lambda name, **_paths: self.tick()):
+            return host_follow._kick(owner_args("kick"))
+
+    def test_a_kick_builds_new_commits_and_a_second_one_never_starts_another_build(self):
+        first = self.kick()
+        self.assertEqual((first["poll"]["reason"], first["attempt"]["job_id"]), ("submitted", "job-1"))
+        self.assertNotIn("argv", first["attempt"])
+        self.jobs["job-1"] = {"lifecycle": "running"}
+        self.heads["hub"] = HEAD_B
+        self.assertEqual(self.kick()["poll"]["reason"], "attempt_running")
+        self.assertEqual(self.tick()["reason"], "attempt_running")
+        self.assertEqual(len(self.submitted), 1)
+        self.finish_attempt("succeeded")
+        self.assertEqual(self.kick()["poll"]["heads"], {"hub": HEAD_B, "setup": HEAD_A})
+        self.assertEqual(len(self.submitted), 2)
+
+    def test_a_kick_builds_neither_the_same_nor_failed_commits_again(self):
+        self.tick()
+        self.finish_attempt("succeeded")
+        self.assertEqual(self.kick()["poll"]["reason"], "up_to_date")
+        self.finish_attempt("failed")
+        self.assertEqual(self.kick()["poll"]["reason"], "waiting_after_failure")
+        self.assertFalse(self.state()["retry"])
+        self.assertEqual(len(self.submitted), 1)
+
+    def test_a_kick_of_a_paused_or_missing_follow_is_refused_before_a_poll(self):
+        host_follow._pause(owner_args("pause"))
+        with patch.object(units, "poll_now") as poll:
+            for args, code in ((owner_args("kick"), "follow_paused"),
+                               (owner_args("kick", name="gone"), "follow_not_found")):
+                with self.assertRaises(FollowError) as raised:
+                    host_follow._kick(args)
+                self.assertEqual(raised.exception.code, code)
+        poll.assert_not_called()
+
     def test_attempt_audit_lines(self):
         self.tick()
         rows = [json.loads(line) for line in self.store.audit_path.read_text().splitlines()]
@@ -1374,6 +1431,45 @@ class UnitTextTests(unittest.TestCase):
         for unsafe in ("relative/sb", "/srv/sb; rm -rf /", "/srv/s b"):
             with self.subTest(unsafe=unsafe), self.assertRaises(FollowError):
                 units.render(sb_path=unsafe, sandbox_home="/srv/home")
+
+
+class KickPollTests(unittest.TestCase):
+    """`units.poll_now`: one follow's poll in a unit of its own."""
+
+    def poll(self, stdout="", *, code=0, stderr="", error=None, sb="/srv/sandbox/sb-src/sb"):
+        self.calls = []
+
+        def run(argv, **options):
+            self.calls.append((argv, options))
+            if error:
+                raise error
+            return subprocess.CompletedProcess(argv, code, stdout, stderr)
+        with patch.object(units.subprocess, "run", side_effect=run):
+            return units.poll_now("dev", sb_path=sb, sandbox_home="/srv/sandbox")
+
+    def test_it_runs_the_timers_command_for_one_follow_and_returns_its_row(self):
+        row = {"name": "dev", "action": "skip", "reason": "up_to_date"}
+        self.assertEqual(self.poll("a warning\n" + json.dumps({"ok": True, "status": "ran", "follows": [row]})), row)
+        argv = self.calls[0][0]
+        self.assertEqual(argv[:3], ["systemd-run", "--user", "--wait"])
+        self.assertEqual(argv[argv.index("--") + 1:], ["/srv/sandbox/sb-src/sb", "host", "follow", "tick", "--here",
+                                                       "--name", "dev", "--json"])
+        self.assertIn("--property=UMask=0077", argv)
+        self.assertIn("--setenv=SANDBOX_HOME=/srv/sandbox", argv)
+        from sandbox.jobs.scheduler import FAST_LANE_MAX_DEADLINE_SECONDS
+        self.assertLess(self.calls[0][1]["timeout"], FAST_LANE_MAX_DEADLINE_SECONDS)
+
+    def test_a_poll_that_could_not_run_is_said_as_it_is(self):
+        busy = json.dumps({"ok": True, "status": "skipped_busy", "follows": []})
+        self.assertEqual(self.poll(busy)["reason"], "poll_running")
+        self.assertEqual(self.poll(error=subprocess.TimeoutExpired("x", 1))["reason"], "poll_timeout")
+        for options, code in (({"code": 1, "stderr": "Failed to connect to bus"}, "follow_poll_failed"),
+                              ({"stdout": json.dumps({"ok": False, "error": "no store"}), "code": 1}, "follow_poll_failed"),
+                              ({"error": FileNotFoundError(2, "No such file")}, "follow_poll_unavailable"),
+                              ({"sb": "/srv/a b/sb"}, "follow_poll_unavailable")):
+            with self.subTest(options), self.assertRaises(FollowError) as raised:
+                self.poll(**options)
+            self.assertEqual(raised.exception.code, code)
 
 
 class UnitPathTests(unittest.TestCase):

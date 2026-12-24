@@ -158,6 +158,9 @@ def bound_source_branch(checkout):
 
 
 def dispatch_host_if_selected(args) -> bool:
+    from sandbox.commands import host_follow_kick
+    if host_follow_kick.claims(args) and host_follow_kick.run(args):
+        return True
     from sandbox.hosting import host_wait
     waiting = host_wait.take(args)
     if waiting and not host_wait.supported(args):
@@ -219,7 +222,7 @@ def dispatch_host_if_selected(args) -> bool:
         _failure(args, "server_cli_acceptance_unknown" if unknown else
                  "server_cli_execution_unavailable", unknown=unknown, busy=busy)
     accepted = getattr(args, "_server_cli_receipt", None)
-    if waiting and accepted is not None:
+    if waiting and accepted is not None and not getattr(args, "_kick_inner", False):
         # Outside the handler above: a failed wait never means a failed submission.
         host_wait.finish(accepted, remote=args.remote, as_json=bool(getattr(args, "json", False)))
     return dispatched
@@ -495,7 +498,7 @@ def _dispatch_host_if_selected(args) -> bool:
                     "up", "list", "down", "ttl", "sweep", "reap", "limits"}) or
                 # Spec 089: owner follow commands act on the remote's own store.
                 (action == "follow" and stack_action in {
-                    "add", "status", "pause", "resume", "remove", "run-now", "key"}))
+                    "add", "status", "pause", "resume", "remove", "run-now", "kick", "key"}))
     if not selected:
         return False
     args._server_cli_request_id = (getattr(args, "_server_cli_request_id", None)

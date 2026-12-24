@@ -21,6 +21,8 @@ INTERVAL = "5min"
 # the poll's last check. Attempts run in their own scopes (tick.scoped_argv), so
 # the limit never stops one.
 TICK_BUDGET_SECONDS = 600
+# One kick's poll, inside the 120 s its job may take.
+KICK_POLL_SECONDS = 100
 _SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]+$")
 
 
@@ -163,3 +165,36 @@ def remove() -> dict:
 def start_now() -> bool:
     """Ask systemd to run one poll now, without waiting for it."""
     return _run(["systemctl", "--user", "start", "--no-block", SERVICE]) == 0
+
+
+def poll_now(name: str, *, sb_path: str, sandbox_home: str) -> dict:
+    """Poll one follow now and return its row of the poll's answer.
+
+    The poll runs in its own transient unit with the timer unit's settings, not
+    in the caller's job: an attempt is always submitted from the same place.
+    """
+    from sandbox.hosting.follow.tick import redact, user_manager_environment
+    from sandbox.hosting.host_wait import _last_json
+    from sandbox.services.environment import compatible_subprocess_environment
+    sb = stable_sb_path(sb_path, sandbox_home)
+    if any(_SAFE_PATH.fullmatch(path) is None for path in (sb, sandbox_home)):
+        raise FollowError("follow_poll_unavailable", "the Sandbox paths hold spaces or shell characters")
+    argv = ["systemd-run", "--user", "--wait", "--pipe", "--quiet", "--collect",
+            "--description=Sandbox follow kick", "--property=UMask=0077",
+            f"--property=RuntimeMaxSec={KICK_POLL_SECONDS}", f"--setenv=SANDBOX_HOME={sandbox_home}",
+            "--", sb, "host", "follow", "tick", "--here", "--name", name, "--json"]
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+                                timeout=KICK_POLL_SECONDS + 10,
+                                env=compatible_subprocess_environment(user_manager_environment()))
+    except subprocess.TimeoutExpired:
+        return {"action": "skip", "reason": "poll_timeout"}
+    except OSError as exc:
+        raise FollowError("follow_poll_unavailable", f"systemd-run could not start: {exc.strerror}") from None
+    answer = _last_json(result.stdout) or {}
+    if answer.get("status") == "skipped_busy":
+        return {"action": "skip", "reason": "poll_running"}
+    if answer.get("follows"):
+        return answer["follows"][0]
+    detail = answer.get("error") or result.stderr.strip()[-250:]
+    raise FollowError("follow_poll_failed", f"the poll gave no result (exit {result.returncode}): {redact(detail)}")

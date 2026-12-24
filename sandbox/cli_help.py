@@ -87,6 +87,13 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
              "--json"),
             "sb host stack limits --remote my-remote --json",
         ),
+        ("follow", "kick"): Leaf(
+            "Look for new commits now instead of at the next 5-minute poll, build them, and wait.",
+            ("--remote", "--name", "--wait", "--max-wait", "--here", "--json"),
+            "sb host follow kick --remote my-remote --name dev --wait",
+            json="{ok, stack, result, heads, seconds, reason?, error?, log_tail?, log_cmd?, wait_cmd?, next_cmd?}; "
+                 "result: applied, unchanged, failed (exit 1), still_running (exit 75: run wait_cmd)",
+        ),
         ("exec",): Leaf(
             "Run one command in a deployed hosted service (argv after --).",
             ("--remote", "--name", "--target", "--service", "--project-dir", "--environment",

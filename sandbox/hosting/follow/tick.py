@@ -25,6 +25,9 @@ ACTIVE = frozenset({"accepted", "queued", "running", "cancelling"})
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "interrupted"})
 IN_FLIGHT = frozenset({"submitting", "running"})
 ACTOR = "follower"
+# How long a poll waits for another one. A kick polls one follow in seconds, and the
+# timer must not lose its whole round to it.
+HOST_LOCK_WAIT_SECONDS = 60
 # Polls (5 min apart) an attempt's job may go unanswered before it is settled.
 UNKNOWN_POLL_LIMIT = 12
 
@@ -293,21 +296,21 @@ class Tick:
                  stack_lookup: Callable = stack_record, busy: Callable = target_busy,
                  lifetime: Callable = lifetime_state,
                  home: Callable = sandbox_home, budget_seconds: float = 600,
-                 monotonic: Callable = time.monotonic):
+                 monotonic: Callable = time.monotonic, lock_wait: float = 0.0):
         self.store = store or FollowStore()
         self.submit, self.capability, self.job_view = submit, capability, job_view
         self.fetch, self.checkout, self.unused_change = fetch, checkout, unused_change
         self.stack_lookup, self.busy, self.lifetime, self.home = stack_lookup, busy, lifetime, home
-        self.budget_seconds, self.monotonic = budget_seconds, monotonic
+        self.budget_seconds, self.monotonic, self.lock_wait = budget_seconds, monotonic, lock_wait
         self._capability = None
 
     # -------------------------------------------------------------- run
     def run(self, only: str | None = None) -> dict:
-        with self.store.host_lock() as acquired:
+        started = self.monotonic()
+        with self.store.host_lock(wait=self.lock_wait) as acquired:
             if not acquired:
                 return {"ok": True, "action": "follow-tick", "status": "skipped_busy",
                         "reason": "another poll is running", "follows": []}
-            started = self.monotonic()
             names = [only] if only else self.store.names()
             results = []
             for name in names:
@@ -537,4 +540,4 @@ class Tick:
 
 
 def run_here(only: str | None = None) -> dict:
-    return Tick().run(only)
+    return Tick(lock_wait=HOST_LOCK_WAIT_SECONDS).run(only)

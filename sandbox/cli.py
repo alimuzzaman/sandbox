@@ -1212,8 +1212,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p = sub.add_parser("host", help="Validate, plan, stage, activate immutable images, apply, recover, refresh only the front-door route (`host refresh-front-door`), sync, diagnose, read logs, or issue a one-time hosting login URL, destroy a hosted target, heal hosted services that exhausted their restarts, run per-slug stacks from a template, run one command in a hosted service (`host exec ... -- ARGV`), publish an app under a tailnet-only HTTPS name (`host tailnet-name add|list|renew|remove`), or make share links (`host share create|list|revoke`)")
     host_p.add_argument("action", choices=["validate", "plan", "status", "diagnose", "stage", "image", "apply", "recover", "retire-delivery", "refresh-front-door", "sync", "logs", "secrets", "login-url", "destroy", "forget", "heal", "stack", "exec", "tailnet-name", "classify", "share", "follow", "busy"])
     host_p.add_argument("image_action", nargs="?",
-        choices=["authority", "forward-review", "provision", "verify", "status", "activate", "adopt", "rollback", "recover", "settle", "build-local", "push-local", "storage-admission", "up", "list", "down", "add", "renew", "remove", "ttl", "sweep", "reap", "limits", "create", "revoke", "repair-source", "pause", "resume", "run-now", "key", "tick", "apply", "status-direct"],
-        help="immutable image action, `host stack up|list|down|ttl|sweep|reap|limits`, `host tailnet-name add|list|renew|remove`, `host share create|list|revoke ID|all`, or `host follow add|status|pause|resume|remove|run-now|key`; `host image recover` is distinct from failed-apply `host recover`")
+        choices=["authority", "forward-review", "provision", "verify", "status", "activate", "adopt", "rollback", "recover", "settle", "build-local", "push-local", "storage-admission", "up", "list", "down", "add", "renew", "remove", "ttl", "sweep", "reap", "limits", "create", "revoke", "repair-source", "pause", "resume", "run-now", "kick", "key", "tick", "apply", "status-direct"],
+        help="immutable image action, `host stack up|list|down|ttl|sweep|reap|limits`, `host tailnet-name add|list|renew|remove`, `host share create|list|revoke ID|all`, or `host follow add|status|pause|resume|remove|run-now|kick|key`; `host image recover` is distinct from failed-apply `host recover`")
     host_p.add_argument("tailnet_hostname", nargs="?", default=None, metavar="FQDN",
         help="host tailnet-name add|renew|remove: the full hostname (refused for other host actions)")
     host_p.add_argument("--upstream", default=None, metavar="HOST:PORT",
@@ -1236,7 +1236,7 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--template", default=None, metavar="PATH",
         help="host stack up: the committed stack template (sandbox.hosting.yml with a stack: block)")
     host_p.add_argument("--name", default=None, metavar="SLUG",
-        help="host stack up/down: the stack slug; host exec/logs/status/diagnose/refresh-front-door/retire-delivery: a recorded stack to target")
+        help="host stack up/down: the stack slug; host follow: the followed stack's slug; host exec/logs/status/diagnose/refresh-front-door/retire-delivery: a recorded stack to target")
     host_p.add_argument("--ref", default=None, metavar="BRANCH|COMMIT",
         help="host stack up: ref to deploy, resolved on this controller (default: the checkout's HEAD)")
     host_p.add_argument('--server-cli-stack-ref', help=argparse.SUPPRESS)
@@ -1267,7 +1267,10 @@ Per-project (each plugin carries its own sandbox.config.json):
         help="host stack down/ttl, host classify: act on a stack or target another owner holds (recorded)")
     host_p.add_argument("--wait", action="store_true",
         help="host stack up|down, host apply: wait up to 480 s for the job to end and print its result; "
-             "exits 1 when it failed, 75 with a resume_cmd when it is still running")
+             "exits 1 when it failed, 75 with a resume_cmd when it is still running. "
+             "host follow kick: wait until the newest commits run; exit 75 = still building, run wait_cmd")
+    from sandbox.commands import host_follow_kick
+    host_follow_kick.add_arguments(host_p)
     host_p.add_argument("--here", action="store_true",
         help="host stack reap, host login-url, host share, host follow tick, host busy: run on this host itself (the remote side of the --remote form). "
              "host stack up|list|down|ttl|sweep|limits, host apply --confirm, host follow owner commands: "
@@ -1807,12 +1810,14 @@ Per-project (each plugin carries its own sandbox.config.json):
         if (getattr(args, "image_action", None) in {"add", "renew", "remove"}
                 and not (args.action == "follow" and args.image_action != "renew")):
             host_p.error(f"{args.image_action} is only available with `host tailnet-name`")
-        if (getattr(args, "image_action", None) in {"pause", "resume", "run-now", "key", "tick", "apply",
+        if (getattr(args, "image_action", None) in {"pause", "resume", "run-now", "kick", "key", "tick", "apply",
                                                     "status-direct"}
                 and args.action != "follow"):
             host_p.error(f"{args.image_action} is only available with `host follow`")
         if getattr(args, "image_action", None) == "status-direct" and not getattr(args, "here", False):
             host_p.error("status-direct is internal; use `host follow status`")
+        if getattr(args, "max_wait", None) is not None and args.image_action != "kick":
+            host_p.error("--max-wait is only available with `host follow kick`")
         if getattr(args, "image_action", None) in {"create", "revoke"} and args.action != "share":
             host_p.error(f"{args.image_action} is only available with `host share`")
     if getattr(args, "mode", None) == _TEST_MODE_OMITTED_SENTINEL:

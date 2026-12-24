@@ -118,13 +118,13 @@ _FAST_LANE_KIND = "server-cli"
 _FAST_LANE_LABEL = "server-exec"
 _FAST_LANE_MARKER = "server_cli.exec_service"
 # Short owner control commands: ``host follow`` commands that only read or flag
-# the server's follow store. They wait behind follow builds otherwise. The
-# command is the stored fixed argv (installed ``sb``, then the command), and
-# the marker is the binding only the fixed server CLI contract records.
+# the server's follow store, and ``kick``, one bounded poll. They wait behind
+# follow builds otherwise. The command is the stored fixed argv (installed
+# ``sb``, then the command), and the marker is the binding only the fixed server CLI contract records.
 _FAST_LANE_CONTROL_LABEL = "server-cli"
 _FAST_LANE_CONTROL_MARKER = "server_cli.target_identity"
 FAST_LANE_CONTROL_COMMANDS = frozenset(
-    ("host", "follow", action) for action in ("status", "pause", "resume", "run-now", "key"))
+    ("host", "follow", action) for action in ("status", "pause", "resume", "run-now", "kick", "key"))
 
 # Short lane (decision 0015): a top-level exec job whose enforced deadline is
 # at most SHORT_LANE_MAX_DEADLINE_SECONDS may take one of

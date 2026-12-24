@@ -98,7 +98,7 @@ class FastLaneTests(unittest.TestCase):
     def test_short_follow_control_command_takes_a_reserved_slot(self):
         # A follow status queued behind follow builds (position 4) on a busy server.
         _, waiting = self.saturate_with_older_waiter()
-        for action in ("status", "pause", "resume", "run-now", "key"):
+        for action in ("status", "pause", "resume", "run-now", "kick", "key"):
             with self.subTest(action):
                 job = self.control_job(("/srv/sb", "host", "follow", action), project=action)
                 self.scheduler.acquire(job)

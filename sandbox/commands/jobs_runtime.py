@@ -993,8 +993,10 @@ def cmd_job_list(_cfg, args) -> None:
     limit = getattr(args, "limit", 50)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
         raise ValueError("job list limit must be between 1 and 200")
-    dependencies = durable_job_dependencies()
     project_identity = explicit_identity
+    # A remote list without a project directory needs no local job service.
+    dependencies = (durable_job_dependencies()
+                    if not remote_name or (project_identity is None and project_dir) else {})
     if project_identity is None and project_dir:
         target_service = dependencies.get("target_service")
         if target_service is not None:

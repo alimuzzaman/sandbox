@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from sandbox.config.runtime import normalize_runtime_policy
-from sandbox.config.facade import project_identity
 from sandbox.jobs.models import ResolvedTarget, TargetRequest
 
 
@@ -47,6 +46,7 @@ def exact_project_target(target: ResolvedTarget, project_dir) -> ResolvedTarget:
             "invalid_project", f"--exact-project-dir must lie inside the project root {resolved}")
     if exact == resolved:
         return target
+    from sandbox.config.facade import project_identity
     narrowed = project_identity({"root": exact})
     sources = dict(target.sources)
     sources.update(identity=narrowed["identity"], canonical_root=narrowed["canonical_root"])
@@ -191,6 +191,7 @@ class TargetService:
         digest = hashlib.sha256(project_root.encode()).hexdigest()[:12]
         namespace = (f"remote:{remote_name}:{digest}" if kind == "remote"
                      else f"local:{digest}")
+        from sandbox.config.facade import project_identity
         identity = project_identity(
             config, label=getattr(request, "label", None), remote=remote_name,
         )

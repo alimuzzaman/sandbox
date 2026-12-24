@@ -3,9 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sandbox.runtimes.base import OperationRequest
+if TYPE_CHECKING:  # Only named in annotations; importing it loads every runtime and config module.
+    from sandbox.runtimes.base import OperationRequest
 
 
 _UNATTRIBUTED_WORKSPACE_STATUSES = frozenset({

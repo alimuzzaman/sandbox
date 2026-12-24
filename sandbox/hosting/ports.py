@@ -592,6 +592,9 @@ def observe_ports(runner: Callable, *, identity, runtime_dir, own_projects):
     return validate_snapshot(result.stdout, identity=identity)
 
 
+RECHECK_SECONDS = 60  # inside the Compose publish lock
+
+
 def recheck_command(*, identity, runtime_dir, port, owner, engine_id, gate_owner=None, gate_offset=0):
     """Return a check-only command. Root holds locks across this AND Compose up.
 
@@ -614,7 +617,9 @@ def recheck_command(*, identity, runtime_dir, port, owner, engine_id, gate_owner
                             validate_snapshot, _single_owner, check_pair))
     config = dict(identity=identity, engine_id=engine_id, runtime=runtime_dir, port=port, owner=owner,
                   gate_owner=gate_owner, gate_offset=gate_offset)
-    program = (_PROBE + '\nMAX_BYTES=LIMIT\nMAX_ROWS=ROWS\nMAX_AGE=120\n'
+    # Other targets wait for this check, so it keeps a shorter limit than the first one.
+    program = (_PROBE + f'\nDEADLINE=time.monotonic()+{RECHECK_SECONDS}\n'
+               'MAX_BYTES=LIMIT\nMAX_ROWS=ROWS\nMAX_AGE=120\n'
                'class PortObservationError(ValueError): pass\n' + validators +
                '\nc=json.loads(sys.argv[1])\ntry:\n'
                '    s=collect(c["identity"],c["runtime"],[c["owner"]["project"]])\n'

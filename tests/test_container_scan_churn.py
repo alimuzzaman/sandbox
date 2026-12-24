@@ -10,7 +10,10 @@ refuse other Docker failures and churn that never settles. Synthetic replies onl
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -291,6 +294,19 @@ class RefusalReasonTests(unittest.TestCase):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 3)
         self.assertEqual(ports.refusal_reason(result.stderr), "identity/invalid")
+
+    def test_the_check_inside_the_publish_lock_has_the_shorter_limit(self):
+        # Other targets wait while it runs.
+        argv = shlex.split(ports.recheck_command(
+            identity={"target": "t", "uid": os.getuid() + 1, "home": "/"}, runtime_dir="/tmp",
+            port=18044, engine_id="e", owner={"project": "p", "service": "web", "container_port": 80}))
+        namespace = {}
+        with patch.object(time, "monotonic", return_value=0.0), patch.object(sys, "argv", argv[2:]), \
+                patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+            exec(compile(argv[2], "recheck", "exec"), namespace)
+        self.assertEqual(namespace["DEADLINE"], 60)
+        with patch.object(time, "monotonic", return_value=0.0):
+            self.assertEqual(_probe()["DEADLINE"], 120)
 
     def test_observe_ports_relays_only_a_matching_line(self):
         cases = {

@@ -3834,6 +3834,48 @@ class TestHostingManifest(unittest.TestCase):
         fixture.configure_edge.assert_not_called()
         self.assertFalse(fixture.delivery()["operation"]["delivery_succeeded"])
 
+    def _refused_replay(self, manifest, observation, **recorded):
+        """Re-apply the staged commit against ``observation``: (refusal, saved runtime)."""
+        fixture = _HostingOwnerFixture(self, manifest)
+        fixture.state["hosts"][fixture.key] = {
+            "requested_revision": fixture.commit, "staged_revision": fixture.commit,
+            "source_state_identity": _clean_source_identity(), "source_state_clean": True,
+            "source_state_identity_version": 2, "config_digest": fixture.config_digest(),
+            "runtime": {"state": "unverified"}, "edge": {"state": "pending"}, **recorded}
+        fixture.observe.return_value = observation(fixture.commit)
+        with self.assertRaises(hosting_cmd.HostRuntimeApplyRefused) as caught:
+            fixture.apply()
+        fixture.compose.assert_not_called()
+        return (fixture, caught.exception,
+                fixture.repository.load()["hosts"][fixture.key]["runtime"])
+
+    def test_refused_replay_names_a_healthy_stack_without_a_declared_commit(self):
+        # Feedback e674a79e: ready health and topology, yet the refusal gave no reason.
+        fixture, refusal, runtime = self._refused_replay(None, lambda _commit: _ready_observation())
+        expected = [
+            {"check": "source_revision", "expected": "ready", "observed": "not_declared"},
+            {"check": "observed_runtime_revision", "expected": fixture.commit, "observed": None}]
+        self.assertEqual(refusal.detail["unproven_checks"], expected)
+        self.assertEqual(runtime["unproven_checks"], expected)
+        self.assertIn("source_revision: expected ready, got not_declared", str(refusal))
+
+    def test_refused_replay_names_the_service_that_is_not_healthy(self):
+        def starting(commit):
+            observation = _ready_observation(commit)
+            observation["rows"][0]["Health"] = "starting"
+            return observation
+        _, refusal, runtime = self._refused_replay(_manifest_with_derived_revision(), starting)
+        expected = [{"check": "health", "expected": "ready", "observed": "web running/starting"}]
+        self.assertEqual(refusal.detail["unproven_checks"], expected)
+        self.assertEqual(runtime["unproven_checks"], expected)
+
+    def test_a_replay_that_was_never_observed_names_the_recorded_fact(self):
+        checks = hosting_cmd._unproven_runtime_checks(None, "a" * 40, {
+            "source_state_clean": True, "observed_runtime_revision": "b" * 40,
+            "runtime": {"state": "ready"}})
+        self.assertEqual(checks, [{"check": "recorded.observed_runtime_revision",
+                                   "expected": "a" * 40, "observed": "b" * 40}])
+
     def test_identical_staged_ready_retry_observes_exact_runtime_without_reapplying(self):
         fixture = _HostingOwnerFixture(self, _manifest_with_derived_revision())
         fixture.patch.object(

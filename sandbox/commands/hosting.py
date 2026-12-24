@@ -4229,6 +4229,44 @@ def _runtime_apply_decision(*, previous: dict, requested_revision: str,
     return "full_recreate"
 
 
+def _unproven_runtime_checks(classified: dict | None, revision: str,
+                             previous: dict) -> list[dict]:
+    """The checks that kept a running stack unproven, with what was expected and seen.
+
+    Service names, states and commits only. Without an observation (``classified``
+    is None) these are the recorded facts that did not allow one.
+    """
+    if classified is None:
+        wanted = [("recorded.source_state_clean", True, previous.get("source_state_clean")),
+                  ("recorded.observed_runtime_revision", revision,
+                   previous.get("observed_runtime_revision")),
+                  ("recorded.runtime_state", "pending, unverified or ready",
+                   (previous.get("runtime") or {}).get("state"))]
+        if wanted[2][2] in {"pending", "unverified", "ready"}:
+            wanted.pop()
+    else:
+        topology, health = classified["topology"], classified["health"]
+        missing = [f"{name} {text}" for field, text in (
+                       ("missing_from_compose", "not in Compose"),
+                       ("missing_from_runtime", "not running"))
+                   for name in topology.get(field) or []]
+        services = [f"{item['service']} {item['state']}/{item['health']}"
+                    for item in classified.get("services") or []
+                    if (item["state"], item["health"]) != ("running", "healthy")]
+        source = (classified.get("source_revision") or {}).get("state")
+        wanted = [("complete", True, classified.get("complete") is True),
+                  ("topology", "ready", "ready" if topology["state"] == "ready"
+                   else "; ".join(missing) or topology["state"]),
+                  ("health", "ready", "ready" if health["state"] == "ready"
+                   else "; ".join(services) or health["state"]),
+                  ("source_revision", "ready", source),
+                  ("observed_runtime_revision", revision,
+                   classified.get("observed_runtime_revision"))]
+    return [{"check": name, "expected": expected,
+             "observed": observed[:300] if isinstance(observed, str) else observed}
+            for name, expected, observed in wanted if observed != expected]
+
+
 class HostRuntimeApplyRefused(RuntimeError):
     """A refused replay that carries the inputs behind the refusal."""
 
@@ -4237,10 +4275,13 @@ class HostRuntimeApplyRefused(RuntimeError):
         self.code = detail.get("code") or "runtime_apply_refused"
         # Already redacted by the caller. Without it the refusal hides its cause.
         cause = detail.get("evidence_error")
+        unproven = "; ".join(f"{item['check']}: expected {item['expected']}, got {item['observed']}"
+                             for item in detail.get("unproven_checks") or [])
         super().__init__(
             f"{detail['code']}: existing runtime identity/topology is not fully "
             "proven; refusing Compose or initializer replay"
             + (f" (the check of the running stack failed: {cause})" if cause else "")
+            + (f" ({unproven})" if unproven else "")
         )
 
 
@@ -4374,7 +4415,8 @@ def _safe_source_revision_receipt(source: dict | None) -> dict:
 
 
 def _persist_runtime_observation(state: dict, key: str, classified: dict,
-                                 *, runtime_state: str, save_state=None) -> None:
+                                 *, runtime_state: str, save_state=None,
+                                 unproven_checks: list | None = None) -> None:
     record = state["hosts"][key]
     record["observed_runtime_revision"] = classified.get("observed_runtime_revision")
     record["runtime"] = {
@@ -4386,6 +4428,7 @@ def _persist_runtime_observation(state: dict, key: str, classified: dict,
             classified.get("source_revision"),
         ),
         "observation": list(classified.get("phases") or [])[:_HOST_OBSERVATION_MAX_PHASES],
+        **({"unproven_checks": unproven_checks} if unproven_checks else {}),
     }
     record["edge"] = {"state": "pending"}
     (save_state or hosting.save_host_state)(state)
@@ -7146,10 +7189,12 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             exact_runtime_proven=exact_runtime_proven,
         )
         if decision == "refuse":
+            unproven_checks = ([] if evidence_error is not None else
+                               _unproven_runtime_checks(classified, sha, previous_entry))
             if classified is not None:
                 _persist_runtime_observation(
                     state, key, classified, runtime_state="unverified",
-                    save_state=durable_save,
+                    save_state=durable_save, unproven_checks=unproven_checks,
                 )
             reason = _runtime_apply_refusal_reason(
                 previous=previous_entry,
@@ -7159,6 +7204,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                 source_state_clean=source_state_clean,
                 exact_runtime_proven=exact_runtime_proven,
             )
+            if unproven_checks:
+                reason["unproven_checks"] = unproven_checks
             if evidence_error is not None:
                 # The observation attempt is often the real story. Keep it, but
                 # redacted: it can carry a remote command line.

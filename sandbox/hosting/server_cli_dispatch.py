@@ -166,6 +166,16 @@ def dispatch_host_if_selected(args) -> bool:
     if waiting and not host_wait.supported(args):
         from sandbox.core import die
         die(host_wait.UNSUPPORTED)
+    if status_lists_everything(args):
+        args.all = True
+        print("no target named and no sandbox.hosting.yml here: listing everything recorded on "
+              + args.remote, file=sys.stderr)
+    names_listed = _is_server_held_list(args)
+    if names_listed:
+        # The job's receipt is not the list. Wait for the job and print its answer.
+        args.wait = waiting = True
+        if getattr(args, "_server_cli_argv", None) and not getattr(args, "json", False):
+            args._server_cli_argv = [*args._server_cli_argv, "--json"]
     if getattr(args, "action", None) == "login-url" and getattr(args, "here", False):
         # The installed owner's side of a joined remote's login-url. It runs
         # before configuration writers and answers with one JSON line.
@@ -224,7 +234,11 @@ def dispatch_host_if_selected(args) -> bool:
     accepted = getattr(args, "_server_cli_receipt", None)
     if waiting and accepted is not None and not getattr(args, "_kick_inner", False):
         # Outside the handler above: a failed wait never means a failed submission.
-        host_wait.finish(accepted, remote=args.remote, as_json=bool(getattr(args, "json", False)))
+        render = None
+        if names_listed:
+            from sandbox.commands.host_tailnet_name import _emit as render
+        host_wait.finish(accepted, remote=args.remote, as_json=bool(getattr(args, "json", False)),
+                         render=render)
     return dispatched
 
 
@@ -408,13 +422,62 @@ def controller_lifetime_write(args) -> bool:
     return sub == "ttl" or (sub == "limits" and bool(getattr(args, "confirm", False)))
 
 
+def _is_server_held_list(args) -> bool:
+    return (getattr(args, "action", None) == "tailnet-name" and bool(getattr(args, "server_held", False))
+            and getattr(args, "image_action", None) == "list")
+
+
+def _manifest_here() -> bool:
+    from sandbox.core._hosting import HostingError, _project_root
+    try:
+        _project_root(".")
+    except HostingError:
+        return False
+    return True
+
+
+def status_lists_everything(args) -> bool:
+    """``host status --remote R`` that names no target, in a folder with no
+    ``sandbox.hosting.yml``: it can only ask about the server, so it is ``--all``."""
+    return (getattr(args, "action", None) == "status" and bool(getattr(args, "remote", None))
+            and not any(getattr(args, field, None) for field in (
+                "all", "name", "target", "environment", "project_dir"))
+            and not _manifest_here())
+
+
+def source_optional(args) -> bool:
+    """Whether a server CLI job for this command can run without the caller's source.
+
+    True for commands the server answers from its own records: the names it
+    holds (``tailnet-name --server-held``), ``destroy``, ``stack down|sweep|
+    reap|limits``, and ``plan|status|refresh-front-door|retire-delivery`` for a
+    recorded stack (``--name``) or a ``--target`` with no manifest here.
+
+    False where the job reads the checkout: ``apply``, ``recover``, ``stack
+    up``, and any command given ``--project-dir``, ``--template``,
+    ``--checkout`` or only an ``--environment``.
+    """
+    if any(getattr(args, field, None) for field in ("project_dir", "template", "checkout")):
+        return False
+    action = getattr(args, "action", None)
+    if action == "stack":
+        return getattr(args, "image_action", None) != "up"
+    if action in {"plan", "status", "refresh-front-door", "retire-delivery"}:
+        return bool(getattr(args, "name", None)) or (
+            bool(getattr(args, "target", None)) and not _manifest_here())
+    return action in {"tailnet-name", "destroy"}
+
+
 CONTROL_SOURCE_DIR = "control-source"
+# Jobs from one source folder run one at a time, so these commands get their own
+# folder: a long `destroy` must not hold back `host follow`.
+HOST_CONTROL_SOURCE_DIR = "host-control-source"
 _CONTROL_SOURCE_README = (
     "Placeholder source for Sandbox server CLI commands that read no checkout\n"
     "(host follow). Created by sb; safe to delete.\n")
 
 
-def control_source_checkout() -> Path:
+def control_source_checkout(name: str = CONTROL_SOURCE_DIR) -> Path:
     """A one-file Git checkout staged in place of the caller's directory.
 
     ``host follow`` owner commands act on the server's own follow store and
@@ -429,7 +492,7 @@ def control_source_checkout() -> Path:
     from sandbox.core import _remote
     from sandbox.core._paths import RUNTIME_DIR
     parent = Path(RUNTIME_DIR) / "server-cli"
-    target = parent / CONTROL_SOURCE_DIR
+    target = parent / name
     if (target / ".git").is_dir() and _head_commit(target):
         return target
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -547,6 +610,10 @@ def _dispatch_host_if_selected(args) -> bool:
         root, _ = template_checkout(Path(template).expanduser().resolve(strict=True))
     else:
         root = Path(project_dir or ".").expanduser().resolve(strict=True)
+    caller_root = root
+    if action != "follow" and source_optional(args) and _head_commit(root) is None:
+        # Not a Git checkout, and nothing in the job reads one.
+        root = control_source_checkout(HOST_CONTROL_SOURCE_DIR)
     # Only for a fixed failure hint (_source_failure_hint); never shown.
     args._server_cli_source_root = str(root)
     argv = list(original)
@@ -565,7 +632,7 @@ def _dispatch_host_if_selected(args) -> bool:
         from sandbox.commands.host_stack import dispatched_down_owner
         from sandbox.core._hosting import HostingRefusal
         try:
-            argv += dispatched_down_owner(args, entry, root)
+            argv += dispatched_down_owner(args, entry, caller_root)
         except HostingRefusal as exc:
             _failure(args, exc.code, unknown=False,
                      error="Not submitted: " + _remote.redact_text(str(exc))[:500])

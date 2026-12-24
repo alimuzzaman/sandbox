@@ -2135,7 +2135,9 @@ Open inbox link once the name is published.
 A joined remote's server holds these names in its own
 `$SANDBOX_HOME/runtime/tailnet-names/`. Reach them with
 `sb host tailnet-name list|add|renew|remove ... --remote R --server-held`, which runs
-as a server job with the server's authority; without `--server-held` the command
+as a server job with the server's authority. `list` waits up to 480 seconds for
+that job and prints the names, or exits 75 with the command that resumes the wait.
+Without `--server-held` the command
 acts on the controller's names as before. After a rollback to a release without
 this feature, a rewrite of the record by that release drops its `stack` tag, and
 `stack down` then leaves the name in place.
@@ -2612,7 +2614,7 @@ and a container running as a non-root user could not read them.
     -- sh scripts/sandbox-hub-env.sh node scripts/dev-attach.mjs --site-url https://wp-pr-12.example.test
 ./sb host exec --remote myvps --target example-site/production --service wordpress \
     -- wp option get siteurl
-./sb host exec --remote myvps --name pr-12 --service hub --json --timeout 60 -- sh -c 'id -u'
+./sb host exec -n --remote myvps --name pr-12 --service hub --json --timeout 60 -- sh -c 'id -u'
 ```
 
 `host exec` runs one argv inside a running service of a target this controller
@@ -2676,12 +2678,15 @@ before it submits anything:
 
 | Input | Limit | Refusal (nothing ran) |
 |---|---|---|
-| stdin | 1 MiB, end of input within 30 seconds | `host_exec_stdin_too_large` (exit 2), `host_exec_stdin_timeout` |
+| stdin | 1 MiB, first byte within 5 seconds, end of input within 30 seconds | `host_exec_stdin_too_large` (exit 2), `host_exec_stdin_timeout` |
 | argv after `--` | 256 arguments and 64 KiB | `host_exec_argv_too_large` (exit 2) |
 | quoted command line | 124 KiB (Linux takes one argument of at most 128 KiB) | `host_exec_argv_too_large` (exit 2) |
 
 A command that needs no input still waits for stdin to end. If the caller holds a
-pipe open, as some agent shells do, add `</dev/null` to the `sb` command.
+pipe open, as some agent shells do, pass `-n` (`--no-stdin`, like `ssh -n`) before
+`--`: stdin is never read and the command gets empty input. Without `-n`, a stdin
+that is open but sends nothing for 5 seconds is refused. The command never runs with
+empty input by guesswork, so a slow producer cannot become an empty run.
 
 Send large input on stdin, not as argv chunks:
 `sb host exec --remote R --name S --service web -- sh -c 'cat > /tmp/in' < FILE`.

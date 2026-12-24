@@ -24,6 +24,9 @@ def _emit(payload: dict, as_json: bool) -> None:
         return
     operation = payload.get("operation", "tailnet-name")
     if operation == "list":
+        if payload.get("code") and "names" not in payload:
+            print(f"{payload['code']}: {payload.get('error') or ''}", file=sys.stderr)
+            return
         rows = payload.get("names") or []
         if not rows:
             print(f"no tailnet names on {payload.get('remote')}")

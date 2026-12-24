@@ -312,7 +312,8 @@ def cmd_host_exec(args) -> None:
                 if scoped is not request:
                     request = scoped
                     ssh_argv, process_options = _command(request, entry, prefix)
-                outcome = host_exec.run(ssh_argv, request, stdin=host_exec.stdin_source(),
+                outcome = host_exec.run(ssh_argv, request, stdin=host_exec.stdin_source(
+                                            without_input=bool(getattr(args, "exec_without_input", False))),
                                         **process_options)
                 if request.owner_selection is not None and outcome.code in {
                         host_exec.WATCHDOG_EXPIRED, host_exec.INTERRUPTED, host_exec.TIMED_OUT}:

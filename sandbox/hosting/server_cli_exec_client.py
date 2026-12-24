@@ -114,10 +114,12 @@ def _reason_hint(args, reason, locator):
 def _limits():
     return {"argv_kib": host_exec.SERVER_ARGV_MAX_BYTES // 1024, "argv_items": host_exec.SERVER_ARGV_MAX_ITEMS,
             "stdin_mib": host_exec.SERVER_STDIN_MAX_BYTES >> 20,
-            "intake": host_exec.SERVER_STDIN_INTAKE_SECONDS}
+            "intake": host_exec.SERVER_STDIN_INTAKE_SECONDS,
+            "first_byte": host_exec.STDIN_FIRST_BYTE_SECONDS}
 
 
-def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1, reason=None, locator=None):
+def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1, reason=None, locator=None,
+          silent_stdin=False):
     from sandbox.application.server_cli_exec import TARGET_REASON_CODES, target_reason
     limits = _limits()
     reason, locator = target_reason(reason, locator) if code in TARGET_REASON_CODES else (None, None)
@@ -158,6 +160,9 @@ def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1, reas
         "host_target_unverified": "The target's last apply ran but its delivery was not verified; "
             "no controller fallback was attempted.",
     }
+    if silent_stdin:
+        messages["host_exec_stdin_timeout"] = (
+            "stdin is open but sent nothing within {first_byte} seconds; nothing was submitted.".format(**limits))
     hints = {
         "host_server_target_evidence_unavailable":
             "an unclassified target needs sb host classify --remote NAME --target PROJECT/ENVIRONMENT "
@@ -175,8 +180,10 @@ def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1, reas
             "sb host exec ... -- sh -c 'cat > /tmp/in' < FILE".format(**limits),
         "host_exec_argv_unsafe": "pass secret values on stdin, never in the command line",
         "host_exec_stdin_too_large": "split the input, or copy it in parts on stdin",
-        "host_exec_stdin_timeout": "if the command needs no input, add </dev/null to the end of the "
-            "sb command; otherwise close the pipe that feeds it",
+        "host_exec_stdin_timeout": "if the command needs no input, add -n before -- (or </dev/null at the "
+            "end of the sb command); otherwise "
+            + ("send the first byte sooner, for example from a file" if silent_stdin
+               else "close the pipe that feeds it"),
         "host_exec_unknown_service": "check --service against sb host status --remote NAME",
         "server_cli_exec_capability_unavailable": "check sb remote service status NAME; the server "
             "runtime may need sb remote service migrate",
@@ -215,12 +222,12 @@ def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1, reas
 
 
 @contextmanager
-def _original_stdin():
-    descriptor = host_exec.stdin_source()
+def _original_stdin(without_input=False):
+    descriptor = host_exec.stdin_source(without_input=without_input)
     if descriptor != subprocess.DEVNULL:
         yield descriptor
         return
-    # TTY/unavailable stdin retains host exec's empty-input behavior. The SDK
+    # -n and TTY/unavailable stdin retain host exec's empty-input behavior. The SDK
     # requires an actual descriptor because it hashes the complete input once.
     with open(os.devnull, "rb") as empty:
         yield empty.fileno()
@@ -345,7 +352,7 @@ def dispatch_exec_if_selected(args) -> bool:
     from sandbox.application.server_cli_exec import (
         submit_server_cli_exec, read_server_cli_exec_result, recover_server_cli_exec_acceptance,
         refusal_code, refusal_reason, ServerCLIExecAcceptanceUnknown, ServerCLIExecObservationUnavailable)
-    from sandbox.jobs.anonymous_input import AnonymousInputUnavailable
+    from sandbox.jobs.anonymous_input import AnonymousInputNotStarted, AnonymousInputUnavailable
     receipt = None
 
     def reobserve(budget_seconds=45):
@@ -354,7 +361,7 @@ def dispatch_exec_if_selected(args) -> bool:
                                          environment=getattr(args, "environment", None),
                                          budget_seconds=budget_seconds, registration=record)
     try:
-        with _original_stdin() as descriptor:
+        with _original_stdin(bool(getattr(args, "exec_without_input", False))) as descriptor:
             receipt = submit_server_cli_exec(args.remote, snapshot=snapshot, service=service,
                 argv=command, stdin_fd=descriptor, request_id=request_id, timeout_seconds=timeout,
                 output_mode="artifact", reobserve=reobserve, installed=installed,
@@ -363,7 +370,8 @@ def dispatch_exec_if_selected(args) -> bool:
         code = refusal_code(refused)
         reason, locator = refusal_reason(refused)
         _fail(args, code, request_id, acceptance="not_accepted",
-              exit_code=2 if code in _REQUEST_REFUSALS else 1, reason=reason, locator=locator)
+              exit_code=2 if code in _REQUEST_REFUSALS else 1, reason=reason, locator=locator,
+              silent_stdin=isinstance(refused, AnonymousInputNotStarted))
     except ServerCLIExecAcceptanceUnknown as unknown:
         # The receipt was lost, which is not a refusal. Ask the server's ledger
         # once, read-only, for this exact request before reporting unknown.

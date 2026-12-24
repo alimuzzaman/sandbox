@@ -1,7 +1,10 @@
 """Read-only ``host stack`` forms run from any directory; mutating forms keep source."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -315,6 +318,136 @@ class FollowControlSourceTests(unittest.TestCase):
                 target = dispatch.control_source_checkout()
             self.assertEqual(target, leftover)
             self.assertIsNotNone(dispatch._head_commit(target))
+
+
+class OutsideACheckoutTests(unittest.TestCase):
+    """Feedback d3899aec: commands the server answers itself ran only in a Git checkout."""
+
+    NEEDS_NO_SOURCE = (
+        ("tailnet-name list", _args("tailnet-name", "list", server_held=True)),
+        ("tailnet-name add", _args("tailnet-name", "add", server_held=True)),
+        ("tailnet-name renew", _args("tailnet-name", "renew", server_held=True)),
+        ("tailnet-name remove", _args("tailnet-name", "remove", server_held=True)),
+        ("destroy", _args("destroy", target="p/e", confirm=True)),
+        ("stack down", _args("stack", "down", name="dev")),
+        ("stack down --confirm", _args("stack", "down", name="dev", confirm=True)),
+        ("stack sweep", _args("stack", "sweep")),
+        ("stack reap --confirm", _args("stack", "reap", confirm=True)),
+        *((f"{action} {flag}", _args(action, **{flag: value}))
+          for action in ("status", "plan", "refresh-front-door", "retire-delivery")
+          for flag, value in (("name", "dev"), ("target", "p/e"))),
+    )
+    NEEDS_SOURCE = (
+        ("apply --confirm", _args("apply", confirm=True)),
+        ("recover", _args("recover")),
+        ("stack up", _args("stack", "up")),
+        ("plan", _args("plan")),
+        ("status --environment", _args("status", environment="dev")),
+        ("stack sweep --checkout", _args("stack", "sweep", checkout=["."])),
+        ("destroy --project-dir", _args("destroy", target="p/e", project_dir=".")),
+    )
+
+    def setUp(self):
+        import tempfile
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.runtime = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(contextlib.chdir(self.folder))
+        for target, value in (("sandbox.core._remote.get_remote", JOINED),
+                              ("sandbox.application.server_cli.server_cli_context_if_selected", None),
+                              ("sandbox.application.server_cli_source_repair.dispatch_if_selected", False)):
+            self.enterContext(patch(target, return_value=value))
+        self.enterContext(patch("sandbox.core._paths.RUNTIME_DIR", self.runtime))
+        self.down_owner = self.enterContext(
+            patch("sandbox.commands.host_stack.dispatched_down_owner", return_value=[]))
+        self.submit = self.enterContext(patch("sandbox.application.server_cli.dispatch_server_cli",
+                                              return_value={"ok": True, "job_id": "a" * 32}))
+
+    def source_of(self, args):
+        """The folder the job was given, as the caller's transport sees it."""
+        self.submit.reset_mock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(dispatch._dispatch_host_if_selected(SimpleNamespace(**vars(args))))
+        return Path(self.submit.call_args.kwargs["project_dir"])
+
+    def _outside(self, args):
+        if args.project_dir == NOT_A_CHECKOUT:
+            args.project_dir = None
+        return args
+
+    def test_commands_that_need_no_source_get_the_placeholder(self):
+        for label, args in self.NEEDS_NO_SOURCE:
+            with self.subTest(label):
+                source = self.source_of(self._outside(args))
+                self.assertIsNotNone(dispatch._head_commit(source), "no Git checkout was submitted")
+                # Not follow's folder: its jobs would wait for a long destroy.
+                self.assertNotEqual(source.name, dispatch.CONTROL_SOURCE_DIR)
+        self.assertEqual(self.down_owner.call_args.args[2], self.folder)
+
+    def test_a_git_checkout_is_still_the_source_of_its_own_commands(self):
+        run_git = lambda *argv: subprocess.run(  # noqa: E731
+            ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", *argv], check=True, capture_output=True)
+        run_git("init", "-q")
+        run_git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x")
+        self.assertEqual(self.source_of(self._outside(_args("status", name="dev"))), self.folder)
+
+    def test_commands_that_read_the_project_never_get_the_placeholder(self):
+        for label, args in self.NEEDS_SOURCE:
+            with self.subTest(label):
+                self.assertFalse(dispatch.source_optional(self._outside(args)))
+        (self.folder / "sandbox.hosting.yml").write_text("version: 1\n")
+        # The manifest here may define the target, so the job needs this folder.
+        self.assertFalse(dispatch.source_optional(self._outside(_args("status", target="p/e"))))
+        self.assertEqual(self.source_of(self._outside(_args("status", target="p/e"))), self.folder)
+
+    def test_a_bare_status_lists_everything_on_the_remote(self):
+        args = self._outside(_args("status"))
+        with contextlib.redirect_stderr(io.StringIO()) as notice:
+            self.assertFalse(dispatch.dispatch_host_if_selected(args))
+        self.assertTrue(args.all)
+        self.assertIn("listing everything recorded on box", notice.getvalue())
+        self.submit.assert_not_called()
+        (self.folder / "sandbox.hosting.yml").write_text("version: 1\n")
+        self.assertFalse(dispatch.status_lists_everything(self._outside(_args("status"))))
+
+    def list_names(self, answer, *, status="succeeded", as_json=False):
+        args = _args("tailnet-name", "list", server_held=True, project_dir=None, json=as_json,
+                     _server_cli_argv=("host", "tailnet-name", "list", "--server-held", "--remote", "box"))
+        owner = Mock()
+        owner.read_output.return_value = {"data": answer, "encoding": "utf-8"}
+
+        def wait(accepted, _observer, **_kwargs):
+            accepted.update(ok=status == "succeeded", status=status)
+        out, err, code = io.StringIO(), io.StringIO(), 0
+        with patch("sandbox.hosting.host_wait._observer", return_value=(None, owner)), \
+                patch("sandbox.application.job_wait.wait_for_receipt", side_effect=wait), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                dispatch.dispatch_host_if_selected(args)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_server_held_list_prints_the_names(self):
+        answer = json.dumps({"ok": True, "operation": "list", "remote": "box",
+                             "names": [{"fqdn": "mail-dev.example.test", "upstream": "127.0.0.1:18158"}]})
+        code, out, _ = self.list_names(answer)
+        self.assertEqual(code, 0)
+        self.assertIn("mail-dev.example.test  -> 127.0.0.1:18158", out)
+        self.assertNotIn("a" * 32, out)
+        self.assertIn("--json", self.submit.call_args.args[1])
+        code, out, _ = self.list_names(answer, as_json=True)
+        self.assertEqual((code, json.loads(out)["names"][0]["fqdn"]), (0, "mail-dev.example.test"))
+
+    def test_a_list_without_an_answer_never_looks_empty(self):
+        refused = json.dumps({"ok": False, "operation": "list", "code": "remote_unknown", "error": "gone"})
+        for label, answer, status, expected in (
+                ("still running", "", "pending", 75), ("unreadable", "", "succeeded", 1),
+                ("refused", refused, "failed", 1)):
+            with self.subTest(label):
+                code, out, err = self.list_names(answer, status=status)
+                self.assertEqual(code, expected)
+                self.assertNotIn("no tailnet names", out + err)
+        self.assertIn("remote_unknown: gone", err)
 
 
 class HandlerTests(unittest.TestCase):

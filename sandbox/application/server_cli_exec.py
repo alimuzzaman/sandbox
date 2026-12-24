@@ -358,7 +358,7 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
     from types import SimpleNamespace
     from sandbox.transports.remote_jobs import RemoteJobTransportError
     from sandbox.hosting.host_exec import (SERVER_POST_COMMAND_SECONDS, SERVER_STDIN_INTAKE_SECONDS,
-        SERVER_WIRE_MAX_BYTES, TIMEOUT_MIN, named_refusal, named_refusal_reason)
+        STDIN_FIRST_BYTE_SECONDS, SERVER_WIRE_MAX_BYTES, TIMEOUT_MIN, named_refusal, named_refusal_reason)
     if (not isinstance(output_mode, str) or output_mode not in {'artifact', 'utf8'} or type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 3600
             or not isinstance(request_id, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', request_id) is None
             or not isinstance(service, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', service) is None
@@ -407,7 +407,8 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
         raise ServerCLIExecRefused('host_exec_unknown_service',
                                    'selected owner service has no unique running first container')
     label = snapshot['project'] + '/' + snapshot['environment']
-    with capture_input(stdin_fd, timeout_seconds=min(SERVER_STDIN_INTAKE_SECONDS, remaining())) as original_input:
+    with capture_input(stdin_fd, timeout_seconds=min(SERVER_STDIN_INTAKE_SECONDS, remaining()),
+                       first_byte_seconds=STDIN_FIRST_BYTE_SECONDS) as original_input:
         for attempt in range(1, TARGET_CHANGE_ATTEMPTS + 1):
             if attempt > 1:
                 # The explicit refusal proved nothing was accepted. Observe the

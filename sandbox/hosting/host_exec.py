@@ -43,6 +43,8 @@ SERVER_ARGV_MAX_ITEMS = 256
 SERVER_ARGV_MAX_BYTES = 64 * 1024
 SERVER_STDIN_MAX_BYTES = 1 << 20
 SERVER_STDIN_INTAKE_SECONDS = 30
+# The controller refuses sooner when an open stdin has sent nothing at all.
+STDIN_FIRST_BYTE_SECONDS = 5
 # Linux refuses one exec argument over 128 KiB (MAX_ARG_STRLEN); the remote
 # shell receives the whole quoted command line as one argument.
 SERVER_WIRE_MAX_BYTES = 128 * 1024 - 4096
@@ -233,8 +235,10 @@ def effect_lock_free(state_key: str, repository=None) -> bool:
         return False
 
 
-def stdin_source(stream=None):
-    """The descriptor to hand to ``ssh``: the caller's stdin unless it is a TTY."""
+def stdin_source(stream=None, *, without_input=False):
+    """The descriptor to hand to ``ssh``: the caller's stdin unless it is a TTY or ``-n``."""
+    if without_input:
+        return subprocess.DEVNULL
     stream = sys.stdin if stream is None else stream
     try:
         descriptor = stream.fileno()

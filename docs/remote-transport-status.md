@@ -318,10 +318,22 @@ controller-local apply record exists for a joined remote).
 On the host itself, `host stack list --here` reads that store and the host's own apply
 records, also without a job.
 Their existing plan/confirmation requirements still apply in the receiver.
+
+Commands the server answers from its own records also run outside a Git checkout:
+`host tailnet-name --server-held`, `host destroy`, `host stack down|sweep|reap`, and
+`host plan|status|refresh-front-door|retire-delivery` with `--name`, or with
+`--target` in a folder that has no `sandbox.hosting.yml`. There the job gets a fixed
+one-file source (`$SANDBOX_HOME/runtime/server-cli/host-control-source`). Inside a
+checkout they upload it as before. `host apply`, `host recover`, `host stack up` and
+any command given `--project-dir`, `--template`, `--checkout` or only `--environment`
+need the project's checkout. `host stack sweep` needs `--owner NAME`: the server does
+not know your git name. `host status --remote R` with no target, in a folder with no
+`sandbox.hosting.yml`, is `host status --all`.
 `host plan --name STACK` resolves the server's recorded rendered manifest.
 `host status --target PROJECT/ENVIRONMENT` reads the selected server's record;
 it does not require a controller-local hosting record.
-They return the original durable acceptance receipt, not the command result.
+They return the original durable acceptance receipt, not the command result; only
+`host tailnet-name list --server-held` waits and prints its answer.
 Pass a stable `--request-id`, retain `job_id`, and inspect it with
 `job-status JOB --remote NAME --json` and bounded
 `job-output JOB --remote NAME --stream stdout --json` pages. Concatenate each

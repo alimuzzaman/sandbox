@@ -1353,6 +1353,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--service", default=None, metavar="ENTRY",
         help="host login-url: declared autologin entry to issue a link for; host exec: deployed Compose service to run in; "
              "host logs: read only this service")
+    host_p.add_argument("-n", "--no-stdin", dest="exec_without_input", action="store_true",
+        help="host exec: never read stdin; the command gets empty input (like ssh -n)")
     host_p.add_argument("--email", default=None,
         help="host login-url: sign in as this address for this link only")
     host_p.add_argument("--save-email", action="store_true",
@@ -1816,6 +1818,8 @@ Per-project (each plugin carries its own sandbox.config.json):
             host_p.error(f"{args.image_action} is only available with `host follow`")
         if getattr(args, "image_action", None) == "status-direct" and not getattr(args, "here", False):
             host_p.error("status-direct is internal; use `host follow status`")
+        if getattr(args, "exec_without_input", False) and args.action != "exec":
+            host_p.error("-n/--no-stdin is only available with `host exec`")
         if getattr(args, "max_wait", None) is not None and args.image_action != "kick":
             host_p.error("--max-wait is only available with `host follow kick`")
         if getattr(args, "image_action", None) in {"create", "revoke"} and args.action != "share":

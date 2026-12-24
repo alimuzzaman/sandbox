@@ -27,6 +27,10 @@ class AnonymousInputTimeout(AnonymousInputUnavailable):
     code = 'host_exec_stdin_timeout'
 
 
+class AnonymousInputNotStarted(AnonymousInputTimeout):
+    """Original stdin was open, but not one byte arrived within the first-byte bound."""
+
+
 def validate_inherited_input(fd, binding):
     """Metadata alone cannot replace the anonymous file held by the kernel."""
     if (type(fd) is not int or fd < 0 or not isinstance(binding, dict)
@@ -98,8 +102,12 @@ class AnonymousJobInput:
         self.close()
 
 
-def capture_input(fd, *, timeout_seconds=30):
-    """Read original stdin once. No named payload, argv, logging or replay."""
+def capture_input(fd, *, timeout_seconds=30, first_byte_seconds=None):
+    """Read original stdin once. No named payload, argv, logging or replay.
+
+    ``first_byte_seconds`` refuses earlier when nothing at all has arrived. It
+    never turns a silent stdin into empty input: only end of input does that.
+    """
     import math
     if (type(fd) is not int or fd < 0 or isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds)
@@ -107,11 +115,15 @@ def capture_input(fd, *, timeout_seconds=30):
         raise AnonymousInputUnavailable('anonymous input intake is invalid')
     stream = tempfile.TemporaryFile(mode='w+b')
     digest, size = hashlib.sha256(), 0
-    deadline = time.monotonic() + timeout_seconds
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+    first_byte = deadline if first_byte_seconds is None else min(deadline, started + first_byte_seconds)
     try:
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = (deadline if size else first_byte) - time.monotonic()
             if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                if not size and first_byte < deadline:
+                    raise AnonymousInputNotStarted('no original stdin arrived in time')
                 raise AnonymousInputTimeout('original stdin did not reach end of input in time')
             chunk = os.read(fd, min(65536, MAX_INPUT_BYTES + 1 - size))
             if not chunk:

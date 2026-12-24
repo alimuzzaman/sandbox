@@ -97,8 +97,8 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
         ("exec",): Leaf(
             "Run one command in a deployed hosted service (argv after --).",
             ("--remote", "--name", "--target", "--service", "--project-dir", "--environment",
-             "--timeout", "--json"),
-            "sb host exec --remote my-remote --name pr-123 --service wordpress -- wp plugin list",
+             "--timeout", "--no-stdin", "--json"),
+            "sb host exec -n --remote my-remote --name pr-123 --service wordpress -- wp plugin list",
             args="-- ARGV...",
         ),
         ("destroy",): Leaf(

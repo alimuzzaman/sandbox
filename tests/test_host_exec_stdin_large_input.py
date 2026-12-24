@@ -14,9 +14,11 @@ import json
 import os
 from pathlib import Path
 import shlex
+import sys
 import tempfile
 from types import SimpleNamespace
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -33,9 +35,11 @@ from sandbox.jobs.models import JobSubmission, SourceIdentity
 from sandbox.jobs.registry import JobRepository
 from sandbox.jobs.scheduler import WorkspaceBusy
 from sandbox.jobs.storage import JobStorage
+from tests.subprocess_support import run_test_process
 from tests.test_server_cli import OWNER
 from tests.test_server_cli_target_observation import snapshot
 
+STDIN_SOURCE = host_exec.stdin_source  # the real one, for tests that patch it
 CAPTURE = 'job.server-cli.capture-artifact.v1'
 
 
@@ -248,6 +252,41 @@ class LargeInputBounds(SyntheticServer):
         with self.assertRaises(anonymous_input.AnonymousInputTimeout):
             anonymous_input.capture_input(read_fd, timeout_seconds=0.2)
 
+    def silent_pipe(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        return read_fd, write_fd
+
+    def submit_from(self, read_fd):
+        return execute.submit_server_cli_exec('box', snapshot=snapshot(), service='wordpress', argv=['cat'],
+            stdin_fd=read_fd, request_id='original-exec', timeout_seconds=60)
+
+    def test_a_silent_open_stdin_is_refused_early_and_never_sent_as_empty(self):
+        read_fd, _ = self.silent_pipe()
+        started = time.monotonic()
+        with mock.patch.object(host_exec, 'STDIN_FIRST_BYTE_SECONDS', 0.2), \
+                self.assertRaises(anonymous_input.AnonymousInputNotStarted) as refused:
+            self.submit_from(read_fd)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(execute.refusal_code(refused.exception), 'host_exec_stdin_timeout')
+        self.assertEqual(self.sent, [])
+
+    def test_input_that_started_keeps_the_whole_intake_time(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        os.write(write_fd, b'slow ')
+
+        def finish():
+            os.write(write_fd, b'producer')
+            os.close(write_fd)
+        late = threading.Timer(0.6, finish)
+        late.start()
+        self.addCleanup(late.join)
+        with mock.patch.object(host_exec, 'STDIN_FIRST_BYTE_SECONDS', 0.2):
+            self.submit_from(read_fd)
+        self.assertEqual(self.sent[0]['stdin'], b'slow producer')
+
 
 def selector_value():
     return {'schema_version': 1, 'origin_remote_name': 'box', 'target': 'fixture/dev',
@@ -308,6 +347,31 @@ class CallerSeesTheNamedCause(unittest.TestCase):
         self.submit.side_effect = anonymous_input.AnonymousInputTimeout('x')
         self.assertIn('</dev/null', self.run_cli()[0]['hint'])
 
+    def test_a_silent_stdin_says_so_and_names_the_flag(self):
+        self.submit.side_effect = anonymous_input.AnonymousInputNotStarted('x')
+        payload = self.run_cli()[0]
+        self.assertEqual(payload['code'], 'host_exec_stdin_timeout')
+        self.assertIn('sent nothing within 5 seconds', payload['error'])
+        self.assertIn('add -n before --', payload['hint'])
+
+    def test_no_stdin_submits_empty_input_and_leaves_stdin_alone(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        os.write(write_fd, b'for someone else')
+        os.close(write_fd)
+        given = []
+
+        def submit(*_args, stdin_fd, **_kwargs):
+            given.append(os.read(stdin_fd, 100))
+            raise anonymous_input.AnonymousInputTimeout('stop here')
+        self.submit.side_effect = submit
+        self.args.exec_without_input = True
+        with os.fdopen(os.dup(read_fd)) as stdin, mock.patch('sys.stdin', stdin), \
+                mock.patch.object(host_exec, 'stdin_source', STDIN_SOURCE):
+            self.run_cli()
+        self.assertEqual(given, [b''])
+        self.assertEqual(os.read(read_fd, 100), b'for someone else')
+
     def test_every_closed_code_has_a_message(self):
         for code in sorted(execute.REFUSAL_CODES):
             with self.subTest(code=code):
@@ -315,6 +379,27 @@ class CallerSeesTheNamedCause(unittest.TestCase):
                 with redirect_stdout(output), self.assertRaises(SystemExit):
                     client._fail(self.args, code, 'original-exec', acceptance='not_accepted')
                 self.assertTrue(json.loads(output.getvalue())['error'])
+
+
+class NoStdinFlag(unittest.TestCase):
+    def sb(self, *argv):
+        root = Path(__file__).resolve().parents[1]
+        return run_test_process([sys.executable, str(root / 'sb'), *argv], cwd=root,
+                                capture_output=True, text=True, timeout=60)
+
+    def test_the_parser_takes_the_flag_for_exec_only(self):
+        for flag in ('-n', '--no-stdin'):
+            with self.subTest(flag):
+                taken = self.sb('host', 'exec', flag, '--service', 'web', '--', 'cat')
+                self.assertNotIn('unrecognized arguments', taken.stderr)
+                self.assertIn('--remote', taken.stderr)  # the next thing it asks for
+        refused = self.sb('host', 'status', '-n', '--remote', 'box')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('only available with `host exec`', refused.stderr)
+
+    def test_help_and_guide_name_the_flag(self):
+        self.assertIn('--no-stdin', self.sb('host', 'exec', '--help').stdout)
+        self.assertIn('host exec -n', self.sb('guide', '--search', 'stdin').stdout)
 
 
 class ReceiverNamesItsRefusal(unittest.TestCase):

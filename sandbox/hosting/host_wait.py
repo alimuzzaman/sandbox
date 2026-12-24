@@ -85,8 +85,12 @@ def _observer(remote: str | None):
     return _job_observer(owner.get, owner, remote=None, interval=1.0), owner
 
 
-def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None) -> None:
-    """Watch an accepted job to its end, print one result, exit non-zero unless it succeeded."""
+def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, render=None) -> None:
+    """Watch an accepted job to its end, print one result, exit non-zero unless it succeeded.
+
+    With ``render`` the result is the command's own answer, printed by
+    ``render(answer, as_json)`` in place of the job's outcome.
+    """
     accepted = {key: value for key, value in receipt.items() if key != "resume_cmd"}
     observer, owner = (observe or _observer)(remote)
     # announce: the job id goes to stderr first, so an interrupted wait keeps it.
@@ -95,6 +99,15 @@ def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None) ->
     finished = accepted.get("status") not in job_wait.RESUMABLE
     result = _command_result(owner, remote, accepted.get("child_job_id") or accepted["job_id"]) \
         if finished else None
+    if render is not None and finished:
+        if result is not None:
+            render({**result, "job_id": accepted["job_id"]}, as_json)
+            if result.get("ok") is True and job_wait.wait_succeeded(accepted):
+                return
+            raise SystemExit(1)
+        if job_wait.wait_succeeded(accepted):
+            accepted.update(ok=False, error_code="host_result_unavailable",
+                            error="the job finished but its answer could not be read; see sb job-output")
     if result is not None:
         accepted["result"] = result
         if not job_wait.wait_succeeded(accepted):

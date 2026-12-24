@@ -106,7 +106,7 @@ sb host stack ttl --remote <R> --name <slug> --ttl 14d --confirm
 ## Exec / Debug
 
 ```sh
-sb host exec --remote <R> --name <slug> -- <cmd>          # add --service <svc> to pick a service
+sb host exec -n --remote <R> --name <slug> --service <svc> -- <cmd>   # -n: no stdin; drop it to pipe input in
 sb wp --remote <R> --project-dir . --timeout 60 -- <wp args>
 sb wp --remote <R> --stack <slug> --timeout 60 -- <wp args>   # WP-CLI in a hosted stack
 sb logs                                    # bounded local WP + DB logs

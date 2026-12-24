@@ -41,7 +41,7 @@ class GuideSearchTests(unittest.TestCase):
         for fragment in ("host stack list --remote <R> --json",
                          "host stack up --remote <R>",
                          "host stack down --remote <R> --name <slug> --confirm",
-                         "host exec --remote <R> --name <slug> -- <cmd>"):
+                         "host exec -n --remote <R> --name <slug> --service <svc> -- <cmd>"):
             self.assertTrue(any(fragment in command for command in commands), (fragment, commands))
         self.assertFalse(any(command.endswith(" down") for command in commands), commands)
 

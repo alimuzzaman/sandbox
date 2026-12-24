@@ -127,7 +127,7 @@ _GUIDE_INTENTS = (
         ("./sb host logs --remote <R> --name <slug>",
          "Read a stack's recent service logs (add --service <svc> for one service).",
          "logs debug hosted"),
-        ("./sb host exec --remote <R> --name <slug> --service mailpit -- "
+        ("./sb host exec -n --remote <R> --name <slug> --service mailpit -- "
          "wget -qO- 'http://127.0.0.1:8025/api/v1/messages?limit=5'",
          "List the newest mail a hosted stack caught in its Mailpit service.",
          "mail email inbox mailpit hosted stack"),
@@ -135,9 +135,9 @@ _GUIDE_INTENTS = (
          "Make a share link for a private stack.", "share link private hosted"),
     )),
     ("exec-debug", "Exec / Debug", (
-        ("./sb host exec --remote <R> --name <slug> -- <cmd>",
-         "Run one command in a hosted stack service (add --service <svc> to pick one).",
-         "run shell command hosted stack"),
+        ("./sb host exec -n --remote <R> --name <slug> --service <svc> -- <cmd>",
+         "Run one command in a hosted stack service. -n: read no stdin; leave it out to pipe input in.",
+         "run shell command hosted stack stdin"),
         ("./sb wp --remote <R> --project-dir . --timeout 60 -- <wp args>",
          "Run WP-CLI on a deployed remote instance.", "wp wordpress cli"),
         ("./sb wp --remote <R> --stack <slug> --timeout 60 -- <wp args>",

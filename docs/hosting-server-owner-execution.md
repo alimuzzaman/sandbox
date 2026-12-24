@@ -60,7 +60,8 @@ Non-joined targets keep their existing controller execution paths.
 
 The default batch contract transfers original non-TTY stdin once through the
 SDK's hash-bound anonymous input facility, bounded to 1 MiB and a 30-second
-intake deadline. TTY input remains empty as in existing host exec. No named
+intake deadline; the controller refuses after 5 seconds when no byte has arrived.
+TTY input and `-n` give the command empty input. No named
 input file or source upload is created. Running-job observations return no
 child output. Terminal stdout and stderr are retained as private, bounded
 artifacts. These intended output bytes are not lexically scrubbed. Plain output

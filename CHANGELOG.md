@@ -62,6 +62,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
+- `sb plugin-check` names the reason when its instance could not start, checks the instance given with `--instance` or `--label`, and removes the containers, networks and volumes of an earlier archive run that was killed.
+- A full disk on a remote server is named (`remote_disk_full`) instead of being reported as a lock problem.
+- `sb remote readiness` has a `jobs` row: it no longer looks ready when the server would refuse a job.
+- `sb remote service diagnostics --processes` lists the biggest processes instead of the oldest ones, and reports an answer that breaks off as an unreachable server. Control calls send a `sandbox/<version>` User-Agent.
+- The capability receipt of a Docker instance says that WordPress multisite is supported, as the guide does.
+- `sb job-capabilities` says which option is wrong and which command to use for a server.
 - `sb host` commands that need no project files work outside a Git checkout on a joined remote: `status` (alone or with `--name`), `plan --name`, `tailnet-name --server-held`, `destroy`, `stack down`, `stack sweep --owner NAME` and `stack reap`. They refused with `source_not_git_checkout`. Nothing is uploaded there, and they run at the same time.
 - On a joined remote, a second `sb host` command from one checkout, while a job still uses the server's copy of it, says "Not submitted" with the id of that job. It reported `server_cli_acceptance_unknown` and "not safe to replay" although nothing had run.
 - `sb host tailnet-name remove` keeps a DNS record that was there before the name was added. It deleted it.

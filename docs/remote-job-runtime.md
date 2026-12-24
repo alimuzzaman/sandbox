@@ -451,7 +451,8 @@ unless it was submitted with `--cancel-on-stall`; pass that flag for unattended 
 `./sb remote readiness [NAME] [--project-dir DIR] [--json]` (MCP
 `remote_readiness`) answers whether the project can run on the remote now,
 one row per aspect: `registration`, `reachability`, `runtime_compatibility`,
-`capacity`, `ownership_repair`, `handoff`. Each row is `ready`, `not_ready`,
+`capacity`, `ownership_repair`, `jobs`, `handoff`. `jobs` makes the check that every job
+submission makes first (does the installed runtime take jobs from this registration?). Each row is `ready`, `not_ready`,
 `unknown` or `not_applicable`, and every `not_ready` or `unknown` row carries
 a `./sb` remedy. The rows run concurrently under a 60 s deadline; a row that
 does not finish is `unknown` (`timeout`). A project with no remote reports

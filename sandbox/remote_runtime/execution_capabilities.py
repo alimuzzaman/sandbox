@@ -54,6 +54,13 @@ def _transient(exc):
     return isinstance(exc, (subprocess.TimeoutExpired, ConnectionError, TimeoutError))
 
 
+def no_answer(exc):
+    """True when a job check failed without an answer from the remote."""
+    if isinstance(exc, ExecutionCapabilityUnavailable):
+        return exc.retryable
+    return _transient(exc)
+
+
 def _probe(request):
     """Run the read-only discovery call, retrying only transient failures."""
     attempts = len(_PROBE_BACKOFF) + 1

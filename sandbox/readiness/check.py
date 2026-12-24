@@ -49,6 +49,8 @@ class Probes:
     # (registration, target) -> whether the project's instance is registered
     # on the remote; None skips the no-instance check.
     instance_present: Callable | None = None
+    # name -> None; raises what a job submission would. None skips the row.
+    job_check: Callable | None = None
 
 
 def default_probes() -> Probes:
@@ -57,6 +59,7 @@ def default_probes() -> Probes:
     from sandbox.core._paths import _sandbox_base
     from sandbox.jobs.models import TargetRequest
     from sandbox.remote_network.store import RangeStore
+    from sandbox.transports.remote_jobs import RemoteJobTransport
 
     service = durable_job_dependencies()["target_service"]
     return Probes(
@@ -74,6 +77,10 @@ def default_probes() -> Probes:
             remote, target, ssh_run=_remote.ssh_run,
             workspace_path=_remote.remote_workspace_path,
             list_instances=_remote.list_remote_instances),
+        job_check=RemoteJobTransport(
+            deploy=_remote.deploy_exact_working_tree, ssh_run=_remote.ssh_run,
+            remote_lookup=_remote.get_remote,
+            remote_sb_path=_remote.remote_sb_path).check_execution,
     )
 
 
@@ -232,7 +239,7 @@ def run(project_dir: str, remote: str | None, *, probes: Probes | None = None,
     if not (isinstance(handoff_record, dict) and handoff_record.get("project") == identity):
         handoff_record = None
     result["rows"] = [rows.registration(None, remote)] + [
-        evaluated[aspect] for aspect in rows.ASPECTS[1:5]] + [
+        evaluated[aspect] for aspect in rows.ASPECTS[1:6]] + [
         rows.handoff(handoff_record, revision, remote, target.project_root)]
     result["installed_runtime_revision"] = revision
     result["storage_floor_gb"] = registration.get("storage_floor_gb", 0)
@@ -253,7 +260,7 @@ def _instance_check(registration: dict, target, probes: Probes) -> Callable | No
 
 def _evaluate(registration: dict, name: str, probes: Probes,
               instance: Callable | None = None) -> dict:
-    """Reachability, compatibility, capacity and repair rows under the deadline."""
+    """Reachability, compatibility, capacity, repair and job rows under the deadline."""
     found: dict = {}
     lock = threading.Lock()
 
@@ -282,6 +289,10 @@ def _evaluate(registration: dict, name: str, probes: Probes,
             probes.ssh_run, registration, name, probes.sb_path(registration),
             instance=instance)},
     }
+    if probes.job_check is None:
+        found["jobs"] = rows.not_applicable("jobs", "not_checked")
+    else:
+        tasks["jobs"] = lambda: {"jobs": rows.jobs(probes.job_check, name)}
 
     def worker(task):
         try:

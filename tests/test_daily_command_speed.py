@@ -151,7 +151,7 @@ class ReadinessHomeTests(unittest.TestCase):
 
         seen = {}
         probes = SimpleNamespace(sb_path=sr.remote_sb_path, ssh_run=ssh, service_status=None,
-                                 capacity_decision=None, propose=None)
+                                 capacity_decision=None, propose=None, job_check=None)
 
         def ownership(_ssh, _registration, _name, sb_path, instance=None):
             seen["sb_path"] = sb_path

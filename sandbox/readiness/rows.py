@@ -1,4 +1,4 @@
-"""The six readiness rows, each built from an existing probe (research R6).
+"""The seven readiness rows, each built from an existing probe (research R6).
 
 A row is ``{"aspect", "state"}`` plus ``reason`` (not_ready/not_applicable),
 ``probe_state`` (unknown) and ``remedy`` (not_ready/unknown). States are
@@ -12,7 +12,7 @@ import subprocess
 from typing import Callable
 
 ASPECTS = ("registration", "reachability", "runtime_compatibility", "capacity",
-           "ownership_repair", "handoff")
+           "ownership_repair", "jobs", "handoff")
 STATES = ("ready", "not_ready", "unknown", "not_applicable")
 PROBE_STATES = ("timeout", "partial", "unavailable", "unrecorded")
 REACHABILITY_TIMEOUT = 10
@@ -185,6 +185,26 @@ def ownership_repair(ssh_run: Callable, remote: dict, name: str, sb_path: str,
                    remedy="./sb remote list")
     return row("ownership_repair", "not_ready", reason="repair_helper_missing",
                remedy=f"./sb remote service migrate {name} --confirm")
+
+
+def jobs(job_check: Callable, name: str) -> dict:
+    """The check every job submission makes first: does the remote take jobs?
+
+    No answer is ``unknown``; an answer that would refuse a job is ``not_ready``."""
+    from sandbox.remote_runtime.execution_capabilities import (
+        CAPABILITY_MISSING, ExecutionCapabilityUnavailable, no_answer)
+    try:
+        job_check(name)
+    except Exception as exc:
+        status = f"./sb remote service status {name}"
+        if no_answer(exc):
+            return row("jobs", "unknown", probe_state="unavailable", remedy=status)
+        reason = (exc.reason if isinstance(exc, ExecutionCapabilityUnavailable)
+                  else "job_check_failed")
+        return row("jobs", "not_ready", reason=reason,
+                   remedy=(f"./sb remote service migrate {name} --confirm"
+                           if reason == CAPABILITY_MISSING else status))
+    return row("jobs", "ready")
 
 
 def handoff(record: dict | None, revision: str | None, name: str, project_dir: str) -> dict:

@@ -960,6 +960,10 @@ class RemoteJobTransport:
                 raise RemoteJobTransportError('installed measured-source capability is unavailable; no job submitted', retryable=False)
         return remote
 
+    def check_execution(self, name: str) -> None:
+        """Raise what a job submission to ``name`` would raise before its deploy."""
+        self._execution_remote(name)
+
     def _lap(self, phase: str) -> None:
         if self.phase is not None:
             self.phase(phase)

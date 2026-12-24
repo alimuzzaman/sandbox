@@ -261,5 +261,37 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(check.invalidate("../escape", Path(self.home)), 0)
 
 
+class JobRowTests(unittest.TestCase):
+    """sb feedback f0123050: ready must not be said while jobs cannot run."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+
+    def _row(self, job_check):
+        return _rows(check.run("/work/project", "vps",
+                               probes=_probes(self.home, job_check=job_check)))["jobs"]
+
+    def test_a_remote_that_takes_jobs_is_ready(self):
+        asked = []
+        self.assertEqual(self._row(asked.append)["state"], "ready")
+        self.assertEqual(asked, ["vps"])
+
+    def test_a_remote_that_refuses_jobs_is_not_ready(self):
+        from sandbox.transports.remote_jobs import RemoteJobTransportError
+
+        def refuse(_name):
+            raise RemoteJobTransportError("remote does not support the required contracts",
+                                          retryable=False)
+        found = self._row(refuse)
+        self.assertEqual(found["state"], "not_ready")
+        parse_with_cli(found["remedy"])
+
+    def test_no_answer_is_unknown_not_a_refusal(self):
+        def silent(_name):
+            raise subprocess.TimeoutExpired("ssh", 15)
+        found = self._row(silent)
+        self.assertEqual((found["state"], found["probe_state"]), ("unknown", "unavailable"))
+
+
 if __name__ == "__main__":
     unittest.main()

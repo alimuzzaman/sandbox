@@ -20,7 +20,7 @@ class RemoteNotReadyError(RemoteJobAdmissionError):
 
     retryable = False
     _ASPECTS = frozenset({"registration", "reachability", "runtime_compatibility",
-                          "capacity", "ownership_repair", "handoff"})
+                          "capacity", "ownership_repair", "jobs", "handoff"})
 
     def __init__(self, row: dict, *, remote: str | None = None,
                  selection: str | None = None) -> None:

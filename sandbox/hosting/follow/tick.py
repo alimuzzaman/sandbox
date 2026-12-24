@@ -25,7 +25,13 @@ ACTIVE = frozenset({"accepted", "queued", "running", "cancelling"})
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "interrupted"})
 IN_FLIGHT = frozenset({"submitting", "running"})
 ACTOR = "follower"
-# Polls (5 min apart) an attempt's job may go unanswered before it is settled.
+# How long the timer's poll waits for another one: a kick polls one follow in seconds,
+# and must not cost the timer its whole round.
+HOST_LOCK_WAIT_SECONDS = 60
+# A poll of one follow is a kick's. Its job holds the lease every short server command
+# shares, so it soon gives up; the caller tries again without holding anything.
+NAMED_LOCK_WAIT_SECONDS = 3
+# Timer polls (5 min apart) an attempt's job may go unanswered before it is settled.
 UNKNOWN_POLL_LIMIT = 12
 
 
@@ -293,21 +299,22 @@ class Tick:
                  stack_lookup: Callable = stack_record, busy: Callable = target_busy,
                  lifetime: Callable = lifetime_state,
                  home: Callable = sandbox_home, budget_seconds: float = 600,
-                 monotonic: Callable = time.monotonic):
+                 monotonic: Callable = time.monotonic, lock_wait: float = 0.0):
         self.store = store or FollowStore()
         self.submit, self.capability, self.job_view = submit, capability, job_view
         self.fetch, self.checkout, self.unused_change = fetch, checkout, unused_change
         self.stack_lookup, self.busy, self.lifetime, self.home = stack_lookup, busy, lifetime, home
-        self.budget_seconds, self.monotonic = budget_seconds, monotonic
+        self.budget_seconds, self.monotonic, self.lock_wait = budget_seconds, monotonic, lock_wait
         self._capability = None
+        self._timer = True
 
     # -------------------------------------------------------------- run
     def run(self, only: str | None = None) -> dict:
-        with self.store.host_lock() as acquired:
+        started, self._timer = self.monotonic(), only is None
+        with self.store.host_lock(wait=self.lock_wait) as acquired:
             if not acquired:
                 return {"ok": True, "action": "follow-tick", "status": "skipped_busy",
                         "reason": "another poll is running", "follows": []}
-            started = self.monotonic()
             names = [only] if only else self.store.names()
             results = []
             for name in names:
@@ -367,8 +374,8 @@ class Tick:
                     and int(attempt.get("unknown_polls") or 0) < UNKNOWN_POLL_LIMIT):
                 # The job registry gave no answer this time: keep the attempt
                 # and ask again on the next poll. A terminal job settles it, and
-                # so does an hour of no answer.
-                attempt["unknown_polls"] = int(attempt.get("unknown_polls") or 0) + 1
+                # so does an hour of no answer. Kicks come faster and do not count.
+                attempt["unknown_polls"] = int(attempt.get("unknown_polls") or 0) + self._timer
                 self.store.write(record)
                 row = {"name": name, "action": "skip", "reason": "attempt_state_unknown",
                        "attempt": attempt["id"]}
@@ -537,4 +544,4 @@ class Tick:
 
 
 def run_here(only: str | None = None) -> dict:
-    return Tick().run(only)
+    return Tick(lock_wait=NAMED_LOCK_WAIT_SECONDS if only else HOST_LOCK_WAIT_SECONDS).run(only)

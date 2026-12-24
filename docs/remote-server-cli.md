@@ -74,7 +74,7 @@ does, and the command runs inside that retained job as it would for a controller
 Bounds, all checked before submission (`sandbox/hosting/server_cli_here.py`):
 
 - Commands: `host stack up|list|down|ttl|sweep|limits`, `host apply --confirm`
-  and `host follow add|status|pause|resume|remove|run-now|key`. Anything else
+  and `host follow add|status|pause|resume|remove|run-now|kick|key`. Anything else
   with `--here` refuses `host_here_unsupported`. The older meanings of `--here`
   (`login-url`, `stack reap`, `follow tick|apply`) are unchanged, and `host busy
   --here` reads this host's state directly (below).
@@ -82,6 +82,8 @@ Bounds, all checked before submission (`sandbox/hosting/server_cli_here.py`):
   below they read the owner's own records and print the same result as the job
   did, redacted the same way and without a `job_id`. If the process uses another
   Sandbox home than the owner's, `stack list` still submits the job.
+- `host follow kick` submits its own short job, like `run-now`, and then waits for
+  the build here if asked to. It prints its own result ([kick](remote-hosting.md#kick)).
 - Caller: `read_current_server_owner()` must succeed, the real and effective
   UID must both be that owner's, and `$HOME` and the Sandbox home must be the
   owner's (`host_here_owner_unavailable`; use `sudo -H -u <owner>`, not `-E`).

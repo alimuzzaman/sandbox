@@ -48,7 +48,8 @@ import time
 _TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "interrupted"})
 STACK_ACTIONS = frozenset({"up", "list", "down", "ttl", "sweep", "limits"})
 # "status-direct" is a controller's own spelling of "status" (host_follow.DIRECT_READ).
-FOLLOW_ACTIONS = frozenset({"add", "status", "status-direct", "pause", "resume", "remove", "run-now", "key"})
+FOLLOW_ACTIONS = frozenset({"add", "status", "status-direct", "pause", "resume", "remove", "run-now", "kick",
+                            "key"})
 # `--here` already means something else for these: they run on the host directly.
 _EXISTING_HERE = {("login-url", None), ("busy", None), ("stack", "reap"), ("follow", "tick"),
                   ("follow", "apply")}
@@ -450,7 +451,7 @@ def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
     if not selected(args):
         raise HereRefusal("host_here_unsupported",
                           "--here supports host stack up|list|down|ttl|sweep|limits, "
-                          "host apply --confirm and host follow add|status|pause|resume|remove|run-now|key")
+                          "host apply --confirm and host follow add|status|pause|resume|remove|run-now|kick|key")
     from sandbox.application.server_cli import server_cli_context_if_selected
     if server_cli_context_if_selected() is not None:
         raise HereRefusal("host_here_argv_invalid", "--here is never forwarded into a server CLI job")
@@ -549,7 +550,9 @@ def _submit_and_wait(args, argv, request_id, *, submit, view, output, sleep, clo
     args._here_job_id = job_id
     print(f"host --here: job {job_id} (request {request_id})", file=sys.stderr)
     timeout = int(argv[argv.index("--timeout") + 1])
-    state = _wait(job_id, clock() + timeout + WAIT_GRACE_SECONDS, view=view, sleep=sleep, clock=clock)
+    limit = getattr(args, "_here_wait_seconds", None)  # The caller's own limit (`host follow kick`).
+    state = _wait(job_id, clock() + (timeout + WAIT_GRACE_SECONDS if limit is None else limit),
+                  view=view, sleep=sleep, clock=clock)
     text = output(job_id)
     result = _last_json(text)
     if result is None:
@@ -571,16 +574,17 @@ def _known_code(exc: Exception) -> str | None:
     return code if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) else None
 
 
-def dispatch(args) -> None:
-    """One JSON line on stdout, always; exits 1 unless the command succeeded."""
+def outcome(args) -> dict:
+    """``run``'s result, or its refusal or failure as one JSON-ready dict."""
     try:
-        payload = run(args)
+        return run(args)
     except HereRefusal as exc:
         payload = {"ok": False, "code": exc.code, "error": exc.message,
                    "acceptance": "unknown" if exc.unknown else ("accepted" if exc.job_id else "not_accepted")}
         if exc.job_id:
             payload["job_id"] = exc.job_id
         payload.update({key: value for key, value in exc.extra.items() if key not in payload})
+        return payload
     except Exception as exc:  # noqa: BLE001 -- the contract is one JSON line, never a traceback
         submitted = bool(getattr(args, "_here_submitted", False))
         job_id = getattr(args, "_here_job_id", None)
@@ -589,6 +593,12 @@ def dispatch(args) -> None:
                    "acceptance": ("accepted" if job_id else "unknown") if submitted else "not_accepted"}
         if job_id:
             payload["job_id"] = job_id
+        return payload
+
+
+def dispatch(args) -> None:
+    """One JSON line on stdout, always; exits 1 unless the command succeeded."""
+    payload = outcome(args)
     print(json.dumps(payload, sort_keys=True))
     if payload.get("ok") is False:
         raise SystemExit(1)

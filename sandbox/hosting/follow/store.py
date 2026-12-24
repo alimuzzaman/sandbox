@@ -26,7 +26,7 @@ from sandbox.hosting.follow.spec import FollowError, NAME_RE
 
 SCHEMA = 1
 AUDIT_EVENTS = frozenset({
-    "add", "replace", "remove", "pause", "resume", "run_now", "key", "status",
+    "add", "replace", "remove", "pause", "resume", "run_now", "kick", "key", "status",
     "attempt_started", "attempt_submitted", "attempt_finished", "auto_pause", "refused",
     "predecessor_retired",
 })
@@ -159,9 +159,9 @@ class FollowStore:
                 raise FollowError("follow_store_busy", f"follow {name} is locked; try again")
             yield
 
-    def host_lock(self):
-        """Non-blocking: one poll at a time on this host."""
-        return self._flock("tick", blocking=False)
+    def host_lock(self, *, wait: float = 0.0):
+        """One poll at a time on this host."""
+        return self._flock("tick", blocking=wait > 0, timeout=wait)
 
     @contextlib.contextmanager
     def units_lock(self) -> Iterator[None]:

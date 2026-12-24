@@ -1,4 +1,4 @@
-"""`sb host follow add|status|pause|resume|remove|run-now|key` (spec 089).
+"""`sb host follow add|status|pause|resume|remove|run-now|kick|key` (spec 089).
 
 For a joined remote every owner command that changes something is dispatched as
 a server CLI durable job (`sandbox/hosting/server_cli_dispatch.py`) and this
@@ -20,9 +20,9 @@ from sandbox.hosting.follow.spec import FollowError
 from sandbox.hosting.follow.store import FollowStore, empty_state, utc_now
 from sandbox.services.redaction import redact_structure
 
-FOLLOW_ACTIONS = ("add", "status", "pause", "resume", "remove", "run-now", "key", "tick", "apply")
+FOLLOW_ACTIONS = ("add", "status", "pause", "resume", "remove", "run-now", "kick", "key", "tick", "apply")
 STATUS_READ_SECONDS = 60
-OWNER_ACTIONS = frozenset({"add", "status", "pause", "resume", "remove", "run-now", "key"})
+OWNER_ACTIONS = frozenset({"add", "status", "pause", "resume", "remove", "run-now", "kick", "key"})
 
 
 def _store() -> FollowStore:
@@ -233,6 +233,23 @@ def _run_now(args) -> dict:
     return payload
 
 
+def _kick(args) -> dict:
+    """One poll of this follow now, by the timer's rules; the caller waits (``host_follow_kick``)."""
+    context = _context(args)
+    store = _store()
+    name = _name(args)
+    state = _read(store, name)["state"]
+    if state.get("paused"):
+        raise FollowError("follow_paused", f"follow {name} is paused ({state.get('pause_reason')}); resume it first")
+    store.audit("kick", name, actor=_actor(context))
+    row = units.poll_now(name, sb_path=context.owner.executable, sandbox_home=context.owner.sandbox_home)
+    try:
+        attempt = _read(store, name)["state"].get("attempt")
+    except FollowError:
+        attempt = None  # The poll's answer stands: it may have started a build.
+    return {"ok": True, "action": "follow-kick", "name": name, "poll": row, "attempt": _public_attempt(attempt)}
+
+
 def _remove(args) -> dict:
     context = _context(args)
     store = _store()
@@ -307,7 +324,7 @@ def _apply(args) -> dict:
 
 
 HANDLERS = {"add": _add, "status": _status, "pause": _pause, "resume": _resume, "remove": _remove,
-            "run-now": _run_now, "key": _key, "tick": _tick, "apply": _apply}
+            "run-now": _run_now, "kick": _kick, "key": _key, "tick": _tick, "apply": _apply}
 
 
 def _render(payload: dict) -> str:
@@ -372,7 +389,7 @@ def _refusal(exc: Exception) -> dict:
 def cmd_host_follow(args) -> None:
     action = getattr(args, "image_action", None)
     if action not in HANDLERS:
-        die("use `sb host follow add|status|pause|resume|remove|run-now|key`")
+        die("use `sb host follow add|status|pause|resume|remove|run-now|kick|key`")
     if getattr(args, "missing_ok", None) and action != "remove":
         die("--missing-ok is only accepted by `host follow remove`")
     try:

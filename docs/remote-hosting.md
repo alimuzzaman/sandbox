@@ -2375,6 +2375,7 @@ sb host follow add --remote team-dev --name dev \
 sb host follow status  --remote R [--name NAME] [--json]
 sb host follow pause   --remote R --name NAME
 sb host follow resume  --remote R --name NAME
+sb host follow kick    --remote R --name NAME [--wait] [--max-wait S]
 sb host follow run-now --remote R --name NAME
 sb host follow key     --remote R --name NAME
 sb host follow remove  --remote R --name NAME [--missing-ok]
@@ -2386,6 +2387,35 @@ identity and ownership marker; any other reply ends in `follow_owner_mismatch` a
 nothing. Only a remote whose release predates this read runs `status` as a job, like the
 other commands. Every other failure is reported as it is and starts no job. On the host
 itself, `sb host follow status --here` is the same read.
+
+<a id="kick"></a>**After a push: `kick`.** `sb host follow kick --remote R --name NAME --wait` looks for
+new commits now, not at the next poll, builds them and waits. It prints one result, so
+there is no need to read `status` again and again. On the host itself use `--here` in
+place of `--remote R`.
+
+| `result` | exit | meaning |
+|---|---|---|
+| `applied` | 0 | the newest commits run |
+| `unchanged` | 0 | nothing new to build; `reason` is `up_to_date` or `unused_change` |
+| `started` | 0 | only without `--wait`: a build runs |
+| `failed` | 1 | `reason`, the last log lines (`log_tail`) and often `next_cmd` |
+| `still_running` | 75 | the wait is over (480 s, or `--max-wait`) and the build goes on, or something else holds the stack (`reason`): run `wait_cmd` |
+| `unknown` | 75 | the kick or the build ran, but its answer could not be read: run `wait_cmd` |
+
+With `--json` the result is `{ok, stack, result, heads, seconds, reason, error, log_tail,
+log_cmd, wait_cmd, next_cmd}`, without the keys that do not apply. `wait_cmd` is the same
+kick, and it is always safe to run again. If a build is already running, the kick joins
+it and then looks once more, because that build may be of older commits. A stack never
+gets two builds at a time. Commits that failed before are not built again: the kick
+shows why they failed, and `run-now` tries them again. A paused follow is refused
+(`follow_paused`). So is a stack whose lease is older than 3 hours (`target_lease_held`,
+exit 1): waiting does not free it, see [host_apply_lease_held](#host_apply_lease_held).
+A server with an older release answers `follow_kick_unsupported`.
+
+The kick itself is a short job on the server. It runs the timer's own poll for this one
+follow, in a unit of its own, and the wait stays on your side. A timer poll that meets a
+kick waits up to 60 s for it instead of losing its turn. A kick that meets another poll
+gives up after 3 s and is tried again from your side, so `pause` and `run-now` get through.
 
 Every other command runs on the remote as a server CLI durable job (like `host stack up`). It
 reads no local checkout, so it stages a fixed one-file source
@@ -2435,11 +2465,11 @@ a rotated GitHub key fails closed until Sandbox is updated). Keys are shared by 
 of the same repository and are kept by `remove`. The prepare step runs as the same
 Linux user and could read them: it is owner-declared code, so review it.
 
-**Each poll** holds a host-wide lock (an overlapping poll exits) and, per follow, in
+**Each poll** holds a host-wide lock (an overlapping timer poll waits up to 60 s, a kick 3 s, then it exits) and, per follow, in
 this order: an attempt still running is left alone; a finished attempt job that did not
 record its outcome is recorded as failed from its lifecycle; an attempt whose job the
 job registry cannot answer for is kept (`attempt_state_unknown`) and asked about again,
-for up to 12 polls (about an hour), before it is recorded as failed; then it fetches
+for up to 12 timer polls (about an hour), before it is recorded as failed; then it fetches
 the tracked branches (`fetch_failed` is recorded and retried on the next poll) and
 decides. An unexpected error in one follow is recorded as that follow's last check
 (`follow_poll_error`) and the poll goes on with the next follow.

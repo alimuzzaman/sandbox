@@ -57,7 +57,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 - `sb host tailnet-name remove` keeps a DNS record that was there before the name was added. It deleted it.
 - The first start of a Compose project has 15 minutes to download and build its images. It failed after 2 minutes. When the time runs out, the message says to run it again.
-- The port check of `sb host apply` waits up to 45 seconds for one Docker command, 2 minutes in all. One slow `docker ps` of 15 seconds ended the apply.
+- A deployed Compose project downloads its images before it takes the port lock. Other projects on the server no longer wait for that download.
+- The port check of `sb host apply` waits up to 45 seconds for one Docker command, 2 minutes in all, or 1 minute when it repeats the check just before the start. One slow `docker ps` of 15 seconds ended the apply.
 - `sb host apply --generate` creates the missing generated secrets, also in a job on the server. The flag was ignored.
 - `--generate` keeps a secret that another run created at the same moment. It could overwrite it.
 - `sb test MODE --remote R --config-file F` starts the Compose instance with that file, so its `memoryMB` applies. The server used the default file.

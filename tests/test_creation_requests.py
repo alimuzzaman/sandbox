@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -88,6 +88,8 @@ class _Process:
         self.calls = []
         self.pending_at_effect = []
         self.fail_start = False
+        self.services = {"web": {"image": "synthetic.invalid/web:fixture"}}
+        self.on_call = lambda _argv: None
 
     def run(self, argv, *, cwd=None, env=None, timeout=None):
         self.calls.append(tuple(argv))
@@ -97,8 +99,10 @@ class _Process:
             for receipt in row.get("creation_receipts", [])
             if receipt["completion"] == "pending"
         )
+        self.on_call(argv)
         if "config" in argv:
-            return ProcessResult(tuple(argv), 0, "web\n", "")
+            return ProcessResult(tuple(argv), 0, json.dumps({"services": self.services})
+                                 if "json" in argv else "web\n", "")
         if self.fail_start and "up" in argv:
             return ProcessResult(tuple(argv), 1, "", "synthetic start failure")
         return ProcessResult(tuple(argv), 0, "started\n", "")
@@ -304,6 +308,49 @@ class CreationRequestOwnerTests(unittest.TestCase):
         self.assertEqual(receipt["completion"], "succeeded")
         self.assertEqual(receipt["relation"], "created")
 
+    def test_images_are_downloaded_before_the_port_lock_that_other_projects_wait_for(self):
+        root = self.project("download")
+        held = set()
+        project_lock = self.registry.project_lock
+
+        @contextmanager
+        def lock(path):
+            with project_lock(path):
+                held.add(Path(path).name)
+                try:
+                    yield
+                finally:
+                    held.discard(Path(path).name)
+        steps = []
+        self.process.on_call = lambda argv: steps.append(
+            (next((verb for verb in ("pull", "up") if verb in argv), "config"), ".instance-ports" in held))
+        self.process.services = {
+            "web": {"image": "app", "depends_on": {"db": {}, "built": {}, "private": {}}},
+            "db": {"image": "db"}, "built": {"image": "own", "build": {"context": "."}},
+            "private": {"image": "private", "pull_policy": "never"}, "unrelated": {"image": "big"}}
+        with patch.object(self.registry, "project_lock", side_effect=lock):
+            context = self.context(root, "creation/download")
+            self.assertTrue(self.invoke(root, context).ok)
+            incarnation = self.proof(root, context)["creation_receipt"]["instance_incarnation_id"]
+            self.assertEqual(steps, [("config", False), ("pull", False), ("config", True), ("up", True)])
+            self.assertTrue(self.invoke(root, context, "apply", incarnation).ok)
+        self.assertEqual(steps[4:], [("config", False), ("pull", False), ("up", True)])
+        pull = next(call for call in self.process.calls if "pull" in call)
+        self.assertEqual(pull[-4:], ("--policy", "missing", "db", "web"))
+
+    def test_a_request_stopped_while_it_downloads_can_be_sent_again(self):
+        root = self.project("stopped")
+        context = self.context(root, "creation/stopped")
+
+        def stop(argv):
+            if "pull" in argv:
+                raise _InterruptedCommit
+        self.process.on_call = stop
+        with self.assertRaises(_InterruptedCommit):
+            self.invoke(root, context)
+        self.process.on_call = lambda _argv: None
+        self.assertTrue(self.invoke(root, context).ok)
+
     def test_failed_start_replay_preserves_failure_and_never_repeats_effects(self):
         root = self.project("failed")
         context = self.context(root, "creation/failed")
@@ -394,7 +441,8 @@ class CreationRequestOwnerTests(unittest.TestCase):
         self.assertIsNotNone(creation.read_creation_request(
             creation.scope_key(context), creation.request_key(context)))
         # Port selection belongs to the interrupted initial attempt, not replay.
-        self.assertEqual(self.counts(), (0, 0, 1))
+        self.assertEqual(self.counts(), (2, 0, 1))
+        self.assertFalse(any("up" in call for call in self.process.calls))
         before = self.counts()
         result = self.invoke(root, context)
         self.assertFalse(result.ok)
@@ -408,7 +456,8 @@ class CreationRequestOwnerTests(unittest.TestCase):
         incarnation = self.proof(root, context)["creation_receipt"]["instance_incarnation_id"]
         before = self.counts()
         self.assertTrue(self.invoke(root, context, "apply", incarnation).ok)
-        self.assertEqual(self.counts(), (before[0] + 1, before[1], before[2]))
+        self.assertEqual(self.counts(), (before[0] + 3, before[1], before[2]))
+        self.assertEqual(sum("up" in call for call in self.process.calls[before[0]:]), 1)
         before = self.counts()
         with self.assertRaisesRegex(ValueError, "creation_request_unknown"):
             self.invoke(root, context, "apply", incarnation)

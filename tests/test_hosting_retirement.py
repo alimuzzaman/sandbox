@@ -96,6 +96,17 @@ class RetirementOutcomes(unittest.TestCase):
         self.assertEqual(self.errors.getvalue(), '')
         self.assert_partial()
 
+    def test_a_refusal_names_the_field_that_differs(self):
+        refusal = command.DeliveryError('binding_mismatch', ('runtime_identity',))
+        with patch.object(command, 'retire_delivery', side_effect=refusal):
+            with self.assertRaises(SystemExit):
+                self.invoke()
+            self.assertEqual(json.loads(self.output.getvalue())['detail'],
+                             {'differs': ['runtime_identity']})
+            with self.assertRaises(SystemExit):
+                self.invoke(json_mode=False)
+        self.assertIn('binding_mismatch (differs: runtime_identity);', self.errors.getvalue())
+
     def test_second_lock_timeout_text_is_bounded_and_truthful(self):
         self.exhaust_lock()
         with self.assertRaises(SystemExit) as stopped:

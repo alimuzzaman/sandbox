@@ -3895,7 +3895,8 @@ either, so update every controller that applies a private target.
 Each deployment records a digest of how its remote was registered: SSH target, control
 transport and URL, port and Sandbox home. Changing any of them, such as moving the control
 connection to Tailscale, makes the next `host apply` refuse with `binding_mismatch`, even
-though the machine is the same.
+though the machine is the same. The message then ends with
+`(differs: registered_host_digest)`.
 
 ```bash
 ./sb remote rebind-host myvps --json            # report only

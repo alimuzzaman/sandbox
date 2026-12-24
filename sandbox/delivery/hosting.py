@@ -6,7 +6,7 @@ from sandbox.core._paths import RUNTIME_DIR
 from .context import control_metadata, target_for_project, require_delivery_capabilities
 from .models import (DeliveryError, canonical_digest, new_operation, now,
                      request_scope, scope_digest, terminal_digest,
-                     operation_summary, TERMINAL, append_event)
+                     operation_summary, TERMINAL, append_event, require_same)
 from .repository import DeliveryRepository
 from .server_binding import current_binding
 from .service import evaluate_operation, normalize_recovery_projection
@@ -73,7 +73,7 @@ def recorded_request_scope(previous):
             'label': None,
         })
     except DeliveryError:
-        raise DeliveryError('binding_mismatch') from None
+        raise DeliveryError('binding_mismatch', ('recorded project, remote or environment',)) from None
 
 
 def recorded_operation_lookup(repository, current_target, recorded_operation, request_id):
@@ -86,21 +86,23 @@ def recorded_operation_lookup(repository, current_target, recorded_operation, re
     if not isinstance(recorded_operation, dict) or recorded_operation.get('request_id') != request_id:
         return None
     recorded_target = recorded_operation.get('target') or {}
-    if (recorded_target.get('remote') != current_target['remote_name']
-            or recorded_target.get('environment') != current_target['environment']):
-        raise DeliveryError('binding_mismatch')
+    require_same([
+        ('remote', recorded_target.get('remote') == current_target['remote_name']),
+        ('environment', recorded_target.get('environment') == current_target['environment'])])
     operation = repository.lookup_request(
         recorded_request_scope(recorded_operation), request_id)['operation']
     if operation is None:
         return None
     old = operation['target']
-    if (operation.get('kind') != 'hosted_apply'
-            or old['project_identity'] != recorded_operation.get('project_identity')
-            or old['project_root_digest'] != recorded_operation.get('project_root_digest')
-            or old['remote_name'] != current_target['remote_name']
-            or old['environment'] != current_target['environment']
-            or old.get('runtime_identity') != current_target.get('runtime_identity')):
-        raise DeliveryError('binding_mismatch')
+    require_same([
+        ('kind', operation.get('kind') == 'hosted_apply'),
+        ('project_identity', old['project_identity'] == recorded_operation.get('project_identity')),
+        ('project_root_digest',
+         old['project_root_digest'] == recorded_operation.get('project_root_digest')),
+        ('remote', old['remote_name'] == current_target['remote_name']),
+        ('environment', old['environment'] == current_target['environment']),
+        ('runtime_identity',
+         old.get('runtime_identity') == current_target.get('runtime_identity'))])
     return operation
 
 
@@ -128,7 +130,7 @@ def _retirable_operation(validated, remote_name, original_request_id, *, job_loo
         # One checkout can serve several hosted projects in one environment, and they
         # share a request scope. Retiring clears this target's fences, so the attempt
         # must be this target's own (spec 084).
-        raise DeliveryError('binding_mismatch')
+        raise DeliveryError('binding_mismatch', ('runtime_identity',))
     if operation['execution_state'] in TERMINAL or operation['terminal_snapshot_digest'] is not None:
         # Already closed. Retiring it again would rewrite a settled outcome.
         raise DeliveryError('delivery_terminal_conflict')
@@ -224,7 +226,7 @@ class HostingAttempt:
             self.operation['admission'] = normalize_recovery_projection(
                 admission, self.operation['target'], self.operation)
             if self.operation['admission']['state'] != 'known' or self.operation['admission']['result'] != 'passed':
-                raise DeliveryError('binding_mismatch')
+                raise DeliveryError('binding_mismatch', ('admission',))
         self.operation.update(execution_state='running', started_at=now(), phase='admitted')
         self.operation = _observed_event(self.operation, {
             'at': self.operation['started_at'], 'phase': 'admitted',
@@ -311,10 +313,10 @@ class HostingAttempt:
         predecessor_scope = recorded_request_scope(previous)
 
         current_target = self.operation['target']
-        if (not previous.get('project_root_digest')
-                or previous_target.get('remote') != current_target['remote_name']
-                or previous_target.get('environment') != current_target['environment']):
-            raise DeliveryError('binding_mismatch')
+        require_same([
+            ('project_root_digest', bool(previous.get('project_root_digest'))),
+            ('remote', previous_target.get('remote') == current_target['remote_name']),
+            ('environment', previous_target.get('environment') == current_target['environment'])])
 
         # Worktree paths are part of the project identity. Resolve the request
         # using the predecessor's retained scope, then bind it back to both the
@@ -330,43 +332,45 @@ class HostingAttempt:
         source_artifact = previous_source.get('artifact')
         source_commit = previous_source.get('commit')
         config_digest = previous_evidence.get('config_digest')
-        if (old['kind'] != 'hosted_apply'
-                or old_scope != predecessor_scope
-                or old.get('request_id') != request
-                or old_target['project_identity'] != previous.get('project_identity')
-                or old_target['project_root_digest'] != previous.get('project_root_digest')
-                or old_target['remote_name'] != previous_target.get('remote')
-                or old_target['environment'] != previous_target.get('environment')
-                or old_target['remote_name'] != current_target['remote_name']
-                or old_target['environment'] != current_target['environment']
-                or not old_target.get('machine_identity')
-                or old_target['machine_identity'] != previous_evidence.get('machine_identity')
-                or old_target['machine_identity'] != current_target.get('machine_identity')
-                or not old_target.get('registered_host_digest')
-                or old_target['registered_host_digest'] != previous_evidence.get('host_identity')
-                or old_target['registered_host_digest'] != current_target.get('registered_host_digest')
-                or old_target['runtime_identity'] != previous_evidence.get('runtime_identity')
-                or old_target['runtime_identity'] != current_target.get('runtime_identity')
-                or not previous.get('job_id')
-                or old.get('job_id') != previous.get('job_id')
-                or admission.get('job_id') != previous.get('job_id')
-                or type(previous.get('starting_generation')) is not int
-                or admission.get('generation') != previous.get('starting_generation')
-                or previous_source.get('clean') is not True
-                or old_application.get('dirty_policy') != 'clean_required'
-                or old_application.get('dirty_digest') is not None
-                or old_application.get('source_identity') != previous_source.get('identity')
-                or not source_commit
-                or old_application.get('commit') != source_commit
-                or admission.get('application_revision') != source_commit
-                or source_artifact is None
-                or old_application.get('source_artifact') != source_artifact
-                or not config_digest
-                or old_application.get('config_digest') != config_digest
-                or old['requested_outcome'].get('configuration_digest') != config_digest
-                or admission.get('contract_digest') != config_digest
-                or old['terminal_snapshot_digest'] != terminal_digest(old)):
-            raise DeliveryError('binding_mismatch')
+
+        def same(name, *others):
+            return bool(old_target.get(name)) and all(old_target[name] == other for other in others)
+
+        require_same([
+            ('kind', old['kind'] == 'hosted_apply'),
+            ('request_scope', old_scope == predecessor_scope),
+            ('request_id', old.get('request_id') == request),
+            ('project_identity', old_target['project_identity'] == previous.get('project_identity')),
+            ('project_root_digest',
+             old_target['project_root_digest'] == previous.get('project_root_digest')),
+            ('remote', old_target['remote_name'] == previous_target.get('remote')
+             == current_target['remote_name']),
+            ('environment', old_target['environment'] == previous_target.get('environment')
+             == current_target['environment']),
+            ('machine_identity', same('machine_identity', previous_evidence.get('machine_identity'),
+                                      current_target.get('machine_identity'))),
+            ('registered_host_digest',
+             same('registered_host_digest', previous_evidence.get('host_identity'),
+                  current_target.get('registered_host_digest'))),
+            ('runtime_identity', old_target['runtime_identity']
+             == previous_evidence.get('runtime_identity') == current_target.get('runtime_identity')),
+            ('job_id', bool(previous.get('job_id')) and old.get('job_id')
+             == previous.get('job_id') == admission.get('job_id')),
+            ('starting_generation', type(previous.get('starting_generation')) is int
+             and admission.get('generation') == previous.get('starting_generation')),
+            ('source.clean', previous_source.get('clean') is True
+             and old_application.get('dirty_policy') == 'clean_required'
+             and old_application.get('dirty_digest') is None),
+            ('source.identity',
+             old_application.get('source_identity') == previous_source.get('identity')),
+            ('source.commit', bool(source_commit) and old_application.get('commit')
+             == source_commit == admission.get('application_revision')),
+            ('source.artifact', source_artifact is not None
+             and old_application.get('source_artifact') == source_artifact),
+            ('config_digest', bool(config_digest) and old_application.get('config_digest')
+             == config_digest == old['requested_outcome'].get('configuration_digest')
+             and admission.get('contract_digest') == config_digest),
+            ('terminal_snapshot_digest', old['terminal_snapshot_digest'] == terminal_digest(old))])
 
     def require_generation_snapshot(self, generation, results):
         """Require the exact predecessor owner's retained terminal diagnostic."""
@@ -380,10 +384,12 @@ class HostingAttempt:
         if old is None or old['execution_state'] not in TERMINAL or not old['terminal_snapshot_digest']:
             raise DeliveryError('required_evidence_missing')
         authority = old.get('authority') or {}
-        if (authority.get('generation') != generation.get('generation')
-                or authority.get('proof_digest') != (results[matches[0]].get('result') or {}).get('transaction_digest')
-                or old['requested_outcome']['configuration_digest'] != generation.get('configuration_digest')):
-            raise DeliveryError('binding_mismatch')
+        require_same([
+            ('generation', authority.get('generation') == generation.get('generation')),
+            ('proof_digest', authority.get('proof_digest')
+             == (results[matches[0]].get('result') or {}).get('transaction_digest')),
+            ('configuration_digest', old['requested_outcome']['configuration_digest']
+             == generation.get('configuration_digest'))])
 
     @classmethod
     def retained(cls, operation):

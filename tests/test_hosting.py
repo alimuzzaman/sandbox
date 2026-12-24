@@ -5614,8 +5614,14 @@ class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
         self.assertEqual(waits, [hosting_cmd._COMPOSE_PUBLISH_MAX_WAIT_SECONDS])
         apply_host.assert_not_called()
 
-    def _required_evidence_advice(self, validated):
-        exc = hosting_cmd.DeliveryError("required_evidence_missing")
+    def test_a_refused_apply_prints_the_fields_that_differ(self):
+        message = self._required_evidence_advice(
+            {"project_root": "/tmp/proj", "project": "proj", "environment": "production"},
+            hosting_cmd.DeliveryError("binding_mismatch", ["config_digest", "source.commit"]))
+        self.assertIn("binding_mismatch (differs: config_digest, source.commit);", message)
+
+    def _required_evidence_advice(self, validated, exc=None):
+        exc = exc or hosting_cmd.DeliveryError("required_evidence_missing")
         args = types.SimpleNamespace(remote="remote1", json=False, action="apply", project_dir="/tmp/proj", environment="production", confirm=True)
         
         with patch.object(hosting_cmd.remote, "get_remote", return_value={"host": "1.2.3.4"}), \

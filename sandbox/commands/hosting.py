@@ -4740,6 +4740,12 @@ def retire_delivery(validated: dict, remote_name: str, original: str, *, lock_wa
     return summary
 
 
+def _differs_text(exc: BaseException) -> str:
+    """`` (differs: a, b)`` for a delivery refusal that names its fields, else empty."""
+    names = getattr(exc, "differs", None)
+    return f" (differs: {', '.join(names)})" if names else ""
+
+
 def _cmd_host_retire_delivery(validated: dict, remote_name: str, args) -> None:
     """Close an abandoned delivery attempt so the target can be applied again.
 
@@ -4765,10 +4771,12 @@ def _cmd_host_retire_delivery(validated: dict, remote_name: str, args) -> None:
     except DeliveryError as exc:
         payload = {"ok": False, "code": exc.code, "operation": "retire-delivery",
                    "original_request_id": original.strip()}
+        if exc.detail:
+            payload["detail"] = exc.detail
         if getattr(args, "json", False):
             print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
             raise SystemExit(1)
-        die(exc.code + "; inspect the retained delivery record before retrying")
+        die(exc.code + _differs_text(exc) + "; inspect the retained delivery record before retrying")
     except RetireCleanupPending as exc:
         guidance = ("delivery retirement was recorded, but host state cleanup is pending; "
                     "inspect the retained delivery record and host state before any further action")
@@ -10810,7 +10818,8 @@ def _cmd_host(cfg, args) -> None:
         # remote command line.
         # Keep the tail: build and migrate errors end with their cause.
         message = remote.redact_text(str(exc))
-        payload['message'] = message if len(message) <= 2000 else '... ' + message[-1996:]
+        payload['message'] = (message if len(message) <= 2000 else '... ' + message[-1996:]) \
+            + _differs_text(exc)
         if isinstance(exc, HostRemoteCommandFailed):
             payload['failed_phase'] = exc.phase
             payload['exit_code'] = exc.exit_code

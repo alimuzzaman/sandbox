@@ -557,8 +557,11 @@ carries the cause alongside the verdict:
 
 `message` is present on every failure and is redacted, because a subprocess
 error can quote a remote command line. `detail` appears only when the failure
-carries structured inputs; today that is the runtime replay refusal, whose
-codes are:
+carries structured inputs. A `binding_mismatch` from the check of the previous
+attempt names the fields that disagree, never their values, in
+`detail.differs` and at the end of the message, for example
+`binding_mismatch (differs: config_digest)`. The runtime replay refusal has these
+codes:
 
 - `unproven_staged_revision` — a predecessor staged this exact revision and
   exited without proving it ran. Retrying the same revision cannot clear it,

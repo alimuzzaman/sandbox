@@ -434,6 +434,42 @@ class PreviousHostingSnapshotTests(unittest.TestCase):
         self.repository.lookup_request.assert_called_once_with(
             self.old_scope, 'previous-request')
 
+    def differs(self):
+        from sandbox.delivery.models import DeliveryError
+        with self.assertRaises(DeliveryError) as error:
+            self.attempt.require_previous_snapshot(self.previous)
+        self.assertEqual(str(error.exception), 'binding_mismatch')
+        self.assertEqual(error.exception.detail, {'differs': list(error.exception.differs)})
+        return list(error.exception.differs)
+
+    def test_a_mismatch_names_every_field_and_no_value(self):
+        self.previous['evidence']['config_digest'] = 'sha256:' + '9' * 64
+        self.previous['source']['commit'] = 'b' * 40
+        self.assertEqual(self.differs(), ['source.commit', 'config_digest'])
+
+    def test_a_changed_registration_names_the_host_digest(self):
+        self.attempt.operation['target']['registered_host_digest'] = 'sha256:' + '9' * 64
+        self.assertEqual(self.differs(), ['registered_host_digest'])
+
+    def test_each_missing_or_changed_binding_is_named(self):
+        from copy import deepcopy
+        good = deepcopy(self.previous)
+        for path, value, name in (
+                (('target', 'environment'), 'other', 'environment'),
+                (('evidence', 'machine_identity'), None, 'machine_identity'),
+                (('evidence', 'runtime_identity'), None, 'runtime_identity'),
+                (('job_id',), None, 'job_id'),
+                (('starting_generation',), None, 'starting_generation'),
+                (('source', 'clean'), False, 'source.clean'),
+                (('source', 'artifact'), None, 'source.artifact')):
+            with self.subTest(name=name):
+                self.previous = deepcopy(good)
+                owner = self.previous
+                for key in path[:-1]:
+                    owner = owner[key]
+                owner[path[-1]] = value
+                self.assertEqual(self.differs(), [name])
+
     def test_changed_terminal_digest_fails_closed(self):
         from sandbox.delivery.models import DeliveryError
 

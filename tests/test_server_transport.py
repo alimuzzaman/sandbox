@@ -547,6 +547,21 @@ class TestStreamableHttpSafetyGates(unittest.TestCase):
             self.assertNotIn("shell", call.kwargs)
 
     @patch("server.subprocess.run")
+    def test_the_process_view_keeps_the_biggest_processes(self, run):
+        """sb feedback a5f4c657: ps lists by PID, and only 100 rows are kept."""
+        listing = [f"{pid} 1 0.0 0.0 {pid} small" for pid in range(1, 301)]
+        listing.append("999 1 0.1 40.0 9000000 biggest")
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, "\n".join(listing) + "\n", ""),
+            subprocess.CompletedProcess([], 1, "", "unavailable"),
+        ]
+        view = server._diagnostic_process_snapshot()["process_view"]
+        pids = {row["pid"] for row in view["processes"]}
+        self.assertEqual(len(pids), 100)
+        self.assertIn(999, pids)
+        self.assertNotIn(1, pids)
+
+    @patch("server.subprocess.run")
     def test_optional_docker_view_survives_unavailable_ps(self, run):
         run.side_effect = [
             subprocess.CompletedProcess([], 1, "", "unavailable"),

@@ -765,6 +765,25 @@ class TestRemoteDiagnostics(unittest.TestCase):
                 "bearer_token": "secret-token",
             })
 
+    def test_ssh_process_probe_keeps_the_biggest_processes(self):
+        """sb feedback a5f4c657: ps lists by PID, and only the first rows are kept."""
+        with tempfile.TemporaryDirectory() as directory:
+            fakes = {"ps": "i=1; while [ $i -le 300 ]; do echo \"  $i 1 0.0 0.0 $i small\"; i=$((i+1)); done\n"
+                           "echo '  999 1 0.1 40.0 9000000 biggest'\n",
+                     "docker": "exit 1\n"}
+            for name, body in fakes.items():
+                path = Path(directory) / name
+                path.write_text("#!/bin/sh\n" + body)
+                path.chmod(0o755)
+            probe = subprocess.run(["sh", "-c", sr._SSH_PROCESS_COMMAND], text=True,
+                                   capture_output=True, timeout=30,
+                                   env={"PATH": f"{directory}:/usr/bin:/bin"})
+        view, _containers = sr._parse_ssh_process_view(probe.stdout)
+        pids = {row["pid"] for row in view["processes"]}
+        self.assertEqual(len(pids), 100)
+        self.assertIn(999, pids)
+        self.assertNotIn(1, pids)
+
     def test_diagnostics_require_https_control_and_token(self):
         with self.assertRaisesRegex(RuntimeError, "HTTPS"):
             sr.remote_diagnostics({"control_url": "http://control.example.test", "bearer_token": "x"})

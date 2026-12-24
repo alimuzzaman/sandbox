@@ -64,6 +64,12 @@ def _job_slots() -> dict | None:
         return None
 
 
+def _process_rss(line: str) -> int:
+    """The RSS column of one ``ps`` line; an unreadable line sorts last."""
+    fields = line.split(None, 5)
+    return int(fields[4]) if len(fields) == 6 and fields[4].isdigit() else -1
+
+
 def _diagnostic_process_snapshot() -> dict:
     """Collect bounded process evidence with fixed argv and no shell or SSH."""
     from sandbox.core import _remote as remote_core
@@ -79,7 +85,9 @@ def _diagnostic_process_snapshot() -> dict:
     except (OSError, subprocess.SubprocessError):
         ps_result = None
     if ps_result is not None and ps_result.returncode == 0:
-        sections.extend(ps_result.stdout.splitlines()[:_DIAGNOSTICS_MAX_PROBE_ROWS])
+        # ps lists by PID; keep the biggest processes, not the oldest ones.
+        sections.extend(sorted(ps_result.stdout.splitlines(), key=_process_rss,
+                               reverse=True)[:_DIAGNOSTICS_MAX_PROBE_ROWS])
     sections.extend(("__SANDBOX_PS_END__", "__SANDBOX_DOCKER_BEGIN__"))
 
     try:

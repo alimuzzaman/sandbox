@@ -4184,7 +4184,7 @@ _SSH_PROCESS_COMMAND = "\n".join((
     "set -u",
     "printf '%s\\n' __SANDBOX_PS_BEGIN__",
     "if command -v ps >/dev/null 2>&1; then",
-    "  LC_ALL=C ps -eo pid=,ppid=,pcpu=,pmem=,rss=,comm= 2>/dev/null | head -n 101",
+    "  LC_ALL=C ps -eo pid=,ppid=,pcpu=,pmem=,rss=,comm= 2>/dev/null | LC_ALL=C sort -k5,5nr | head -n 101",
     "fi",
     "printf '%s\\n' __SANDBOX_PS_END__",
     "printf '%s\\n' __SANDBOX_DOCKER_BEGIN__",

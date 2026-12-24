@@ -1,4 +1,5 @@
 import tempfile
+import json
 import unittest
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -29,7 +30,7 @@ class TestImageStagingService(unittest.TestCase):
 
             def deliver(self, _credential):
                 raise RemoteImageStageError(
-                    "helper_failed",
+                    "helper_failed", step="helper_exit",
                     process={"unit_inactive": True, "cgroup_empty_or_removed": True},
                     cleanup={"complete": True},
                 )
@@ -44,9 +45,12 @@ class TestImageStagingService(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             policy = staging_policy(); request = stage_request(policy=policy)
-            result = ImageStagingService(repository=StageRepository(Path(directory)),
-                broker=Broker(), worker=Worker()).stage(request, policy)
+            service = ImageStagingService(repository=StageRepository(Path(directory)),
+                broker=Broker(), worker=Worker())
+            result = service.stage(request, policy)
         self.assertEqual((result.result_class, result.code), ("failed", "helper_failed"))
+        self.assertEqual(service.failed_step, "helper_exit")
+        self.assertNotIn("helper_exit", json.dumps(result.as_mapping()))
 
     def test_complete_helper_cleanup_is_not_downgraded_by_unloaded_cancel_probe(self):
         from sandbox.hosting.images.staging_repository import StageRepository

@@ -359,7 +359,7 @@ class TestV2BatchStaging(unittest.TestCase):
         class Prepared(FakePrepared):
             def deliver(self, _credential):
                 raise RemoteImageStageError(
-                    "helper_failed",
+                    "helper_failed", step="helper_exit",
                     process={"unit_inactive": True, "cgroup_empty_or_removed": True},
                     cleanup={"complete": True},
                 )
@@ -376,9 +376,12 @@ class TestV2BatchStaging(unittest.TestCase):
 
         plan = plan_set(); policy = policy_set(plan); request = request_set(plan, policy)
         with tempfile.TemporaryDirectory() as directory:
-            result = ImagePlanSetStagingService(repository=StageRepository(Path(directory)),
-                broker=Broker(), worker=Worker()).stage(request, policy)
+            service = ImagePlanSetStagingService(repository=StageRepository(Path(directory)),
+                broker=Broker(), worker=Worker())
+            result = service.stage(request, policy)
         self.assertEqual((result.result_class, result.code), ("failed", "helper_failed"))
+        self.assertEqual(service.failed_step, "helper_exit")
+        self.assertNotIn("helper_exit", json.dumps(result.as_mapping()))
 
     @staticmethod
     def _uncertain(repository, request, *, effect_entered=False):

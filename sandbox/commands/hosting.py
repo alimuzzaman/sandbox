@@ -7726,6 +7726,11 @@ def _cmd_host_stage(args) -> None:
                         else StageWorker(RegisteredRemoteImageTransport())
                     service = service_type(repository=repository, broker=broker, worker=worker)
                     result = service.stage(request, policy)
+                    failed_step = getattr(service, "failed_step", None)
+                    if failed_step:
+                        # stderr: callers check the exact fields of the JSON result.
+                        print(f"error: image staging failed at step: {failed_step}",
+                              file=sys.stderr)
     except (OSError, json.JSONDecodeError, TypeError, ValueError, RuntimeError):
         # Private paths, remote diagnostics, helper output, and broker details
         # never cross the public stage envelope.

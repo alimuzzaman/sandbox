@@ -16,6 +16,9 @@ from .staging_worker import unit_name
 class ImagePlanSetStagingService:
     def __init__(self, *, repository, broker, worker) -> None:
         self.repository = repository; self.broker = broker; self.worker = worker
+        # The transport check behind a ``helper_failed`` of the last ``stage`` call.
+        # Shown to the operator only; the ledger and the result keep their fixed fields.
+        self.failed_step: str | None = None
 
     @staticmethod
     def _failure(request: StageRequestSet, generation: int, code: str,
@@ -161,7 +164,8 @@ class ImagePlanSetStagingService:
                     self.repository.transition(request, "pulling")
                     return prepared.deliver(credential)
                 except RemoteImageStageError as exc:
-                    return StageDeliveryFailure("remote", exc.code, exc.process, exc.cleanup)
+                    return StageDeliveryFailure("remote", exc.code, exc.process, exc.cleanup,
+                                                helper_step=exc.step)
                 except StageWorkerError as exc:
                     return StageDeliveryFailure("worker", exc.code, exc.process, exc.cleanup,
                                                 exc.pull_failure, exc.observation_step)
@@ -172,7 +176,8 @@ class ImagePlanSetStagingService:
                 cleanup = delivered.cleanup or cleanup
                 if delivered.kind == "remote":
                     raise RemoteImageStageError(delivered.code,
-                        process=delivered.process, cleanup=delivered.cleanup)
+                        process=delivered.process, cleanup=delivered.cleanup,
+                        step=delivered.helper_step)
                 raise StageWorkerError(delivered.code,
                     process=delivered.process, cleanup=delivered.cleanup,
                     pull_failure=delivered.pull_failure,
@@ -192,6 +197,7 @@ class ImagePlanSetStagingService:
             code = "broker_unavailable"
         except RemoteImageStageError as exc:
             code = "helper_failed"
+            self.failed_step = exc.step or exc.code
             process = exc.process or process; cleanup = exc.cleanup or cleanup
         except StageWorkerError as exc:
             code = exc.code if exc.code in {"pull_failed", "cleanup_unproven",

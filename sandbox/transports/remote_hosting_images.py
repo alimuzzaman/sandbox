@@ -99,14 +99,23 @@ except OSError: fail('inode_exec')'''
 class RemoteImageStageError(RuntimeError):
     def __init__(self, code: str, *, process: dict | None = None,
                  cleanup: dict | None = None, bootstrap_phase: str | None = None,
-                 bootstrap_code: str | None = None) -> None:
+                 bootstrap_code: str | None = None, step: str | None = None) -> None:
         self.code = code if code in {"remote_unavailable", "helper_failed", "protocol_invalid"} \
             else "helper_failed"
         self.process = process
         self.cleanup = cleanup
         self.bootstrap_phase = bootstrap_phase
         self.bootstrap_code = bootstrap_code
+        # A fixed name of the check that failed. Never remote output or a value.
+        self.step = step or (f"bootstrap_{bootstrap_code}" if bootstrap_code else None)
+        self.detail = self.step
         super().__init__(self.code)
+
+
+def _require_helper_digest(measured, digest: str) -> None:
+    words = str(getattr(measured, "stdout", "")).split(maxsplit=1)
+    if getattr(measured, "returncode", 1) != 0 or not words or words[0] != digest:
+        raise RemoteImageStageError("helper_failed", step="helper_digest")
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,18 +218,18 @@ class RegisteredRemoteImageTransport:
             + shlex.quote(f"{root}/manifest-v2.json"), timeout=15)
         daemon = self._observe_unit(remote,
             "docker info --format '{{.ID}}'", timeout=15)
+        _require_helper_digest(measured, digest)
         try:
             manifest_value = json.loads(str(getattr(manifest, "stdout", "")))
         except json.JSONDecodeError:
-            raise RemoteImageStageError("helper_failed") from None
+            raise RemoteImageStageError("helper_failed", step="helper_manifest") from None
         daemon_value = str(getattr(daemon, "stdout", "")).strip()
-        if (getattr(measured, "returncode", 1) != 0
-                or str(getattr(measured, "stdout", "")).split(maxsplit=1)[0] != digest
-                or getattr(manifest, "returncode", 1) != 0
-                or manifest_value != {"schema_version": 2, **raw}
-                or getattr(daemon, "returncode", 1) != 0
+        if getattr(manifest, "returncode", 1) != 0 \
+                or manifest_value != {"schema_version": 2, **raw}:
+            raise RemoteImageStageError("helper_failed", step="helper_manifest")
+        if (getattr(daemon, "returncode", 1) != 0
                 or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", daemon_value) is None):
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="docker_info")
         return {"daemon_identity": daemon_value, "helper": raw}
 
     def helper_check(self, remote_name: str, helper: object, *, timeout_seconds: int = 30) -> dict:
@@ -250,18 +259,18 @@ class RegisteredRemoteImageTransport:
             remote, "test -f " + shlex.quote(f"{root}/manifest-v2.json") + " && cat -- "
             + shlex.quote(f"{root}/manifest-v2.json"), timeout=15)
         uid_result = self._observe_unit(remote, "id -u", timeout=15)
+        _require_helper_digest(measured, digest)
         try:
             manifest = json.loads(str(getattr(manifest_result, "stdout", "")))
             uid_text = str(getattr(uid_result, "stdout", "")).strip()
         except (UnicodeError, json.JSONDecodeError):
-            raise RemoteImageStageError("helper_failed") from None
-        if getattr(measured, "returncode", 1) != 0 \
-                or str(getattr(measured, "stdout", "")).split(maxsplit=1)[0] != digest \
-                or getattr(manifest_result, "returncode", 1) != 0 \
-                or manifest != expected_manifest or getattr(uid_result, "returncode", 1) != 0 \
+            raise RemoteImageStageError("helper_failed", step="helper_manifest") from None
+        if getattr(manifest_result, "returncode", 1) != 0 or manifest != expected_manifest:
+            raise RemoteImageStageError("helper_failed", step="helper_manifest")
+        if getattr(uid_result, "returncode", 1) != 0 \
                 or not uid_text.isascii() or not uid_text.isdecimal() \
                 or not 1 <= int(uid_text) <= 2**31 - 1:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="remote_uid")
         uid = int(uid_text)
         identity = secrets.token_hex(16)
         unit = f"sandbox-image-stage-check-{identity}.service"
@@ -285,12 +294,13 @@ class RegisteredRemoteImageTransport:
             failure = parse_bootstrap_line(self._read_bootstrap(process))
             if failure is not None:
                 bootstrap_phase, bootstrap_code = failure["phase"], failure["code"]
-                raise RemoteImageStageError("helper_failed")
+                raise RemoteImageStageError(
+                    "helper_failed", step=f"bootstrap_{bootstrap_code}")
             cgroup = self._observe_launch_authority(remote, unit, description, uid)
             process.stdin.write(b"CHECK\n"); process.stdin.close(); process.stdin = None
             output, _stderr = process.communicate(timeout=timeout_seconds)
             if process.returncode != 74 or output != b"CHECKED\n":
-                raise RemoteImageStageError("helper_failed")
+                raise RemoteImageStageError("helper_failed", step="helper_check_reply")
         except Exception as exc:
             bootstrap_phase = bootstrap_phase or getattr(exc, "bootstrap_phase", None)
             bootstrap_code = bootstrap_code or getattr(exc, "bootstrap_code", None)
@@ -303,11 +313,13 @@ class RegisteredRemoteImageTransport:
                     "bootstrap_phase": bootstrap_phase, "bootstrap_code": bootstrap_code}
             raise RemoteImageStageError(
                 "helper_failed", process=process_evidence, cleanup=cleanup,
+                step=getattr(exc, "step", None) or "helper_launch",
                 bootstrap_phase=bootstrap_phase, bootstrap_code=bootstrap_code) from None
         process_evidence, cleanup = self._cleanup_failed_launch(remote, unit, description, uid)
         if cleanup != {"complete": True}:
             raise RemoteImageStageError(
-                "helper_failed", process=process_evidence, cleanup=cleanup)
+                "helper_failed", process=process_evidence, cleanup=cleanup,
+                step="cleanup")
         return {"ok": True, "code": "ready", "process": process_evidence,
                 "cleanup": cleanup, "cgroup": cgroup}
 
@@ -324,7 +336,7 @@ class RegisteredRemoteImageTransport:
         uid_text = str(getattr(uid_result, "stdout", "")).strip()
         if getattr(uid_result, "returncode", 1) != 0 or not uid_text.isascii() \
                 or not uid_text.isdecimal() or not 1 <= int(uid_text) <= 2**31 - 1:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="remote_uid")
         uid = int(uid_text)
         expected_cgroup = (f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/"
                            f"{unit}")
@@ -336,8 +348,10 @@ class RegisteredRemoteImageTransport:
             remote, "test ! -e " + shlex.quote("/sys/fs/cgroup" + expected_cgroup)
             + " || grep -qx 'populated 0' "
             + shlex.quote("/sys/fs/cgroup" + expected_cgroup + "/cgroup.events"), timeout=15)
-        if not self._not_found_unit(values, unit) or getattr(cgroup, "returncode", 1) != 0:
-            raise RemoteImageStageError("helper_failed")
+        if not self._not_found_unit(values, unit):
+            raise RemoteImageStageError("helper_failed", step="unit_present")
+        if getattr(cgroup, "returncode", 1) != 0:
+            raise RemoteImageStageError("helper_failed", step="cgroup_not_empty")
         return {"unit_name": unit, "load_state": values["LoadState"],
                 "active_state": values["ActiveState"], "sub_state": values["SubState"],
                 "description": values["Description"], "main_pid": values["MainPID"],
@@ -358,7 +372,7 @@ class RegisteredRemoteImageTransport:
         uid_text = str(getattr(uid_result, "stdout", "")).strip()
         if getattr(uid_result, "returncode", 1) != 0 or not uid_text.isascii() \
                 or not uid_text.isdecimal() or not 1 <= int(uid_text) <= 2**31 - 1:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="remote_uid")
         uid = int(uid_text)
         expected_cgroup = (f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/"
                            f"{unit}")
@@ -372,13 +386,13 @@ class RegisteredRemoteImageTransport:
             and values["MainPID"] == "0" and values["ControlGroup"] == ""
             and values["Result"] == "success" and values["ExecMainStatus"] == "0")
         if not unit_closed:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="unit_open")
         cgroup = self._observe_unit(
             remote, "test ! -e " + shlex.quote("/sys/fs/cgroup" + expected_cgroup)
             + " || grep -qx 'populated 0' "
             + shlex.quote("/sys/fs/cgroup" + expected_cgroup + "/cgroup.events"), timeout=15)
         if getattr(cgroup, "returncode", 1) != 0:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="cgroup_not_empty")
         workspace = f"/run/user/{uid}/sandbox-image-stage"
         workspace_program = (
             "import os,stat,sys\n"
@@ -395,7 +409,7 @@ class RegisteredRemoteImageTransport:
             remote, "python3 -c " + shlex.quote(workspace_program) + " "
             + shlex.quote(workspace), timeout=15)
         if getattr(workspace_check, "returncode", 1) != 0:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="workspace_not_empty")
         return {"unit_inactive": True, "cgroup_empty_or_removed": True,
                 "workspace_absent": True}
 
@@ -439,24 +453,22 @@ class RegisteredRemoteImageTransport:
         manifest_path = f"{helper_root}/{manifest_name}"
         measured = self._observe_unit(
             remote, "sha256sum -- " + shlex.quote(helper_path), timeout=15)
-        if getattr(measured, "returncode", 1) != 0 \
-                or str(getattr(measured, "stdout", "")).split(maxsplit=1)[0] != digest_hex:
-            raise RemoteImageStageError("helper_failed")
+        _require_helper_digest(measured, digest_hex)
         manifest_result = self._observe_unit(
             remote, "test -f " + shlex.quote(manifest_path) + " && cat -- "
             + shlex.quote(manifest_path), timeout=15)
         try:
             manifest = json.loads(str(getattr(manifest_result, "stdout", "")))
         except json.JSONDecodeError:
-            raise RemoteImageStageError("helper_failed") from None
+            raise RemoteImageStageError("helper_failed", step="helper_manifest") from None
         expected_manifest = {"schema_version": plan_frame["schema_version"], **helper}
         if getattr(manifest_result, "returncode", 1) != 0 or manifest != expected_manifest:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="helper_manifest")
         uid_result = self._observe_unit(remote, "id -u", timeout=15)
         uid_text = str(getattr(uid_result, "stdout", "")).strip()
         if getattr(uid_result, "returncode", 1) != 0 or not uid_text.isascii() \
                 or not uid_text.isdecimal() or not 1 <= int(uid_text) <= 2**31 - 1:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="remote_uid")
         service_uid = int(uid_text)
         attempt_id = secrets.token_hex(16)
         description = f"sandbox-image-stage-attempt-{attempt_id}"
@@ -502,6 +514,7 @@ class RegisteredRemoteImageTransport:
                     "bootstrap_code": bootstrap_code}
             raise RemoteImageStageError(
                 "helper_failed", process=process_evidence, cleanup=cleanup_evidence,
+                step=getattr(exc, "step", None) or "helper_launch",
                 bootstrap_phase=bootstrap_phase, bootstrap_code=bootstrap_code) from None
         return _PreparedRemoteStage(process, remote, unit, description, launch_cgroup,
                                     self._observe_unit, timeout_seconds)
@@ -547,7 +560,7 @@ class RegisteredRemoteImageTransport:
                     "Delegate": "no", "NoNewPrivileges": "yes",
                     "RestrictSUIDSGID": "yes", "ProtectControlGroups": "yes"}
         if getattr(result, "returncode", 1) != 0 or values != expected:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="launch_authority")
         return expected_cgroup
 
     def _kill_unit(self, remote, unit: str, description: str) -> None:
@@ -680,9 +693,9 @@ class _PreparedRemoteStage:
             output, _stderr = self.process.communicate(timeout=self.timeout)
         except subprocess.TimeoutExpired:
             self._kill_whole_unit()
-            raise RemoteImageStageError("helper_failed") from None
+            raise RemoteImageStageError("helper_failed", step="helper_timeout") from None
         if self.process.returncode != 0 or len(output) > MAX_STAGE_FRAME_BYTES:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="helper_exit")
         try:
             response = parse_stage_response(json.loads(output.decode("utf-8")))
         except (UnicodeError, json.JSONDecodeError, RemoteImageStageError):
@@ -698,7 +711,7 @@ class _PreparedRemoteStage:
         )
         values = self._properties(observed)
         if getattr(observed, "returncode", 1) != 0:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="unit_status")
         load_state = values.get("LoadState")
         if load_state == "not-found":
             terminal_unit = (values.get("ActiveState") == "inactive"
@@ -710,17 +723,17 @@ class _PreparedRemoteStage:
                 and values.get("Description") == self.attempt_description
                 and values.get("ControlGroup", "") in {"", self.launch_cgroup})
         if not terminal_unit:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="unit_open")
         process = response.payload.get("process")
         reported_cgroup = process.get("cgroup") if type(process) is dict else None
         if type(reported_cgroup) is not str or reported_cgroup != self.launch_cgroup:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="helper_cgroup")
         populated = self.observer(
             self.remote, "test ! -e " + shlex.quote("/sys/fs/cgroup" + reported_cgroup)
             + " || grep -qx 'populated 0' "
             + shlex.quote("/sys/fs/cgroup" + reported_cgroup + "/cgroup.events"), timeout=15)
         if getattr(populated, "returncode", 1) != 0:
-            raise RemoteImageStageError("helper_failed")
+            raise RemoteImageStageError("helper_failed", step="cgroup_not_empty")
         if type(response.payload.get("process")) is dict:
             response.payload["process"]["unit_inactive"] = True
             response.payload["process"]["cgroup_empty_or_removed"] = True
@@ -728,7 +741,7 @@ class _PreparedRemoteStage:
             collected = self.observer(
                 self.remote, "systemctl --user reset-failed " + shlex.quote(self.unit), timeout=15)
             if getattr(collected, "returncode", 1) != 0:
-                raise RemoteImageStageError("helper_failed")
+                raise RemoteImageStageError("helper_failed", step="unit_reset")
         return response
 
     def _kill_whole_unit(self) -> None:

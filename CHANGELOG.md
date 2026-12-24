@@ -59,6 +59,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The first start of a Compose project has 15 minutes to download and build its images. It failed after 2 minutes. When the time runs out, the message says to run it again.
 - The port check of `sb host apply` waits up to 45 seconds for one Docker command, 2 minutes in all. One slow `docker ps` of 15 seconds ended the apply.
 - `sb host apply --generate` creates the missing generated secrets, also in a job on the server. The flag was ignored.
+- `--generate` keeps a secret that another run created at the same moment. It could overwrite it.
 - `sb test MODE --remote R --config-file F` starts the Compose instance with that file, so its `memoryMB` applies. The server used the default file.
 - `sb host apply` says when it replaced the share gate and which share links stopped working: a warning on stderr and `share_links_dropped` in the result.
 - `owner source destination is unsafe` names the folder and the `chmod` command that fixes it.

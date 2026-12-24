@@ -5367,6 +5367,8 @@ class TestApplyGeneratesSecrets(unittest.TestCase):
              patch.object(hosting_cmd, "_validate_apply_source", return_value="main"), \
              patch.object(hosting_cmd, "_host_recovery_eligibility", return_value=eligibility), \
              patch.object(hosting_cmd, "_secret_status", return_value=({}, ["PROJ_LICENSE", "PROJ_SALT"])), \
+             patch.object(hosting_cmd.personal_secrets, "hosting_binding_broker_lock"), \
+             patch.object(hosting_cmd.personal_secrets, "resolve_secret", return_value=None), \
              patch.object(hosting_cmd.personal_secrets, "write_secret") as write, \
              patch.object(hosting_cmd, "host_target", return_value=None), \
              redirect_stdout(io.StringIO()):
@@ -5383,6 +5385,31 @@ class TestApplyGeneratesSecrets(unittest.TestCase):
         self.assertEqual(self.apply(), [])
         self.assertEqual(self.apply(generate_secrets=True, eligible=False), [])
         self.assertEqual(self.apply(generate_secrets=True, submitted=True), [])
+
+    def test_a_secret_created_since_the_check_is_kept(self):
+        # Another run writes PROJ_SALT after this one read it as missing, before it has the lock.
+        secrets = hosting_cmd.personal_secrets
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory).resolve() / "secrets"
+            real_lock = secrets.hosting_binding_broker_lock
+
+            def lock_after_the_other_run():
+                secrets.write_secret("PROJ_SALT", "other-run", store)
+                return real_lock()
+            with patch.object(secrets, "secret_file", return_value=store), \
+                 patch.dict(os.environ), \
+                 patch.object(secrets, "hosting_binding_broker_lock", side_effect=lock_after_the_other_run), \
+                 redirect_stdout(io.StringIO()) as output:
+                for name in ("PROJ_SALT", "PROJ_KEY", "PROJ_LICENSE"):
+                    os.environ.pop(name, None)
+                hosting_cmd._cmd_host_secrets(
+                    self.VALIDATED, types.SimpleNamespace(generate_secrets=True, json=True))
+                values = secrets.read_secret_file(store)
+        self.assertEqual(values["PROJ_SALT"], "other-run")
+        self.assertTrue(values["PROJ_KEY"])
+        report = json.loads(output.getvalue())
+        self.assertEqual((report["present"], report["missing"]),
+                         (["PROJ_KEY", "PROJ_SALT"], ["PROJ_LICENSE"]))
 
     def test_the_submitted_apply_carries_the_flag(self):
         with_flag = hosting_cmd._host_apply_argv(

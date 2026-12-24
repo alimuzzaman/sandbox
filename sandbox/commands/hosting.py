@@ -693,9 +693,14 @@ def _declared_secret_sources(validated: dict) -> set[str]:
 
 def _generate_missing_secrets(validated: dict, missing) -> list[str]:
     """Create the declared generated secrets among ``missing``; return their names."""
-    created = sorted(set(validated["secrets"]["generated"].values()) & set(missing))
-    for key in created:
-        personal_secrets.write_secret(key, personal_secrets.generate_secret())
+    wanted = sorted(set(validated["secrets"]["generated"].values()) & set(missing))
+    if not wanted:
+        return []
+    with personal_secrets.hosting_binding_broker_lock():
+        # ``missing`` was read without the lock: another run may have created one since.
+        created = [key for key in wanted if not personal_secrets.resolve_secret(key)]
+        for key in created:
+            personal_secrets.write_secret(key, personal_secrets.generate_secret())
     return created
 
 
@@ -713,9 +718,8 @@ def _cmd_host_secrets(validated: dict, args) -> None:
         values[set_key] = value
         missing = [key for key in missing if key != set_key]
     if getattr(args, "generate_secrets", False):
-        for key in _generate_missing_secrets(validated, missing):
-            values[key] = "[generated]"
-            missing.remove(key)
+        _generate_missing_secrets(validated, missing)
+        values, missing = _secret_status(validated)
     result = {
         "ok": not missing,
         "project": validated["project"],

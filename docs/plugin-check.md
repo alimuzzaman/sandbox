@@ -84,6 +84,9 @@ beyond having a resolvable `slug` (which most already have, for spec 010's plugi
 ./sb plugin-check --project-dir DIR [--update] [--json]
 ```
 
+The check runs in the project's default instance. `--label LABEL` or
+`--instance NAME` picks another instance of the same project.
+
 `--update` rewrites the baseline file to match current findings EXACTLY (a full
 overwrite, never a merge — so a count can drop as well as rise, e.g. after fixing a
 finding). Every run — plain or `--update` — regenerates the HTML report.

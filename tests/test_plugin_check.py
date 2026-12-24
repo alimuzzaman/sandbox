@@ -618,5 +618,53 @@ class TestRunPluginCheckMcpWrapper(unittest.TestCase):
             mock_run.assert_called_once_with("demo-inst", "demo", [], timeout=300)
 
 
+class InstanceSelectionTests(unittest.TestCase):
+    """sb feedback 46ba81e2: a refused start and the --instance flag."""
+
+    def _check(self, *, entry=None, record=None, **flags):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            args = SimpleNamespace(project_dir=str(root), json=True, update=False,
+                                   **{"instance": None, "label": None, **flags})
+            record = record(root) if callable(record) else record
+            core = SimpleNamespace(
+                load_project_config=lambda _path: {"root": str(root), "plugins_resolved": {}},
+                registry_find_instance=lambda _name: record)
+            with patch.object(pc, "_core", return_value=core), \
+                 patch.object(pc, "_resolve_plugin_check_config", return_value={
+                     "slug": "demo", "exclude_directories": [], "version_file": "demo.php",
+                     "baseline_file": "plugin-check-baseline.json"}), \
+                 patch.object(pc, "ensure_instance",
+                              return_value=entry or {"instance": "demo-qa"}) as ensure, \
+                 patch.object(pc, "_run_wp_plugin_check", return_value=SAMPLE_OUTPUT) as run, \
+                 patch.object(pc, "die", side_effect=SystemExit) as die, \
+                 redirect_stdout(io.StringIO()):
+                try:
+                    pc.cmd_plugin_check({}, args)
+                except SystemExit:
+                    pass
+            return ensure, run, die
+
+    def test_a_refused_start_is_named(self):
+        _ensure, run, die = self._check(
+            entry={"ok": False, "error": {"message": "no free port"}})
+        self.assertIn("no free port", die.call_args.args[0])
+        run.assert_not_called()
+
+    def test_instance_picks_that_instance_of_the_project(self):
+        ensure, run, _die = self._check(
+            instance="demo-qa", record=lambda root: {"root": str(root), "label": "qa"})
+        self.assertEqual(ensure.call_args.kwargs["label"], "qa")
+        self.assertEqual(run.call_args.args[0], "demo-qa")
+
+    def test_an_unknown_or_foreign_instance_is_refused(self):
+        for record, text in ((None, "unknown instance"),
+                             ({"root": "/elsewhere", "label": "qa"}, "another project")):
+            with self.subTest(text=text):
+                ensure, _run, die = self._check(instance="x", record=record)
+                self.assertIn(text, die.call_args.args[0])
+                ensure.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

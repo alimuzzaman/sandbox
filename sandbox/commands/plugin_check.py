@@ -582,6 +582,26 @@ def _cmd_plugin_check_archive(cfg, args, pconf: dict, root: Path, pc: dict) -> N
     print(f"HTML report: {result.get('report_path')}")
 
 
+def _requested_label(sc, args, root: Path) -> str | None:
+    """The label picked by ``--instance`` or ``--label``; None for the default instance."""
+    label = getattr(args, "label", None)
+    name = getattr(args, "instance", None)
+    if not name:
+        return label
+    record = sc.registry_find_instance(name)
+    if not record:
+        die(f"unknown instance '{name}'. Run ./sb instances to see the names.")
+    owner = record.get("root")
+    if not owner or Path(owner).resolve() != root.resolve():
+        die(f"instance '{name}' belongs to another project ({owner}). "
+            f"Plugin Check reads the code in the instance: use --project-dir {owner}, "
+            "or leave out --instance.")
+    if label and label != record.get("label"):
+        die(f"instance '{name}' has the label '{record.get('label')}', not '{label}'. "
+            "Pass only one of --instance and --label.")
+    return record.get("label") or "default"
+
+
 def cmd_plugin_check(cfg, args) -> None:
     """`./sb plugin-check --project-dir DIR [--update] [--json]` — run WordPress.org's
     Plugin Check against a project's configured plugin, gated by a committed baseline
@@ -605,12 +625,20 @@ def cmd_plugin_check(cfg, args) -> None:
     if getattr(args, "archive", None):
         return _cmd_plugin_check_archive(cfg, args, pconf, root, pc)
     timeout = getattr(args, "timeout", None)
+    label = _requested_label(sc, args, root)
+    selector = {} if label is None else {"label": label}
     try:
-        entry = ensure_instance(cfg, str(root), create=True)
+        entry = ensure_instance(cfg, str(root), create=True, **selector)
+        # A refused start comes back as {"ok": False, "error": {...}}, not as an exception.
+        if entry.get("ok") is False or not entry.get("instance"):
+            error = entry.get("error")
+            reason = error.get("message") if isinstance(error, Mapping) else error
+            die(f"the instance is not ready, so Plugin Check did not run: "
+                f"{reason or 'no reason was given'}")
         instance = entry["instance"]
     except Exception as exc:
         if getattr(exc, "code", None) == "instance_route_unavailable":
-            rec = resolve_registered_instance(root)
+            rec = resolve_registered_instance(root, **selector)
             if rec and rec.get("instance") and _instance_running(rec["instance"]):
                 instance = rec["instance"]
             else:

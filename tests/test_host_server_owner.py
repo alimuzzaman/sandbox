@@ -495,6 +495,14 @@ class ServerSelectionTests(OwnerTargetTests):
         self.socket = self.enterContext(patch(
             "sandbox.hosting.docker_engine_read.resolve_owner_socket", return_value=None))
 
+    def test_a_deploy_folder_other_accounts_can_write_to_names_its_fix(self):
+        self.source.chmod(0o775)
+        with self.assertRaises(targets.OwnerTargetUnavailable) as caught:
+            self.entry.push_commits(self.context.project_root, str(self.source), "main")
+        message = str(caught.exception)
+        self.assertIn("owner source destination is unsafe", message)
+        self.assertIn(f"`chmod go-w {self.source}`", message)
+
     def selected(self):
         return selection.read_owner_exec_selection(self.entry, name="named")
 

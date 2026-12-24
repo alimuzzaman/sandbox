@@ -500,9 +500,13 @@ class JobSubmission:
     source_access: str | None = None
     parallel_safe: bool = False
     materialization_source_root: str | None = None
+    # Project-relative config the remote instance of a runtime-exec job is made from.
+    config_file: str | None = None
 
     def __post_init__(self) -> None:
         _safe_name(self.kind, "job kind")
+        if self.config_file is not None:
+            _safe_text(self.config_file, "config file")
         _safe_text(self.project_root, "project root")
         _safe_text(self.project_identity, "project identity")
         if self.target_kind not in {"local", "remote"}:

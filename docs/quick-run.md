@@ -59,6 +59,9 @@ and the result says so.
 
 ## Files back
 
+**A run does not keep the files it makes.** The next run starts from your files again,
+without them. Name what you need with `--get`, before you start.
+
 `--get PATH` (repeatable) copies what a run made or changed there. The path must
 be in a folder that was sent; `../xspeed/x` works with `--with ../xspeed`. Links
 are left out. Whole logs always come back. The result prints the folder; it is

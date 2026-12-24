@@ -821,7 +821,9 @@ exit with `remote_registration_busy`; retry once that work finishes.
 Permanent projects may declare public values plus required/generated secret mappings in
 `sandbox.hosting.yml`. `./sb host secrets --project-dir /path --environment production`
 reports names only; `--generate` creates declared generated values and `--set KEY`
-stores a required value through a hidden prompt.
+stores a required value through a hidden prompt. `./sb host apply --generate` creates the
+missing generated values too, also when the apply runs as a job on the server. A missing
+required value still stops the apply.
 
 A clean-tree deployment may derive non-secret runtime values from the exact source
 selected by `host apply`:
@@ -1734,7 +1736,8 @@ apply publishes source only into a deploy-source
 directory owned by the owner with no group or other write; anything else refuses
 with `server_cli_owner_target_unavailable: owner source destination is unsafe`.
 Sandbox creates it under `umask 022`; a directory made earlier by an SSH login with
-umask 002 is `0775` and needs `chmod g-w` on that one directory. Containers, volumes and networks are selected by the Compose project label,
+umask 002 is `0775`. The message names that directory and the `chmod go-w` command to
+run on the server. Containers, volumes and networks are selected by the Compose project label,
 never through `docker compose down`, so a Compose file elsewhere on the host cannot
 widen what is removed. Images are owned when they carry the project label and a
 `<compose-name>-` tag; those must go, or the teardown fails with state kept. The
@@ -2768,6 +2771,8 @@ published name changes nothing.
    type). Exactly one identical record is adopted; anything else (another
    address, a proxied record, another type, several records) is refused
    (`tailnet_name_dns_conflict`) and never changed.
+   `remove` deletes only a record that `add` created. It keeps an adopted one and
+   says so.
    A name exactly one label below a `tailnet_names.wildcard_parents` entry
    (`mail-x.tn.example.com` under `tn.example.com`) gets no record of its own:
    the helper makes sure one DNS-only `*.<parent>` A record points at the

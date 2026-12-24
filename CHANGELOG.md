@@ -55,6 +55,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
+- `sb host tailnet-name remove` keeps a DNS record that was there before the name was added. It deleted it.
+- The first start of a Compose project has 15 minutes to download and build its images. It failed after 2 minutes. When the time runs out, the message says to run it again.
+- The port check of `sb host apply` waits up to 45 seconds for one Docker command, 2 minutes in all. One slow `docker ps` of 15 seconds ended the apply.
+- `sb host apply --generate` creates the missing generated secrets, also in a job on the server. The flag was ignored.
+- `sb test MODE --remote R --config-file F` starts the Compose instance with that file, so its `memoryMB` applies. The server used the default file.
+- `sb host apply` says when it replaced the share gate and which share links stopped working: a warning on stderr and `share_links_dropped` in the result.
+- `owner source destination is unsafe` names the folder and the `chmod` command that fixes it.
+- `sb guide`, `sb run --help` and the docs say that files a run or job makes are not kept, and how to keep them.
 - `sb e2e --remote` on a server without Node.js exits 1 with `playwright_node_missing` before it uploads anything. It printed a receipt and exited 0, and the job failed two seconds later. `--help` says that a remote run returns when its jobs are accepted.
 - `sb host exec` hands `docker exec` the whole container ID, so a container that is named like another one's short ID can no longer receive the command. This part needs a migrated remote.
 - `host_exec_stdin_timeout` says what to do: add `</dev/null` when the command needs no input.

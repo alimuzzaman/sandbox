@@ -691,9 +691,16 @@ def _declared_secret_sources(validated: dict) -> set[str]:
     return sources
 
 
+def _generate_missing_secrets(validated: dict, missing) -> list[str]:
+    """Create the declared generated secrets among ``missing``; return their names."""
+    created = sorted(set(validated["secrets"]["generated"].values()) & set(missing))
+    for key in created:
+        personal_secrets.write_secret(key, personal_secrets.generate_secret())
+    return created
+
+
 def _cmd_host_secrets(validated: dict, args) -> None:
     values, missing = _secret_status(validated)
-    generated = set(validated["secrets"]["generated"].values())
     set_key = getattr(args, "set_secret", None)
     if set_key:
         declared = _declared_secret_sources(validated)
@@ -706,10 +713,9 @@ def _cmd_host_secrets(validated: dict, args) -> None:
         values[set_key] = value
         missing = [key for key in missing if key != set_key]
     if getattr(args, "generate_secrets", False):
-        for key in sorted(generated & set(missing)):
-            personal_secrets.write_secret(key, personal_secrets.generate_secret())
+        for key in _generate_missing_secrets(validated, missing):
             values[key] = "[generated]"
-        missing = [key for key in missing if key not in generated]
+            missing.remove(key)
     result = {
         "ok": not missing,
         "project": validated["project"],
@@ -3654,6 +3660,8 @@ def _host_apply_argv(validated: dict, remote_name: str, args=None) -> list[str]:
     for name in ("allow_zone_ssl_change", "allow_record_overwrite", "purge_edge_cache", "json"):
         if getattr(args, name, False):
             argv.append("--" + name.replace('_', '-'))
+    if getattr(args, "generate_secrets", False):
+        argv.append("--generate")
     return argv
 
 
@@ -7019,6 +7027,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                     safe = safe.replace(secret, "[REDACTED]")
             progress(safe)
     changes: list[dict] = []
+    share_links_dropped: dict = {}
     ssl_previous: dict[str, str | None] = {}
     ssl_zone_names: dict[str, str | None] = {}
     edge_cache_receipt = None
@@ -7162,14 +7171,23 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             # Compose writes its own phase markers to apply.log.
             clock.finish()
             attempt.checkpoint('initializer', 'runtime_apply')
-            _run_compose(
-                entry, validated, target, runtime_dir, runtime,
-                stream_progress, apply_log,
-                force_recreate=True,
-                local_images_verified=local_image_evidence is not None,
-                local_images_delivered=local_images_delivered,
-                side_load=side_load,
-            )
+            from sandbox.commands import host_share
+            shares = host_share.before_apply(remote_name, validated, entry)
+            try:
+                _run_compose(
+                    entry, validated, target, runtime_dir, runtime,
+                    stream_progress, apply_log,
+                    force_recreate=True,
+                    local_images_verified=local_image_evidence is not None,
+                    local_images_delivered=local_images_delivered,
+                    side_load=side_load,
+                )
+            finally:
+                # Also after a failed Compose run: it may have replaced the gate first.
+                dropped = host_share.after_apply(shares, remote_name, validated, entry)
+                if dropped is not None:
+                    share_links_dropped.update(dropped)
+                    print("warning: " + dropped["message"], file=sys.stderr)
             if active_image_lease is not None:
                 active_image_lease.require()
             _mark_hosting_init_complete(
@@ -7459,6 +7477,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         "edge_cache_purge": state["hosts"][key].get("edge_cache_purge"),
         "derived_environment": runtime.get("derived_environment", []),
     }
+    if share_links_dropped:
+        result["share_links_dropped"] = share_links_dropped
     if progress is not None:
         result["apply_log"] = apply_log
     if summary_recorder is not None:
@@ -10344,6 +10364,11 @@ def _cmd_host(cfg, args) -> None:
                     "the host's job registry before the admission deadline, so nothing was applied. "
                     "Retry the job; if it repeats, file `sb feedback` with the job id")
             die(eligibility["code"] + "; prepare with: " + shlex.join(eligibility["prepare_argv"]))
+        if getattr(args, "generate_secrets", False):
+            # Only in the job that applies: a guided or nested submission passed the flag on.
+            created = _generate_missing_secrets(validated, _secret_status(validated)[1])
+            if created and not args.json:
+                info("host apply: created generated secrets: " + ", ".join(created))
     entry = host_target(args.remote)
     if not entry:
         die(f"no remote named '{args.remote}'")

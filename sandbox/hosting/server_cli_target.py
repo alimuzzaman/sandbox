@@ -155,8 +155,14 @@ class OwnerHostTarget(Mapping):
         for path in (base.parent, base, destination):
             info = path.lstat()
             if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-                    or info.st_uid != current.owner.uid or info.st_mode & 0o022):
-                raise OwnerTargetUnavailable("owner source destination is unsafe")
+                    or info.st_uid != current.owner.uid):
+                raise OwnerTargetUnavailable(
+                    f"owner source destination is unsafe: {path} is not a folder of the "
+                    "account Sandbox runs as; check who made it, then move it away")
+            if info.st_mode & 0o022:
+                raise OwnerTargetUnavailable(
+                    f"owner source destination is unsafe: other accounts can write to {path}; "
+                    f"on the server run `{shlex.join(['chmod', 'go-w', str(path)])}`, then apply again")
         if destination != destination.resolve(strict=True):
             raise OwnerTargetUnavailable("owner source destination changed")
         from sandbox.core import _remote

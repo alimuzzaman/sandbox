@@ -198,6 +198,7 @@ class LocatedRuntime:
     wordpress: str | None
     wordpress_service: WordPressService | ledger.WordPressCleanup | None = None
     gate_source: str | None = field(default=None, repr=False)
+    limit: int | None = None
 
     def manage(self, verb, name, *extra):
         if verb not in ("list", "revoke"):
@@ -215,7 +216,7 @@ class LocatedRuntime:
             raise ShareRefusal("share_protocol_unsupported", "the running share gate was started by an "
                                                              "unknown Sandbox version; reapply the stack")
         output = _remote_checked(self.entry, shlex.join([
-            "docker", "exec", "-i", self.gate,
+            *_limited(self.limit), "docker", "exec", "-i", self.gate,
             *login.site_argv(verb, name, *extra, source=self.gate_source)]), timeout=60)
         return login.parse_site_reply(output)
 
@@ -267,11 +268,20 @@ def docker_daemon(entry) -> str:
     return value
 
 
-def _containers(entry, compose_project, service):
+def _limited(seconds):
+    """Let the target end a slow read itself, before the channel's own time limit does.
+
+    Inside a job on the server, a command the channel has to stop leaves the whole job
+    "completion unknown" and blocks the rest of it. An exit code of ``timeout`` does not.
+    """
+    return () if seconds is None else ("timeout", "--foreground", "-k", "2", str(seconds))
+
+
+def _containers(entry, compose_project, service, limit=None):
     """[(full id, state)] of one Compose service's non one-off containers, in any state."""
     from sandbox.commands.hosting import _remote_checked
     raw = _remote_checked(entry, shlex.join([
-        "docker", "ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.State}}",
+        *_limited(limit), "docker", "ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.State}}",
         "--filter", f"label=com.docker.compose.project={compose_project}",
         "--filter", f"label=com.docker.compose.service={service}",
         "--filter", "label=com.docker.compose.oneoff=False"]), timeout=20)
@@ -288,21 +298,25 @@ def _containers(entry, compose_project, service):
     return rows
 
 
-def locate(target, entry, wordpress=None):
-    """The target's gate and WordPress containers by Compose labels; no lease, no compose files."""
+def locate(target, entry, wordpress=None, *, limit=None):
+    """The target's gate and WordPress containers by Compose labels; no lease, no compose files.
+
+    ``limit`` (seconds, under 18) makes the target end each read itself (``_limited``).
+    """
     from sandbox.core import _hosting as hosting
     if not entry or not entry.get("provisioned"):
         raise ShareRefusal("share_runtime_unknown", "original remote is unavailable")
     project = hosting.compose_project_name({"project": target.project, "environment": target.environment})
     try:
-        gate, stopped = login.gate_state(_containers(entry, project, login.SERVICE_NAME))
+        gate, stopped = login.gate_state(_containers(entry, project, login.SERVICE_NAME, limit))
     except login.LoginServiceError:
         raise ShareRefusal("share_runtime_unknown", "the target runs more than one share gate") from None
     source = None
     if gate is not None:
         from sandbox.commands.hosting import _remote_checked
         raw = _remote_checked(entry, shlex.join([
-            "docker", "inspect", "--type", "container", "--format", "{{json .Config.Cmd}}", gate]), timeout=20)
+            *_limited(limit), "docker", "inspect", "--type", "container", "--format", "{{json .Config.Cmd}}",
+            gate]), timeout=20)
         try:
             source = login.gate_runtime_source(json.loads(raw) if isinstance(raw, str) and len(raw) <= 2097152
                                                else None)
@@ -310,8 +324,8 @@ def locate(target, entry, wordpress=None):
             source = None
     wordpress_id = None
     if wordpress is not None:
-        sites = [ident for ident, state in _containers(entry, project, wordpress.service) if state == "running"]
+        sites = [ident for ident, state in _containers(entry, project, wordpress.service, limit) if state == "running"]
         if len(sites) > 1:
             raise ShareRefusal("share_runtime_unknown", "the target runs more than one WordPress container")
         wordpress_id = sites[0] if sites else None
-    return LocatedRuntime(target, entry, gate, stopped, wordpress_id, wordpress, source)
+    return LocatedRuntime(target, entry, gate, stopped, wordpress_id, wordpress, source, limit)

@@ -54,7 +54,7 @@ exit code: the highest of the steps; 124 time limit, 125 nothing ran, 75 still r
     where.add_argument("--install", action="append", nargs="?", const=".", default=[], metavar="FOLDER",
                        help="composer install / npm ci first, only when a lock file changed")
     where.add_argument("--get", action="append", default=[], metavar="PATH",
-                       help="bring back what the run made or changed there")
+                       help="bring back what the run made or changed there; other files it makes are not kept")
     limits = parser.add_argument_group("limits")
     limits.add_argument("--timeout", type=int, default=1800, metavar="SECONDS",
                         help="stop a step after this long (default 1800)")

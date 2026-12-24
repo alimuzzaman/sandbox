@@ -98,6 +98,11 @@ def _node_store_family_component(runtime_id: str) -> str:
     return f"{runtime_id[:29].rstrip('-')}-{digest}"
 
 
+# `compose up` also downloads and builds images, so it gets this long when the
+# adapter's own limit is shorter. The health wait after it has its own limit.
+_UP_TIMEOUT_SECONDS = 900.0
+
+
 class ComposeAdapter:
     """Framework-neutral local Compose runtime.
 
@@ -563,7 +568,13 @@ class ComposeAdapter:
             up = ["docker", "compose", *project_args, "up", "-d"]
             if descriptor.get("recreate_on_ensure"):
                 up.append("--force-recreate")
-            started = self.dependencies.process.run([*up, service], cwd=descriptor["root"], timeout=self.timeout)
+            up_timeout = max(self.timeout, _UP_TIMEOUT_SECONDS)
+            started = self.dependencies.process.run([*up, service], cwd=descriptor["root"], timeout=up_timeout)
+            if getattr(started, "termination_reason", None) == "timeout":
+                raise RuntimeError(
+                    f"Compose did not finish downloading or building images and starting "
+                    f"{service!r} within {up_timeout:g} seconds; run it again, finished image "
+                    "layers are kept")
             if started.returncode != 0:
                 _raise_range_collision(started.stderr)
                 raise RuntimeError(started.stderr or "Compose failed to start")
@@ -659,7 +670,8 @@ class ComposeAdapter:
             raise ValueError(f"unsupported Compose operation: {op}")
         operation_timeout = (
             max(self.timeout, descriptor["instanceLifecycle"]["stopGraceSeconds"] + 10)
-            if op == "suspend" else self.timeout
+            if op == "suspend" else
+            max(self.timeout, _UP_TIMEOUT_SECONDS) if op == "apply" else self.timeout
         )
         if op == "destroy":
             # Spec 021 keeps project volumes on destroy, so ``down`` never

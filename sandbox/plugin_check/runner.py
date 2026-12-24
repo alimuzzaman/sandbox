@@ -11,6 +11,7 @@ baseline only after the cleanup receipt is complete.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -530,6 +531,64 @@ def _cleanup_planes(
     return ArchiveCleanupService(journal, planes).cleanup()
 
 
+RUN_LOCK_NAME = "run.lock"
+
+
+def reap_killed_runs(core, state_root: Path, *, current: str) -> list[str]:
+    """Remove the Docker objects of earlier archive runs that were killed.
+
+    A run holds ``run.lock`` for as long as its command or its runner lives, so
+    a lock that can be taken proves the run is dead. A run without that file is
+    left alone. Objects are found by the run's own Compose project label only.
+    Returns the run ids whose containers, networks and volumes are gone.
+    """
+    reaped = []
+    for path in sorted(state_root.glob(f"*/{RUN_LOCK_NAME}")):
+        run_id = path.parent.name
+        if run_id == current:
+            continue
+        try:
+            lock = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            journal = ArchiveReviewJournal.open(path.with_name("archive-journal.json"))
+            instance = f"plugin-check-{run_id}"
+            if (journal.run_id != run_id
+                    or journal.data["target"].get("review_instance") != instance
+                    or journal.data.get("phase") in {"cleanup:complete", "reaped:complete"}):
+                continue
+            label = f"label=com.docker.compose.project={core.project_name(instance)}"
+            if all([_remove_labelled(core, kind, label) for kind in ("container", "network", "volume")]):
+                for plane in ("container", "network", "volume"):
+                    journal.mark_plane(plane, "absent")
+                journal.transition("reaped:complete")
+                reaped.append(run_id)
+        except (OSError, ValueError, KeyError, AttributeError, subprocess.SubprocessError):
+            # Still running, or not readable: a later run looks again.
+            continue
+        finally:
+            os.close(lock)
+    return reaped
+
+
+def _remove_labelled(core, kind: str, label: str) -> bool:
+    """Remove every object of ``kind`` with ``label``; True when none is left."""
+    def listed() -> list[str] | None:
+        every = ["--all"] if kind == "container" else []
+        result = core.run(["docker", kind, "ls", "-q", *every, "--filter", label],
+                          check=False, capture=True, timeout=20)
+        return result.stdout.split() if result.returncode == 0 else None
+
+    ids = listed()
+    if ids:
+        force = ["--force", "--volumes"] if kind == "container" else []
+        core.run(["docker", kind, "rm", *force, *ids], check=False, capture=True, timeout=60)
+        ids = listed()
+    return ids == []
+
+
 def run_archive_child(
     descriptor_path: os.PathLike[str] | str,
     journal_path: os.PathLike[str] | str,
@@ -576,6 +635,7 @@ def run_archive_child(
             _run_wp_plugin_check,
         )
 
+        reap_killed_runs(core, journal.path.parent.parent, current=journal.path.parent.name)
         safe_cfg = _safe_runtime_config(sandbox_home, instance=instance)
         isolated_pconf = _isolated_project_config(
             descriptor,
@@ -807,7 +867,13 @@ def launch_archive_runner(
                 "journal": str(Path(journal_path).expanduser().resolve(strict=False)),
             },
         }
+    lock = None
     try:
+        # Held here and, through the inherited descriptor, by the runner: it is
+        # free only when both are gone (see reap_killed_runs).
+        lock = os.open(Path(journal_path).expanduser().with_name(RUN_LOCK_NAME),
+                       os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         completed = subprocess.run(
             command,
             cwd=str(Path(root).expanduser().resolve()),
@@ -815,12 +881,16 @@ def launch_archive_runner(
             capture_output=True,
             text=True,
             timeout=timeout,
+            pass_fds=(lock,),
         )
     except (OSError, subprocess.SubprocessError):
         # A process that never returned a structured receipt may have left
         # containers or registry state behind.  Do not downgrade that to a
         # normal check failure; the journal must be recovered explicitly.
         return unknown_cleanup()
+    finally:
+        if lock is not None:
+            os.close(lock)
     for line in reversed((completed.stdout or "").splitlines()):
         if line.startswith(RESULT_PREFIX):
             try:

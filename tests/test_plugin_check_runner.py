@@ -276,5 +276,83 @@ class TestArchiveRunnerLaunch(unittest.TestCase):
             self.assertNotIn("progress line", result["message"])
 
 
+class KilledRunTests(unittest.TestCase):
+    """sb feedback 90c8a812: the next start removes what a killed run left."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.objects = {}
+
+    def _run_dir(self, run_id, *, lock=True, phase=None):
+        from sandbox.plugin_check import ArchiveReviewJournal
+        directory = self.root / run_id
+        directory.mkdir(mode=0o700)
+        journal = ArchiveReviewJournal.create(
+            directory / "archive-journal.json", run_id=run_id,
+            target={"review_instance": f"plugin-check-{run_id}", "archive_sha256": "a" * 64})
+        if phase:
+            journal.transition(phase)
+        if lock:
+            (directory / "run.lock").touch(mode=0o600)
+        for kind in ("container", "network", "volume"):
+            self.objects[(kind, f"sandbox-plugin-check-{run_id}")] = [f"{kind}-{run_id}"]
+        return directory
+
+    def _docker(self, command, **_kwargs):
+        kind, verb = command[1:3]
+        if verb == "ls":
+            project = command[-1].removeprefix("label=com.docker.compose.project=")
+            return SimpleNamespace(returncode=0, stdout="\n".join(self.objects[(kind, project)]))
+        for ids in self.objects.values():
+            ids[:] = [item for item in ids if item not in command]
+        return SimpleNamespace(returncode=0, stdout="")
+
+    def _reap(self, current="new"):
+        from sandbox.plugin_check.runner import reap_killed_runs
+        core = SimpleNamespace(run=self._docker, project_name=lambda name: f"sandbox-{name}")
+        return reap_killed_runs(core, self.root, current=current)
+
+    def _left(self):
+        return {project.removeprefix("sandbox-plugin-check-")
+                for (_kind, project), ids in self.objects.items() if ids}
+
+    def test_only_a_dead_unfinished_run_is_removed(self):
+        import fcntl
+        self._run_dir("killed")
+        self._run_dir("new")
+        self._run_dir("older", lock=False)
+        self._run_dir("finished", phase="cleanup:complete")
+        running = self._run_dir("running")
+        with open(running / "run.lock") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self._reap(), ["killed"])
+        self.assertEqual(self._left(), {"new", "older", "finished", "running"})
+
+    def test_a_failed_removal_is_tried_again(self):
+        self._run_dir("killed")
+        docker, self._docker = self._docker, lambda command, **_kwargs: SimpleNamespace(
+            returncode=1, stdout="")
+        self.assertEqual(self._reap(), [])
+        self._docker = docker
+        self.assertEqual(self._reap(), ["killed"])
+
+    def test_the_runner_keeps_the_lock_after_its_command_is_gone(self):
+        import fcntl
+        import os
+        target = SimpleNamespace(descriptor_path=self.root / "descriptor.json", environment={})
+
+        def observe(*_args, **kwargs):
+            (inherited,) = kwargs["pass_fds"]
+            copy = os.dup(inherited)  # what the runner process holds
+            self.addCleanup(os.close, copy)
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+        with patch("sandbox.plugin_check.runner.subprocess.run", side_effect=observe):
+            launch_archive_runner(target, self.root / "journal.json", timeout=10, root=self.root)
+        with open(self.root / "run.lock") as other, self.assertRaises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 if __name__ == "__main__":
     unittest.main()

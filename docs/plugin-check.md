@@ -167,6 +167,12 @@ unproven plane is retained as `unknown` with `recovery_required: true`; retrying
 the same callbacks through `recover_archive_cleanup` is idempotent. These
 primitives still do not choose Docker/registry operations themselves.
 
+A run that is killed cannot clean up after itself. The next `--archive` run removes the
+containers, networks and volumes such a run left, found by that run's own Compose project
+label. It does so only when the run's `run.lock` is free, which means that no process of
+that run is alive. The killed run's files stay under
+`SANDBOX_HOME/runtime/plugin-check/<run-id>/`.
+
 Finding/baseline/artifact helpers are implemented in
 `sandbox/plugin_check/result.py`. They normalize archive findings to the same
 relative `(file, rule)` identity as source checks, refuse a baseline update

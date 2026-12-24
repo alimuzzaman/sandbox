@@ -77,7 +77,8 @@ _GUIDE_INTENTS = (
     ("run-tests", "Run Tests And Checks", (
         ("./sb run --remote <R> --php 8.3 --install -- vendor/bin/phpunit",
          "Test the current files, committed or not, in a throwaway container and wait for a short result "
-         "(--node 22; --step NAME=COMMAND for several side by side; --get PATH for files; exit 75 = run the printed command).",
+         "(--node 22; --step NAME=COMMAND for several side by side; exit 75 = run the printed command). "
+         "Files the run makes are not kept: name them with --get PATH.",
          "run test tests check phpunit vitest lint build quick container uncommitted worktree"),
     )),
     ("local-dev", "Local Dev", (
@@ -98,7 +99,8 @@ _GUIDE_INTENTS = (
          "The same wait as one background command, for a long job (at most 7200 s).",
          "wait long background job"),
         ("./sb job-start --remote <R> --wait -- <argv...>",
-         "Submit and wait up to 300 s; needs a git checkout with a commit (--project-dir <git-repo>); exit 75 = pending: run resume_cmd.",
+         "Submit and wait up to 300 s; needs a git checkout with a commit (--project-dir <git-repo>); exit 75 = pending: run resume_cmd. "
+         "The next job in the same workspace does not keep the files this one made.",
          "wait timeout pending job start submit git checkout"),
         ("./sb job-status <id> --remote <R> --json", "Read one durable job's lifecycle.",
          "job poll state"),

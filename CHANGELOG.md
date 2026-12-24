@@ -60,6 +60,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb test MODE --remote R --config-file F` starts the Compose instance with that file, so its `memoryMB` applies. The server used the default file.
 - `sb host apply` says when it replaced the share gate and which share links stopped working: a warning on stderr and `share_links_dropped` in the result.
 - `owner source destination is unsafe` names the folder and the `chmod` command that fixes it.
+- `sb guide`, `sb run --help` and the docs say that files a run or job makes are not kept, and how to keep them.
 - `sb e2e --remote` on a server without Node.js exits 1 with `playwright_node_missing` before it uploads anything. It printed a receipt and exited 0, and the job failed two seconds later. `--help` says that a remote run returns when its jobs are accepted.
 - `sb host exec` hands `docker exec` the whole container ID, so a container that is named like another one's short ID can no longer receive the command. This part needs a migrated remote.
 - `host_exec_stdin_timeout` says what to do: add `</dev/null` when the command needs no input.

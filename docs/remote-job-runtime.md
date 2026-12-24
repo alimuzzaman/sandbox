@@ -13,6 +13,16 @@ before local metadata adoption. `job-capabilities --name` is an installed host-t
 selector, not remote selection. Invoke that metadata command on the selected server
 through the supported registered `remote ssh` command when diagnosing discovery.
 
+## Files a job makes are not kept
+
+A new job in the same workspace replaces all files there with your current source. Files
+that an earlier job made are deleted, reports and build results too. This is by design
+([0017](decisions/0017-staged-job-source.md)). To keep them:
+
+- `sb run --get PATH` runs the command and copies the files back.
+- A step in a test plan can name them as `artifacts`; fetch them with `sb job-artifact-get`.
+- Start the next job with another `--workspace` name.
+
 ## Source checkout shape
 
 Remote exec, test and job submissions push the project's committed `HEAD` plus a

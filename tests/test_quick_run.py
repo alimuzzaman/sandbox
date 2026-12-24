@@ -755,6 +755,15 @@ class EndToEnd(unittest.TestCase):
 
 
 class Registration(unittest.TestCase):
+    def test_the_guide_and_help_warn_that_made_files_are_not_kept(self):
+        def text(*argv):
+            done = run_test_process([str(ROOT / "sb"), *argv], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return " ".join(done.stdout.split())
+        self.assertIn("Files the run makes are not kept: name them with --get PATH", text("guide", "--search", "run"))
+        self.assertIn("next job in the same workspace does not keep the files", text("guide", "--search", "job"))
+        self.assertIn("other files it makes are not kept", text("run", "--help"))
+
     def test_the_guide_names_it_first_for_tests(self):
         done = run_test_process([str(ROOT / "sb"), "guide", "--search", "test"], cwd=ROOT,
                                 capture_output=True, text=True)

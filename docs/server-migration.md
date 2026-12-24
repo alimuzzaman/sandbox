@@ -204,6 +204,12 @@ the Cloudflare DNS records to the new IP, and verifies the public URL. If any st
 fails, it rolls back the DNS records and the nginx include. While the new server builds,
 the old one keeps serving.
 
+If the new server has no IPv6 address, the old server's AAAA record would keep sending
+IPv6 visitors there. After the new site is verified, apply deletes that record when
+Sandbox's saved data for the old server proves it created the record, and it is unchanged.
+Otherwise it keeps the record and prints a warning; delete it in Cloudflare yourself if it
+is old. The saved data must be on the machine that runs the apply.
+
 Proxy and TLS rule for the hosting manifest:
 
 | Need | Manifest |

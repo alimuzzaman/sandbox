@@ -5139,6 +5139,57 @@ def _retire_wildcard_records(state: dict, key: str, client) -> list[dict]:
     return keep
 
 
+def _remove_moved_site_addresses(load_state, key: str, left_over: dict, client) -> None:
+    """After a verified apply: delete the A/AAAA records the site's old server left.
+
+    ``left_over`` maps (zone id, record id) to (hostname, live record) for each address
+    record of a type this apply does not write. One is deleted only when the saved state
+    of the same project and environment on another remote proves Sandbox created it, no
+    other target saved or reserved it, and it still holds exactly what Sandbox wrote.
+    Any other record stays, with a warning. Nothing here fails the finished apply.
+    """
+    from sandbox.hosting import destroy as host_destroy
+    from sandbox.hosting.recovery.repository import reserved_hostnames
+    try:
+        # Other applies may have saved or reserved these names since this one started.
+        state = load_state()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"warning: did not check for DNS records of an old server: {exc}", file=sys.stderr)
+        return
+    site = key.split("/", 1)[-1]
+    reserved = reserved_hostnames(state, key)
+    old_rows = {}
+    for owner, record in (state.get("hosts") or {}).items():
+        if owner == key or owner.split("/", 1)[-1] != site or not isinstance(record, dict):
+            continue
+        held = host_destroy._records_held_elsewhere(state, owner)
+        for row in record.get("records") or []:
+            if (isinstance(row, dict) and "previous" in row and row["previous"] is None
+                    and isinstance(row.get("applied"), dict)
+                    and not host_destroy._record_identities(row) & held):
+                old_rows[(row.get("zone_id"), row.get("created_id"))] = row
+    for identity, (hostname, live) in left_over.items():
+        row = old_rows.get(identity)
+        what = f"{live.get('type')} record of {hostname} to {live.get('content')}"
+        if row is None:
+            reason = "Sandbox has no saved proof that it created the record"
+        elif hostname in reserved:
+            reason = f"an unfinished apply of {reserved[hostname]} holds the hostname"
+        else:
+            try:
+                outcome = host_destroy._remove_cloudflare({"_records": [row]}, client)[0]["state"]
+            except (cloudflare.CloudflareError, OSError) as exc:
+                reason = str(exc)
+            else:
+                if outcome in {"removed", "already_absent"}:
+                    print(f"removed the old server's {what}", file=sys.stderr)
+                    continue
+                reason = "it changed after Sandbox wrote it"
+        print(f"warning: kept the {what}: {reason}. This apply did not set it, so some "
+              "visitors may reach another server; delete it in Cloudflare if it is old",
+              file=sys.stderr)
+
+
 def _first_adoption_records(prior, changes: list[dict]) -> list[dict]:
     """Records for host destroy: keep what the first apply found, per managed record.
 
@@ -7142,6 +7193,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                     safe = safe.replace(secret, "[REDACTED]")
             progress(safe)
     changes: list[dict] = []
+    left_over: dict[tuple, tuple] = {}
     share_links_dropped: dict = {}
     ssl_previous: dict[str, str | None] = {}
     ssl_zone_names: dict[str, str | None] = {}
@@ -7378,6 +7430,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         zones: dict[str, dict] = {}
         zone_lookup = _ZoneLookup(client)
         fresh_hostnames: set[str] = set()
+        written_types = {(wanted["hostname"], "AAAA" if ":" in wanted["address"] else "A")
+                         for wanted in runtime["records"]}
         drift_rule = bool((validated.get("dns_coverage") or {}).get("drift_rule"))
         for wanted in runtime["records"]:
             hostname = wanted["hostname"]
@@ -7419,6 +7473,10 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                                     "applied": _applied_record(updated)})
                     continue
                 raise RuntimeError(f"declared hostname {hostname} has a conflicting CNAME to {cname_target}")
+            left_over.update({
+                (zone["id"], record["id"]): (hostname, record) for record in all_records
+                if record.get("id") and record.get("type") in {"A", "AAAA"}
+                and (hostname, record["type"]) not in written_types})
             previous = next((record for record in all_records if record.get("type") == kind), None)
             if previous is None:
                 fresh_hostnames.add(hostname)
@@ -7571,6 +7629,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         durable_save(state)
 
     hosting.apply_with_rollback(apply, rollback)
+    if left_over:
+        _remove_moved_site_addresses(recovery_repository.load, key, left_over, client)
     clock.lap("delivery_record")
     attempt.checkpoint('edge', 'edge_apply', state='observed')
     generation = (state['hosts'][key].get('hosting_operation') or {}).get('starting_generation')

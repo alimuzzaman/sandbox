@@ -4635,6 +4635,67 @@ class TestHostDnsFirstAdoption(unittest.TestCase):
             self.assertEqual(entry["applied"]["ttl"], 1 if entry["applied"]["proxied"] else 60)
             self.assertEqual(entry["applied"]["comment"], "managed by Sandbox hosting")
 
+    def _apply_moved_site(self, *, saved=None, live_change=None, extra_hosts=None, live_error=None):
+        """Apply on a new server while the hostname still has the old server's AAAA record."""
+        fixture = _HostingOwnerFixture(self)
+        hostname = fixture.runtime["records"][0]["hostname"]
+        applied = {"name": hostname, "type": "AAAA", "content": "2001:db8::1",
+                   "proxied": False, "ttl": 60, "comment": "managed by Sandbox hosting"}
+        live = {"id": "old-aaaa", **applied, **(live_change or {})}
+        row = {"zone_id": "zone-1", "previous": None, "created_id": "old-aaaa", "applied": applied}
+        site = fixture.key.split("/", 1)[1]
+        hosts = {f"oldvps/{site}": {"records": [row] if saved is None else saved(row)},
+                 **{name: record(row, hostname) for name, record in (extra_hosts or {}).items()}}
+        fixture.state["hosts"].update(hosts)
+        fixture.repository._write(fixture.state)
+        fixture.client.records.side_effect = lambda _zone, name: [live] if name == hostname else []
+        fixture.client.record.side_effect = live_error or (lambda _zone, _record: live)
+        order = MagicMock()
+        order.attach_mock(fixture.edge, "verify")
+        order.attach_mock(fixture.client.restore_record, "restore")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            fixture.apply()
+        self.assertEqual(fixture.repository.load()["hosts"][fixture.key]["edge"], {"state": "ready"})
+        return fixture.client.restore_record, errors.getvalue(), order
+
+    def test_a_moved_site_loses_the_ipv6_record_the_old_server_left(self):
+        # Feedback 50735fc8: IPv6 visitors kept reaching the old server.
+        restore, errors, order = self._apply_moved_site()
+        restore.assert_called_once_with("zone-1", None, "old-aaaa")
+        self.assertEqual([call[0] for call in order.mock_calls], ["verify", "restore"])
+        self.assertIn("removed the old server's AAAA record", errors)
+
+    def test_a_left_over_record_without_full_proof_is_kept_with_a_warning(self):
+        other = {"other/site/production": lambda row, _name: {"records": [row]}}
+        cases = {
+            "no saved row": {"saved": lambda _row: []},
+            "existed before Sandbox": {"saved": lambda row: [{**row, "previous": {"id": "old-aaaa"}}]},
+            "older row without a first state": {"saved": lambda row: [
+                {name: value for name, value in row.items() if name != "previous"}]},
+            "older row without a snapshot": {"saved": lambda row: [
+                {name: value for name, value in row.items() if name != "applied"}]},
+            "another record id": {"saved": lambda row: [{**row, "created_id": "else"}]},
+            "changed since": {"live_change": {"content": "2001:db8::2"}},
+            "saved by another target": {"extra_hosts": other},
+            "Cloudflare fails": {"live_error": hosting_cmd.cloudflare.CloudflareError("down")},
+        }
+        for name, options in cases.items():
+            with self.subTest(name):
+                restore, errors, _order = self._apply_moved_site(**options)
+                restore.assert_not_called()
+                self.assertIn("warning: kept the AAAA record of", errors)
+
+    def test_a_left_over_record_whose_name_is_reserved_is_kept(self):
+        with patch("sandbox.hosting.recovery.repository.reserved_hostnames",
+                   side_effect=lambda state, _key=None: {
+                       row["applied"]["name"]: "other/site/production"
+                       for host, record in state["hosts"].items() if host.startswith("oldvps/")
+                       for row in record["records"]}):
+            restore, errors, _order = self._apply_moved_site()
+        restore.assert_not_called()
+        self.assertIn("an unfinished apply of other/site/production holds the hostname", errors)
+
     def test_applied_record_handles_non_dict(self):
         self.assertEqual(hosting_cmd._applied_record(None), {})
         self.assertEqual(hosting_cmd._applied_record(MagicMock()), {})

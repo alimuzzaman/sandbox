@@ -31,6 +31,19 @@ class TestNativeContextDispatch(unittest.TestCase):
             ).adapter
         self.assertFalse(forged.proof_candidate)
 
+    def test_compose_says_that_it_supports_multisite(self):
+        """sb feedback 7ab2afc1: the receipt said unsupported, the guide said it works."""
+        from sandbox.application.context import runtime_service
+        from sandbox.runtimes.wordpress import capability_envelope
+        import sandbox_core as sc
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(sc, "sandbox_base", return_value=Path(directory)):
+            compose = runtime_service({})._backends.resolve(
+                "wordpress", "compose", "compose").adapter
+        self.assertEqual(capability_envelope(compose)["optional"]["wordpress.multisite"],
+                         {"supported": True})
+
     def test_checked_in_promotion_is_the_only_normal_evidence_source(self):
         from sandbox.application.context import runtime_service
         import sandbox_core as sc

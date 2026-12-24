@@ -20,7 +20,7 @@ SAFE_ALTERNATIVES = {
     "wordpress.snapshot": "Use an explicit export before recreating the instance.",
     "wordpress.mail": "Use the configured external mail capture service.",
     "wordpress.debug": "Use bounded logs and status diagnostics.",
-    "wordpress.multisite": "Use a supported single-site configuration.",
+    "wordpress.multisite": "Use the Compose runtime for a multisite network.",
     "wordpress.server-switch": "Export, recreate in the explicit mode, then import.",
     "wordpress.remote-deploy": "Use Compose remote deployment.",
     "wordpress.remote-preview": "Use Compose remote deployment.",

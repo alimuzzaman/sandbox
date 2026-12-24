@@ -1472,6 +1472,10 @@ controller.
 
 ## Multisite
 
+Multisite works on the Compose runtime (the default). RexEnv refuses a project
+with `multisite` set. `sb ensure` and `sb apply` report it as
+`wordpress.multisite`.
+
 With `multisite: true` (or `"subdirectory"` / `"subdomain"`), provisioning
 runs `wp core multisite-convert` after the single-site install, then:
 

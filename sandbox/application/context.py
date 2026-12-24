@@ -1368,7 +1368,7 @@ def runtime_service(cfg):
             "wordpress.cli", "wordpress.exec", "wordpress.rest",
             "wordpress.snapshot", "wordpress.restore", "wordpress.reset",
             "wordpress.database", "wordpress.files", "wordpress.mail",
-            "wordpress.abilities",
+            "wordpress.abilities", "wordpress.multisite",
             "wordpress.remote-deploy", "wordpress.remote-preview",
         })
     backends = RuntimeBackendRegistry()

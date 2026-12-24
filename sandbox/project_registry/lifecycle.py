@@ -122,9 +122,7 @@ def project_writer(root, directory=None):
         except BlockingIOError:
             # Same-project operations serialize by design and may take as long
             # as a Compose up; say so instead of waiting silently.
-            name = Path(canonical).name
-            print(f'{WAIT_MESSAGE} on this host ({name[1:]})' if name.startswith('.')
-                  else PROJECT_WAIT_MESSAGE, file=sys.stderr, flush=True)
+            print(PROJECT_WAIT_MESSAGE, file=sys.stderr, flush=True)
             fcntl.flock(handle, fcntl.LOCK_EX)
         held.add(canonical)
         try:

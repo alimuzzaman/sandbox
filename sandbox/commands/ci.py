@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -727,26 +727,19 @@ def _output_fields(stdout, stderr, limit: int) -> dict:
     return {"output": out}
 
 
-def _lane_workflow(workflow: Path, job_id: str, root: Path, limits, act_args) -> dict | None:
-    """The workflow of a cell that may run beside another one; None when it may not."""
+def _lane_workflow(workflow: Path, workflow_name: str | None, job_id: str, root: Path, **run) -> dict | None:
+    """The workflow of a job that is named as safe beside another run; None when it keeps the lock."""
     try:
+        if not workflow_name or not lanes.is_named(root, workflow_name, job_id):
+            return None
         data = _load_workflow(workflow)
-    except (Exception, SystemExit):  # noqa: BLE001 -- act reports a workflow it cannot read
+        reason = lanes.refusal(data, job_id, **run)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 -- the lock is always right
+        data, reason = None, str(exc)
+    if reason:
+        print(f"ci: job '{job_id}' does not run side by side: {reason}", file=sys.stderr, flush=True)
         return None
-    return data if lanes.shares_nothing(data, job_id, root, limits=limits or (), act_args=act_args or ()) else None
-
-
-@contextmanager
-def _act_lane(sc, shares_nothing: bool, limits):
-    """The lane of one act run; a cell with more memory than usual holds both."""
-    if shares_nothing:
-        with lanes.free_lane(RUNTIME_DIR) as lane:
-            yield lane
-        return
-    with sc.project_lock(RUNTIME_DIR / lanes.LANES[0]):
-        with (sc.project_lock(RUNTIME_DIR / lanes.LANES[1])
-              if lanes._memory(limits or ()) > lanes.SHARED_MEMORY else nullcontext()):
-            yield 0
+    return data
 
 
 def _run_cell_with_act(entry: dict, spec: dict, root: Path,
@@ -757,7 +750,8 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
                        container_limits: tuple[str, ...] | list[str] | None = None,
                        as_runner: bool = False,
                        output_limit: int = DEFAULT_OUTPUT_LIMIT,
-                       isolated: bool = False) -> dict:
+                       isolated: bool = False,
+                       workflow_name: str | None = None, cells: int = 1) -> dict:
     """Execute one matrix cell's job via `act` against its own ephemeral
     sandbox instance. `act` handles the FULL step semantics (matrix, if:,
     needs, services:, composite/reusable actions) — this function's only job
@@ -842,8 +836,14 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
         # Last, so nothing before it decides: no Docker socket in any job container.
         cmd += ["--container-daemon-socket=-"]
 
+    # ``act``'s Docker resources are not safely namespaced across independent
+    # host processes.  Matrix cells retain their independent workspaces and
+    # durable lifecycle, but the short act execution itself must serialize to
+    # prevent one cell's cleanup from removing another cell's runner container.
+    # Only a job named as safe leaves that lock, for a lane (sandbox/ci/lanes.py).
     sc = _core()
-    lane_workflow = _lane_workflow(patched_workflow_path, job_id, root, container_limits, extra_act_args)
+    lane_workflow = _lane_workflow(patched_workflow_path, workflow_name, job_id, root, runtime=runtime,
+                                   cells=cells, limits=container_limits or (), act_args=extra_act_args or ())
     # --isolated: act gets an environment of its own (_isolated_act_env).
     scratch = tempfile.mkdtemp(prefix="sandbox-act-isolated-") if isolated else None
     mark = {"isolated": True} if isolated else {}
@@ -857,9 +857,10 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
                 return {"status": "failed", "error": str(exc), "matrix": cell}
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(cwd, 0o700)
-        # Cells of one checkout write to the same files, so they never run together.
-        with sc.project_lock(Path(root) / "ci-act"):
-            with _act_lane(sc, lane_workflow is not None, container_limits) as lane:
+        # Runs of one checkout write to the same files, so two of them never have a lane each.
+        with nullcontext() if lane_workflow is None else sc.project_lock(Path(root) / "ci-act"):
+            with (sc.project_lock(RUNTIME_DIR / lanes.LANES[0]) if lane_workflow is None
+                  else lanes.free_lane(RUNTIME_DIR)) as lane:
                 if lane_workflow is not None:
                     lane_mark = lanes.lane_mark(RUNTIME_DIR, lane)
                     lanes.sweep(lane_mark)
@@ -1481,7 +1482,8 @@ def cmd_ci(cfg, args) -> None:
                 entry, spec, Path(root), patched_path, secrets_path,
                 allow_deploy, timeout, runtime=runtime, event=event,
                 container_limits=container_limits, as_runner=as_runner,
-                output_limit=_output_limit(args), extra_act_args=act_args, isolated=isolated),
+                output_limit=_output_limit(args), extra_act_args=act_args, isolated=isolated,
+                workflow_name=wf_path.name, cells=len(specs)),
             concurrency=concurrency, keep_on_fail=keep_on_fail,
             strict_provision=strict_provision, on_progress=_progress,
             provision_instance=provision_instance, teardown_instance=teardown_instance)

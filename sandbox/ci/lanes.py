@@ -2,9 +2,9 @@
 
 act names its containers, volumes and networks after the workflow and the job,
 and gives a job the host's network. Two runs can therefore take each other's
-containers or ports, so all of them used to wait for one lock. A cell that
-provably shares nothing gets names and a network of its own and takes whichever
-lane is free. Every other cell runs as before, one at a time, in the first lane.
+containers or ports, so each waits for one lock. A job that someone named as
+safe gets names and a network of its own and takes whichever lane is free. No
+code of the project is read to guess whether a job is safe.
 See docs/decisions/0021-ci-cells-side-by-side.md.
 """
 from __future__ import annotations
@@ -13,13 +13,14 @@ import copy
 import fcntl
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from fnmatch import fnmatchcase
 from pathlib import Path
 
-from sandbox.ci import lane_rules
 from sandbox.project_registry.lifecycle import project_lock_path
 
 # The first name is the lock every act run took before there were lanes.
@@ -29,6 +30,10 @@ WAIT_MESSAGE = "waiting for another CI run on this host"
 SHARED_MEMORY = 3 * 1024 ** 3
 # act cuts a container's name here, and the lane's mark has to be in what is left.
 _LONGEST_WORKFLOW_NAME = 40
+_MAX_CONFIG_BYTES = 1024 * 1024
+# How a remote names the copy of a checkout that one job runs in (core/_remote.py).
+_WORKSPACE_SUFFIX = re.compile(r"-workspace-[0-9a-f]{14}$")
+_SETUP_ACTION = re.compile(r"[\w.-]+/(?:action-)?setup(?:-|@|$)", re.I)
 
 
 def _memory(limits) -> int:
@@ -36,34 +41,103 @@ def _memory(limits) -> int:
     return int(given[:-1]) * 1024 ** {"k": 1, "m": 2, "g": 3}[given[-1]]
 
 
-def _opted_out(root: Path) -> bool:
-    """Whether the project's sandbox.config.* says ``"ci": {"sideBySide": false}``."""
+def _names(config: dict, key: str, file: str) -> list[str]:
+    """The list ``ci.<key>`` of a parsed config; ValueError when it is something else."""
+    block = config.get("ci")
+    names = block.get(key) if isinstance(block, dict) else block
+    if names is None:
+        return []
+    if names is block or not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise ValueError(f"ci.{key} in {file} is not a list of names")
+    return names
+
+
+def _project_names(root: Path) -> list[str]:
+    """``"ci": {"sideBySide": [...]}`` in the checkout's own sandbox.config.*: job ids."""
     from sandbox.config import descriptors
+    root = root.resolve()
     for home in (root, root.joinpath(*descriptors.CONFIG_SUBDIRECTORY)):
         if config := descriptors._first_config(home):
-            return (descriptors._load_mapping(config).get("ci") or {}).get("sideBySide", True) is not True
-    return False
+            real = config.resolve()
+            if not (real.is_relative_to(root) and real.is_file() and real.stat().st_size <= _MAX_CONFIG_BYTES):
+                raise ValueError(f"{config.name} is not a plain file of the checkout")
+            try:
+                data = descriptors._load_mapping(real)
+            except Exception:  # noqa: BLE001 -- every parser has errors of its own
+                raise ValueError(f"{config.name} cannot be read") from None
+            return _names(data, "sideBySide", config.name)
+    return []
 
 
-def shares_nothing(data: object, job_id: str, root: Path, *, limits=(), act_args=()) -> bool:
-    """Whether this job, and each job it needs, can run beside another act run. Every doubt says no."""
+def _host_names() -> list[str]:
+    """``ci.side_by_side`` in this host's sandbox.local.yml: ``project/workflow file/job id``."""
+    from sandbox.config.local_file import read_local_config
+    return _names(read_local_config() or {}, "side_by_side", "sandbox.local.yml")
+
+
+def is_named(root: Path, workflow_name: str, job_id: str) -> bool:
+    """Whether the host or the project names this job as safe beside another run.
+
+    ValueError when a list cannot be read. A project is the name of its checkout
+    folder, without what a remote adds for one job; only there ``*`` stands for any text.
+    """
+    project = _WORKSPACE_SUFFIX.sub("", Path(root).resolve().name)
+    for name in _host_names():
+        wanted, _, job = name.partition("/")
+        if job == f"{workflow_name}/{job_id}" and fnmatchcase(project, wanted):
+            return True
+    return job_id in _project_names(Path(root))
+
+
+def _host_sets_network() -> bool:
+    """Whether act's own settings on this host choose a network, which a lane must not replace."""
+    home = Path.home()
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    return any("--network" in path.read_text(errors="replace")
+               for path in (home / ".actrc", config / "act" / "actrc") if path.is_file())
+
+
+def refusal(data: dict, job_id: str, *, runtime: str, cells: int = 1, limits=(), act_args=()) -> str | None:
+    """Why a named job keeps the lock all the same; None when it gets a lane.
+
+    Only what the parsed workflow and this run say. act runs the jobs it needs too, so they count.
+    """
+    if runtime != "none":
+        return "its run has a site or instance of its own"
+    if cells > 1:
+        return "its run has more cells in the same checkout"
     try:
-        if (_memory(limits) > SHARED_MEMORY or any(item.startswith("--network") for item in act_args)
-                or len(str(data.get("name") or "")) > _LONGEST_WORKFLOW_NAME or _opted_out(Path(root))
-                or not all(isinstance(job, dict) for job in data["jobs"].values())):
-            return False
+        if _memory(limits) > SHARED_MEMORY:
+            return "it may use more than 3 GB"
+        if any(item.startswith("--network") for item in act_args) or _host_sets_network():
+            return "its network is already chosen"
+        if len(str(data.get("name") or "")) > _LONGEST_WORKFLOW_NAME:
+            return f"the workflow's name is longer than {_LONGEST_WORKFLOW_NAME} characters"
+        jobs = data["jobs"]
+        if broken := [name for name, job in jobs.items() if not isinstance(job, dict)]:
+            return f"job '{broken[0]}' is not a mapping"
         wanted, seen = [job_id], set()
         while wanted:
             name = wanted.pop()
-            if name not in seen:
-                seen.add(name)
-                job = data["jobs"][name]
-                lane_rules.check_job(data, job, root)
-                needs = job.get("needs") or []
-                wanted += [needs] if isinstance(needs, str) else needs
-        return True
-    except (lane_rules.Doubt, AttributeError, IndexError, KeyError, OSError, RecursionError, TypeError, ValueError):
-        return False
+            if name in seen:
+                continue
+            seen.add(name)
+            job = jobs[name]
+            for key, what in (("services", "has services"), ("container", "has a container of its own"),
+                              ("uses", "is a reusable workflow")):
+                if key in job:
+                    return f"job '{name}' {what}"
+            actions = [str(step.get("uses") or "") for step in job["steps"]]
+            php = next((at for at, uses in enumerate(actions) if uses.lower().startswith("shivammathur/setup-php")),
+                       len(actions))
+            if any(_SETUP_ACTION.match(uses) for uses in actions[php + 1:]):
+                # setup-php points the steps after it at the tool cache both lanes share.
+                return f"job '{name}' has a setup action after setup-php"
+            needs = job.get("needs") or []
+            wanted += [needs] if isinstance(needs, str) else needs
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return "its workflow or act's settings cannot be read"
+    return None
 
 
 def lane_mark(runtime_dir: Path, lane: int) -> str:
@@ -101,7 +175,7 @@ def with_own_names(data: dict, mark: str) -> dict:
 
 
 def act_options(lane: int, *, as_runner: bool = False) -> list[str]:
-    """What act gets for a cell that shares nothing, in its lane.
+    """What act gets for a cell in a lane.
 
     act's cache server is on the host, where a firewall may drop calls from this
     network: without it the cache steps go on, with it they hang. The second lane

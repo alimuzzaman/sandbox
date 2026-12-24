@@ -1,17 +1,16 @@
 ---
 id: 0021
-title: CI cells that share nothing run side by side, two at most
+title: CI jobs named as safe run side by side, two at most
 status: proposed
 updated: 2026-12-24
 paths:
-  - sandbox/ci/lane_rules.py
   - sandbox/ci/lanes.py
   - sandbox/commands/ci.py
   - sandbox/project_registry/lifecycle.py
   - tests/test_ci_lanes.py
 ---
 
-# 0021: CI cells that share nothing run side by side, two at most
+# 0021: CI jobs named as safe run side by side, two at most
 
 ## Scope & Non-Goals
 
@@ -25,16 +24,44 @@ WordPress instances still goes one after another (`.instance-ports`).
 - No run may remove, rename or answer for another run's container, volume,
   network or port.
 - No more load than the server's CI slice holds: 3 CPUs and 6 GB for all cells.
-- A cell that is not proven safe runs exactly as before.
+- A job that nobody named as safe runs exactly as before: same command, same lock.
 
 ## Decisions & Rejected Alternatives
 
 - **Why the lock was there.** `act` names its containers, volumes and networks
   after the workflow and the job, and gives a job the host's network. Two runs of
   one job, even from two projects, take each other's containers and ports.
-- **Chosen: two lanes.** A cell that shares nothing takes the lane that is free.
-  Every other cell takes the first lane, the lock that was there before, so an
-  older Sandbox on the same host still waits for it and is waited for.
+- **Chosen: a person names the jobs that are safe.** Two lists count, and either is
+  enough. Without them every job keeps the lock:
+  - the project's `sandbox.config.*`: `"ci": { "sideBySide": ["app", "admin"] }`, by
+    job id;
+  - the host's `$SANDBOX_HOME/sandbox.local.yml`: `ci.side_by_side`, by
+    `project/workflow file/job id`, for projects that cannot carry the setting. The
+    project is the name of the checkout's folder, without the `-workspace-<hash>` a
+    remote adds. `*` works in the project part only.
+- **What the name promises.** The job and the jobs it needs start no container, use no
+  port of the host, call nothing on the host, and do not need `act`'s cache server.
+  Sandbox does not check this.
+- **Rejected: work it out from the workflow.** Two versions were built and reviewed. A
+  list of forbidden words missed Docker behind `make`. A list of known commands, with
+  scripts and test files followed, still missed a script name in a variable, test files
+  a runner finds itself and settings files elsewhere. It also opened files of the
+  checkout without a limit, for every job.
+- **Chosen: two lanes.** A named cell takes the lane that is free. Every other cell
+  takes the first lane, the lock that was there before, so an older Sandbox on the same
+  host still waits for it and is waited for.
+- **Chosen: some named jobs keep the lock**, and one line on stderr says why. Only the
+  parsed workflow and the run itself are looked at:
+  - it, or a job it needs, has `services` or `container`, or is a reusable workflow;
+  - a setup action follows `setup-php`, which points later steps at the tool cache both
+    lanes share;
+  - a job entry in the workflow is not a mapping, or the workflow's name is over 40
+    characters;
+  - the run has a WordPress or Compose instance (any runtime but `none`), more than
+    3 GB, or more cells in the same checkout;
+  - the caller or `act`'s own settings on the host (`~/.actrc`,
+    `$XDG_CONFIG_HOME/act/actrc`) choose a network. A lane would replace a network that
+    may be there to confine the job.
 - **Chosen: names and a network of its own.** Such a cell runs a copy of the
   workflow in which each job name starts with the lane's mark, with
   `--network=bridge`. The mark is `lane<number>-<hash of Sandbox's runtime folder>`.
@@ -44,49 +71,31 @@ WordPress instances still goes one after another (`.instance-ports`).
   with that lane's mark: only the holder of the lane makes them, so their owner is
   gone. The mark stands before `act`'s 63-character cut, so a workflow name over 40
   characters keeps the lock.
-- **Chosen: an allow-list, not a list of forbidden words.** `lane_rules.py` reads the
-  job and the jobs it needs. Each action and each command of each `run` step must be
-  one it knows. It follows npm, pnpm and yarn scripts with their `pre` and `post`
-  scripts, shell scripts, and Node files with their imports. Anything else keeps the
-  lock: `make`, `just`, `task`, `sail`, `ddev`, `kind`, `sudo`, a local address,
-  workspace runs, Playwright tests, services, container options, `${{ }}` outside double
-  quotes, shell syntax it does not read, and a file it cannot find.
-- **Chosen: test runners are known, and their files are searched.** A runner's
-  settings, the files these name and the test files must not name the container
-  engine or the WordPress site (`WP_BASE_URL`, `docker.sock` and the like).
-- **Chosen: a setup action after `setup-php` keeps the lock.** `setup-php` points the
-  steps after it at the tool cache that both lanes share.
-- **Chosen: a project can opt out.** `"ci": { "sideBySide": false }` in its
-  `sandbox.config.*` gives all its cells the lock. There is no switch the other way:
-  a project cannot declare a refused job safe.
 - **Chosen: no `act` cache server for these cells.** It listens on the host, and a
   host firewall can drop calls from a container network. On xspeed-dev that left
   `actions/cache` and `setup-node` hanging until the cell timed out. Without the
-  server they say so and go on; packages are downloaded again. An
-  `actions/cache/restore` or `/save` step may need the server, so its job is refused.
+  server they say so and go on; packages are downloaded again. A job that needs the
+  cache must not be named.
 - **Chosen: the second lane has its own action and tool cache.** `act` and the setup
   actions write there without a lock another process sees.
-- **Chosen: cells of one checkout never run together.** They write the same files.
+- **Chosen: two named runs of one checkout never run together.** They write the same
+  files.
 - **Rejected: more lanes.** Two cells of 3 GB fill the slice.
 - **Rejected: services in a lane.** `act` lets a job reach them through host ports.
 
 ## Limits
 
-- The check guards against accidents. It is not a security boundary: a job that wants
-  to hide what it does can.
-- It does not see what installed packages do: their install scripts, Composer plugins,
-  and tools a test runner, bundler or linter loads.
-- It does not see test code that reaches the host without naming it, for example
-  through a helper outside the test folders or a name put together at run time. A
-  project with such tests opts out.
-- Many real jobs keep the lock. Of 12 in three projects, 4 get a lane (the Hub's `app`
-  and `admin`, xSpeed's `php` and `js`).
-- A cell with more than 3 GB takes both lanes.
+- A wrong name brings back what the lock prevents: a job's containers or ports taken by
+  another run.
+- An unnamed cell takes only the lock it always took. It can therefore run beside a
+  named one that was started by hand in the same checkout, and an unnamed cell with more
+  than 3 GB beside a named one. The CI slice still limits the total.
+- A CI worker that unpacks each run into a folder with a random name cannot be named by
+  the host's list.
 
 ## Pointers
 
-- Code: `sandbox/ci/lane_rules.py`, `sandbox/ci/lanes.py`,
-  `sandbox/commands/ci.py:_run_cell_with_act`
+- Code: `sandbox/ci/lanes.py`, `sandbox/commands/ci.py:_run_cell_with_act`
 - Tests: `tests/test_ci_lanes.py`
 
 ## Decision Log
@@ -94,5 +103,6 @@ WordPress instances still goes one after another (`.instance-ports`).
 - 2026-12-24: Proposed. Measured on xspeed-dev, one run each: two real jobs
   (the Hub's `app` and `admin`) in two checkouts took 543 s one after another and
   351 s side by side; both passed both times.
-- 2026-12-24: After review. The list of forbidden words became an allow-list, the
-  random token became the lane's mark with a sweep, and the opt-out was added.
+- 2026-12-24: After the first review. The list of forbidden words became a list of known
+  commands, and the random token became the lane's mark with a sweep.
+- 2026-12-24: After the second review. The check was removed; jobs are named instead.

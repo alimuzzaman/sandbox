@@ -6,10 +6,13 @@ with the store's code, so callers print them like every other stack refusal.
 """
 from __future__ import annotations
 
+import base64
+import functools
 import json
 import shlex
 import subprocess
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
@@ -31,6 +34,14 @@ class LifetimeRefusal(HostingRefusal):
 
 def program() -> str:
     return Path(hoststore.__file__).read_text(encoding="utf-8")
+
+
+@functools.cache
+def _packed_program() -> str:
+    """``program()`` compressed: 75 KB cost several round trips at every call."""
+    packed = base64.b64encode(zlib.compress(program().encode("utf-8"), 9)).decode("ascii")
+    return ("import base64, zlib; "
+            f"exec(compile(zlib.decompress(base64.b64decode('{packed}')), 'hoststore', 'exec'))")
 
 
 def ssh_runner(entry: dict) -> Runner:
@@ -67,7 +78,7 @@ class StoreClient:
 
     def call(self, op: str, **fields: Any) -> dict:
         request = {"op": op, "now": hoststore.to_rfc3339(self.now()), "caller": self._caller, **fields}
-        command = shlex.join(("python3", "-c", program()))
+        command = shlex.join(("python3", "-c", _packed_program()))
         try:
             result = self._runner(command, json.dumps(request, sort_keys=True))
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:

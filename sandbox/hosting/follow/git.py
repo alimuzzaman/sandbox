@@ -6,6 +6,7 @@ or prints the private half.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import re
@@ -84,6 +85,15 @@ def write_known_hosts(path: Path) -> None:
 
 
 def fingerprint(public_path: Path) -> str | None:
+    """What ``ssh-keygen -l`` prints; it is asked only for a file this cannot read."""
+    try:
+        kind, blob = public_path.read_text(encoding="ascii").split()[:2]
+        key = base64.b64decode(blob, validate=True)
+    except (OSError, ValueError):
+        key = b""
+    # The key data starts with its own type, so a damaged line does not pass.
+    if key and key[4:4 + int.from_bytes(key[:4], "big")] == kind.encode():
+        return "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
     result = _run(["ssh-keygen", "-l", "-E", "sha256", "-f", str(public_path)], timeout=15)
     fields = (result.stdout or "").split()
     return fields[1] if result.returncode == 0 and len(fields) > 1 else None

@@ -312,7 +312,9 @@ _PROBE = 'SOCKET_PROGRAM=' + repr(_SOCKET_PROBE) + '\n' + r'''
 import os, sys, json, time, subprocess, ipaddress, pathlib, re
 LIMIT=1048576
 ROWS=4096
-DEADLINE=time.monotonic()+60
+# One command may be slow on a busy server; a hung one still ends the check.
+BUDGET=45
+DEADLINE=time.monotonic()+120
 def strict_pairs(items):
     result={}
     for key,value in items:
@@ -324,7 +326,7 @@ def strict_pairs(items):
 STAGE=['start']
 class Refused(RuntimeError): pass
 def fail(kind='invalid'): raise Refused('port observation refused: '+STAGE[0]+'/'+kind)
-def attempt(args, payload=None, budget=15):
+def attempt(args, payload=None, budget=BUDGET):
     if time.monotonic()>DEADLINE: fail('deadline')
     import tempfile
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as source:
@@ -388,7 +390,7 @@ def inspect_many(ids, form=None):
     if not ids: return {}
     # The CLI looks ids up one after another: the budget grows with the batch.
     code,out,err=attempt(['docker','inspect','--type','container','--format',form or FORMAT,*ids],
-                         budget=15+0.25*len(ids))
+                         budget=BUDGET+0.25*len(ids))
     items={}
     for line in out.splitlines():
         if not line.strip(): continue
@@ -578,7 +580,7 @@ def observe_ports(runner: Callable, *, identity, runtime_dir, own_projects):
     their containers are scanned strictly (see the probe's scan()).
     """
     result = runner(probe_command(identity=identity, runtime_dir=runtime_dir,
-                                  own_projects=own_projects), timeout=90,
+                                  own_projects=own_projects), timeout=150,
                     max_output=MAX_BYTES, terminate_on_output_limit=True)
     if (result.returncode != 0 or getattr(result, "termination_reason", None)
             or getattr(result, "stdout_truncated", False)

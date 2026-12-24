@@ -14,6 +14,8 @@ import subprocess
 import threading
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from sandbox.hosting import ports
 from sandbox.hosting import server_target_selection as selection
@@ -124,7 +126,46 @@ class PortProbeScanTests(unittest.TestCase):
         probe["attempt"] = attempt
         ids = [format(i, "064x") for i in range(100)]
         probe["inspect_many"](ids)
-        self.assertEqual(budgets, [15 + 0.25 * 100])
+        self.assertEqual(budgets, [45 + 0.25 * 100])
+
+    def slow_docker_ps(self, seconds):
+        """The probe with a fake clock and a `docker ps` that takes ``seconds``."""
+        clock = SimpleNamespace(now=0.0)
+        row = json.dumps([A, "p"]) + "\n"
+
+        class DockerPs:
+            returncode = 0
+
+            def __init__(self, _args, *, stdout, **_streams):
+                self.stdout, self.ends = stdout, clock.now + seconds
+
+            def poll(self):
+                if clock.now < self.ends:
+                    return None
+                self.stdout.write(row.encode())
+                self.stdout.flush()
+                return 0
+
+            def kill(self):
+                pass
+
+            def wait(self):
+                return 0
+
+        def sleep(_seconds):
+            clock.now += 1
+        with patch.object(time, "monotonic", side_effect=lambda: clock.now), \
+                patch.object(time, "sleep", side_effect=sleep), \
+                patch.object(subprocess, "Popen", DockerPs):
+            probe = _probe()
+            return probe["listed"]()
+
+    def test_one_slow_container_list_does_not_end_the_check(self):
+        self.assertEqual(list(self.slow_docker_ps(20)), [A])
+
+    def test_a_hung_container_list_still_ends_the_check(self):
+        with self.assertRaisesRegex(RuntimeError, "/timeout"):
+            self.slow_docker_ps(10_000)
 
     def test_a_restart_loop_leaving_the_list_reserves_its_ports_as_unknown(self):
         # ocp-trial wp-setup in `Restarting (1)` dropped in and out of docker ps.

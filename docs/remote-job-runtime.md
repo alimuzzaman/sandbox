@@ -300,8 +300,14 @@ workspace folder, has no network and may only read folders and change owners
 (`chown -h`, so a symlink is changed and never followed). Then it tries once more.
 It is stopped after 60 s and uses an image the host already has: `alpine:latest`,
 `nginx:1.27-alpine`, `redis:7.4-alpine`, `caddy:2-alpine` or `php:8.3-cli`. It pulls
-nothing. Without one of them the refusal stands, and the entry must be removed or
-chowned as root on that host.
+nothing. The refusal stands, and the entry must be removed or chowned as root on that
+host, when:
+
+- none of these images is there, or Docker is older than 25;
+- Docker is rootless or maps user IDs, so its root is not the host's;
+- a container that still exists, running or stopped, mounts the workspace or a folder
+  in it. Its files, for example a database's, may need their owner. Remove the
+  container first.
 
 `workspace status|reset|destroy --remote` select the one record with the label
 that belongs to the project. Live records are searched first (up to 500), and

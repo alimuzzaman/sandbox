@@ -28,20 +28,43 @@ def _foreign_entry(path: Path) -> bool:
     return False
 
 
-def reclaim_ownership(path: Path, *, run: Callable[..., object] = subprocess.run) -> bool:
+def _in_use(folders: tuple[Path, ...], run: Callable[..., object]) -> bool:
+    """Whether a container that still exists, running or not, mounts one of these folders or something in it."""
+    listed = run(["docker", "ps", "-a", "--no-trunc", "--format", "{{.Mounts}}"],
+                 capture_output=True, text=True, check=False, timeout=15)
+    sources = [source for line in listed.stdout.splitlines() for source in line.split(",") if source.startswith("/")]
+    return listed.returncode != 0 or any(
+        Path(os.path.realpath(source)).is_relative_to(os.path.realpath(folder))
+        for source in sources for folder in folders)
+
+
+def reclaim_ownership(path: Path, *, workspace: Path | None = None,
+                      run: Callable[..., object] = subprocess.run) -> bool:
     """Give entries below ``path`` that a container wrote as another user back to this one.
 
     Only such a container can: this process has no rights over them, and Sandbox
     never uses sudo. It sees nothing of the host but ``path``, so a symlink that
     leads elsewhere ends inside the container, and ``chown -h`` changes the link
     itself. It has no network and only the rights to read folders and to chown.
-    False when there was nothing to do or it could not be done.
+    Folders mounted below ``path`` are left out (needs Docker 25; an older one refuses).
+
+    Files that a container still uses, such as the data of a stopped database,
+    are not leftovers: while one mounts ``path`` or ``workspace``, where ``path``
+    was before, nothing is touched. The same holds when the engine's root is not
+    the host's (rootless or remapped users): chown would give this user's own
+    files away. False when there was nothing to do or it could not be done.
     """
     if any(mark in str(path) for mark in ',"\n') or path.is_symlink() or not _foreign_entry(path):
         return False
     try:
         from sandbox.core._docker import docker_daemon_preflight
         if docker_daemon_preflight().get("ok") is not True:
+            return False
+        engine = run(["docker", "info", "--format", "{{json .SecurityOptions}}"],
+                     capture_output=True, text=True, check=False, timeout=15)
+        if engine.returncode != 0 or "name=rootless" in engine.stdout or "name=userns" in engine.stdout:
+            return False
+        if _in_use((path, workspace or path), run):
             return False
         for name in _OWNERSHIP_IMAGES:
             found = run(["docker", "image", "inspect", "--format", "{{.Id}}", name],
@@ -54,7 +77,8 @@ def reclaim_ownership(path: Path, *, run: Callable[..., object] = subprocess.run
         return run(
             ["docker", "run", "--rm", "--init", "--pull", "never", "--network", "none", "--read-only",
              "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_READ_SEARCH",
-             "--security-opt", "no-new-privileges", "--mount", f"type=bind,src={path},dst=/workspace",
+             "--security-opt", "no-new-privileges",
+             "--mount", f"type=bind,src={path},dst=/workspace,bind-recursive=disabled",
              "--entrypoint", "timeout", found.stdout.strip(), "-s", "KILL", str(OWNERSHIP_SECONDS),
              "find", "/workspace", "-xdev", "(", "!", "-user", str(uid), "-o", "!", "-group", str(gid), ")",
              "-exec", "chown", "-h", f"{uid}:{gid}", "{}", "+"],

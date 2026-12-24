@@ -525,7 +525,7 @@ def remove_waste(parent_fd: int, name: str, *, parent: Path | None = None) -> No
                 try:
                     _remove_entry(parent_fd, entry)
                 except PermissionError:
-                    if parent is None or not reclaim_ownership(parent / entry):
+                    if parent is None or not reclaim_ownership(parent / entry, workspace=parent / name):
                         raise
                     _remove_entry(parent_fd, entry)
             except OSError:

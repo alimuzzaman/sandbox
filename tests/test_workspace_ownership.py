@@ -63,11 +63,12 @@ class ReclaimTests(unittest.TestCase):
         self.path = Path(directory.name).resolve() / "workspace"
         (self.path / "deep").mkdir(parents=True)
         (self.path / "deep" / "file").write_text("x")
-        self.calls = []
+        self.calls, self.engine, self.mounts = [], '["name=apparmor"]', ""
 
     def run_docker(self, argv, **_kwargs):
         self.calls.append(argv)
-        return SimpleNamespace(returncode=0, stdout="sha256:abc\n", stderr="")
+        output = {"info": self.engine, "ps": self.mounts}.get(argv[1], "sha256:abc\n")
+        return SimpleNamespace(returncode=0, stdout=output, stderr="")
 
     def reclaim(self, path=None, *, uid=None, run=None):
         """As user ``uid``: another one than the files' owner makes them foreign."""
@@ -79,7 +80,7 @@ class ReclaimTests(unittest.TestCase):
         self.assertTrue(self.reclaim())
         argv = self.calls[-1]
         self.assertEqual([argv[i + 1] for i, word in enumerate(argv) if word == "--mount"],
-                         [f"type=bind,src={self.path},dst=/workspace"])
+                         [f"type=bind,src={self.path},dst=/workspace,bind-recursive=disabled"])
         self.assertEqual([argv[i + 1] for i, word in enumerate(argv) if word == "--cap-add"],
                          ["CHOWN", "DAC_READ_SEARCH"])
         for option, value in (("--network", "none"), ("--cap-drop", "ALL"), ("--pull", "never"),
@@ -88,6 +89,29 @@ class ReclaimTests(unittest.TestCase):
         self.assertFalse({"-v", "--volume", "--privileged", "-L", "-H", "sudo"} & set(argv))
         self.assertEqual(argv[argv.index("-exec") + 1:argv.index("-exec") + 3], ["chown", "-h"])
         self.assertIn("-xdev", argv)
+
+    def test_an_engine_whose_root_is_not_the_hosts_repairs_nothing(self):
+        for engine in ('["name=seccomp","name=rootless"]', '["name=userns"]'):
+            self.engine = engine
+            self.assertFalse(self.reclaim(), engine)
+        self.assertNotIn("run", [argv[1] for argv in self.calls])
+
+    def test_files_a_container_still_mounts_are_left_alone(self):
+        link = self.path.parent / "link"
+        link.symlink_to(self.path)
+        for mounts in (f"{self.path}\n", f"data,{self.path}/deep\n", f"volume\n{link}/deep\n"):
+            self.mounts = mounts
+            self.assertFalse(self.reclaim(), mounts)
+        self.assertNotIn("run", [argv[1] for argv in self.calls])
+        self.mounts = f"volume,{self.path}-other\n{self.path.parent}/else\n"
+        self.assertTrue(self.reclaim())
+
+    def test_moved_files_count_as_used_where_they_were_mounted(self):
+        from sandbox.workspaces import ownership
+        self.mounts = f"{self.path.parent}/before/data\n"
+        with READY, patch.object(ownership.os, "geteuid", return_value=os.getuid() + 1):
+            self.assertFalse(ownership.reclaim_ownership(
+                self.path, workspace=self.path.parent / "before", run=self.run_docker))
 
     def test_nothing_runs_without_a_foreign_file(self):
         self.assertFalse(self.reclaim(uid=os.getuid()))
@@ -111,7 +135,7 @@ class ReclaimTests(unittest.TestCase):
     def test_no_local_image_or_a_failed_container_is_no_repair(self):
         self.assertFalse(self.reclaim(run=lambda *_a, **_k: SimpleNamespace(returncode=1, stdout="", stderr="")))
         self.assertFalse(self.reclaim(
-            run=lambda argv, **_k: SimpleNamespace(returncode=int(argv[1] == "run"), stdout="id", stderr="")))
+            run=lambda argv, **_k: SimpleNamespace(returncode=int(argv[1] == "run"), stdout="", stderr="")))
 
 
 if __name__ == "__main__":

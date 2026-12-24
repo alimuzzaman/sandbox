@@ -18,7 +18,6 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from fnmatch import fnmatchcase
 from pathlib import Path
 
 from sandbox.project_registry.lifecycle import project_lock_path
@@ -75,6 +74,13 @@ def _host_names() -> list[str]:
     return _names(read_local_config() or {}, "side_by_side", "sandbox.local.yml")
 
 
+def checkout_lock(runtime_dir: Path, root: Path) -> Path:
+    """The lock two runs of one checkout share. Its name comes from the host's own
+    folder and the checkout's path, never from a file the checkout holds."""
+    digest = hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:16]
+    return Path(runtime_dir) / f".ci-act-checkout-{digest}"
+
+
 def is_named(root: Path, workflow_name: str, job_id: str) -> bool:
     """Whether the host or the project names this job as safe beside another run.
 
@@ -84,7 +90,8 @@ def is_named(root: Path, workflow_name: str, job_id: str) -> bool:
     project = _WORKSPACE_SUFFIX.sub("", Path(root).resolve().name)
     for name in _host_names():
         wanted, _, job = name.partition("/")
-        if job == f"{workflow_name}/{job_id}" and fnmatchcase(project, wanted):
+        if (job == f"{workflow_name}/{job_id}"
+                and re.fullmatch(".*".join(map(re.escape, wanted.split("*"))), project)):
             return True
     return job_id in _project_names(Path(root))
 

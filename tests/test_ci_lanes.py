@@ -207,6 +207,27 @@ class NamedTests(LaneCase):
         self.host = {"ci": {"side_by_side": ["one/*/test", "one/ci.yml/*"]}}
         self.assert_keeps_the_lock(self.checkout("one"))
 
+    def test_only_a_star_stands_for_other_text(self):
+        root = self.checkout("one")
+        for pattern in ("on?/ci.yml/test", "[a-z]ne/ci.yml/test", "o[n]e/ci.yml/test"):
+            self.host = {"ci": {"side_by_side": [pattern]}}
+            self.assert_keeps_the_lock(root)
+
+    def test_a_link_in_the_checkout_does_not_choose_the_lock(self):
+        root, other = self.checkout("one"), self.checkout("other")
+        for target in (other, ci.RUNTIME_DIR / ".ci-act", ci.RUNTIME_DIR / ".ci-act-2"):
+            link = root / "ci-act"
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(target)
+            self.locks.clear()
+            self.assert_gets_a_lane(root)
+            held = [Path(lock).resolve() for lock in self.locks]
+            self.assertEqual(self.locks[0], ci.lanes.checkout_lock(ci.RUNTIME_DIR, root))
+            self.assertEqual(self.locks[0].parent, ci.RUNTIME_DIR)
+            self.assertNotIn(Path(target).resolve(), held[:1])
+            self.assertNotIn(other.resolve(), held)
+
     def test_the_project_names_its_jobs(self):
         self.host = None
         root = self.checkout("one")

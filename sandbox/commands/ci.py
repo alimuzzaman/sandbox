@@ -858,7 +858,7 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(cwd, 0o700)
         # Runs of one checkout write to the same files, so two of them never have a lane each.
-        with nullcontext() if lane_workflow is None else sc.project_lock(Path(root) / "ci-act"):
+        with nullcontext() if lane_workflow is None else sc.project_lock(lanes.checkout_lock(RUNTIME_DIR, root)):
             with (sc.project_lock(RUNTIME_DIR / lanes.LANES[0]) if lane_workflow is None
                   else lanes.free_lane(RUNTIME_DIR)) as lane:
                 if lane_workflow is not None:

@@ -1144,7 +1144,10 @@ def _emit(payload: dict, as_json: bool) -> None:
             f"{_human_bytes(capacity.get('total_bytes'))}; "
             f"available {_human_bytes(capacity.get('available_bytes'))}"
         )
-        _emit_unattributed(capacity, summary)
+        if data.get("storage_groups"):
+            _emit_storage_groups(data["storage_groups"], target.get("name"))
+        else:
+            _emit_unattributed(capacity, summary)
         print(
             f"  reclaimable {_human_bytes(summary.get('reclaimable_bytes'))}; "
             f"unknown {_human_bytes(summary.get('unknown_bytes'))}"
@@ -1219,6 +1222,26 @@ def _emit(payload: dict, as_json: bool) -> None:
             f"observed reclaimed "
             f"{_human_bytes(data.get('observed_reclaimed_bytes'))}"
         )
+
+
+def _emit_storage_groups(report: dict, remote: str | None) -> None:
+    """What fills the disk, one line per group, then what no group explains."""
+    age = report.get("index_age_seconds")
+    scan = f"sb resources status --remote {remote} --deep --refresh --budget 1800 --detach"
+    if age is None:
+        print(f"  no saved scan of this disk yet; start one: {scan}")
+    else:
+        partial = "" if report.get("index_complete") else " (that scan did not finish)"
+        print(f"  what uses the space, from the scan saved {age / 3600:.1f} h ago{partial}:")
+    for item in report.get("groups") or ():
+        measured = item.get("bytes")
+        size = "not measured" if measured is None else _human_bytes(measured)
+        live = "  (measured now)" if item.get("source") == "live" and measured is not None else ""
+        print(f"  {size:>14}  {item.get('label')}{live}")
+    print(f"  {_human_bytes(report.get('unexplained_bytes')):>14}  unexplained")
+    if age is not None:
+        print("    look at: data written since that scan, and deleted files a process still "
+              f"holds open (--deep lists them). New scan: {scan}")
 
 
 def _emit_unattributed(capacity: dict, summary: dict) -> None:

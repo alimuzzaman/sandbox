@@ -125,6 +125,22 @@ Use fast status for capacity and cheap inventory:
 ./sb resources status --remote scaleway-sandbox --json
 ```
 
+On a remote, every status starts with what uses the space, one line per group:
+Docker images and container layers, Docker build cache, Docker volumes, workspaces,
+deploy sources, hosted stacks (their files), other Sandbox data, Miu folders, other
+home folders, and the system. The sizes come from the scan of the whole disk that the
+daily cleanup saves on the server, and the first line says how old that scan is. Only
+the build cache is measured live, because the scan cannot tell it from image layers
+(`--fast` does not ask Docker: images and build cache are then one line). These lines
+are sent before any slow step, so they are there even when the budget runs out.
+
+The last line, `unexplained`, is the used space that no group covers: data written since
+the scan, deleted files that a process still holds open, and file system overhead. A new
+scan (`--deep --refresh --budget 1800 --detach`) brings it up to date. A group without a
+number says `not measured`. JSON has the same data in `data.storage_groups`; the values in
+`data.summary` keep their old meaning. The server must run a Sandbox release that has this;
+an older one gives the plain total.
+
 Use a bounded thorough scan when worktrees, private engine volumes, backups, or
 other slow categories need measurement:
 
@@ -182,7 +198,8 @@ on the host itself, under `$SANDBOX_HOME/runtime/resources/directory-index.json`
   atomically. After the walk, one bounded multi-path `du -s` pass resolves
   worktree, runtime, and Docker-volume resource IDs; subsequent cache reads
   replay those measurements with their provenance.
-- Plain `--deep` reuses a cached index younger than 6 hours and otherwise walks
+- Plain `--deep` on a remote reuses a cached index younger than 36 hours, so last
+  night's scan answers it; on this machine the limit is 6 hours. Otherwise it walks
   within its own budget, writing whatever it completed. A truncated walk is
   never allowed to replace a complete one.
 - Every report states the index provenance: `source` (`scan`, `cache`,

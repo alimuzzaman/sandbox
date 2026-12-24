@@ -191,6 +191,17 @@ class PartlyLoadedCliTests(unittest.TestCase):
                      ["host", "logs"], ["job-capabilities"], ["guide"]):
             self.assertEqual(manifest.sufficient_modules(argv), everything, argv)
 
+    def test_the_hosted_status_reads_load_one_module(self):
+        for words in (["host", "stack", "list"], ["host", "follow", "status"], ["host", "follow", "status-direct"]):
+            self.assertEqual(manifest.sufficient_modules([*words, "--json"]), ("sandbox.commands.hosting",))
+        for words in (["host", "stack", "up"], ["host", "follow", "remove"], ["host", "stack"], ["host", "list"]):
+            self.assertEqual(manifest.sufficient_modules(words), manifest.BUILTIN_COMMAND_MODULES)
+        result = self.sb("host", "stack", "list", "--remote", "nowhere", "--json", trace=True)
+        self.assertEqual(json.loads(result.stdout)["ok"], False, result.stderr[-2000:])
+        self.assertNotIn("| sandbox.recovery.context", " ".join(result.stderr.split()))
+        usage = self.sb("host", "stack", "list", "--no-such-option")
+        self.assertIn("publisher-proof", usage.stderr)
+
     def test_every_job_read_is_owned_by_the_module_it_loads(self):
         from sandbox.registry import COMMAND_SPECS
         manifest.load_builtin_commands()

@@ -76,6 +76,7 @@ class ProviderSnapshot:
     deep_attribution: DeepAttribution | None = None
     capacity_scope_id: str | None = None
     reclaim: dict | None = None
+    storage_groups: dict | None = None
 
 
 @dataclass(frozen=True)

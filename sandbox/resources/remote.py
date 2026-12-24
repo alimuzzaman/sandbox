@@ -57,7 +57,10 @@ ENVELOPE = None
 # reports every category that already finished.
 PROGRESS = None
 DIRECTORY_CACHE_PATH = RUNTIME / "resources" / "directory-index.json"
-DIRECTORY_CACHE_TTL = max(float(REQUEST.get("directory_cache_ttl") or 21600), 0)
+# A deep status takes the walk the nightly cleanup saved: walking a large host
+# again takes 20 minutes, so it never fits an interactive budget.
+DIRECTORY_CACHE_TTL = max(float(REQUEST.get("directory_cache_ttl") or (
+    129600 if REQUEST.get("deep") else 21600)), 0)
 DIRECTORY_CACHE_MODE = str(REQUEST.get("directory_cache") or "auto")
 # Keep each inspect response comfortably below the bounded stdout cap.  A
 # large container environment or mount list must not invalidate every row.
@@ -2305,6 +2308,90 @@ def docker_storage_resources(thorough):
         outcome["reason"] = "docker_data_root_unavailable"
     return resources, [outcome]
 
+MIU_FOLDER = re.compile(r"\.?miu(?:[-_.].*)?")
+BUILD_CACHE_BYTES = False
+
+
+def build_cache_bytes():
+    # Measured once and live: the index cannot tell cache layers from image
+    # layers.  `docker system df` also sizes every volume and takes 20 seconds.
+    global BUILD_CACHE_BYTES
+    if BUILD_CACHE_BYTES is False:
+        code, output, _err = (127, "", "") if FAST else run(
+            ["docker", "buildx", "du"], min(max(BUDGET_SECONDS * 0.2, 1), 8))
+        # Docker prints decimal units: 1 GB is 10**9 bytes.
+        total = re.search(r"^Total:\s*([0-9.]+)([kMGT]?)B\s*$", output, re.M) \
+            if code == 0 else None
+        BUILD_CACHE_BYTES = int(float(total.group(1)) * 1000 ** " kMGT".index(
+            total.group(2) or " ")) if total else None
+    return BUILD_CACHE_BYTES
+
+
+def storage_groups(used_bytes):
+    # Say what fills the root filesystem, from the index the last full walk
+    # saved.  None is "not measured"; a complete index without a row means the
+    # folder is absent or below the index's row floor.
+    entry = ((directory_cache_read() or {}).get("mounts") or {}).get("/")
+    entry = entry if isinstance(entry, dict) and isinstance(entry.get("rows"), list) else {}
+    complete = entry.get("complete") is True
+    sizes = {str(row[1]): int(row[0]) for row in entry.get("rows") or ()
+             if isinstance(row, (list, tuple)) and len(row) == 2}
+
+    def total(*paths):
+        found = [sizes.get(str(path), 0 if complete else None) for path in paths]
+        return None if None in found else sum(found)
+
+    def less(whole, *parts):
+        return None if whole is None or None in parts else max(whole - sum(parts), 0)
+
+    docker = docker_data_root() or Path("/var/lib/docker")
+    volumes = total(docker / "volumes")
+    cache = build_cache_bytes() if entry else None
+    layers = less(total(docker, "/var/lib/containerd"), volumes or 0, cache or 0)
+    checkouts = [path for path in sizes if path.startswith(str(DEPLOY) + "/")
+                 and "/" not in path[len(str(DEPLOY)) + 1:]
+                 and any(marker in path for marker in WORKSPACE_MARKERS)]
+    workspaces = total(RUNTIME / "workspaces", *checkouts)
+    stacks = total(DEPLOY / "hosts", RUNTIME / "hosting", RUNTIME / "stacks")
+    sources = less(total(DEPLOY), total(DEPLOY / "hosts", *checkouts))
+    tool = less(total(HOME), workspaces, stacks, sources)
+
+    def miu_folder(path):
+        parts = path.strip("/").split("/")
+        return len(parts) in (2, 3) and MIU_FOLDER.fullmatch(parts[-1]) \
+            and not any(MIU_FOLDER.fullmatch(part) for part in parts[:-1]) \
+            and not inside(Path(path), HOME)
+
+    miu = [path for path in sizes if miu_folder(path)]
+    homes = less(total("/home"), total(*[path for path in miu if path.startswith("/home/")]),
+                 total(HOME) if inside(HOME, Path("/home")) else 0)
+    known = (layers, cache or 0, volumes, workspaces, sources, stacks, tool, total(*miu), homes)
+    groups = [{"id": name, "label": label, "bytes": measured, "source": source}
+              for name, label, measured, source in (
+        ("docker_images", "Docker images and container layers"
+         + (" (build cache included)" if cache is None else ""), layers, "index"),
+        ("docker_build_cache", "Docker build cache", cache, "live"),
+        ("docker_volumes", "Docker volumes", volumes, "index"),
+        ("workspaces", "workspaces", workspaces, "index"),
+        ("deploy_sources", "deploy sources", sources, "index"),
+        ("hosted_stacks", "hosted stacks (files)", stacks, "index"),
+        ("sandbox_other", "Sandbox: jobs, releases, other", tool, "index"),
+        ("miu", "Miu folders (outside Sandbox)", total(*miu), "index"),
+        ("home_other", "other home folders (outside Sandbox)", homes, "index"),
+        ("system", "system and other (outside Sandbox)",
+         less(sizes.get("/"), *known), "index"),
+    )]
+    created = entry.get("created_at")
+    return {
+        "index_age_seconds": max(int(time.time() - created), 0)
+        if isinstance(created, (int, float)) else None,
+        "index_complete": complete,
+        "groups": groups,
+        "unexplained_bytes": max(
+            used_bytes - sum(item["bytes"] or 0 for item in groups), 0),
+    }
+
+
 LEASE_DIR = RUNTIME / "resources" / "leases"
 DELETION_DIR = RUNTIME / "resources" / "deletions"
 # Kept in lockstep with sandbox/resources/host_guard.py (parity-tested).  The
@@ -3667,6 +3754,13 @@ def scan():
         "deep_attribution": None,
     }
     emit(ENVELOPE)
+    show_groups = not targeted and focus is None and REQUEST.get("storage_groups") is True
+    if show_groups:
+        # Next, so a probe killed in a later step still says what fills the disk.
+        try:
+            ENVELOPE["storage_groups"] = storage_groups(capacity["used_bytes"])
+        except Exception:
+            ENVELOPE["storage_groups"] = None
     # Read before any evidence: a checkout that replaces this one later must
     # not inherit what was observed about it.
     reviewed_checkout = checkout_identity(target_locator) if target_kind == "worktree" else None
@@ -3726,6 +3820,9 @@ def scan():
             )
             # Later checkpoints and a failure record keep the finished result.
             ENVELOPE["deep_attribution"] = deep
+            if show_groups:
+                # This pass may have saved a newer index.
+                ENVELOPE["storage_groups"] = storage_groups(capacity["used_bytes"])
         except Exception:
             outcomes.append({
                 "category": "deep_attribution", "status": "unavailable",
@@ -4365,6 +4462,7 @@ def scan():
         "category_outcomes": outcomes,
         "drift": None,
         "deep_attribution": deep,
+        "storage_groups": ENVELOPE.get("storage_groups"),
         "reclaim": reclaim,
     }
 
@@ -4827,6 +4925,8 @@ class RemoteResourceAdapter:
             "deep": bool(deep),
             "cancelled": self._cancelled(cancelled),
             "directory_cache": directory_cache or "auto",
+            # Older servers ignore it and answer without the groups.
+            "storage_groups": focus is None,
         }, budget_seconds + 5, cancellation=cancelled)
         payload = _salvage_payload(response.stdout)
         if payload is None:
@@ -4863,6 +4963,7 @@ class RemoteResourceAdapter:
             DeepAttribution.from_dict(payload.get("deep_attribution")),
             payload.get("capacity_scope_id"),
             payload.get("reclaim"),
+            payload.get("storage_groups"),
         )
 
     # -- reclamation ------------------------------------------------------

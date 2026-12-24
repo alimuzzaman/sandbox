@@ -438,6 +438,7 @@ class ResourceService:
                 inventory_status=network_outcome,
             ),
             reclaim=_reclaim_report(snapshot, snapshot.capacity),
+            storage_groups=getattr(snapshot, "storage_groups", None),
         )
 
     def status(

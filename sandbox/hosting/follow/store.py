@@ -248,13 +248,18 @@ class FollowStore:
                 pairs.add((row["attempt"], row["job_id"]))
         return pairs
 
-    def audit_tail(self, name: str, limit: int = 10) -> list[dict]:
+    def audit_lines(self) -> list[str]:
+        """The whole audit log. A caller that needs several tails reads it once."""
         try:
-            lines = self.audit_path.read_text().splitlines()
+            return self.audit_path.read_text().splitlines()
         except FileNotFoundError:
             return []
+
+    def audit_tail(self, name: str, limit: int = 10, lines: list[str] | None = None) -> list[dict]:
         rows = []
-        for line in reversed(lines):
+        for line in reversed(self.audit_lines() if lines is None else lines):
+            if name not in line:  # names are plain ASCII, so JSON never escapes them
+                continue
             try:
                 row = json.loads(line)
             except json.JSONDecodeError:

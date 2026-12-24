@@ -240,6 +240,16 @@ class OwnerCommandTests(FollowCase):
         self.assertEqual(len(self.installs), 2)
         self.assertEqual(self.audit_events(), ["add", "status", "pause", "resume", "run_now"])
 
+    def test_status_reads_the_audit_log_once_for_all_follows(self):
+        for name in ("one", "two", "three"):
+            self.add(name=name)
+        expected = {name: self.store.audit_tail(name, 5) for name in ("one", "two", "three")}
+        with patch.object(self.store, "audit_lines", wraps=self.store.audit_lines) as read:
+            payload = host_follow._status(owner_args("status", name=None))
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual({row["name"]: row["audit"] for row in payload["follows"]}, expected)
+        self.assertTrue(all(expected.values()))
+
     def test_the_installed_owner_reads_status_without_a_job(self):
         """`--here` gives what the server CLI job gave, and audits it."""
         self.add()

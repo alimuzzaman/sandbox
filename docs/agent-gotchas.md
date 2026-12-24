@@ -91,7 +91,7 @@ An unprivileged process cannot kill a `sudo -n <cmd>` child: killing `sudo` leav
 
 ## 22. Host storage attribution
 
-Host attribution: `sb resources status --fast` (cached index, seconds) / `--refresh` (rebuild it). The daily cleanup and the panel's Full rescan rebuild it in the `sandbox-storage-index` user unit (`sandbox/resources/index_refresh.py`); a truncated walk never replaces a complete index. `docker system df` does NOT cover `/var/lib/containerd`.
+Host attribution: `sb resources status --remote R` starts with one line per group (Docker images, build cache, volumes, workspaces, stacks, Miu, the rest) from the saved scan, with its age and an `unexplained` rest. `--fast` (cached index, seconds) / `--refresh` (rebuild it). The daily cleanup and the panel's Full rescan rebuild it in the `sandbox-storage-index` user unit (`sandbox/resources/index_refresh.py`); a truncated walk never replaces a complete index. `docker system df` does NOT cover `/var/lib/containerd`.
 
 ## 23. Reclaiming host storage
 

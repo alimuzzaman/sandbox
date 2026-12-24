@@ -36,12 +36,40 @@ def program() -> str:
     return Path(hoststore.__file__).read_text(encoding="utf-8")
 
 
+# Runs the program and sends a long reply compressed too: the list of a busy
+# server is 70 KB, several round trips on a slow line.
+_UNPACK_AND_RUN = """import base64, contextlib, io, sys, zlib
+out, code = io.StringIO(), 0
+try:
+    with contextlib.redirect_stdout(out):
+        exec(compile(zlib.decompress(base64.b64decode('PACKED')), 'hoststore', 'exec'))
+except SystemExit as stop:
+    code = stop.code
+text = out.getvalue()
+if len(text) > 4096:
+    text = 'z:' + base64.b64encode(zlib.compress(text.encode())).decode() + '\\n'
+sys.stdout.write(text)
+sys.exit(code)"""
+
+
+def _reply(stdout: str) -> dict | None:
+    """The store's last JSON line, sent as it is or compressed; None without one."""
+    lines = [line for line in stdout.splitlines() if line.strip().startswith(("{", "z:"))]
+    try:
+        text = lines[-1].strip() if lines else "null"
+        if text.startswith("z:"):
+            text = zlib.decompress(base64.b64decode(text[2:], validate=True)).decode("utf-8")
+        payload = json.loads(text)
+    except (ValueError, zlib.error):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 @functools.cache
 def _packed_program() -> str:
     """``program()`` compressed: 75 KB cost several round trips at every call."""
     packed = base64.b64encode(zlib.compress(program().encode("utf-8"), 9)).decode("ascii")
-    return ("import base64, zlib; "
-            f"exec(compile(zlib.decompress(base64.b64decode('{packed}')), 'hoststore', 'exec'))")
+    return _UNPACK_AND_RUN.replace("PACKED", packed)
 
 
 def ssh_runner(entry: dict) -> Runner:
@@ -83,12 +111,8 @@ class StoreClient:
             result = self._runner(command, json.dumps(request, sort_keys=True))
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             raise LifetimeRefusal(UNAVAILABLE, f"the remote lifetime store is unreachable: {exc}"[:400]) from None
-        lines = [line for line in (result.stdout or "").splitlines() if line.strip().startswith("{")]
-        try:
-            payload = json.loads(lines[-1]) if lines else None
-        except json.JSONDecodeError:
-            payload = None
-        if not isinstance(payload, dict):
+        payload = _reply(result.stdout or "")
+        if payload is None:
             detail = (result.stderr or result.stdout or "no output").strip()[-300:]
             raise LifetimeRefusal(UNAVAILABLE, f"the remote lifetime store gave no result "
                                   f"(exit {result.returncode}): {detail}")

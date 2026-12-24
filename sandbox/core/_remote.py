@@ -3751,7 +3751,7 @@ def remote_diagnostics(remote: dict, *, timeout: int = 10,
             if response.status != 200:
                 raise RuntimeError(f"remote diagnostics returned HTTP {response.status}")
             payload = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError) as exc:
         raise RuntimeError("remote diagnostics endpoint is unreachable" + _dns_detail(exc)) from exc
     if not isinstance(payload, dict) or payload.get("ok") is not True:
         raise RuntimeError("remote diagnostics returned an invalid payload")

@@ -1,4 +1,5 @@
 """Loopback wire fixtures for selected Tailnet control requests, no real nodes."""
+import http.client
 import http.server
 import socket
 import threading
@@ -127,3 +128,14 @@ class PrimaryControlEndpointTests(unittest.TestCase):
         self.assertEqual(result['status'], 401)
         self.assertEqual(len(self.requests['selected']), 1)
         self.assertEqual(self.requests['other'], [])
+
+
+class BrokenDiagnosticsAnswerTests(unittest.TestCase):
+    def test_an_answer_that_breaks_off_is_the_normal_error(self):
+        entry = {'control_url': 'https://control.example.test', 'bearer_token': 'x'}
+        for error in (http.client.IncompleteRead(b''), http.client.RemoteDisconnected('gone'),
+                      http.client.BadStatusLine('')):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(_remote, '_control_primary_open', side_effect=error), \
+                    self.assertRaisesRegex(RuntimeError, 'endpoint is unreachable'):
+                _remote.remote_diagnostics(entry)

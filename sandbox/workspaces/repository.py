@@ -502,6 +502,7 @@ class WorkspaceRepository:
         try:
             os.fchmod(descriptor, 0o600)
             deadline = time.monotonic() + float(timeout_seconds)
+            swapped = False
             while True:
                 try:
                     fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -509,9 +510,18 @@ class WorkspaceRepository:
                         break
                     # The holder before us removed the file (forget_request):
                     # a lock on it excludes nobody, so take the current one.
+                    # One swap is the normal case; a path that never matches
+                    # (a link) must not spin past the deadline.
+                    if swapped and time.monotonic() >= deadline:
+                        raise WorkspaceIndexError(
+                            "workspace_busy",
+                            "workspace operation lock is already held",
+                        )
+                    swapped = True
                     current = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
                     os.close(descriptor)
                     descriptor = current
+                    time.sleep(0.01)
                 except BlockingIOError as exc:
                     if time.monotonic() >= deadline:
                         raise WorkspaceIndexError(

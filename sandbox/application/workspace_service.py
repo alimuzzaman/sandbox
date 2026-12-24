@@ -2498,15 +2498,15 @@ class WorkspaceService:
             leaf = repo.legacy_root / record.namespace / label
             if (record.path != str(leaf / "workspace.json") or leaf.is_symlink()
                     or leaf.parent.is_symlink()
-                    or (leaf.exists() and os.listdir(leaf) != ["workspace.json"])):
+                    or (leaf.exists() and os.listdir(leaf) not in (["workspace.json"], []))):
                 return False
             if job_repository.list(limit=1, project_identity=identity, workspace_label=label,
                                    active_only=True):
                 return False
             # Files first: a failure here leaves the row, and the next sweep
-            # tries again.
+            # tries again, also when only the empty folder is left.
             if leaf.exists():
-                (leaf / "workspace.json").unlink()
+                (leaf / "workspace.json").unlink(missing_ok=True)
                 leaf.rmdir()
             repo.forget_request(workspace_id, key)
         return True

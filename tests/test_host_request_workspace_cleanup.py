@@ -126,6 +126,25 @@ class RequestWorkspaceCleanupTests(unittest.TestCase):
         self.assertTrue(self.service.retention_sweep(retention_days=0)["ok"])
         self.assertEqual(self.traces(), self.before)
 
+    def test_a_sweep_that_stopped_after_the_file_is_finished_by_the_next(self):
+        _job_id, record = self.job("one")
+        Path(record.path).unlink()
+        self.assertTrue(self.service.retention_sweep(retention_days=0)["ok"])
+        self.assertEqual(self.traces(), self.before)
+
+    def test_a_lock_path_that_is_a_link_is_refused_at_the_deadline(self):
+        import time
+        key = "linked"
+        path = self.index._lock_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        (path.parent / "elsewhere").write_text("")
+        path.symlink_to(path.parent / "elsewhere")
+        started = time.monotonic()
+        with self.assertRaises(WorkspaceIndexError):
+            with self.index.operation_lock(key, timeout_seconds=0.2):
+                pass
+        self.assertLess(time.monotonic() - started, 2)
+
     def test_a_lock_on_a_removed_file_excludes_nobody_and_is_not_used(self):
         key, record = "request", self.index.register("p", "one")
         waiting, entered = threading.Event(), threading.Event()

@@ -6160,6 +6160,31 @@ def _edge_retry_pause(stop: "threading.Event | None") -> None:
 
 # Routes verified at once by _verify_edge; 1 restores the serial order.
 _EDGE_VERIFY_WORKERS = 8
+_EDGE_VERIFY_ATTEMPTS = 30
+
+
+def _wait_for_route_answer(opener, request, *, accepts,
+                           stop: "threading.Event | None" = None) -> BaseException | None:
+    """Ask up to 30 times, 10 seconds apart. None once answered, else the last error.
+
+    ``accepts`` names the HTTP error codes that count as an answer. Cloudflare can
+    need several minutes to activate edge certificates after proxying a previously
+    DNS-only alias for the first time.
+    """
+    last_error = None
+    for _ in range(_EDGE_VERIFY_ATTEMPTS):
+        try:
+            with opener.open(request, timeout=15) as response:
+                if 200 <= response.status < 400:
+                    return None
+        except urllib.error.HTTPError as exc:
+            if accepts(exc.code):
+                return None
+            last_error = exc
+        except Exception as exc:  # Edge propagation is external and transient.
+            last_error = exc
+        _edge_retry_pause(stop)
+    return last_error
 
 
 def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enabled: bool,
@@ -6182,24 +6207,10 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
         "User-Agent": "Mozilla/5.0 (compatible; Sandbox hosting verification)",
     }
     request = urllib.request.Request(endpoint, method="GET", headers=request_headers)
-    last_error = None
-    # Cloudflare can need several minutes to activate edge certificates after
-    # proxying a previously DNS-only alias for the first time.
-    for _ in range(30):
-        try:
-            with opener.open(request, timeout=15) as response:
-                if 200 <= response.status < 400:
-                    last_error = None
-                    break
-        except urllib.error.HTTPError as exc:
-            if (300 <= exc.code < 400
-                    or (basic_auth_enabled and route.get("mode") == "serve" and exc.code == 401)):
-                last_error = None
-                break
-            last_error = exc
-        except Exception as exc:  # Edge propagation is external and transient.
-            last_error = exc
-        _edge_retry_pause(stop)
+    last_error = _wait_for_route_answer(
+        opener, request, stop=stop,
+        accepts=lambda code: 300 <= code < 400 or (
+            basic_auth_enabled and route.get("mode") == "serve" and code == 401))
     if last_error:
         # Do not stringify an exception carrying a request object: some
         # urllib implementations include its headers in ``repr``.  The
@@ -6221,20 +6232,14 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
             method="GET",
             headers={**request_headers, "Authorization": f"Basic {encoded}"},
         )
-        auth_error = None
-        try:
-            with opener.open(auth_request, timeout=15) as response:
-                if 200 <= response.status < 400:
-                    auth_error = None
-                else:
-                    auth_error = f"HTTP {response.status}"
-        except urllib.error.HTTPError as exc:
-            auth_error = f"HTTP {exc.code}"
-        except Exception:
-            auth_error = "route unavailable"
+        # The same wait as above: right after a new record, one edge address can
+        # answer while the next one still returns 530.
+        auth_error = _wait_for_route_answer(
+            opener, auth_request, stop=stop, accepts=lambda code: False)
         if auth_error:
             raise RuntimeError(
-                f"authenticated edge verification failed for {route['hostname']}: {auth_error}"
+                f"authenticated edge verification failed for {route['hostname']}: "
+                f"{_edge_failure_detail(auth_error)}"
             )
 
 

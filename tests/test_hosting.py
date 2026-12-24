@@ -4133,6 +4133,38 @@ class TestHostingManifest(unittest.TestCase):
         self.assertNotIn(secret, authenticated_request.full_url)
         self.assertNotIn(secret, repr(authenticated_request))
 
+    def _authenticated_probe(self, answers):
+        """Run the Basic Auth probe against scripted answers; (opener, pauses, error)."""
+        def http_error(code):
+            return urllib.error.HTTPError("https://example.test/", code, "x", {}, io.BytesIO())
+        ready = MagicMock(status=200)
+        ready.__enter__.return_value = ready
+        error = None
+        with patch("sandbox.commands.hosting.urllib.request.build_opener") as build_opener, \
+                patch.object(hosting_cmd.time, "sleep") as sleep:
+            opener = build_opener.return_value
+            opener.open.side_effect = [
+                ready if code == 200 else http_error(code) for code in answers]
+            try:
+                hosting_cmd._verify_edge(
+                    [{"hostname": "example.test", "mode": "serve"}],
+                    basic_auth_enabled=True,
+                    basic_auth_credentials=("operator", "do-not-print-this-secret"))
+            except RuntimeError as exc:
+                error = exc
+        return opener.open.call_count, sleep.call_count, error
+
+    def test_basic_auth_edge_probe_waits_for_a_slow_edge_address(self):
+        calls, pauses, error = self._authenticated_probe([401, 530, 530, 200])
+        self.assertIsNone(error)
+        self.assertEqual((calls, pauses), (4, 2))
+
+    def test_basic_auth_edge_probe_stops_after_thirty_tries(self):
+        calls, _, error = self._authenticated_probe([401] + [530] * 30)
+        self.assertEqual(calls, 31)
+        self.assertEqual(
+            str(error), "authenticated edge verification failed for example.test: HTTP 530")
+
 
     def test_host_apply_and_recovery_share_target_single_flight(self):
         from sandbox.hosting.recovery.repository import RecoveryRepository

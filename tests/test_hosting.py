@@ -4133,6 +4133,40 @@ class TestHostingManifest(unittest.TestCase):
         self.assertFalse(drift["records"][0]["exists"])
         client.current_ssl_mode.assert_not_called()
 
+    def _guarded_plan(self, live):
+        validated = {
+            "project": "project", "environment": "production",
+            "routes": [{"hostname": name, "mode": "serve"} for name in live],
+            "cloudflare": {"proxied": False}, "healthcheck": {"path": "/"},
+            "basic_auth": None, "deploy": {},
+            "secrets": {"required": {}, "generated": {}}}
+        client = MagicMock()
+        client.zone.return_value = {"id": "zone-1", "name": "example.test"}
+        client.records.side_effect = lambda _zone, hostname: live[hostname]
+        with patch.object(hosting_cmd.cloudflare, "cloudflare_token", return_value="configured"), \
+                patch.object(hosting_cmd.cloudflare, "Client", return_value=client), \
+                patch.object(hosting_cmd, "can_operate_host", return_value=True):
+            return hosting_cmd._guarded_host_apply_plan(
+                validated, {"origin_ipv4": "203.0.113.10"}, "myvps", allow_zone_ssl_change=False)
+
+    def test_a_worker_managed_record_refuses_the_apply_before_any_change(self):
+        # Feedback 83cca354: the apply changed www first and then hit the apex.
+        with self.assertRaises(hosting.HostingRefusal) as caught:
+            self._guarded_plan({
+                "www.example.test": [],
+                "example.test": [{"id": "worker-1", "type": "AAAA", "name": "example.test",
+                                  "content": "100::", "proxied": True,
+                                  "meta": {"read_only": True}}]})
+        self.assertEqual(caught.exception.code, "dns_record_provider_managed")
+        self.assertIn("example.test (AAAA)", str(caught.exception))
+        self.assertNotIn("www.example.test", str(caught.exception))
+
+    def test_read_only_mail_records_and_plain_records_do_not_block_an_apply(self):
+        plan = self._guarded_plan({"example.test": [
+            {"type": "MX", "content": "route1.mx.cloudflare.net", "meta": {"read_only": True}},
+            {"type": "A", "content": "192.0.2.1", "proxied": False, "meta": {}}]})
+        self.assertNotIn("provider_managed", plan["cloudflare"])
+
     def test_public_acme_apply_restores_dns_and_caddy_when_certificate_verification_fails(self):
         fixture = _HostingOwnerFixture(self)
         fixture.patch.object(hosting_cmd, "_read_remote_optional", return_value="old caddy")

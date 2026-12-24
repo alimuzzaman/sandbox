@@ -377,10 +377,20 @@ def _zone_for_hostname(client, hostname: str) -> dict:
     raise cloudflare.CloudflareError(errors[-1] if errors else f"no zone found for {hostname}")
 
 
+def _provider_managed_record(record: dict) -> bool:
+    """An address record Cloudflare keeps for one of its products, such as a Worker's
+    custom domain. The DNS API can neither change it nor add an address beside it.
+    Read-only mail records (MX, TXT) do not block an address."""
+    meta = record.get("meta") if isinstance(record.get("meta"), dict) else {}
+    return (record.get("type") in {"A", "AAAA", "CNAME"}
+            and (meta.get("read_only") is True or record.get("read_only") is True))
+
+
 def _cloudflare_drift(plan: dict) -> dict:
     """Read only the exact declared records; unrelated DNS is never queried for mutation."""
     if not cloudflare.cloudflare_token():
         return {"configured": False, "records": [], "ssl": None}
+    managed = []
     try:
         client = cloudflare.Client()
         zones = {}
@@ -393,14 +403,16 @@ def _cloudflare_drift(plan: dict) -> dict:
                 zone = _zone_for_hostname(client, hostname)
                 zones[hostname] = zone
             record_type = "AAAA" if ":" in wanted["address"] else "A"
-            existing = [record for record in client.records(zone["id"], hostname)
-                        if record.get("type") == record_type]
+            live = client.records(zone["id"], hostname)
+            managed += [{"hostname": hostname, "type": record["type"]} for record in live
+                        if _provider_managed_record(record)]
+            existing = [record for record in live if record.get("type") == record_type]
             cname_ok = False
             if desired_proxy and wanted.get("mode") == "redirect" and wanted.get("target"):
                 target_host = hosting.normalize_hostname(urllib.parse.urlsplit(wanted["target"]).hostname or "", wildcard=False)
                 cname_ok = any(record.get("type") == "CNAME" and record.get("proxied") is desired_proxy and
                                hosting.normalize_hostname(str(record.get("content") or ""), wildcard=False) == target_host
-                               for record in client.records(zone["id"], hostname))
+                               for record in live)
             records.append({
                 "hostname": hostname,
                 "type": record_type,
@@ -413,11 +425,15 @@ def _cloudflare_drift(plan: dict) -> dict:
         if any(record["proxied"] for record in plan["records"]):
             ssl = {zone["name"]: client.current_ssl_mode(zone["id"])
                    for zone in {entry["id"]: entry for entry in zones.values()}.values()}
-        return {"configured": True, "records": records, "ssl": ssl}
+        result = {"configured": True, "records": records, "ssl": ssl}
     except cloudflare.CloudflareError as exc:
         # Planning remains useful when Cloudflare credentials expire; do not
         # turn this read-only diagnostic into a mutation prerequisite.
-        return {"configured": True, "records": [], "ssl": None, "error": str(exc)}
+        result = {"configured": True, "records": [], "ssl": None, "error": str(exc)}
+    if managed:
+        result["provider_managed"] = [
+            row for index, row in enumerate(managed) if row not in managed[:index]]
+    return result
 
 
 def _secret_status(validated: dict) -> tuple[dict[str, str], list[str]]:
@@ -3550,6 +3566,14 @@ def _guarded_host_apply_plan(validated: dict, entry: dict, remote_name: str,
     plan["remote"] = remote_name
     plan["remote_selection"] = "explicit"
     plan["cloudflare"] = _cloudflare_drift(plan)
+    managed = (plan["cloudflare"] or {}).get("provider_managed")
+    if managed:
+        names = ", ".join(f"{row['hostname']} ({row['type']})" for row in managed)
+        raise hosting.HostingRefusal(
+            "dns_record_provider_managed",
+            f"Cloudflare itself manages the DNS record of {names}, usually for a Worker custom "
+            "domain, so Sandbox cannot point it at this server. Remove the custom domain from the "
+            "Worker, or take the hostname out of the manifest, then apply again. Nothing was changed")
     ssl = (plan["cloudflare"].get("ssl") if
            isinstance(plan.get("cloudflare"), dict) else None)
     if ssl and not allow_zone_ssl_change:

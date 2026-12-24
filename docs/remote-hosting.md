@@ -1655,6 +1655,11 @@ service with named entries. See [login-service.md](login-service.md).
 The default policy is Cloudflare-proxied DNS with Origin CA certificates and Full
 (strict) TLS. Origin keys are generated on the VPS and never returned by Sandbox.
 
+Cloudflare can keep the DNS record of a hostname itself, for example for the custom domain
+of a Worker. Such a record is read-only. `host plan` lists these names in
+`cloudflare.provider_managed`, and `host apply` refuses with `dns_record_provider_managed`
+before it changes anything. Remove the custom domain from the Worker first.
+
 An environment can opt into a deployment-time, zone-wide Cloudflare purge:
 
 ```yaml

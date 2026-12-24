@@ -633,7 +633,12 @@ file path.
 
   // Test environment. auto selects unit only for unambiguous Brain/Monkey-only
   // evidence; unknown, mixed, and WordPress-marked projects use integration.
-  "tests": { "suite": "auto" }   // auto | unit | integration
+  "tests": { "suite": "auto" },  // auto | unit | integration
+
+  // false: this project's `sb ci` cells never run beside another cell. Set it when
+  // its tests start containers or call the site in a way Sandbox cannot see; see
+  // docs/decisions/0021-ci-cells-side-by-side.md. true cannot allow a refused job.
+  "ci": { "sideBySide": true }
 }
 ```
 
@@ -1911,7 +1916,8 @@ without `runner` gets the folder created by its own user. Under act,
 `shivammathur/setup-php` treats the job as self-hosted and sets
 `RUNNER_TOOL_CACHE=/opt/hostedtoolcache` for the steps after it, so a setup action
 later in the same job that installs an uncached version fails with `EACCES`
-again; run those setup actions before `setup-php`.
+again; run those setup actions before `setup-php`. A job with that order also never
+runs beside another cell.
 
 The checkout is bind-mounted into the job container, so `runner` (uid 1001) must
 be able to write it: true where the host user that owns the workspace is uid 1001

@@ -727,15 +727,13 @@ def _output_fields(stdout, stderr, limit: int) -> dict:
     return {"output": out}
 
 
-def _own_workflow(workflow: Path, job_id: str, root: Path, limits, act_args) -> Path | None:
-    """A copy of the workflow for a cell that may run beside another one; None when it may not."""
+def _lane_workflow(workflow: Path, job_id: str, root: Path, limits, act_args) -> dict | None:
+    """The workflow of a cell that may run beside another one; None when it may not."""
     try:
         data = _load_workflow(workflow)
     except (Exception, SystemExit):  # noqa: BLE001 -- act reports a workflow it cannot read
         return None
-    if not lanes.shares_nothing(data, job_id, root, limits=limits or (), act_args=act_args or ()):
-        return None
-    return _write_patched_workflow(lanes.with_own_names(data, _secretsmod.token_hex(4)))
+    return data if lanes.shares_nothing(data, job_id, root, limits=limits or (), act_args=act_args or ()) else None
 
 
 @contextmanager
@@ -845,10 +843,11 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
         cmd += ["--container-daemon-socket=-"]
 
     sc = _core()
-    own_workflow = _own_workflow(patched_workflow_path, job_id, root, container_limits, extra_act_args)
+    lane_workflow = _lane_workflow(patched_workflow_path, job_id, root, container_limits, extra_act_args)
     # --isolated: act gets an environment of its own (_isolated_act_env).
     scratch = tempfile.mkdtemp(prefix="sandbox-act-isolated-") if isolated else None
     mark = {"isolated": True} if isolated else {}
+    own_workflow = None
     try:
         env, cwd = None, str(root)
         if isolated:
@@ -860,8 +859,11 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
             os.mkdir(cwd, 0o700)
         # Cells of one checkout write to the same files, so they never run together.
         with sc.project_lock(Path(root) / "ci-act"):
-            with _act_lane(sc, own_workflow is not None, container_limits) as lane:
-                if own_workflow is not None:
+            with _act_lane(sc, lane_workflow is not None, container_limits) as lane:
+                if lane_workflow is not None:
+                    lane_mark = lanes.lane_mark(RUNTIME_DIR, lane)
+                    lanes.sweep(lane_mark)
+                    own_workflow = _write_patched_workflow(lanes.with_own_names(lane_workflow, lane_mark))
                     cmd[cmd.index("-W") + 1] = str(own_workflow)
                     cmd += lanes.act_options(lane, as_runner=as_runner)
                 res = act.run(cmd, cwd=cwd, timeout=timeout, env=env)

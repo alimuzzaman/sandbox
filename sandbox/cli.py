@@ -1270,6 +1270,7 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--wait", action="store_true",
         help="host stack up|down, host apply: wait up to 480 s for the job to end and print its result; "
              "exits 1 when it failed, 75 with a resume_cmd when it is still running. "
+             "host status|plan --name on a joined remote always wait like this. "
              "host follow kick: wait until the newest commits run; exit 75 = still building, run wait_cmd")
     from sandbox.commands import host_follow_kick
     host_follow_kick.add_arguments(host_p)

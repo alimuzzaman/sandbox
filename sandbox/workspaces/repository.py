@@ -497,8 +497,7 @@ class WorkspaceRepository:
         import fcntl
 
         self._prepare_parent()
-        lock_digest = hashlib.sha256(operation.encode("utf-8")).hexdigest()[:24]
-        lock_path = self.index_path.parent / f".operation-{lock_digest}.lock"
+        lock_path = self._lock_path(operation)
         descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             os.fchmod(descriptor, 0o600)
@@ -506,7 +505,13 @@ class WorkspaceRepository:
             while True:
                 try:
                     fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
+                    if self._is_lock_file(descriptor, lock_path):
+                        break
+                    # The holder before us removed the file (forget_request):
+                    # a lock on it excludes nobody, so take the current one.
+                    current = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                    os.close(descriptor)
+                    descriptor = current
                 except BlockingIOError as exc:
                     if time.monotonic() >= deadline:
                         raise WorkspaceIndexError(
@@ -522,6 +527,40 @@ class WorkspaceRepository:
                 os.close(descriptor)
 
     migration_lock = operation_lock
+
+    @staticmethod
+    def _is_lock_file(descriptor: int, lock_path: Path) -> bool:
+        try:
+            return os.path.samestat(os.fstat(descriptor), os.stat(lock_path, follow_symlinks=False))
+        except FileNotFoundError:
+            return False
+
+    def forget_request(self, workspace_id: str, operation: str) -> None:
+        """Delete one single-request workspace: row, aliases, audit rows, lock file.
+
+        The caller holds ``operation_lock(operation)`` and has checked that no
+        job needs the workspace.
+        """
+        with _WRITE_LOCK:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                # Aliases go with the row (ON DELETE CASCADE).
+                connection.execute("DELETE FROM workspaces WHERE workspace_id=?", (workspace_id,))
+                connection.execute("DELETE FROM workspace_audit WHERE workspace_id=?", (workspace_id,))
+                self._bump_generation(connection)
+                connection.execute("COMMIT")
+            except Exception:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.close()
+        self._lock_path(operation).unlink(missing_ok=True)
+
+    def _lock_path(self, operation: str) -> Path:
+        lock_digest = hashlib.sha256(operation.encode("utf-8")).hexdigest()[:24]
+        return self.index_path.parent / f".operation-{lock_digest}.lock"
 
     @classmethod
     def read_only_projection(

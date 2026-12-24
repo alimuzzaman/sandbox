@@ -31,6 +31,8 @@ KIND = 'server-cli'
 # `sb host ... --here`), and the shell's exit status when it cannot be created.
 NO_SOURCE_DIR = 'runtime/hosting/here'
 NO_SOURCE_DIR_EXIT = 97
+# The workspace label of a job without a source: one per request.
+REQUEST_LABEL = re.compile(r'server-cli-[0-9a-f]{24}')
 # `job-start` has taken this since 2026-11-10 (protocol 22).
 NO_SOURCE_JOB_ARGS = ('--exact-project-dir',)
 

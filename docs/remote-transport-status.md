@@ -329,13 +329,23 @@ time can use that copy: a second command is refused with `workspace_busy`, "Not
 submitted" and the id of the job to wait for. `host apply`, `host recover`, `host stack up` and
 any command given `--project-dir`, `--template`, `--checkout` or only `--environment`
 need the project's checkout. `host stack sweep` needs `--owner NAME`: the server does
-not know your git name. `host status --remote R` with no target, in a folder with no
+not know your git name. The command says so and shows your name, but never sends it for
+you. When a step before the job fails, the "Not submitted" line names it: the source
+upload, the copy into the job's folder, or the server's `runtime/hosting/here` folder.
+`host status --remote R` with no target, in a folder with no
 `sandbox.hosting.yml`, is `host status --all`, inside a checkout too.
 `host plan --name STACK` resolves the server's recorded rendered manifest.
 `host status --target PROJECT/ENVIRONMENT` reads the selected server's record;
 it does not require a controller-local hosting record.
-They return the original durable acceptance receipt, not the command result; only
-`host tailnet-name list --server-held` waits and prints its answer.
+They return the original durable acceptance receipt, not the command result, with three
+exceptions. `host status --name`, `host plan --name` and `host tailnet-name list
+--server-held` wait up to 480 seconds and print the answer; with `--json` it is one
+document that also has the `job_id`. They exit 0 with the answer, 1 when the command
+failed, and 75 when the job is still running (run the printed `resume_cmd`).
+
+The server keeps a workspace record for each command that ran without a source. It is
+removed with the job's logs, 7 days after the job ended, and never while the job or a
+retry of it is active.
 Pass a stable `--request-id`, retain `job_id`, and inspect it with
 `job-status JOB --remote NAME --json` and bounded
 `job-output JOB --remote NAME --stream stdout --json` pages. Concatenate each

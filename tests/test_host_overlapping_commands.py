@@ -144,7 +144,7 @@ class OverlappingCommandTests(unittest.TestCase):
         long, code = self.run_host("destroy", target="p/e", confirm=True)
         self.assertEqual((code, self.lifecycle(long)), (0, "running"))
         for label, words, fields in (
-                ("a read", ("status",), {"name": "one"}), ("the same read", ("status",), {"name": "one"}),
+                ("a read", ("status",), {"target": "p/one"}), ("the same read", ("status",), {"target": "p/one"}),
                 ("the name list", ("tailnet-name", "renew"), {"server_held": True}),
                 ("a second change", ("stack", "down"), {"name": "two", "confirm": True})):
             with self.subTest(label):
@@ -155,24 +155,24 @@ class OverlappingCommandTests(unittest.TestCase):
         self.assertEqual(self.server.uploads, 0)
 
     def test_a_repeated_request_id_is_the_same_job(self):
-        first, _ = self.run_host("status", name="one", request_id="mine")
-        again, code = self.run_host("status", name="one", request_id="mine")
+        first, _ = self.run_host("status", target="p/one", request_id="mine")
+        again, code = self.run_host("status", target="p/one", request_id="mine")
         self.assertEqual((code, again["job_id"], again["idempotent_replay"]), (0, first["job_id"], True))
 
     def test_a_busy_checkout_copy_is_not_submitted_and_names_the_job(self):
         self.checkout()
-        first, _ = self.run_host("status", name="one")
-        refused, code = self.run_host("status", name="two")
+        first, _ = self.run_host("status", target="p/one")
+        refused, code = self.run_host("status", target="p/two")
         self.assertEqual((code, refused["code"], refused["acceptance"], refused["holder_job_id"]),
                          (1, "workspace_busy", "not_accepted", first["job_id"]))
         self.assertTrue(refused["error"].startswith("Not submitted: job " + first["job_id"]), refused["error"])
         self.assertIn("retry", refused["error"])
         self.assertNotIn("job_id", refused)  # That job is another request's.
         # An id the caller chose may already belong to an accepted job.
-        reused, _ = self.run_host("status", name="two", request_id="mine")
+        reused, _ = self.run_host("status", target="p/two", request_id="mine")
         self.assertEqual(reused["acceptance"], "unknown")
         self.server.finish(first["job_id"])
-        retried, code = self.run_host("status", name="two")
+        retried, code = self.run_host("status", target="p/two")
         self.assertEqual((code, self.lifecycle(retried)), (0, "running"))
 
     def test_a_server_that_cannot_create_the_folder_ran_nothing(self):
@@ -180,9 +180,29 @@ class OverlappingCommandTests(unittest.TestCase):
         with patch("sandbox.core._remote.ssh_run", side_effect=lambda record, command, **options: (
                 subprocess.CompletedProcess([], 97, "", "mkdir: no space") if "job-start" in command
                 else real(record, command, **options))):
-            refused, code = self.run_host("status", name="one")
+            refused, code = self.run_host("status", target="p/one")
         self.assertEqual((code, refused["acceptance"]), (1, "not_accepted"))
+        self.assertTrue(refused["error"].startswith("Not submitted: the server could not create its folder"),
+                        refused["error"])
         self.assertIn("runtime/hosting/here", refused["error"])
+        self.assertNotIn("source deployment", refused["error"])
+
+    def test_a_failed_copy_on_the_server_is_not_called_an_upload_failure(self):
+        self.checkout()
+        real = self.server.ssh
+
+        def ssh(record, command, **options):
+            if "job-capabilities" in command or "job-start" in command:
+                return real(record, command, **options)
+            return subprocess.CompletedProcess([], 1, "", "cp: secret-path: No space left")
+        with patch("sandbox.core._remote.ssh_run", side_effect=ssh):
+            refused, code = self.run_host("destroy", target="p/e", confirm=True)
+        self.assertEqual((code, refused["acceptance"], self.server.uploads), (1, "not_accepted", 1))
+        self.assertTrue(refused["error"].startswith(
+            "Not submitted: the server could not copy the source into the job's folder"), refused["error"])
+        self.assertNotIn("source deployment", refused["error"])
+        self.assertNotIn("--project-dir", refused["error"])
+        self.assertNotIn("secret-path", refused["error"])
 
 
 if __name__ == "__main__":

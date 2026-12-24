@@ -1721,6 +1721,10 @@ class JobService:
             if (not remaining and self.workspace_registry is not None and
                     hasattr(self.workspace_registry, "has_retained_materialization")):
                 remaining = self.workspace_registry.has_retained_materialization(state)
+            if (not remaining and not workspace_cleanup_pending and
+                    hasattr(self.workspace_registry, "forget_request_workspace") and
+                    self.workspace_registry.forget_request_workspace(state, self.repository)):
+                removed.append("workspace_record")
             cleanup_state = "retained" if remaining or workspace_cleanup_pending else "completed"
             self.repository.set_cleanup_state(job_id, cleanup_state)
         except Exception:

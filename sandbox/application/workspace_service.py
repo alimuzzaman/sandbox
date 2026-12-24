@@ -2468,6 +2468,49 @@ class WorkspaceService:
         return self._repo().operation_lock(self._submission_operation_key(
             submission.project_identity, submission.workspace_label))
 
+    def forget_request_workspace(self, job: dict, job_repository) -> bool:
+        """Drop the workspace record of a finished command that ran without a source.
+
+        Every such command has its own label (``dispatch_server_cli``), so its
+        record serves no later request. Only a record that points at the shared
+        ``runtime/hosting/here`` folder qualifies; the folder itself stays. A
+        retry has the same label: while one is active the record stays, and the
+        retry's own cleanup drops it.
+        """
+        from sandbox.application.server_cli import KIND, NO_SOURCE_DIR, REQUEST_LABEL
+        label, identity = job.get("workspace_label"), job.get("project_identity")
+        workspace_id = job.get("workspace_id")
+        if (job.get("kind") != KIND or not isinstance(label, str) or not REQUEST_LABEL.fullmatch(label)
+                or not isinstance(workspace_id, str)):
+            return False
+        repo = self._repo()
+        if repo.get(workspace_id) is None:
+            return False
+        key = self._submission_operation_key(str(identity), label)
+        with repo.operation_lock(key):
+            record = repo.get(workspace_id)
+            here = (repo.index_path.parent.parent.parent / NO_SOURCE_DIR).resolve(strict=False)
+            if (record is None or (record.project_identity, record.label) != (identity, label)
+                    or record.source != "job-reference" or record.bindings
+                    or record.metadata.get("checkout_locator") != str(here)
+                    or not _SAFE_NAMESPACE.fullmatch(record.namespace or "")):
+                return False
+            leaf = repo.legacy_root / record.namespace / label
+            if (record.path != str(leaf / "workspace.json") or leaf.is_symlink()
+                    or leaf.parent.is_symlink()
+                    or (leaf.exists() and os.listdir(leaf) != ["workspace.json"])):
+                return False
+            if job_repository.list(limit=1, project_identity=identity, workspace_label=label,
+                                   active_only=True):
+                return False
+            # Files first: a failure here leaves the row, and the next sweep
+            # tries again.
+            if leaf.exists():
+                (leaf / "workspace.json").unlink()
+                leaf.rmdir()
+            repo.forget_request(workspace_id, key)
+        return True
+
     def has_retained_materialization(self, job: dict) -> bool:
         workspace_id = job.get("workspace_id")
         if not isinstance(workspace_id, str):

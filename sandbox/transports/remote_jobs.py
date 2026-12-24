@@ -1458,6 +1458,7 @@ class RemoteJobTransport:
             except Exception as exc:
                 # The job is submitted only after this: this attempt ran nothing.
                 exc.server_cli_not_submitted = True
+                exc.server_cli_failed_step = "workspace"
                 raise
             expected_source = deployed_source(deployed)
             source_args = ["--materialization-source-root", deployed["target_path"],
@@ -1575,6 +1576,7 @@ class RemoteJobTransport:
             refused = RemoteJobTransportError(
                 "the server could not create its folder for commands without a source")
             refused.server_cli_not_submitted = True
+            refused.server_cli_failed_step = "here_folder"
             raise refused
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
             raise RemoteJobTransportError(

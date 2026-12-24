@@ -203,6 +203,8 @@ status every 2 seconds for the first two minutes, then every 10 to 20 seconds.
 waits up to 480 seconds for the server job and its apply job, then prints one document:
 the receipt, the outcome, and the command's own result under `result`. The exit codes
 are the same. Without `--wait` these commands print the receipt and return at once.
+On a joined remote `sb host status --name` and `sb host plan --name` always wait, and
+print the command's own answer in place of that document.
 
 ### The digest of a finished job's log
 

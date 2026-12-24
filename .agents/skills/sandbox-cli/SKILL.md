@@ -95,8 +95,10 @@ sb host stack ttl --remote <R> --name <slug> --ttl 14d --confirm
 ```
 
 - On a joined remote, mutating `sb host ...` actions print a job receipt (`not_accepted` is
-  safe to rerun). `--wait` on `stack up|down` and `apply` prints the final result instead. `host stack list`
-  and `host status --all` read the server directly: no job, no receipt. Default TTL 3 days.
+  safe to rerun). `--wait` on `stack up|down` and `apply` prints the final result instead.
+  `host status --name` and `host plan --name` always wait and print the answer (exit 75:
+  still running). `host stack list` and `host status --all` read the server directly: no
+  job, no receipt. Default TTL 3 days.
 - Front door, zones, lifetimes, sharing: [remote hosting](../../docs/remote-hosting.md),
   [login service](../../docs/login-service.md).
 - Failed apply recovery: `sb delivery inspect --project-dir DIR --remote <R> --environment ENV
@@ -106,7 +108,7 @@ sb host stack ttl --remote <R> --name <slug> --ttl 14d --confirm
 ## Exec / Debug
 
 ```sh
-sb host exec --remote <R> --name <slug> -- <cmd>          # add --service <svc> to pick a service
+sb host exec -n --remote <R> --name <slug> --service <svc> -- <cmd>   # -n: no stdin; drop it to pipe input in
 sb wp --remote <R> --project-dir . --timeout 60 -- <wp args>
 sb wp --remote <R> --stack <slug> --timeout 60 -- <wp args>   # WP-CLI in a hosted stack
 sb logs                                    # bounded local WP + DB logs

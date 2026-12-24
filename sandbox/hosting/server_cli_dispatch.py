@@ -164,7 +164,8 @@ def dispatch_host_if_selected(args) -> bool:
         return True
     from sandbox.hosting import host_wait
     waiting = host_wait.take(args)
-    if waiting and not host_wait.supported(args):
+    answer_wanted = host_wait.prints_answer(args)
+    if waiting and not (host_wait.supported(args) or answer_wanted):
         from sandbox.core import die
         die(host_wait.UNSUPPORTED)
     if status_lists_everything(args):
@@ -177,6 +178,8 @@ def dispatch_host_if_selected(args) -> bool:
         args.wait = waiting = True
         if getattr(args, "_server_cli_argv", None) and not getattr(args, "json", False):
             args._server_cli_argv = [*args._server_cli_argv, "--json"]
+    elif answer_wanted:
+        args.wait = waiting = True
     if getattr(args, "action", None) == "login-url" and getattr(args, "here", False):
         # The installed owner's side of a joined remote's login-url. It runs
         # before configuration writers and answers with one JSON line.
@@ -223,8 +226,8 @@ def dispatch_host_if_selected(args) -> bool:
             _failure(args, error.code, unknown=False, holder=error.holder_job_id,
                      error=_workspace_busy_message(args, error))
         if getattr(error, "server_cli_not_submitted", False) and generated_request_id:
-            # Source deployment failed before the job submission, and no
-            # earlier attempt can have used this fresh request id.
+            # A step before the job submission failed, and no earlier attempt
+            # can have used this fresh request id.
             from sandbox.transports.remote_jobs import RemoteJobAdmissionError
             # Only an admission refusal's envelope describes this refusal; a
             # generic transport envelope would say "unknown".
@@ -233,7 +236,7 @@ def dispatch_host_if_selected(args) -> bool:
             if not isinstance(own, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", own) is None:
                 own = "server_cli_source_unavailable"
             _failure(args, own, unknown=False, detail=detail,
-                     error="Not submitted: source deployment failed before the job submission ("
+                     error="Not submitted: " + _not_submitted_step(error)[0] + " ("
                            + type(error).__name__ + ")." + _source_failure_hint(args, error, detail))
         _failure(args, "server_cli_acceptance_unknown" if unknown else
                  "server_cli_execution_unavailable", unknown=unknown, busy=busy)
@@ -244,7 +247,7 @@ def dispatch_host_if_selected(args) -> bool:
         if names_listed:
             from sandbox.commands.host_tailnet_name import _emit as render
         host_wait.finish(accepted, remote=args.remote, as_json=bool(getattr(args, "json", False)),
-                         render=render)
+                         render=render, relay=answer_wanted)
     return dispatched
 
 
@@ -296,6 +299,15 @@ _SOURCE_HINT_GIT_STATUS = (" Git could not list the checkout's changed files: ch
                            " in --project-dir, then retry.")
 _SOURCE_HINT_GENERIC = (" Check that --project-dir names a git checkout with at least one commit"
                         " and retry; nothing was submitted.")
+_SOURCE_HINT_WORKSPACE = " Check `sb remote service status <remote>`, then retry."
+# The step that failed, set by the transport as ``server_cli_failed_step``: what
+# to say, and the next step when the error itself is not a known one.
+_NOT_SUBMITTED_STEPS = {
+    "workspace": ("the server could not copy the source into the job's folder", _SOURCE_HINT_WORKSPACE),
+    "here_folder": ("the server could not create its folder for commands without a source",
+                    " Check the free space and the owner of `runtime/hosting/here` in the server's"
+                    " Sandbox home, then retry."),
+}
 # Exact messages (or prefixes ending in a space) raised by the local deploy
 # steps in sandbox/core/_remote.py and the transport. Only the fixed hint is
 # shown; the matched text itself may carry paths or remote stderr.
@@ -320,11 +332,7 @@ _SOURCE_HINTS = (
     ("remote source deployment timed out",
      " The source upload timed out before the job was submitted: retry the same command."),
     ("remote workspace preparation failed",
-     " The server could not copy the source into the job's folder: check"
-     " `sb remote service status <remote>`, then retry."),
-    ("the server could not create its folder for commands without a source",
-     " The server could not create `runtime/hosting/here` in its Sandbox home: check its free"
-     " space and owner, then retry."),
+     _SOURCE_HINT_WORKSPACE),
     ("remote deployment ",
      " The remote did not return complete source metadata: check"
      " `sb remote service status <remote>`, then retry."),
@@ -347,6 +355,12 @@ def _source_checkout_state(root):
     return "ok" if head.returncode == 0 and (head.stdout or "").strip() else "no_commit"
 
 
+def _not_submitted_step(error):
+    return _NOT_SUBMITTED_STEPS.get(
+        getattr(error, "server_cli_failed_step", None),
+        ("source deployment failed before the job submission", _SOURCE_HINT_GENERIC))
+
+
 def _source_failure_hint(args, error, detail):
     """One fixed, closed next step for a source deployment that failed before submission.
 
@@ -356,7 +370,9 @@ def _source_failure_hint(args, error, detail):
     if isinstance(detail, dict):
         # A typed admission refusal carries its own redacted envelope.
         return ""
-    state = _source_checkout_state(getattr(args, "_server_cli_source_root", None))
+    # Past the upload the caller's checkout is not the cause.
+    uploaded = getattr(error, "server_cli_failed_step", None) is not None
+    state = None if uploaded else _source_checkout_state(getattr(args, "_server_cli_source_root", None))
     if state == "not_git":
         return _SOURCE_HINT_NOT_GIT
     if state == "no_commit":
@@ -368,7 +384,7 @@ def _source_failure_hint(args, error, detail):
         if message == known or (message.startswith(known)
                                 and (known.endswith(" ") or message[len(known)] in " ;:")):
             return hint
-    return _SOURCE_HINT_GENERIC
+    return _not_submitted_step(error)[1]
 
 
 def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail=None, holder=None):
@@ -756,6 +772,9 @@ def _dispatch_host_if_selected(args) -> bool:
         if hint:
             # stderr, so the receipt on stdout stays the one JSON document.
             print(hint, file=sys.stderr)
+    if action == 'stack' and stack_action == 'sweep' and not getattr(args, "owner", None):
+        from sandbox.commands.host_stack import sweep_owner_hint
+        print(sweep_owner_hint(root), file=sys.stderr)
     if waiting:
         args._server_cli_receipt = receipt
     return True

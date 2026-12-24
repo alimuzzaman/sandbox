@@ -36,7 +36,7 @@ class HostWaitFlagTests(unittest.TestCase):
         self.assertEqual(untouched._server_cli_argv, ["host", "plan"])
 
     def test_other_host_commands_refuse_it(self):
-        for action, sub in (("plan", None), ("destroy", None), ("stack", "ttl"), ("logs", None)):
+        for action, sub in (("plan", None), ("status", None), ("destroy", None), ("stack", "ttl"), ("logs", None)):
             with self.subTest(action=action, sub=sub), redirect_stderr(io.StringIO()) as err, \
                     self.assertRaises(SystemExit) as raised:
                 server_cli_dispatch.dispatch_host_if_selected(SimpleNamespace(

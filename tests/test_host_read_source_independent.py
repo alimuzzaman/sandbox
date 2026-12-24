@@ -1,6 +1,7 @@
 """Read-only ``host stack`` forms run from any directory; mutating forms keep source."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -447,6 +448,93 @@ class OutsideACheckoutTests(unittest.TestCase):
         self.assertIn("--json", self.submit.call_args.args[1])
         code, out, _ = self.list_names(answer, as_json=True)
         self.assertEqual((code, json.loads(out)["names"][0]["fqdn"]), (0, "mail-dev.example.test"))
+
+    def ask(self, action, pages, *, status="succeeded", as_json=False, **fields):
+        """``sb host ACTION --name dev`` whose job printed ``pages``."""
+        argv = ("host", action, "--name", "dev", "--remote", "box", *(("--json",) if as_json else ()))
+        args = _args(action, project_dir=None, name="dev", json=as_json, _server_cli_argv=argv, **fields)
+        self.reads = []
+
+        def read(_remote, _job, *, stream, encoding, **position):
+            self.reads.append((stream, position))
+            number = int(position.get("cursor", 0))
+            return {"data": base64.b64encode(pages[number]).decode(), "encoding": encoding,
+                    "has_more": number + 1 < len(pages), "cursor": str(number + 1)}
+
+        def wait(accepted, _observer, **options):
+            self.budget = options["budget_seconds"]
+            accepted.update(ok=status == "succeeded", status=status)
+        out, code = io.StringIO(), 0
+        with patch("sandbox.hosting.host_wait._observer",
+                   return_value=(None, SimpleNamespace(read_output=read))), \
+                patch("sandbox.application.job_wait.wait_for_receipt", side_effect=wait), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                dispatch.dispatch_host_if_selected(args)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue()
+
+    def test_status_and_plan_of_a_stack_print_what_the_command_printed(self):
+        text = "hub-dev / sandbox (box)\n  health: ready \u2713\n"
+        for action in ("status", "plan"):
+            for wait in (False, True):
+                with self.subTest(action, wait=wait):
+                    # A page may end inside a character.
+                    raw = text.encode()
+                    self.assertEqual(self.ask(action, [raw[:-3], raw[-3:]], wait=wait), (0, text))
+                    self.assertLessEqual(self.budget, 480)
+                    self.assertEqual({stream for stream, _ in self.reads}, {"stdout"})
+                    self.assertNotIn("--json", self.submit.call_args.args[1])
+
+    def test_a_long_json_answer_is_one_whole_document(self):
+        answer = {"ok": True, "records": ["x" * 1000] * 150}
+        raw = ("notice\n" + json.dumps(answer) + "\n").encode()
+        code, out = self.ask("plan", [raw[:65536], raw[65536:131072], raw[131072:]], as_json=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {**answer, "job_id": "a" * 32})
+
+    def test_a_missing_failed_or_late_answer_is_never_a_success(self):
+        refused = json.dumps({"ok": False, "code": "host_target_unknown", "error": "no stack"}).encode()
+        for label, pages, status, code, field in (
+                ("refused", [refused], "failed", 1, ("code", "host_target_unknown")),
+                ("still running", [b""], "pending", 75, ("status", "pending")),
+                ("no answer", [b""], "succeeded", 1, ("error_code", "host_result_unavailable"))):
+            with self.subTest(label):
+                got, out = self.ask("status", pages, status=status, as_json=True)
+                payload = json.loads(out)
+                self.assertEqual((got, payload["ok"], payload[field[0]], payload["job_id"]),
+                                 (code, False, field[1], "a" * 32))
+                self.assertEqual(self.ask("status", pages, status=status)[0], code)
+
+    def test_a_sweep_without_an_owner_shows_the_name_but_does_not_send_it(self):
+        for name, owner, shown in (("Ann O'Neil", None, "--owner 'Ann O'\"'\"'Neil'"),
+                                   ("", None, "pass --owner NAME"), ("Ann", "Bob", None)):
+            with self.subTest(name=name, owner=owner), \
+                    patch.object(host_stack.naming, "_git", return_value=name), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                dispatch.dispatch_host_if_selected(self._outside(_args("stack", "sweep", owner=owner)))
+                json.loads(out.getvalue())
+                self.assertFalse([word for word in self.submit.call_args.args[1] if "--owner" in word])
+                if shown:
+                    self.assertIn(shown, err.getvalue())
+                else:
+                    self.assertNotIn("--owner", err.getvalue())
+
+    def test_a_sweep_job_without_an_owner_asks_for_one(self):
+        unknown = host_stack.naming.HostingRefusal(host_stack.naming.OWNER_UNKNOWN, "set git config user.name")
+        args = _args("stack", "sweep", checkout=[], owner=None)
+        for in_job, text in ((True, "with --owner NAME"), (False, "set git config")):
+            with self.subTest(in_job=in_job), patch.object(host_stack, "_entry", return_value={}), \
+                    patch.object(host_stack, "_caller", side_effect=unknown), \
+                    patch("sandbox.hosting.stack_registry.read", return_value={}), \
+                    patch("sandbox.hosting.stack_registry.records_for_remote", return_value=[]), \
+                    patch.object(host_stack, "_in_server_job", return_value=in_job), \
+                    self.assertRaises((host_stack.StackCommandError, host_stack.naming.HostingRefusal)) as caught:
+                host_stack._sweep(args)
+            self.assertEqual(caught.exception.code, "stack_owner_unknown")
+            self.assertIn(text, str(caught.exception))
 
     def test_a_list_without_an_answer_never_looks_empty(self):
         refused = json.dumps({"ok": False, "operation": "list", "code": "remote_unknown", "error": "gone"})

@@ -1908,6 +1908,20 @@ def _ttl(args) -> dict:
             **_lifetime_fields(updated)}
 
 
+def sweep_owner_hint(folder: Path) -> str:
+    """For a ``sweep`` a joined remote runs: its server does not know who asks.
+
+    The caller's git name is only suggested. Sending it would change what
+    ``sweep --confirm`` removes.
+    """
+    text = "host stack sweep: the server does not know your git name; pass --owner NAME"
+    try:
+        label = naming.owner_label(folder, None)
+    except (naming.HostingRefusal, OSError, subprocess.SubprocessError):
+        return text
+    return f"{text}. Your git name here: --owner {shlex.quote(label)}"
+
+
 def _sweep(args) -> dict:
     entry = _entry(getattr(args, "remote", None))
     from sandbox.hosting.lifetime import merge
@@ -1922,7 +1936,15 @@ def _sweep(args) -> dict:
             raise StackCommandError(hoststore.REQUEST_INVALID, f"--checkout {value}: not a directory")
         checkouts[naming.repo_identity(path)] = path
     first = next(iter(checkouts.values()), Path.cwd())
-    store = _store(entry, _caller(first, args))
+    try:
+        caller = _caller(first, args)
+    except naming.HostingRefusal as exc:
+        if exc.code != naming.OWNER_UNKNOWN or not _in_server_job():
+            raise
+        raise StackCommandError(naming.OWNER_UNKNOWN,
+                                "this server does not know who you are; run the command again with "
+                                "--owner NAME (your `git config user.name`)") from None
+    store = _store(entry, caller)
     result = merge.sweep(store, remote_records=store.list().get("records") or [], checkouts=checkouts,
                          confirm=bool(getattr(args, "confirm", False)))
     result["remote"] = args.remote

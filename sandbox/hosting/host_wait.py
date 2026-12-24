@@ -1,4 +1,5 @@
-"""``--wait`` for ``host stack up``, ``host stack down`` and ``host apply``.
+"""``--wait`` for ``host stack up``, ``host stack down`` and ``host apply``;
+``host status|plan --name`` and ``host tailnet-name list --server-held`` always wait.
 
 On a joined remote these commands submit a server job and return its receipt.
 With ``--wait`` the controller then watches that job, and the apply job it
@@ -11,6 +12,7 @@ running then exits 75 with ``resume_cmd``; it is never submitted again.
 
 from __future__ import annotations
 
+import base64
 import json
 
 from sandbox.application import job_wait
@@ -18,6 +20,7 @@ from sandbox.application import job_wait
 WAIT_FLAG = "--wait"
 UNSUPPORTED = "--wait is only available with `host stack up`, `host stack down`, `host apply` and `host follow kick`"
 _RESULT_BYTES = 65536
+_ANSWER_PAGES = 32  # of 64 KB each
 
 
 def supported(args) -> bool:
@@ -41,6 +44,16 @@ def take(args) -> bool:
             value for index, value in enumerate(argv)
             if index >= head or not (len(value) > 2 and WAIT_FLAG.startswith(value))]
     return True
+
+
+def prints_answer(args) -> bool:
+    """``host status|plan --name STACK``: reads whose answer is the point, so
+    they wait for their server job without ``--wait``, and print what it printed."""
+    return getattr(args, "action", None) in {"status", "plan"} and bool(getattr(args, "name", None))
+
+
+def print_json(answer: dict, _as_json: bool) -> None:
+    print(json.dumps(answer, sort_keys=True))
 
 
 def _last_json(text: str | None) -> dict | None:
@@ -70,6 +83,24 @@ def _command_result(owner, remote: str | None, job_id: str | None) -> dict | Non
     return _last_json(job_wait.page_text(page))
 
 
+def _whole_answer(owner, remote: str, job_id: str) -> str | None:
+    """All the job printed on stdout, or None: a part of an answer is never shown.
+
+    ``host plan --json`` of one stack is 55 KB, close to one page.
+    """
+    position, data = {"offset": 0}, b""
+    try:
+        for _ in range(_ANSWER_PAGES):
+            page = owner.read_output(remote, job_id, stream="stdout", encoding="base64", **position)
+            data += base64.b64decode(page.get("data") or "", validate=True)
+            if not page.get("has_more"):
+                return data.decode("utf-8", errors="replace") or None
+            position = {"cursor": page["cursor"]}
+    except Exception:  # noqa: BLE001 - the job's own outcome is already known
+        pass
+    return None
+
+
 def _observer(remote: str | None):
     """(observer, output owner) for a remote's jobs, or this machine's own."""
     from sandbox.commands.jobs_runtime import _job_observer, _remote_status_reader
@@ -85,11 +116,13 @@ def _observer(remote: str | None):
     return _job_observer(owner.get, owner, remote=None, interval=1.0), owner
 
 
-def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, render=None) -> None:
+def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, render=None,
+           relay: bool = False) -> None:
     """Watch an accepted job to its end, print one result, exit non-zero unless it succeeded.
 
     With ``render`` the result is the command's own answer, printed by
-    ``render(answer, as_json)`` in place of the job's outcome.
+    ``render(answer, as_json)`` in place of the job's outcome. ``relay`` prints
+    what the command printed instead: its text as it is, its JSON with ``job_id``.
     """
     accepted = {key: value for key, value in receipt.items() if key != "resume_cmd"}
     observer, owner = (observe or _observer)(remote)
@@ -97,8 +130,17 @@ def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, re
     job_wait.wait_for_receipt(accepted, observer, budget_seconds=job_wait.SHELL_WAIT_SECONDS,
                               request_id=accepted.get("request_id"), announce=True)
     finished = accepted.get("status") not in job_wait.RESUMABLE
-    result = _command_result(owner, remote, accepted.get("child_job_id") or accepted["job_id"]) \
-        if finished else None
+    if relay and finished:
+        # A failed command wrote its reason to stderr: the job's outcome has it.
+        text = _whole_answer(owner, remote, accepted["job_id"]) \
+            if as_json or job_wait.wait_succeeded(accepted) else None
+        if text and not as_json:
+            print(text, end="" if text.endswith("\n") else "\n")
+            return
+        result, render = _last_json(text) if as_json else None, print_json
+    else:
+        result = _command_result(owner, remote, accepted.get("child_job_id") or accepted["job_id"]) \
+            if finished else None
     if render is not None and finished:
         if result is not None:
             render({**result, "job_id": accepted["job_id"]}, as_json)

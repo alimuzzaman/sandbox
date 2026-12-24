@@ -116,7 +116,7 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
         ),
         ("plan",): Leaf(
             "Show what host apply would change, without changing anything.",
-            ("--remote", "--project-dir", "--environment", "--json"),
+            ("--remote", "--name", "--project-dir", "--environment", "--json"),
             "sb host plan --project-dir . --environment production --remote my-remote",
         ),
         ("validate",): Leaf(

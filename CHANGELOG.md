@@ -39,6 +39,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 - On a joined remote, `sb host exec` refuses after 5 seconds, not 30, when stdin is open but sends nothing, and names `-n`. Input that has started still has 30 seconds.
+- On a joined remote, `sb host status --name STACK` and `sb host plan --name STACK` wait for their server job and print the answer instead of a job receipt. They exit 1 when the command failed and 75 when the job is still running after 480 seconds. Scripts: `--json` prints the command's own JSON with a `job_id` field, so a script that read the job id still works, but one that read other receipt fields, or expected an answer at once, must change.
+- `sb host stack sweep` without `--owner` on a joined remote says that the server does not know your git name, and shows the `--owner` to pass. It does not send the name for you.
+- `sb host` commands that run without a checkout no longer leave a workspace record on the server for good. It is removed with the job's logs, 7 days after the job ended. Migrate a remote to get this.
 - `sb host tailnet-name list --server-held` waits for its server job and prints the names instead of a job receipt, inside a checkout too.
 - `sb host status --remote R` with no target, in a folder with no `sandbox.hosting.yml`, lists everything recorded on the remote, like `--all`. This includes a checkout without a manifest, where it failed before.
 - `sb job-status`, `job-output`, `job-list` and the other job reads on a joined remote take about half the time (1.5 s, was 3.3 s, at a 200 ms ping). They ask the remote's control service instead of logging in over SSH, and use SSH when it is older or does not answer. Run `sb remote service migrate` to get this.

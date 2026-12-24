@@ -4696,6 +4696,70 @@ class TestHostDnsFirstAdoption(unittest.TestCase):
         restore.assert_not_called()
         self.assertIn("an unfinished apply of other/site/production holds the hostname", errors)
 
+    def _moved_site_direct(self, state, *, written=frozenset(), kind="AAAA", content="2001:db8::1"):
+        applied = {"name": "a.test", "type": kind, "content": content}
+        row = {"zone_id": "z", "previous": None, "created_id": "r1", "applied": applied}
+        state["hosts"] = {"oldvps/site/production": {"records": [row, *state.pop("more", [])]}}
+        repository = MagicMock()
+        repository.load.return_value = state
+        client = MagicMock()
+        client.record.return_value = {"id": "r1", **applied}
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            hosting_cmd._remove_moved_site_addresses(
+                repository, "newvps/site/production",
+                {("z", "r1"): ("a.test", {"id": "r1", **applied})}, client, written)
+        return repository, client, errors.getvalue()
+
+    def test_moved_site_cleanup_deletes_under_the_state_lock(self):
+        repository, client, errors = self._moved_site_direct({})
+        repository.state_lock.assert_called_once()
+        client.restore_record.assert_called_once()
+        self.assertIn("removed the old server's AAAA record", errors)
+
+    def test_moved_site_cleanup_keeps_everything_when_some_state_is_unreadable(self):
+        class State(dict):
+            unreadable = frozenset({"0123456789abcdef"})
+        _repository, client, errors = self._moved_site_direct(State())
+        client.restore_record.assert_not_called()
+        self.assertIn("cannot be read", errors)
+
+    def test_moved_site_cleanup_keeps_everything_when_the_state_lock_is_busy(self):
+        repository = MagicMock()
+        repository.state_lock.side_effect = TimeoutError("operation_busy")
+        client = MagicMock()
+        with contextlib.redirect_stderr(io.StringIO()):
+            hosting_cmd._remove_moved_site_addresses(repository, "n/site/production", {}, client)
+        repository.load.assert_not_called()
+
+    def test_moved_site_cleanup_keeps_the_record_of_the_same_machine_under_another_name(self):
+        ipv4 = {"zone_id": "z", "previous": None, "created_id": "r0",
+                "applied": {"name": "a.test", "type": "A", "content": "192.0.2.7"}}
+        _repository, client, errors = self._moved_site_direct(
+            {"more": [ipv4]}, written=frozenset({"192.0.2.7"}))
+        client.restore_record.assert_not_called()
+        self.assertIn("warning: kept the AAAA record", errors)
+
+    def test_moved_site_cleanup_never_deletes_an_ipv4_record(self):
+        _repository, client, errors = self._moved_site_direct({}, kind="A", content="192.0.2.9")
+        client.restore_record.assert_not_called()
+        self.assertIn("only an old IPv6 record is removed", errors)
+
+    def test_login_check_stops_after_three_same_answers_from_the_site(self):
+        def answers(code):
+            opener = MagicMock()
+            opener.open.side_effect = hosting_cmd.urllib.error.HTTPError("u", code, "x", {}, None)
+            return opener
+        with patch.object(hosting_cmd, "_edge_retry_pause"):
+            site = answers(401)
+            self.assertIsNotNone(hosting_cmd._wait_for_route_answer(
+                site, MagicMock(), accepts=lambda code: False, settled_after=3))
+            self.assertEqual(site.open.call_count, 3)
+            edge = answers(530)
+            hosting_cmd._wait_for_route_answer(
+                edge, MagicMock(), accepts=lambda code: False, settled_after=3)
+            self.assertEqual(edge.open.call_count, hosting_cmd._EDGE_VERIFY_ATTEMPTS)
+
     def test_applied_record_handles_non_dict(self):
         self.assertEqual(hosting_cmd._applied_record(None), {})
         self.assertEqual(hosting_cmd._applied_record(MagicMock()), {})

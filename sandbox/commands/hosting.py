@@ -5139,39 +5139,60 @@ def _retire_wildcard_records(state: dict, key: str, client) -> list[dict]:
     return keep
 
 
-def _remove_moved_site_addresses(load_state, key: str, left_over: dict, client) -> None:
+def _remove_moved_site_addresses(repository, key: str, left_over: dict, client,
+                                 written_addresses=frozenset()) -> None:
     """After a verified apply: delete the A/AAAA records the site's old server left.
 
     ``left_over`` maps (zone id, record id) to (hostname, live record) for each address
     record of a type this apply does not write. One is deleted only when the saved state
     of the same project and environment on another remote proves Sandbox created it, no
     other target saved or reserved it, and it still holds exactly what Sandbox wrote.
-    Any other record stays, with a warning. Nothing here fails the finished apply.
+    Only AAAA records are deleted. Everything stays when any target's saved state cannot
+    be read, when the state lock is busy, or when the "old server" wrote an address this
+    apply writes too (one machine under two names). Any other record stays, with a
+    warning. Nothing here fails the finished apply.
     """
+    try:
+        # Decide and delete under the state lock, as host destroy does: another apply
+        # may save or reserve these names at any moment.
+        with repository.state_lock(timeout_seconds=30):
+            state = repository.load()
+            if getattr(state, "unreadable", None):
+                print("warning: did not check for DNS records of an old server: the saved "
+                      "state of another target cannot be read", file=sys.stderr)
+                return
+            _remove_proven_moved_site_addresses(state, key, left_over, client,
+                                                written_addresses)
+    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        print(f"warning: did not check for DNS records of an old server: {exc}", file=sys.stderr)
+
+
+def _remove_proven_moved_site_addresses(state, key, left_over, client, written_addresses):
     from sandbox.hosting import destroy as host_destroy
     from sandbox.hosting.recovery.repository import reserved_hostnames
-    try:
-        # Other applies may have saved or reserved these names since this one started.
-        state = load_state()
-    except (OSError, ValueError, RuntimeError) as exc:
-        print(f"warning: did not check for DNS records of an old server: {exc}", file=sys.stderr)
-        return
     site = key.split("/", 1)[-1]
     reserved = reserved_hostnames(state, key)
     old_rows = {}
     for owner, record in (state.get("hosts") or {}).items():
         if owner == key or owner.split("/", 1)[-1] != site or not isinstance(record, dict):
             continue
+        rows = [row for row in record.get("records") or [] if isinstance(row, dict)]
+        if any(isinstance(row.get("applied"), dict)
+               and row["applied"].get("content") in written_addresses for row in rows):
+            continue  # The same machine under another name: its records are still in use.
         held = host_destroy._records_held_elsewhere(state, owner)
-        for row in record.get("records") or []:
-            if (isinstance(row, dict) and "previous" in row and row["previous"] is None
+        for row in rows:
+            if ("previous" in row and row["previous"] is None
                     and isinstance(row.get("applied"), dict)
+                    and row["applied"].get("type") == "AAAA"
                     and not host_destroy._record_identities(row) & held):
                 old_rows[(row.get("zone_id"), row.get("created_id"))] = row
     for identity, (hostname, live) in left_over.items():
         row = old_rows.get(identity)
         what = f"{live.get('type')} record of {hostname} to {live.get('content')}"
-        if row is None:
+        if live.get("type") != "AAAA":
+            reason = "only an old IPv6 record is removed"
+        elif row is None:
             reason = "Sandbox has no saved proof that it created the record"
         elif hostname in reserved:
             reason = f"an unfinished apply of {reserved[hostname]} holds the hostname"
@@ -6317,7 +6338,8 @@ _EDGE_VERIFY_ATTEMPTS = 30
 
 
 def _wait_for_route_answer(opener, request, *, accepts,
-                           stop: "threading.Event | None" = None) -> BaseException | None:
+                           stop: "threading.Event | None" = None,
+                           settled_after: int = 0) -> BaseException | None:
     """Ask up to 30 times, 10 seconds apart. None once answered, else the last error.
 
     ``accepts`` names the HTTP error codes that count as an answer. Cloudflare can
@@ -6325,6 +6347,7 @@ def _wait_for_route_answer(opener, request, *, accepts,
     DNS-only alias for the first time.
     """
     last_error = None
+    seen, same = None, 0
     for _ in range(_EDGE_VERIFY_ATTEMPTS):
         try:
             with opener.open(request, timeout=15) as response:
@@ -6334,8 +6357,16 @@ def _wait_for_route_answer(opener, request, *, accepts,
             if accepts(exc.code):
                 return None
             last_error = exc
+            # The site itself answered (not Cloudflare's 52x/530): the same answer three
+            # times will not change, and the apply holds the remote's lock meanwhile.
+            same = same + 1 if exc.code == seen else 1
+            seen = exc.code
+            if settled_after and same >= settled_after and not (exc.code == 530
+                                                                or 520 <= exc.code <= 527):
+                return last_error
         except Exception as exc:  # Edge propagation is external and transient.
             last_error = exc
+            seen, same = None, 0
         _edge_retry_pause(stop)
     return last_error
 
@@ -6388,7 +6419,7 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
         # The same wait as above: right after a new record, one edge address can
         # answer while the next one still returns 530.
         auth_error = _wait_for_route_answer(
-            opener, auth_request, stop=stop, accepts=lambda code: False)
+            opener, auth_request, stop=stop, accepts=lambda code: False, settled_after=3)
         if auth_error:
             raise RuntimeError(
                 f"authenticated edge verification failed for {route['hostname']}: "
@@ -7630,7 +7661,9 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
 
     hosting.apply_with_rollback(apply, rollback)
     if left_over:
-        _remove_moved_site_addresses(recovery_repository.load, key, left_over, client)
+        _remove_moved_site_addresses(
+            recovery_repository, key, left_over, client,
+            frozenset(wanted["address"] for wanted in runtime["records"]))
     clock.lap("delivery_record")
     attempt.checkpoint('edge', 'edge_apply', state='observed')
     generation = (state['hosts'][key].get('hosting_operation') or {}).get('starting_generation')

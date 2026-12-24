@@ -32,7 +32,7 @@ class DoctorRemoteTargetsTests(unittest.TestCase):
 
     def test_registered_declared_remote_reports_every_row(self):
         found = self.rows_for("vps")
-        self.assertEqual(len(found), 6)
+        self.assertEqual(len(found), 7)
         self.assertTrue(all(label.startswith("vps (declared): ") for label, _ok, _h in found))
         self.assertTrue(all(ok for _label, ok, _hint in found))
 
@@ -102,7 +102,7 @@ class FullDoctorTests(unittest.TestCase):
 
     def test_cmd_doctor_reports_declared_registered_and_unregistered_remotes(self):
         registered = self.doctor_rows("vps")
-        self.assertEqual(len(registered), 6)
+        self.assertEqual(len(registered), 7)
         self.assertTrue(all(row["label"].startswith("vps (declared): ") and row["ok"]
                             for row in registered))
 

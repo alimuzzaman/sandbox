@@ -373,6 +373,10 @@ volume. It force-recreates the service container while preserving its declared
 volumes. If the health deadline expires, the durable result includes a bounded
 tail of the declared service's Compose logs.
 
+The start before that wait, with its image downloads and builds, has its own limit of
+15 minutes. If it runs out, run the command again: finished image layers are kept.
+On a server, `sb deploy` still stops the whole start after 5 minutes.
+
 Generic Compose projects can also use the normal registered-remote workflow.
 Their declaration must include the public service, internal port, and health path
 shown above; `./sb deploy --project-dir /path/to/project --remote NAME --ensure

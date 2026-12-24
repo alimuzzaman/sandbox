@@ -118,6 +118,33 @@ class TestGenericComposeAdapter(unittest.TestCase):
             self.assertTrue(any("--file" in call[0] and "sandbox.override.yaml" in " ".join(call[0]) for call in process.calls))
             self.assertEqual(http.urls, [("http://127.0.0.1:49152/healthz", 2)] * 2)
 
+    def test_a_start_that_downloads_images_gets_longer_than_the_command_limit(self):
+        with tempfile.TemporaryDirectory(suffix=".site") as tmp:
+            root = Path(tmp)
+            (root / "compose.yaml").write_text("services: {web: {image: nginx}}\n")
+            adapter, process, _http, _registry = self.make_adapter(root)
+            for operation in ("ensure", "apply"):
+                process.calls.clear()
+                self.assertTrue(adapter.invoke(OperationRequest(str(root), operation)).ok)
+                limits = [timeout for argv, _cwd, timeout in process.calls if "up" in argv]
+                self.assertEqual(limits, [900.0], operation)
+
+    def test_a_download_that_runs_out_of_time_says_what_to_do(self):
+        with tempfile.TemporaryDirectory(suffix=".site") as tmp:
+            root = Path(tmp)
+            (root / "compose.yaml").write_text("services: {web: {image: nginx}}\n")
+            adapter, process, _http, _registry = self.make_adapter(root)
+            answer = process.run
+
+            def run(argv, **kwargs):
+                if "up" in argv:
+                    return ProcessResult(tuple(argv), 124, "", "process timed out",
+                                         termination_reason="timeout")
+                return answer(argv, **kwargs)
+            process.run = run
+            with self.assertRaisesRegex(RuntimeError, "within 900 seconds; run it again"):
+                adapter.invoke(OperationRequest(str(root), "ensure"))
+
     def test_development_ranges_wrap_ensure_and_destroy(self):
         class Ranges:
             def __init__(self):

@@ -1736,7 +1736,8 @@ apply publishes source only into a deploy-source
 directory owned by the owner with no group or other write; anything else refuses
 with `server_cli_owner_target_unavailable: owner source destination is unsafe`.
 Sandbox creates it under `umask 022`; a directory made earlier by an SSH login with
-umask 002 is `0775` and needs `chmod g-w` on that one directory. Containers, volumes and networks are selected by the Compose project label,
+umask 002 is `0775`. The message names that directory and the `chmod go-w` command to
+run on the server. Containers, volumes and networks are selected by the Compose project label,
 never through `docker compose down`, so a Compose file elsewhere on the host cannot
 widen what is removed. Images are owned when they carry the project label and a
 `<compose-name>-` tag; those must go, or the teardown fails with state kept. The

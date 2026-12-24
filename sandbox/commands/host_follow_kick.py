@@ -30,6 +30,10 @@ UNCHANGED = frozenset({"up_to_date", "unused_change"})
 BUSY = frozenset({"poll_running", "poll_timeout", "attempt_state_unknown", "submission_unknown",
                   "target_lease_held", "target_lease_unreadable", "stack_apply_active",
                   "stack_apply_outcome_unknown", "stack_reaping"})
+# A build and its apply may take almost this long; a stack held for longer is stuck.
+STUCK_SECONDS = 3 * 3600
+# The build stopped waiting for its stack apply, which went on.
+APPLY_WENT_ON = "follow_apply_wait_deadline"
 _NO_ANSWER = frozenset({"server_cli_acceptance_unknown", "server_cli_execution_unavailable"})
 
 
@@ -66,6 +70,7 @@ class _Server:
             from sandbox.hosting import server_cli_here
             from sandbox.jobs.scheduler import FAST_LANE_MAX_DEADLINE_SECONDS
             self.args.timeout = self.args.timeout or FAST_LANE_MAX_DEADLINE_SECONDS
+            self.args._here_wait_seconds = max(1, seconds)
             answer = server_cli_here.outcome(self.args)
         else:
             answer = self._kick_remote(seconds)
@@ -83,7 +88,9 @@ class _Server:
                 if not dispatch_host_if_selected(self.args):
                     return None
         except SystemExit:
-            refusal = _last_json(printed.getvalue()) or {"code": "follow_kick_failed"}
+            refusal = _last_json(printed.getvalue()) or {
+                "code": "follow_kick_failed",
+                "acceptance": "unknown" if self.args._server_cli_submission_started else "not_accepted"}
             if refusal.get("code") in _NO_ANSWER and self._too_old():
                 refusal = {"code": "follow_kick_unsupported",
                            "error": f"the Sandbox on {self.remote} is too old for this command. Its timer still "
@@ -94,7 +101,9 @@ class _Server:
         if ended.get("status") in job_wait.RESUMABLE:
             return {"ok": False, "acceptance": "unknown", "code": "kick_not_finished",
                     "error": "the server has not run this kick yet"}
-        return self.result(job_id) or {"ok": False, "code": "follow_kick_no_result", "error": ended.get("error")}
+        return self.result(job_id) or {
+            "ok": False, "acceptance": "unknown", "code": "kick_answer_unreadable",
+            "error": ended.get("error") or "the kick ran, but its answer could not be read"}
 
     def _too_old(self) -> bool:
         """Asked only after a failure: without --remote the command refuses, or is not known at all."""
@@ -132,7 +141,8 @@ class _Server:
 def _found(answer: dict) -> tuple[str, str | None, str | None]:
     """(started | joined | unchanged | busy | unknown | failed, reason, error) of one kick."""
     if answer.get("ok") is not True:
-        kind = "unknown" if answer.get("acceptance") == "unknown" else "failed"
+        # A server job took the kick, or may have: without its answer nothing is known.
+        kind = "unknown" if answer.get("acceptance") in ("unknown", "accepted") else "failed"
         return kind, answer.get("code"), answer.get("error")
     poll = answer.get("poll") or {}
     action, reason = poll.get("action"), poll.get("reason")
@@ -142,7 +152,11 @@ def _found(answer: dict) -> tuple[str, str | None, str | None]:
         return "started", reason, None
     if reason in UNCHANGED:
         return "unchanged", reason, None
-    if reason in BUSY or action == "settled":
+    if reason == "poll_no_answer":
+        return "unknown", reason, poll.get("error")
+    # A poll that broke after it started a build: the next one finds that build.
+    broke = action == "error" and (answer.get("attempt") or {}).get("status") in ("submitting", "running")
+    if reason in BUSY or action == "settled" or broke:
         return "busy", reason, None
     return "failed", reason, poll.get("error")
 
@@ -170,6 +184,19 @@ def _kick(server: _Server, name: str, *, wait: bool, limit: int, clock=time.mono
         return done("failed", 1, job_id=job_id, reason=reason, log_tail=server.log(job_id) if job_id else None,
                     **fields)
 
+    def end_of_apply(job_id: str, heads: dict | None) -> tuple[dict, int]:
+        """The build gave up on its apply job; that job's own end is the answer."""
+        ended = server.wait(job_id, left() if wait else 1)
+        if ended.get("status") == "pending":
+            return done("still_running", STILL_RUNNING, job_id=job_id, heads=heads, reason=APPLY_WENT_ON)
+        run_now = server.command("follow", "run-now", "--name", name)
+        if ended.get("status") in job_wait.RESUMABLE:
+            return done("unknown", STILL_RUNNING, job_id=job_id, heads=heads, reason=APPLY_WENT_ON,
+                        error="the state of the stack apply job could not be read", next_cmd=run_now)
+        if ended.get("ok") is True:
+            return done("applied", 0, job_id=job_id, heads=heads)
+        return failed({"job_id": job_id}, f"stack_apply_{ended.get('status')}", heads=heads, next_cmd=run_now)
+
     while True:
         answer = server.kick(left() if wait else KICK_SECONDS)
         if answer is None:
@@ -183,6 +210,8 @@ def _kick(server: _Server, name: str, *, wait: bool, limit: int, clock=time.mono
         if kind == "unchanged":
             return done("applied" if built else "unchanged", 0, heads=heads, reason=None if built else reason)
         if kind == "failed":
+            if attempt.get("reason") == APPLY_WENT_ON and attempt.get("apply_job_id"):
+                return end_of_apply(attempt["apply_job_id"], heads)
             if reason == "waiting_after_failure" or poll.get("next_command"):
                 # These commits were built before and failed: that build says why.
                 return failed(attempt, attempt.get("reason"), heads=heads,
@@ -205,16 +234,28 @@ def _kick(server: _Server, name: str, *, wait: bool, limit: int, clock=time.mono
                 if left() <= 0:
                     return done("still_running", STILL_RUNNING, reason="newer_commits_not_checked", heads=heads)
                 continue
-            outcome = server.result(job_id) or {}
+            outcome = server.result(job_id)
+            if outcome is None:
+                return done("unknown", STILL_RUNNING, job_id=job_id, heads=heads, reason="build_answer_unreadable",
+                            error=ended.get("error") or "the build ended, but its answer could not be read")
             status = outcome.get("status") or ("succeeded" if ended.get("ok") is True else "failed")
             if status == "succeeded":
                 return done("applied", 0, job_id=job_id, heads=heads)
-            reason = outcome.get("reason") or ended.get("error")
+            reason = outcome.get("reason") or outcome.get("code") or ended.get("error")
+            if reason == APPLY_WENT_ON and outcome.get("apply_job_id"):
+                return end_of_apply(outcome["apply_job_id"], heads)
             if status != "busy":
                 return failed({**outcome, "job_id": job_id}, reason, heads=heads,
                               next_cmd=outcome.get("next_command"))
+        held = str(reason).startswith("target_lease_")
+        see_holder = server.command("busy") if held else None
+        if held and (poll.get("busy_seconds") or 0) > STUCK_SECONDS:
+            return done("failed", 1, heads=heads, reason=reason, next_cmd=see_holder,
+                        error=f"the stack has been held for {poll['busy_seconds'] // 3600} hours, longer than an "
+                              "apply can take, and waiting will not free it; next_cmd shows it, and "
+                              "docs/remote-hosting.md (host_apply_lease_held) says how to free it")
         if not wait or left() <= RETRY_SECONDS:
-            return done("still_running", STILL_RUNNING, heads=heads, reason=reason)
+            return done("still_running", STILL_RUNNING, heads=heads, reason=reason, next_cmd=see_holder)
         sleep(RETRY_SECONDS)
 
 

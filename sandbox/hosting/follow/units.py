@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from sandbox.hosting.follow.spec import FollowError
@@ -172,6 +173,8 @@ def poll_now(name: str, *, sb_path: str, sandbox_home: str) -> dict:
 
     The poll runs in its own transient unit with the timer unit's settings, not
     in the caller's job: an attempt is always submitted from the same place.
+    A poll that ended without an answer may have submitted one, so only a poll
+    that never started, or that says so itself, is a failure.
     """
     from sandbox.hosting.follow.tick import redact, user_manager_environment
     from sandbox.hosting.host_wait import _last_json
@@ -183,6 +186,7 @@ def poll_now(name: str, *, sb_path: str, sandbox_home: str) -> dict:
             "--description=Sandbox follow kick", "--property=UMask=0077",
             f"--property=RuntimeMaxSec={KICK_POLL_SECONDS}", f"--setenv=SANDBOX_HOME={sandbox_home}",
             "--", sb, "host", "follow", "tick", "--here", "--name", name, "--json"]
+    started = time.monotonic()
     try:
         result = subprocess.run(argv, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                                 timeout=KICK_POLL_SECONDS + 10,
@@ -196,5 +200,10 @@ def poll_now(name: str, *, sb_path: str, sandbox_home: str) -> dict:
         return {"action": "skip", "reason": "poll_running"}
     if answer.get("follows"):
         return answer["follows"][0]
-    detail = answer.get("error") or result.stderr.strip()[-250:]
-    raise FollowError("follow_poll_failed", f"the poll gave no result (exit {result.returncode}): {redact(detail)}")
+    detail = redact(answer.get("error") or result.stderr.strip()[-250:])
+    # systemd-run's own refusal, or systemd's exit codes for a command it could not start.
+    if answer.get("error") or result.stderr.startswith("Failed to ") or 200 <= result.returncode <= 243:
+        raise FollowError("follow_poll_failed", f"the poll did not run (exit {result.returncode}): {detail}")
+    if time.monotonic() - started >= KICK_POLL_SECONDS:
+        return {"action": "skip", "reason": "poll_timeout"}  # systemd ended it
+    return {"action": "skip", "reason": "poll_no_answer", "error": f"exit {result.returncode}: {detail}"}

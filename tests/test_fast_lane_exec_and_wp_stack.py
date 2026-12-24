@@ -106,6 +106,27 @@ class FastLaneTests(unittest.TestCase):
                 self.scheduler.release(job["job_id"])
         self.assertEqual(self.repo.get(waiting["job_id"])["lifecycle"], "queued")
 
+    def test_a_kick_that_meets_another_poll_soon_frees_the_lease_the_commands_share(self):
+        # On a server every one of these commands runs in one project: one lease for all.
+        from sandbox.hosting.follow import store as follow_store, tick as follow_tick
+        store = follow_store.FollowStore(Path(self.temp.name) / "follow")
+        kick, second, pause = (self.control_job(("/srv/sb", "host", "follow", action))
+                               for action in ("kick", "kick", "pause"))
+        now = [0.0]
+        clock = mock.Mock(monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        with store.host_lock(), mock.patch.object(follow_store, "time", clock), \
+                mock.patch.object(follow_tick, "FollowStore", return_value=store):  # The timer polls.
+            for job, waiting in ((kick, (second, pause)), (second, (pause,))):
+                self.scheduler.acquire(job)
+                for other in waiting:
+                    with self.assertRaises(WorkspaceBusy):
+                        self.scheduler.acquire(other)
+                self.assertEqual(follow_tick.run_here("dev")["status"], "skipped_busy")
+                self.scheduler.release(job["job_id"])
+            self.scheduler.acquire(pause)
+        self.assertTrue(self.scheduler.holds_slot(pause["job_id"]))
+        self.assertLess(now[0], 10)
+
     def test_other_server_cli_commands_wait_their_turn(self):
         self.saturate_with_older_waiter()
         for label, job in (

@@ -243,8 +243,11 @@ def _kick(args) -> dict:
         raise FollowError("follow_paused", f"follow {name} is paused ({state.get('pause_reason')}); resume it first")
     store.audit("kick", name, actor=_actor(context))
     row = units.poll_now(name, sb_path=context.owner.executable, sandbox_home=context.owner.sandbox_home)
-    return {"ok": True, "action": "follow-kick", "name": name, "poll": row,
-            "attempt": _public_attempt(_read(store, name)["state"].get("attempt"))}
+    try:
+        attempt = _read(store, name)["state"].get("attempt")
+    except FollowError:
+        attempt = None  # The poll's answer stands: it may have started a build.
+    return {"ok": True, "action": "follow-kick", "name": name, "poll": row, "attempt": _public_attempt(attempt)}
 
 
 def _remove(args) -> dict:

@@ -550,7 +550,9 @@ def _submit_and_wait(args, argv, request_id, *, submit, view, output, sleep, clo
     args._here_job_id = job_id
     print(f"host --here: job {job_id} (request {request_id})", file=sys.stderr)
     timeout = int(argv[argv.index("--timeout") + 1])
-    state = _wait(job_id, clock() + timeout + WAIT_GRACE_SECONDS, view=view, sleep=sleep, clock=clock)
+    limit = getattr(args, "_here_wait_seconds", None)  # The caller's own limit (`host follow kick`).
+    state = _wait(job_id, clock() + (timeout + WAIT_GRACE_SECONDS if limit is None else limit),
+                  view=view, sleep=sleep, clock=clock)
     text = output(job_id)
     result = _last_json(text)
     if result is None:

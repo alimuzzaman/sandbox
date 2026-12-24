@@ -161,6 +161,44 @@ class KickTests(unittest.TestCase):
         self.assertEqual((code, payload["result"]), (75, "unknown"))
         self.assertIn("wait_cmd", payload)
 
+    def test_a_build_whose_answer_cannot_be_read_is_unknown(self):
+        for end in ("succeeded", "failed"):
+            jobs = Jobs(job_1={"log": "x"})
+            jobs.observe = lambda job_id, budget_seconds: {"ok": end == "succeeded", "status": end, "error": None}
+            payload, code = self.kick([started()], jobs)
+            self.assertEqual((code, payload["result"], payload["reason"]), (75, "unknown", "build_answer_unreadable"))
+            self.assertIn("wait_cmd", payload)
+
+    def test_a_poll_out_of_time_is_tried_again_and_never_a_failure(self):
+        payload, code = self.kick([poll("poll_timeout"), running(), poll("up_to_date")], Jobs(job_0={}))
+        self.assertEqual((code, payload["result"]), (0, "applied"))
+        self.assertEqual(self.kick([poll("poll_timeout")], limit=60)[1], 75)
+        payload, code = self.kick([poll("poll_no_answer", error="exit 1: Killed")])
+        self.assertEqual((code, payload["result"], payload["error"]), (75, "unknown", "exit 1: Killed"))
+        broke = poll("follow_store_busy", "error", {"job_id": None, "heads": HEADS, "status": "submitting"})
+        self.assertEqual(self.kick([broke], limit=60)[1], 75)
+        self.assertEqual(self.kick([poll("follow_store_busy", "error")], limit=60)[1], 1)
+
+    def test_an_apply_that_outlives_its_build_is_followed_to_its_own_end(self):
+        late = {"status": "unknown", "reason": "follow_apply_wait_deadline", "apply_job_id": "job-9"}
+        again = poll("waiting_after_failure", attempt={**late, "job_id": "job-1", "heads": HEADS}, heads=HEADS)
+        for answer in (started(), again):
+            for apply, result, code in (({"takes": 9000}, "still_running", 75), ({}, "applied", 0),
+                                        ({"result": {"status": "failed"}, "log": "unhealthy"}, "failed", 1)):
+                payload, exit_code = self.kick([answer], Jobs(job_1={"result": late}, job_9=apply))
+                self.assertEqual((payload["result"], exit_code), (result, code))
+                self.assertIn("job-9", payload["log_cmd"])
+        self.assertEqual((payload["reason"], payload["log_tail"]), ("stack_apply_failed", ["unhealthy"]))
+        self.assertIn("run-now", payload["next_cmd"])
+
+    def test_a_lease_nobody_gives_back_ends_the_waiting(self):
+        payload, code = self.kick([poll("target_lease_held", busy_seconds=4 * 3600)])
+        self.assertEqual((code, payload["result"], payload["next_cmd"], self.jobs.sleeps),
+                         (1, "failed", "sb host busy --remote box", []))
+        self.assertIn("host_apply_lease_held", payload["error"])
+        payload, code = self.kick([poll("target_lease_held", busy_seconds=3600)], limit=30)
+        self.assertEqual((code, payload["next_cmd"]), (75, "sb host busy --remote box"))
+
     def test_without_wait_it_only_says_what_was_found(self):
         payload, code = self.kick([started()], wait=False)
         self.assertEqual((code, payload["result"], self.jobs.waits), (0, "started", []))
@@ -237,6 +275,29 @@ class CommandTests(unittest.TestCase):
         with patch.object(server_cli_here, "run", side_effect=server_cli_here.HereRefusal("host_here_owner_unavailable", "no")):
             code, out = self.run_kick(args(here=True, remote=None))
         self.assertEqual((code, json.loads(out)["reason"]), (1, "host_here_owner_unavailable"))
+
+    def test_a_kick_job_whose_answer_cannot_be_read_is_unknown(self):
+        code, out = self.run_kick(args(), result=None)
+        payload = json.loads(out)
+        self.assertEqual((code, payload["result"], payload["reason"]), (75, "unknown", "kick_answer_unreadable"))
+        self.assertEqual(payload["wait_cmd"], "sb host follow kick --name dev --wait --remote box")
+        for reason in ("host_here_output_unavailable", "host_here_result_unreadable"):
+            with patch.object(server_cli_here, "run", side_effect=server_cli_here.HereRefusal(reason, "x", job_id="j")):
+                code, out = self.run_kick(args(here=True, remote=None))
+            self.assertEqual((code, json.loads(out)["result"], json.loads(out)["reason"]), (75, "unknown", reason))
+
+    def test_here_the_kick_job_is_waited_for_no_longer_than_asked(self):
+        now = [0.0]
+
+        def local(namespace):
+            return server_cli_here._submit_and_wait(
+                namespace, ["job-start", "--timeout", "120"], "r", submit=lambda _argv: "e" * 32,
+                view=lambda _job: {"lifecycle": "queued"}, output=None, clock=lambda: now[0],
+                sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        with patch.object(server_cli_here, "run", side_effect=local):
+            code, out = self.run_kick(args(here=True, remote=None, max_wait=20))
+        self.assertEqual((code, json.loads(out)["result"]), (75, "unknown"))
+        self.assertLess(now[0], 25)
 
     def test_inside_the_servers_job_the_command_goes_to_its_handler(self):
         with patch("sandbox.application.server_cli.server_cli_context_if_selected", return_value=object()):

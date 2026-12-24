@@ -1,6 +1,6 @@
 """The public stage command reuses retained proof without reopening credentials."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import hashlib
 import json
@@ -102,6 +102,54 @@ class StageRetryCliTests(unittest.TestCase):
                 except SystemExit as exc:
                     self.assertEqual(exc.code, 1)
             return json.loads(output.getvalue())
+
+    def test_a_failed_stage_names_the_step_on_stderr_and_keeps_the_result_fields(self):
+        from sandbox.commands.hosting import _cmd_host_stage
+        from sandbox.transports.remote_hosting_images import RemoteImageStageError
+
+        class Worker(FakeBatchWorker):
+            def prepare(self, _request, _policy):
+                raise RemoteImageStageError("helper_failed", step="helper_digest",
+                    process={"unit_inactive": True, "cgroup_empty_or_removed": True,
+                             "not_launched": True}, cleanup={"complete": True})
+
+        plan = plan_set()
+        policy = policy_set(plan)
+        scope = plan.policy.target_scope
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan_path, policy_path = root / "plan.json", root / "policy.json"
+            plan_path.write_text(json.dumps(plan.as_mapping()))
+            policy_path.write_text(json.dumps(
+                {"policy": policy.as_mapping(), "binding": {}, "secret_sources": {}}))
+            args = SimpleNamespace(project_dir=str(root), environment=scope.environment,
+                remote=scope.remote, request_id="stage-set-a", expected_generation=0,
+                verified_plan=str(plan_path), stage_status=False, reconcile=False, confirm=True)
+            port = SimpleNamespace(target_mutation_transaction=lambda _target: nullcontext())
+            output, errors = StringIO(), StringIO()
+            with patch("sandbox.core._paths.RUNTIME_DIR", root), \
+                    patch("sandbox.commands.hosting._host_image_staging_policy_path",
+                          return_value=policy_path), \
+                    patch("sandbox.hosting.images.staging_repository.StageRepository",
+                          return_value=StageRepository(root / "ledger")), \
+                    patch("sandbox.commands.hosting.RecoveryRepository",
+                          return_value=SimpleNamespace(target_mutation_port=lambda _kind: port)), \
+                    patch("sandbox.isolation.credential_binding.CredentialBinding.from_dict"), \
+                    patch("sandbox.secrets.sources.SourceRegistry"), \
+                    patch("sandbox.isolation.credential_resolver.SecretReferenceResolver"), \
+                    patch("sandbox.secrets.writer.load_revision_key"), \
+                    patch("sandbox.secrets.service.GHCRStagingCredentialAdapter",
+                          return_value=FakeBroker()), \
+                    patch("sandbox.hosting.images.staging_worker.StageWorkerV2",
+                          return_value=Worker()), \
+                    redirect_stdout(output), redirect_stderr(errors), \
+                    self.assertRaises(SystemExit):
+                _cmd_host_stage(args)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["code"], "helper_failed")
+        self.assertNotIn("helper_digest", output.getvalue())
+        self.assertEqual(errors.getvalue(),
+                         "error: image staging failed at step: helper_digest\n")
 
     def test_same_request_reuses_original_success_after_generation_advances(self):
         plan = plan_set()

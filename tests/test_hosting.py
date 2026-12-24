@@ -7,6 +7,7 @@ import io
 import os
 import subprocess
 import shlex
+import socket
 import sys
 import tarfile
 import tempfile
@@ -3834,6 +3835,48 @@ class TestHostingManifest(unittest.TestCase):
         fixture.configure_edge.assert_not_called()
         self.assertFalse(fixture.delivery()["operation"]["delivery_succeeded"])
 
+    def _refused_replay(self, manifest, observation, **recorded):
+        """Re-apply the staged commit against ``observation``: (refusal, saved runtime)."""
+        fixture = _HostingOwnerFixture(self, manifest)
+        fixture.state["hosts"][fixture.key] = {
+            "requested_revision": fixture.commit, "staged_revision": fixture.commit,
+            "source_state_identity": _clean_source_identity(), "source_state_clean": True,
+            "source_state_identity_version": 2, "config_digest": fixture.config_digest(),
+            "runtime": {"state": "unverified"}, "edge": {"state": "pending"}, **recorded}
+        fixture.observe.return_value = observation(fixture.commit)
+        with self.assertRaises(hosting_cmd.HostRuntimeApplyRefused) as caught:
+            fixture.apply()
+        fixture.compose.assert_not_called()
+        return (fixture, caught.exception,
+                fixture.repository.load()["hosts"][fixture.key]["runtime"])
+
+    def test_refused_replay_names_a_healthy_stack_without_a_declared_commit(self):
+        # Feedback e674a79e: ready health and topology, yet the refusal gave no reason.
+        fixture, refusal, runtime = self._refused_replay(None, lambda _commit: _ready_observation())
+        expected = [
+            {"check": "source_revision", "expected": "ready", "observed": "not_declared"},
+            {"check": "observed_runtime_revision", "expected": fixture.commit, "observed": None}]
+        self.assertEqual(refusal.detail["unproven_checks"], expected)
+        self.assertEqual(runtime["unproven_checks"], expected)
+        self.assertIn("source_revision: expected ready, got not_declared", str(refusal))
+
+    def test_refused_replay_names_the_service_that_is_not_healthy(self):
+        def starting(commit):
+            observation = _ready_observation(commit)
+            observation["rows"][0]["Health"] = "starting"
+            return observation
+        _, refusal, runtime = self._refused_replay(_manifest_with_derived_revision(), starting)
+        expected = [{"check": "health", "expected": "ready", "observed": "web running/starting"}]
+        self.assertEqual(refusal.detail["unproven_checks"], expected)
+        self.assertEqual(runtime["unproven_checks"], expected)
+
+    def test_a_replay_that_was_never_observed_names_the_recorded_fact(self):
+        checks = hosting_cmd._unproven_runtime_checks(None, "a" * 40, {
+            "source_state_clean": True, "observed_runtime_revision": "b" * 40,
+            "runtime": {"state": "ready"}})
+        self.assertEqual(checks, [{"check": "recorded.observed_runtime_revision",
+                                   "expected": "a" * 40, "observed": "b" * 40}])
+
     def test_identical_staged_ready_retry_observes_exact_runtime_without_reapplying(self):
         fixture = _HostingOwnerFixture(self, _manifest_with_derived_revision())
         fixture.patch.object(
@@ -4091,6 +4134,40 @@ class TestHostingManifest(unittest.TestCase):
         self.assertFalse(drift["records"][0]["exists"])
         client.current_ssl_mode.assert_not_called()
 
+    def _guarded_plan(self, live):
+        validated = {
+            "project": "project", "environment": "production",
+            "routes": [{"hostname": name, "mode": "serve"} for name in live],
+            "cloudflare": {"proxied": False}, "healthcheck": {"path": "/"},
+            "basic_auth": None, "deploy": {},
+            "secrets": {"required": {}, "generated": {}}}
+        client = MagicMock()
+        client.zone.return_value = {"id": "zone-1", "name": "example.test"}
+        client.records.side_effect = lambda _zone, hostname: live[hostname]
+        with patch.object(hosting_cmd.cloudflare, "cloudflare_token", return_value="configured"), \
+                patch.object(hosting_cmd.cloudflare, "Client", return_value=client), \
+                patch.object(hosting_cmd, "can_operate_host", return_value=True):
+            return hosting_cmd._guarded_host_apply_plan(
+                validated, {"origin_ipv4": "203.0.113.10"}, "myvps", allow_zone_ssl_change=False)
+
+    def test_a_worker_managed_record_refuses_the_apply_before_any_change(self):
+        # Feedback 83cca354: the apply changed www first and then hit the apex.
+        with self.assertRaises(hosting.HostingRefusal) as caught:
+            self._guarded_plan({
+                "www.example.test": [],
+                "example.test": [{"id": "worker-1", "type": "AAAA", "name": "example.test",
+                                  "content": "100::", "proxied": True,
+                                  "meta": {"read_only": True}}]})
+        self.assertEqual(caught.exception.code, "dns_record_provider_managed")
+        self.assertIn("example.test (AAAA)", str(caught.exception))
+        self.assertNotIn("www.example.test", str(caught.exception))
+
+    def test_read_only_mail_records_and_plain_records_do_not_block_an_apply(self):
+        plan = self._guarded_plan({"example.test": [
+            {"type": "MX", "content": "route1.mx.cloudflare.net", "meta": {"read_only": True}},
+            {"type": "A", "content": "192.0.2.1", "proxied": False, "meta": {}}]})
+        self.assertNotIn("provider_managed", plan["cloudflare"])
+
     def test_public_acme_apply_restores_dns_and_caddy_when_certificate_verification_fails(self):
         fixture = _HostingOwnerFixture(self)
         fixture.patch.object(hosting_cmd, "_read_remote_optional", return_value="old caddy")
@@ -4132,6 +4209,38 @@ class TestHostingManifest(unittest.TestCase):
         self.assertTrue(authenticated_request.get_header("Authorization").startswith("Basic "))
         self.assertNotIn(secret, authenticated_request.full_url)
         self.assertNotIn(secret, repr(authenticated_request))
+
+    def _authenticated_probe(self, answers):
+        """Run the Basic Auth probe against scripted answers; (opener, pauses, error)."""
+        def http_error(code):
+            return urllib.error.HTTPError("https://example.test/", code, "x", {}, io.BytesIO())
+        ready = MagicMock(status=200)
+        ready.__enter__.return_value = ready
+        error = None
+        with patch("sandbox.commands.hosting.urllib.request.build_opener") as build_opener, \
+                patch.object(hosting_cmd.time, "sleep") as sleep:
+            opener = build_opener.return_value
+            opener.open.side_effect = [
+                ready if code == 200 else http_error(code) for code in answers]
+            try:
+                hosting_cmd._verify_edge(
+                    [{"hostname": "example.test", "mode": "serve"}],
+                    basic_auth_enabled=True,
+                    basic_auth_credentials=("operator", "do-not-print-this-secret"))
+            except RuntimeError as exc:
+                error = exc
+        return opener.open.call_count, sleep.call_count, error
+
+    def test_basic_auth_edge_probe_waits_for_a_slow_edge_address(self):
+        calls, pauses, error = self._authenticated_probe([401, 530, 530, 200])
+        self.assertIsNone(error)
+        self.assertEqual((calls, pauses), (4, 2))
+
+    def test_basic_auth_edge_probe_stops_after_thirty_tries(self):
+        calls, _, error = self._authenticated_probe([401] + [530] * 30)
+        self.assertEqual(calls, 31)
+        self.assertEqual(
+            str(error), "authenticated edge verification failed for example.test: HTTP 530")
 
 
     def test_host_apply_and_recovery_share_target_single_flight(self):
@@ -4525,6 +4634,67 @@ class TestHostDnsFirstAdoption(unittest.TestCase):
             self.assertEqual(entry["applied"]["type"], "A")
             self.assertEqual(entry["applied"]["ttl"], 1 if entry["applied"]["proxied"] else 60)
             self.assertEqual(entry["applied"]["comment"], "managed by Sandbox hosting")
+
+    def _apply_moved_site(self, *, saved=None, live_change=None, extra_hosts=None, live_error=None):
+        """Apply on a new server while the hostname still has the old server's AAAA record."""
+        fixture = _HostingOwnerFixture(self)
+        hostname = fixture.runtime["records"][0]["hostname"]
+        applied = {"name": hostname, "type": "AAAA", "content": "2001:db8::1",
+                   "proxied": False, "ttl": 60, "comment": "managed by Sandbox hosting"}
+        live = {"id": "old-aaaa", **applied, **(live_change or {})}
+        row = {"zone_id": "zone-1", "previous": None, "created_id": "old-aaaa", "applied": applied}
+        site = fixture.key.split("/", 1)[1]
+        hosts = {f"oldvps/{site}": {"records": [row] if saved is None else saved(row)},
+                 **{name: record(row, hostname) for name, record in (extra_hosts or {}).items()}}
+        fixture.state["hosts"].update(hosts)
+        fixture.repository._write(fixture.state)
+        fixture.client.records.side_effect = lambda _zone, name: [live] if name == hostname else []
+        fixture.client.record.side_effect = live_error or (lambda _zone, _record: live)
+        order = MagicMock()
+        order.attach_mock(fixture.edge, "verify")
+        order.attach_mock(fixture.client.restore_record, "restore")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            fixture.apply()
+        self.assertEqual(fixture.repository.load()["hosts"][fixture.key]["edge"], {"state": "ready"})
+        return fixture.client.restore_record, errors.getvalue(), order
+
+    def test_a_moved_site_loses_the_ipv6_record_the_old_server_left(self):
+        # Feedback 50735fc8: IPv6 visitors kept reaching the old server.
+        restore, errors, order = self._apply_moved_site()
+        restore.assert_called_once_with("zone-1", None, "old-aaaa")
+        self.assertEqual([call[0] for call in order.mock_calls], ["verify", "restore"])
+        self.assertIn("removed the old server's AAAA record", errors)
+
+    def test_a_left_over_record_without_full_proof_is_kept_with_a_warning(self):
+        other = {"other/site/production": lambda row, _name: {"records": [row]}}
+        cases = {
+            "no saved row": {"saved": lambda _row: []},
+            "existed before Sandbox": {"saved": lambda row: [{**row, "previous": {"id": "old-aaaa"}}]},
+            "older row without a first state": {"saved": lambda row: [
+                {name: value for name, value in row.items() if name != "previous"}]},
+            "older row without a snapshot": {"saved": lambda row: [
+                {name: value for name, value in row.items() if name != "applied"}]},
+            "another record id": {"saved": lambda row: [{**row, "created_id": "else"}]},
+            "changed since": {"live_change": {"content": "2001:db8::2"}},
+            "saved by another target": {"extra_hosts": other},
+            "Cloudflare fails": {"live_error": hosting_cmd.cloudflare.CloudflareError("down")},
+        }
+        for name, options in cases.items():
+            with self.subTest(name):
+                restore, errors, _order = self._apply_moved_site(**options)
+                restore.assert_not_called()
+                self.assertIn("warning: kept the AAAA record of", errors)
+
+    def test_a_left_over_record_whose_name_is_reserved_is_kept(self):
+        with patch("sandbox.hosting.recovery.repository.reserved_hostnames",
+                   side_effect=lambda state, _key=None: {
+                       row["applied"]["name"]: "other/site/production"
+                       for host, record in state["hosts"].items() if host.startswith("oldvps/")
+                       for row in record["records"]}):
+            restore, errors, _order = self._apply_moved_site()
+        restore.assert_not_called()
+        self.assertIn("an unfinished apply of other/site/production holds the hostname", errors)
 
     def test_applied_record_handles_non_dict(self):
         self.assertEqual(hosting_cmd._applied_record(None), {})
@@ -5529,6 +5699,42 @@ class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
             self.assertEqual(eligibility["code"], "remote_runtime_revision_mismatch")
             self.assertIn("remote_runtime_revision_mismatch", eligibility["prerequisite_failures"])
 
+    def _without_control_dns(self, call):
+        """Run ``call`` with the control hostname gone from DNS and no recorded origin."""
+        from sandbox.resources import context
+        entry = {"name": "myvps", "provisioned": True, "control_transport": "https",
+                 "control_url": "https://sb-myvps.example.test", "bearer_token": "t",
+                 "mcp_service": {"ownership_marker": "a" * 24,
+                                 "runtime_revision": "b" * 24}}
+        with patch.object(remote, "get_remote", return_value=entry), \
+             patch.object(context, "_require_compatible_runtime"), \
+             patch.object(remote, "_control_primary_open", side_effect=urllib.error.URLError(
+                 socket.gaierror(socket.EAI_NONAME, "no such name"))), \
+             patch("sandbox.hosting.server_cli_target.selected_owner_target", return_value=None):
+            return call()
+
+    def test_a_missing_control_dns_record_is_named_in_the_identity_refusal(self):
+        # Feedback 5a74ded2: a removed record was reported as an unknown machine.
+        from sandbox.hosting.recovery.service import RecoveryAuthorityError
+        with self.assertRaises(RecoveryAuthorityError) as caught:
+            self._without_control_dns(
+                lambda: hosting_cmd._authenticated_machine_identity("myvps"))
+        self.assertEqual(
+            str(caught.exception),
+            "recovery_target_identity_unavailable: control host sb-myvps.example.test does not "
+            "resolve in DNS; restore its DNS-only A record to the origin")
+
+    def test_host_recovery_eligibility_names_a_missing_control_dns_record(self):
+        with patch("sandbox.commands.hosting._durable_host_context",
+                   return_value={"job_id": "j" * 32, "request_id": "r" * 32}), \
+             patch("sandbox.delivery.context.require_delivery_capabilities"):
+            eligibility = self._without_control_dns(lambda: hosting_cmd._host_recovery_eligibility(
+                {"project_root": "/path/to/project", "project": "proj", "environment": "env"},
+                "myvps"))
+        self.assertEqual(eligibility["code"], "control_dns_record_missing")
+        self.assertIn("recovery_target_identity_unavailable", eligibility["prerequisite_failures"])
+        self.assertIn("sb-myvps.example.test does not resolve", eligibility["target_identity_error"])
+
     def test_cmd_host_required_evidence_missing_advice_formats_previous_request_id(self):
         die_msg = self._required_evidence_advice(
             {"project_root": "/tmp/proj", "project": "proj", "environment": "production"})
@@ -5582,8 +5788,14 @@ class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
         self.assertEqual(waits, [hosting_cmd._COMPOSE_PUBLISH_MAX_WAIT_SECONDS])
         apply_host.assert_not_called()
 
-    def _required_evidence_advice(self, validated):
-        exc = hosting_cmd.DeliveryError("required_evidence_missing")
+    def test_a_refused_apply_prints_the_fields_that_differ(self):
+        message = self._required_evidence_advice(
+            {"project_root": "/tmp/proj", "project": "proj", "environment": "production"},
+            hosting_cmd.DeliveryError("binding_mismatch", ["config_digest", "source.commit"]))
+        self.assertIn("binding_mismatch (differs: config_digest, source.commit);", message)
+
+    def _required_evidence_advice(self, validated, exc=None):
+        exc = exc or hosting_cmd.DeliveryError("required_evidence_missing")
         args = types.SimpleNamespace(remote="remote1", json=False, action="apply", project_dir="/tmp/proj", environment="production", confirm=True)
         
         with patch.object(hosting_cmd.remote, "get_remote", return_value={"host": "1.2.3.4"}), \

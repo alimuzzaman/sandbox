@@ -377,10 +377,20 @@ def _zone_for_hostname(client, hostname: str) -> dict:
     raise cloudflare.CloudflareError(errors[-1] if errors else f"no zone found for {hostname}")
 
 
+def _provider_managed_record(record: dict) -> bool:
+    """An address record Cloudflare keeps for one of its products, such as a Worker's
+    custom domain. The DNS API can neither change it nor add an address beside it.
+    Read-only mail records (MX, TXT) do not block an address."""
+    meta = record.get("meta") if isinstance(record.get("meta"), dict) else {}
+    return (record.get("type") in {"A", "AAAA", "CNAME"}
+            and (meta.get("read_only") is True or record.get("read_only") is True))
+
+
 def _cloudflare_drift(plan: dict) -> dict:
     """Read only the exact declared records; unrelated DNS is never queried for mutation."""
     if not cloudflare.cloudflare_token():
         return {"configured": False, "records": [], "ssl": None}
+    managed = []
     try:
         client = cloudflare.Client()
         zones = {}
@@ -393,14 +403,16 @@ def _cloudflare_drift(plan: dict) -> dict:
                 zone = _zone_for_hostname(client, hostname)
                 zones[hostname] = zone
             record_type = "AAAA" if ":" in wanted["address"] else "A"
-            existing = [record for record in client.records(zone["id"], hostname)
-                        if record.get("type") == record_type]
+            live = client.records(zone["id"], hostname)
+            managed += [{"hostname": hostname, "type": record["type"]} for record in live
+                        if _provider_managed_record(record)]
+            existing = [record for record in live if record.get("type") == record_type]
             cname_ok = False
             if desired_proxy and wanted.get("mode") == "redirect" and wanted.get("target"):
                 target_host = hosting.normalize_hostname(urllib.parse.urlsplit(wanted["target"]).hostname or "", wildcard=False)
                 cname_ok = any(record.get("type") == "CNAME" and record.get("proxied") is desired_proxy and
                                hosting.normalize_hostname(str(record.get("content") or ""), wildcard=False) == target_host
-                               for record in client.records(zone["id"], hostname))
+                               for record in live)
             records.append({
                 "hostname": hostname,
                 "type": record_type,
@@ -413,11 +425,15 @@ def _cloudflare_drift(plan: dict) -> dict:
         if any(record["proxied"] for record in plan["records"]):
             ssl = {zone["name"]: client.current_ssl_mode(zone["id"])
                    for zone in {entry["id"]: entry for entry in zones.values()}.values()}
-        return {"configured": True, "records": records, "ssl": ssl}
+        result = {"configured": True, "records": records, "ssl": ssl}
     except cloudflare.CloudflareError as exc:
         # Planning remains useful when Cloudflare credentials expire; do not
         # turn this read-only diagnostic into a mutation prerequisite.
-        return {"configured": True, "records": [], "ssl": None, "error": str(exc)}
+        result = {"configured": True, "records": [], "ssl": None, "error": str(exc)}
+    if managed:
+        result["provider_managed"] = [
+            row for index, row in enumerate(managed) if row not in managed[:index]]
+    return result
 
 
 def _secret_status(validated: dict) -> tuple[dict[str, str], list[str]]:
@@ -3550,6 +3566,14 @@ def _guarded_host_apply_plan(validated: dict, entry: dict, remote_name: str,
     plan["remote"] = remote_name
     plan["remote_selection"] = "explicit"
     plan["cloudflare"] = _cloudflare_drift(plan)
+    managed = (plan["cloudflare"] or {}).get("provider_managed")
+    if managed:
+        names = ", ".join(f"{row['hostname']} ({row['type']})" for row in managed)
+        raise hosting.HostingRefusal(
+            "dns_record_provider_managed",
+            f"Cloudflare itself manages the DNS record of {names}, usually for a Worker custom "
+            "domain, so Sandbox cannot point it at this server. Remove the custom domain from the "
+            "Worker, or take the hostname out of the manifest, then apply again. Nothing was changed")
     ssl = (plan["cloudflare"].get("ssl") if
            isinstance(plan.get("cloudflare"), dict) else None)
     if ssl and not allow_zone_ssl_change:
@@ -3559,6 +3583,25 @@ def _guarded_host_apply_plan(validated: dict, entry: dict, remote_name: str,
                 "these zones require --allow-zone-ssl-change: " +
                 ", ".join(non_strict))
     return plan
+
+
+def _control_dns_failure(exc: BaseException) -> str:
+    """What the control connection said about its missing DNS record, else empty."""
+    seen: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and len(seen) < 8 and not any(current is item for item in seen):
+        detail = remote._dns_detail(current)
+        if detail:
+            return detail.removeprefix(": ")
+        seen.append(current)
+        current = current.__cause__ or current.__context__
+    return ""
+
+
+def _target_identity_unavailable(exc: BaseException) -> RecoveryAuthorityError:
+    detail = _control_dns_failure(exc)
+    return RecoveryAuthorityError(
+        "recovery_target_identity_unavailable" + (f": {detail}" if detail else ""))
 
 
 def _authenticated_machine_identity(remote_name: str, *, allow_partial: bool = False) -> str:
@@ -3573,9 +3616,9 @@ def _authenticated_machine_identity(remote_name: str, *, allow_partial: bool = F
     except RemoteProtocolError as exc:
         if exc.code == "remote_runtime_revision_mismatch":
             raise
-        raise RecoveryAuthorityError("recovery_target_identity_unavailable") from exc
+        raise _target_identity_unavailable(exc) from exc
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise RecoveryAuthorityError("recovery_target_identity_unavailable") from exc
+        raise _target_identity_unavailable(exc) from exc
 
 
 @contextmanager
@@ -3766,6 +3809,7 @@ def _host_recovery_eligibility(validated: dict, remote_name: str, *, apply_args=
     from sandbox.resources.context import authenticated_target_identity
     failures, missing = [], []
     identity = None
+    identity_error = ""
     context = None
     try:
         from sandbox.delivery.context import require_delivery_capabilities
@@ -3794,8 +3838,12 @@ def _host_recovery_eligibility(validated: dict, remote_name: str, *, apply_args=
         if exc.code == "remote_runtime_revision_mismatch":
             failures.append("remote_runtime_revision_mismatch")
         else:
+            identity_error = _control_dns_failure(exc)
+            failures += (["control_dns_record_missing"] if identity_error else [])
             failures.append("recovery_target_identity_unavailable")
-    except (OSError, RuntimeError, ValueError, TypeError):
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        identity_error = _control_dns_failure(exc)
+        failures += (["control_dns_record_missing"] if identity_error else [])
         failures.append('recovery_target_identity_unavailable')
     try:
         _validate_apply_source(validated)
@@ -3821,6 +3869,7 @@ def _host_recovery_eligibility(validated: dict, remote_name: str, *, apply_args=
             'code': failures[0] if failures else 'recovery_context_required' if missing else 'recovery_eligible',
             'checked_at': now(), 'authenticated_target_identity': identity,
             'prerequisite_failures': sorted(set(failures)), 'missing_bindings': missing,
+            **({'target_identity_error': identity_error} if identity_error else {}),
             'job_id': (context or {}).get('job_id'), 'request_id': (context or {}).get('request_id'),
             'admission_state': 'not_admitted', 'effects_started': False,
             'submission_requirements': {'controller': 'local', 'source': 'clean_application_head',
@@ -4229,6 +4278,44 @@ def _runtime_apply_decision(*, previous: dict, requested_revision: str,
     return "full_recreate"
 
 
+def _unproven_runtime_checks(classified: dict | None, revision: str,
+                             previous: dict) -> list[dict]:
+    """The checks that kept a running stack unproven, with what was expected and seen.
+
+    Service names, states and commits only. Without an observation (``classified``
+    is None) these are the recorded facts that did not allow one.
+    """
+    if classified is None:
+        wanted = [("recorded.source_state_clean", True, previous.get("source_state_clean")),
+                  ("recorded.observed_runtime_revision", revision,
+                   previous.get("observed_runtime_revision")),
+                  ("recorded.runtime_state", "pending, unverified or ready",
+                   (previous.get("runtime") or {}).get("state"))]
+        if wanted[2][2] in {"pending", "unverified", "ready"}:
+            wanted.pop()
+    else:
+        topology, health = classified["topology"], classified["health"]
+        missing = [f"{name} {text}" for field, text in (
+                       ("missing_from_compose", "not in Compose"),
+                       ("missing_from_runtime", "not running"))
+                   for name in topology.get(field) or []]
+        services = [f"{item['service']} {item['state']}/{item['health']}"
+                    for item in classified.get("services") or []
+                    if (item["state"], item["health"]) != ("running", "healthy")]
+        source = (classified.get("source_revision") or {}).get("state")
+        wanted = [("complete", True, classified.get("complete") is True),
+                  ("topology", "ready", "ready" if topology["state"] == "ready"
+                   else "; ".join(missing) or topology["state"]),
+                  ("health", "ready", "ready" if health["state"] == "ready"
+                   else "; ".join(services) or health["state"]),
+                  ("source_revision", "ready", source),
+                  ("observed_runtime_revision", revision,
+                   classified.get("observed_runtime_revision"))]
+    return [{"check": name, "expected": expected,
+             "observed": observed[:300] if isinstance(observed, str) else observed}
+            for name, expected, observed in wanted if observed != expected]
+
+
 class HostRuntimeApplyRefused(RuntimeError):
     """A refused replay that carries the inputs behind the refusal."""
 
@@ -4237,10 +4324,13 @@ class HostRuntimeApplyRefused(RuntimeError):
         self.code = detail.get("code") or "runtime_apply_refused"
         # Already redacted by the caller. Without it the refusal hides its cause.
         cause = detail.get("evidence_error")
+        unproven = "; ".join(f"{item['check']}: expected {item['expected']}, got {item['observed']}"
+                             for item in detail.get("unproven_checks") or [])
         super().__init__(
             f"{detail['code']}: existing runtime identity/topology is not fully "
             "proven; refusing Compose or initializer replay"
             + (f" (the check of the running stack failed: {cause})" if cause else "")
+            + (f" ({unproven})" if unproven else "")
         )
 
 
@@ -4374,7 +4464,8 @@ def _safe_source_revision_receipt(source: dict | None) -> dict:
 
 
 def _persist_runtime_observation(state: dict, key: str, classified: dict,
-                                 *, runtime_state: str, save_state=None) -> None:
+                                 *, runtime_state: str, save_state=None,
+                                 unproven_checks: list | None = None) -> None:
     record = state["hosts"][key]
     record["observed_runtime_revision"] = classified.get("observed_runtime_revision")
     record["runtime"] = {
@@ -4386,6 +4477,7 @@ def _persist_runtime_observation(state: dict, key: str, classified: dict,
             classified.get("source_revision"),
         ),
         "observation": list(classified.get("phases") or [])[:_HOST_OBSERVATION_MAX_PHASES],
+        **({"unproven_checks": unproven_checks} if unproven_checks else {}),
     }
     record["edge"] = {"state": "pending"}
     (save_state or hosting.save_host_state)(state)
@@ -4740,6 +4832,12 @@ def retire_delivery(validated: dict, remote_name: str, original: str, *, lock_wa
     return summary
 
 
+def _differs_text(exc: BaseException) -> str:
+    """`` (differs: a, b)`` for a delivery refusal that names its fields, else empty."""
+    names = getattr(exc, "differs", None)
+    return f" (differs: {', '.join(names)})" if names else ""
+
+
 def _cmd_host_retire_delivery(validated: dict, remote_name: str, args) -> None:
     """Close an abandoned delivery attempt so the target can be applied again.
 
@@ -4765,10 +4863,12 @@ def _cmd_host_retire_delivery(validated: dict, remote_name: str, args) -> None:
     except DeliveryError as exc:
         payload = {"ok": False, "code": exc.code, "operation": "retire-delivery",
                    "original_request_id": original.strip()}
+        if exc.detail:
+            payload["detail"] = exc.detail
         if getattr(args, "json", False):
             print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
             raise SystemExit(1)
-        die(exc.code + "; inspect the retained delivery record before retrying")
+        die(exc.code + _differs_text(exc) + "; inspect the retained delivery record before retrying")
     except RetireCleanupPending as exc:
         guidance = ("delivery retirement was recorded, but host state cleanup is pending; "
                     "inspect the retained delivery record and host state before any further action")
@@ -5037,6 +5137,57 @@ def _retire_wildcard_records(state: dict, key: str, client) -> list[dict]:
                 keep.extend(ordered[index:])
                 break
     return keep
+
+
+def _remove_moved_site_addresses(load_state, key: str, left_over: dict, client) -> None:
+    """After a verified apply: delete the A/AAAA records the site's old server left.
+
+    ``left_over`` maps (zone id, record id) to (hostname, live record) for each address
+    record of a type this apply does not write. One is deleted only when the saved state
+    of the same project and environment on another remote proves Sandbox created it, no
+    other target saved or reserved it, and it still holds exactly what Sandbox wrote.
+    Any other record stays, with a warning. Nothing here fails the finished apply.
+    """
+    from sandbox.hosting import destroy as host_destroy
+    from sandbox.hosting.recovery.repository import reserved_hostnames
+    try:
+        # Other applies may have saved or reserved these names since this one started.
+        state = load_state()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"warning: did not check for DNS records of an old server: {exc}", file=sys.stderr)
+        return
+    site = key.split("/", 1)[-1]
+    reserved = reserved_hostnames(state, key)
+    old_rows = {}
+    for owner, record in (state.get("hosts") or {}).items():
+        if owner == key or owner.split("/", 1)[-1] != site or not isinstance(record, dict):
+            continue
+        held = host_destroy._records_held_elsewhere(state, owner)
+        for row in record.get("records") or []:
+            if (isinstance(row, dict) and "previous" in row and row["previous"] is None
+                    and isinstance(row.get("applied"), dict)
+                    and not host_destroy._record_identities(row) & held):
+                old_rows[(row.get("zone_id"), row.get("created_id"))] = row
+    for identity, (hostname, live) in left_over.items():
+        row = old_rows.get(identity)
+        what = f"{live.get('type')} record of {hostname} to {live.get('content')}"
+        if row is None:
+            reason = "Sandbox has no saved proof that it created the record"
+        elif hostname in reserved:
+            reason = f"an unfinished apply of {reserved[hostname]} holds the hostname"
+        else:
+            try:
+                outcome = host_destroy._remove_cloudflare({"_records": [row]}, client)[0]["state"]
+            except (cloudflare.CloudflareError, OSError) as exc:
+                reason = str(exc)
+            else:
+                if outcome in {"removed", "already_absent"}:
+                    print(f"removed the old server's {what}", file=sys.stderr)
+                    continue
+                reason = "it changed after Sandbox wrote it"
+        print(f"warning: kept the {what}: {reason}. This apply did not set it, so some "
+              "visitors may reach another server; delete it in Cloudflare if it is old",
+              file=sys.stderr)
 
 
 def _first_adoption_records(prior, changes: list[dict]) -> list[dict]:
@@ -6097,7 +6248,9 @@ def _verify_edge(
         def redirect_request(self, request, fp, code, msg, headers, newurl):
             return None
 
-    opener = urllib.request.build_opener(_NoRedirect, *handlers)
+    from sandbox.hosting.edge_dns import OutsideDnsOpener
+    opener = OutsideDnsOpener(
+        urllib.request.build_opener(_NoRedirect, *handlers), _NoRedirect)
     if any(route["hostname"] in fresh_hostnames for route in routes):
         # ``fresh_since`` is when the apply wrote the records (time.monotonic());
         # the certificate and route work since then already counts as waiting.
@@ -6160,6 +6313,31 @@ def _edge_retry_pause(stop: "threading.Event | None") -> None:
 
 # Routes verified at once by _verify_edge; 1 restores the serial order.
 _EDGE_VERIFY_WORKERS = 8
+_EDGE_VERIFY_ATTEMPTS = 30
+
+
+def _wait_for_route_answer(opener, request, *, accepts,
+                           stop: "threading.Event | None" = None) -> BaseException | None:
+    """Ask up to 30 times, 10 seconds apart. None once answered, else the last error.
+
+    ``accepts`` names the HTTP error codes that count as an answer. Cloudflare can
+    need several minutes to activate edge certificates after proxying a previously
+    DNS-only alias for the first time.
+    """
+    last_error = None
+    for _ in range(_EDGE_VERIFY_ATTEMPTS):
+        try:
+            with opener.open(request, timeout=15) as response:
+                if 200 <= response.status < 400:
+                    return None
+        except urllib.error.HTTPError as exc:
+            if accepts(exc.code):
+                return None
+            last_error = exc
+        except Exception as exc:  # Edge propagation is external and transient.
+            last_error = exc
+        _edge_retry_pause(stop)
+    return last_error
 
 
 def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enabled: bool,
@@ -6182,24 +6360,10 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
         "User-Agent": "Mozilla/5.0 (compatible; Sandbox hosting verification)",
     }
     request = urllib.request.Request(endpoint, method="GET", headers=request_headers)
-    last_error = None
-    # Cloudflare can need several minutes to activate edge certificates after
-    # proxying a previously DNS-only alias for the first time.
-    for _ in range(30):
-        try:
-            with opener.open(request, timeout=15) as response:
-                if 200 <= response.status < 400:
-                    last_error = None
-                    break
-        except urllib.error.HTTPError as exc:
-            if (300 <= exc.code < 400
-                    or (basic_auth_enabled and route.get("mode") == "serve" and exc.code == 401)):
-                last_error = None
-                break
-            last_error = exc
-        except Exception as exc:  # Edge propagation is external and transient.
-            last_error = exc
-        _edge_retry_pause(stop)
+    last_error = _wait_for_route_answer(
+        opener, request, stop=stop,
+        accepts=lambda code: 300 <= code < 400 or (
+            basic_auth_enabled and route.get("mode") == "serve" and code == 401))
     if last_error:
         # Do not stringify an exception carrying a request object: some
         # urllib implementations include its headers in ``repr``.  The
@@ -6221,20 +6385,14 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
             method="GET",
             headers={**request_headers, "Authorization": f"Basic {encoded}"},
         )
-        auth_error = None
-        try:
-            with opener.open(auth_request, timeout=15) as response:
-                if 200 <= response.status < 400:
-                    auth_error = None
-                else:
-                    auth_error = f"HTTP {response.status}"
-        except urllib.error.HTTPError as exc:
-            auth_error = f"HTTP {exc.code}"
-        except Exception:
-            auth_error = "route unavailable"
+        # The same wait as above: right after a new record, one edge address can
+        # answer while the next one still returns 530.
+        auth_error = _wait_for_route_answer(
+            opener, auth_request, stop=stop, accepts=lambda code: False)
         if auth_error:
             raise RuntimeError(
-                f"authenticated edge verification failed for {route['hostname']}: {auth_error}"
+                f"authenticated edge verification failed for {route['hostname']}: "
+                f"{_edge_failure_detail(auth_error)}"
             )
 
 
@@ -7035,6 +7193,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                     safe = safe.replace(secret, "[REDACTED]")
             progress(safe)
     changes: list[dict] = []
+    left_over: dict[tuple, tuple] = {}
     share_links_dropped: dict = {}
     ssl_previous: dict[str, str | None] = {}
     ssl_zone_names: dict[str, str | None] = {}
@@ -7133,10 +7292,12 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             exact_runtime_proven=exact_runtime_proven,
         )
         if decision == "refuse":
+            unproven_checks = ([] if evidence_error is not None else
+                               _unproven_runtime_checks(classified, sha, previous_entry))
             if classified is not None:
                 _persist_runtime_observation(
                     state, key, classified, runtime_state="unverified",
-                    save_state=durable_save,
+                    save_state=durable_save, unproven_checks=unproven_checks,
                 )
             reason = _runtime_apply_refusal_reason(
                 previous=previous_entry,
@@ -7146,6 +7307,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                 source_state_clean=source_state_clean,
                 exact_runtime_proven=exact_runtime_proven,
             )
+            if unproven_checks:
+                reason["unproven_checks"] = unproven_checks
             if evidence_error is not None:
                 # The observation attempt is often the real story. Keep it, but
                 # redacted: it can carry a remote command line.
@@ -7267,6 +7430,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         zones: dict[str, dict] = {}
         zone_lookup = _ZoneLookup(client)
         fresh_hostnames: set[str] = set()
+        written_types = {(wanted["hostname"], "AAAA" if ":" in wanted["address"] else "A")
+                         for wanted in runtime["records"]}
         drift_rule = bool((validated.get("dns_coverage") or {}).get("drift_rule"))
         for wanted in runtime["records"]:
             hostname = wanted["hostname"]
@@ -7308,6 +7473,10 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                                     "applied": _applied_record(updated)})
                     continue
                 raise RuntimeError(f"declared hostname {hostname} has a conflicting CNAME to {cname_target}")
+            left_over.update({
+                (zone["id"], record["id"]): (hostname, record) for record in all_records
+                if record.get("id") and record.get("type") in {"A", "AAAA"}
+                and (hostname, record["type"]) not in written_types})
             previous = next((record for record in all_records if record.get("type") == kind), None)
             if previous is None:
                 fresh_hostnames.add(hostname)
@@ -7460,6 +7629,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         durable_save(state)
 
     hosting.apply_with_rollback(apply, rollback)
+    if left_over:
+        _remove_moved_site_addresses(recovery_repository.load, key, left_over, client)
     clock.lap("delivery_record")
     attempt.checkpoint('edge', 'edge_apply', state='observed')
     generation = (state['hosts'][key].get('hosting_operation') or {}).get('starting_generation')
@@ -7713,6 +7884,11 @@ def _cmd_host_stage(args) -> None:
                         else StageWorker(RegisteredRemoteImageTransport())
                     service = service_type(repository=repository, broker=broker, worker=worker)
                     result = service.stage(request, policy)
+                    failed_step = getattr(service, "failed_step", None)
+                    if failed_step:
+                        # stderr: callers check the exact fields of the JSON result.
+                        print(f"error: image staging failed at step: {failed_step}",
+                              file=sys.stderr)
     except (OSError, json.JSONDecodeError, TypeError, ValueError, RuntimeError):
         # Private paths, remote diagnostics, helper output, and broker details
         # never cross the public stage envelope.
@@ -10805,7 +10981,8 @@ def _cmd_host(cfg, args) -> None:
         # remote command line.
         # Keep the tail: build and migrate errors end with their cause.
         message = remote.redact_text(str(exc))
-        payload['message'] = message if len(message) <= 2000 else '... ' + message[-1996:]
+        payload['message'] = (message if len(message) <= 2000 else '... ' + message[-1996:]) \
+            + _differs_text(exc)
         if isinstance(exc, HostRemoteCommandFailed):
             payload['failed_phase'] = exc.phase
             payload['exit_code'] = exc.exit_code

@@ -1199,7 +1199,9 @@ lists nginx routes.
 The remote MCP check connects directly, without an ambient proxy. If its HTTPS
 control hostname no longer resolves and a valid origin IPv4 is recorded, it
 uses that address while verifying TLS for the original hostname. Restore the
-DNS record; the fallback does not follow redirects.
+DNS record; the fallback does not follow redirects. With no recorded origin,
+`host apply` and `host plan` name the control host that does not resolve, and the plan's
+recovery check has the code `control_dns_record_missing`.
 
 Moving every site from one remote to another: [server-migration.md](server-migration.md).
 
@@ -1654,6 +1656,16 @@ service with named entries. See [login-service.md](login-service.md).
 
 The default policy is Cloudflare-proxied DNS with Origin CA certificates and Full
 (strict) TLS. Origin keys are generated on the VPS and never returned by Sandbox.
+
+The edge check of an apply asks this computer for the address of each hostname. When the
+answer is "no such name", which a resolver can remember for 30 minutes or more, the check
+asks 1.1.1.1 and then 8.8.8.8 over HTTPS and connects to the address they give. TLS is
+still verified for the hostname. Behind an HTTPS proxy (`https_proxy`) it does not do this.
+
+Cloudflare can keep the DNS record of a hostname itself, for example for the custom domain
+of a Worker. Such a record is read-only. `host plan` lists these names in
+`cloudflare.provider_managed`, and `host apply` refuses with `dns_record_provider_managed`
+before it changes anything. Remove the custom domain from the Worker first.
 
 An environment can opt into a deployment-time, zone-wide Cloudflare purge:
 
@@ -3895,7 +3907,8 @@ either, so update every controller that applies a private target.
 Each deployment records a digest of how its remote was registered: SSH target, control
 transport and URL, port and Sandbox home. Changing any of them, such as moving the control
 connection to Tailscale, makes the next `host apply` refuse with `binding_mismatch`, even
-though the machine is the same.
+though the machine is the same. The message then ends with
+`(differs: registered_host_digest)`.
 
 ```bash
 ./sb remote rebind-host myvps --json            # report only

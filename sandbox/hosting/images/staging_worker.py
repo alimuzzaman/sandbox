@@ -44,6 +44,7 @@ class StageDeliveryFailure:
     cleanup: dict | None = None
     pull_failure: dict | None = None
     observation_step: str | None = None
+    helper_step: str | None = None
 
 
 def unit_name(request_id: str, request_digest: str) -> str:

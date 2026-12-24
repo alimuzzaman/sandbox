@@ -486,6 +486,15 @@ class ProvisioningTests(unittest.TestCase):
                         try: _cmd_host_image_provision({}, validated, args)
                         except SystemExit: pass
                     outputs.append((json.loads(output.getvalue()), output.getvalue()))
+                from sandbox.transports.remote_hosting_images import RemoteImageStageError
+                refused = StringIO()
+                with patch("sandbox.transports.remote_hosting_images.RegisteredRemoteImageTransport.observe_authority",
+                           side_effect=RemoteImageStageError("helper_failed", step="helper_digest")), \
+                        redirect_stdout(refused), self.assertRaises(SystemExit):
+                    _cmd_host_image_provision({}, validated, args)
+            refused = json.loads(refused.getvalue())
+            self.assertEqual((refused["code"], refused["detail"]),
+                             ("helper_failed", "helper_digest"))
             payload = outputs[0][0]
             self.assertTrue(payload["ok"], payload)
             self.assertEqual(payload["target"]["target_identity"], target_id)

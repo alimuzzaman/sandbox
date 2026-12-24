@@ -20,9 +20,20 @@ KINDS = {'hosted_apply', 'immutable_activation', 'deploy_exposure', 'preview_cre
 REASONS = STATES | RESULTS | {'none', 'delivery_record_incomplete', 'delivery_request_expired', 'request_conflict', 'delivery_request_capacity', 'delivery_capacity', 'delivery_cursor_expired', 'delivery_cursor_invalid', 'delivery_store_unavailable', 'delivery_contract_invalid', 'delivery_terminal_conflict', 'required_evidence_missing', 'binding_mismatch', 'initializer_refused', 'effect_unknown', 'authority_pending', 'retention', 'bounds', 'unsupported_capability'}
 
 class DeliveryError(ValueError):
-    def __init__(self, code: str):
+    """A closed refusal code. ``differs`` names the fields that disagreed, never a value."""
+
+    def __init__(self, code: str, differs: tuple[str, ...] | list[str] = ()):
         self.code = code
+        self.differs = tuple(differs)
+        self.detail = {'differs': list(self.differs)} if self.differs else None
         super().__init__(code)
+
+
+def require_same(checks) -> None:
+    """Refuse ``binding_mismatch`` with the name of each ``(name, same)`` that is false."""
+    differs = list(dict.fromkeys(name for name, same in checks if not same))
+    if differs:
+        raise DeliveryError('binding_mismatch', differs)
 
 def fail(code='delivery_contract_invalid'):
     raise DeliveryError(code)

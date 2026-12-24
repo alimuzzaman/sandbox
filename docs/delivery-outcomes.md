@@ -557,8 +557,11 @@ carries the cause alongside the verdict:
 
 `message` is present on every failure and is redacted, because a subprocess
 error can quote a remote command line. `detail` appears only when the failure
-carries structured inputs; today that is the runtime replay refusal, whose
-codes are:
+carries structured inputs. A `binding_mismatch` from the check of the previous
+attempt names the fields that disagree, never their values, in
+`detail.differs` and at the end of the message, for example
+`binding_mismatch (differs: config_digest)`. The runtime replay refusal has these
+codes:
 
 - `unproven_staged_revision` — a predecessor staged this exact revision and
   exited without proving it ran. Retrying the same revision cannot clear it,
@@ -574,6 +577,16 @@ codes are:
 controller could not read the running revision at all; that is an observation
 failure, not a drift finding. When the observation itself raised, the redacted
 text is kept as `evidence_error` inside `detail`, and the message ends with it.
+
+`detail.unproven_checks` lists each check that did not match, with the value it
+expected and the value it saw: `complete`, `topology`, `health` (service names
+and states), `source_revision` and `observed_runtime_revision`. The names that
+start with `recorded.` come from the saved record, when that record did not allow
+a look at the stack. The message repeats them, and `sb host status --json` keeps
+them in `runtime.unproven_checks`. `source_revision: expected ready, got
+not_declared` means that no variable in `deploy.derived_environment` carries
+`pushed_commit_sha`, so the running containers cannot show which commit they
+were built from.
 
 ## Diagnosis guidance compatibility
 

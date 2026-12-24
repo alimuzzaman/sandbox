@@ -193,6 +193,50 @@ class TestRemoteHostingImages(unittest.TestCase):
         self.assertEqual(transport.observe_authority("remote-a", helper),
             {"daemon_identity": "daemon-a", "helper": helper.as_mapping()})
 
+    def test_authority_failure_names_the_check_and_no_remote_output(self):
+        from types import SimpleNamespace
+        from sandbox.hosting.images.staging_models import HelperIdentity
+        from sandbox.transports.remote_hosting_images import (
+            RegisteredRemoteImageTransport, RemoteImageStageError,
+        )
+        helper = HelperIdentity("sha256:" + "a" * 64,
+            "sandbox-image-stage-helper-v2", "b" * 40,
+            "systemd-cgroup-v2-batch-stage-v2")
+        manifest = json.dumps({"schema_version": 2, **helper.as_mapping()})
+        good = {"sha256sum": (0, "a" * 64 + "  helper\n"), "test": (0, manifest),
+                "docker": (0, "daemon-a\n")}
+        for command, answer, step in (
+                ("sha256sum", (1, ""), "helper_digest"),
+                ("sha256sum", (0, "c" * 64 + "  private-canary\n"), "helper_digest"),
+                ("test", (1, ""), "helper_manifest"),
+                ("test", (0, '{"private-canary": 1}'), "helper_manifest"),
+                ("docker", (1, "private-canary"), "docker_info")):
+            answers = {**good, command: answer}
+            def observe(_remote, line, timeout, answers=answers):
+                code, stdout = answers[line.split()[0]]
+                return SimpleNamespace(returncode=code, stdout=stdout)
+            transport = RegisteredRemoteImageTransport(
+                remote_lookup=lambda _name: {"provisioned": True},
+                ssh_private_frame=lambda *a, **k: None, unit_observer=observe,
+                resolve_home=lambda _remote: "/srv/sandbox")
+            with self.subTest(command=command, answer=answer), \
+                    self.assertRaises(RemoteImageStageError) as caught:
+                transport.observe_authority("remote-a", helper)
+            self.assertEqual((caught.exception.code, caught.exception.detail),
+                             ("helper_failed", step))
+
+    def test_every_helper_failure_names_its_step(self):
+        import ast
+        import inspect
+        from sandbox.transports import remote_hosting_images
+        unnamed = [node.lineno for node in ast.walk(ast.parse(
+                       inspect.getsource(remote_hosting_images)))
+                   if isinstance(node, ast.Call)
+                   and getattr(node.func, "id", None) == "RemoteImageStageError"
+                   and getattr(node.args[0], "value", None) == "helper_failed"
+                   and not {"step", "bootstrap_code"} & {item.arg for item in node.keywords}]
+        self.assertEqual(unnamed, [])
+
     def test_helper_check_uses_measured_user_unit_only_and_leaves_no_unit(self):
         from types import SimpleNamespace
         from sandbox.hosting.images.staging_models import HelperIdentity

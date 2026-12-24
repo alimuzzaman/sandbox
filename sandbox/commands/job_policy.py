@@ -174,11 +174,36 @@ def _configure_capabilities(parser) -> None:
                       help='read one exact retained delivery through the installed owner')
     mode.add_argument('--inspect-host-target', action='store_true',
                         help='read existing owner target metadata without source staging or job acceptance')
-    parser.add_argument('--origin-remote-name')
+    parser.add_argument('--origin-remote-name', metavar='NAME',
+                        help='with --inspect-host-target: the name the caller uses for this server')
     selector = parser.add_mutually_exclusive_group()
-    selector.add_argument('--target')
-    selector.add_argument('--name')
-    parser.add_argument('--environment')
+    selector.add_argument('--target', metavar='PROJECT/ENVIRONMENT',
+                          help='with --inspect-host-target: a hosted project, not a server')
+    selector.add_argument('--name', metavar='SLUG',
+                          help='with --inspect-host-target: the name of a hosted stack')
+    parser.add_argument('--environment', help='with --inspect-host-target and --name')
+
+
+_READS_THIS_MACHINE = ('job-capabilities reads the Sandbox service installed on this machine. '
+                       'For a server, run: ./sb remote service status NAME')
+_SELECTOR_FIELDS = (('origin_remote_name', '--origin-remote-name'), ('target', '--target'),
+                    ('name', '--name'), ('environment', '--environment'))
+
+
+def _capability_refusal(args) -> str:
+    """Say what is wrong with the call, without any detail of the failed read."""
+    given = [flag for field, flag in _SELECTOR_FIELDS if getattr(args, field, None) is not None]
+    if getattr(args, 'inspect_delivery', None) is not None:
+        if given:
+            return f"{', '.join(given)} cannot be used with --inspect-delivery"
+    elif getattr(args, 'inspect_host_target', False):
+        if '--origin-remote-name' not in given or not {'--target', '--name'} & set(given):
+            return ('--inspect-host-target needs --origin-remote-name NAME and either '
+                    '--target PROJECT/ENVIRONMENT or --name SLUG')
+    elif given:
+        return (f"{', '.join(given)} works only with --inspect-host-target and selects a hosted "
+                f"project, not a server. {_READS_THIS_MACHINE}")
+    return f'found no readable service here. {_READS_THIS_MACHINE}'
 
 
 def cmd_job_capabilities(_cfg, args) -> None:
@@ -219,7 +244,7 @@ def cmd_job_capabilities(_cfg, args) -> None:
                 payload['locator'] = locator
     except (ServerCLIUnavailable, OSError, ValueError, TypeError, KeyError):
         payload = {'schema_version': 1, 'ok': False, 'code': 'server_cli_capability_unavailable',
-                   'error': 'installed server CLI capability is unavailable'}
+                   'error': _capability_refusal(args)}
     print(json.dumps(payload, sort_keys=True))
     if not payload['ok']:
         raise SystemExit(1)

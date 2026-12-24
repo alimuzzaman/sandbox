@@ -5,6 +5,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 from unittest.mock import patch
 
 from sandbox.core import _remote
@@ -69,6 +70,14 @@ class PrimaryControlEndpointTests(unittest.TestCase):
                 self.assertNotIn('Authorization', self.requests['selected'][0][2])
                 self.assertEqual(self.requests['other'], [])
                 self.assertEqual(self.connections, [(self.host, self.selected_port)])
+
+    def test_control_calls_name_the_sandbox_version_and_nothing_else(self):
+        """sb feedback 075c6caf: some proxies refuse urllib's own User-Agent."""
+        request = urllib.request.Request(self.entry['control_url'] + '/diagnostics')
+        with _remote._control_urlopen(self.entry, request, 2):
+            pass
+        version = (Path(__file__).resolve().parents[1] / 'VERSION').read_text().strip()
+        self.assertEqual(self.requests['selected'][0][2]['User-Agent'], f'sandbox/{version}')
 
     def test_redirect_statuses_never_send_a_second_request_or_body(self):
         self.location = f'http://127.0.0.1:{self.other_port}/escaped'

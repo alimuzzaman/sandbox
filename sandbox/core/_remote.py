@@ -3808,6 +3808,16 @@ def _control_primary_open(request, timeout):
     return opener.open(request, timeout=timeout)
 
 
+@functools.lru_cache(maxsize=1)
+def _control_user_agent() -> str:
+    """``sandbox/<version>``; urllib's own name is refused by some proxies (Cloudflare 1010)."""
+    try:
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        version = ""
+    return f"sandbox/{version}" if re.fullmatch(r"[0-9A-Za-z.+-]{1,32}", version) else "sandbox"
+
+
 def _control_urlopen(remote: dict, request, timeout, *, direct: bool = False):
     """Open a control request; survive a control host that stops resolving.
 
@@ -3836,6 +3846,8 @@ def _control_urlopen(remote: dict, request, timeout, *, direct: bool = False):
             raise urllib.error.URLError('joined control refuses public routing or bearer authentication')
     if request.has_proxy() or request.host != parsed.netloc or getattr(request, '_tunnel_host', None):
         raise urllib.error.URLError('proxy host routing is not permitted for control requests')
+    if not request.has_header("User-agent"):
+        request.add_header("User-Agent", _control_user_agent())
     try:
         return _control_primary_open(request, timeout)
     except urllib.error.URLError as exc:

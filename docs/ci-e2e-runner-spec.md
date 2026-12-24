@@ -467,7 +467,10 @@ like `./sb instances`.
   ~4 concurrent stacks, `--concurrency` to override, queuing not "all cells at once."
 - **Concurrent `act` cleanup** — `act` does not safely namespace all Docker resources
   across host processes. Sandbox keeps each matrix cell as an independent durable job and
-  serializes only the short `act` invocation with a host-wide lock.
+  serializes only the short `act` invocation with a host-wide lock. A job named as safe in
+  the project's `ci.sideBySide` or the host's `ci.side_by_side` may instead run in one of
+  two lanes, with names and a network of its own. See
+  [decision 0021](decisions/0021-ci-cells-side-by-side.md).
 - **`act` + Apple Silicon** — act warns about container architecture on M-series chips
   (`--container-architecture linux/amd64` available if issues arise); not needed in any
   live verification run so far.

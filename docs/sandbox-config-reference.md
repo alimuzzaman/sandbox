@@ -99,6 +99,40 @@ MCP-first model — `cd` into the plugin and the tools (or `sandbox init` /
 
 There is **no central catalog**; each plugin self-describes here.
 
+## CI jobs side by side (project and machine config)
+
+On one host `sb ci` runs one job at a time. A job that someone names as safe may
+run beside one other. Name it in the project's `sandbox.config.*`, by job id:
+
+```json
+{ "ci": { "sideBySide": ["app", "admin"] } }
+```
+
+or, for a project that cannot carry the setting, in `$SANDBOX_HOME/sandbox.local.yml`
+on the host that runs the jobs, as `project/workflow file/job id`:
+
+```yaml
+ci:
+  side_by_side:
+    - my-project/ci.yml/app
+    - my-project*/ci.yml/admin   # also checkouts such as my-project-fix-12
+```
+
+The project is the name of the checkout's folder, without the `-workspace-<hash>` a
+remote adds. `*` works only there. The file is read again for every job, so nothing
+has to be restarted.
+
+A name is a promise that Sandbox does not check: the job, and every job it needs,
+starts no container, uses no port of the host and calls nothing on the host. It also
+runs without `act`'s cache server, so cache steps download again.
+
+A named job still waits its turn, and one line on stderr says why, when it has
+`services` or `container`, is a reusable workflow, has a setup action after
+`setup-php`, or runs with an instance (`--runtime none` is needed), with more than
+3 GB, with other cells in the same checkout or with a network chosen by `--act-arg`
+or the host's `actrc`. A list that cannot be read names nothing. See
+[decision 0021](decisions/0021-ci-cells-side-by-side.md).
+
 ## Public base domain (machine config)
 
 `sb deploy --expose` without `--domain`, MCP `remote_deploy` and
@@ -633,7 +667,12 @@ file path.
 
   // Test environment. auto selects unit only for unambiguous Brain/Monkey-only
   // evidence; unknown, mixed, and WordPress-marked projects use integration.
-  "tests": { "suite": "auto" }   // auto | unit | integration
+  "tests": { "suite": "auto" },  // auto | unit | integration
+
+  // Jobs (by id) that `sb ci run --runtime none` may run beside another project's job.
+  // Naming a job promises that it starts no container and calls nothing on the host.
+  // Empty by default. See "CI jobs side by side" below.
+  "ci": { "sideBySide": [] }
 }
 ```
 
@@ -1911,7 +1950,8 @@ without `runner` gets the folder created by its own user. Under act,
 `shivammathur/setup-php` treats the job as self-hosted and sets
 `RUNNER_TOOL_CACHE=/opt/hostedtoolcache` for the steps after it, so a setup action
 later in the same job that installs an uncached version fails with `EACCES`
-again; run those setup actions before `setup-php`.
+again; run those setup actions before `setup-php`. A named job with that
+order also keeps the CI lock (see "CI jobs side by side").
 
 The checkout is bind-mounted into the job container, so `runner` (uid 1001) must
 be able to write it: true where the host user that owns the workspace is uid 1001

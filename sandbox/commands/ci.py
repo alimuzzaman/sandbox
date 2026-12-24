@@ -10,13 +10,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 
 
 from sandbox.core import *  # noqa: F401,F403
 
-from sandbox.ci import act
+from sandbox.ci import act, lanes
 from sandbox.registry import register
 from sandbox.jobs.models import CI_MAX_AGE_SECONDS
 
@@ -726,6 +727,21 @@ def _output_fields(stdout, stderr, limit: int) -> dict:
     return {"output": out}
 
 
+def _lane_workflow(workflow: Path, workflow_name: str | None, job_id: str, root: Path, **run) -> dict | None:
+    """The workflow of a job that is named as safe beside another run; None when it keeps the lock."""
+    try:
+        if not workflow_name or not lanes.is_named(root, workflow_name, job_id):
+            return None
+        data = _load_workflow(workflow)
+        reason = lanes.refusal(data, job_id, **run)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 -- the lock is always right
+        data, reason = None, str(exc)
+    if reason:
+        print(f"ci: job '{job_id}' does not run side by side: {reason}", file=sys.stderr, flush=True)
+        return None
+    return data
+
+
 def _run_cell_with_act(entry: dict, spec: dict, root: Path,
                        patched_workflow_path: Path, secrets_path: Path,
                        allow_deploy: bool, timeout: int,
@@ -734,7 +750,8 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
                        container_limits: tuple[str, ...] | list[str] | None = None,
                        as_runner: bool = False,
                        output_limit: int = DEFAULT_OUTPUT_LIMIT,
-                       isolated: bool = False) -> dict:
+                       isolated: bool = False,
+                       workflow_name: str | None = None, cells: int = 1) -> dict:
     """Execute one matrix cell's job via `act` against its own ephemeral
     sandbox instance. `act` handles the FULL step semantics (matrix, if:,
     needs, services:, composite/reusable actions) — this function's only job
@@ -823,10 +840,14 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
     # host processes.  Matrix cells retain their independent workspaces and
     # durable lifecycle, but the short act execution itself must serialize to
     # prevent one cell's cleanup from removing another cell's runner container.
+    # Only a job named as safe leaves that lock, for a lane (sandbox/ci/lanes.py).
     sc = _core()
+    lane_workflow = _lane_workflow(patched_workflow_path, workflow_name, job_id, root, runtime=runtime,
+                                   cells=cells, limits=container_limits or (), act_args=extra_act_args or ())
     # --isolated: act gets an environment of its own (_isolated_act_env).
     scratch = tempfile.mkdtemp(prefix="sandbox-act-isolated-") if isolated else None
     mark = {"isolated": True} if isolated else {}
+    own_workflow = None
     try:
         env, cwd = None, str(root)
         if isolated:
@@ -836,13 +857,24 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
                 return {"status": "failed", "error": str(exc), "matrix": cell}
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(cwd, 0o700)
-        with sc.project_lock(RUNTIME_DIR / ".ci-act"):
-            res = act.run(cmd, cwd=cwd, timeout=timeout, env=env)
+        # Runs of one checkout write to the same files, so two of them never have a lane each.
+        with nullcontext() if lane_workflow is None else sc.project_lock(lanes.checkout_lock(RUNTIME_DIR, root)):
+            with (sc.project_lock(RUNTIME_DIR / lanes.LANES[0]) if lane_workflow is None
+                  else lanes.free_lane(RUNTIME_DIR)) as lane:
+                if lane_workflow is not None:
+                    lane_mark = lanes.lane_mark(RUNTIME_DIR, lane)
+                    lanes.sweep(lane_mark)
+                    own_workflow = _write_patched_workflow(lanes.with_own_names(lane_workflow, lane_mark))
+                    cmd[cmd.index("-W") + 1] = str(own_workflow)
+                    cmd += lanes.act_options(lane, as_runner=as_runner)
+                res = act.run(cmd, cwd=cwd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as exc:
         return {"status": "failed", "error": f"timed out after {timeout}s",
                 "cmd": " ".join(cmd),
                 **_output_fields(exc.stdout, exc.stderr, output_limit), **mark}
     finally:
+        if own_workflow is not None:
+            _cleanup_ci_temp_files(own_workflow)
         if scratch:
             shutil.rmtree(scratch, ignore_errors=True)
     return {**mark,
@@ -1450,7 +1482,8 @@ def cmd_ci(cfg, args) -> None:
                 entry, spec, Path(root), patched_path, secrets_path,
                 allow_deploy, timeout, runtime=runtime, event=event,
                 container_limits=container_limits, as_runner=as_runner,
-                output_limit=_output_limit(args), extra_act_args=act_args, isolated=isolated),
+                output_limit=_output_limit(args), extra_act_args=act_args, isolated=isolated,
+                workflow_name=wf_path.name, cells=len(specs)),
             concurrency=concurrency, keep_on_fail=keep_on_fail,
             strict_provision=strict_provision, on_progress=_progress,
             provision_instance=provision_instance, teardown_instance=teardown_instance)

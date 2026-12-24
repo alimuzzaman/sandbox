@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
+from sandbox.workspaces.ownership import reclaim_ownership
+
 
 _SAFE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SOURCE_CONTENT_VERSION = 1
@@ -405,6 +407,24 @@ def _within(directory: str | None, *parents: int):
 
 def _publish(staging_name: str, plan: MaterializationPlan, parent_fd: int, *,
              rename: Callable[..., object]) -> None:
+    """Publish; when files of another user are in the way, take them back and try once more.
+
+    A refused publication has undone its moves, so the second one starts afresh.
+    """
+    try:
+        _publish_once(staging_name, plan, parent_fd, rename=rename)
+    except PermissionError:
+        if (_workspace_identity(parent_fd, plan.workspace_path.name) != plan.workspace_identity_fs
+                or not reclaim_ownership(plan.workspace_path)):
+            raise
+        _publish_once(staging_name, plan, parent_fd, rename=rename)
+    # Whole again: this backup and those of killed publications are waste now.
+    retire_backups(parent_fd, plan.workspace_path.name)
+    remove_waste(parent_fd, plan.workspace_path.name, parent=plan.workspace_path.parent)
+
+
+def _publish_once(staging_name: str, plan: MaterializationPlan, parent_fd: int, *,
+                  rename: Callable[..., object]) -> None:
     """Replace every entry of the workspace, or undo exactly the moves that were made.
 
     The workspace and the top-level directories on both sides keep their inodes:
@@ -478,9 +498,6 @@ def _publish(staging_name: str, plan: MaterializationPlan, parent_fd: int, *,
     finally:
         for descriptor in descriptors:
             os.close(descriptor)
-    # Whole again: this backup and those of killed publications are waste now.
-    retire_backups(parent_fd, workspace_name)
-    remove_waste(parent_fd, workspace_name)
 
 
 def retire_backups(parent_fd: int, name: str) -> None:
@@ -496,12 +513,21 @@ def retire_backups(parent_fd: int, name: str) -> None:
                       src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
 
 
-def remove_waste(parent_fd: int, name: str) -> None:
-    """Delete this workspace's staging directories, never its backup; hold its guard."""
+def remove_waste(parent_fd: int, name: str, *, parent: Path | None = None) -> None:
+    """Delete this workspace's staging directories, never its backup; hold its guard.
+
+    With ``parent``, the path of ``parent_fd``, files a container left there as
+    another user are taken back first when they stop the deletion.
+    """
     for entry in os.listdir(parent_fd):
         if entry.startswith(f".{name}.staging-"):
             try:
-                _remove_entry(parent_fd, entry)
+                try:
+                    _remove_entry(parent_fd, entry)
+                except PermissionError:
+                    if parent is None or not reclaim_ownership(parent / entry, workspace=parent / name):
+                        raise
+                    _remove_entry(parent_fd, entry)
             except OSError:
                 pass  # The next start tries again.
 

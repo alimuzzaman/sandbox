@@ -92,6 +92,12 @@ def serialized_lifecycle(function):
     return guarded
 
 
+def project_lock_path(root, directory) -> Path:
+    """The lock file of ``root``, which may also be a name that stands for a host-wide lock."""
+    canonical = str(Path(root).expanduser().resolve())
+    return Path(directory) / f'{hashlib.sha1(canonical.encode()).hexdigest()[:16]}.lock'
+
+
 @contextmanager
 def project_writer(root, directory=None):
     """Per-project writer lock, reentrant within one thread.
@@ -110,8 +116,7 @@ def project_writer(root, directory=None):
         directory = RUNTIME_DIR / 'locks'
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha1(canonical.encode()).hexdigest()[:16]
-    with (directory / f'{digest}.lock').open('w') as handle:
+    with project_lock_path(root, directory).open('w') as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

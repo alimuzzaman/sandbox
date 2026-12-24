@@ -536,6 +536,25 @@ class TickTests(FollowCase):
                 state["failed_heads"] = state["attempt"]["heads"]
             self.store.write(record)
 
+    def test_repositories_of_one_follow_are_fetched_side_by_side(self):
+        together = threading.Barrier(2)
+
+        def fetch(repo, github, branch, **kwargs):
+            together.wait(timeout=10)  # Broken when one fetch waits for the other to end.
+            return self.fetch(repo, github, branch, **kwargs)
+
+        row = self.tick(fetch=fetch)
+        self.assertEqual((row["action"], row["reason"]), ("start", "submitted"))
+
+    def test_the_first_refused_repository_in_the_record_is_the_one_reported(self):
+        self.heads = {"hub": FollowError("fetch_failed", "hub refused"),
+                      "setup": FollowError("fetch_failed", "setup refused")}
+        row = self.tick()
+        self.assertEqual(row["reason"], "fetch_failed")
+        self.assertIn("hub refused", json.dumps(row))
+        self.assertNotIn("setup refused", json.dumps(row))
+        self.assertEqual(self.submitted, [])
+
     def test_first_poll_applies_current_heads_once_then_unchanged_heads_submit_nothing(self):
         row = self.tick()
         self.assertEqual((row["action"], row["reason"]), ("start", "submitted"))

@@ -1310,6 +1310,17 @@ class ListRenewRemoveTests(ServiceTestCase):
         self.assertEqual(self.store.load(), {})
         self.assertEqual(service.remove(self.ctx, self.deps, self.name).code, m.NOT_FOUND)
 
+    def test_remove_keeps_a_dns_record_that_was_there_before_the_name(self):
+        self.dns.records[FQDN] = {"id": "d" * 32, "content": TAILNET_IP, "proxied": False}
+        self.add()
+        result = service.remove(self.ctx, self.deps, self.name)
+        self.assertTrue(result.ok, result.envelope())
+        self.assertEqual(self.dns.records[FQDN]["id"], "d" * 32)
+        self.assertNotIn("delete", [request["op"] for request in self.dns.requests])
+        self.assertEqual(self.steps(result)[-1], ("remove_dns", "skipped"))
+        self.assertIn("kept the DNS record", result.steps[-1].detail)
+        self.assertEqual(self.store.load(), {})
+
     def test_remove_refuses_foreign_paths_and_leaves_them(self):
         self.add()
         self.remote.foreign_block.add(FQDN)

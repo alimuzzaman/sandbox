@@ -2738,6 +2738,8 @@ published name changes nothing.
    type). Exactly one identical record is adopted; anything else (another
    address, a proxied record, another type, several records) is refused
    (`tailnet_name_dns_conflict`) and never changed.
+   `remove` deletes only a record that `add` created. It keeps an adopted one and
+   says so.
    A name exactly one label below a `tailnet_names.wildcard_parents` entry
    (`mail-x.tn.example.com` under `tn.example.com`) gets no record of its own:
    the helper makes sure one DNS-only `*.<parent>` A record points at the

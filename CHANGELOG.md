@@ -53,6 +53,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
+- `sb host tailnet-name remove` keeps a DNS record that was there before the name was added. It deleted it.
 - `sb e2e --remote` on a server without Node.js exits 1 with `playwright_node_missing` before it uploads anything. It printed a receipt and exited 0, and the job failed two seconds later. `--help` says that a remote run returns when its jobs are accepted.
 - `sb host exec` hands `docker exec` the whole container ID, so a container that is named like another one's short ID can no longer receive the command. This part needs a migrated remote.
 - `host_exec_stdin_timeout` says what to do: add `</dev/null` when the command needs no input.

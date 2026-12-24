@@ -305,9 +305,9 @@ host, when:
 
 - none of these images is there, or Docker is older than 25;
 - Docker is rootless or maps user IDs, so its root is not the host's;
-- a container that still exists, running or stopped, mounts the workspace or a folder
-  in it. Its files, for example a database's, may need their owner. Remove the
-  container first.
+- a container that still exists, running or stopped, mounts the workspace, a folder
+  in it or a folder above it, itself or through a named volume. Its files, for example a
+  database's, may need their owner. Remove the container first.
 
 `workspace status|reset|destroy --remote` select the one record with the label
 that belongs to the project. Live records are searched first (up to 500), and

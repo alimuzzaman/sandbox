@@ -64,10 +64,11 @@ class ReclaimTests(unittest.TestCase):
         (self.path / "deep").mkdir(parents=True)
         (self.path / "deep" / "file").write_text("x")
         self.calls, self.engine, self.mounts = [], '["name=apparmor"]', ""
+        self.volumes = "null\n"
 
     def run_docker(self, argv, **_kwargs):
         self.calls.append(argv)
-        output = {"info": self.engine, "ps": self.mounts}.get(argv[1], "sha256:abc\n")
+        output = {"info": self.engine, "ps": self.mounts, "volume": self.volumes}.get(argv[1], "sha256:abc\n")
         return SimpleNamespace(returncode=0, stdout=output, stderr="")
 
     def reclaim(self, path=None, *, uid=None, run=None):
@@ -105,6 +106,26 @@ class ReclaimTests(unittest.TestCase):
         self.assertNotIn("run", [argv[1] for argv in self.calls])
         self.mounts = f"volume,{self.path}-other\n{self.path.parent}/else\n"
         self.assertTrue(self.reclaim())
+
+    def test_a_folder_above_the_workspace_counts_as_a_mount_of_it(self):
+        for mounts in (f"{self.path.parent}\n", "data,/\n"):
+            self.mounts = mounts
+            self.assertFalse(self.reclaim(), mounts)
+
+    def test_a_named_volume_that_is_a_folder_of_the_workspace_counts(self):
+        self.mounts = "data,other\n"
+        for device in (self.path, self.path / "deep", self.path.parent):
+            self.volumes = f'null\n{{"device":"{device}","o":"bind","type":"none"}}\n'
+            self.assertFalse(self.reclaim(), device)
+        self.assertIn(["docker", "volume", "inspect", "--format", "{{json .Options}}", "data", "other"], self.calls)
+        self.volumes = f'null\n{{"device":"{self.path}-other","o":"bind"}}\n{{"device":"overlay"}}\n'
+        self.assertTrue(self.reclaim())
+
+    def test_a_volume_that_cannot_be_looked_up_stops_the_repair(self):
+        self.mounts = "gone\n"
+        self.assertFalse(self.reclaim(run=lambda argv, **kwargs: SimpleNamespace(
+            returncode=1, stdout="", stderr="") if argv[1] == "volume" else self.run_docker(argv, **kwargs)))
+        self.assertNotIn("run", [argv[1] for argv in self.calls])
 
     def test_moved_files_count_as_used_where_they_were_mounted(self):
         from sandbox.workspaces import ownership

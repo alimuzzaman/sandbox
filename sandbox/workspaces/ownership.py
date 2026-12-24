@@ -1,6 +1,7 @@
 """Take back workspace files that a container wrote as another user."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -29,13 +30,23 @@ def _foreign_entry(path: Path) -> bool:
 
 
 def _in_use(folders: tuple[Path, ...], run: Callable[..., object]) -> bool:
-    """Whether a container that still exists, running or not, mounts one of these folders or something in it."""
-    listed = run(["docker", "ps", "-a", "--no-trunc", "--format", "{{.Mounts}}"],
-                 capture_output=True, text=True, check=False, timeout=15)
-    sources = [source for line in listed.stdout.splitlines() for source in line.split(",") if source.startswith("/")]
-    return listed.returncode != 0 or any(
-        Path(os.path.realpath(source)).is_relative_to(os.path.realpath(folder))
-        for source in sources for folder in folders)
+    """Whether a container that still exists, running or not, mounts one of these folders,
+    something in it or a folder above it, itself or through a named volume."""
+    def ask(*argv):
+        return run(["docker", *argv], capture_output=True, text=True, check=False, timeout=15)
+
+    listed = ask("ps", "-a", "--no-trunc", "--format", "{{.Mounts}}")
+    mounts = {mount for line in listed.stdout.splitlines() for mount in line.split(",") if mount}
+    sources = {mount for mount in mounts if mount.startswith("/")}
+    if listed.returncode == 0 and (volumes := sorted(mounts - sources)):
+        listed = ask("volume", "inspect", "--format", "{{json .Options}}", *volumes)
+        options = [json.loads(line) or {} for line in listed.stdout.splitlines() if line]
+        sources |= {option["device"] for option in options if option.get("device", "").startswith("/")}
+    if listed.returncode != 0:
+        return True
+    places = [Path(os.path.realpath(source)) for source in sources]
+    return any(place.is_relative_to(folder) or folder.is_relative_to(place)
+               for folder in map(Path, map(os.path.realpath, folders)) for place in places)
 
 
 def reclaim_ownership(path: Path, *, workspace: Path | None = None,
@@ -50,7 +61,7 @@ def reclaim_ownership(path: Path, *, workspace: Path | None = None,
 
     Files that a container still uses, such as the data of a stopped database,
     are not leftovers: while one mounts ``path`` or ``workspace``, where ``path``
-    was before, nothing is touched. The same holds when the engine's root is not
+    was before, or a folder above or in them, nothing is touched. The same holds when the engine's root is not
     the host's (rootless or remapped users): chown would give this user's own
     files away. False when there was nothing to do or it could not be done.
     """

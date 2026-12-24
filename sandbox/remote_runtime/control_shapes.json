@@ -1561,6 +1561,11 @@
    "WorkspaceService.ensure_submission:read[source_checkout_locator]",
    "WorkspaceService.ensure_submission:repo.revive_disposable(metadata=)={checkout_locator,checkout_locator_digest,ci_cleanup_authority,source_checkout_locator,source_checkout_locator_digest}",
    "WorkspaceService.ensure_submission:self._write_json_atomic(1)={label,mode,namespace,path,project_identity,target,workspace_id}",
+   "WorkspaceService.forget_request_workspace:read[checkout_locator]",
+   "WorkspaceService.forget_request_workspace:read[kind]",
+   "WorkspaceService.forget_request_workspace:read[project_identity]",
+   "WorkspaceService.forget_request_workspace:read[workspace_id]",
+   "WorkspaceService.forget_request_workspace:read[workspace_label]",
    "WorkspaceService.has_retained_materialization:read[ci_cleanup_authority]",
    "WorkspaceService.has_retained_materialization:read[ci_materialization_retired]",
    "WorkspaceService.has_retained_materialization:read[digest]",
@@ -6388,10 +6393,10 @@
    "submission_json"
   ]
  },
- "spoken": 38,
+ "spoken": 39,
  "verbs": {
   "job.exec": {
-   "digest": "ecd14b68cc93a7d3940f678eb48afcf524d344e9b18e03e35caca1479245c61f",
+   "digest": "19e23e4f3b15379c1713ccd50a84d6b371fca32ea7b5f03bdbb0a765c71eb3ec",
    "files": [
     "mcp/wp-server/tools/jobs.py",
     "mcp/wp-server/tools/wp.py",
@@ -6420,7 +6425,7 @@
     "sandbox/workspaces/checkout.py",
     "sandbox/workspaces/content.py"
    ],
-   "since": 37
+   "since": 39
   }
  }
 }

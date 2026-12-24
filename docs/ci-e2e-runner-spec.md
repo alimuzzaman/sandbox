@@ -466,8 +466,12 @@ like `./sb instances`.
 - **Resource exhaustion** — unchanged from the original design: default concurrency cap
   ~4 concurrent stacks, `--concurrency` to override, queuing not "all cells at once."
 - **Concurrent `act` cleanup** — `act` does not safely namespace all Docker resources
-  across host processes. Sandbox keeps each matrix cell as an independent durable job and
-  serializes only the short `act` invocation with a host-wide lock.
+  across host processes. Sandbox keeps each matrix cell as an independent durable job. A
+  cell that shares nothing runs in one of two lanes, with names and a network of its own;
+  every other cell (services, Docker, the WordPress site, unknown actions) still waits for
+  one host-wide lock. Cells of one checkout never run together. A cell in a lane runs
+  without `act`'s cache server, so `actions/cache` and `setup-node` download again. See
+  [decision 0021](decisions/0021-ci-cells-side-by-side.md).
 - **`act` + Apple Silicon** — act warns about container architecture on M-series chips
   (`--container-architecture linux/amd64` available if issues arise); not needed in any
   live verification run so far.

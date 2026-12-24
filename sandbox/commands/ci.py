@@ -10,13 +10,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 
 
 from sandbox.core import *  # noqa: F401,F403
 
-from sandbox.ci import act
+from sandbox.ci import act, lanes
 from sandbox.registry import register
 from sandbox.jobs.models import CI_MAX_AGE_SECONDS
 
@@ -726,6 +727,30 @@ def _output_fields(stdout, stderr, limit: int) -> dict:
     return {"output": out}
 
 
+def _own_workflow(workflow: Path, job_id: str, root: Path, limits, act_args) -> Path | None:
+    """A copy of the workflow for a cell that may run beside another one; None when it may not."""
+    try:
+        data = _load_workflow(workflow)
+    except (Exception, SystemExit):  # noqa: BLE001 -- act reports a workflow it cannot read
+        return None
+    if not lanes.shares_nothing(data, job_id, root, limits=limits or (), act_args=act_args or ()):
+        return None
+    return _write_patched_workflow(lanes.with_own_names(data, _secretsmod.token_hex(4)))
+
+
+@contextmanager
+def _act_lane(sc, shares_nothing: bool, limits):
+    """The lane of one act run; a cell with more memory than usual holds both."""
+    if shares_nothing:
+        with lanes.free_lane(RUNTIME_DIR) as lane:
+            yield lane
+        return
+    with sc.project_lock(RUNTIME_DIR / lanes.LANES[0]):
+        with (sc.project_lock(RUNTIME_DIR / lanes.LANES[1])
+              if lanes._memory(limits or ()) > lanes.SHARED_MEMORY else nullcontext()):
+            yield 0
+
+
 def _run_cell_with_act(entry: dict, spec: dict, root: Path,
                        patched_workflow_path: Path, secrets_path: Path,
                        allow_deploy: bool, timeout: int,
@@ -819,11 +844,8 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
         # Last, so nothing before it decides: no Docker socket in any job container.
         cmd += ["--container-daemon-socket=-"]
 
-    # ``act``'s Docker resources are not safely namespaced across independent
-    # host processes.  Matrix cells retain their independent workspaces and
-    # durable lifecycle, but the short act execution itself must serialize to
-    # prevent one cell's cleanup from removing another cell's runner container.
     sc = _core()
+    own_workflow = _own_workflow(patched_workflow_path, job_id, root, container_limits, extra_act_args)
     # --isolated: act gets an environment of its own (_isolated_act_env).
     scratch = tempfile.mkdtemp(prefix="sandbox-act-isolated-") if isolated else None
     mark = {"isolated": True} if isolated else {}
@@ -836,13 +858,20 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
                 return {"status": "failed", "error": str(exc), "matrix": cell}
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(cwd, 0o700)
-        with sc.project_lock(RUNTIME_DIR / ".ci-act"):
-            res = act.run(cmd, cwd=cwd, timeout=timeout, env=env)
+        # Cells of one checkout write to the same files, so they never run together.
+        with sc.project_lock(Path(root) / "ci-act"):
+            with _act_lane(sc, own_workflow is not None, container_limits) as lane:
+                if own_workflow is not None:
+                    cmd[cmd.index("-W") + 1] = str(own_workflow)
+                    cmd += lanes.act_options(lane, as_runner=as_runner)
+                res = act.run(cmd, cwd=cwd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as exc:
         return {"status": "failed", "error": f"timed out after {timeout}s",
                 "cmd": " ".join(cmd),
                 **_output_fields(exc.stdout, exc.stderr, output_limit), **mark}
     finally:
+        if own_workflow is not None:
+            _cleanup_ci_temp_files(own_workflow)
         if scratch:
             shutil.rmtree(scratch, ignore_errors=True)
     return {**mark,

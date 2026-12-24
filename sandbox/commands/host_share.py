@@ -416,6 +416,69 @@ def located(found: ShareTarget):
     return controller.locate(fanout.target(found), found.entry, wordpress)
 
 
+def _running_gate(remote_name: str, validated: dict, entry: dict):
+    from sandbox.hosting.share import attempts, controller
+    return controller.locate(
+        attempts.Target(remote_name, validated["project"], validated["environment"]), entry,
+        limit=15)
+
+
+def before_apply(remote_name: str, validated: dict, entry: dict) -> dict | None:
+    """The gate an apply may replace, with its live link ids and session count.
+
+    None when the target declares no share gate, none runs, or nothing is live. A gate
+    that cannot be read gives ``listed: False``; reading it never fails the apply.
+    """
+    declaration = validated.get("login_service")
+    if not declaration or not login.has_site_gate(declaration):
+        return None
+    gate, links, sessions = None, [], 0
+    try:
+        runtime = _running_gate(remote_name, validated, entry)
+        gate = runtime.gate
+        if gate is None:
+            return None
+        for name, config in sorted(declaration["entries"].items()):
+            if config["mode"] != "site_gate":
+                continue
+            try:
+                reply = runtime.manage("list", name)
+            except login.LoginServiceError as exc:
+                if exc.code == "site_entry_unknown":
+                    continue  # New in this manifest: the running gate holds nothing for it.
+                raise
+            links += [row["id"] for row in reply["links"]
+                      if row["uses"] is None or row["used"] < row["uses"]]
+            sessions += len(reply["sessions"])
+    except Exception:  # noqa: BLE001 -- a notice must not stop an apply
+        return {"gate": gate, "listed": False, "links": [], "sessions": 0}
+    return {"gate": gate, "listed": True, "links": links, "sessions": sessions} if links or sessions else None
+
+
+def after_apply(before: dict | None, remote_name: str, validated: dict, entry: dict) -> dict | None:
+    """What the apply dropped, with a message for the person; None when the gate stayed."""
+    if before is None:
+        return None
+    try:
+        gate = _running_gate(remote_name, validated, entry).gate
+    except Exception:  # noqa: BLE001 -- unknown: say so instead of failing the apply
+        gate = None
+    if gate is not None and gate == before["gate"]:
+        return None
+    replaced = gate is not None and before["gate"] is not None
+    verb = "no longer work" if replaced else "may no longer work"
+    if before["listed"]:
+        ids = ", ".join(before["links"])
+        what = (f"{len(before['links'])} share link(s){f' ({ids})' if ids else ''} and "
+                f"{before['sessions']} open session(s)")
+    else:
+        what = "share links made before this apply"
+    cause = "replaced the share gate" if replaced else "may have replaced the share gate"
+    return {"links": before["links"], "sessions": before["sessions"], "listed": before["listed"],
+            "gate_replaced": True if replaced else None,
+            "message": f"this apply {cause}: {what} {verb}; make new links with `sb host share create`"}
+
+
 def revoke_on_gate(found: ShareTarget, name: str, link_id: str, *, runtime) -> dict:
     """Revoke on the located gate, then delete a link's WordPress key file.
 

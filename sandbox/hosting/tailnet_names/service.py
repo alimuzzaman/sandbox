@@ -801,6 +801,13 @@ def remove(ctx: Context, deps: Deps, name: TailnetName, *, expect_stack: str | N
 
                 record = rec.record
                 _hold(run, "remove_dns", deps, ctx, name.fqdn, token)
+                if record and record.dns_record_id and record.dns_adopted:
+                    # The record was there before this name: it is not ours to delete.
+                    rec.save("remove_dns", "done")
+                    run.skipped("remove_dns", "kept the DNS record: it existed before this name "
+                                "was added; delete it in the DNS provider if it is not needed")
+                    store.drop(name.fqdn)
+                    return run.result
                 if record and record.dns_record_id:
                     res = run.call("remove_dns", deps.dns, ctx.config,
                                    {"op": "delete", "zone": record.zone, "name": name.fqdn,

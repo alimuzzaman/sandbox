@@ -5315,6 +5315,134 @@ class TestHostingSecrets(unittest.TestCase):
         self.assertLess(command.index("flock -x"), command.index("/deploy-src/hosts/"))
 
 
+class TestApplyShareNotice(unittest.TestCase):
+    """The apply reports a replaced share gate in its result and on stderr."""
+
+    DROPPED = {"links": ["l-aaaaaaaaaaaa"], "sessions": 0, "listed": True, "gate_replaced": True,
+               "message": "this apply replaced the share gate: gone"}
+
+    def apply(self, dropped, compose_error=None):
+        from sandbox.commands import host_share
+        fixture = _HostingOwnerFixture(self)
+
+        def compose(*_args, before_recreate, **_kwargs):
+            before_recreate()
+            if compose_error:
+                raise compose_error
+        fixture.compose.side_effect = compose
+        stderr = io.StringIO()
+        with patch.object(host_share, "before_apply", return_value={"gate": "old"}), \
+             patch.object(host_share, "after_apply", return_value=dropped) as self.after, \
+             contextlib.redirect_stderr(stderr):
+            try:
+                return fixture.apply(), stderr.getvalue()
+            except RuntimeError as exc:
+                return exc, stderr.getvalue()
+
+    def test_a_dropped_link_is_in_the_result_and_on_stderr(self):
+        result, stderr = self.apply(self.DROPPED)
+        self.assertEqual(result["share_links_dropped"], self.DROPPED)
+        self.assertIn("warning: " + self.DROPPED["message"], stderr)
+        self.assertEqual(self.after.call_args.args[0], {"gate": "old"})
+
+    @patch("sandbox.commands.hosting._write_remote_text")
+    def test_links_are_listed_after_the_build_and_before_the_recreate(self, _write):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "sandbox.hosting.yml").write_text(_manifest())
+            Path(directory, "compose.yml").write_text("services: {}\n")
+            validated = hosting.validate_manifest(directory)
+        steps = []
+
+        def remote(_entry, command, **_kwargs):
+            steps.append("build" if " build --with-dependencies" in command else
+                         "recreate" if "--force-recreate" in command else "other")
+            return ""
+        with patch.object(hosting_cmd, "_remote_checked", side_effect=remote):
+            hosting_cmd._run_compose({}, validated, "/srv/example", "/srv/runtime", _observed_runtime(),
+                                     before_recreate=lambda: steps.append("list"))
+        self.assertLess(steps.index("build"), steps.index("list"))
+        self.assertEqual(steps[steps.index("list") + 1], "recreate")
+
+    def test_an_apply_that_drops_nothing_says_nothing(self):
+        result, stderr = self.apply(None)
+        self.assertNotIn("share_links_dropped", result)
+        self.assertNotIn("share gate", stderr)
+
+    def test_a_failed_compose_run_still_says_it_and_keeps_its_own_error(self):
+        result, stderr = self.apply(self.DROPPED, RuntimeError("compose broke"))
+        self.assertIn("compose broke", str(result))
+        self.assertIn(self.DROPPED["message"], stderr)
+
+
+class TestApplyGeneratesSecrets(unittest.TestCase):
+    """`sb host apply --generate` creates the missing declared generated secrets."""
+
+    VALIDATED = {"project_root": "/tmp/proj", "manifest_root": "/tmp/proj", "project": "proj",
+                 "environment": "production",
+                 "secrets": {"required": {"LICENSE": "PROJ_LICENSE"},
+                             "generated": {"SALT": "PROJ_SALT", "KEY": "PROJ_KEY"}}}
+
+    def apply(self, *, eligible=True, submitted=False, **fields):
+        args = types.SimpleNamespace(remote="remote1", json=True, action="apply", project_dir="/tmp/proj",
+                                     environment="production", confirm=True, **fields)
+        eligibility = {"eligible": eligible, "code": "durable_context_required", "prepare_argv": ["sb"]}
+        with patch.object(hosting_cmd.hosting, "validate_manifest", return_value=dict(self.VALIDATED)), \
+             patch.object(hosting_cmd, "_submit_existing_owner_apply", return_value=submitted), \
+             patch.object(hosting_cmd, "_validate_apply_source", return_value="main"), \
+             patch.object(hosting_cmd, "_host_recovery_eligibility", return_value=eligibility), \
+             patch.object(hosting_cmd, "_secret_status", return_value=({}, ["PROJ_LICENSE", "PROJ_SALT"])), \
+             patch.object(hosting_cmd.personal_secrets, "hosting_binding_broker_lock"), \
+             patch.object(hosting_cmd.personal_secrets, "resolve_secret", return_value=None), \
+             patch.object(hosting_cmd.personal_secrets, "write_secret") as write, \
+             patch.object(hosting_cmd, "host_target", return_value=None), \
+             redirect_stdout(io.StringIO()):
+            try:
+                hosting_cmd.cmd_host({}, args)
+            except SystemExit:
+                pass
+        return [call.args[0] for call in write.call_args_list]
+
+    def test_the_applying_run_creates_only_missing_generated_secrets(self):
+        self.assertEqual(self.apply(generate_secrets=True), ["PROJ_SALT"])
+
+    def test_nothing_is_created_without_the_flag_or_by_a_run_that_does_not_apply(self):
+        self.assertEqual(self.apply(), [])
+        self.assertEqual(self.apply(generate_secrets=True, eligible=False), [])
+        self.assertEqual(self.apply(generate_secrets=True, submitted=True), [])
+
+    def test_a_secret_created_since_the_check_is_kept(self):
+        # Another run writes PROJ_SALT after this one read it as missing, before it has the lock.
+        secrets = hosting_cmd.personal_secrets
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory).resolve() / "secrets"
+            real_lock = secrets.hosting_binding_broker_lock
+
+            def lock_after_the_other_run():
+                secrets.write_secret("PROJ_SALT", "other-run", store)
+                return real_lock()
+            with patch.object(secrets, "secret_file", return_value=store), \
+                 patch.dict(os.environ), \
+                 patch.object(secrets, "hosting_binding_broker_lock", side_effect=lock_after_the_other_run), \
+                 redirect_stdout(io.StringIO()) as output:
+                for name in ("PROJ_SALT", "PROJ_KEY", "PROJ_LICENSE"):
+                    os.environ.pop(name, None)
+                hosting_cmd._cmd_host_secrets(
+                    self.VALIDATED, types.SimpleNamespace(generate_secrets=True, json=True))
+                values = secrets.read_secret_file(store)
+        self.assertEqual(values["PROJ_SALT"], "other-run")
+        self.assertTrue(values["PROJ_KEY"])
+        report = json.loads(output.getvalue())
+        self.assertEqual((report["present"], report["missing"]),
+                         (["PROJ_KEY", "PROJ_SALT"], ["PROJ_LICENSE"]))
+
+    def test_the_submitted_apply_carries_the_flag(self):
+        with_flag = hosting_cmd._host_apply_argv(
+            self.VALIDATED, "remote1", types.SimpleNamespace(generate_secrets=True))
+        self.assertEqual(with_flag.count("--generate"), 1)
+        self.assertNotIn("--generate", hosting_cmd._host_apply_argv(
+            self.VALIDATED, "remote1", types.SimpleNamespace()))
+
+
 class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
     """A refusal must name the input that caused it, not just the verdict."""
 

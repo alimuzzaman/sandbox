@@ -271,6 +271,80 @@ class _Terminal(io.StringIO):
         super().close()
 
 
+class ApplyNoticeTests(unittest.TestCase):
+    """An apply that replaces the share gate says which links stopped working."""
+
+    LINKS = [{"id": "l-aaaaaaaaaaaa", "uses": None, "used": 3},
+             {"id": "l-bbbbbbbbbbbb", "uses": 1, "used": 1}]
+
+    def setUp(self):
+        self.validated = _validate(_environment(_share()))
+        self.reply = {"ok": True, "links": self.LINKS, "sessions": [{"id": "s-1"}, {"id": "s-2"}]}
+
+    def notice(self, before, after, validated=None):
+        """Gate ids before and after; an exception stands for a gate that cannot be read."""
+        def manage(_verb, _name):
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+        def gate(value):
+            return value if isinstance(value, Exception) else SimpleNamespace(gate=value, manage=manage)
+        validated = validated or self.validated
+        with patch.object(host_share, "_running_gate", side_effect=[gate(before), gate(after)]) as read:
+            found = host_share.before_apply("dev", validated, {})
+            self.reads = read.call_count
+            return host_share.after_apply(found, "dev", validated, {})
+
+    def test_a_replaced_gate_names_its_live_links(self):
+        dropped = self.notice("old", "new")
+        self.assertEqual((dropped["links"], dropped["sessions"], dropped["gate_replaced"]),
+                         (["l-aaaaaaaaaaaa"], 2, True))
+        self.assertIn("1 share link(s) (l-aaaaaaaaaaaa) and 2 open session(s) no longer work",
+                      dropped["message"])
+        self.assertIn("sb host share create", dropped["message"])
+
+    def test_nothing_is_said_when_nothing_was_lost(self):
+        self.assertIsNone(self.notice("old", "old"))
+        self.assertIsNone(self.notice(None, "new"))
+        self.reply = {"ok": True, "links": self.LINKS[1:], "sessions": []}
+        self.assertIsNone(self.notice("old", "new"))
+        self.reply = login.LoginServiceError("site_entry_unknown", "unknown")
+        self.assertIsNone(self.notice("old", "new"))
+
+    def test_a_target_without_a_share_gate_is_never_asked(self):
+        self.assertIsNone(self.notice("old", "new", _validate(_environment())))
+        self.assertEqual(self.reads, 0)
+
+    def test_the_server_ends_a_slow_read_before_the_channel_does(self):
+        # A read the channel stops would block the rest of an apply that runs on the server.
+        commands = []
+
+        def remote(_entry, command, timeout=180, **_kwargs):
+            commands.append((shlex.split(command), timeout))
+            if " ps " in command:
+                return "a" * 64 + " running\n"
+            if " inspect " in command:
+                return "[]"
+            return json.dumps(self.reply)
+        with patch.object(hosting_cmd, "_remote_checked", side_effect=remote), \
+                patch.object(login, "gate_runtime_source", return_value="pass"):
+            before = host_share.before_apply("dev", self.validated, {"provisioned": True})
+        self.assertEqual(before["links"], ["l-aaaaaaaaaaaa"])
+        self.assertEqual(len(commands), 3)
+        for argv, channel in commands:
+            self.assertEqual(argv[:4], ["timeout", "--foreground", "-k", "2"])
+            self.assertLess(int(argv[4]) + 2, channel)
+
+    def test_an_unreadable_gate_never_fails_the_apply_and_claims_no_count(self):
+        self.reply = RuntimeError("docker is busy")
+        self.assertIn("share links made before this apply no longer work",
+                      self.notice("old", "new")["message"])
+        self.assertIn("may no longer work", self.notice(RuntimeError("x"), "new")["message"])
+        self.reply = {"ok": True, "links": self.LINKS, "sessions": []}
+        self.assertIn("may have replaced", self.notice("old", RuntimeError("x"))["message"])
+
+
 class CommandTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

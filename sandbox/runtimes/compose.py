@@ -98,6 +98,11 @@ def _node_store_family_component(runtime_id: str) -> str:
     return f"{runtime_id[:29].rstrip('-')}-{digest}"
 
 
+# `compose up` also downloads and builds images, so it gets this long when the
+# adapter's own limit is shorter. The health wait after it has its own limit.
+_UP_TIMEOUT_SECONDS = 900.0
+
+
 class ComposeAdapter:
     """Framework-neutral local Compose runtime.
 
@@ -418,6 +423,7 @@ class ComposeAdapter:
         from sandbox.server_config.creation_requests import (
             validate_resolved_context, reserve_creation_request, scope_key,
             request_key, lookup_creation_receipt, finish_creation_fields, replay_creation_result,
+            read_creation_request, reconcile_scope,
         )
         from sandbox.core._paths import RUNTIME_DIR
         descriptor = self._descriptor(request)
@@ -426,12 +432,16 @@ class ComposeAdapter:
         context = validate_resolved_context(context, descriptor, label=request.label,
             create_allowed=(bool(request.arguments.get('create', False))
                             if request.operation == 'ensure' else context['intent_fields']['create_allowed']))
+        pull_seconds = 0.0
         with self.registry.project_lock(descriptor['root']):
             record = self._record(request)
             expected = request.arguments.get('expected_incarnation')
             if expected is not None and (record or {}).get('instance_incarnation_id') != expected:
                 raise ValueError('instance_incarnation_changed')
             if request.operation == 'ensure':
+                # Before the reservation: a request stopped while it downloads can be sent again.
+                if read_creation_request(scope_key(context), request_key(context)) is None:
+                    pull_seconds = self._pull_missing_images(descriptor)
                 guard = reserve_creation_request(scope_key(context), request_key(context), context['operation_id'], context['intent_digest'])
                 if guard['state'] == 'existing':
                     proof = replay_creation_result(record, context, expected)
@@ -443,10 +453,14 @@ class ComposeAdapter:
                 if proof['creation_receipt']['completion'] != 'succeeded':
                     raise ValueError('creation_request_unknown')
                 from sandbox.server_config.creation_requests import reserve_creation_reconcile
+                if (request.operation == 'apply' and
+                        read_creation_request(reconcile_scope(context), request_key(context)) is None):
+                    pull_seconds = self._pull_missing_images(descriptor)
                 reserve_creation_reconcile(context)
             try:
                 with self.registry.project_lock(RUNTIME_DIR / '.instance-ports'):
-                    result = self._invoke_impl(request, descriptor=descriptor)
+                    result = self._invoke_impl(request, descriptor=descriptor,
+                                               pull_seconds=pull_seconds)
             except Exception:
                 if request.operation == 'ensure':
                     try:
@@ -470,14 +484,52 @@ class ComposeAdapter:
             return OperationResult(result.ok, result.operation, result.project_root,
                 result.project_kind, dict(result.data, creation_receipt=receipt))
 
-    def _invoke_impl(self, request: OperationRequest, *, descriptor: dict[str, Any] | None = None) -> OperationResult:
+    def _pull_missing_images(self, descriptor: dict[str, Any]) -> float:
+        """Download the images a start needs, without a port; return the seconds it took.
+
+        Other projects wait for the port lock while `up` runs, so the slow part comes
+        first. Best effort: `up` still gets whatever is missing here and reports the error.
+        Images Compose builds are left to `up`: their name holds the instance name, which
+        is chosen under the lock, and a second build would replace an image in use.
+        """
+        started = time.monotonic()
+        run, root = self.dependencies.process.run, descriptor["root"]
+        compose = ["docker", "compose", "--project-name", "sandbox-pull", "--project-directory", root,
+                   "--file", descriptor["compose_file"]]
+        try:
+            config = run([*compose, "config", "--format", "json"], cwd=root, timeout=30)
+            services = json.loads(config.stdout)["services"] if config.returncode == 0 else {}
+            wanted, waiting = [], [descriptor["service"]]
+            while waiting:
+                name = waiting.pop()
+                if name in services and name not in wanted:
+                    wanted.append(name)
+                    waiting.extend(services[name].get("depends_on") or {})
+            # --policy replaces the declared one, so `never` must not reach the command.
+            names = sorted(name for name in wanted if services[name].get("image")
+                           and not services[name].get("build")
+                           and services[name].get("pull_policy") not in {"never", "build"})
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            names = []
+        if names:
+            run([*compose, "pull", "--quiet", "--policy", "missing", *names], cwd=root,
+                timeout=max(self.timeout, _UP_TIMEOUT_SECONDS))
+        return time.monotonic() - started
+
+    def _up_timeout(self, pull_seconds: float) -> float:
+        """What is left of the start's time after an earlier download."""
+        return max(self.timeout, _UP_TIMEOUT_SECONDS - pull_seconds)
+
+    def _invoke_impl(self, request: OperationRequest, *, descriptor: dict[str, Any] | None = None,
+                     pull_seconds: float = 0.0) -> OperationResult:
         # Holds an instance's development-range lifecycle lock, when taken,
         # until the operation returns (spec 063).
         with contextlib.ExitStack() as range_lock:
-            return self._invoke_ranged(request, descriptor=descriptor, range_lock=range_lock)
+            return self._invoke_ranged(request, descriptor=descriptor, range_lock=range_lock,
+                                       pull_seconds=pull_seconds)
 
     def _invoke_ranged(self, request: OperationRequest, *, descriptor: dict[str, Any] | None,
-                       range_lock: contextlib.ExitStack) -> OperationResult:
+                       range_lock: contextlib.ExitStack, pull_seconds: float = 0.0) -> OperationResult:
         # Covered creation consumes the descriptor whose intent was validated.
         # Reloading here could execute changed configuration under the old receipt.
         if descriptor is None:
@@ -563,7 +615,13 @@ class ComposeAdapter:
             up = ["docker", "compose", *project_args, "up", "-d"]
             if descriptor.get("recreate_on_ensure"):
                 up.append("--force-recreate")
-            started = self.dependencies.process.run([*up, service], cwd=descriptor["root"], timeout=self.timeout)
+            up_timeout = self._up_timeout(pull_seconds)
+            started = self.dependencies.process.run([*up, service], cwd=descriptor["root"], timeout=up_timeout)
+            if getattr(started, "termination_reason", None) == "timeout":
+                raise RuntimeError(
+                    f"Compose did not finish downloading or building images and starting "
+                    f"{service!r} within {up_timeout + pull_seconds:.0f} seconds; run it again, finished image "
+                    "layers are kept")
             if started.returncode != 0:
                 _raise_range_collision(started.stderr)
                 raise RuntimeError(started.stderr or "Compose failed to start")
@@ -659,7 +717,8 @@ class ComposeAdapter:
             raise ValueError(f"unsupported Compose operation: {op}")
         operation_timeout = (
             max(self.timeout, descriptor["instanceLifecycle"]["stopGraceSeconds"] + 10)
-            if op == "suspend" else self.timeout
+            if op == "suspend" else
+            self._up_timeout(pull_seconds) if op == "apply" else self.timeout
         )
         if op == "destroy":
             # Spec 021 keeps project volumes on destroy, so ``down`` never

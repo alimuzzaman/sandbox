@@ -312,7 +312,9 @@ _PROBE = 'SOCKET_PROGRAM=' + repr(_SOCKET_PROBE) + '\n' + r'''
 import os, sys, json, time, subprocess, ipaddress, pathlib, re
 LIMIT=1048576
 ROWS=4096
-DEADLINE=time.monotonic()+60
+# One command may be slow on a busy server; a hung one still ends the check.
+BUDGET=45
+DEADLINE=time.monotonic()+120
 def strict_pairs(items):
     result={}
     for key,value in items:
@@ -324,7 +326,7 @@ def strict_pairs(items):
 STAGE=['start']
 class Refused(RuntimeError): pass
 def fail(kind='invalid'): raise Refused('port observation refused: '+STAGE[0]+'/'+kind)
-def attempt(args, payload=None, budget=15):
+def attempt(args, payload=None, budget=BUDGET):
     if time.monotonic()>DEADLINE: fail('deadline')
     import tempfile
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as source:
@@ -388,7 +390,7 @@ def inspect_many(ids, form=None):
     if not ids: return {}
     # The CLI looks ids up one after another: the budget grows with the batch.
     code,out,err=attempt(['docker','inspect','--type','container','--format',form or FORMAT,*ids],
-                         budget=15+0.25*len(ids))
+                         budget=BUDGET+0.25*len(ids))
     items={}
     for line in out.splitlines():
         if not line.strip(): continue
@@ -578,7 +580,7 @@ def observe_ports(runner: Callable, *, identity, runtime_dir, own_projects):
     their containers are scanned strictly (see the probe's scan()).
     """
     result = runner(probe_command(identity=identity, runtime_dir=runtime_dir,
-                                  own_projects=own_projects), timeout=90,
+                                  own_projects=own_projects), timeout=150,
                     max_output=MAX_BYTES, terminate_on_output_limit=True)
     if (result.returncode != 0 or getattr(result, "termination_reason", None)
             or getattr(result, "stdout_truncated", False)
@@ -588,6 +590,9 @@ def observe_ports(runner: Callable, *, identity, runtime_dir, own_projects):
             reason = "transport/timeout"
         _fail("host port probe failed (" + (reason or "reason unavailable") + "; other output withheld)")
     return validate_snapshot(result.stdout, identity=identity)
+
+
+RECHECK_SECONDS = 60  # inside the Compose publish lock
 
 
 def recheck_command(*, identity, runtime_dir, port, owner, engine_id, gate_owner=None, gate_offset=0):
@@ -612,7 +617,9 @@ def recheck_command(*, identity, runtime_dir, port, owner, engine_id, gate_owner
                             validate_snapshot, _single_owner, check_pair))
     config = dict(identity=identity, engine_id=engine_id, runtime=runtime_dir, port=port, owner=owner,
                   gate_owner=gate_owner, gate_offset=gate_offset)
-    program = (_PROBE + '\nMAX_BYTES=LIMIT\nMAX_ROWS=ROWS\nMAX_AGE=120\n'
+    # Other targets wait for this check, so it keeps a shorter limit than the first one.
+    program = (_PROBE + f'\nDEADLINE=time.monotonic()+{RECHECK_SECONDS}\n'
+               'MAX_BYTES=LIMIT\nMAX_ROWS=ROWS\nMAX_AGE=120\n'
                'class PortObservationError(ValueError): pass\n' + validators +
                '\nc=json.loads(sys.argv[1])\ntry:\n'
                '    s=collect(c["identity"],c["runtime"],[c["owner"]["project"]])\n'

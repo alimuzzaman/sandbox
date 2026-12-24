@@ -10,10 +10,15 @@ refuse other Docker failures and churn that never settles. Synthetic replies onl
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import subprocess
+import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from sandbox.hosting import ports
 from sandbox.hosting import server_target_selection as selection
@@ -124,7 +129,46 @@ class PortProbeScanTests(unittest.TestCase):
         probe["attempt"] = attempt
         ids = [format(i, "064x") for i in range(100)]
         probe["inspect_many"](ids)
-        self.assertEqual(budgets, [15 + 0.25 * 100])
+        self.assertEqual(budgets, [45 + 0.25 * 100])
+
+    def slow_docker_ps(self, seconds):
+        """The probe with a fake clock and a `docker ps` that takes ``seconds``."""
+        clock = SimpleNamespace(now=0.0)
+        row = json.dumps([A, "p"]) + "\n"
+
+        class DockerPs:
+            returncode = 0
+
+            def __init__(self, _args, *, stdout, **_streams):
+                self.stdout, self.ends = stdout, clock.now + seconds
+
+            def poll(self):
+                if clock.now < self.ends:
+                    return None
+                self.stdout.write(row.encode())
+                self.stdout.flush()
+                return 0
+
+            def kill(self):
+                pass
+
+            def wait(self):
+                return 0
+
+        def sleep(_seconds):
+            clock.now += 1
+        with patch.object(time, "monotonic", side_effect=lambda: clock.now), \
+                patch.object(time, "sleep", side_effect=sleep), \
+                patch.object(subprocess, "Popen", DockerPs):
+            probe = _probe()
+            return probe["listed"]()
+
+    def test_one_slow_container_list_does_not_end_the_check(self):
+        self.assertEqual(list(self.slow_docker_ps(20)), [A])
+
+    def test_a_hung_container_list_still_ends_the_check(self):
+        with self.assertRaisesRegex(RuntimeError, "/timeout"):
+            self.slow_docker_ps(10_000)
 
     def test_a_restart_loop_leaving_the_list_reserves_its_ports_as_unknown(self):
         # ocp-trial wp-setup in `Restarting (1)` dropped in and out of docker ps.
@@ -250,6 +294,19 @@ class RefusalReasonTests(unittest.TestCase):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 3)
         self.assertEqual(ports.refusal_reason(result.stderr), "identity/invalid")
+
+    def test_the_check_inside_the_publish_lock_has_the_shorter_limit(self):
+        # Other targets wait while it runs.
+        argv = shlex.split(ports.recheck_command(
+            identity={"target": "t", "uid": os.getuid() + 1, "home": "/"}, runtime_dir="/tmp",
+            port=18044, engine_id="e", owner={"project": "p", "service": "web", "container_port": 80}))
+        namespace = {}
+        with patch.object(time, "monotonic", return_value=0.0), patch.object(sys, "argv", argv[2:]), \
+                patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+            exec(compile(argv[2], "recheck", "exec"), namespace)
+        self.assertEqual(namespace["DEADLINE"], 60)
+        with patch.object(time, "monotonic", return_value=0.0):
+            self.assertEqual(_probe()["DEADLINE"], 120)
 
     def test_observe_ports_relays_only_a_matching_line(self):
         cases = {

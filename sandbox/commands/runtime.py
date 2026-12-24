@@ -77,7 +77,8 @@ _GUIDE_INTENTS = (
     ("run-tests", "Run Tests And Checks", (
         ("./sb run --remote <R> --php 8.3 --install -- vendor/bin/phpunit",
          "Test the current files, committed or not, in a throwaway container and wait for a short result "
-         "(--node 22; --step NAME=COMMAND for several side by side; --get PATH for files; exit 75 = run the printed command).",
+         "(--node 22; --step NAME=COMMAND for several side by side; exit 75 = run the printed command). "
+         "Files the run makes are not kept: name them with --get PATH.",
          "run test tests check phpunit vitest lint build quick container uncommitted worktree"),
     )),
     ("local-dev", "Local Dev", (
@@ -98,7 +99,8 @@ _GUIDE_INTENTS = (
          "The same wait as one background command, for a long job (at most 7200 s).",
          "wait long background job"),
         ("./sb job-start --remote <R> --wait -- <argv...>",
-         "Submit and wait up to 300 s; needs a git checkout with a commit (--project-dir <git-repo>); exit 75 = pending: run resume_cmd.",
+         "Submit and wait up to 300 s; needs a git checkout with a commit (--project-dir <git-repo>); exit 75 = pending: run resume_cmd. "
+         "The next job in the same workspace does not keep the files this one made.",
          "wait timeout pending job start submit git checkout"),
         ("./sb job-status <id> --remote <R> --json", "Read one durable job's lifecycle.",
          "job poll state"),
@@ -1153,14 +1155,18 @@ def cmd_exec(cfg, args) -> None:
                 return
             time.sleep(.1)
 
-    project_root = None
+    project_root = config_file = None
     if args.in_instance:
+        import os
         from sandbox.application.context import durable_job_dependencies
         from sandbox.application.target_service import TargetResolutionError
         from sandbox.jobs.models import TargetRequest
+        from sandbox.transports.remote_jobs import EXEC_CONFIG_FILE_ENV
+        config_file = os.environ.get(EXEC_CONFIG_FILE_ENV) or None
         try:
             target = durable_job_dependencies()["target_service"].resolve(TargetRequest(
                 project_dir=project_dir, local=True, workspace=args.workspace,
+                config_file=config_file,
             ))
         except TargetResolutionError as exc:
             die(f"{exc.code}: {exc}")
@@ -1180,7 +1186,8 @@ def cmd_exec(cfg, args) -> None:
             project_root or (target.project_root if target is not None else None))
     core = _core()
     load_project_config = getattr(core, "load_project_config", None)
-    descriptor = load_project_config(owner["root"], label=owner.get("label", "default")) \
+    selected = {} if config_file is None else {"config_file": config_file}
+    descriptor = load_project_config(owner["root"], label=owner.get("label", "default"), **selected) \
         if owner.get("root") and load_project_config is not None else {}
     managed = descriptor.get("wordpressRuntime", {}).get("mode") == "managed_native"
     if managed:
@@ -1210,9 +1217,8 @@ def cmd_exec(cfg, args) -> None:
                 "managed isolated execution failed")
         return
     timeout = getattr(args, "timeout", None)
-    arguments = {"argv": command}
+    arguments = {"argv": command, **selected}
     if args.in_instance:
-        import os
         from sandbox.jobs import exec_reaper
         timeout, exhausted = _durable_exec_budget(timeout)
         if exhausted:

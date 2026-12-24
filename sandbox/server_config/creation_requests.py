@@ -46,7 +46,7 @@ def reserve_creation_reconcile(context):
     """Allow one covered apply continuation; a used guard never permits replay."""
     context = validate_creation_context(context)
     guard = reserve_creation_request(
-        {'phase': 'apply', 'creation_scope': scope_key(context)}, request_key(context),
+        reconcile_scope(context), request_key(context),
         context['operation_id'], context['intent_digest'])
     if guard['state'] == 'existing':
         raise CreationRequestError('creation_request_unknown')
@@ -104,6 +104,10 @@ def now():
 
 def scope_key(context):
     return {'project_identity': context['project_identity'], 'label': context['label']}
+
+
+def reconcile_scope(context):
+    return {'phase': 'apply', 'creation_scope': scope_key(context)}
 
 
 def request_key(context):

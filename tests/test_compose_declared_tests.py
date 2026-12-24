@@ -83,6 +83,39 @@ class ComposeDeclaredTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(output.getvalue())["job_id"], "job-1")
 
+    def test_a_remote_run_carries_the_selected_config_file(self):
+        import sandbox.commands.debug as debug
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "e2e").mkdir()
+            (root / "e2e/sandbox.config.json").write_text("{}")
+            args = SimpleNamespace(project_dir=str(root), label=None, mode="fast",
+                                   provision_only=False, local=False, remote="box",
+                                   workspace=["qa"], timeout=1200, output_profile="smart",
+                                   json=True, passthrough=[],
+                                   config_file="e2e/sandbox.config.json")
+
+            class RegistryFacade:
+                ConfigError = ValueError
+
+                @staticmethod
+                def load_project_config(_path, label=None, config_file=None):
+                    return {"kind": "compose", "root": str(root),
+                            "tests": {"modes": {"fast": {"argv": ["pnpm", "test"]}}}}
+
+            target = SimpleNamespace(kind="remote", project_root=str(root), workspace_label="qa",
+                                     remote_name="box", sources={"identity": "project:compose"})
+            submissions = []
+            with patch.object(debug, "_core", return_value=RegistryFacade()), \
+                    patch("sandbox.application.context.durable_job_dependencies", return_value={
+                        "target_service": SimpleNamespace(resolve=lambda _request: target)}), \
+                    patch("sandbox.transports.remote_jobs.RemoteJobTransport.submit",
+                          side_effect=lambda value: submissions.append(value) or {
+                              "ok": True, "job_id": "job-1"}), \
+                    redirect_stdout(StringIO()):
+                debug.cmd_test({}, args)
+        self.assertEqual(submissions[0].config_file, "e2e/sandbox.config.json")
+
     def test_cmd_test_disallows_inferred_remote_when_remote_omitted(self):
         import sandbox.commands.debug as debug
 

@@ -429,7 +429,9 @@ by the compatible reader only while their tmpfs records remain present; v1 WP ac
 are explicitly unavailable because the stateless plugin cannot enforce eviction.
 Applying a new runtime resets gate tmpfs links, sessions, stack pages, and pools,
 including legacy records. Reissue v2 explicitly after an authorized apply; there is no
-silent migration or link survival promise. `sandbox.share-link.v2` is unchanged.
+silent migration or link survival promise. An apply that replaces the gate says so: a
+warning on stderr and `share_links_dropped` in its result give the ids of the links that
+stopped working and the number of open sessions. It never prints a link. `sandbox.share-link.v2` is unchanged.
 Review this compatibility limitation before release.
 
 Creation must cover every own/direct-used route and inbox before any effect. Mapping

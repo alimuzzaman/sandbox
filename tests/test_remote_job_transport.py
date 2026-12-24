@@ -893,6 +893,25 @@ class RemoteJobTransportTests(unittest.TestCase):
                       "--local --in-instance --project-dir ", controller)
         self.assertIn(" --label default --timeout 60 -- npm test", controller)
 
+    def test_remote_runtime_exec_uses_the_selected_config_file_on_both_steps(self):
+        calls = []
+        transport = RemoteJobTransport(
+            deploy=lambda remote, root: _deployment("/srv/project"),
+            ssh_run=lambda remote, command, timeout: calls.append(command) or SimpleNamespace(
+                returncode=0, stdout=_retained_ack_json('{"ok":true,"status":"accepted","job_id":"abc","execution_policy":{"profile":"exec","deadline_seconds":60,"deadline_source":"explicit","deadline_reminder":null,"stall_seconds":300,"cancel_grace_seconds":20,"cancel_on_stall":false,"cleanup_policy":"retain","provenance":{}}}\n')),
+            remote_lookup=lambda name: {"provisioned": True, "capabilities": ["job.exec", "job.execution-policy.v1", "job.acceptance-receipt.v1", "job.source-content.v1"]},
+            remote_sb_path=lambda remote: "/srv/sandbox/sb-src/sb",
+        )
+        transport.submit(JobSubmission("runtime-exec", "/p", "p", "remote", "workspace", ("npm", "test"), 60,
+            SourceIdentity("ignored"), remote_name="r", config_file="e2e/sandbox.config.json"))
+        ensure, execute = calls[-1].split(" && ")[-2:]
+        self.assertIn(" ensure --local --json --project-dir ", ensure)
+        self.assertIn(" --config-file e2e/sandbox.config.json", ensure)
+        # A variable, so a remote that does not know it still runs the command.
+        self.assertIn("-u SANDBOX_LABEL SANDBOX_EXEC_CONFIG_FILE=e2e/sandbox.config.json "
+                      "/srv/sandbox/sb-src/sb exec ", execute)
+        self.assertNotIn("--config-file", execute)
+
     def test_remote_job_commands_repair_workspace_ownership_and_keep_exit_status(self):
         for kind, argv in (("runtime-exec", ("npm", "test")),
                            ("test", ("sb", "test", "--local", "integration"))):

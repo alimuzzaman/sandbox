@@ -400,6 +400,11 @@ def cmd_test(cfg, args) -> None:
                 stall_seconds=None, cancel_grace_seconds=None, cancel_on_stall=None,
                 cleanup_policy=None,
             ))
+            selected_config_file = None
+            if config_file:
+                from sandbox.config.descriptors import explicit_primary_config
+                selected = explicit_primary_config(target.project_root, config_file)
+                selected_config_file = str(selected.relative_to(Path(target.project_root)))
             submission = JobSubmission("runtime-exec", target.project_root,
                 _resolved_project_identity(target), "remote", target.workspace_label,
                 tuple(argv), policy.deadline_seconds,
@@ -409,7 +414,8 @@ def cmd_test(cfg, args) -> None:
                 deadline_reminder=policy.deadline_reminder, stall_seconds=policy.stall_seconds,
                 cancel_grace_seconds=policy.cancel_grace_seconds,
                 cancel_on_stall=policy.cancel_on_stall, cleanup_policy=policy.cleanup_policy,
-                execution_policy_provenance=policy.provenance)
+                execution_policy_provenance=policy.provenance,
+                config_file=selected_config_file)
             from sandbox.core import _remote
             from sandbox.transports.remote_jobs import RemoteJobTransport
             from sandbox.readiness.gate import require_ready

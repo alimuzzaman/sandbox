@@ -484,7 +484,9 @@ Explicit selection never mixes with or falls back to root, `.config/sandbox`,
 or shared config layers. Paths declared inside the descriptor still resolve
 from the project root, not the descriptor directory. CLI and matching MCP
 ensure/apply/test operations use the same contract; remote execution forwards
-only the validated project-relative selector after deploying the checkout.
+only the validated project-relative selector after deploying the checkout. For a
+Compose project, `sb test MODE --remote R --config-file F` creates the instance on
+the server from that file, so its `resources` (such as `memoryMB`) apply there too.
 Durable `sb test matrix` orchestration does not yet accept this selector and
 fails explicitly instead of falling back to another descriptor family.
 

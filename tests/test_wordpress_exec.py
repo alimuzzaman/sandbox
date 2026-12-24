@@ -1363,6 +1363,21 @@ class ExecInstanceOwnershipTests(unittest.TestCase):
         # environment only, never from caller arguments.
         self.assertEqual(set(arguments), {"argv", "timeout"})
 
+    def test_in_instance_reads_the_config_file_of_its_job(self):
+        os.environ["SANDBOX_EXEC_CONFIG_FILE"] = "e2e/sandbox.config.json"
+        requests, loads = [], []
+        self.dependencies["target_service"] = SimpleNamespace(
+            resolve=lambda request: requests.append(request) or _target("/projects/a"))
+        core = _fake_core()
+        core.load_project_config = lambda root, **fields: loads.append(fields) or {"kind": "compose"}
+        with mock.patch.object(runtime, "_core", return_value=core):
+            runtime.cmd_exec({}, _args(in_instance=True, local=True, json=False, timeout=100,
+                                       resolved_instance="a-qa", label="qa"))
+        self.assertEqual(requests[0].config_file, "e2e/sandbox.config.json")
+        self.assertEqual(loads, [{"label": "qa", "config_file": "e2e/sandbox.config.json"}])
+        self.assertEqual(self.service.invoke.call_args.args[0].arguments["config_file"],
+                         "e2e/sandbox.config.json")
+
     def test_in_instance_without_time_for_cleanup_starts_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
             receipt = Path(directory) / "receipt.json"

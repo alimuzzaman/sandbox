@@ -23,6 +23,9 @@ from sandbox.workspaces.checkout import BUSY_CAUSES, TRANSIENT_BUSY_CAUSES
 from sandbox.jobs.acceptance import CONTRACT as ACCEPTANCE_CONTRACT, deployed_source, require_retained_acceptance
 from sandbox.services.source_fingerprint import source_has_changes
 
+# The project config a Compose exec job was submitted with, relative to the project root.
+EXEC_CONFIG_FILE_ENV = "SANDBOX_EXEC_CONFIG_FILE"
+
 
 _CREDENTIAL_ARGV_REFUSAL = (
     "remote job command contains credential-like material and was refused. Keep real "
@@ -1484,6 +1487,12 @@ class RemoteJobTransport:
             # SANDBOX_LABEL. The remote admission locks the same pair
             # (exec_reaper.row_lock_key: the job's project root, default label).
             unselected = ["env", "-u", "SANDBOX_INSTANCE", "-u", "SANDBOX_LABEL"]
+            config, selected = [], unselected
+            if submission.config_file is not None:
+                config = ["--config-file", submission.config_file]
+                # A variable, not a flag: an older remote ignores it, and its
+                # instance still has the limits of this config from `ensure`.
+                selected = [*unselected, f"{EXEC_CONFIG_FILE_ENV}={submission.config_file}"]
             controller = " && ".join((
                 f"cd {shlex.quote(workspace_path)}",
                 # The deployed project can itself be remote-first.  This
@@ -1492,12 +1501,12 @@ class RemoteJobTransport:
                 # recursively submit another remote job from inside the
                 # durable job supervisor.
                 shlex.join([*unselected, sb, "ensure", "--local", "--json",
-                            "--project-dir", workspace_path]),
+                            "--project-dir", workspace_path, *config]),
                 # This controller already runs on the selected VPS. Explicitly
                 # select that host's local runtime so a remote-first project
                 # policy cannot recursively submit to the same named remote.
                 with_ownership_repair(
-                    shlex.join([*unselected, sb, "exec", "--local", "--in-instance",
+                    shlex.join([*selected, sb, "exec", "--local", "--in-instance",
                                 "--project-dir", workspace_path, "--label", "default",
                                 "--timeout", str(submission.deadline_seconds), "--", *argv]),
                     sb, workspace_path),

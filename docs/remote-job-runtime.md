@@ -775,6 +775,10 @@ its `deploy-src` checkout. Single jobs on a remote with `job.staged-source.v1` d
 is refused with `remote_materialization_busy` and `retryable: true`, and the message says
 to start it again in about 15 seconds. Nothing was accepted.
 
+When the server's disk is full, the refusal is `remote_disk_full` and the message says so.
+Nothing was copied and no lock is left behind: free some space, then start again. A copy that
+fails halfway on a full disk also names the disk in its error.
+
 When the SSH session of a sync is lost (a timeout), its
 completion is unknown and the lock stays, so every later `job-start` for that project
 gets `remote source materialization lock is busy`. The controller records that

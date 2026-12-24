@@ -3130,6 +3130,24 @@ def reconcile_remote_materialization(remote, target_path: str, operation_id: str
     return result
 
 
+def _full_disk_note(remote, target_path: str) -> str:
+    """ "; the disk ... is full" when a failed source step left no free space, else "".
+
+    The step's own output is not kept, so ask the server once, after the failure.
+    """
+    parent = posixpath.dirname(target_path.rstrip("/"))
+    try:
+        probe = ssh_run(remote, f"df -Pk -- {shlex.quote(parent)}", timeout=10)
+        free_kib = int((probe.stdout or "").splitlines()[-1].split()[3])
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, IndexError,
+            AttributeError, TypeError):
+        return ""
+    if getattr(probe, "returncode", 1) != 0 or free_kib >= 10 * 1024:
+        return ""
+    return (f"; the disk of the remote server is full ({free_kib // 1024} MB free at {parent}): "
+            "free some space, then try again")
+
+
 def _reset_target_to_unlocked(remote: dict, target_path: str, sha: str, *, lease) -> None:
     """Reset the VPS working tree to the just-pushed commit BEFORE applying
     the uncommitted layer -- this is what makes each deploy REPLACE rather
@@ -3168,6 +3186,7 @@ def _reset_target_to_unlocked(remote: dict, target_path: str, sha: str, *, lease
         raise RuntimeError(
             f"could not reset the VPS working tree to {sha}: "
             f"{_safe_remote_diagnostic(res, remote, limit=500)}"
+            + _full_disk_note(remote, target_path)
         )
 
 
@@ -3507,6 +3526,7 @@ def _apply_uncommitted_unlocked(remote: dict, target_path: str, project_root,
             raise RuntimeError(
                 "could not transfer dirty files: "
                 f"{_safe_remote_diagnostic(copy_res, remote, limit=500)}"
+                + _full_disk_note(remote, target_path)
             )
         applied += int(snapshot.get("files") or 0)
     return applied

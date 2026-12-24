@@ -54,14 +54,29 @@ if action == "acquire":
         print(json.dumps({"schema_version": 1, "state": "busy", "holder_operation_id": holder},
                          sort_keys=True, separators=(",", ":")), flush=True)
         raise SystemExit(73)
+    except OSError as error:
+        raise SystemExit(74 if error.errno in (errno.ENOSPC, errno.EDQUOT) else 70)
     os.fsync(parent_fd)
 directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
 identity = os.fstat(directory)
 if identity.st_uid != os.geteuid() or stat.S_IMODE(identity.st_mode) != 0o700:
     raise SystemExit(70)
-anchor = os.open("control", os.O_RDWR | os.O_NOFOLLOW |
-                 (os.O_CREAT | os.O_EXCL if action == "acquire" else 0),
-                 0o600, dir_fd=directory)
+def disk_full(error):
+    # Only for an acquire: nothing ran yet, so drop our own new lock and say why.
+    if action != "acquire" or error.errno not in (errno.ENOSPC, errno.EDQUOT):
+        raise error
+    try:
+        os.unlink("control", dir_fd=directory)
+    except FileNotFoundError:
+        pass
+    os.rmdir(name, dir_fd=parent_fd)
+    raise SystemExit(74)
+try:
+    anchor = os.open("control", os.O_RDWR | os.O_NOFOLLOW |
+                     (os.O_CREAT | os.O_EXCL if action == "acquire" else 0),
+                     0o600, dir_fd=directory)
+except OSError as error:
+    disk_full(error)
 info = os.fstat(anchor)
 if info.st_uid != os.geteuid() or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
     raise SystemExit(70)
@@ -98,7 +113,10 @@ def read():
     return value
 if action == "acquire":
     value = {"schema_version": 1, "operation_id": token, "state": "idle", "step": 0}
-    write(value)
+    try:
+        write(value)
+    except OSError as error:
+        disk_full(error)
 else:
     value = read()
 if action in ("run", "measure"):
@@ -194,6 +212,16 @@ class RemoteMaterializationBusy(RuntimeError):
         self.operation_id = _valid_operation_id(operation_id)
 
 
+class RemoteMaterializationDiskFull(RuntimeError):
+    """The server has no space for the lock. No lock is left and nothing ran."""
+
+    def __init__(self, path: str):
+        super().__init__(
+            f"the disk of the remote server is full (no space left for {path}); nothing was "
+            "changed there. Free some space, then try again: `sb resources plan --remote NAME` "
+            "shows what can go")
+
+
 def _busy_holder(output):
     """The holder id from a busy acquire's stdout, or None; never raises."""
     try:
@@ -246,6 +274,8 @@ class RemoteMaterializationLease:
                 raise RemoteMaterializationBusy(
                     "remote source materialization lock is busy",
                     operation_id=_busy_holder(getattr(result, "stdout", None)))
+            if action == "acquire" and result.returncode == 74:
+                raise RemoteMaterializationDiskFull(self.parent)
             if result.returncode != 0:
                 raise ValueError("missing remote completion receipt")
             output = result.stdout
@@ -281,7 +311,8 @@ class RemoteMaterializationLease:
                 raise ValueError("wrong initial materialization step")
             self.step = value["step"]
             return value
-        except (RemoteMaterializationBusy, RemoteMaterializationMeasureFailed):
+        except (RemoteMaterializationBusy, RemoteMaterializationDiskFull,
+                RemoteMaterializationMeasureFailed):
             raise
         except BaseException as exc:
             self.unknown = True

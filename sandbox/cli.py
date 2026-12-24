@@ -228,7 +228,8 @@ def _transient_remote_error(exc: BaseException, args) -> RemoteJobTransportError
     """
     try:
         from sandbox.core._remote import RemoteHomeResolutionTimeout, SourceNotGitCheckout
-        from sandbox.core.remote_materialization import RemoteMaterializationBusy
+        from sandbox.core.remote_materialization import (
+            RemoteMaterializationBusy, RemoteMaterializationDiskFull)
         from sandbox.remote_runtime.execution_capabilities import ExecutionCapabilityUnavailable
     except ImportError:
         return None
@@ -247,6 +248,8 @@ def _transient_remote_error(exc: BaseException, args) -> RemoteJobTransportError
         operation_id = getattr(exc, "operation_id", None)
         if operation_id is not None:
             detail = {"operation_id": operation_id}
+    elif isinstance(exc, RemoteMaterializationDiskFull):
+        code, message, retryable = "remote_disk_full", str(exc), False
     elif isinstance(exc, ExecutionCapabilityUnavailable):
         # Only a transient pre-acceptance probe failure is retryable; a
         # changed identity, a refusal or a missing contract is not.

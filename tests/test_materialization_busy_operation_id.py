@@ -305,5 +305,52 @@ class CliBusyDetailTests(unittest.TestCase):
         self.assertNotIn("detail", payload)
 
 
+class CoordinatorDiskFullTests(unittest.TestCase):
+    """sb feedback 115c9340: a full server disk is named, not called a lock problem."""
+
+    def _full_disk(self, call):
+        """The real coordinator, with one system call failing as on a full disk."""
+        fail = ("import errno, os\n"
+                f"_real = os.{call}\n"
+                "def _full(*args, **kwargs):\n"
+                "    if CONDITION:\n"
+                "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
+                "    return _real(*args, **kwargs)\n"
+                f"os.{call} = _full\n")
+        fail = fail.replace("CONDITION", "args[0] == 'control'" if call == "open" else "True")
+
+        def transport(remote, command, *, timeout, input_data=None):
+            argv = shlex.split(command)
+            argv[0], argv[2] = sys.executable, fail + argv[2]
+            return subprocess.run(argv, input=input_data, capture_output=True, timeout=timeout)
+        return transport
+
+    def test_acquire_names_the_full_disk_and_leaves_no_lock(self):
+        from sandbox.core.remote_materialization import RemoteMaterializationDiskFull
+        for call in ("mkdir", "open", "write"):
+            with self.subTest(call=call), tempfile.TemporaryDirectory() as directory:
+                parent = Path(directory).resolve()
+                lease = RemoteMaterializationLease(
+                    {"name": "box"}, str(parent / "src"), self._full_disk(call))
+                with self.assertRaisesRegex(RemoteMaterializationDiskFull, "disk .* is full"):
+                    lease.acquire()
+                self.assertFalse(lease.unknown)
+                self.assertEqual(list(parent.iterdir()), [])
+
+    def test_the_command_line_reports_its_own_code(self):
+        from sandbox.cli import _transient_remote_error
+        from sandbox.core.remote_materialization import RemoteMaterializationDiskFull
+        error = _transient_remote_error(RemoteMaterializationDiskFull("/srv"),
+                                        SimpleNamespace(cmd="ensure", remote="box"))
+        self.assertEqual((error.code, error.retryable), ("remote_disk_full", False))
+
+    def test_a_failed_reset_mentions_the_full_disk_only_when_it_is_full(self):
+        for free, expected in ((0, True), (50_000_000, False)):
+            answer = subprocess.CompletedProcess(
+                [], 0, f"Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/a 9 9 {free} 100% /\n", "")
+            with self.subTest(free=free), patch.object(_remote, "ssh_run", return_value=answer):
+                self.assertEqual("is full" in _remote._full_disk_note({}, "/srv/src"), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

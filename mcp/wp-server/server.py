@@ -814,6 +814,23 @@ def _run_streamable_http(bind: str, port: int, token: str,
                                 status_code=400)
         return JSONResponse(result)
 
+    async def read_job(request):
+        body_bytes = await request.body()
+        try:
+            if len(body_bytes) > 64 * 1024:
+                raise job_read.ReadRefused(413, "job read request is too large")
+            result = await job_read.serve(
+                json.loads(body_bytes), home=Path(home),
+                marker=os.environ.get("SANDBOX_REMOTE_MCP_MARKER", ""),
+                target_identity=host_identity.machine_identity())
+        except job_read.ReadRefused as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=exc.status)
+        except (OSError, ValueError):
+            return JSONResponse({"ok": False, "error": "the job read is unavailable"}, status_code=400)
+        return JSONResponse(result)
+
+    from sandbox.remote_runtime import job_read
+    from sandbox.services import host_identity
     from tailnet_access import ControlGate, MemberAccess, browser_refusal, build_attribution
     home = os.environ.get("SANDBOX_HOME", Path.home() / "sandbox")
     attribution = build_attribution(bind, home)
@@ -858,6 +875,8 @@ def _run_streamable_http(bind: str, port: int, token: str,
     app.routes.append(Route("/resources", resources, methods=["POST"]))
     app.routes.append(Route("/inventory", inventory, methods=["GET"]))
     app.routes.append(Route("/wp-cli", wp_cli_control, methods=["POST"]))
+    if _job_dependencies:  # The same groups that offer the job tools on /mcp.
+        app.routes.append(Route(job_read.PATH, read_job, methods=["POST"]))
     app.add_middleware(_BearerAuthMiddleware)
     if _job_dependencies:
         _start_admission_tick()

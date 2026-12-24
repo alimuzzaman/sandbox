@@ -1944,6 +1944,17 @@ def _remote_sb_word(remote: dict) -> str | None:
 remote_sb_path.shell_word = _remote_sb_word
 
 
+def _control_job_read(remote: dict, argv: list[str], timeout: float):
+    """A job read answered by the control service, or None: ask over SSH."""
+    if type(remote) is not dict or remote.get("joined") is not True:
+        return None
+    from sandbox.remote_runtime import job_read
+    return job_read.read(remote, argv, timeout=timeout, request=_remote_control_request)
+
+
+remote_sb_path.control_read = _control_job_read
+
+
 def deploy_repo_init_command(target: str) -> str:
     """Shell that creates the deploy-target repo once, safe to run concurrently.
 

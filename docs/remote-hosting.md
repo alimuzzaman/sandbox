@@ -3088,7 +3088,7 @@ admits a request without the token only when it arrives on its tailnet address a
 recorded by Tailscale login in `runtime/logs/control-access.jsonl`. Public HTTPS
 remotes never admit tokenless requests.
 
-Every route (`/mcp`, `/diagnostics`, `/inventory`, `/resources`, `/wp-cli`) first
+Every route (`/mcp`, `/diagnostics`, `/inventory`, `/resources`, `/wp-cli`, `/job-read`) first
 checks what a web page could send, before the token or the tailnet address: the `Host`
 must be the service's bind address (or its `--public-url` host, or loopback), an
 `Origin`, when present, must be that same origin (an empty one is refused), and a POST

@@ -899,7 +899,14 @@ class RemoteJobTransport:
         connection is then handled by the ordinary way below, which looks the
         path up first with its retries and typed errors. That may send the
         command a second time, so only commands that change nothing use this.
+
+        The policy may also offer ``control_read``, which needs no SSH login.
         """
+        control_read = getattr(self.remote_sb_path, "control_read", None)
+        if callable(control_read):
+            result = control_read(remote, argv, timeout)
+            if isinstance(result, subprocess.CompletedProcess):
+                return result
         from sandbox.core._remote import _transient_ssh_failure
         offer = getattr(self.remote_sb_path, "shell_word", None)
         word = offer(remote) if callable(offer) else None

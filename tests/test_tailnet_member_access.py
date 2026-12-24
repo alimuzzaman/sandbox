@@ -210,12 +210,34 @@ class ServerWiringTest(Home):
                            or {"resource_schema": 1, "transport": "control", "result": {}}), \
                 mock.patch("server._remote_wp_contract",
                            side_effect=lambda payload: self.calls.append(payload) or {"ok": True}), \
+                mock.patch("sandbox.services.host_identity.machine_identity", return_value="c" * 24), \
+                mock.patch("sandbox.remote_runtime.job_read.serve",
+                           side_effect=self.job_read), \
                 mock.patch("server._hosted_inventory_snapshot",
                            return_value={"ok": True, "inventory_schema": 1, "transport": "control"}):
             client = TestClient(app, client=(peer, 50000))
             if method == "GET":
                 return client.get(path, headers=headers or {})
             return client.post(path, content=body, headers=headers or {})
+
+    async def job_read(self, payload, **identity):
+        self.calls.append(payload)
+        return {"ok": True, **{name: str(value) for name, value in identity.items()}}
+
+    def test_a_job_read_needs_the_same_admission_as_the_job_tools(self):
+        app = self.app()
+        headers = {"Host": "100.64.0.9:9174", "Content-Type": "application/json"}
+        read = self.request(app, "POST", "/job-read", headers=headers, body=b'{"argv":[]}')
+        self.assertEqual((read.status_code, self.calls), (200, [{"argv": []}]))
+        self.assertEqual(read.json()["target_identity"], "c" * 24)
+        self.assertEqual(read.json()["home"], str(self.home))
+        self.assertEqual(self.request(app, "POST", "/job-read", headers=headers,
+                                      body=b"{").status_code, 400)
+        self.assertEqual(self.request(app, "POST", "/job-read", headers=headers,
+                                      body=b" " * 70000).status_code, 413)
+        self.switch(False)
+        self.assertEqual(self.request(app, "POST", "/job-read", headers=headers).status_code, 401)
+        self.assertEqual(self.calls, [])
 
     def test_a_web_page_cannot_post_to_resources_without_a_token(self):
         app = self.app()
@@ -231,7 +253,7 @@ class ServerWiringTest(Home):
                                             ("Content-Type", "application/json"),
                                             ("Content-Type", "text/plain")]
         for label, headers in attacks.items():
-            for path in ("/resources", "/wp-cli"):
+            for path in ("/resources", "/wp-cli", "/job-read"):
                 with self.subTest(label, path=path):
                     response = self.request(app, "POST", path, headers=headers,
                                             body=b'{"action":"remove","kind":"worktree","locator":"/x"}')

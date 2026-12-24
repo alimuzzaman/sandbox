@@ -211,6 +211,12 @@ has been idle for 40 seconds) and takes no new command after two minutes. A logi
 from before a Tailnet switch is therefore never used by a later `sb` command. Long
 streams, and commands for which the connection cannot be prepared, connect on their
 own.
+
+Reading a job (`job-status`, `job-output`, `job-list`, `job-metrics` and the artifact reads)
+asks the control service first, which needs no SSH login. The answer counts only when it
+names the recorded account, service and machine. Otherwise, or when the server is older
+than this route, the same command runs over SSH.
+
 HTTP control admission and Tailscale SSH policy remain separate prerequisites.
 An actual SSH policy denial is reported separately; timeout or missing profile
 facts are unavailable evidence. Owner registrations with Tailnet HTTP control

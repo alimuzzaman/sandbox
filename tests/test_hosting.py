@@ -5315,6 +5315,48 @@ class TestHostingSecrets(unittest.TestCase):
         self.assertLess(command.index("flock -x"), command.index("/deploy-src/hosts/"))
 
 
+class TestApplyGeneratesSecrets(unittest.TestCase):
+    """`sb host apply --generate` creates the missing declared generated secrets."""
+
+    VALIDATED = {"project_root": "/tmp/proj", "manifest_root": "/tmp/proj", "project": "proj",
+                 "environment": "production",
+                 "secrets": {"required": {"LICENSE": "PROJ_LICENSE"},
+                             "generated": {"SALT": "PROJ_SALT", "KEY": "PROJ_KEY"}}}
+
+    def apply(self, *, eligible=True, submitted=False, **fields):
+        args = types.SimpleNamespace(remote="remote1", json=True, action="apply", project_dir="/tmp/proj",
+                                     environment="production", confirm=True, **fields)
+        eligibility = {"eligible": eligible, "code": "durable_context_required", "prepare_argv": ["sb"]}
+        with patch.object(hosting_cmd.hosting, "validate_manifest", return_value=dict(self.VALIDATED)), \
+             patch.object(hosting_cmd, "_submit_existing_owner_apply", return_value=submitted), \
+             patch.object(hosting_cmd, "_validate_apply_source", return_value="main"), \
+             patch.object(hosting_cmd, "_host_recovery_eligibility", return_value=eligibility), \
+             patch.object(hosting_cmd, "_secret_status", return_value=({}, ["PROJ_LICENSE", "PROJ_SALT"])), \
+             patch.object(hosting_cmd.personal_secrets, "write_secret") as write, \
+             patch.object(hosting_cmd, "host_target", return_value=None), \
+             redirect_stdout(io.StringIO()):
+            try:
+                hosting_cmd.cmd_host({}, args)
+            except SystemExit:
+                pass
+        return [call.args[0] for call in write.call_args_list]
+
+    def test_the_applying_run_creates_only_missing_generated_secrets(self):
+        self.assertEqual(self.apply(generate_secrets=True), ["PROJ_SALT"])
+
+    def test_nothing_is_created_without_the_flag_or_by_a_run_that_does_not_apply(self):
+        self.assertEqual(self.apply(), [])
+        self.assertEqual(self.apply(generate_secrets=True, eligible=False), [])
+        self.assertEqual(self.apply(generate_secrets=True, submitted=True), [])
+
+    def test_the_submitted_apply_carries_the_flag(self):
+        with_flag = hosting_cmd._host_apply_argv(
+            self.VALIDATED, "remote1", types.SimpleNamespace(generate_secrets=True))
+        self.assertEqual(with_flag.count("--generate"), 1)
+        self.assertNotIn("--generate", hosting_cmd._host_apply_argv(
+            self.VALIDATED, "remote1", types.SimpleNamespace()))
+
+
 class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
     """A refusal must name the input that caused it, not just the verdict."""
 

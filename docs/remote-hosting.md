@@ -821,7 +821,9 @@ exit with `remote_registration_busy`; retry once that work finishes.
 Permanent projects may declare public values plus required/generated secret mappings in
 `sandbox.hosting.yml`. `./sb host secrets --project-dir /path --environment production`
 reports names only; `--generate` creates declared generated values and `--set KEY`
-stores a required value through a hidden prompt.
+stores a required value through a hidden prompt. `./sb host apply --generate` creates the
+missing generated values too, also when the apply runs as a job on the server. A missing
+required value still stops the apply.
 
 A clean-tree deployment may derive non-secret runtime values from the exact source
 selected by `host apply`:

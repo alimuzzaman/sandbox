@@ -281,8 +281,17 @@ triggers the same repair once and one retry, so a workspace polluted earlier
 (or by a run killed before its repair) heals on its next run. If the retry
 still fails, the error says a repair was attempted. The repair needs the
 workspace's instance to be provisioned (its compose config resolvable) and an
-image with `find` and `chown`; otherwise the refusal stands and the entry must
-be removed or chowned as root on that host.
+image with `find` and `chown`.
+
+A workspace without a provisioned instance, for example one where a job script ran
+`docker run -v "$PWD":/app` itself, is repaired by the refresh. When it is refused
+because of another user's files, it starts one container that sees only that
+workspace folder, has no network and may only read folders and change owners
+(`chown -h`, so a symlink is changed and never followed). Then it tries once more.
+It is stopped after 60 s and uses an image the host already has: `alpine:latest`,
+`nginx:1.27-alpine`, `redis:7.4-alpine`, `caddy:2-alpine` or `php:8.3-cli`. It pulls
+nothing. Without one of them the refusal stands, and the entry must be removed or
+chowned as root on that host.
 
 `workspace status|reset|destroy --remote` select the one record with the label
 that belongs to the project. Live records are searched first (up to 500), and

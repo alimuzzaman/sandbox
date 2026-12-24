@@ -6172,7 +6172,9 @@ def _verify_edge(
         def redirect_request(self, request, fp, code, msg, headers, newurl):
             return None
 
-    opener = urllib.request.build_opener(_NoRedirect, *handlers)
+    from sandbox.hosting.edge_dns import OutsideDnsOpener
+    opener = OutsideDnsOpener(
+        urllib.request.build_opener(_NoRedirect, *handlers), _NoRedirect)
     if any(route["hostname"] in fresh_hostnames for route in routes):
         # ``fresh_since`` is when the apply wrote the records (time.monotonic());
         # the certificate and route work since then already counts as waiting.

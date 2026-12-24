@@ -1655,6 +1655,11 @@ service with named entries. See [login-service.md](login-service.md).
 The default policy is Cloudflare-proxied DNS with Origin CA certificates and Full
 (strict) TLS. Origin keys are generated on the VPS and never returned by Sandbox.
 
+The edge check of an apply asks this computer for the address of each hostname. When the
+answer is "no such name", which a resolver can remember for 30 minutes or more, the check
+asks 1.1.1.1 and then 8.8.8.8 over HTTPS and connects to the address they give. TLS is
+still verified for the hostname. Behind an HTTPS proxy (`https_proxy`) it does not do this.
+
 Cloudflare can keep the DNS record of a hostname itself, for example for the custom domain
 of a Worker. Such a record is read-only. `host plan` lists these names in
 `cloudflare.provider_managed`, and `host apply` refuses with `dns_record_provider_managed`

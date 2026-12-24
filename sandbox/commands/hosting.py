@@ -7027,6 +7027,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                     safe = safe.replace(secret, "[REDACTED]")
             progress(safe)
     changes: list[dict] = []
+    share_links_dropped: dict = {}
     ssl_previous: dict[str, str | None] = {}
     ssl_zone_names: dict[str, str | None] = {}
     edge_cache_receipt = None
@@ -7170,14 +7171,23 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             # Compose writes its own phase markers to apply.log.
             clock.finish()
             attempt.checkpoint('initializer', 'runtime_apply')
-            _run_compose(
-                entry, validated, target, runtime_dir, runtime,
-                stream_progress, apply_log,
-                force_recreate=True,
-                local_images_verified=local_image_evidence is not None,
-                local_images_delivered=local_images_delivered,
-                side_load=side_load,
-            )
+            from sandbox.commands import host_share
+            shares = host_share.before_apply(remote_name, validated, entry)
+            try:
+                _run_compose(
+                    entry, validated, target, runtime_dir, runtime,
+                    stream_progress, apply_log,
+                    force_recreate=True,
+                    local_images_verified=local_image_evidence is not None,
+                    local_images_delivered=local_images_delivered,
+                    side_load=side_load,
+                )
+            finally:
+                # Also after a failed Compose run: it may have replaced the gate first.
+                dropped = host_share.after_apply(shares, remote_name, validated, entry)
+                if dropped is not None:
+                    share_links_dropped.update(dropped)
+                    print("warning: " + dropped["message"], file=sys.stderr)
             if active_image_lease is not None:
                 active_image_lease.require()
             _mark_hosting_init_complete(
@@ -7467,6 +7477,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         "edge_cache_purge": state["hosts"][key].get("edge_cache_purge"),
         "derived_environment": runtime.get("derived_environment", []),
     }
+    if share_links_dropped:
+        result["share_links_dropped"] = share_links_dropped
     if progress is not None:
         result["apply_log"] = apply_log
     if summary_recorder is not None:

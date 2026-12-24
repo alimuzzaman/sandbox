@@ -5315,6 +5315,41 @@ class TestHostingSecrets(unittest.TestCase):
         self.assertLess(command.index("flock -x"), command.index("/deploy-src/hosts/"))
 
 
+class TestApplyShareNotice(unittest.TestCase):
+    """The apply reports a replaced share gate in its result and on stderr."""
+
+    DROPPED = {"links": ["l-aaaaaaaaaaaa"], "sessions": 0, "listed": True, "gate_replaced": True,
+               "message": "this apply replaced the share gate: gone"}
+
+    def apply(self, dropped, compose_error=None):
+        from sandbox.commands import host_share
+        fixture = _HostingOwnerFixture(self)
+        fixture.compose.side_effect = compose_error
+        stderr = io.StringIO()
+        with patch.object(host_share, "before_apply", return_value={"gate": "old"}), \
+             patch.object(host_share, "after_apply", return_value=dropped), \
+             contextlib.redirect_stderr(stderr):
+            try:
+                return fixture.apply(), stderr.getvalue()
+            except RuntimeError as exc:
+                return exc, stderr.getvalue()
+
+    def test_a_dropped_link_is_in_the_result_and_on_stderr(self):
+        result, stderr = self.apply(self.DROPPED)
+        self.assertEqual(result["share_links_dropped"], self.DROPPED)
+        self.assertIn("warning: " + self.DROPPED["message"], stderr)
+
+    def test_an_apply_that_drops_nothing_says_nothing(self):
+        result, stderr = self.apply(None)
+        self.assertNotIn("share_links_dropped", result)
+        self.assertNotIn("share gate", stderr)
+
+    def test_a_failed_compose_run_still_says_it_and_keeps_its_own_error(self):
+        result, stderr = self.apply(self.DROPPED, RuntimeError("compose broke"))
+        self.assertIn("compose broke", str(result))
+        self.assertIn(self.DROPPED["message"], stderr)
+
+
 class TestApplyGeneratesSecrets(unittest.TestCase):
     """`sb host apply --generate` creates the missing declared generated secrets."""
 

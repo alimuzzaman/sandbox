@@ -3585,6 +3585,25 @@ def _guarded_host_apply_plan(validated: dict, entry: dict, remote_name: str,
     return plan
 
 
+def _control_dns_failure(exc: BaseException) -> str:
+    """What the control connection said about its missing DNS record, else empty."""
+    seen: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and len(seen) < 8 and not any(current is item for item in seen):
+        detail = remote._dns_detail(current)
+        if detail:
+            return detail.removeprefix(": ")
+        seen.append(current)
+        current = current.__cause__ or current.__context__
+    return ""
+
+
+def _target_identity_unavailable(exc: BaseException) -> RecoveryAuthorityError:
+    detail = _control_dns_failure(exc)
+    return RecoveryAuthorityError(
+        "recovery_target_identity_unavailable" + (f": {detail}" if detail else ""))
+
+
 def _authenticated_machine_identity(remote_name: str, *, allow_partial: bool = False) -> str:
     """Use the authenticated identity port; optional telemetry is independent."""
     from sandbox.hosting.server_cli_target import selected_owner_target
@@ -3597,9 +3616,9 @@ def _authenticated_machine_identity(remote_name: str, *, allow_partial: bool = F
     except RemoteProtocolError as exc:
         if exc.code == "remote_runtime_revision_mismatch":
             raise
-        raise RecoveryAuthorityError("recovery_target_identity_unavailable") from exc
+        raise _target_identity_unavailable(exc) from exc
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise RecoveryAuthorityError("recovery_target_identity_unavailable") from exc
+        raise _target_identity_unavailable(exc) from exc
 
 
 @contextmanager
@@ -3790,6 +3809,7 @@ def _host_recovery_eligibility(validated: dict, remote_name: str, *, apply_args=
     from sandbox.resources.context import authenticated_target_identity
     failures, missing = [], []
     identity = None
+    identity_error = ""
     context = None
     try:
         from sandbox.delivery.context import require_delivery_capabilities
@@ -3818,8 +3838,12 @@ def _host_recovery_eligibility(validated: dict, remote_name: str, *, apply_args=
         if exc.code == "remote_runtime_revision_mismatch":
             failures.append("remote_runtime_revision_mismatch")
         else:
+            identity_error = _control_dns_failure(exc)
+            failures += (["control_dns_record_missing"] if identity_error else [])
             failures.append("recovery_target_identity_unavailable")
-    except (OSError, RuntimeError, ValueError, TypeError):
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        identity_error = _control_dns_failure(exc)
+        failures += (["control_dns_record_missing"] if identity_error else [])
         failures.append('recovery_target_identity_unavailable')
     try:
         _validate_apply_source(validated)
@@ -3845,6 +3869,7 @@ def _host_recovery_eligibility(validated: dict, remote_name: str, *, apply_args=
             'code': failures[0] if failures else 'recovery_context_required' if missing else 'recovery_eligible',
             'checked_at': now(), 'authenticated_target_identity': identity,
             'prerequisite_failures': sorted(set(failures)), 'missing_bindings': missing,
+            **({'target_identity_error': identity_error} if identity_error else {}),
             'job_id': (context or {}).get('job_id'), 'request_id': (context or {}).get('request_id'),
             'admission_state': 'not_admitted', 'effects_started': False,
             'submission_requirements': {'controller': 'local', 'source': 'clean_application_head',

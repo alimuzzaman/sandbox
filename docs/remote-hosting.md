@@ -1199,7 +1199,9 @@ lists nginx routes.
 The remote MCP check connects directly, without an ambient proxy. If its HTTPS
 control hostname no longer resolves and a valid origin IPv4 is recorded, it
 uses that address while verifying TLS for the original hostname. Restore the
-DNS record; the fallback does not follow redirects.
+DNS record; the fallback does not follow redirects. With no recorded origin,
+`host apply` and `host plan` name the control host that does not resolve, and the plan's
+recovery check has the code `control_dns_record_missing`.
 
 Moving every site from one remote to another: [server-migration.md](server-migration.md).
 

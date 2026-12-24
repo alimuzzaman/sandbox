@@ -7,6 +7,7 @@ import io
 import os
 import subprocess
 import shlex
+import socket
 import sys
 import tarfile
 import tempfile
@@ -5636,6 +5637,42 @@ class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
             self.assertFalse(eligibility["eligible"])
             self.assertEqual(eligibility["code"], "remote_runtime_revision_mismatch")
             self.assertIn("remote_runtime_revision_mismatch", eligibility["prerequisite_failures"])
+
+    def _without_control_dns(self, call):
+        """Run ``call`` with the control hostname gone from DNS and no recorded origin."""
+        from sandbox.resources import context
+        entry = {"name": "myvps", "provisioned": True, "control_transport": "https",
+                 "control_url": "https://sb-myvps.example.test", "bearer_token": "t",
+                 "mcp_service": {"ownership_marker": "a" * 24,
+                                 "runtime_revision": "b" * 24}}
+        with patch.object(remote, "get_remote", return_value=entry), \
+             patch.object(context, "_require_compatible_runtime"), \
+             patch.object(remote, "_control_primary_open", side_effect=urllib.error.URLError(
+                 socket.gaierror(socket.EAI_NONAME, "no such name"))), \
+             patch("sandbox.hosting.server_cli_target.selected_owner_target", return_value=None):
+            return call()
+
+    def test_a_missing_control_dns_record_is_named_in_the_identity_refusal(self):
+        # Feedback 5a74ded2: a removed record was reported as an unknown machine.
+        from sandbox.hosting.recovery.service import RecoveryAuthorityError
+        with self.assertRaises(RecoveryAuthorityError) as caught:
+            self._without_control_dns(
+                lambda: hosting_cmd._authenticated_machine_identity("myvps"))
+        self.assertEqual(
+            str(caught.exception),
+            "recovery_target_identity_unavailable: control host sb-myvps.example.test does not "
+            "resolve in DNS; restore its DNS-only A record to the origin")
+
+    def test_host_recovery_eligibility_names_a_missing_control_dns_record(self):
+        with patch("sandbox.commands.hosting._durable_host_context",
+                   return_value={"job_id": "j" * 32, "request_id": "r" * 32}), \
+             patch("sandbox.delivery.context.require_delivery_capabilities"):
+            eligibility = self._without_control_dns(lambda: hosting_cmd._host_recovery_eligibility(
+                {"project_root": "/path/to/project", "project": "proj", "environment": "env"},
+                "myvps"))
+        self.assertEqual(eligibility["code"], "control_dns_record_missing")
+        self.assertIn("recovery_target_identity_unavailable", eligibility["prerequisite_failures"])
+        self.assertIn("sb-myvps.example.test does not resolve", eligibility["target_identity_error"])
 
     def test_cmd_host_required_evidence_missing_advice_formats_previous_request_id(self):
         die_msg = self._required_evidence_advice(

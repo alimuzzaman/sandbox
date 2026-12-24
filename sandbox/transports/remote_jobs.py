@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import base64
+import hashlib
 import os
 import random
 import time
@@ -1125,8 +1126,13 @@ class RemoteJobTransport:
         # commit with a clean tree before any workspace or job write.
         return self._submit_deployed(remote, deployed, submission, pinned_commit=pinned_commit)
 
-    def submit_server_cli(self, submission, remote: dict, capability: dict) -> dict:
-        """Use the installed fixed CLI contract, without project instance ensure."""
+    def submit_server_cli(self, submission, remote: dict, capability: dict, *,
+                          without_source: bool = False) -> dict:
+        """Use the installed fixed CLI contract, without project instance ensure.
+
+        ``without_source``: the command reads no checkout, so nothing is uploaded
+        or copied. The job runs in the server's own ``--here`` folder.
+        """
         from dataclasses import replace
         from sandbox.application.server_cli import KIND, CONTRACT, validate_target_metadata
         capabilities = capability.get('capabilities')
@@ -1152,6 +1158,8 @@ class RemoteJobTransport:
                if key in observed}})
         provenance['server_cli.target_metadata'] = json.dumps(routing, sort_keys=True, separators=(',', ':'))
         submission = replace(submission, execution_policy_provenance=provenance)
+        if without_source:
+            return self._submit_deployed(remote, None, submission)
         self._lap('source_upload')
         try:
             deployed = self._deploy(remote, submission.project_root,
@@ -1420,32 +1428,48 @@ class RemoteJobTransport:
                 or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', deployed['commit']) is None):
             raise RemoteJobTransportError('remote deployment lacks an exact source commit', retryable=False)
 
-    def _submit_deployed(self, remote: dict, deployed: dict, submission, *,
+    def _submit_deployed(self, remote: dict, deployed: dict | None, submission, *,
                          pinned_commit: str | None = None) -> dict:
         # Stable request ID lets the remote durable repository replay an uncertain
         # SSH submission safely after a control-plane timeout.
-        expected_source = deployed_source(deployed)
-        if pinned_commit is not None and (expected_source['commit'] != pinned_commit
-                                          or source_has_changes(expected_source['dirty_digest'])):
-            # The tree was checked before staging; HEAD may have moved or the
-            # tree gone dirty since. Refuse before any workspace or job write.
-            staged = expected_source['commit']
-            raise source_commit_changed_during_staging(
-                pinned_commit, staged if staged != pinned_commit else None)
-        self._lap('workspace')
-        workspace_path = self._prepare_workspace_waiting(remote, deployed["target_path"], submission.workspace_label,
-            source_proof=deployed, request_id=submission.request_id, project_identity=submission.project_identity)
-        self._validate_deployment(deployed)
-        expected_source = deployed_source(deployed)
+        if deployed is None:
+            # The folder `sb host ... --here` jobs run in. Nothing is written to
+            # it, so any number of jobs may share it.
+            from sandbox.application.server_cli import NO_SOURCE_DIR, NO_SOURCE_DIR_EXIT, NO_SOURCE_JOB_ARGS
+            workspace_path = str(PurePosixPath(self.remote_sb_path(remote)).parent.parent / NO_SOURCE_DIR)
+            expected_source = deployed_source(dict(
+                identity="sha256:" + hashlib.sha256(workspace_path.encode()).hexdigest()))
+            source_args = list(NO_SOURCE_JOB_ARGS)
+        else:
+            expected_source = deployed_source(deployed)
+            if pinned_commit is not None and (expected_source['commit'] != pinned_commit
+                                              or source_has_changes(expected_source['dirty_digest'])):
+                # The tree was checked before staging; HEAD may have moved or the
+                # tree gone dirty since. Refuse before any workspace or job write.
+                staged = expected_source['commit']
+                raise source_commit_changed_during_staging(
+                    pinned_commit, staged if staged != pinned_commit else None)
+            self._lap('workspace')
+            try:
+                workspace_path = self._prepare_workspace_waiting(
+                    remote, deployed["target_path"], submission.workspace_label, source_proof=deployed,
+                    request_id=submission.request_id, project_identity=submission.project_identity)
+                self._validate_deployment(deployed)
+            except Exception as exc:
+                # The job is submitted only after this: this attempt ran nothing.
+                exc.server_cli_not_submitted = True
+                raise
+            expected_source = deployed_source(deployed)
+            source_args = ["--materialization-source-root", deployed["target_path"],
+                           "--project-identity", submission.project_identity]
         args = ["job-start", "--local", "--project-dir", workspace_path,
-                "--kind", submission.kind,
-                "--materialization-source-root", deployed["target_path"],
-                "--project-identity", submission.project_identity,
+                "--kind", submission.kind, *source_args,
                 "--workspace", submission.workspace_label, "--timeout", str(submission.deadline_seconds),
                 "--cwd-relative", submission.cwd_relative,
                 "--output-profile", submission.output_profile, "--profile", submission.execution_profile,
                 "--source-identity", expected_source["identity"]]
-        args += ['--source-content-digest', deployed['content_digest']]
+        if deployed is not None:
+            args += ['--source-content-digest', deployed['content_digest']]
         policy = {
             "execution_profile": submission.execution_profile,
             "deadline_seconds": submission.deadline_seconds,
@@ -1539,12 +1563,19 @@ class RemoteJobTransport:
         args += ["--json", "--", *argv]
         unknown = {'acceptance': 'unknown', 'request_id': submission.request_id}
         self._lap('job_submit')
+        make_folder = (f"mkdir -p -m 700 {shlex.quote(workspace_path)} || exit {NO_SOURCE_DIR_EXIT}; "
+                       if deployed is None else "")
         try:
-            result = self._run(remote, self._remote_command(remote, args), timeout=30)
+            result = self._run(remote, make_folder + self._remote_command(remote, args), timeout=30)
         except RemoteJobTransportError:
             raise RemoteJobTransportError('remote job acceptance response is unavailable',
                 retryable=False, detail=unknown) from None
         payload = _last_json(getattr(result, "stdout", ""))
+        if deployed is None and not payload and getattr(result, "returncode", 1) == NO_SOURCE_DIR_EXIT:
+            refused = RemoteJobTransportError(
+                "the server could not create its folder for commands without a source")
+            refused.server_cli_not_submitted = True
+            raise refused
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
             raise RemoteJobTransportError(
                 f"remote job acceptance failed: {_error_detail(payload, result)}",

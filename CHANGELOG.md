@@ -8,7 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
-- `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input.
+- `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input. `--stdin-wait SECONDS` (at most 30) waits longer for the first byte of a slow producer. `sb wp --remote R --stack S` takes both.
 - `sb host follow kick --remote R --name STACK --wait` looks for new commits of a followed stack now, builds them and waits for the result: `applied`, `unchanged`, `failed` with the last log lines, or exit 75 while the build goes on. It joins a build that already runs. `--here` works on the server. Migrate a remote to use it. See [docs/remote-hosting.md](docs/remote-hosting.md#kick).
 - `sb host follow add --ttl 30d` sets the time limit of the followed stack: every apply gives it that long again, and the next commit renews one that has expired.
 - A repository can commit a `.sandbox-follow-paths` that names the paths its followers use. A commit that changes none of them no longer rebuilds their stacks. An expired stack is refused before it is built, not after.
@@ -39,7 +39,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 - On a joined remote, `sb host exec` refuses after 5 seconds, not 30, when stdin is open but sends nothing, and names `-n`. Input that has started still has 30 seconds.
-- `sb host tailnet-name list --server-held` waits for its server job and prints the names instead of a job receipt.
+- `sb host tailnet-name list --server-held` waits for its server job and prints the names instead of a job receipt, inside a checkout too.
+- `sb host status --remote R` with no target, in a folder with no `sandbox.hosting.yml`, lists everything recorded on the remote, like `--all`. This includes a checkout without a manifest, where it failed before.
 - `sb job-status`, `job-output`, `job-list` and the other job reads on a joined remote take about half the time (1.5 s, was 3.3 s, at a 200 ms ping). They ask the remote's control service instead of logging in over SSH, and use SSH when it is older or does not answer. Run `sb remote service migrate` to get this.
 - `sb host exec` on a joined remote is about twice as fast: `true` in a stack takes about 12 seconds instead of 25 at a 200 ms ping. The job reads its containers over Docker's socket instead of starting the Docker CLI 24 times, and the controller sends fewer commands and runs independent reads side by side. Migrate the remote to get the job's part. Older clients and remotes keep working.
 - Two starts of one project on a joined remote can run at the same moment. `job-start`, `exec` and `test` build each workspace from a commit pushed for that start and the uncommitted files read with it, and no longer use the shared checkout or its lock. At a 200 ms ping a start sends 8 commands instead of 12 and takes about 12 seconds. Ignored files copied to the shared checkout with `sb deploy --include` do not reach these workspaces any more. Migrate the remote to get this; until then starts work as before. Control protocol 38; older clients and remotes keep working.
@@ -58,7 +59,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
-- `sb host` commands that need no project files work outside a Git checkout on a joined remote: `status` (alone or with `--name`), `plan --name`, `tailnet-name --server-held`, `destroy`, `stack down`, `stack sweep --owner NAME` and `stack reap`. They refused with `source_not_git_checkout`.
+- `sb host` commands that need no project files work outside a Git checkout on a joined remote: `status` (alone or with `--name`), `plan --name`, `tailnet-name --server-held`, `destroy`, `stack down`, `stack sweep --owner NAME` and `stack reap`. They refused with `source_not_git_checkout`. Nothing is uploaded there, and they run at the same time.
+- On a joined remote, a second `sb host` command from one checkout, while a job still uses the server's copy of it, says "Not submitted" with the id of that job. It reported `server_cli_acceptance_unknown` and "not safe to replay" although nothing had run.
 - `sb host tailnet-name remove` keeps a DNS record that was there before the name was added. It deleted it.
 - The first start of a Compose project has 15 minutes to download and build its images. It failed after 2 minutes. When the time runs out, the message says to run it again.
 - A deployed Compose project downloads its images before it takes the port lock. Other projects on the server no longer wait for that download.

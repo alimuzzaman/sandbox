@@ -258,9 +258,9 @@ class LargeInputBounds(SyntheticServer):
         self.addCleanup(os.close, write_fd)
         return read_fd, write_fd
 
-    def submit_from(self, read_fd):
+    def submit_from(self, read_fd, **options):
         return execute.submit_server_cli_exec('box', snapshot=snapshot(), service='wordpress', argv=['cat'],
-            stdin_fd=read_fd, request_id='original-exec', timeout_seconds=60)
+            stdin_fd=read_fd, request_id='original-exec', timeout_seconds=60, **options)
 
     def test_a_silent_open_stdin_is_refused_early_and_never_sent_as_empty(self):
         read_fd, _ = self.silent_pipe()
@@ -271,6 +271,20 @@ class LargeInputBounds(SyntheticServer):
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(execute.refusal_code(refused.exception), 'host_exec_stdin_timeout')
         self.assertEqual(self.sent, [])
+
+    def test_a_slow_producer_can_ask_for_a_longer_wait(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+
+        def produce():
+            os.write(write_fd, b'at last')
+            os.close(write_fd)
+        late = threading.Timer(0.6, produce)
+        late.start()
+        self.addCleanup(late.join)
+        with mock.patch.object(host_exec, 'STDIN_FIRST_BYTE_SECONDS', 0.2):
+            self.submit_from(read_fd, stdin_wait_seconds=10)
+        self.assertEqual(self.sent[0]['stdin'], b'at last')
 
     def test_input_that_started_keeps_the_whole_intake_time(self):
         read_fd, write_fd = os.pipe()
@@ -352,7 +366,11 @@ class CallerSeesTheNamedCause(unittest.TestCase):
         payload = self.run_cli()[0]
         self.assertEqual(payload['code'], 'host_exec_stdin_timeout')
         self.assertIn('sent nothing within 5 seconds', payload['error'])
-        self.assertIn('add -n before --', payload['hint'])
+        self.assertIn('add -n before the command', payload['hint'])
+        self.assertIn('--stdin-wait SECONDS (at most 30)', payload['hint'])
+        self.args.exec_stdin_wait = 12
+        self.assertIn('sent nothing within 12 seconds', self.run_cli()[0]['error'])
+        self.assertEqual(self.submit.call_args.kwargs['stdin_wait_seconds'], 12)
 
     def test_no_stdin_submits_empty_input_and_leaves_stdin_alone(self):
         read_fd, write_fd = os.pipe()
@@ -396,6 +414,16 @@ class NoStdinFlag(unittest.TestCase):
         refused = self.sb('host', 'status', '-n', '--remote', 'box')
         self.assertEqual(refused.returncode, 2)
         self.assertIn('only available with `host exec`', refused.stderr)
+
+    def test_the_wait_is_for_exec_only_and_never_longer_than_the_intake(self):
+        for argv, error in (
+                (('host', 'exec', '--stdin-wait', '30', '--service', 'web', '--', 'cat'), '--remote'),
+                (('host', 'exec', '--stdin-wait', '31', '--service', 'web', '--', 'cat'), 'must be 1 to 30 seconds'),
+                (('host', 'status', '--stdin-wait', '9', '--remote', 'box'), 'only available with `host exec`'),
+                (('wp', '--stdin-wait', '0', '--remote', 'box', '--stack', 'dev', 'option', 'get', 'x'),
+                 'must be 1 to 30 seconds')):
+            with self.subTest(argv=argv):
+                self.assertIn(error, self.sb(*argv).stderr)
 
     def test_help_and_guide_name_the_flag(self):
         self.assertIn('--no-stdin', self.sb('host', 'exec', '--help').stdout)

@@ -198,7 +198,8 @@ def _needs_source(args) -> bool:
 def _no_source_root(owner) -> Path:
     # No source is read: run in a fixed owner-private folder, never the
     # caller's working directory (a sudo caller's may not even be readable).
-    root = Path(owner.sandbox_home) / "runtime" / "hosting" / "here"
+    from sandbox.application.server_cli import NO_SOURCE_DIR
+    root = Path(owner.sandbox_home) / NO_SOURCE_DIR
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     return root.resolve(strict=True)
 

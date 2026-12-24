@@ -6,6 +6,7 @@ adapter owns admission, source staging, deadlines and the original receipt.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -216,6 +217,11 @@ def dispatch_host_if_selected(args) -> bool:
             # The source lock refused before this request's job submission,
             # and no earlier attempt can have used this fresh request id.
             _failure(args, "server_cli_source_busy", unknown=False, busy=busy)
+        from sandbox.transports.remote_jobs import RemoteJobWorkspaceBusy
+        if isinstance(error, RemoteJobWorkspaceBusy) and generated_request_id:
+            # Refused while the source was copied, before the job submission.
+            _failure(args, error.code, unknown=False, holder=error.holder_job_id,
+                     error=_workspace_busy_message(args, error))
         if getattr(error, "server_cli_not_submitted", False) and generated_request_id:
             # Source deployment failed before the job submission, and no
             # earlier attempt can have used this fresh request id.
@@ -261,6 +267,15 @@ def _tailnet_ssh_failure(args, error, *, fresh):
         _failure(args, TailnetSshCheckRequired.code, unknown=True, error=str(error))
 
 
+def _workspace_busy_message(args, error):
+    if error.holder_job_id is None:
+        return ("Not submitted: another command is using the server's copy of this source."
+                " Nothing ran; retry.")
+    return (f"Not submitted: job {error.holder_job_id} is using the server's copy of this source."
+            " Nothing ran; retry when that job has finished"
+            f" (sb job-status {error.holder_job_id} --remote {args.remote}).")
+
+
 def _source_busy(error):
     """The remote source lock's refusal text when it caused ``error``, else None."""
     from sandbox.core.remote_materialization import RemoteMaterializationBusy
@@ -304,6 +319,12 @@ _SOURCE_HINTS = (
      " The git push to the remote failed: check `sb remote readiness <remote>`, then retry."),
     ("remote source deployment timed out",
      " The source upload timed out before the job was submitted: retry the same command."),
+    ("remote workspace preparation failed",
+     " The server could not copy the source into the job's folder: check"
+     " `sb remote service status <remote>`, then retry."),
+    ("the server could not create its folder for commands without a source",
+     " The server could not create `runtime/hosting/here` in its Sandbox home: check its free"
+     " space and owner, then retry."),
     ("remote deployment ",
      " The remote did not return complete source metadata: check"
      " `sb remote service status <remote>`, then retry."),
@@ -350,7 +371,7 @@ def _source_failure_hint(args, error, detail):
     return _SOURCE_HINT_GENERIC
 
 
-def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail=None):
+def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail=None, holder=None):
     request_id = getattr(args, "_server_cli_request_id", None) or getattr(args, "request_id", None)
     if not isinstance(request_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_id) is None:
         request_id = None
@@ -369,6 +390,9 @@ def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail
         payload["source_busy"] = True
         payload["error"] = (("Not submitted: " if not unknown else "") + busy[:400] +
                             ("" if not unknown else "; the original request may still be accepted"))
+    if holder is not None:
+        # Another request's job, so never under this request's ``job_id``.
+        payload["holder_job_id"] = holder
     job_id = receipt.get("job_id") if isinstance(receipt, dict) else None
     if isinstance(job_id, str) and re.fullmatch(r"(?:[0-9a-f]{16}|[0-9a-f]{32})", job_id):
         payload["job_id"] = job_id
@@ -438,7 +462,14 @@ def _manifest_here() -> bool:
 
 def status_lists_everything(args) -> bool:
     """``host status --remote R`` that names no target, in a folder with no
-    ``sandbox.hosting.yml``: it can only ask about the server, so it is ``--all``."""
+    ``sandbox.hosting.yml``: it can only ask about the server, so it is ``--all``.
+
+    Decided once, where the user runs it. In the server's job the folder is a
+    copy without ignored files: a missing manifest there is an error to report.
+    """
+    from sandbox.application.server_cli import KIND
+    if os.environ.get("SANDBOX_DURABLE_EXECUTION_KIND") == KIND:
+        return False
     return (getattr(args, "action", None) == "status" and bool(getattr(args, "remote", None))
             and not any(getattr(args, field, None) for field in (
                 "all", "name", "target", "environment", "project_dir"))
@@ -469,15 +500,12 @@ def source_optional(args) -> bool:
 
 
 CONTROL_SOURCE_DIR = "control-source"
-# Jobs from one source folder run one at a time, so these commands get their own
-# folder: a long `destroy` must not hold back `host follow`.
-HOST_CONTROL_SOURCE_DIR = "host-control-source"
 _CONTROL_SOURCE_README = (
     "Placeholder source for Sandbox server CLI commands that read no checkout\n"
     "(host follow). Created by sb; safe to delete.\n")
 
 
-def control_source_checkout(name: str = CONTROL_SOURCE_DIR) -> Path:
+def control_source_checkout() -> Path:
     """A one-file Git checkout staged in place of the caller's directory.
 
     ``host follow`` owner commands act on the server's own follow store and
@@ -486,13 +514,12 @@ def control_source_checkout(name: str = CONTROL_SOURCE_DIR) -> Path:
     fixed (same content, author and date), so every controller stages the
     same tiny tree. Created once under ``$SANDBOX_HOME/runtime/server-cli``.
     """
-    import os
     import shutil
     import tempfile
     from sandbox.core import _remote
     from sandbox.core._paths import RUNTIME_DIR
     parent = Path(RUNTIME_DIR) / "server-cli"
-    target = parent / name
+    target = parent / CONTROL_SOURCE_DIR
     if (target / ".git").is_dir() and _head_commit(target):
         return target
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -610,12 +637,10 @@ def _dispatch_host_if_selected(args) -> bool:
         root, _ = template_checkout(Path(template).expanduser().resolve(strict=True))
     else:
         root = Path(project_dir or ".").expanduser().resolve(strict=True)
-    caller_root = root
-    if action != "follow" and source_optional(args) and _head_commit(root) is None:
-        # Not a Git checkout, and nothing in the job reads one.
-        root = control_source_checkout(HOST_CONTROL_SOURCE_DIR)
+    # Not a Git checkout, and nothing in the job reads one: send the command alone.
+    without_source = action != "follow" and source_optional(args) and _head_commit(root) is None
     # Only for a fixed failure hint (_source_failure_hint); never shown.
-    args._server_cli_source_root = str(root)
+    args._server_cli_source_root = None if without_source else str(root)
     argv = list(original)
     source_ref = None
     if action == 'stack' and stack_action == 'up':
@@ -632,7 +657,7 @@ def _dispatch_host_if_selected(args) -> bool:
         from sandbox.commands.host_stack import dispatched_down_owner
         from sandbox.core._hosting import HostingRefusal
         try:
-            argv += dispatched_down_owner(args, entry, caller_root)
+            argv += dispatched_down_owner(args, entry, root)
         except HostingRefusal as exc:
             _failure(args, exc.code, unknown=False,
                      error="Not submitted: " + _remote.redact_text(str(exc))[:500])
@@ -711,7 +736,8 @@ def _dispatch_host_if_selected(args) -> bool:
         request_id=request_id, timeout_seconds=timeout,
         **({'source_ref': source_ref} if source_ref is not None else {}),
         **({'source_branch_bound': True} if source_branch_bound else {}),
-        **({'nested_apply': True} if source_branch_bound and action == 'apply' else {}))
+        **({'nested_apply': True} if source_branch_bound and action == 'apply' else {}),
+        **({'without_source': True} if without_source else {}))
     # The adapter returns the retained original receipt, including unknown
     # acceptance. Never reinterpret it as execution or delivery success.
     if not isinstance(receipt, dict):

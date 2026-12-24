@@ -322,13 +322,15 @@ Their existing plan/confirmation requirements still apply in the receiver.
 Commands the server answers from its own records also run outside a Git checkout:
 `host tailnet-name --server-held`, `host destroy`, `host stack down|sweep|reap`, and
 `host plan|status|refresh-front-door|retire-delivery` with `--name`, or with
-`--target` in a folder that has no `sandbox.hosting.yml`. There the job gets a fixed
-one-file source (`$SANDBOX_HOME/runtime/server-cli/host-control-source`). Inside a
-checkout they upload it as before. `host apply`, `host recover`, `host stack up` and
+`--target` in a folder that has no `sandbox.hosting.yml`. There nothing is uploaded:
+the job runs in the server's own `$SANDBOX_HOME/runtime/hosting/here`, and any number
+of them run at the same time. Inside a checkout they upload it, and one server job at a
+time can use that copy: a second command is refused with `workspace_busy`, "Not
+submitted" and the id of the job to wait for. `host apply`, `host recover`, `host stack up` and
 any command given `--project-dir`, `--template`, `--checkout` or only `--environment`
 need the project's checkout. `host stack sweep` needs `--owner NAME`: the server does
 not know your git name. `host status --remote R` with no target, in a folder with no
-`sandbox.hosting.yml`, is `host status --all`.
+`sandbox.hosting.yml`, is `host status --all`, inside a checkout too.
 `host plan --name STACK` resolves the server's recorded rendered manifest.
 `host status --target PROJECT/ENVIRONMENT` reads the selected server's record;
 it does not require a controller-local hosting record.

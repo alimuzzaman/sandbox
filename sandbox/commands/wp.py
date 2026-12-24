@@ -367,7 +367,8 @@ STACK_WP_DEFAULT_SERVICE = "wordpress"
 
 def stack_wp_host_exec_argv(*, remote: str, stack: str, service: str | None,
                             timeout: int, as_json: bool, wp_args: list[str],
-                            strict: bool = False) -> list[str]:
+                            strict: bool = False, without_input: bool = False,
+                            stdin_wait: int | None = None) -> list[str]:
     """The ``sb host exec`` argv that runs ``wp WP_ARGS`` in a hosted stack.
 
     A timeout of at most 95 seconds keeps the server job's deadline (timeout
@@ -382,6 +383,8 @@ def stack_wp_host_exec_argv(*, remote: str, stack: str, service: str | None,
     return ((["--strict-runtime"] if strict else []) + [
         "host", "exec", "--remote", remote, "--name", stack, "--service", service,
         "--timeout", str(int(timeout))] + (["--json"] if as_json else [])
+        + (["--no-stdin"] if without_input else [])
+        + (["--stdin-wait", str(stdin_wait)] if stdin_wait is not None else [])
         + ["--", "wp", *wp_args])
 
 
@@ -397,7 +400,9 @@ def _cmd_stack_wp(args, pt: list[str]) -> None:
     argv = stack_wp_host_exec_argv(
         remote=args.remote, stack=args.stack, service=getattr(args, "service", None),
         timeout=getattr(args, "timeout", None) or 60, as_json=bool(getattr(args, "json", False)),
-        wp_args=pt, strict=strict_requested())
+        wp_args=pt, strict=strict_requested(),
+        without_input=bool(getattr(args, "exec_without_input", False)),
+        stdin_wait=getattr(args, "exec_stdin_wait", None))
     entry = Path(__file__).resolve().parents[2] / "sb"
     sys.stdout.flush()
     sys.stderr.flush()
@@ -411,6 +416,9 @@ def cmd_wp(cfg, args) -> None:
         die("--stack requires --remote R; no command was executed.", code=2)
     if stack is None and (getattr(args, "service", None) is not None or getattr(args, "json", False)):
         die("--service and --json are only valid with --remote R --stack SLUG", code=2)
+    if stack is None and (getattr(args, "exec_without_input", False)
+                          or getattr(args, "exec_stdin_wait", None) is not None):
+        die("-n and --stdin-wait are only valid with --remote R --stack SLUG", code=2)
     if stack is not None:
         pt = list(getattr(args, "passthrough", None) or [])
         if pt and pt[0] == "--":

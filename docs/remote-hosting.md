@@ -2685,7 +2685,8 @@ before it submits anything:
 A command that needs no input still waits for stdin to end. If the caller holds a
 pipe open, as some agent shells do, pass `-n` (`--no-stdin`, like `ssh -n`) before
 `--`: stdin is never read and the command gets empty input. Without `-n`, a stdin
-that is open but sends nothing for 5 seconds is refused. The command never runs with
+that is open but sends nothing for 5 seconds is refused; `--stdin-wait SECONDS` (1-30)
+gives a slow producer longer. `sb wp --remote R --stack S` takes both options. The command never runs with
 empty input by guesswork, so a slow producer cannot become an empty run.
 
 Send large input on stdin, not as argv chunks:

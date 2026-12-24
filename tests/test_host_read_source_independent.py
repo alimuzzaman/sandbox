@@ -367,6 +367,7 @@ class OutsideACheckoutTests(unittest.TestCase):
         self.submit.reset_mock()
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(dispatch._dispatch_host_if_selected(SimpleNamespace(**vars(args))))
+        self.without_source = self.submit.call_args.kwargs.get("without_source", False)
         return Path(self.submit.call_args.kwargs["project_dir"])
 
     def _outside(self, args):
@@ -374,13 +375,11 @@ class OutsideACheckoutTests(unittest.TestCase):
             args.project_dir = None
         return args
 
-    def test_commands_that_need_no_source_get_the_placeholder(self):
+    def test_commands_that_need_no_source_are_sent_without_one(self):
         for label, args in self.NEEDS_NO_SOURCE:
             with self.subTest(label):
-                source = self.source_of(self._outside(args))
-                self.assertIsNotNone(dispatch._head_commit(source), "no Git checkout was submitted")
-                # Not follow's folder: its jobs would wait for a long destroy.
-                self.assertNotEqual(source.name, dispatch.CONTROL_SOURCE_DIR)
+                self.source_of(self._outside(args))
+                self.assertTrue(self.without_source)
         self.assertEqual(self.down_owner.call_args.args[2], self.folder)
 
     def test_a_git_checkout_is_still_the_source_of_its_own_commands(self):
@@ -389,8 +388,9 @@ class OutsideACheckoutTests(unittest.TestCase):
         run_git("init", "-q")
         run_git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x")
         self.assertEqual(self.source_of(self._outside(_args("status", name="dev"))), self.folder)
+        self.assertFalse(self.without_source)
 
-    def test_commands_that_read_the_project_never_get_the_placeholder(self):
+    def test_commands_that_read_the_project_are_never_sent_without_it(self):
         for label, args in self.NEEDS_SOURCE:
             with self.subTest(label):
                 self.assertFalse(dispatch.source_optional(self._outside(args)))
@@ -398,6 +398,7 @@ class OutsideACheckoutTests(unittest.TestCase):
         # The manifest here may define the target, so the job needs this folder.
         self.assertFalse(dispatch.source_optional(self._outside(_args("status", target="p/e"))))
         self.assertEqual(self.source_of(self._outside(_args("status", target="p/e"))), self.folder)
+        self.assertFalse(self.without_source)
 
     def test_a_bare_status_lists_everything_on_the_remote(self):
         args = self._outside(_args("status"))
@@ -408,6 +409,15 @@ class OutsideACheckoutTests(unittest.TestCase):
         self.submit.assert_not_called()
         (self.folder / "sandbox.hosting.yml").write_text("version: 1\n")
         self.assertFalse(dispatch.status_lists_everything(self._outside(_args("status"))))
+
+    def test_the_servers_job_never_turns_a_status_into_the_full_listing(self):
+        # A gitignored sandbox.hosting.yml is in the caller's checkout but not in
+        # the job's copy. The job must fail on it, not answer another question.
+        args = self._outside(_args("status"))
+        with patch.dict("os.environ", {"SANDBOX_DURABLE_EXECUTION_KIND": "server-cli"}):
+            self.assertFalse(dispatch.status_lists_everything(args))
+            dispatch.dispatch_host_if_selected(args)
+        self.assertFalse(args.all)
 
     def list_names(self, answer, *, status="succeeded", as_json=False):
         args = _args("tailnet-name", "list", server_held=True, project_dir=None, json=as_json,

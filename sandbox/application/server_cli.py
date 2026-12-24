@@ -27,6 +27,12 @@ from sandbox.jobs.models import JobSubmission, SourceIdentity, validate_argv, va
 
 CONTRACT = 'job.server-cli.v1'
 KIND = 'server-cli'
+# Where a job without a source runs, under the server's Sandbox home (also
+# `sb host ... --here`), and the shell's exit status when it cannot be created.
+NO_SOURCE_DIR = 'runtime/hosting/here'
+NO_SOURCE_DIR_EXIT = 97
+# `job-start` has taken this since 2026-11-10 (protocol 22).
+NO_SOURCE_JOB_ARGS = ('--exact-project-dir',)
 
 
 class ServerCLIUnavailable(RuntimeError):
@@ -679,8 +685,13 @@ class FixedServerCLI:
 def dispatch_server_cli(remote_name: str, argv, *, project_dir: str,
                         request_id: str, timeout_seconds: int = 900,
                         source_ref: str | None = None, required_capabilities: tuple[str, ...] = (),
-                        source_branch_bound: bool = False, nested_apply: bool = False) -> dict:
+                        source_branch_bound: bool = False, nested_apply: bool = False,
+                        without_source: bool = False) -> dict:
     """Submit before controller host/CI/provider-secret preflight.
+
+    ``without_source`` is for a command that reads no checkout: nothing is
+    uploaded, and each request has its own workspace label. Jobs that share a
+    label run one at a time, so a read would wait for a long ``destroy``.
 
     Returns the original remote durable acceptance receipt; never retries an
     unknown acceptance, streams child stdio, or invokes a self remote alias.
@@ -705,9 +716,12 @@ def dispatch_server_cli(remote_name: str, argv, *, project_dir: str,
     canonical = project_identity({'root': root})
     policy = resolve_execution_policy({}, workspace='server-cli', execution_profile='exec',
                                       timeout_seconds=timeout_seconds)
+    label = 'server-cli'
+    if without_source:
+        label += '-' + hashlib.sha256(request_id.encode()).hexdigest()[:24]
     submission = JobSubmission(kind=KIND, project_root=root,
         project_identity=canonical['identity'], target_kind='remote', remote_name=remote_name,
-        workspace_label='server-cli', argv=values, deadline_seconds=policy.deadline_seconds,
+        workspace_label=label, argv=values, deadline_seconds=policy.deadline_seconds,
         source=SourceIdentity('server-cli-request'), request_id=request_id,
         execution_profile=policy.execution_profile, output_profile='smart',
         deadline_source=policy.deadline_source, deadline_reminder=policy.deadline_reminder,
@@ -724,13 +738,15 @@ def dispatch_server_cli(remote_name: str, argv, *, project_dir: str,
             return _dispatch_server_cli_selected(
                 remote_name, entry, submission, clock=clock, source_ref=source_ref,
                 required_capabilities=required_capabilities,
-                source_branch_bound=source_branch_bound, nested_apply=nested_apply)
+                source_branch_bound=source_branch_bound, nested_apply=nested_apply,
+                without_source=without_source)
     finally:
         clock.finish()
 
 
 def _dispatch_server_cli_selected(remote_name, entry, submission, *, clock, source_ref,
-                                  required_capabilities, source_branch_bound, nested_apply):
+                                  required_capabilities, source_branch_bound, nested_apply,
+                                  without_source=False):
     from sandbox.core import _remote
     from sandbox.transports.remote_jobs import (
         RemoteJobTransport, RemoteJobTransportError, TailnetSshCheckRequired, TailnetSshDenied)
@@ -795,4 +811,4 @@ def _dispatch_server_cli_selected(remote_name, entry, submission, *, clock, sour
     for field, value in routing.items():
         if not selected.get(field):
             selected[field] = value
-    return transport.submit_server_cli(submission, selected, observed)
+    return transport.submit_server_cli(submission, selected, observed, without_source=without_source)

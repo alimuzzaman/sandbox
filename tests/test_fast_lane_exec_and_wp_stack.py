@@ -313,6 +313,13 @@ class StackWpTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--timeout") + 1], "30")
         self.assertEqual(argv[-4:], ["wp", "option", "get", "home"])
 
+    def test_the_stdin_options_of_the_hint_reach_host_exec(self):
+        # host exec's hint names them, so `sb wp --stack` must take them too.
+        argv = self.run_wp(self.args(exec_without_input=True)).call_args[0][1]
+        self.assertLess(argv.index("--no-stdin"), argv.index("--"))
+        argv = self.run_wp(self.args(exec_stdin_wait=20)).call_args[0][1]
+        self.assertEqual(argv[argv.index("--stdin-wait"):argv.index("--")], ["--stdin-wait", "20"])
+
     def test_default_timeout_stays_inside_the_fast_lane(self):
         from sandbox.hosting.host_exec import SERVER_POST_COMMAND_SECONDS
         from sandbox.jobs.scheduler import FAST_LANE_MAX_DEADLINE_SECONDS
@@ -330,6 +337,8 @@ class StackWpTests(unittest.TestCase):
         from sandbox.commands import wp
         for args in (self.args(stack=None, service="wordpress"),
                      self.args(stack=None, json=True),
+                     self.args(stack=None, exec_without_input=True),
+                     self.args(stack=None, exec_stdin_wait=9),
                      self.args(run_async=True), self.args(allow_missing=True),
                      self.args(project_dir="/p"), self.args(stack="-bad"),
                      self.args(passthrough=["--"]), self.args(passthrough=["wp", "core"])):

@@ -334,8 +334,11 @@ def read_exec_capabilities_beside(remote_name, record):
 
 def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, request_id,
                            timeout_seconds=300, output_mode='artifact', reobserve=None, installed=None,
-                           registration=None):
+                           registration=None, stdin_wait_seconds=None):
     """Send original stdin by FD, without a controller checkout or secret source.
+
+    ``stdin_wait_seconds`` replaces the default wait for the first byte of
+    stdin; the whole intake keeps its own bound.
 
     ``reobserve`` (optional) returns a fresh target snapshot. It is used only
     after the server explicitly refused with ``server_cli_exec_target_changed``:
@@ -408,7 +411,7 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
                                    'selected owner service has no unique running first container')
     label = snapshot['project'] + '/' + snapshot['environment']
     with capture_input(stdin_fd, timeout_seconds=min(SERVER_STDIN_INTAKE_SECONDS, remaining()),
-                       first_byte_seconds=STDIN_FIRST_BYTE_SECONDS) as original_input:
+                       first_byte_seconds=stdin_wait_seconds or STDIN_FIRST_BYTE_SECONDS) as original_input:
         for attempt in range(1, TARGET_CHANGE_ATTEMPTS + 1):
             if attempt > 1:
                 # The explicit refusal proved nothing was accepted. Observe the

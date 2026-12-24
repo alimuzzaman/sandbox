@@ -111,17 +111,17 @@ def _reason_hint(args, reason, locator):
     return REASON_HINTS[reason].format(file=("Compose file " + locator) if locator else "A Compose file")
 
 
-def _limits():
+def _limits(args):
     return {"argv_kib": host_exec.SERVER_ARGV_MAX_BYTES // 1024, "argv_items": host_exec.SERVER_ARGV_MAX_ITEMS,
             "stdin_mib": host_exec.SERVER_STDIN_MAX_BYTES >> 20,
             "intake": host_exec.SERVER_STDIN_INTAKE_SECONDS,
-            "first_byte": host_exec.STDIN_FIRST_BYTE_SECONDS}
+            "first_byte": getattr(args, "exec_stdin_wait", None) or host_exec.STDIN_FIRST_BYTE_SECONDS}
 
 
 def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1, reason=None, locator=None,
           silent_stdin=False):
     from sandbox.application.server_cli_exec import TARGET_REASON_CODES, target_reason
-    limits = _limits()
+    limits = _limits(args)
     reason, locator = target_reason(reason, locator) if code in TARGET_REASON_CODES else (None, None)
     messages = {
         "server_cli_exec_unavailable": "Server exec is unavailable; no controller fallback was attempted.",
@@ -180,9 +180,10 @@ def _fail(args, code, request_id, *, acceptance, receipt=None, exit_code=1, reas
             "sb host exec ... -- sh -c 'cat > /tmp/in' < FILE".format(**limits),
         "host_exec_argv_unsafe": "pass secret values on stdin, never in the command line",
         "host_exec_stdin_too_large": "split the input, or copy it in parts on stdin",
-        "host_exec_stdin_timeout": "if the command needs no input, add -n before -- (or </dev/null at the "
-            "end of the sb command); otherwise "
-            + ("send the first byte sooner, for example from a file" if silent_stdin
+        "host_exec_stdin_timeout": "if the command needs no input, add -n before the command (or "
+            "</dev/null at the end of the sb line); otherwise "
+            + ("give a slow producer more time with --stdin-wait SECONDS (at most {intake})".format(**limits)
+               if silent_stdin
                else "close the pipe that feeds it"),
         "host_exec_unknown_service": "check --service against sb host status --remote NAME",
         "server_cli_exec_capability_unavailable": "check sb remote service status NAME; the server "
@@ -365,7 +366,7 @@ def dispatch_exec_if_selected(args) -> bool:
             receipt = submit_server_cli_exec(args.remote, snapshot=snapshot, service=service,
                 argv=command, stdin_fd=descriptor, request_id=request_id, timeout_seconds=timeout,
                 output_mode="artifact", reobserve=reobserve, installed=installed,
-                registration=record)
+                registration=record, stdin_wait_seconds=getattr(args, "exec_stdin_wait", None))
     except (ServerCLIUnavailable, AnonymousInputUnavailable) as refused:
         code = refusal_code(refused)
         reason, locator = refusal_reason(refused)

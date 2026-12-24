@@ -21,6 +21,7 @@ from pathlib import Path
 
 from sandbox.core import _paths
 from sandbox.core._hosting import HostingRefusal
+from sandbox.hosting.host_exec_options import SERVER_STDIN_INTAKE_SECONDS, STDIN_FIRST_BYTE_SECONDS  # noqa: F401
 from sandbox.hosting.target_resolution import ResolvedTarget
 
 TIMEOUT_DEFAULT = 300
@@ -42,9 +43,6 @@ CAPTURE_LIMIT = 1 << 20
 SERVER_ARGV_MAX_ITEMS = 256
 SERVER_ARGV_MAX_BYTES = 64 * 1024
 SERVER_STDIN_MAX_BYTES = 1 << 20
-SERVER_STDIN_INTAKE_SECONDS = 30
-# The controller refuses sooner when an open stdin has sent nothing at all.
-STDIN_FIRST_BYTE_SECONDS = 5
 # Linux refuses one exec argument over 128 KiB (MAX_ARG_STRLEN); the remote
 # shell receives the whole quoted command line as one argument.
 SERVER_WIRE_MAX_BYTES = 128 * 1024 - 4096

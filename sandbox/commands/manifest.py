@@ -100,16 +100,23 @@ JOB_READ_COMMANDS = frozenset({
     "job-status", "job-list", "job-output", "job-artifacts", "job-artifact-get", "job-metrics",
 })
 
+# Status reads of hosted stacks: the same saving on this machine and on the server.
+_HOST_READS = frozenset({
+    ("host", "stack", "list"), ("host", "follow", "status"), ("host", "follow", "status-direct"),
+})
+
 
 def sufficient_modules(argv) -> tuple[str, ...]:
-    """The modules an ``sb`` command line needs: one for a job read, else all.
+    """The modules an ``sb`` command line needs: one for these reads, else all.
 
-    Only a line that starts with the command's exact name qualifies. The caller
+    Only a line that starts with the command's exact words qualifies. The caller
     must start again with every module when that line does not parse, because
     usage text lists every command.
     """
     if argv and argv[0] in JOB_READ_COMMANDS:
         return (_JOB_READS_MODULE,)
+    if tuple(argv[:3]) in _HOST_READS:
+        return ("sandbox.commands.hosting",)
     return BUILTIN_COMMAND_MODULES
 
 

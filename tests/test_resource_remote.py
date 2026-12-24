@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -1145,6 +1146,79 @@ class TestRemoteProbeResilience(unittest.TestCase):
         self.assertIn("Sandbox home/deploy-src/feature-workspace-1", names)
         self.assertTrue(any(name.startswith("entry ") for name in names))
         self.assertEqual(total, 200)
+
+    def _groups(self, rows, *, used=1000, complete=True, age=3600, cache=(0, "Total:\t\t100B\n", ""), request=None):
+        namespace = self._probe_namespace(request)
+        home = "/home/u/sandbox"
+        namespace.update(HOME=Path(home), RUNTIME=Path(home, "runtime"), DEPLOY=Path(home, "deploy-src"))
+        namespace["docker_data_root"] = lambda: Path("/var/lib/docker")
+        namespace["run"] = lambda argv, _timeout: cache if argv[:3] == ["docker", "buildx", "du"] \
+            else self.fail(argv)
+        namespace["directory_cache_read"] = lambda: None if rows is None else {"mounts": {"/": {
+            "created_at": time.time() - age, "complete": complete,
+            "rows": [[size, path.replace("HOME", home)] for path, size in rows.items()]}}}
+        report = namespace["storage_groups"](used)
+        return report, {item["id"]: item["bytes"] for item in report["groups"]}
+
+    HOST_ROWS = {
+        "/": 900, "/home": 330, "/var/lib/docker": 120, "/var/lib/docker/volumes": 100,
+        "/var/lib/containerd": 200, "HOME": 250, "HOME/deploy-src": 140,
+        "HOME/deploy-src/a-workspace-1": 60, "HOME/deploy-src/a-workspace-1/sub": 50,
+        "HOME/deploy-src/hosts": 50, "HOME/deploy-src/base": 30, "HOME/runtime/hosting": 20,
+        "HOME/runtime/workspaces": 5, "/srv/miu-data": 70, "/srv/miu-data/miu-runs": 60,
+        "/srv/miura": 9, "/opt/miu": 30,
+    }
+
+    def test_storage_groups_name_every_large_user_and_leave_a_small_rest(self):
+        report, groups = self._groups(self.HOST_ROWS)
+        self.assertEqual(groups["docker_images"], 120)  # 120 + 200 - volumes - cache
+        self.assertEqual(groups["docker_build_cache"], 100)
+        self.assertEqual(groups["docker_volumes"], 100)
+        self.assertEqual(groups["workspaces"], 65)
+        self.assertEqual(groups["deploy_sources"], 30)
+        self.assertEqual(groups["hosted_stacks"], 70)
+        self.assertEqual(groups["miu"], 100)  # its own subfolder once, "miura" never
+        self.assertEqual(sum(groups.values()), 900)
+        self.assertEqual(report["unexplained_bytes"], 100)
+        self.assertEqual((report["index_age_seconds"] // 60, report["index_complete"]), (60, True))
+
+    def test_an_unmeasured_group_is_said_to_be_unmeasured(self):
+        report, groups = self._groups(self.HOST_ROWS, cache=(124, "", ""))
+        self.assertIsNone(groups["docker_build_cache"])
+        self.assertEqual(groups["docker_images"], 220)
+        self.assertIn("build cache included", report["groups"][0]["label"])
+        report, groups = self._groups({"/var/lib/docker/volumes": 100}, complete=False)
+        self.assertEqual((groups["docker_volumes"], groups["miu"], groups["system"]), (100, 0, None))
+        self.assertIsNone(groups["docker_images"])
+        report, groups = self._groups(None)
+        self.assertIsNone(report["index_age_seconds"])
+        self.assertEqual(report["unexplained_bytes"], 1000)
+
+    def test_the_build_cache_is_read_in_decimal_units(self):
+        _report, groups = self._groups(self.HOST_ROWS, cache=(0, "Shared:\t1GB\nTotal:\t\t25.27GB\n", ""))
+        self.assertEqual(groups["docker_build_cache"], 25_270_000_000)
+
+    def test_a_probe_stopped_in_its_first_step_already_sent_the_groups(self):
+        namespace = self._probe_namespace({
+            "action": "observe", "thorough": False, "deep": False, "budget_seconds": 15,
+            "managed_host": True, "remote_name": "remote-a", "storage_groups": True})
+        sent = []
+        namespace["emit"] = lambda payload: sent.append(json.loads(json.dumps(payload)))
+        namespace["storage_groups"] = lambda used: {"groups": [], "unexplained_bytes": used}
+
+        def stopped():
+            raise KeyboardInterrupt
+        namespace["load_workspace_projection"] = stopped
+        with self.assertRaises(KeyboardInterrupt):
+            namespace["scan"]()
+        self.assertEqual(sent[-1]["storage_groups"]["unexplained_bytes"], sent[-1]["capacity"]["used_bytes"])
+
+    def test_a_deep_status_uses_last_nights_walk(self):
+        namespace = self._probe_namespace()
+        namespace["walk_rows"] = lambda *_args, **_kwargs: self.fail("a 12 hour old walk must be used")
+        namespace["directory_cache_read"] = lambda: {"mounts": {"/": {
+            "created_at": time.time() - 12 * 3600, "complete": True, "rows": [[8192, "/"]]}}}
+        self.assertEqual(namespace["directory_index"]("/", ["du"], 1024, 5, ())["source"], "cache")
 
     def test_engine_storage_includes_the_containerd_content_store(self):
         namespace = self._probe_namespace()

@@ -65,7 +65,7 @@ def _public_attempt(attempt: dict | None) -> dict | None:
     return {key: value for key, value in attempt.items() if key != "argv"}
 
 
-def _view(store: FollowStore, record: dict) -> dict:
+def _view(store: FollowStore, record: dict, audit_lines: list[str] | None = None) -> dict:
     state = record["state"]
     return {
         "name": record["name"], "remote": record["remote"], "template": record["template"],
@@ -78,7 +78,7 @@ def _view(store: FollowStore, record: dict) -> dict:
         "failed_heads": state.get("failed_heads"), "attempt": _public_attempt(state.get("attempt")),
         "last_check": state.get("last_check"), "stack_seen": state.get("stack_seen"),
         "declared_at": record.get("declared_at"), "updated_at": record.get("updated_at"),
-        "audit": store.audit_tail(record["name"], 5),
+        "audit": store.audit_tail(record["name"], 5, audit_lines),
     }
 
 
@@ -173,7 +173,10 @@ def _status(args) -> dict:
 
 def _status_payload(args, store: FollowStore, actor: str) -> dict:
     names = [_name(args)] if getattr(args, "name", None) else store.names()
-    follows = [_view(store, _read(store, name)) for name in names]
+    records = [_read(store, name) for name in names]
+    # The log is several MB: read it once, not once per follow.
+    lines = store.audit_lines() if records else []
+    follows = [_view(store, record, lines) for record in records]
     store.audit("status", getattr(args, "name", None) or "*", actor=actor)
     return {"ok": True, "action": "follow-status", "follows": follows,
             "timer": {"name": units.TIMER, "installed": units.installed(), "interval": units.INTERVAL}}

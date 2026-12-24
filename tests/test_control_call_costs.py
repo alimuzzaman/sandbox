@@ -1,5 +1,6 @@
 """Work that remote host calls no longer repeat or send in full (work item 1224)."""
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from unittest import mock
 
 from sandbox.hosting.follow import git
 from sandbox.hosting.lifetime import client
+from tests.subprocess_support import run_test_process, synthetic_environment
 
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
@@ -72,6 +74,24 @@ class PackedProgramTest(unittest.TestCase):
         packed = client._packed_program()
         self.assertEqual(run(packed), run(client.program()))
         self.assertLess(len(packed), len(client.program()) / 2)
+
+    def test_a_long_store_reply_travels_compressed_and_reads_the_same(self):
+        answer = {"ok": True, "result": {"records": ["row"] * 5000}}
+        program = "import json, sys\nsys.stdout.write(json.dumps(%r) + '\\n')\nsys.exit(3)" % answer
+
+        def run(command, payload):
+            return run_test_process(["sh", "-c", command.replace("python3", sys.executable, 1)],
+                                    input=payload, capture_output=True, text=True, env=synthetic_environment())
+        client._packed_program.cache_clear()
+        self.addCleanup(client._packed_program.cache_clear)
+        with mock.patch.object(client, "program", return_value=program):
+            packed = client._packed_program()
+        done = run(f"python3 -c {shlex.quote(packed)}", "")
+        self.assertEqual((done.returncode, client._reply(done.stdout)), (3, answer))
+        self.assertLess(len(done.stdout), len(json.dumps(answer)) / 10)
+        self.assertEqual(client._reply('noise\n{"ok": true}\n'), {"ok": True})
+        for broken in ("", "z:AAAA\n", "z:%%\n", "{\n", "[1]\n"):
+            self.assertIsNone(client._reply(broken), broken)
 
 
 if __name__ == "__main__":

@@ -875,6 +875,7 @@ class StorageScan:
     capacity_scope_id: str | None = None
     capacity_pressure: dict | None = None
     reclaim: dict | None = None
+    storage_groups: dict | None = None
 
     def __post_init__(self) -> None:
         if self.capacity is not None:
@@ -961,6 +962,8 @@ class StorageScan:
             value["deep_attribution"] = self.deep_attribution.to_dict()
         if self.reclaim is not None:
             value["reclaim"] = self.reclaim
+        if self.storage_groups is not None:
+            value["storage_groups"] = self.storage_groups
         return redact(value)
 
 

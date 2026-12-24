@@ -970,6 +970,25 @@ class TestAlwaysAvailableAttribution(unittest.TestCase):
         self.assertIn("95.2%", lines[0])
         self.assertIn("--refresh", text)
 
+    def test_storage_groups_replace_the_bare_total(self):
+        from sandbox.commands import resources
+        report = {"index_age_seconds": 43200, "index_complete": True, "unexplained_bytes": 14 * 1024 ** 3,
+                  "groups": [
+                      {"id": "miu", "label": "Miu folders (outside Sandbox)", "bytes": 64 * 1024 ** 3, "source": "index"},
+                      {"id": "docker_build_cache", "label": "Docker build cache", "bytes": None, "source": "live"}]}
+        output = io.StringIO()
+        with redirect_stdout(output):
+            resources._emit({"action": "status", "status": "partial", "target": {"name": "r1"}, "data": {
+                "capacity": {"used_bytes": 100 * 1024 ** 3, "total_bytes": 200 * 1024 ** 3},
+                "summary": {"unknown_bytes": 100 * 1024 ** 3}, "storage_groups": report}}, False)
+        text = output.getvalue()
+        self.assertNotIn("UNATTRIBUTED", text)
+        self.assertIn("saved 12.0 h ago", text)
+        self.assertRegex(text, r"64\.0 GiB  Miu folders")
+        self.assertRegex(text, r"not measured  Docker build cache\n")
+        self.assertRegex(text, r"14\.0 GiB  unexplained")
+        self.assertIn("--remote r1 --deep --refresh", text)
+
     def test_missing_index_tells_the_operator_how_to_build_one(self):
         service = CacheAwareRecordingService(index={
             "source": "cache_missing", "complete": False, "stale": True,

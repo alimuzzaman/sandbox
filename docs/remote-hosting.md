@@ -2470,7 +2470,7 @@ this order: an attempt still running is left alone; a finished attempt job that 
 record its outcome is recorded as failed from its lifecycle; an attempt whose job the
 job registry cannot answer for is kept (`attempt_state_unknown`) and asked about again,
 for up to 12 timer polls (about an hour), before it is recorded as failed; then it fetches
-the tracked branches (`fetch_failed` is recorded and retried on the next poll) and
+the tracked branches, up to five repositories at a time (`fetch_failed` is recorded and retried on the next poll), and
 decides. An unexpected error in one follow is recorded as that follow's last check
 (`follow_poll_error`) and the poll goes on with the next follow.
 

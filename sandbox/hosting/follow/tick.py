@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -31,6 +32,8 @@ HOST_LOCK_WAIT_SECONDS = 60
 # A poll of one follow is a kick's. Its job holds the lease every short server command
 # shares, so it soon gives up; the caller tries again without holding anything.
 NAMED_LOCK_WAIT_SECONDS = 3
+# One follow's repositories fetched at the same time.
+FETCHES_AT_ONCE = 5
 # Timer polls (5 min apart) an attempt's job may go unanswered before it is settled.
 UNKNOWN_POLL_LIMIT = 12
 
@@ -456,11 +459,18 @@ class Tick:
         heads, fetch_error = {}, None
         self.store.ensure()
         git.write_known_hosts(self.store.known_hosts)
-        for repo in record["repos"]:
+
+        def fetch(repo: dict) -> str:
+            return self.fetch(
+                self.store.repo_dir(name, repo["name"]), repo["github"], repo["branch"],
+                key=git.key_path(self.store.keys, repo["github"]), known_hosts=self.store.known_hosts)
+
+        # Side by side: each has its own clone, and almost all of its time is GitHub's.
+        with ThreadPoolExecutor(max_workers=FETCHES_AT_ONCE) as pool:
+            fetches = [(repo["name"], pool.submit(fetch, repo)) for repo in record["repos"]]
+        for repo_name, fetched in fetches:
             try:
-                heads[repo["name"]] = self.fetch(
-                    self.store.repo_dir(name, repo["name"]), repo["github"], repo["branch"],
-                    key=git.key_path(self.store.keys, repo["github"]), known_hosts=self.store.known_hosts)
+                heads[repo_name] = fetched.result()
             except FollowError as exc:
                 fetch_error = exc.message
                 break

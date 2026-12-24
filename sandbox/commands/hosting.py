@@ -2675,7 +2675,9 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
                  runtime_convergence_proof: dict | None = None,
                  local_images_verified: bool = False,
                  local_images_delivered: dict[str, str] | None = None,
-                 side_load: "_SideLoad | None" = None) -> None:
+                 side_load: "_SideLoad | None" = None,
+                 before_recreate=None) -> None:
+    """``before_recreate`` runs last before the containers are replaced, after every build."""
     _assert_login_service_applicable(validated)
     proof = runtime_convergence_proof or {}
     revisions = [proof.get(key) for key in (
@@ -2792,6 +2794,8 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
     elif side_load is not None and init_services and side_load.strategy != "in-place":
         side_load._ineligible("init services run as Compose dependencies of the recreate", progress)
     command = _locked_host_compose_up(validated, runtime, command)
+    if before_recreate is not None:
+        before_recreate()
     try:
         _run_locked_compose_up(
             entry, command, timeout=build_timeout + _compose_publish_lock_wait(validated),
@@ -7176,7 +7180,10 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             clock.finish()
             attempt.checkpoint('initializer', 'runtime_apply')
             from sandbox.commands import host_share
-            shares = host_share.before_apply(remote_name, validated, entry)
+            shares: dict = {}
+
+            def list_shares() -> None:
+                shares["before"] = host_share.before_apply(remote_name, validated, entry)
             try:
                 _run_compose(
                     entry, validated, target, runtime_dir, runtime,
@@ -7185,10 +7192,11 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                     local_images_verified=local_image_evidence is not None,
                     local_images_delivered=local_images_delivered,
                     side_load=side_load,
+                    before_recreate=list_shares,
                 )
             finally:
                 # Also after a failed Compose run: it may have replaced the gate first.
-                dropped = host_share.after_apply(shares, remote_name, validated, entry)
+                dropped = host_share.after_apply(shares.get("before"), remote_name, validated, entry)
                 if dropped is not None:
                     share_links_dropped.update(dropped)
                     print("warning: " + dropped["message"], file=sys.stderr)

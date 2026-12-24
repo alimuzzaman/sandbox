@@ -5324,10 +5324,15 @@ class TestApplyShareNotice(unittest.TestCase):
     def apply(self, dropped, compose_error=None):
         from sandbox.commands import host_share
         fixture = _HostingOwnerFixture(self)
-        fixture.compose.side_effect = compose_error
+
+        def compose(*_args, before_recreate, **_kwargs):
+            before_recreate()
+            if compose_error:
+                raise compose_error
+        fixture.compose.side_effect = compose
         stderr = io.StringIO()
         with patch.object(host_share, "before_apply", return_value={"gate": "old"}), \
-             patch.object(host_share, "after_apply", return_value=dropped), \
+             patch.object(host_share, "after_apply", return_value=dropped) as self.after, \
              contextlib.redirect_stderr(stderr):
             try:
                 return fixture.apply(), stderr.getvalue()
@@ -5338,6 +5343,25 @@ class TestApplyShareNotice(unittest.TestCase):
         result, stderr = self.apply(self.DROPPED)
         self.assertEqual(result["share_links_dropped"], self.DROPPED)
         self.assertIn("warning: " + self.DROPPED["message"], stderr)
+        self.assertEqual(self.after.call_args.args[0], {"gate": "old"})
+
+    @patch("sandbox.commands.hosting._write_remote_text")
+    def test_links_are_listed_after_the_build_and_before_the_recreate(self, _write):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "sandbox.hosting.yml").write_text(_manifest())
+            Path(directory, "compose.yml").write_text("services: {}\n")
+            validated = hosting.validate_manifest(directory)
+        steps = []
+
+        def remote(_entry, command, **_kwargs):
+            steps.append("build" if " build --with-dependencies" in command else
+                         "recreate" if "--force-recreate" in command else "other")
+            return ""
+        with patch.object(hosting_cmd, "_remote_checked", side_effect=remote):
+            hosting_cmd._run_compose({}, validated, "/srv/example", "/srv/runtime", _observed_runtime(),
+                                     before_recreate=lambda: steps.append("list"))
+        self.assertLess(steps.index("build"), steps.index("list"))
+        self.assertEqual(steps[steps.index("list") + 1], "recreate")
 
     def test_an_apply_that_drops_nothing_says_nothing(self):
         result, stderr = self.apply(None)

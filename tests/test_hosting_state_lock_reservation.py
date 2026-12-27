@@ -318,6 +318,30 @@ class ApplyReservationTests(unittest.TestCase):
     def setUp(self):
         self.harness = ApplyHarness(self)
 
+    def test_status_explains_an_unconfirmed_first_reservation_without_releasing_it(self):
+        args = types.SimpleNamespace(action="status", remote=REMOTE, json=True,
+                                     environment=ENVIRONMENT,
+                                     project_dir=self.harness.target("alpha", "a.example.test"))
+        reservation = new_reservation(None, operation_id="apply-a", loopback_port=18700,
+                                      hostnames=["a.example.test"], machine_identity=MACHINE)
+        state = {"version": 1, "hosts": {target_key("alpha"): {RESERVATION_FIELD: reservation}}}
+        self.harness.repository._write(state)
+        with mock.patch.object(hosting_cmd, "_host_runtime_status") as status:
+            for revision in (None, "a" * 40):
+                status.return_value = {"generation": 0, "deployed_revision": revision}
+                hosting_cmd._cmd_host({}, args)
+                pending = json.loads(self.harness.output[-1])["apply_reservation"]
+                self.assertEqual(pending["held_ports"], [18700])
+                self.assertEqual("guidance" in pending, revision is None)
+                self.assertEqual("next_command" in pending, revision is None)
+            args.name = "demo"
+            status.return_value = {"generation": 0}
+            with mock.patch("sandbox.hosting.target_resolution.resolve", return_value=args):
+                hosting_cmd._cmd_host({}, args)
+            pending = json.loads(self.harness.output[-1])["apply_reservation"]
+            self.assertEqual(pending["next_command"], "sb host stack list --remote r1 --json")
+        self.assertEqual(self.harness.record("alpha")[RESERVATION_FIELD], reservation)
+
     def test_success_commits_port_and_drops_reservation(self):
         directory = self.harness.target("alpha", "alpha.example.test")
         payload = self.harness.apply(directory)

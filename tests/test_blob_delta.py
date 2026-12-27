@@ -24,6 +24,7 @@ from sandbox.hosting import blob_delta, chunk_upload, local_images
 from sandbox.resources import storage_floor as sf
 from sandbox.transports import chunk_failures, chunk_local_images, remote_local_images
 from tests.subprocess_support import run_test_process, synthetic_environment
+from tests.test_remote_local_images import local_chunk_program
 
 
 def _build_oci_tar(
@@ -289,6 +290,7 @@ sys.exit(1)
              patch.object(remote_local_images._remote, "ssh_command_args", side_effect=fake_ssh_args), \
              patch.object(_remote, "ssh_command_args", side_effect=fake_ssh_args), \
              patch.object(chunk_local_images, "UploadConnections", LocalConn), \
+             patch.object(chunk_local_images, "PROGRAM", local_chunk_program(chunk_local_images.PROGRAM)), \
              patch.object(chunk_local_images.subprocess, "Popen", side_effect=local_popen), \
              patch.object(local_images.subprocess, "Popen", side_effect=local_popen), \
              patch.object(remote_local_images, "target_image_lease", side_effect=local_lease), \

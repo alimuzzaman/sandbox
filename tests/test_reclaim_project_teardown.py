@@ -198,7 +198,7 @@ class ReclaimExecutionTest(unittest.TestCase):
         from pathlib import Path
         from unittest import mock
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
+            home = Path(tmp).resolve()
             deploy = home / 'deploy-src'
             deploy.mkdir()
             path = deploy / WS
@@ -215,7 +215,7 @@ class ReclaimExecutionTest(unittest.TestCase):
             source = remote._program(request).split('\nACTIONS = {',1)[0]
             scope = {}
             exec(source,scope)
-            scope.update(HOME=home, DEPLOY=deploy, RUNTIME=runtime,
+            scope.update(HOME=home, HOME_AS_GIVEN=str(home), DEPLOY=deploy, RUNTIME=runtime,
                          DELETION_DIR=runtime/'deletions', hosted_site_names=lambda: set(),
                          reconcile_after_removal=lambda *a: {}, run=lambda *a: (0,'',''),
                          read_mount_points=lambda: ['/'])

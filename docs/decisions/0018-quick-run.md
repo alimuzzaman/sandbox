@@ -44,7 +44,7 @@ It does not run a site, a database, or a command on the host.
   mounts it, so the runner needs no root. A copy per step took longer and more disk;
   hard links alone would let a test change the shared copy.
 - **Chosen: a supervisor process per run**, in its own session. It holds the queue
-  slot, starts the containers and writes the state. Waiting only reads that state.
+  slot, starts the containers and writes the state. Observers read the state and refresh the displayed slot holders from the queue log.
 - **Chosen: refuse a command that looks like it holds a secret**, as `job-start`
   does. `.env*` files are never sent.
 
@@ -56,7 +56,8 @@ It does not run a site, a database, or a command on the host.
   early: the slot is free only when Docker says that its containers are gone and
   the clean-up container has ended. A full disk changes nothing in that order.
 - A run whose process was killed keeps its record until its containers are gone.
-- It looks for a slot every 10 seconds, as `testq` does. Looking more often would
+- Only the oldest live waiter looks for a slot every 10 seconds, as `testq` does.
+  Racing for the polling lock let newer jobs overtake older ones. Polling faster would
   take the slot from people who wait with `testq`.
 - A run holds a shared lock on the packages of its folders to its end. Clean-up
   removes packages only with the exclusive one.
@@ -90,3 +91,4 @@ that is the SSH handshake, which 0016 does not let runs share.
 - 2026-12-23: Logs stay on the server as printed, in a folder only their owner can
   open. Files Git tracks are sent whatever their name, except `.env*`.
 - 2026-12-27: An explicit install checks for the lock file in the sent tree before running a step. Existing dependency folders remain usable.
+- 2026-12-27: The oldest live waiter polls the shared slots. A run leaves the waiting order when it holds a slot. Observers refresh the queue log as holders change.

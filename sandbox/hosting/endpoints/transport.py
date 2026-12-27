@@ -22,7 +22,11 @@ _PROGRAM_LIMIT = 1 << 20
 _INPUT_LIMIT = 1 << 20
 
 
-def _control_request(command: str, timeout: float, input_data: str | bytes | None) -> bytes | None:
+def _control_request(command: str, timeout: float, input_data: str | bytes | None,
+                     max_output: int = 1 << 20) -> bytes | None:
+    # Lifetime replies can use a hex frame for the same 768 KiB of compressed data.
+    if type(max_output) is not int or not 0 < max_output <= (1 << 20) * 3 // 2:
+        raise EndpointRefusal("host_endpoint_invalid", "invalid hosting control output limit")
     if (not isinstance(command, str) or not command or "\x00" in command
             or len(command.encode("utf-8")) > _PROGRAM_LIMIT):
         raise EndpointRefusal("host_endpoint_invalid", "invalid hosting control program")
@@ -48,7 +52,7 @@ class EndpointTransport(Protocol):
     def owner_context(self) -> OwnerLocal: ...
 
     def run(self, command: str, *, timeout: float = 60,
-            input_data: str | bytes | None = None) -> ProcessResult: ...
+            input_data: str | bytes | None = None, max_output: int = 1 << 20) -> ProcessResult: ...
 
 
 @dataclass(frozen=True)
@@ -64,10 +68,10 @@ class LocalTransport:
         return self.endpoint
 
     def run(self, command: str, *, timeout: float = 60,
-            input_data: str | bytes | None = None) -> ProcessResult:
-        payload = _control_request(command, timeout, input_data)
+            input_data: str | bytes | None = None, max_output: int = 1 << 20) -> ProcessResult:
+        payload = _control_request(command, timeout, input_data, max_output)
         require_current(self.endpoint, engine=True)
-        runner = BoundedProcessRunner(max_output=1 << 20, terminate_on_output_limit=True)
+        runner = BoundedProcessRunner(max_output=max_output, terminate_on_output_limit=True)
         environment = engine_environment(self.endpoint)
         argv = ("/bin/sh", "-c", command)
         if payload is None:
@@ -115,18 +119,19 @@ class RemoteTransport:
         return parse_owner_frame(result.stdout, revision=runtime_revision(Path(_paths.ROOT)))
 
     def run(self, command: str, *, timeout: float = 60,
-            input_data: str | bytes | None = None) -> ProcessResult:
-        payload = _control_request(command, timeout, input_data)
+            input_data: str | bytes | None = None, max_output: int = 1 << 20) -> ProcessResult:
+        payload = _control_request(command, timeout, input_data, max_output)
         from sandbox.core import _remote
 
         record = self._registration()
         result = _remote.ssh_run_bounded(
-            record, command, timeout=timeout, max_output=1 << 20,
-        ) if payload is None else self._run_with_input(record, command, timeout, payload)
+            record, command, timeout=timeout, max_output=max_output,
+        ) if payload is None else self._run_with_input(record, command, timeout, payload, max_output)
         return result
 
     @staticmethod
-    def _run_with_input(record: dict, command: str, timeout: float, payload: bytes) -> ProcessResult:
+    def _run_with_input(record: dict, command: str, timeout: float, payload: bytes,
+                        max_output: int) -> ProcessResult:
         from sandbox.core import _remote
 
         argv = tuple(_remote.ssh_command_args(record, command, multiplex=False))
@@ -134,7 +139,7 @@ class RemoteTransport:
             stream.write(payload)
             stream.seek(0)
             return BoundedProcessRunner(
-                max_output=1 << 20, terminate_on_output_limit=True,
+                max_output=max_output, terminate_on_output_limit=True,
             ).run(argv, timeout=timeout, stdin=stream.fileno(), json_output=True)
 
 

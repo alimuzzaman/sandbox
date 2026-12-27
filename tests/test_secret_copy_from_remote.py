@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -311,11 +312,14 @@ class RealCliEgressTests(Base):
         source.write_bytes(REMOTE_FIXTURE)
         source.chmod(0o600)
         (self.home / "sb-src").symlink_to(REPO)
-        # A copy of sh named sshd: the rename trick the session check must refuse.
         self.sshd = self.remote_root / "bin" / "sshd"
         self.sshd.parent.mkdir()
-        self.sshd.write_bytes(Path("/bin/sh").read_bytes())
-        self.sshd.chmod(0o755)
+        if sys.platform == "darwin":
+            # Execute sh as sshd without copying a platform-signed system binary.
+            self.sshd.symlink_to("/bin/sh")
+        else:
+            self.sshd.write_bytes(Path("/bin/sh").read_bytes())
+            self.sshd.chmod(0o755)
         self.trusted = ["python3", "-c", _TRUSTED_SESSION.format(repo=str(REPO))]
 
     def env(self, *, ssh=True):

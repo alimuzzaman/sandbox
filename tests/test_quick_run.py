@@ -301,6 +301,16 @@ class Connection(unittest.TestCase):
 class Server(unittest.TestCase):
     """Parts of the runner that the end-to-end tests cannot see from outside."""
 
+    def test_progress_reports_changed_holders_once(self):
+        progress = command.Progress()
+        with mock.patch.object(command, "say") as say:
+            for name in ("old", "old", "new", "new"):
+                progress({"status": "queued", "waiting_for": [name]})
+            progress({"status": "running", "waiting_for": None})
+        self.assertEqual(say.call_args_list, [
+            mock.call("waiting for a free slot; old"), mock.call("waiting for a free slot; new"),
+            mock.call("running")])
+
     def request(self, **changes):
         return {"trees": [{"key": "0" * 32, "name": "shop", "install": ["."]},
                           {"key": "1" * 32, "name": "core", "install": ["."]}],
@@ -349,6 +359,31 @@ class Server(unittest.TestCase):
             self.assertIn(option, clean)
         self.assertEqual(re.findall("--(?:volume|mount|cap-add) (\\S+)", clean),
                          ["DAC_OVERRIDE", "FOWNER", f"{folder}/layers:/layers"])
+
+    def test_only_the_oldest_live_waiter_polls_and_list_refreshes_the_holder(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(runner, "ROOT", folder):
+            older, newer = "1227-000001-abcdef", "1227-000002-abcdef"
+            for created, name in enumerate([older, newer]):
+                path = Path(folder, "runs", name)
+                path.mkdir(parents=True)
+                runner.write_json(str(path / "state.json"), {"id": name, "created": created, "owner": "test",
+                                                        "status": "queued", "waiting_for": ["old"]})
+            live = {older, newer}
+            with mock.patch.object(runner, "alive", side_effect=lambda path: Path(path).name in live):
+                self.assertEqual(runner.oldest_waiter(), older)
+                run = runner.Run(newer)
+                with mock.patch.object(runner, "lock") as lock, \
+                     mock.patch.object(runner.Run, "holders", return_value=["new"]), \
+                     mock.patch.object(runner.time, "sleep", side_effect=runner.Stopped):
+                    self.assertRaises(runner.Stopped, run.take_slot)
+                    lock.assert_not_called()
+                    with mock.patch.object(runner, "emit") as emit:
+                        runner.show_list({"owner": "test"})
+                        self.assertEqual(emit.call_args.kwargs["runs"][0]["waiting_for"], ["new"])
+                live.remove(older)
+                self.assertEqual(runner.oldest_waiter(), newer)
+                run.save(waiting_for=None)
+                self.assertIsNone(runner.oldest_waiter())
 
     def test_the_queue_is_asked_as_often_as_testq_does(self):
         run, naps = object.__new__(runner.Run), []

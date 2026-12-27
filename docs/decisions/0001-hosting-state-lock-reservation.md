@@ -2,7 +2,7 @@
 id: 0001
 title: Host apply reserves under a brief global lock and runs effects under the target lock only
 status: accepted
-updated: 2026-12-06
+updated: 2026-12-27
 paths:
   - sandbox/hosting/recovery/**
   - sandbox/hosting/state_partition/**
@@ -214,3 +214,4 @@ unchanged; converting remaining remotes to spec 060 per-target files
   the remote claim back first and trusts only `ok: false` refusals; destroy
   decides reserved DNS rows under its final lock; mixed-revision hazard,
   `host status` reservation view and joined list provenance documented.
+- 2026-12-27: When the host has a reservation but cannot verify a deployment, status and the failed follow point to the evidence an owner needs. The allocator still refuses the port.

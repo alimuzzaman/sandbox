@@ -113,7 +113,7 @@ class TeardownOrder(unittest.TestCase):
 
     def run_program(self, extra):
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
+            home = Path(tmp).resolve()
             deploy = home / "deploy-src"
             path = deploy / stray_base.WS
             path.mkdir(parents=True)
@@ -132,7 +132,7 @@ class TeardownOrder(unittest.TestCase):
                 calls.append((args, kwargs))
                 return real(lambda argv, timeout: (0, "", ""), *args[1:], **kwargs)
 
-            scope.update(HOME=home, DEPLOY=deploy, RUNTIME=runtime,
+            scope.update(HOME=home, HOME_AS_GIVEN=str(home), DEPLOY=deploy, RUNTIME=runtime,
                          DELETION_DIR=runtime / "deletions", hosted_site_names=lambda: set(),
                          reconcile_after_removal=lambda *a: {}, run=lambda *a: (0, "", ""),
                          teardown_workspace_stack=spy, read_mount_points=lambda: ["/"])
@@ -995,7 +995,7 @@ class ProbeRemoval(unittest.TestCase):
     """Round-3 finding 3: the host probe checks mounts and walks by descriptor."""
 
     def setUp(self):
-        self.home = Path(tempfile.mkdtemp())
+        self.home = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         self.deploy = self.home / "deploy-src"
         self.path = self.deploy / WS
@@ -1012,7 +1012,7 @@ class ProbeRemoval(unittest.TestCase):
         scope = {}
         exec(source, scope)  # noqa: S102 -- the shipped probe body, as the host runs it
         self.teardown = teardown or mock.Mock(return_value={"ok": True})
-        scope.update(HOME=self.home, DEPLOY=self.deploy, RUNTIME=runtime,
+        scope.update(HOME=self.home, HOME_AS_GIVEN=str(self.home), DEPLOY=self.deploy, RUNTIME=runtime,
                      DELETION_DIR=runtime / "deletions", hosted_site_names=lambda: set(),
                      reconcile_after_removal=lambda *a: {}, run=run or (lambda *a: (0, "", "")),
                      read_mount_points=mounts, teardown_workspace_stack=self.teardown,

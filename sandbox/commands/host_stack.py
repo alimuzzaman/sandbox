@@ -1222,6 +1222,9 @@ def _release_refused_submission(registry, store, claimed: dict, compose_project:
     return True
 
 
+_RESTORE_REF_FIELDS = ("ref", "ref_branch", "commit")
+
+
 def _restore_claim_request(claim_request: dict, prior_remote: dict | None,
                            previous: dict | None) -> dict | None:
     """The claim that puts a re-apply's remote record back as it was, or None.
@@ -1234,7 +1237,7 @@ def _restore_claim_request(claim_request: dict, prior_remote: dict | None,
         return None
     draft = json.loads(json.dumps(claim_request["record"]))
     if isinstance(prior_remote, dict) and prior_remote.get("copy_id") == draft.get("copy_id"):
-        for field in ("ref", "ref_branch", "commit"):
+        for field in _RESTORE_REF_FIELDS:
             if prior_remote.get(field) is not None:
                 draft[field] = prior_remote[field]
         draft["ports"] = dict(prior_remote.get("ports") or {})
@@ -1264,16 +1267,20 @@ def _rollback_remote_claim(store, claimed: dict, compose_project: str,
     """Release a fresh claim or restore a re-apply's; False when that is not proven."""
     try:
         if claimed.get("new"):
-            store.call("release", compose_project=compose_project,
-                       copy_id=(claimed.get("record") or {}).get("copy_id"), **_claim_guard(claimed))
-        elif restore_request is not None:
-            store.call("claim", **restore_request,
-                       expect_record=(claimed.get("record") or {}))
-        else:
+            result = store.call("release", compose_project=compose_project,
+                                copy_id=(claimed.get("record") or {}).get("copy_id"), **_claim_guard(claimed))
+            return isinstance(result, dict) and result.get("released") is True
+        if restore_request is None:
             return False
+        result = store.call("claim", **restore_request, expect_record=(claimed.get("record") or {}))
+        restored = result.get("record") if isinstance(result, dict) else None
+        expected = restore_request["record"]
+        return (isinstance(restored, dict) and result.get("new") is False
+                and restored.get("compose_project") == compose_project
+                and all(key in restored and key in expected and restored[key] == expected[key]
+                        for key in ("copy_id", "ports", "hostnames", *_RESTORE_REF_FIELDS)))
     except (hosting.HostingError, RuntimeError, OSError, subprocess.SubprocessError):
         return False
-    return True
 
 
 def _release_fresh_claim(store, claimed: dict, compose_project: str) -> None:

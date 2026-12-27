@@ -883,7 +883,7 @@ class ProspectiveProjectContextTests(unittest.TestCase):
             root = Path(tmp) / 'not-created'
             args = parser.parse_args(['project-context', '--project-dir', str(root), '--json'])
             output = io.StringIO()
-            with patch.object(sc, '_allowed_roots', return_value=[Path(tmp)]), \
+            with patch.object(sc, '_allowed_roots', return_value=[Path(tmp).resolve()]), \
                  patch.object(command, '_service', side_effect=AssertionError('no secret service')), redirect_stdout(output):
                 command.cmd_secrets({}, args)
             self.assertEqual(json.loads(output.getvalue()), {'ok': True, 'operation': 'project_context', 'allowed': True})

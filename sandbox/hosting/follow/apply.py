@@ -188,17 +188,31 @@ def _wait(process: subprocess.Popen, until: float, fired: list) -> bool:
     return True
 
 
+def _only_zombies_left(pgid: int) -> bool:
+    """On Darwin a zombie can still pin the group and cause killpg to return EPERM."""
+    try:
+        snapshot = subprocess.run(
+            ["/bin/ps", "-ax", "-o", "pgid=,stat="], check=True, capture_output=True,
+            text=True, timeout=2, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        states = [state for group, state in (line.split() for line in snapshot.stdout.splitlines())
+                  if group == str(pgid)]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return bool(states) and all(state.startswith("Z") for state in states)
+
+
 def _stop_group(process: subprocess.Popen, grace: float) -> None:
     """SIGTERM prepare's group, SIGKILL it after the grace period, then reap the leader."""
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    _wait(process, time.monotonic() + grace, [])
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if sys.platform != "darwin" or not _exited(process) or not _only_zombies_left(process.pid):
+                raise
+        if sig == signal.SIGTERM:
+            _wait(process, time.monotonic() + grace, [])
     process.wait()
 
 
@@ -238,10 +252,12 @@ def run_prepare(argv: list[str], *, cwd: Path, env: dict, timeout: int,
         else:
             process.wait()
     finally:
-        if process.returncode is None:
-            _stop_group(process, grace)
-        for number, handler in previous.items():
-            signal.signal(number, handler)
+        try:
+            if process.returncode is None:
+                _stop_group(process, grace)
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
     if timed_out:
         raise FollowError("follow_prepare_timeout", f"prepare ran past its {timeout}s limit")
     if fired:
@@ -254,6 +270,27 @@ def run_prepare(argv: list[str], *, cwd: Path, env: dict, timeout: int,
 def _default_stack_up(namespace: argparse.Namespace) -> dict:
     from sandbox.commands.host_stack import _up
     return _up(namespace)
+
+
+def _missing_port_authority(job_id: str) -> bool:
+    """Use a failed child's bounded diagnostic only to offer a read-only check."""
+    from sandbox.application.job_service import JobService
+    from sandbox.core._hosting import UNPROVEN_PORT
+    from sandbox.core._paths import RUNTIME_DIR
+    from sandbox.jobs.models import OutputQuery
+    from sandbox.jobs.registry import JobRepository
+    from sandbox.jobs.storage import JobStorage
+    try:
+        storage = JobStorage.open_existing(RUNTIME_DIR)
+        repository = JobRepository.open_existing(storage.root / "registry.sqlite3", read_only=True)
+        try:
+            service = JobService(repository, storage, components=None)
+            page = service.read_output(job_id, OutputQuery(tail_bytes=4096, max_bytes=4096))
+            return UNPROVEN_PORT in page.get("data", "")
+        finally:
+            repository.close()
+    except Exception:  # A missing or expired log must not mask the failed apply.
+        return False
 
 
 def _default_job_view(job_id: str | None) -> dict | None:
@@ -449,6 +486,12 @@ class Attempt:
                 # lease this apply itself left is its own failure, not a busy
                 # target: trying the same heads every poll would repeat it.
                 return {"status": "busy", "apply_job_id": apply_job, "reason": f"{busy} after {reason}"}
+            if lifecycle == "failed" and _missing_port_authority(apply_job):
+                command = shlex.join(["sb", "host", "status", "--remote", record["remote"],
+                                      "--name", name, "--json"])
+                return {"status": "failed", "apply_job_id": apply_job, "next_command": command,
+                        "reason": f"{reason}. Check the reserved port and deployment "
+                                  "history with host status before retrying"}
             return {"status": "failed", "apply_job_id": apply_job, "reason": reason}
         return {"status": "succeeded", "reason": None, "apply_job_id": apply_job}
 

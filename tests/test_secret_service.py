@@ -1147,7 +1147,7 @@ class ProjectContextErrorTests(unittest.TestCase):
         import sandbox_core as sc
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with mock.patch.object(sc, '_allowed_roots', return_value=[root.parent]), \
+            with mock.patch.object(sc, '_allowed_roots', return_value=[root.resolve().parent]), \
                  mock.patch.object(sc, 'load_project_config', return_value={'kind': 'compose'}) as load:
                 self.assertEqual(load_project_descriptor(root), {'kind': 'compose'})
                 load.assert_called_once_with(str(root.resolve()))

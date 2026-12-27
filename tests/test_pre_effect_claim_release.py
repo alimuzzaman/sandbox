@@ -274,6 +274,19 @@ class StackSubmissionReleaseTests(unittest.TestCase):
             return real_call(store, name, **fields)
         return patch.object(lifetime_client.StoreClient, "call", call)
 
+    def test_rollback_needs_positive_confirmation_before_removing_local_evidence(self):
+        draft = {"compose_project": "demo", "copy_id": "same", "ports": {"web": 18700},
+                 "hostnames": ["demo.example.test"], "ref": "dev", "ref_branch": "dev", "commit": "a" * 40}
+        for fresh, reply in ((True, {}), (True, {"released": False}), (False, {}),
+                             (False, {"new": False, "record": {k: v for k, v in draft.items() if k != "ref_branch"}}),
+                             (False, {"new": False, "record": dict(draft, ref_branch="another")}),
+                             (False, {"new": False, "record": dict(draft, ports={})}),
+                             (False, {"new": False, "record": dict(draft, copy_id="other")})):
+            with self.subTest(reply=reply), patch.object(lifetime_client.StoreClient, "call", return_value=reply):
+                self.assertFalse(host_stack._rollback_remote_claim(
+                    lifetime_client.StoreClient(self._store_runner, self.owner),
+                    {"new": fresh, "record": draft}, "demo", {"record": draft}))
+
     def test_failed_remote_release_keeps_local_recovery_evidence(self):
         """A fresh refusal whose remote release fails keeps the record, worktree and manifest."""
         refusal = host_stack.StackCommandError(host_stack.SUBMISSION_FAILED, "refused")

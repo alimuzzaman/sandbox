@@ -725,7 +725,7 @@ class ReclaimRunTest(unittest.TestCase):
         source = remote._program(request).split("\nACTIONS = {", 1)[0]
         scope = {}
         exec(source, scope)
-        scope.update(HOME=root, DEPLOY=checkout.parent, RUNTIME=runtime,
+        scope.update(HOME=root, HOME_AS_GIVEN=str(root), DEPLOY=checkout.parent, RUNTIME=runtime,
                      DELETION_DIR=runtime / "deletions", hosted_site_names=lambda: set(),
                      reconcile_after_removal=lambda *a: {}, run=engine,
                      read_mount_points=lambda: ["/"])
@@ -739,7 +739,7 @@ class ReclaimRunTest(unittest.TestCase):
         return result, lines
 
     def setUp(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         self.checkout = root / "deploy-src" / WS
         (self.checkout / "tests").mkdir(parents=True)

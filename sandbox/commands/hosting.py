@@ -10634,6 +10634,20 @@ def _cmd_host(cfg, args) -> None:
             (state.get("hosts") or {}).get(hosting.state_key(args.remote, validated)))
         if pending is not None:
             result["apply_reservation"] = pending
+            if (result.get("generation") == 0 and not result.get("deployed_revision")
+                    and not result.get("observed_runtime_revision")):
+                pending["guidance"] = (
+                    "No deployment is confirmed. Check the original apply job and active users. "
+                    "Use host recover only if the exact runtime is ready and the failed job has a receipt. "
+                    "Otherwise keep the reservation until ownership is proven. Recreating a disposable "
+                    "stack requires its owner's approval and can discard data.")
+                if getattr(args, "name", None):
+                    pending["next_command"] = shlex.join(
+                        ["sb", "host", "stack", "list", "--remote", args.remote, "--json"])
+                else:
+                    pending["next_command"] = shlex.join([
+                        "sb", "host", "diagnose", "--remote", args.remote, "--target",
+                        f"{validated['project']}/{validated['environment']}", "--json"])
         if args.json:
             print(json.dumps({"ok": True, **result}, sort_keys=True))
         else:
@@ -10665,6 +10679,9 @@ def _cmd_host(cfg, args) -> None:
             if pending is not None:
                 print(f"  apply reservation: {pending['state']} ({pending['operation_id']}, "
                       f"port {pending['loopback_port']}, {pending['superseded']} unresolved predecessor(s))")
+                if pending.get("guidance"):
+                    print(f"  {pending['guidance']}")
+                    print(f"  {pending['next_command']}")
             for service in result["services"]:
                 print(f"  {service['service']}: {service['state']} ({service['health']})")
             if result["health"].get("reason"):

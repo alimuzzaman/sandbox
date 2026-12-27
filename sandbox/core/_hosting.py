@@ -1092,6 +1092,9 @@ def _save_legacy_host_state(state: dict, path: Path) -> None:
         raise HostingError(f"could not save managed-host state: {exc}") from exc
 
 
+UNPROVEN_PORT = "host summary has an existing allocation without matching saved/live authority"
+
+
 def allocate_loopback_port(state: dict, key: str, *, observation=None,
                            require_observation: bool = False, owner=None,
                            gate_owner=None, gate_offset: int = 0,
@@ -1186,7 +1189,8 @@ def allocate_loopback_port(state: dict, key: str, *, observation=None,
         # number when controller state is absent. Explicit recovery must pin it
         # from failure-bound evidence before calling this allocator.
         if own_reservations and not (recorded or live):
-            refuse("host summary has an existing allocation without matching saved/live authority")
+            refuse(f"{UNPROVEN_PORT} (port {next(iter(own_reservations))}). Check the apply reservation "
+                   "and deployed revision with sb host status before retrying")
         # A summary alone is a reservation hint, never recovery authority.
         for row in observation["reservations"]:
             if row["project"] != owner["project"] or not (recorded or live):

@@ -238,16 +238,18 @@ def say(text: str) -> None:
 
 
 class Progress:
-    """Two or three lines on stderr: that it waits for a slot, and that it runs."""
+    """Report slot holder changes and run transitions on stderr."""
 
     def __init__(self) -> None:
-        self.waited = self.accepted = self.running = self.ending = False
+        self.waiting_for = ()
+        self.accepted = self.running = self.ending = False
 
     def __call__(self, state: dict) -> None:
         self.accepted = True
-        if state.get("waiting_for") and not self.waited:
-            self.waited = True
-            say("waiting for a free slot; " + "; ".join(state["waiting_for"]))
+        holders = tuple(state.get("waiting_for") or ())
+        if holders and holders != self.waiting_for:
+            say("waiting for a free slot; " + "; ".join(holders))
+        self.waiting_for = holders
         if state["status"] == "running" and not self.running:
             self.running = True
             say("running")

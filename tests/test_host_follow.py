@@ -999,7 +999,7 @@ class AttemptTests(FollowCase):
         self.calls.append(namespace)
         if namespace.plan:
             return {"slug": "dev", "hostnames": list(self.plan_hosts)}
-        return {"job_id": "apply-job-7"}
+        return {"job_id": getattr(self, "apply_id", "apply-job-7")}
 
     def job_view(self, _job_id):
         return {"lifecycle": self.lifecycles.pop(0) if len(self.lifecycles) > 1 else self.lifecycles[0],
@@ -1066,6 +1066,35 @@ class AttemptTests(FollowCase):
         self.assertFalse(result["ok"])
         self.assertTrue(result["reason"].startswith("stack_apply_failed"))
         self.assertEqual(self.store.read("dev")["state"]["failed_heads"], self.heads)
+
+    def test_unproven_allocation_reports_the_read_only_status_command(self):
+        from sandbox.core._hosting import UNPROVEN_PORT
+        from sandbox.jobs.models import JobSubmission, SourceIdentity
+        from sandbox.jobs.output import JobOutputStore
+        from sandbox.jobs.registry import JobRepository
+        from sandbox.jobs.storage import JobStorage
+
+        self.lifecycles = ["failed"]
+        storage = JobStorage(self.home, free_disk_reserve=0)
+        repository = JobRepository(storage.root / "registry.sqlite3")
+        self.addCleanup(repository.close)
+        job, _ = repository.accept(JobSubmission(
+            "test", "/p", "p", "local", "w", ("echo", "x"), 60, SourceIdentity("s")))
+        self.apply_id = job["job_id"]
+        storage.job_dir(self.apply_id, create=True)
+        output = JobOutputStore(storage, repository, self.apply_id)
+        output.append("stderr", f"error: {UNPROVEN_PORT} (port 18044)".encode())
+        with patch("sandbox.core._paths.RUNTIME_DIR", self.home), \
+             patch("sandbox.application.context.durable_job_dependencies") as start:
+            result = self.run_attempt()
+        start.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["next_command"], "sb host status --remote xspeed-dev --name dev --json")
+        state = self.store.read("dev")["state"]
+        self.assertEqual(state["last_check"]["next_command"], result["next_command"])
+        self.assertEqual(state["failed_heads"], self.heads)
+        self.assertNotIn("18044", result["reason"])
+        self.assertEqual(result["apply_job_id"], self.apply_id)
 
     def test_a_busy_compose_publish_lock_is_retried_not_failed(self):
         from sandbox.hosting.ports import LOCK_BUSY_EXIT
@@ -1603,6 +1632,21 @@ class PrepareRunnerTests(unittest.TestCase):
             run_prepare(self.script("sys.exit(3)\n"), cwd=self.work, env=self.env, timeout=60)
         self.assertEqual((raised.exception.code, raised.exception.message),
                          ("follow_prepare_failed", "prepare exited 3"))
+
+    def test_denied_group_signal_requires_evidence_that_only_zombies_remain(self):
+        from sandbox.hosting.follow import apply
+        process = SimpleNamespace(pid=42, wait=lambda: None)
+        with patch.object(sys, "platform", "darwin"), patch.object(apply, "_exited", return_value=True), \
+             patch.object(os, "killpg", side_effect=PermissionError), patch.object(subprocess, "run") as ps:
+            for rows in ("42 Z+\n42 S\n", "", "42 ?\n", "bad row format"):
+                ps.return_value.stdout = rows
+                with self.assertRaises(PermissionError):
+                    apply._stop_group(process, 0)
+            ps.return_value.stdout = "42 Z+\n17 S\n"
+            apply._stop_group(process, 0)
+            ps.side_effect = OSError
+            with self.assertRaises(PermissionError):
+                apply._stop_group(process, 0)
 
     def test_a_prepare_past_its_limit_is_stopped(self):
         started = time.monotonic()

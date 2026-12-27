@@ -4865,6 +4865,28 @@ summary without a supported legacy override also refuses allocation; ordinary
 housekeeping files are not target directories. This does not change named-stack
 port probing.
 
+If a follow reports a reserved port without matching saved or live evidence,
+run `sb host status --remote REMOTE --name NAME --json` and check
+`apply_reservation`, the generation and both revisions. Generation zero
+with no confirmed revision can mean an interrupted first apply. Inspect the
+original job and check for active users. Follow the read-only
+`apply_reservation.next_command`. For a named stack, find its slug in
+`host stack list --json` and check `uses` and `last_apply`. A later attempt
+may have replaced the original job. Only run `host diagnose` from a
+controller that holds the recorded manifest.
+If the exact runtime is ready and the failed job has its original receipt,
+use [observation-only receipt recovery](#observation-only-receipt-recovery)
+to reconcile it in place. If a different process holds the old port, check
+the explicit reassignment requirements below. A reservation alone cannot
+prove ownership. Without either proof, keep the reservation. Recreating
+a disposable stack can lose data and needs the owner's approval.
+
+The local owner and endpoint clients use a compressed, hex-encoded reply
+inside the bounded process channel. This keeps the exact record needed
+for rollback. Direct SSH still compresses long replies.
+If a reply cannot be decoded, the diagnostic gives the operation, exit
+status, byte counts and any truncation. It omits both output streams.
+
 A failed partial apply can explicitly replace its conflicting managed port:
 
 For an existing rendered stack, a Tailnet owner CLI may start in a staged

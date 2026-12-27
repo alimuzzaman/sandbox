@@ -400,6 +400,7 @@ def watch(request, seconds=None):
     """Send each change of the state, then the logs and files. Ends when the client is gone."""
     run, last, began = run_dir(request["id"]), None, time.time()
     said = began
+    holders, next_check = None, 0
     while True:
         living = alive(run)
         state = read_json(os.path.join(run, "state.json"))
@@ -414,8 +415,13 @@ def watch(request, seconds=None):
             return
         if state["status"] != "done" and not living:
             containers_gone(request["id"], tries=5)
-            state.update(status="done", result="lost", exit_code=125)
+            state.update(status="done", result="lost", exit_code=125, waiting_for=None)
             state["notes"].append("the run ended without a result; the server may have restarted")
+        if state["status"] == "queued" and state.get("waiting_for"):
+            now = time.monotonic()
+            if now >= next_check:
+                holders, next_check = Run.holders(), now + QUEUE_STEP
+            state["waiting_for"] = holders
         if state != last:
             emit("state", state=state)
             last, said = state, time.time()
@@ -485,20 +491,44 @@ def stop(request):
 
 
 def show_list(request):
-    rows = []
+    rows, holders = [], None
     parent = os.path.join(ROOT, "runs")
     for name in sorted(os.listdir(parent)) if os.path.isdir(parent) else ():
         state = read_json(os.path.join(parent, name, "state.json"))
         if state is None:
             continue
         if state["status"] != "done" and not alive(os.path.join(parent, name)):
-            state.update(status="done", result="lost", exit_code=125)
+            state.update(status="done", result="lost", exit_code=125, waiting_for=None)
+        if state["status"] == "queued" and state.get("waiting_for"):
+            if holders is None:
+                holders = Run.holders()
+            state["waiting_for"] = holders
         state["yours"] = state.pop("owner") == request["owner"]
         rows.append(state)
     emit("list", runs=rows)
 
 
 # -- the run itself, in a process of its own ----------------------------------
+
+def oldest_waiter():
+    """Choose from runs whose queued state is published and whose lease is still held."""
+    parent = os.path.join(ROOT, "runs")
+    first = None
+    for name in os.listdir(parent) if os.path.isdir(parent) else ():
+        if not RUN_ID.fullmatch(name):
+            continue
+        run = os.path.join(parent, name)
+        state = read_json(os.path.join(run, "state.json"))
+        if not isinstance(state, dict) or state.get("status") != "queued" or state.get("waiting_for", ()) is None:
+            continue  # A queued run with waiting_for=None already has a slot and is preparing packages.
+        created = state.get("created")
+        if type(created) not in (float, int):
+            continue
+        order = (created, name)
+        if (first is None or order < first) and alive(run):
+            first = order
+    return first[1] if first is not None else None
+
 
 class Run:
     def __init__(self, run_id):
@@ -525,7 +555,8 @@ class Run:
         with open(os.path.join(QUEUE, "log"), "a") as stream:
             stream.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), text))
 
-    def holders(self):
+    @staticmethod
+    def holders():
         """What the queue's log says about each slot; the lock itself does not name its holder."""
         last = {}
         try:
@@ -546,25 +577,29 @@ class Run:
         return found
 
     def take_slot(self):
-        deadline, told = time.time() + QUEUE_SECONDS, False
+        deadline, told = time.monotonic() + QUEUE_SECONDS, False
         turn = None
         try:
             while True:
-                # One waiting run looks for a slot, the others for its place, so ~/bin/testq gets its share.
-                turn = turn or lock(os.path.join(ROOT, "locks", "queue"), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                for number in SLOTS if turn else ():
+                if time.monotonic() >= deadline:
+                    raise Refused("no free slot in %d minutes" % (QUEUE_SECONDS // 60))
+                if turn is None:
+                    first = oldest_waiter()
+                    if first is None or first == self.id:
+                        turn = lock(os.path.join(ROOT, "locks", "queue"), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Only the oldest waiter probes the shared slots, at testq's pace.
+                for number in SLOTS if turn is not None else ():
                     handle = lock(os.path.join(QUEUE, "slot%d.lock" % number), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if handle is not None:
                         self.slot = (number, handle)
                         self.queue_log("slot%d pid=%d sb-run %s %s" % (number, os.getpid(), self.id,
                                                                        self.state["project"]))
+                        self.save(waiting_for=None)  # Leave the queue before handing off the polling lock.
                         return
                 if not told:
                     self.save(waiting_for=self.holders())
                     told = True
-                if time.time() > deadline:
-                    raise Refused("no free slot in %d minutes" % (QUEUE_SECONDS // 60))
-                time.sleep(QUEUE_STEP + random.random() if turn else .5)
+                time.sleep(QUEUE_STEP + random.random() if turn is not None else .5)
         finally:
             if turn is not None:
                 os.close(turn)
@@ -877,7 +912,6 @@ class Run:
         try:
             self.save(pid=os.getpid())
             self.take_slot()
-            self.save(waiting_for=None)
             layers = self.packages()
             self.save(status="running")
             count = len(self.request["steps"])

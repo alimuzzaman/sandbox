@@ -75,6 +75,62 @@ class PackedProgramTest(unittest.TestCase):
         self.assertEqual(run(packed), run(client.program()))
         self.assertLess(len(packed), len(client.program()) / 2)
 
+    def test_owner_keeps_exact_rollback_fields_and_large_compressed_inventory(self):
+        from sandbox.services.process import BoundedProcessRunner
+        label = "1//" + "a" * 16
+        program = ("import json\nprint(json.dumps({'ok': True, 'result': "
+                   "{'owner': %r, 'rows': ['entry'] * 130000}}))" % label)
+
+        def process(command, **options):
+            result = BoundedProcessRunner(max_output=options["max_output"]).run(
+                [sys.executable, "-c", shlex.split(command)[2]],
+                env=synthetic_environment(), timeout=10)
+            self.assertLess(len(result.stdout), 1 << 20)
+            return result
+
+        owner = mock.Mock()
+        owner.process_bounded.side_effect = process
+        client._packed_program.cache_clear()
+        self.addCleanup(client._packed_program.cache_clear)
+        with mock.patch.object(client, "program", return_value=program), \
+             mock.patch("sandbox.core._remote._owner_host_target", return_value=owner):
+            result = client.StoreClient(client.ssh_runner(owner), None).list()
+        self.assertEqual(result, {"owner": label, "rows": ["entry"] * 130000})
+        owner.process_bounded.assert_called_once()
+
+    def test_endpoint_retains_the_owner_frame_budget_and_rejects_excess(self):
+        from sandbox.hosting.endpoints import transport
+        endpoint = mock.Mock()
+        client.endpoint_runner(endpoint)("unused", "{}")
+        limit = endpoint.run.call_args.kwargs["max_output"]
+        self.assertEqual(limit, (1 << 20) * 3 // 2)
+        self.assertEqual(transport._control_request("test", 10, "{}", limit), b"{}")
+        with self.assertRaises(transport.EndpointRefusal):
+            transport._control_request("test", 10, "{}", limit + 1)
+
+    def test_partial_replies_cannot_confirm_a_store_operation(self):
+        for reply in ('{"ok":true}', '{"ok":false}', '{"ok":true,"result":[]}', '{"ok":true,"result":{}}', "h:ff"):
+            with self.subTest(reply=reply), self.assertRaises(client.LifetimeRefusal):
+                client.StoreClient(lambda *_: subprocess.CompletedProcess([], 0, reply, ""), None).list()
+        owner = mock.Mock()
+        result = subprocess.CompletedProcess([], 0, '{"ok":true,"result":{}}', "")
+        result.stdout_truncated, result.stderr_truncated = True, False
+        owner.process_bounded.return_value = result
+        with mock.patch("sandbox.core._remote._owner_host_target", return_value=owner), \
+             mock.patch("sandbox.hosting.server_cli_target.withhold_owner_completion") as fence, \
+             self.assertRaisesRegex(client.LifetimeRefusal, "stdout .* truncated"):
+            client.StoreClient(client.ssh_runner(owner), None).list()
+        fence.assert_called_once_with(owner)
+
+    def test_bad_store_response_does_not_publish_the_tail_or_retry(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "z:broken", "private fragment"))
+        with self.assertRaises(client.LifetimeRefusal) as caught:
+            client.StoreClient(run, None).list()
+        self.assertIn("stdout 8 bytes", str(caught.exception))
+        self.assertNotIn("private fragment", str(caught.exception))
+        self.assertNotIn("z:broken", str(caught.exception))
+        run.assert_called_once()
+
     def test_a_long_store_reply_travels_compressed_and_reads_the_same(self):
         answer = {"ok": True, "result": {"records": ["row"] * 5000}}
         program = "import json, sys\nsys.stdout.write(json.dumps(%r) + '\\n')\nsys.exit(3)" % answer

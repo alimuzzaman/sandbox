@@ -215,7 +215,8 @@ def _kick(server: _Server, name: str, *, wait: bool, limit: int, clock=time.mono
             if reason == "waiting_after_failure" or poll.get("next_command"):
                 # These commits were built before and failed: that build says why.
                 return failed(attempt, attempt.get("reason"), heads=heads,
-                              error="these commits already failed; push a fix, or build them again with next_cmd",
+                              error=("these commits failed. Check next_cmd before retrying" if poll.get("next_command")
+                                     else "these commits already failed; push a fix, or build them again with next_cmd"),
                               next_cmd=poll.get("next_command")
                               or server.command("follow", "run-now", "--name", name))
             next_cmd = server.command("stack", "ttl", "--name", name, "--ttl", "7d", "--confirm") \

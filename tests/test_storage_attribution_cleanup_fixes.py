@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from sandbox.commands import ui_dash
 from sandbox.hosting import destroy
 from sandbox.remote_runtime import host_inventory, releases
 from sandbox.resources import reclaim
+from sandbox.resources import workspace_teardown
 from sandbox.resources.cleanup_routine import units as routine_units
 from sandbox.resources.remote import LocalProbeAdapter, _program
 from sandbox.workspaces.repository import WorkspaceRepository
@@ -322,7 +324,45 @@ class WebCleanupEndpointAndInventoryTests(unittest.TestCase):
         self.assertIsNone(host_inventory._slow_probes[LocalProbeAdapter]["value"])
 
 
+def read_mount_points():
+    # The generated remote walker embeds this reader in place of Linux's mount table.
+    return ["/"]
+
+
 class HostingDestroySourceCleanupTests(unittest.TestCase):
+    def _run_host_shell(self, root, command, *, shell="bash"):
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "python3").symlink_to(sys.executable)
+        if sys.platform.startswith("linux"):
+            return run_test_process(
+                [shell, "-c", command], env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+                capture_output=True, text=True, timeout=60,
+            )
+        flock = bin_dir / "flock"
+        # Acquire the real kernel lock on the descriptor opened by the shell.
+        lock_fd = "import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)"
+        flock.write_text(
+            "#!/bin/sh\n"
+            'if [ "$#" != 4 ] || [ "$1" != -x ] || [ "$2" != -w ]; then exit 2; fi\n'
+            f'exec python3 -I -c {shlex.quote(lock_fd)} "$4"\n'
+        )
+        flock.chmod(0o755)
+        return run_test_process(
+            [shell, "-c", command], env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+            capture_output=True, text=True, timeout=60,
+        )
+
+    def _destroy_command(self, paths, *, remove_source):
+        if sys.platform.startswith("linux"):
+            return destroy._remote_teardown_command(
+                "sandbox-host-site-sandbox", paths, remove_source=remove_source,
+            )
+        with mock.patch.object(workspace_teardown, "read_mount_points", new=read_mount_points):
+            return destroy._remote_teardown_command(
+                "sandbox-host-site-sandbox", paths, remove_source=remove_source,
+            )
+
     def test_source_lock_opens_with_a_symlinked_home(self):
         from sandbox.hosting.target_lease import open_source_lock, source_lock_path
 
@@ -334,9 +374,8 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
             alias.symlink_to(home)
             initial = source_lock_path(str(home), "site")
             linked = source_lock_path(str(alias), "site")
-            result = run_test_process(
-                ["sh", "-c", open_source_lock(linked) + " && flock -x -w 1 8"],
-                capture_output=True, text=True,
+            result = self._run_host_shell(
+                root, open_source_lock(linked) + " && flock -x -w 1 8", shell="sh",
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(Path(initial).samefile(linked))
@@ -344,7 +383,7 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
     def _run_teardown(self, *, remove_source: bool, sibling_env: bool = False,
                       working_dir_label: str = "", sibling_apply: bool = False):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             fake = root / "bin" / "docker"
             fake.parent.mkdir()
             label_line = working_dir_label.replace("'", "'\"'\"'")
@@ -360,7 +399,7 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
                 "exit 0\n"
             )
             fake.chmod(0o755)
-            paths = destroy._paths(tmp, "site", "sandbox")
+            paths = destroy._paths(str(root), "site", "sandbox")
             Path(paths["runtime"]).mkdir(parents=True)
             if sibling_env:
                 (Path(paths["project_runtime"]) / "production").mkdir(parents=True)
@@ -371,14 +410,8 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
             Path(paths["source"]).mkdir(parents=True)
             (Path(paths["source"]) / "index.php").write_text("<?php\n")
 
-            cmd = destroy._remote_teardown_command(
-                "sandbox-host-site-sandbox", paths, remove_source=remove_source,
-            )
-            result = run_test_process(
-                ["bash", "-c", cmd],
-                env={"PATH": f"{fake.parent}:/usr/bin:/bin"},
-                capture_output=True, text=True,
-            )
+            cmd = self._destroy_command(paths, remove_source=remove_source)
+            result = self._run_host_shell(root, cmd)
             return (
                 result,
                 Path(paths["runtime"]).exists(),
@@ -412,8 +445,8 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
 
     def test_preserves_deploy_src_when_another_container_uses_its_working_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            paths = destroy._paths(tmp, "site", "sandbox")
+            root = Path(tmp).resolve()
+            paths = destroy._paths(str(root), "site", "sandbox")
             fake = root / "bin" / "docker"
             fake.parent.mkdir()
             fake.write_text(
@@ -430,14 +463,8 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
             fake.chmod(0o755)
             Path(paths["runtime"]).mkdir(parents=True)
             Path(paths["source"]).mkdir(parents=True)
-            cmd = destroy._remote_teardown_command(
-                "sandbox-host-site-sandbox", paths, remove_source=True,
-            )
-            result = run_test_process(
-                ["bash", "-c", cmd],
-                env={"PATH": f"{fake.parent}:/usr/bin:/bin"},
-                capture_output=True, text=True,
-            )
+            cmd = self._destroy_command(paths, remove_source=True)
+            result = self._run_host_shell(root, cmd)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(Path(paths["runtime"]).exists())
             self.assertTrue(Path(paths["source"]).exists())
@@ -445,8 +472,8 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
     def _run_with_flaky_inspect(self, failures):
         """A container another job removes between `docker ps -aq` and `docker inspect`."""
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            paths = destroy._paths(tmp, "site", "sandbox")
+            root = Path(tmp).resolve()
+            paths = destroy._paths(str(root), "site", "sandbox")
             fake = root / "bin" / "docker"
             fake.parent.mkdir()
             count = root / "inspect-count"
@@ -464,9 +491,8 @@ class HostingDestroySourceCleanupTests(unittest.TestCase):
             fake.chmod(0o755)
             Path(paths["runtime"]).mkdir(parents=True)
             Path(paths["source"]).mkdir(parents=True)
-            cmd = destroy._remote_teardown_command("sandbox-host-site-sandbox", paths, remove_source=True)
-            result = run_test_process(["bash", "-c", cmd], env={"PATH": f"{fake.parent}:/usr/bin:/bin"},
-                                      capture_output=True, text=True, timeout=60)
+            cmd = self._destroy_command(paths, remove_source=True)
+            result = self._run_host_shell(root, cmd)
             return result, Path(paths["source"]).exists(), int(count.read_text())
 
     def test_a_container_removed_during_the_listing_is_listed_again(self):

@@ -88,9 +88,11 @@ A run goes on when the connection drops, and `sb run` connects again by itself.
 Ctrl-C ends the waiting, not the run.
 
 A server takes two runs at a time. `sb run` uses the two slots of `~/bin/testq`
-(`~/testq/slot1.lock` and `slot2.lock`), so runs by hand count too. When both are
-taken it says who has them and waits up to two hours. It looks every 10 seconds,
-as `testq` does, so neither gets a free slot more easily.
+(`~/testq/slot1.lock` and `slot2.lock`), so runs by hand count too. A run waits
+up to two hours. The oldest queued `sb run` checks for a free slot about every
+10 seconds, matching `testq`'s polling pace. `sb run --wait ID` and
+`sb run --list --json` show the latest holders reported by the queue log.
+While waiting, the terminal prints the holders again when they change.
 
 ## Exit codes
 

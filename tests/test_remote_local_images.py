@@ -1482,6 +1482,61 @@ with patch.object(transport._remote,'resolve_sandbox_home',return_value=str(home
         self.reservation()
         self.assertEqual(self.transfer()['resumed_bytes'],0)
 
+
+def local_chunk_program(program: str) -> str:
+    """Run the Linux worker's protocol over native sockets in macOS fixtures."""
+    if sys.platform != "darwin":
+        return program
+
+    # Keep the peer UID check and real SCM_RIGHTS transfer. A relative socket
+    # path in the private fixture root fits sockaddr_un even with a long TMPDIR.
+    adapter = '''
+def darwin_chunk_address(root, nonce):
+    import os
+
+    os.chdir(root)
+    return '.test-upload-' + nonce
+
+def bind_darwin_chunk_socket(listener, root, nonce):
+    import atexit
+    import os
+
+    address = darwin_chunk_address(root, nonce)
+    listener.bind(address)
+    atexit.register(os.unlink, os.path.join(root, address))
+
+def darwin_chunk_peer_uid(peer):
+    import ctypes
+    import os
+
+    uid = ctypes.c_uint32()
+    gid = ctypes.c_uint32()
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.getpeereid(peer.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return uid.value
+'''
+    substitutions = (
+        (r"peer.connect('\0sandbox-upload-'+nonce)", "peer.connect(darwin_chunk_address(root, nonce))"),
+        (r"listener.bind('\0sandbox-upload-'+nonce)", "bind_darwin_chunk_socket(listener, root, nonce)"),
+        (
+            "struct.unpack('3i',peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1]",
+            "darwin_chunk_peer_uid(peer)",
+        ),
+        (",socket.MSG_CMSG_CLOEXEC)", ")"),
+        (
+            "        try:\n            private(fence)",
+            "        try:\n            os.set_inheritable(fence, False)\n            private(fence)",
+        ),
+    )
+    for original, replacement in substitutions:
+        if program.count(original) != 1:
+            raise AssertionError(f"expected one worker socket operation matching {original!r}")
+        program = program.replace(original, replacement)
+    return adapter + "\n" + program
+
+
 class LocalChunkConnections:
     """Local process adapter; network-pool behavior is tested independently."""
     def __init__(self,entry,streams,remaining,cancelled):pass
@@ -1528,6 +1583,11 @@ class CoordinatorSlotHandoffTests(unittest.TestCase):
 class ChunkUploadTests(unittest.TestCase):
     def setUp(self):
         import hashlib
+        from sandbox.transports import chunk_local_images
+
+        self.enterContext(patch.object(
+            chunk_local_images, 'PROGRAM', local_chunk_program(chunk_local_images.PROGRAM),
+        ))
         self.fixture=ResumableWorkerTests();self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.f=self.fixture
@@ -1581,7 +1641,6 @@ class ChunkUploadTests(unittest.TestCase):
             target.write_bytes(self.f.archive.read_bytes()[item['offset']:item['offset']+item['bytes']]);target.chmod(0o600)
         return manifest,plan
 
-    @unittest.skipUnless(sys.platform.startswith('linux'),'coordinator uses Linux abstract sockets and SO_PEERCRED')
     def test_back_to_back_receiver_waits_for_draining_slot(self):
         from sandbox.transports import chunk_local_images
         # Hold every finished receiver's slot for a while after its EOF, so the
@@ -1704,14 +1763,19 @@ import json,os,shlex,signal,sys
 from pathlib import Path
 from unittest.mock import patch
 from sandbox.transports import remote_local_images as transport,chunk_local_images as chunks
-from tests.test_remote_local_images import LocalChunkConnections
+from tests.test_remote_local_images import LocalChunkConnections, local_chunk_program
 home=Path(sys.argv[1]);archive=Path(sys.argv[2]);ctx=json.loads(sys.argv[3]);chunks.CHUNK_BYTES=65536
 artifact={'archive':archive.name,'archive_bytes':ctx['archive_bytes'],'archive_sha256':ctx['bundle_digest'],'members':['image-1']}
 def command(entry,value,**kwargs):
  argv=shlex.split(value);argv[0]=sys.executable;return argv
 def progress(line):
  if 'chunks 1/' in line:os.kill(os.getpid(),signal.SIGKILL)
-with patch.object(transport._remote,'resolve_sandbox_home',return_value=str(home)),patch.object(transport._remote,'ssh_command_args',side_effect=command),patch.object(chunks,'UploadConnections',LocalChunkConnections):
+with (
+ patch.object(transport._remote,'resolve_sandbox_home',return_value=str(home)),
+ patch.object(transport._remote,'ssh_command_args',side_effect=command),
+ patch.object(chunks,'UploadConnections',LocalChunkConnections),
+ patch.object(chunks,'PROGRAM',local_chunk_program(chunks.PROGRAM)),
+):
  with transport.target_image_lease('local','app','development',ctx['receipt_digest'],entry={}) as lease:
   transport.load_archive('local',archive,artifact,timeout=15,entry={},reservation_id=sys.argv[4],resume_context=ctx,upload_streams=8,progress=progress,cancelled=lease.lost)
 '''
@@ -1885,11 +1949,20 @@ with patch.object(transport._remote,'resolve_sandbox_home',return_value=str(home
         # Kill the actual worker inside the first write to its private temp.
         program=chunks.PROGRAM.replace('\n chunk_runtime(status)\n', """
  import os,signal
+ original_open=os.open
  original_write=os.write
+ manifest_fd=None
+ def track_manifest(path,*args,**kwargs):
+  global manifest_fd
+  fd=original_open(path,*args,**kwargs)
+  if os.path.basename(os.fspath(path)).startswith('.manifest-'):
+   manifest_fd=fd
+  return fd
  def crash(fd,data):
-  if '/.manifest-' in os.readlink('/proc/self/fd/'+str(fd)):
+  if fd==manifest_fd:
    original_write(fd,bytes(data[:5]));os.kill(os.getpid(),signal.SIGKILL)
   return original_write(fd,data)
+ os.open=track_manifest
  os.write=crash
  chunk_runtime(status)
 """)

@@ -4142,7 +4142,10 @@ Remote instance inventory and teardown are explicit and name-scoped:
 
 Use the inventory instead of guessing a runtime directory. Deletion targets
 one validated instance name and lets the remote Sandbox CLI remove its own
-runtime, volume, config block, and registry identity.
+runtime, volume, config block, and registry identity. Use the complete Compose
+workspace name returned by `ensure`, including its suffix (up to 63 characters).
+The 31-character limit still applies to WordPress names.
+
 # Secure private image staging (Feature 050)
 
 `sb host stage` is a confirmation-gated boundary between image trust and host

@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Operations
+- Remote instance deletion accepts the full Compose workspace name printed by `ensure`. A dry run validates the name too.
 - Job listings show the operation and time spent waiting and running. Missing metrics return a structured error. Remote readiness distinguishes the scheduler, stack and storage limits. Storage status reports when an older scan accounts for more than current disk usage.
 - Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.
 - Update remotes to control protocol 40 to use the new job responses.

@@ -859,6 +859,16 @@ class TestRemoteInstanceControl(unittest.TestCase):
         self.assertNotIn("secret-token", json.dumps(rows))
         self.assertNotIn("bearer-secret", json.dumps(rows))
 
+    def test_remote_delete_preview_checks_the_name_before_any_delete(self):
+        import sandbox.commands.instances_cmd as commands
+        args = types.SimpleNamespace(action="delete", name="a" * 64, dry_run=True,
+                                     remote="remote-a", local=False, json=True)
+        with mock.patch("sandbox.core._remote.get_remote", return_value={"provisioned": True}), \
+                mock.patch("sandbox.core._remote.delete_remote_instance") as delete, \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            commands.cmd_instance({}, args)
+        delete.assert_not_called()
+
     def test_remote_delete_requires_exact_name_and_yes(self):
         import sandbox.commands.instances_cmd as commands
 

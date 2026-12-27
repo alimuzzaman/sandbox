@@ -1086,6 +1086,10 @@ def _cmd_instance(cfg, args) -> None:
         if not entry or not entry.get("provisioned"):
             die(f"remote '{remote_name}' is not registered and provisioned")
         if getattr(args, "dry_run", False):
+            try:
+                remote_runtime.validate_remote_delete_name(name)
+            except ValueError as exc:
+                die(str(exc))
             # Validates the conditional arguments as the real delete would,
             # then stops: nothing is sent to the remote.
             _creation_context_argument(args)

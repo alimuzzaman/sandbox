@@ -2495,11 +2495,18 @@ def instance_route_hosts(remote: dict, port: int, *, incarnation: str | None = N
     return hosts
 
 
+def validate_remote_delete_name(name: str) -> None:
+    # WordPress names can contain underscores. Compose workspace IDs can
+    # have a 38-character family followed by -workspace- and 14 hex digits.
+    if not isinstance(name, str) or not re.fullmatch(
+            r"[a-z0-9](?:[a-z0-9_-]{0,30}|[a-z0-9-]{0,62})", name):
+        raise ValueError("invalid remote Sandbox instance name")
+
+
 def delete_remote_instance(remote: dict, instance_name: str, *,
                            creation_context=None, expected_incarnation=None) -> None:
     """Delete precisely one named remote Sandbox instance and its Docker data."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", instance_name or ""):
-        raise ValueError("invalid remote Sandbox instance name")
+    validate_remote_delete_name(instance_name)
     sb = remote_sb_path(remote)
     if (creation_context is None) != (expected_incarnation is None):
         raise ValueError('conditional_instance_delete_requires_context_and_incarnation')

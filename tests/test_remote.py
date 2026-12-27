@@ -3406,6 +3406,24 @@ class TestRemotePreviewInstances(unittest.TestCase):
         self.assertIn("instance delete preview-a --yes", mock_ssh_run.call_args[0][1])
 
 
+    @patch("sandbox.core._remote.remote_sb_path", return_value="/test/sb")
+    @patch("sandbox.core._remote.ssh_run")
+    def test_delete_accepts_a_full_compose_workspace_id(self, run, _path):
+        from sandbox.runtimes.compose import ComposeAdapter
+        run.return_value = _completed(returncode=0)
+        for family in ("sbproof1227-audit1227", "a" * 38):
+            name = ComposeAdapter._runtime_id("/test/" + family + "-workspace-" + "a" * 14,
+                                              "default", set())
+            self.assertGreater(len(name), 31)
+            sr.delete_remote_instance({}, name)
+            self.assertEqual(shlex.split(run.call_args.args[1]),
+                             ["/test/sb", "instance", "delete", name, "--yes", "--local"])
+        for invalid in ("a" * 64, "a" * 31 + "_", "a/b", "-flag", "a;id", "a\n", None):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                sr.delete_remote_instance({}, invalid)
+        self.assertEqual(run.call_count, 2)
+
+
 class TestStopRemoteMcpServer(unittest.TestCase):
     @patch("sandbox.core._remote.ssh_run")
     def test_stop_targets_only_the_proven_service_unit(self, mock_ssh_run):

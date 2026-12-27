@@ -87,7 +87,9 @@ updated through the supported lifecycle.
 
 `job-list` and one-shot `job-status` (without `--wait`) show a fixed `operation` label and `timing` in
 seconds. Use the operation label to compare like jobs, such as `host stack up`
-or `host status`. Other server CLI jobs show `server-cli`. The labels carry no
+or `host status`. Other server CLI jobs show `server-cli`. Compose and WordPress
+commands use `runtime-exec` and `wordpress-exec`. A detached resource scan
+uses `resource-scan`. The labels carry no
 paths, arguments or output. `accepted_to_start_seconds` measures how long
 the host took to start the job. `queued_seconds` covers its last recorded queue
 entry through start or pre-start completion. `run_seconds` covers start

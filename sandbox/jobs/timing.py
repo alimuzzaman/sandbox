@@ -25,7 +25,8 @@ _HOST_OPERATIONS = {"host " + action for action in _HOST_ACTIONS} | {
     for subaction in subactions
 }
 _JOB_OPERATIONS = {
-    "ci", "e2e", "exec", "matrix", "plan", "plugin-check", "resources", "server-cli", "test",
+    "ci", "e2e", "exec", "matrix", "plan", "plugin-check", "resource-scan", "resources",
+    "runtime-exec", "server-cli", "test", "wordpress-exec",
 }
 
 

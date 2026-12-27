@@ -60,6 +60,15 @@ class JobCliTests(unittest.TestCase):
         self.assertEqual(row["timing"], {"accepted_to_start_seconds": None, "queued_seconds": 120.15,
                                          "run_seconds": None, "total_seconds": 120.25})
 
+    def test_job_list_names_the_runtime_and_detached_scan_without_printing_argv(self):
+        from sandbox.jobs.listing import job_page
+
+        for kind in ("runtime-exec", "wordpress-exec", "resource-scan", "unknown-private-kind"):
+            row = job_page([{"kind": kind, "job_id": "a" * 32, "command_json": '["privatevalue"]'}],
+                           limit=1, has_more=False)["jobs"][0]
+            self.assertEqual(row.get("operation"), None if kind == "unknown-private-kind" else kind)
+            self.assertNotIn("command_json", row)
+
     def test_mcp_old_page_is_unknown_and_cursor_remains_opaque(self):
         import base64
         tool = _load_mcp_jobs_tool()

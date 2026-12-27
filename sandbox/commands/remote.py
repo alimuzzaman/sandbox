@@ -763,7 +763,7 @@ def _cmd_readiness(args, as_json: bool) -> None:
     run for the project at all."""
     from sandbox.readiness import check
     project_dir = getattr(args, "project_dir", None) or os.getcwd()
-    data = check.run(project_dir, getattr(args, "name", None))
+    data = check.run(project_dir, getattr(args, "name", None), include_disk_safeguards=True)
     first = (data.get("rows") or [{}])[0]
     if first.get("aspect") == "registration" and first.get("reason") == "invalid_project":
         payload = {"ok": False, "action": "readiness", "data": data,
@@ -776,8 +776,17 @@ def _cmd_readiness(args, as_json: bool) -> None:
     else:
         print(f"remote: {data.get('remote') or '(local)'}"
               f"  selection: {data.get('remote_selection') or '-'}")
-        if "storage_floor_gb" in data:
-            print(f"  storage floor: {data['storage_floor_gb']} GB")
+        if safeguards := data.get("disk_safeguards"):
+            stack = safeguards["hosted_stack_min_free_bytes"]
+            scheduler = safeguards["job_scheduler_min_free_mb"]
+            reservation = safeguards["remote_reservation_floor_gb"]
+            stack_text = "unknown" if stack is None else f"{stack / 1024 ** 3:g} GiB free"
+            scheduler_text = "unknown" if scheduler is None else f"{scheduler} MiB free"
+            reservation_text = ("unknown" if reservation is None else
+                                "disabled" if reservation == 0 else f"{reservation} GiB free after reservations")
+            print(f"  Hosted stack admission minimum: {stack_text}")
+            print(f"  Job scheduler minimum: {scheduler_text}")
+            print(f"  Remote storage reservation floor: {reservation_text}")
         for item in data.get("rows") or []:
             detail = item.get("reason") or item.get("probe_state") or ""
             line = f"  {item['aspect']:<22} {item['state']:<15} {detail}"

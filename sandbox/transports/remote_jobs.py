@@ -66,7 +66,7 @@ class RemoteJobTransportError(RuntimeError):
         """Return a redacted envelope when a remote control call has no receipt."""
         allowed_operations = {
             "exec", "test", "job-output", "job-status", "job-list", "job-cancel",
-            "job-retry", "job-cleanup", "job-artifacts", "job-artifact-get",
+            "job-retry", "job-cleanup", "job-artifacts", "job-artifact-get", "job-metrics",
         }
         operation = operation if operation in allowed_operations else "job"
         return {
@@ -1660,6 +1660,15 @@ class RemoteJobTransport:
         else:
             result = self._run(remote, self._remote_command(remote, command), timeout=timeout)
         payload = _last_json(getattr(result, "stdout", ""))
+        if (len(argv) >= 2 and argv[0] == "job-metrics" and getattr(result, "returncode", 1) == 1
+                and payload is not None and payload.get("ok") is False
+                and payload.get("job_id") == argv[1]):
+            from sandbox.jobs import metrics
+            code, reason = payload.get("code"), payload.get("reason")
+            if code == "metrics_unavailable" and isinstance(reason, str) and reason in metrics.UNAVAILABLE:
+                return metrics.unavailable(argv[1], reason)
+            if code == "job_not_found":
+                return metrics.job_not_found(argv[1])
         if getattr(result, "returncode", 1) != 0 or not payload or not _control_succeeded(payload):
             error = RemoteJobTransportError(
                 f"remote job control operation failed: {_error_detail(payload, result)}")
@@ -1767,7 +1776,18 @@ class RemoteJobTransport:
         raise terminal
 
     def metrics(self, remote_name: str, job_id: str, *, limit: int = 500) -> dict:
-        return self.control(remote_name, ["job-metrics", job_id, "--limit", str(limit)])
+        result = self.control(remote_name, ["job-metrics", job_id, "--limit", str(limit)])
+        if result.get("ok") is False:
+            return result
+        if (result.get("ok") is not True or result.get("job_id") != job_id
+                or not isinstance(result.get("samples"), list)
+                or any(not isinstance(sample, dict) for sample in result["samples"])):
+            raise RemoteJobTransportError("invalid job-metrics response")
+        # Older hosts report an empty file as a successful read.
+        if not result["samples"]:
+            from sandbox.jobs.metrics import unavailable
+            return unavailable(job_id, "pending")
+        return result
 
     def artifacts(self, remote_name: str, job_id: str) -> dict:
         return self.control(remote_name, ["job-artifacts", job_id])

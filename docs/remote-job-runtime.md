@@ -85,6 +85,16 @@ unknown. A response above the existing 1 MiB transport limit fails with a safe
 `response_too_large` diagnostic; use a smaller limit until that controller is
 updated through the supported lifecycle.
 
+`job-list` and one-shot `job-status` (without `--wait`) show a fixed `operation` label and `timing` in
+seconds. Use the operation label to compare like jobs, such as `host stack up`
+or `host status`. Other server CLI jobs show `server-cli`. The labels carry no
+paths, arguments or output. `accepted_to_start_seconds` measures how long
+the host took to start the job. `queued_seconds` covers its last recorded queue
+entry through start or pre-start completion. `run_seconds` covers start
+through finish, and `total_seconds` covers acceptance through finish. An
+interval with a missing endpoint or a clock reversal is `null`. These times
+start at host acceptance, after client connection and source transfer.
+
 Cancellation can be repeated while a job is cancelling. `job-cancel JOB --force`
 revalidates the original process identity and escalates to its owned group.
 A concurrent terminal transition returns its observed result without signaling a
@@ -459,6 +469,23 @@ does not finish is `unknown` (`timeout`). A project with no remote reports
 every row `not_applicable`. When capacity is `missing_pool_evidence` and the
 range inventory is complete, `data.proposed_range` carries a range and its
 `assign_command`.
+
+Explicit readiness also shows the three disk safeguards in
+`data.disk_safeguards`.
+
+- `hosted_stack_min_free_bytes` is the hosted stack admission minimum from
+  `sb host stack limits --remote NAME`. The default is 20 GiB.
+- `job_scheduler_min_free_mb` is the job scheduler's minimum before starting
+  work, from `sb job-policy --remote NAME`. The setting uses MiB and defaults
+  to 2,048 MiB.
+- `remote_reservation_floor_gb` is the configured free space in GiB that covered
+  source transfers and jobs must leave after accounting for reservations.
+  Zero disables this configured floor. Operations with their own storage
+  admission rules still apply those rules.
+
+An unreadable policy is `null`. These are policy values for different admission
+points and filesystems, so the readiness rows can be ready while an individual
+operation later refuses for lack of space.
 
 Every remote submission (`test`, `run_tests`, `e2e`, `ci run`, `exec
 --remote`, `job-start`, `job-matrix`, detached resource jobs, `ensure
@@ -984,10 +1011,15 @@ become sorted deterministic tar archives with normalized metadata. Retrieve arti
 CLI file retrieval downloads every bounded chunk to a same-directory temporary file,
 validates total size and SHA-256, then atomically publishes it; MCP returns one bounded
 chunk with next-offset metadata. Offset must be non-negative and page size 1..1 MiB.
-Cleanup removes the authoritative `metrics.jsonl`, retains audit rows, marks removed output
-and metrics unavailable, and marks artifacts expired; post-cleanup metric reads fail
-`metrics_unavailable`. Never delete a workspace or job directory by
-hand: the registry and lease store must remain authoritative.
+Cleanup removes the authoritative `metrics.jsonl`, retains audit rows, marks
+removed output and metrics unavailable, and marks artifacts expired. Use
+`sb job-metrics JOB --json` locally or with `--remote NAME`. A successful read
+returns `ok: true` and `samples`. If the retained samples are unavailable,
+the CLI exits 1 with `code: metrics_unavailable`, an empty `samples` array
+and `reason` set to `missing`, `expired` or `unreadable`. Before the first sample
+of an active job, the reason is `pending` and `retryable` is true. An unknown job
+returns `job_not_found`. Transport failures carry their own error codes. Use
+Sandbox cleanup commands so the registry and lease store stay authoritative.
 
 ## Remote CI
 

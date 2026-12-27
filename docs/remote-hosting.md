@@ -812,6 +812,11 @@ reported as `rollback_incomplete` rather than being presented as recovery.
 services; it does not hold an SSH stream open. If a declared service is absent from
 the deployed Compose configuration, the output includes a bounded `[missing service:
 NAME]` diagnostic and still returns logs for the services that are present.
+The reader masks recognized WP-CLI password prompts and echoed responses before
+showing the tail. Container reads include an extra line of context. The apply
+log reader checks the latest bounded block before selecting the requested lines.
+If the beginning of a source's log was cut, the reader hides its first nonblank
+line because it could be an answer to an earlier prompt.
 Configure Cloudflare with `./sb connect cloudflare`, which
 stores the token in `~/.zshrc.secrets` (owner-only and outside Git), and record the VPS
 public address with `./sb remote set-origin myvps --ipv4 <address>` (or pass `--ipv4`/`--ipv6`

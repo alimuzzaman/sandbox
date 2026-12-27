@@ -30,7 +30,7 @@ from sandbox.jobs.process import (ProcessIdentity, capture_process_identity,
                                   signal_owned_process_group, verify_owned_process_identity,
                                   verify_process_identity, is_boot_session_identity,
                                   process_absence_proven)
-from sandbox.jobs.registry import JobTransitionConflict
+from sandbox.jobs.registry import JobNotFound, JobTransitionConflict
 from sandbox.jobs.scheduler import HOST_WIDE_REFUSALS, WorkspaceBusy
 from sandbox.sync.projection import ProjectionPending, ProjectionTerminal
 
@@ -1537,11 +1537,30 @@ class JobService:
         return self.repository.snapshot(job_id)["artifacts"]
 
     def read_metrics(self, job_id: str, *, limit: int = 500):
-        from sandbox.jobs.metrics import read
-        metrics = self.repository.snapshot(job_id).get("metrics")
-        if metrics is not None and not metrics.get("available", True):
-            raise RuntimeError("metrics_unavailable")
-        return {"ok": True, "job_id": job_id, "samples": read(self.storage, job_id, limit=limit)}
+        from sandbox.jobs import metrics
+        try:
+            index = self.repository.snapshot(job_id).get("metrics")
+        except JobNotFound:
+            return metrics.job_not_found(job_id)
+        if index is not None and not index.get("available", True):
+            return metrics.unavailable(job_id, "expired")
+        try:
+            samples = metrics.read(self.storage, job_id, limit=limit)
+        except (OSError, ValueError):
+            return metrics.unavailable(job_id, "unreadable")
+        if not samples:
+            # Cleanup can remove the file between the index and file reads.
+            try:
+                snapshot = self.repository.snapshot(job_id)
+            except JobNotFound:
+                return metrics.job_not_found(job_id)
+            index = snapshot.get("metrics")
+            reason = "expired" if index is not None and not index.get("available", True) else "missing"
+            if reason == "missing" and snapshot.get("lifecycle") in (
+                    Lifecycle.ACCEPTED, Lifecycle.QUEUED, Lifecycle.RUNNING, Lifecycle.CANCELLING):
+                reason = "pending"
+            return metrics.unavailable(job_id, reason)
+        return {"ok": True, "job_id": job_id, "samples": samples}
 
     def _capture_read_completion(self, job_id: str) -> tuple:
         """Observe retained completion, not the running publication interval."""

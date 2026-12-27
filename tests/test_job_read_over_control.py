@@ -272,6 +272,8 @@ class ServerTest(unittest.TestCase):
 
         def request(_remote_record, _path, *, timeout, payload):
             sent.append(job_read.checked_argv(payload))
+            if sent[-1][0] == "job-metrics":
+                return answer(stdout=json.dumps({"ok": True, "job_id": JOB, "samples": [{"timestamp": 1}]}))
             return answer(stdout='{"ok": true, "jobs": [], "artifacts": []}\n')
         with mock.patch.object(_remote, "_remote_control_request", side_effect=request):
             transport.status("box", JOB)

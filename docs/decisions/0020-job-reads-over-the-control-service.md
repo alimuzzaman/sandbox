@@ -2,7 +2,7 @@
 id: 0020
 title: Job reads on a joined remote go over the control service, not SSH
 status: proposed
-updated: 2026-12-24
+updated: 2026-12-27
 paths:
   - sandbox/remote_runtime/job_read.py
   - sandbox/transports/remote_jobs.py
@@ -26,7 +26,9 @@ commands on a joined remote. Every other command keeps using SSH.
 - A call never uses an answer from another machine or service than the one the
   registration recorded.
 - A login from before a Tailnet switch is never used later (0016).
-- Older servers and clients keep working, with the same control protocol number.
+- Job reads still fall back to SSH on older servers. Protocol 40 raises the
+  minimum for `job.exec` to 40. An empty sample list from a protocol 39 host
+  cannot distinguish an active job from missing data, so clients allow a retry.
 
 ## Decisions & Rejected Alternatives
 
@@ -98,3 +100,4 @@ commands on a joined remote. Every other command keeps using SSH.
   is 3 s and the server limit 10 s, both plus the wait (they were 10 s and a fixed
   45 s). The access log names the command. Added what the three names do not
   prove, and what a failed try costs.
+- 2026-12-27: Protocol 40 preserves typed job metrics errors, including a retryable pending result before the first sample. Job list and one-shot status expose durations and fixed operation names without command arguments.

@@ -622,6 +622,29 @@ class EndToEnd(unittest.TestCase):
         (self.project / "composer.lock").write_text('{"packages": [], "x": 1}')
         self.assertEqual(installs(), 2)
 
+    def test_explicit_composer_install_reports_a_lock_omitted_by_git(self):
+        (self.project / ".gitignore").write_text("composer.lock\n")
+        (self.project / "composer.json").write_text("{}")
+        (self.project / "composer.lock").write_text('{"packages": []}')
+        code, answer, _ = self.json("--php", "8.3", "--install", "--", "true")
+        self.assertEqual((code, answer["result"]), (125, "refused"))
+        self.assertIn("shop/composer.lock", answer["notes"][0])
+        self.assertFalse((self.fake / "docker.log").exists())
+
+        (self.project / "vendor").mkdir()
+        (self.project / "vendor/autoload.php").write_text("sent with source\n")
+        code, answer, _ = self.json("--php", "8.3", "--install", "--", "cat vendor/autoload.php")
+        self.assertEqual((code, self.log(answer)), (0, "sent with source\n"))
+        self.assertFalse((self.fake / "composer.log").exists())
+
+    def test_explicit_npm_install_reports_missing_nested_lock_before_running(self):
+        (self.project / "app").mkdir()
+        (self.project / "app/package.json").write_text("{}")
+        code, answer, _ = self.json("--node", "22", "--install", "app", "--", "true")
+        self.assertEqual((code, answer["result"]), (125, "refused"))
+        self.assertIn("shop/app/package-lock.json", answer["notes"][0])
+        self.assertFalse((self.fake / "docker.log").exists())
+
     def test_clean_up_removes_only_old_folders_of_its_own(self):
         self.json("--php", "8.3", "--", "true")
         run = next((self.server / "runs").iterdir())

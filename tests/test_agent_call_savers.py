@@ -19,7 +19,7 @@ from sandbox.application.job_wait import JobObserver
 from sandbox.commands import host_stack, jobs_runtime
 from sandbox.commands import hosting as hosting_cmd
 from sandbox.hosting import host_wait, server_cli_dispatch, server_logs
-from tests.subprocess_support import run_test_process
+from tests.subprocess_support import run_test_process, synthetic_environment
 
 JOB, CHILD = "a" * 32, "b" * 32
 
@@ -158,8 +158,8 @@ class ServerRecordedLogsTests(unittest.TestCase):
         output, commands = self.read()
         self.assertEqual(output, "web  | ready\n")
         self.assertIn("label=com.docker.compose.project=sandbox-host-site-sandbox", commands[0])
-        self.assertIn(f"docker logs --tail 20 {'1' * 12} ", commands[1])
-        self.assertIn(f"docker logs --tail 20 {'2' * 12} ", commands[1])
+        self.assertIn(f"docker logs --tail 21 {'1' * 12} ", commands[1])
+        self.assertIn(f"docker logs --tail 21 {'2' * 12} ", commands[1])
         for left_out in ("3" * 12, "4" * 12, "bad;name", "not-an-id"):
             self.assertNotIn(left_out, commands[1])
 
@@ -170,12 +170,27 @@ class ServerRecordedLogsTests(unittest.TestCase):
         with self.assertRaisesRegex(hosting_cmd.hosting.HostingError, "it has: db, sandbox-login, web"):
             self.read(service="nope")
 
+    def test_replicas_each_keep_their_own_log_tail(self):
+        first, second = "1" * 12, "2" * 12
+
+        def run(command):
+            if command.startswith("docker ps"):
+                return f"{first} web\n{second} web\n"
+            self.assertIn(f"web.{first}  | ", command)
+            self.assertIn(f"web.{second}  | ", command)
+            return (f"web.{first}  | older one\nweb.{first}  | ready one\n"
+                    f"web.{second}  | older two\nweb.{second}  | ready two\n")
+
+        result = server_logs.read_containers(run, "site", "sandbox", lines=1, service="web")
+        self.assertEqual(result, f"web.{first}  | ready one\nweb.{second}  | ready two\n")
+
     def test_logs_fall_back_to_the_servers_record_and_redact(self):
         args = SimpleNamespace(
             action="logs", image_action=None, remote="box", name="pr-7", target=None, project_dir=None,
             environment=None, service="web", lines=5, apply_log=False, json=True)
 
-        def run(_entry, command, timeout=0):
+        def run(_entry, command, timeout=0, *, private_output=False):
+            self.assertEqual(private_output, "config --services" not in command)
             return (f"{'1' * 12} web\n" if command.startswith("docker ps")
                     else "web  | Authorization: Bearer abcdefghijklmnop123456\n")
         out = io.StringIO()
@@ -189,14 +204,15 @@ class ServerRecordedLogsTests(unittest.TestCase):
         self.assertEqual((payload["ok"], payload["project"]), (True, "site-pr-7"))
         self.assertNotIn("abcdefghijklmnop123456", payload["output"])
 
-    def fallback(self, apply_log, text):
+    def fallback(self, apply_log, text, *, lines=50):
         """``host logs --json`` through the server's record, with ``text`` as what the server sends."""
         args = SimpleNamespace(
             action="logs", image_action=None, remote="box", name="pr-7", target=None, project_dir=None,
-            environment=None, service=None, lines=50, apply_log=apply_log, json=True)
+            environment=None, service=None, lines=lines, apply_log=apply_log, json=True)
         commands, out = [], io.StringIO()
 
-        def run(_entry, command, timeout=0):
+        def run(_entry, command, timeout=0, *, private_output=False):
+            self.assertEqual(private_output, "config --services" not in command)
             commands.append(command)
             return f"{'1' * 12} web\n" if command.startswith("docker ps") else text
         with patch.object(hosting_cmd.remote, "get_remote", return_value={"ssh": "h", "provisioned": True}), \
@@ -207,6 +223,86 @@ class ServerRecordedLogsTests(unittest.TestCase):
                 patch.object(hosting_cmd, "_remote_checked", side_effect=run), redirect_stdout(out):
             hosting_cmd.cmd_host({}, args)
         return json.loads(out.getvalue())["output"], commands[-1]
+
+    def test_requested_tail_uses_the_extra_line_to_redact_prompt_responses(self):
+        prompt = "2/3 [--admin_password=<password>] (Admin password.): "
+        response = "synthetic first; synthetic last"
+        result, command = self.fallback(True, f"{prompt}\n{response}\n", lines=1)
+        self.assertIn(server_logs.CAPPED, command)
+        self.assertEqual(result, "[REDACTED]\n")
+
+        result, command = self.fallback(
+            False, f"init | {prompt}\nweb  | ready\ninit | {response}\n", lines=1)
+        self.assertIn("docker logs --tail 2", command)
+        self.assertEqual(result, "web  | ready\ninit | [REDACTED]\n")
+
+    def test_container_tail_drops_a_reply_whose_prompt_precedes_blank_context(self):
+        container = "1" * 12
+        response = "synthetic orphan reply"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / container).write_text(
+                "1/2 [--admin_password=<password>] (Admin password.): \n\n\n"
+                f"{response}\nready\n")
+            fake_docker = root / "docker"
+            fake_docker.write_text(
+                f"#!/bin/sh\nif [ \"$1\" = ps ]; then printf '%s init\\n' '{container}'; "
+                'else exec tail -n "$3" "$LOG_FIXTURE/$4"; fi\n')
+            fake_docker.chmod(0o755)
+            environment = synthetic_environment({"PATH": f"{root}:/usr/bin:/bin", "LOG_FIXTURE": directory})
+
+            def run(command):
+                result = run_test_process(["sh", "-c", command], env=environment, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            result = server_logs.read_containers(run, "site", "sandbox", lines=2, service=None)
+        self.assertNotIn(response, result)
+        self.assertTrue(result.endswith("init  | ready\n"))
+
+    def test_apply_reader_keeps_prompt_context_through_blank_and_interleaved_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "apply.log"
+            log.write_text("init | 1/2 [--admin_password=<password>] (Admin password.): \n"
+                           "other | work\ninit | \nother | more\ninit | synthetic orphan reply\n")
+            result = run_test_process(
+                ["sh", "-c", hosting_cmd._host_apply_log_read_command(str(log), 1)],
+                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(server_logs.safe_output(result.stdout, lines=1), "init | [REDACTED]\n")
+
+    def test_capped_apply_log_hides_ambiguous_service_prefixes(self):
+        text = "x" * 150 + "\nweb | busy\nweb | synthetic-sentinel\nstatus\nready\ndone\n"
+        with patch.object(server_logs, "MAX_READ_BYTES", 128):
+            result = server_logs.safe_output(text[-129:], lines=8)
+        self.assertNotIn("sentinel", result)
+        self.assertTrue(result.endswith("done\n"))
+
+    def test_failed_container_reads_propagate_through_both_pipelines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "docker"
+            fake.write_text(
+                "#!/bin/sh\nprintf 'partial log\\n'\ncase $4 in 111111111111) exit 17;; esac\n")
+            fake.chmod(0o755)
+            environment = synthetic_environment({"PATH": f"{directory}:/usr/bin:/bin"})
+            def run(command):
+                if command.startswith("docker ps"):
+                    return "111111111111 a\n222222222222 b\n"
+                result = run_test_process(["sh", "-c", command], env=environment,
+                                          capture_output=True, text=True)
+                self.assertEqual(result.returncode, 17)
+                return ""
+            server_logs.read_containers(run, "site", "sandbox", lines=5, service=None)
+
+    def test_byte_capped_read_drops_a_possible_orphan_reply_for_each_source(self):
+        text = ("x" * 150 + "\n"
+                "web  | synthetic orphan reply one\ninit | synthetic orphan reply two\n"
+                "web  | ready\ninit | installed\n")
+        with patch.object(server_logs, "MAX_READ_BYTES", 128):
+            result = server_logs.safe_output(text[-129:], by_service=True)
+        self.assertTrue(result.startswith("[older output not shown"))
+        self.assertNotIn("synthetic orphan reply", result)
+        self.assertTrue(result.endswith("web  | ready\ninit | installed\n"))
 
     def test_recorded_logs_and_old_apply_logs_are_redacted_and_bounded(self):
         secret = "synthetic" + "Planted0123456789"
@@ -249,7 +345,7 @@ class ServerRecordedLogsTests(unittest.TestCase):
             for prefix in ("", "web  | "):
                 with self.subTest(case=name, prefix=prefix):
                     text = "".join(f"{prefix}{line}\n" for line in lines)
-                    output = server_logs.safe_output(text[-(read_cut + 1):])
+                    output = server_logs.safe_output(text[-(read_cut + 1):], by_service=bool(prefix))
                     self.assertNotIn("SyntheticKeyLine", output)
                     self.assertIn("after", output)
                     self.assertLessEqual(len(output), shown_cut + 100)
@@ -276,14 +372,15 @@ class ServerRecordedLogsTests(unittest.TestCase):
             "service": "web", "background_services": ["worker"], "init_services": []}}
         commands = []
 
-        def run(_entry, command, timeout=0):
+        def run(_entry, command, timeout=0, *, private_output=False):
+            self.assertEqual(private_output, "config --services" not in command)
             commands.append(command)
             return "web\nworker\ndb\n" if "config --services" in command else "db | ok\n"
         with patch.object(hosting_cmd.remote, "resolve_sandbox_home", return_value="/srv"), \
                 patch.object(hosting_cmd, "_compose_prefix", return_value="docker compose"), \
                 patch.object(hosting_cmd, "_remote_checked", side_effect=run):
             hosting_cmd._read_host_logs(validated, {}, lines=5, service="db")
-            self.assertTrue(commands[-1].endswith("--tail 5 db"))
+            self.assertIn("--tail 6 db | tail -c 1048576", commands[-1])
             with self.assertRaisesRegex(hosting_cmd.hosting.HostingError, "no service 'x'"):
                 hosting_cmd._read_host_logs(validated, {}, lines=5, service="x")
 

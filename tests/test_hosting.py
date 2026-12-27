@@ -1834,6 +1834,26 @@ class TestHostingManifest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid apply-log phase"):
             hosting_cmd._logged_remote_command("true", "/tmp/apply.log", phase="bad;phase")
 
+    def test_log_read_allows_a_split_utf8_character_at_the_byte_limit(self):
+        with patch.object(hosting_cmd.remote, "ssh_run", return_value=subprocess.CompletedProcess(
+                "logs", 0, b"\x80\x80\nready\n", b"")) as run:
+            text = hosting_cmd._remote_checked({}, "logs", private_output=True)
+        self.assertEqual(run.call_args.kwargs["input_data"], b"")
+        self.assertTrue(text.endswith("\nready\n"))
+
+    def test_log_read_failure_never_includes_partial_output(self):
+        for failure in (subprocess.TimeoutExpired("logs", 60, b"sentinel", b"sentinel"),
+                        subprocess.CompletedProcess("logs", 1, "sentinel", "sentinel"),
+                        subprocess.CompletedProcess("logs", 255, "sentinel", "sentinel")):
+            with patch.object(hosting_cmd.remote, "ssh_run") as run:
+                if isinstance(failure, Exception):
+                    run.side_effect = failure
+                else:
+                    run.return_value = failure
+                with self.assertRaises(RuntimeError) as exc:
+                    hosting_cmd._remote_checked({}, "logs", private_output=True)
+                self.assertNotIn("sentinel", str(exc.exception))
+
     def test_apply_log_read_reports_absent_file_without_generic_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             existing = Path(directory) / "apply.log"
@@ -1843,7 +1863,7 @@ class TestHostingManifest(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(read.returncode, 0, read.stderr)
-            self.assertEqual(read.stdout, "phase two\nphase three\n")
+            self.assertEqual(read.stdout, "phase one\nphase two\nphase three\n")
 
             missing = Path(directory) / "missing.log"
             absent = run_test_process(
@@ -3357,7 +3377,10 @@ class TestHostingManifest(unittest.TestCase):
         self.assertIn("--profile '*' config --services", commands[0])
         self.assertIn("docker compose", commands[1])
         self.assertIn("-p sandbox-host-example-site-production", commands[1])
-        self.assertIn("--profile '*' logs --no-color --tail 75 web worker migrate", commands[1])
+        self.assertTrue(remote_checked.call_args_list[1].kwargs["private_output"])
+        self.assertIn("--profile '*' logs --no-color --tail 76 web worker migrate | tail -c 1048576",
+                      shlex.split(commands[1])[-2])
+        self.assertTrue(commands[1].endswith(" 2>/dev/null"))
 
     @patch("sandbox.commands.hosting.remote.resolve_sandbox_home", return_value="/srv/sandbox")
     @patch("sandbox.commands.hosting._remote_checked",
@@ -3379,7 +3402,7 @@ class TestHostingManifest(unittest.TestCase):
         self.assertIn("web | ready", output)
         commands = [call.args[1] for call in remote_checked.call_args_list]
         self.assertIn("config --services", commands[0])
-        self.assertIn("logs --no-color --tail 50 web", commands[1])
+        self.assertIn("logs --no-color --tail 51 web", commands[1])
 
     @patch("sandbox.commands.hosting.remote.resolve_sandbox_home", return_value="/srv/sandbox")
     @patch("sandbox.commands.hosting._remote_checked", return_value="apply line 1\napply line 2\n")
@@ -3404,7 +3427,7 @@ class TestHostingManifest(unittest.TestCase):
         self.assertEqual(len(commands), 1)
         self.assertIn("if [ -f", commands[0])
         self.assertIn("&& [ -r", commands[0])
-        self.assertIn("then tail -n 20", commands[0])
+        self.assertIn("then tail -c", commands[0])
         data = json.loads(output_buf.getvalue())
         self.assertTrue(data["ok"])
         self.assertEqual(data["output"], "apply line 1\napply line 2\n")

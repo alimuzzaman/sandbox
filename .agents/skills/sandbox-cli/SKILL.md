@@ -68,11 +68,9 @@ sb job-retry <id> --remote <R> --request-id <new-id> --json   # terminal jobs on
 sb deploy --remote <R> --ensure --expose
 ```
 
-- `sb run` replaces `ssh` + `nohup` + `sleep`: one call sends the files (committed or not), runs in
-  throwaway containers, waits and prints a short result. Exit 75: run the printed `--wait` command, never
-  start it again. For a WordPress site or a database use jobs ([quick run](../../docs/quick-run.md)).
-- Remote submission deploys the exact local working tree first, with uncommitted and untracked
-  files. Named workspaces are reusable; matrix cells use isolated labels and explicit cleanup.
+- [`sb run`](../../docs/quick-run.md) sends current files to throwaway containers. For `--install`, send the lock file or installed dependencies. On exit 75 resume with `--wait`.
+- Use jobs for WordPress or databases. Remote submission sends the exact local working tree, including uncommitted and untracked files.
+- Named workspaces are reusable. Matrix cells use isolated labels and explicit cleanup.
 - Do not poll. Run the receipt's `resume_cmd` once, or its longer `background_wait_cmd` in
   a background shell. Exit 75 (`pending`): run `resume_cmd` again, never resubmit. Lost
   output is `acceptance_unknown`: replay the identical `--request-id`, never a new one.

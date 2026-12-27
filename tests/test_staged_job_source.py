@@ -471,7 +471,9 @@ class SubmitTests(_Base):
         (self.local / "who.txt").write_text("edited")
         self.capabilities = [*self.BASIC, staged_source.CONTRACT]
         self.commands, self.pushes, self.answer = [], 0, lambda words, run: run()
-        self.environment = {**os.environ, "SANDBOX_HOME": str(self.root / "home"), "PYTHONDONTWRITEBYTECODE": "1"}
+        from tests.subprocess_support import synthetic_environment
+        self.environment = synthetic_environment({"SANDBOX_HOME": str(self.root / "home"),
+                                                  "PYTHONDONTWRITEBYTECODE": "1"})
 
     def ssh(self, _remote_record, command, timeout=30, input_data=None):
         words = shlex.split(command)

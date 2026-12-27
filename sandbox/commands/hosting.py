@@ -988,7 +988,8 @@ def _classify_remote_kill(entry: dict, output_tail: str,
 
 def _remote_checked(entry: dict, command: str, timeout: int = 180, *,
                    progress=None, log_path: str | None = None,
-                   log_phase: str = "unclassified", input_data=None) -> str:
+                   log_phase: str = "unclassified", input_data=None,
+                   private_output: bool = False) -> str:
     if input_data is not None and (progress is not None or log_path):
         raise ValueError("a streamed remote command cannot take input")
     owner_logged = bool(log_path) and is_owner_target(entry)
@@ -1003,9 +1004,15 @@ def _remote_checked(entry: dict, command: str, timeout: int = 180, *,
             result = remote.ssh_stream(entry, command, timeout=timeout,
                                        on_line=progress)
         else:
+            # A byte cap can split a UTF-8 sequence. Ask for raw output
+            # and decode after checking that the command succeeded.
+            if private_output and input_data is None:
+                input_data = b""
             stdin = {} if input_data is None else {"input_data": input_data}
             result = remote.ssh_run(entry, command, timeout=timeout, **stdin)
     except subprocess.TimeoutExpired as exc:
+        if private_output:
+            raise RuntimeError(f"remote log read timed out after {timeout} seconds") from None
         partial = "\n".join(
             value for value in (
                 _decode_timeout_output(getattr(exc, "stdout", None)),
@@ -1017,6 +1024,10 @@ def _remote_checked(entry: dict, command: str, timeout: int = 180, *,
         raise RuntimeError(
             f"remote command timed out after {timeout} seconds{suffix}"
         ) from None
+    if private_output and result.returncode:
+        if result.returncode == 44:
+            raise RuntimeError("apply log unavailable: protected file is absent or unreadable")
+        raise RuntimeError(f"remote log read failed (exit {result.returncode})")
     if result.returncode == _SSH_TRANSPORT_EXIT and not is_owner_target(entry):
         # ssh's own failure code: the link dropped, so the remote phase may
         # still have finished. Never report this as a known command failure.
@@ -1038,6 +1049,8 @@ def _remote_checked(entry: dict, command: str, timeout: int = 180, *,
             message, phase=log_phase, exit_code=result.returncode,
             kill_evidence=evidence,
         )
+    if private_output and isinstance(result.stdout, bytes):
+        return result.stdout.decode("utf-8", "replace")
     return result.stdout or ""
 
 
@@ -2910,7 +2923,7 @@ def _verify_remote_derived_environment(entry: dict, validated: dict,
 
 
 def _read_host_logs(validated: dict, entry: dict, *, lines: int, service: str | None = None) -> str:
-    from sandbox.hosting.server_logs import check_lines, pick_service
+    from sandbox.hosting.server_logs import CAPPED, check_lines, pick_service, safe_output
     check_lines(lines)
     home = remote.resolve_sandbox_home(entry)
     source_dir = f"{home}/deploy-src/hosts/{validated['project']}"
@@ -2948,11 +2961,12 @@ def _read_host_logs(validated: dict, entry: dict, *, lines: int, service: str | 
     ]
     if present:
         service_args = " ".join(shlex.quote(name) for name in present)
-        chunks.append(_remote_checked(
-            entry,
-            f"{prefix} --profile '*' logs --no-color --tail {lines} {service_args}",
-            timeout=60,
-        ))
+        command = f"{prefix} --profile '*' logs --no-color --tail {lines + 1} {service_args} | {CAPPED}"
+        logs = _remote_checked(
+            entry, "bash -o pipefail -c " + shlex.quote(command) + " 2>/dev/null",
+            timeout=60, private_output=True,
+        )
+        chunks.append(safe_output(logs, lines=lines, by_service=True))
     if not chunks:
         chunks.append("[no declared services found in deployed compose configuration]\n")
     return remote.redact_text("".join(chunks))
@@ -3001,7 +3015,7 @@ def _server_recorded_logs(args) -> dict | None:
         output = _read_apply_log(entry, project, environment, args.lines)
     else:
         output = server_logs.read_containers(
-            lambda command: _remote_checked(entry, command, timeout=60),
+            lambda command: _remote_checked(entry, command, timeout=60, private_output=True),
             project, environment, lines=args.lines, service=getattr(args, "service", None))
     return {"ok": True, "project": project, "environment": environment, "output": output}
 
@@ -3010,7 +3024,8 @@ def _read_apply_log(entry: dict, project: str, environment: str, lines: int) -> 
     """The end of a target's apply log. Older logs were written before redaction, so redact here."""
     from sandbox.hosting.server_logs import safe_output
     path = f"{remote.resolve_sandbox_home(entry)}/runtime/hosts/{project}/{environment}/apply.log"
-    return safe_output(_remote_checked(entry, _host_apply_log_read_command(path, lines), timeout=60))
+    return safe_output(_remote_checked(entry, _host_apply_log_read_command(path, lines),
+                                       timeout=60, private_output=True), lines=lines)
 
 
 def _host_apply_log_read_command(path: str, lines: int) -> str:
@@ -3021,7 +3036,7 @@ def _host_apply_log_read_command(path: str, lines: int) -> str:
     quoted_path = shlex.quote(path)
     return (
         f"if [ -f {quoted_path} ] && [ -r {quoted_path} ]; then "
-        f"tail -n {lines} {quoted_path} | {CAPPED}; else "
+        f"{CAPPED} {quoted_path}; else "
         "printf '%s\\n' '[Sandbox] apply log unavailable: protected file is absent or unreadable' >&2; "
         "exit 44; fi"
     )

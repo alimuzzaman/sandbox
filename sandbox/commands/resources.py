@@ -1238,8 +1238,12 @@ def _emit_storage_groups(report: dict, remote: str | None) -> None:
         size = "not measured" if measured is None else _human_bytes(measured)
         live = "  (measured now)" if item.get("source") == "live" and measured is not None else ""
         print(f"  {size:>14}  {item.get('label')}{live}")
-    print(f"  {_human_bytes(report.get('unexplained_bytes')):>14}  unexplained")
-    if age is not None:
+    if overage := report.get("overage_bytes"):
+        print(f"  {_human_bytes(overage):>14}  measured groups exceed current disk usage")
+        print(f"    Refresh the scan to compare measurements taken closer together: {scan}")
+    else:
+        print(f"  {_human_bytes(report.get('unexplained_bytes')):>14}  unexplained")
+    if age is not None and not overage:
         print("    look at: data written since that scan, and deleted files a process still "
               f"holds open (--deep lists them). New scan: {scan}")
 
@@ -2310,7 +2314,8 @@ def cmd_resources(_cfg, args) -> None:
         registration = get_remote(args.remote) or {}
         payload.setdefault("data", {})["storage_floor_gb"] = registration.get("storage_floor_gb", 0)
         if not args.json:
-            print(f"storage floor: {registration.get('storage_floor_gb', 0)} GB")
+            floor = registration.get("storage_floor_gb", 0)
+            print("remote storage reservation floor: " + (f"{floor} GiB" if floor else "disabled"))
     _emit(payload, bool(args.json))
     if not payload.get("ok"):
         raise SystemExit(1)

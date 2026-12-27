@@ -2382,13 +2382,16 @@ def storage_groups(used_bytes):
          less(sizes.get("/"), *known), "index"),
     )]
     created = entry.get("created_at")
+    grouped_bytes = sum(item["bytes"] or 0 for item in groups)
+    difference = used_bytes - grouped_bytes
     return {
         "index_age_seconds": max(int(time.time() - created), 0)
         if isinstance(created, (int, float)) else None,
         "index_complete": complete,
         "groups": groups,
-        "unexplained_bytes": max(
-            used_bytes - sum(item["bytes"] or 0 for item in groups), 0),
+        "grouped_bytes": grouped_bytes,
+        "unexplained_bytes": max(difference, 0),
+        "overage_bytes": max(-difference, 0),
     }
 
 

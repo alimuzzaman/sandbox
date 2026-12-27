@@ -875,6 +875,8 @@ def cmd_job_status(_cfg, args) -> None:
         if not wait_succeeded(summary):
             raise SystemExit(wait_failure_exit_code(summary))
         return
+    from sandbox.jobs.timing import job_timing, timing_text
+    result.update(job_timing(result))
     if args.json:
         print(json.dumps({"ok": True, **result}, sort_keys=True))
         return
@@ -885,6 +887,8 @@ def cmd_job_status(_cfg, args) -> None:
                                             "source": result.get("deadline_source")}
     print(f"{result['job_id']} {result['lifecycle']} ({result['health']}) target={target_name} "
           f"workspace={workspace} deadline={deadline.get('seconds')}s source={deadline.get('source')}")
+    if timings := timing_text(result):
+        print(f"  {timings}")
     if details := digest.status_text(result):
         print(details)
 
@@ -1080,8 +1084,9 @@ def cmd_job_list(_cfg, args) -> None:
     if getattr(args, "json", False):
         print(json.dumps(envelope, sort_keys=True))
     else:
+        from sandbox.jobs.timing import timing_text
         for item in envelope["jobs"]:
-            print(f"{item['job_id']} {item['lifecycle']} {item['workspace_label']}")
+            print(f"{item['job_id']} {item['lifecycle']} {item['workspace_label']}  {timing_text(item)}".rstrip())
         if envelope["page"]["next_cursor"]:
             print("Next: --cursor-job-id " + envelope["page"]["next_cursor"])
         if envelope.get("slots") is not None:
@@ -1158,16 +1163,24 @@ def cmd_job_cleanup(_cfg, args) -> None:
 def cmd_job_metrics(_cfg, args) -> None:
     if args.remote:
         from sandbox.core import _remote
-        from sandbox.transports.remote_jobs import RemoteJobTransport
-        result = RemoteJobTransport(deploy=_remote.deploy_exact_working_tree, ssh_run=_remote.ssh_run,
-            remote_lookup=_remote.get_remote, remote_sb_path=_remote.remote_sb_path).metrics(args.remote, args.job_id, limit=args.limit)
+        from sandbox.transports.remote_jobs import RemoteJobTransport, RemoteJobTransportError
+        try:
+            result = RemoteJobTransport(deploy=_remote.deploy_exact_working_tree, ssh_run=_remote.ssh_run,
+                remote_lookup=_remote.get_remote, remote_sb_path=_remote.remote_sb_path).metrics(
+                    args.remote, args.job_id, limit=args.limit)
+        except RemoteJobTransportError as exc:
+            _remote_job_transport_failure(exc, args, "job-metrics")
     else:
         result = durable_job_dependencies()["job_service"].read_metrics(args.job_id, limit=args.limit)
     if args.json:
-        print(json.dumps(result, sort_keys=True))
+        _emit_json_line(result)
+    elif not result["ok"]:
+        _die(f"{result['code']}: {result['error']}")
     else:
         for item in result["samples"]:
             print(json.dumps(item, sort_keys=True))
+    if not result["ok"]:
+        raise SystemExit(1)
 
 
 @_remote_home_cached

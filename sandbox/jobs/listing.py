@@ -7,6 +7,7 @@ import math
 
 from sandbox.services.redaction import redact_structure
 from sandbox.jobs.models import validate_job_id
+from sandbox.jobs.timing import job_timing
 
 
 MAX_JOB_PAGE_BYTES = 512 * 1024
@@ -42,6 +43,7 @@ def compact_job(row: dict) -> dict:
     validate_job_id(result["job_id"])
     if omitted:
         result["detail_required"] = omitted
+    result.update(job_timing(row))
     # Command, submission, environment, results and output are never list fields.
     sanitized = redact_structure(result)
     if not isinstance(sanitized, dict):

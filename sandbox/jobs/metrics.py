@@ -82,5 +82,30 @@ def append(storage, repository, job_id: str, value: dict) -> dict:
 
 def read(storage, job_id: str, *, limit: int = 500) -> list[dict]:
     path = storage.job_dir(job_id) / "metrics.jsonl"
-    if not path.exists(): return []
-    return [json.loads(line) for line in path.read_bytes().splitlines()[-limit:]]
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        return []
+    samples = [json.loads(line) for line in content.splitlines()[-limit:]]
+    if any(not isinstance(value, dict) for value in samples):
+        raise ValueError("invalid process metric sample")
+    return samples
+
+
+UNAVAILABLE = {
+    "pending": "This job has no process samples yet. Retry while it runs.",
+    "missing": "No process metrics were recorded or retained for this job.",
+    "expired": "This job's process metrics were removed by cleanup.",
+    "unreadable": "This job's retained process metrics could not be read.",
+}
+
+
+def unavailable(job_id: str, reason: str) -> dict:
+    return {"ok": False, "job_id": job_id, "code": "metrics_unavailable",
+            "status": "unavailable", "reason": reason, "error": UNAVAILABLE[reason],
+            "retryable": reason == "pending", "samples": []}
+
+
+def job_not_found(job_id: str) -> dict:
+    return {"ok": False, "job_id": job_id, "code": "job_not_found", "status": "not_found",
+            "error": "No job with that ID was found.", "retryable": False, "samples": []}

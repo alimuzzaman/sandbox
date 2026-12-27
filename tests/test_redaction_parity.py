@@ -77,6 +77,46 @@ class SharedRedactionTests(unittest.TestCase):
         rendered = redactor.feed(source[:cut]) + redactor.feed(source[cut:]) + redactor.finish()
         self.assertFalse(_contains_fixture(rendered.decode()))
 
+    def test_wordpress_password_prompts_at_every_stream_boundary(self):
+        for field, layout in (
+                ("admin_password", "inline"), ("user_pass", "interleaved"), ("dbpass", "bare")):
+            with self.subTest(field=field, layout=layout):
+                source = "init  | " if layout != "bare" else ""
+                prompt = f"{source}1/2 [--{field}=<password>] (Prompt text.): "
+                separator = {"inline": "", "interleaved": f"\nweb   | ready\n{source}", "bare": "\n"}[layout]
+                response = "synthetic-first | with spaces; [synthetic-last]"
+                text = f"{prompt}{separator}{response}\n{source}installed\n"
+                expected = f"{source}[REDACTED]\n"
+                if layout == "interleaved":
+                    expected += "web   | ready\n"
+                if layout != "inline":
+                    expected += f"{source}[REDACTED]\n"
+                expected += "[REDACTED]\n" if layout == "bare" else f"{source}installed\n"
+                self.assertEqual(redact_text(text), expected)
+                raw = text.encode()
+                for cut in range(len(raw) + 1):
+                    with self.subTest(cut=cut):
+                        redactor = StreamingRedactor()
+                        shown = redactor.feed(raw[:cut]) + redactor.feed(raw[cut:]) + redactor.finish()
+                        self.assertEqual(shown.decode(), expected)
+
+    def test_bare_prompt_survives_interleaved_service_replies(self):
+        raw = (b"1/2 [--dbpass=<password>]: \ninit | 1/2 [--user_pass=<password>]: \n"
+               b"web | ready\ninit | named-sentinel\nbare-sentinel\ninit | installed\ndone\n")
+        for cut in range(len(raw) + 1):
+            redactor = StreamingRedactor()
+            shown = redactor.feed(raw[:cut]) + redactor.feed(raw[cut:]) + redactor.finish()
+            self.assertNotIn(b"sentinel", shown)
+            self.assertTrue(shown.endswith(b"init | installed\ndone\n"), cut)
+
+    def test_overlong_wordpress_prompt_response_is_discarded_through_newline(self):
+        redactor = StreamingRedactor()
+        prompt = b"1/2 [--admin_password=<password>] (Prompt text.): "
+        part = b"synthetic-word "
+        raw = prompt + part * (redactor.max_pending_bytes // len(part) + 1)
+        shown = redactor.feed(raw) + redactor.feed(b" synthetic-tail\ninstalled\n") + redactor.finish()
+        self.assertEqual(shown, b"[REDACTION_FAILED]\ninstalled\n")
+
     def test_streaming_retains_credential_context_at_every_split_through_flush(self):
         cases = {
             "authorization": f"prefix Authorization: Bearer {ASSIGNMENT_TOKEN}\n",

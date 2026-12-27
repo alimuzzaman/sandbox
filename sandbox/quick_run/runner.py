@@ -724,11 +724,18 @@ class Run:
                         raise Refused("--install %s is a link; name the folder itself" % folder)
                     continue
                 for kind, image, wanted in (("composer", COMPOSER_IMAGE, not node), ("npm", node_image, not php)):
-                    if wanted and is_file(os.path.join(base, LOCKS[kind])) \
-                            and not os.path.isdir(os.path.join(base, MADE[kind])):
-                        key = digest(json.dumps([kind, image, tree["name"], folder, tree["patches"],
-                                                 package_identity(source, base, kind)]))[:32]
-                        yield tree, folder, kind, image, key, folder in asked
+                    if not wanted or os.path.isdir(os.path.join(base, MADE[kind])):
+                        continue
+                    if not is_file(os.path.join(base, LOCKS[kind])):
+                        if folder in asked and is_file(os.path.join(base, MANIFESTS[kind])):
+                            place = os.path.normpath(os.path.join(tree["name"], folder))
+                            raise Refused("--install needs %s/%s or %s/%s/ in the sent files. "
+                                          "Check that Git does not ignore the lock file."
+                                          % (place, LOCKS[kind], place, MADE[kind]))
+                        continue
+                    key = digest(json.dumps([kind, image, tree["name"], folder, tree["patches"],
+                                             package_identity(source, base, kind)]))[:32]
+                    yield tree, folder, kind, image, key, folder in asked
 
     def packages(self):
         """The layers with installed packages; installs what is asked for and not there yet."""
@@ -927,6 +934,7 @@ def worst(steps):
 
 
 LOCKS = {"composer": "composer.lock", "npm": "package-lock.json"}
+MANIFESTS = {"composer": "composer.json", "npm": "package.json"}
 MADE = {"composer": "vendor", "npm": "node_modules"}
 
 
@@ -939,7 +947,7 @@ def package_identity(source, base, kind):
     """What the installed packages depend on; an edit elsewhere in the package file installs nothing."""
     with open(os.path.join(base, LOCKS[kind]), "rb") as stream:
         parts = [hashlib.sha256(stream.read()).hexdigest()]
-    about = read_own(os.path.join(base, "composer.json" if kind == "composer" else "package.json"))
+    about = read_own(os.path.join(base, MANIFESTS[kind]))
     if kind == "npm":
         parts += [about.get(name) for name in ("dependencies", "devDependencies", "optionalDependencies",
                                                "peerDependencies", "overrides", "workspaces")]

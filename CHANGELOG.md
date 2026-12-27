@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Operations
+- Job listings show the operation and time spent waiting and running. Missing metrics return a structured error. Remote readiness distinguishes the scheduler, stack and storage limits. Storage status reports when an older scan accounts for more than current disk usage.
+- Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.
+- Update remotes to control protocol 40 to use the new job responses.
+
 ### Added
 - `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input. `--stdin-wait SECONDS` (at most 30) waits longer for the first byte of a slow producer. `sb wp --remote R --stack S` takes both.
 - `sb host follow kick --remote R --name STACK --wait` looks for new commits of a followed stack now, builds them and waits for the result: `applied`, `unchanged`, `failed` with the last log lines, or exit 75 while the build goes on. It joins a build that already runs. `--here` works on the server. Migrate a remote to use it. See [docs/remote-hosting.md](docs/remote-hosting.md#kick).

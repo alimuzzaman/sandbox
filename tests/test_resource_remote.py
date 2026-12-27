@@ -1182,6 +1182,12 @@ class TestRemoteProbeResilience(unittest.TestCase):
         self.assertEqual(report["unexplained_bytes"], 100)
         self.assertEqual((report["index_age_seconds"] // 60, report["index_complete"]), (60, True))
 
+    def test_storage_groups_report_saved_groups_above_live_usage(self):
+        report, _ = self._groups(self.HOST_ROWS, used=800, age=8 * 3600)
+        self.assertEqual((report["grouped_bytes"], report["overage_bytes"], report["unexplained_bytes"]),
+                         (900, 100, 0))
+        self.assertEqual(report["index_age_seconds"] // 3600, 8)
+
     def test_an_unmeasured_group_is_said_to_be_unmeasured(self):
         report, groups = self._groups(self.HOST_ROWS, cache=(124, "", ""))
         self.assertIsNone(groups["docker_build_cache"])

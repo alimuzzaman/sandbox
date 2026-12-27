@@ -66,6 +66,7 @@
    "jobs[].job_id",
    "jobs[].kind",
    "jobs[].lifecycle",
+   "jobs[].operation",
    "jobs[].output_completeness",
    "jobs[].output_profile",
    "jobs[].parent_job_id",
@@ -84,6 +85,11 @@
    "jobs[].sync_relationship_id",
    "jobs[].target_kind",
    "jobs[].termination_reason",
+   "jobs[].timing",
+   "jobs[].timing.accepted_to_start_seconds",
+   "jobs[].timing.queued_seconds",
+   "jobs[].timing.run_seconds",
+   "jobs[].timing.total_seconds",
    "jobs[].updated_at",
    "jobs[].workspace_id",
    "jobs[].workspace_label",
@@ -579,6 +585,7 @@
    "JobService.get_artifact:read[stored_relative_path]",
    "JobService.list_artifacts:read[artifacts]",
    "JobService.read_metrics:read[available]",
+   "JobService.read_metrics:read[lifecycle]",
    "JobService.read_metrics:read[metrics]",
    "JobService.read_metrics:return={job_id,ok,samples}",
    "JobService.read_output:read[available]",
@@ -2099,7 +2106,10 @@
    "cmd_job_matrix:type(2)#2={cancel_grace_seconds,cancel_on_stall,cleanup_policy,execution_policy_json,profile,stall_seconds,timeout}",
    "cmd_job_matrix:type(2)#3={runtime_policy,workspace_label}",
    "cmd_job_matrix:type(2)={runtime_policy,workspace_label}",
+   "cmd_job_metrics:read[code]",
+   "cmd_job_metrics:read[error]",
    "cmd_job_metrics:read[job_service]",
+   "cmd_job_metrics:read[ok]",
    "cmd_job_metrics:read[samples]",
    "cmd_job_output:_emit_json_line(0)={code,error,ok}",
    "cmd_job_output:json.dumps(0)={code,error,ok}",
@@ -5568,9 +5578,14 @@
    "RemoteJobTransport._validate_deployment:read[commit]",
    "RemoteJobTransport._validate_deployment:read[content_digest]",
    "RemoteJobTransport.control:read[code]",
+   "RemoteJobTransport.control:read[job_id]",
    "RemoteJobTransport.control:read[locator]",
+   "RemoteJobTransport.control:read[ok]",
    "RemoteJobTransport.control:read[provisioned]",
    "RemoteJobTransport.control:read[reason]",
+   "RemoteJobTransport.metrics:read[job_id]",
+   "RemoteJobTransport.metrics:read[ok]",
+   "RemoteJobTransport.metrics:read[samples]",
    "RemoteJobTransport.read_output:read[ok]",
    "RemoteJobTransport.status:payload.update(0)={health,job_id,lifecycle}",
    "RemoteJobTransport.status:read[workspace_label]",
@@ -5757,6 +5772,7 @@
    "resource_kind",
    "retryable",
    "runtime_revision",
+   "samples",
    "schema_version",
    "seconds",
    "server_cli.ownership_marker",
@@ -6393,10 +6409,10 @@
    "submission_json"
   ]
  },
- "spoken": 39,
+ "spoken": 40,
  "verbs": {
   "job.exec": {
-   "digest": "19e23e4f3b15379c1713ccd50a84d6b371fca32ea7b5f03bdbb0a765c71eb3ec",
+   "digest": "69a82a89a2eb522d212c29303f7b5fb05b2ed32edab6012ba592aad06beb9a51",
    "files": [
     "mcp/wp-server/tools/jobs.py",
     "mcp/wp-server/tools/wp.py",
@@ -6425,7 +6441,7 @@
     "sandbox/workspaces/checkout.py",
     "sandbox/workspaces/content.py"
    ],
-   "since": 39
+   "since": 40
   }
  }
 }

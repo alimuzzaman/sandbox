@@ -660,7 +660,8 @@ class RemoteJobTransportTests(unittest.TestCase):
         commands = []
         transport = RemoteJobTransport(
             deploy=lambda *_: {},
-            ssh_run=lambda remote, command, timeout: commands.append((command, timeout)) or SimpleNamespace(returncode=0, stdout='{"ok":true,"jobs":[]}\n'),
+            ssh_run=lambda remote, command, timeout: commands.append((command, timeout)) or SimpleNamespace(
+                returncode=0, stdout='{"ok":true,"jobs":[],"job_id":"abc","samples":[{"timestamp":1}]}\n'),
             remote_lookup=lambda name: {"provisioned": True, "capabilities": ["job.exec", "job.execution-policy.v1", "job.acceptance-receipt.v1", "job.source-content.v1"]},
         )
         self.assertEqual(transport.status("r", "abc")["ok"], True)
@@ -781,7 +782,7 @@ class RemoteJobTransportTests(unittest.TestCase):
         transport = RemoteJobTransport(
             deploy=lambda *_: {},
             ssh_run=lambda remote, command, timeout: commands.append(command) or SimpleNamespace(
-                returncode=0, stdout='{"ok":true,"jobs":[]}\n'),
+                returncode=0, stdout='{"ok":true,"job_id":"abc","samples":[{"timestamp":1}]}\n'),
             remote_lookup=lambda name: {"provisioned": True, "capabilities": ["job.exec", "job.execution-policy.v1", "job.acceptance-receipt.v1", "job.source-content.v1"]},
             remote_sb_path=lambda remote: "/srv/sandbox/sb-src/sb",
         )

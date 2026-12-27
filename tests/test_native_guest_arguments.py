@@ -53,6 +53,21 @@ def payload(command):
 
 
 class GuestArgumentTests(unittest.TestCase):
+    def test_bootstrap_prompt_output_is_private_even_on_failure(self):
+        lines = re.findall(r'  cat "\$credential" \| /usr/local/bin/wp .*?--prompt=.*?\n  }',
+                           HELPER.read_text(), re.S)
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            script = line.replace('cat "$credential"', "printf fixture").replace("/usr/local/bin/wp", "fake_wp")
+            for status in (0, 1):
+                result = run_test_process(["/bin/sh", "-c",
+                    'fake_wp() { cat; echo fixture >&2; return ' + str(status) + '; }\n' + script],
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, status)
+                self.assertNotIn("fixture", result.stdout + result.stderr)
+                if status:
+                    self.assertIn("failed", result.stderr)
+
     def test_a_caller_command_reaches_the_guest_unchanged(self):
         argv = ("/bin/sh", "-c", 'exec "$@"\n', "name", *ARGS)
         with mock.patch.object(helper.subprocess, "Popen", side_effect=InterruptedError) as start, \

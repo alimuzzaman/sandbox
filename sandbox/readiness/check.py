@@ -51,6 +51,13 @@ class Probes:
     instance_present: Callable | None = None
     # name -> None; raises what a job submission would. None skips the row.
     job_check: Callable | None = None
+    hosted_stack_disk_minimum: Callable | None = None  # registration -> bytes
+    job_scheduler_disk_minimum: Callable | None = None  # name -> MiB
+
+
+def _hosted_stack_disk_minimum(registration: dict) -> int:
+    from sandbox.hosting.lifetime.client import StoreClient, ssh_runner
+    return StoreClient(ssh_runner(registration), None).call("policy")["policy"]["min_free_bytes"]
 
 
 def default_probes() -> Probes:
@@ -62,6 +69,9 @@ def default_probes() -> Probes:
     from sandbox.transports.remote_jobs import RemoteJobTransport
 
     service = durable_job_dependencies()["target_service"]
+    job_transport = RemoteJobTransport(
+        deploy=_remote.deploy_exact_working_tree, ssh_run=_remote.ssh_run,
+        remote_lookup=_remote.get_remote, remote_sb_path=_remote.remote_sb_path)
     return Probes(
         resolve=lambda project_dir, remote: service.resolve(TargetRequest(
             project_dir=project_dir, remote=remote, required_capability="job.exec")),
@@ -77,10 +87,10 @@ def default_probes() -> Probes:
             remote, target, ssh_run=_remote.ssh_run,
             workspace_path=_remote.remote_workspace_path,
             list_instances=_remote.list_remote_instances),
-        job_check=RemoteJobTransport(
-            deploy=_remote.deploy_exact_working_tree, ssh_run=_remote.ssh_run,
-            remote_lookup=_remote.get_remote,
-            remote_sb_path=_remote.remote_sb_path).check_execution,
+        job_check=job_transport.check_execution,
+        hosted_stack_disk_minimum=_hosted_stack_disk_minimum,
+        job_scheduler_disk_minimum=lambda name: job_transport.control(
+            name, ["job-policy"])["policy"]["min_free_disk_mb"],
     )
 
 
@@ -188,7 +198,7 @@ def reusable(remote: str, identity: str, *, probes: Probes) -> dict | None:
 
 
 def run(project_dir: str, remote: str | None, *, probes: Probes | None = None,
-        target=None, full: bool = False) -> dict:
+        target=None, full: bool = False, include_disk_safeguards: bool = False) -> dict:
     """One readiness result (the contract's ``data``); stores a proof when a
     remote was selected and registered. ``target`` is the caller's already
     resolved target, so its explicit configuration selection is kept; ``full``
@@ -232,7 +242,8 @@ def run(project_dir: str, remote: str | None, *, probes: Probes | None = None,
     identity = (getattr(target, "sources", None) or {}).get("identity") or target.project_root
     # Read before probing: an invalidation during the probes rotates it.
     token = generation(probes.home, remote)
-    evaluated = _evaluate(registration, remote, probes, _instance_check(registration, target, probes))
+    evaluated = _evaluate(registration, remote, probes, _instance_check(registration, target, probes),
+                          include_disk_safeguards=include_disk_safeguards)
     revision = evaluated.pop("_revision", None)
     proposed = evaluated.pop("_proposed", None)
     handoff_record = _read(readiness_dir(probes.home, remote) / "handoff.json")
@@ -243,6 +254,16 @@ def run(project_dir: str, remote: str | None, *, probes: Probes | None = None,
         rows.handoff(handoff_record, revision, remote, target.project_root)]
     result["installed_runtime_revision"] = revision
     result["storage_floor_gb"] = registration.get("storage_floor_gb", 0)
+    if include_disk_safeguards:
+        from sandbox.resources.storage_floor import MAX_FLOOR_GB
+        floor = result["storage_floor_gb"]
+        if floor is None:
+            floor = 0
+        result["disk_safeguards"] = {
+            "hosted_stack_min_free_bytes": evaluated.get("_hosted_stack_min_free_bytes"),
+            "job_scheduler_min_free_mb": evaluated.get("_job_scheduler_min_free_mb"),
+            "remote_reservation_floor_gb": floor if type(floor) is int and 0 <= floor <= MAX_FLOOR_GB else None,
+        }
     if proposed is not None:
         result["proposed_range"] = proposed
     proof = {**result, "project": identity, "generation": token}
@@ -259,7 +280,7 @@ def _instance_check(registration: dict, target, probes: Probes) -> Callable | No
 
 
 def _evaluate(registration: dict, name: str, probes: Probes,
-              instance: Callable | None = None) -> dict:
+              instance: Callable | None = None, *, include_disk_safeguards: bool = False) -> dict:
     """Reachability, compatibility, capacity, repair and job rows under the deadline."""
     found: dict = {}
     lock = threading.Lock()
@@ -294,6 +315,20 @@ def _evaluate(registration: dict, name: str, probes: Probes,
     else:
         tasks["jobs"] = lambda: {"jobs": rows.jobs(probes.job_check, name)}
 
+    # Policy reads are display evidence. Admission keeps its existing probes
+    # and each policy read can succeed even when the other is unavailable.
+    if include_disk_safeguards:
+        def disk_policy(key: str, probe: Callable, target) -> dict:
+            value = probe(target)
+            return {key: value} if type(value) is int and 0 <= value <= (1 << 63) - 1 else {}
+
+        if probes.hosted_stack_disk_minimum is not None:
+            tasks["_hosted_stack_min_free_bytes"] = lambda: disk_policy(
+                "_hosted_stack_min_free_bytes", probes.hosted_stack_disk_minimum, registration)
+        if probes.job_scheduler_disk_minimum is not None:
+            tasks["_job_scheduler_min_free_mb"] = lambda: disk_policy(
+                "_job_scheduler_min_free_mb", probes.job_scheduler_disk_minimum, name)
+
     def worker(task):
         try:
             value = task()
@@ -315,7 +350,7 @@ def _evaluate(registration: dict, name: str, probes: Probes,
     with lock:
         found = dict(found)
     for aspect in tasks:
-        if aspect not in found:
+        if not aspect.startswith("_") and aspect not in found:
             found[aspect] = rows.row(aspect, "unknown", probe_state="timeout",
                                      remedy=f"./sb remote readiness {name}")
     return found

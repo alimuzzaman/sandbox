@@ -1008,10 +1008,16 @@ credential=/run/credentials/sandbox/db-credential
 test -f "$credential" || exit 66
 cd /var/www/html
 if test ! -f wp-config.php; then
-  cat "$credential" | /usr/local/bin/wp config create --path=/var/www/html --dbname="$1" --dbuser="$2" --dbhost=localhost --prompt=dbpass --skip-check --quiet
+  cat "$credential" | /usr/local/bin/wp config create --path=/var/www/html --dbname="$1" --dbuser="$2" --dbhost=localhost --prompt=dbpass --skip-check --quiet >/dev/null 2>&1 || {
+    echo "WordPress configuration failed" >&2
+    exit 1
+  }
 fi
 if ! /usr/local/bin/wp core is-installed --path=/var/www/html --quiet; then
-  cat "$credential" | /usr/local/bin/wp core install --path=/var/www/html --url=http://sandbox.invalid --title=Sandbox --admin_user=admin --admin_email=admin@example.invalid --prompt=admin_password --skip-email --quiet
+  cat "$credential" | /usr/local/bin/wp core install --path=/var/www/html --url=http://sandbox.invalid --title=Sandbox --admin_user=admin --admin_email=admin@example.invalid --prompt=admin_password --skip-email --quiet >/dev/null 2>&1 || {
+    echo "WordPress installation failed" >&2
+    exit 1
+  }
 fi
 /usr/local/bin/wp config set DISABLE_WP_CRON __DISABLE_WP_CRON__ --path=/var/www/html --raw --quiet
 /usr/local/bin/wp config set WP_PROXY_HOST "$3" --path=/var/www/html --quiet

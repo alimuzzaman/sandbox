@@ -2,7 +2,7 @@
 id: 0018
 title: "`sb run` runs the current files in throwaway containers, outside the job registry"
 status: proposed
-updated: 2026-12-23
+updated: 2026-12-27
 paths:
   - sandbox/quick_run/
   - sandbox/commands/run.py
@@ -89,3 +89,4 @@ that is the SSH handshake, which 0016 does not let runs share.
   of clean-up, exit codes, the queue step and the limits of waiting.
 - 2026-12-23: Logs stay on the server as printed, in a folder only their owner can
   open. Files Git tracks are sent whatever their name, except `.env*`.
+- 2026-12-27: An explicit install checks for the lock file in the sent tree before running a step. Existing dependency folders remain usable.

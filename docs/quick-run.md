@@ -57,6 +57,11 @@ when that file changed. `--install app` does it for a folder. Downloads are kept
 in a cache on the server. Composer packages that need an SSH key are left out,
 and the result says so.
 
+If the sent folder has a package manifest for the run's package manager,
+`--install` requires its lock file or a dependency directory already in the
+sent files. The run stops before its steps start if both are missing. Check
+`.gitignore` if the lock file exists locally but did not reach the runner.
+
 ## Files back
 
 **A run does not keep the files it makes.** The next run starts from your files again,

@@ -140,7 +140,7 @@ def remote_deploy(project_dir: str, remote: str, ensure: bool = True,
 def remote_readiness(project_dir: str, remote: str | None = None) -> dict:
     """Can this project run on a remote now? Read-only, one row per aspect
     (registration, reachability, runtime_compatibility, capacity,
-    ownership_repair, handoff), each ready / not_ready / unknown /
+    ownership_repair, jobs, handoff), each ready / not_ready / unknown /
     not_applicable, with a CLI remedy for every not_ready or unknown row.
 
     project_dir: the project whose remote target is checked.
@@ -151,7 +151,9 @@ def remote_readiness(project_dir: str, remote: str | None = None) -> dict:
     within 60 s are unknown. Same envelope as
     `./sb remote readiness [NAME] --project-dir DIR --json`:
     {ok, action: "readiness", data: {remote, remote_selection, rows,
-    installed_runtime_revision, taken_at, reusable_until}, error}.
+    disk_safeguards, installed_runtime_revision, taken_at, reusable_until}, error}.
+    Disk safeguards report the hosted stack minimum, job scheduler minimum,
+    and configured remote reservation floor. An unreadable value is null.
     """
     sb = SANDBOX_ROOT / "sb"
     cmd = [str(sb), "remote", "readiness"]

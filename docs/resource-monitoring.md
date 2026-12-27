@@ -134,12 +134,15 @@ the build cache is measured live, because the scan cannot tell it from image lay
 (`--fast` does not ask Docker: images and build cache are then one line). These lines
 are sent before any slow step, so they are there even when the budget runs out.
 
-The last line, `unexplained`, is the used space that no group covers: data written since
-the scan, deleted files that a process still holds open, and file system overhead. A new
-scan (`--deep --refresh --budget 1800 --detach`) brings it up to date. A group without a
-number says `not measured`. JSON has the same data in `data.storage_groups`; the values in
-`data.summary` keep their old meaning. The server must run a Sandbox release that has this;
-an older one gives the plain total.
+The summary compares the total of measured groups with current filesystem use.
+`unexplained` can include data written since the scan, deleted files that a process
+still holds open, and filesystem overhead. When the measured groups exceed current
+usage, the summary shows the excess and the scan's age. The excess measures a
+difference between observations. Reclaim estimates come from the cleanup plan.
+A new scan (`--deep --refresh --budget 1800 --detach`) updates the saved measurements.
+A group without a number says `not measured`. In JSON, `data.storage_groups`
+includes `grouped_bytes`, `unexplained_bytes`, `overage_bytes` and
+`index_age_seconds`. Older servers may omit these fields.
 
 Use a bounded thorough scan when worktrees, private engine volumes, backups, or
 other slow categories need measurement:

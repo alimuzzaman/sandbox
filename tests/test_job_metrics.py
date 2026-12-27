@@ -1,4 +1,8 @@
 import os
+import io
+import json
+import subprocess
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -44,21 +48,71 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(repo.snapshot(job["job_id"])["metrics"]["samples"], 1)
             repo.close()
 
-    def test_cleanup_removes_real_metrics_file_and_read_service_rejects_unavailable_metadata(self):
+    def test_available_missing_expired_and_unknown_metrics(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = JobRepository(Path(temp) / "jobs.sqlite")
             storage = JobStorage(temp, free_disk_reserve=0)
             service = JobService(repo, storage, None, launcher=lambda _: None)
             job, _ = repo.accept(JobSubmission("test", temp, "p", "local", "w",
                 ("echo", "x"), 60, SourceIdentity("s")))
-            storage.job_dir(job["job_id"], create=True)
-            append(storage, repo, job["job_id"], {"timestamp": 1.0, "cpu_seconds": 0.1})
-            repo.transition(job["job_id"], "running")
-            repo.transition(job["job_id"], "succeeded", exit_code=0)
-            metrics_file = storage.job_dir(job["job_id"]) / "metrics.jsonl"
+            job_id = job["job_id"]
+            pending = service.read_metrics(job_id)
+            self.assertEqual((pending["reason"], pending["retryable"]), ("pending", True))
+            self.assertEqual(service.read_metrics("a" * 32)["code"], "job_not_found")
+            repo.transition(job_id, "running")
+            self.assertTrue(service.read_metrics(job_id)["retryable"])
+            storage.job_dir(job_id, create=True)
+            recorded = {"timestamp": 1.0, "cpu_seconds": 0.1}
+            append(storage, repo, job_id, recorded)
+            self.assertEqual(service.read_metrics(job_id, limit=1)["samples"], [recorded])
+            repo.transition(job_id, "succeeded", exit_code=0)
+            with patch("sandbox.jobs.metrics.read", return_value=[]):
+                missing = service.read_metrics(job_id)
+                self.assertEqual((missing["reason"], missing["retryable"]), ("missing", False))
+            metrics_file = storage.job_dir(job_id) / "metrics.jsonl"
             self.assertTrue(metrics_file.exists())
-            service.cleanup(job["job_id"], logs=False, artifacts=False, metrics=True)
+            service.cleanup(job_id, logs=False, artifacts=False, metrics=True)
             self.assertFalse(metrics_file.exists())
-            with self.assertRaisesRegex(RuntimeError, "metrics_unavailable"):
-                service.read_metrics(job["job_id"])
+            result = service.read_metrics(job_id)
+            self.assertEqual((result["ok"], result["code"], result["reason"], result["samples"]),
+                             (False, "metrics_unavailable", "expired", []))
             repo.close()
+
+    def test_remote_cli_keeps_controller_metrics_outcomes_distinct_from_lost_transport(self):
+        from sandbox.commands.jobs_runtime import cmd_job_metrics
+        from sandbox.jobs.metrics import job_not_found, unavailable
+        from sandbox.transports.remote_jobs import RemoteJobTransport
+
+        job_id = "a" * 32
+        args = SimpleNamespace(job_id=job_id, limit=1, json=True, remote="fixture")
+        sample = {"timestamp": 1.0}
+        available = {"ok": True, "job_id": job_id, "samples": [sample]}
+        cases = (
+            (0, available, None, None),
+            (1, unavailable(job_id, "pending"), "metrics_unavailable", "pending"),
+            (1, unavailable(job_id, "missing"), "metrics_unavailable", "missing"),
+            (1, unavailable(job_id, "expired"), "metrics_unavailable", "expired"),
+            (1, job_not_found(job_id), "job_not_found", None),
+            (0, available | {"samples": []}, "metrics_unavailable", "pending"),
+            (1, unavailable("b" * 32, "expired"), "remote_job_transport_error", None),
+            (255, None, "remote_job_transport_error", None),
+        )
+        for controller_exit, payload, code, reason in cases:
+            with self.subTest(controller_exit=controller_exit, payload=payload):
+                output = io.StringIO()
+                reply = subprocess.CompletedProcess([], controller_exit,
+                    json.dumps(payload) if payload is not None else "", "")
+                with patch("sandbox.core._remote.get_remote", return_value={"provisioned": True}), \
+                        patch.object(RemoteJobTransport, "_read", return_value=reply), redirect_stdout(output):
+                    if code is None:
+                        cmd_job_metrics(None, args)
+                    else:
+                        with self.assertRaises(SystemExit) as stopped:
+                            cmd_job_metrics(None, args)
+                        self.assertEqual(stopped.exception.code, 1)
+                result = json.loads(output.getvalue())
+                self.assertEqual((result.get("code"), result.get("reason")), (code, reason))
+                if reason == "pending":
+                    self.assertTrue(result["retryable"])
+                if code is None:
+                    self.assertEqual(result["samples"], [sample])

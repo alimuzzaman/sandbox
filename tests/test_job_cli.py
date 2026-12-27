@@ -34,6 +34,32 @@ def _load_mcp_jobs_tool():
 
 
 class JobCliTests(unittest.TestCase):
+    def test_job_list_timing_from_retained_phases_carries_only_fixed_operation_names(self):
+        from sandbox.jobs.listing import job_page
+
+        base = {"job_id": "a" * 32, "kind": "server-cli",
+                "accepted_at": "2026-12-27T05:11:00+00:00",
+                "queued_at": "2026-12-27T05:11:00.100+00:00",
+                "command_json": json.dumps(["/fixture/sb", "--strict-runtime", "host", "stack",
+                                            "up", "--name", "privatevalue", "--token", "privatevalue"])}
+        completed = {**base, "started_at": "2026-12-27T05:11:00.250+00:00",
+                     "finished_at": "2026-12-27T05:13:00.250+00:00"}
+        page = job_page([completed], limit=1, has_more=False)
+        row = page["jobs"][0]
+        self.assertEqual(row["operation"], "host stack up")
+        self.assertEqual(row["timing"], {"accepted_to_start_seconds": 0.25, "queued_seconds": 0.15,
+                                         "run_seconds": 120.0, "total_seconds": 120.25})
+        self.assertNotIn("privatevalue", json.dumps(page))
+        self.assertNotIn("command_json", row)
+        self.assertEqual(job_page([row], limit=1, has_more=False), page)
+
+        cancelled = {**base, "finished_at": completed["finished_at"],
+                     "command_json": json.dumps(["sb", "secrets", "privatevalue"])}
+        row = job_page([cancelled], limit=1, has_more=False)["jobs"][0]
+        self.assertEqual(row["operation"], "server-cli")
+        self.assertEqual(row["timing"], {"accepted_to_start_seconds": None, "queued_seconds": 120.15,
+                                         "run_seconds": None, "total_seconds": 120.25})
+
     def test_mcp_old_page_is_unknown_and_cursor_remains_opaque(self):
         import base64
         tool = _load_mcp_jobs_tool()

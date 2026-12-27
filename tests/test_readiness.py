@@ -163,6 +163,48 @@ class RowStateTests(unittest.TestCase):
 
 
 class CheckTests(unittest.TestCase):
+    def test_explicit_readiness_reports_all_disk_safeguards_without_admission_probes(self):
+        gb = 1024 ** 3
+        with tempfile.TemporaryDirectory() as home:
+            target = _target()
+            target.remote = {**REMOTE, "storage_floor_gb": 0}
+            reads = []
+
+            def stack_policy(registration):
+                self.assertEqual(registration, target.remote)
+                reads.append("stack")
+                return 20 * gb
+
+            def scheduler_policy(name):
+                self.assertEqual(name, "vps")
+                reads.append("scheduler")
+                return 2048
+
+            probes = _probes(home, hosted_stack_disk_minimum=stack_policy,
+                             job_scheduler_disk_minimum=scheduler_policy)
+            normal = check.run("/work/project", "vps", probes=probes, target=target)
+            self.assertNotIn("disk_safeguards", normal)
+            self.assertEqual(reads, [])
+            explicit = check.run("/work/project", "vps", probes=probes, target=target,
+                                 include_disk_safeguards=True)
+            self.assertCountEqual(reads, ["stack", "scheduler"])
+            self.assertEqual(explicit["rows"], normal["rows"])
+            self.assertEqual(explicit["disk_safeguards"], {
+                "hosted_stack_min_free_bytes": 20 * gb,
+                "job_scheduler_min_free_mb": 2048,
+                "remote_reservation_floor_gb": 0,
+            })
+
+            def unavailable(_registration):
+                raise RuntimeError("unobserved disk policy")
+
+            probes.hosted_stack_disk_minimum = unavailable
+            explicit = check.run("/work/project", "vps", probes=probes, target=target,
+                                 include_disk_safeguards=True)
+            self.assertEqual(explicit["rows"], normal["rows"])
+            self.assertIsNone(explicit["disk_safeguards"]["hosted_stack_min_free_bytes"])
+            self.assertEqual(explicit["disk_safeguards"]["job_scheduler_min_free_mb"], 2048)
+
     def setUp(self):
         self.home = tempfile.mkdtemp()
 

@@ -138,6 +138,66 @@ _CUT_WHITESPACE = (b" ", b"\t", b"\n", b"\r")
 _FLUSH_DELIMITER = re.compile(rb"[,;{}\[\]]")
 _CUT_SPAN_PATTERNS = (_URL, _AUTH_HEADER, _ASSIGNMENT, _BEARER, _PROVIDER_SECRET)
 _MAX_FLUSH_CANDIDATES = 64
+_LOG_SOURCE = rb"(?P<source>[A-Za-z0-9][A-Za-z0-9._-]{0,192})[ \t]*\|[ \t]*"
+_WP_PROMPT = re.compile(
+    rb"(?im)^(?:" + _LOG_SOURCE + rb")?(?P<prompt>[0-9]{1,8}/[0-9]{1,8}[ \t]+"
+    rb"\[?--(?:admin[_-]password|user[_-]pass|dbpass)=<[^<>\r\n]{1,64}>\]?)"
+)
+_WP_PROMPT_EMPTY_REPLY = re.compile(
+    rb"(?:[ \t]+\([^\r\n]{0,1024}\))?(?:[ \t]+\[[^\r\n]{0,256}\])?:[ \t\r]*\Z"
+)
+_WP_PROMPT_PREFIX = re.compile(
+    rb"[A-Za-z0-9][A-Za-z0-9._-]{0,192}[ \t]{0,16}|"
+    rb"(?:" + _LOG_SOURCE + rb")?(?:[0-9]{1,8}(?:/[0-9]{0,8}(?:[ \t]+[^\r\n]*)?)?)?"
+)
+_LOG_SOURCE_RE = re.compile(_LOG_SOURCE)
+
+
+def _wordpress_prompt_ranges(
+    data: bytes,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], dict[bytes, int]]:
+    """Find echoed WP-CLI password responses and the ranges that must stay together."""
+    replacements, spans, waiting = [], [], {}
+    if not _WP_PROMPT.search(data):
+        return replacements, spans, waiting
+    for line in re.finditer(rb"[^\n]+", data):
+        start, end = line.span()
+        source = _LOG_SOURCE_RE.match(data, start, end)
+        name = source["source"] if source else b""
+        body = source.end() if source else start
+        prompt = _WP_PROMPT.match(data, start, end)
+        if prompt:
+            replacements.append((prompt.start("prompt"), end))
+            spans.append((start, end))
+            waiting.pop(name, None)
+            if _WP_PROMPT_EMPTY_REPLY.fullmatch(data, prompt.end(), end):
+                waiting[name] = start
+        elif b"" in waiting and line[0].strip():
+            # A bare reply may itself look like a service prefix.
+            replacements.append((start, end))
+            # It might also be unrelated output. Only an unprefixed
+            # response can end a bare prompt without that ambiguity.
+            if not name:
+                spans.append((waiting.pop(b""), end))
+            elif name in waiting and data[body:end].strip():
+                spans.append((waiting.pop(name), end))
+        elif name in waiting and data[body:end].strip():
+            replacements.append((body, end))
+            spans.append((waiting.pop(name), end))
+    spans.extend((start, len(data)) for start in waiting.values())
+    return replacements, spans, waiting
+
+
+def _redact_wordpress_prompts(text: str) -> str:
+    if "=<" not in text:
+        return text
+    data = text.encode("utf-8", "surrogatepass")
+    replacements, _, _ = _wordpress_prompt_ranges(data)
+    parts, cursor = [], 0
+    for start, end in replacements:
+        parts.extend((data[cursor:start], REDACTED.encode()))
+        cursor = end
+    return b"".join([*parts, data[cursor:]]).decode("utf-8", "surrogatepass")
 
 
 def _redact_url_impl(value: str) -> str:
@@ -175,7 +235,7 @@ def redact_url(value: object) -> str:
 
 def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
                       redact_urls: bool = True) -> str:
-    text = _CONTROL.sub("", value)
+    text = _redact_wordpress_prompts(_CONTROL.sub("", value))
     normalized: list[str] = []
     for item in exact_values:
         if isinstance(item, bytes):
@@ -417,9 +477,11 @@ class _CutSafety:
     boundaries, so a prefix decodes to the characters it holds in that text.
     """
 
-    def __init__(self, data: bytes, exact_bytes: tuple[bytes, ...]) -> None:
+    def __init__(self, data: bytes, exact_bytes: tuple[bytes, ...],
+                 prompt_spans: list[tuple[int, int]]) -> None:
         self._data = data
         self._exact_bytes = exact_bytes
+        self._prompt_spans = prompt_spans
         self._spans: list[tuple[int, int]] | None = None
         self._end = 0
         self._cut = len(data)
@@ -448,6 +510,8 @@ class _CutSafety:
         return self._position
 
     def safe(self, cut: int) -> bool:
+        if any(start < cut <= end for start, end in self._prompt_spans):
+            return False
         for raw in self._exact_bytes:
             if len(raw) > 1 and self._data.find(
                     raw, max(0, cut - len(raw) + 1), cut + len(raw) - 1) >= 0:
@@ -495,12 +559,22 @@ class StreamingRedactor:
         # through its END line rather than to the next whitespace.
         self._discarding_key = False
         self._discard_tail = b""
+        self._discard_prompt_line = False
+        self._discard_prompt_stream = False
         self._fed = 0
 
     def feed(self, chunk: bytes, *, final: bool = False) -> bytes:
         if not isinstance(chunk, bytes):
             raise RedactionError("output chunk must be bytes")
         self._fed += len(chunk)
+        if self._discard_prompt_stream:
+            return b""
+        if self._discard_prompt_line:
+            _, newline, chunk = chunk.partition(b"\n")
+            if not newline:
+                return b""
+            self._discard_prompt_line = False
+            chunk = newline + chunk
         if self._discarding_key:
             window = self._discard_tail + chunk
             end = _PRIVATE_KEY_END.search(window)
@@ -538,6 +612,13 @@ class StreamingRedactor:
         clean = _Clean(data)
         text = clean.text
         hard = len(text)
+        _, prompt_spans, waiting_prompts = _wordpress_prompt_ranges(text)
+        line_start = text.rfind(b"\n") + 1
+        if line_start < len(text) <= line_start + 512 and _WP_PROMPT_PREFIX.fullmatch(text, line_start):
+            hard = line_start
+        for start, end in prompt_spans:
+            if end == len(text):
+                hard = min(hard, start)
         context_start = max(text.rfind(item) for item in _CONTEXT_BREAKS) + 1
         awaiting_end = len(text.rstrip(b" \t\r\n"))
         awaiting_start = max(text.rfind(item, 0, awaiting_end) for item in _CONTEXT_BREAKS) + 1
@@ -584,7 +665,9 @@ class StreamingRedactor:
                 if text.endswith(raw[:size]):
                     hard = min(hard, len(text) - size)
         hard = clean.raw_offset(hard)
-        safety = _CutSafety(data, exact_bytes)
+        safety = _CutSafety(data, exact_bytes, [
+            (clean.raw_offset(start), clean.raw_offset(end)) for start, end in prompt_spans
+        ])
         # Use the newest whitespace cut that no credential match or exact
         # value crosses. A whitespace boundary can cut a complete exact value,
         # or a header and its value, so step back until the cut is safe.
@@ -599,9 +682,15 @@ class StreamingRedactor:
         if len(pending) > self.max_pending_bytes:
             pending_text = _Clean(pending).text
             opened = _PRIVATE_KEY_OPEN.search(pending_text)
-            if opened is not None and _PRIVATE_KEY_END.search(pending_text, opened.end()) is None:
+            if waiting_prompts:
+                # An interleaved stream can exceed the buffer before the same
+                # service answers. No later bytes can safely complete this record.
+                self._discard_prompt_stream = True
+            elif opened is not None and _PRIVATE_KEY_END.search(pending_text, opened.end()) is None:
                 self._discarding_key = True
                 self._discard_tail = pending[-128:]
+            elif any(end == len(text) for _, end in prompt_spans):
+                self._discard_prompt_line = True
             else:
                 self._discarding = True
                 if open_quote is not None:

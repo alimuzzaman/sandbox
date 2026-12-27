@@ -243,9 +243,10 @@ def job_matrix(command: list[str], workspaces: list[str], project_dir: str, *,
 
 def job_status(job_id: str, *, remote: str | None = None) -> dict:
     """Return durable lifecycle, process, and retained-output metadata for a job."""
+    from sandbox.jobs.timing import job_timing
     try:
         result = _remote_transport().status(remote, job_id) if remote else _job_service.get(job_id)
-        return result if remote and result.get("ok") is False else {"ok": True, **result}
+        return result if remote and result.get("ok") is False else {"ok": True, **result, **job_timing(result)}
     except Exception as exc:
         return {"ok": False, "code": "job_not_found", "error": str(exc)}
 
@@ -401,8 +402,11 @@ def job_follow(job_id: str, *, cursor: str | None = None, max_bytes: int = 65536
 
 def job_metrics(job_id: str, *, limit: int = 500, remote: str | None = None) -> dict:
     """Read bounded persisted CPU/RSS/I/O evidence for a durable job."""
+    from sandbox.transports.remote_jobs import RemoteJobTransportError
     try:
         return _remote_transport().metrics(remote, job_id, limit=limit) if remote else _job_service.read_metrics(job_id, limit=limit)
+    except RemoteJobTransportError as exc:
+        return exc.to_payload(remote=remote, operation="job-metrics")
     except RuntimeError as exc:
         return {"ok": False, "code": str(exc), "error": str(exc)}
 

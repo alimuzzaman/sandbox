@@ -75,7 +75,9 @@ case $out in
   *'"host_state_cleanup":"pending"'*)
     case $out in
       *'"next_command":'*) next="run the next_command above" ;;
-      *) next="run this script again" ;; # an sb without next_command
+      # An sb without next_command has committed the retirement and answers every later
+      # call with delivery_terminal_conflict, so a repeat never reaches the cleanup.
+      *) next="this sb is too old to finish that, and running it again cannot clear it. Update sb (on a joined remote, the server's) and retire once more, or apply again; if that refuses with unproven_staged_revision, retire that apply's request id" ;;
     esac
     printf '%s\n' "delivery $REQUEST_ID is retired, but host state still fences the target; $next" >&2 ;;
   *'"host_state_cleanup":"completed"'*) ;;

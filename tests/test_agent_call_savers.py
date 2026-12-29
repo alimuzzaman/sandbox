@@ -103,6 +103,61 @@ class HostWaitResultTests(unittest.TestCase):
         self.assertIs(payload["ok"], False)
         self.assertEqual((payload["code"], payload["error"]), ("stack_not_owner", "belongs to bob"))
 
+    def joined_plan(self, printed, *, as_json, failed=True):
+        """`host plan --name` through the joined dispatch, for a server job that printed this."""
+        state = {"job_id": JOB, "lifecycle": "failed" if failed else "succeeded", "exit_code": int(failed),
+                 "log_digest": "last lines\n" + printed.strip().splitlines()[-1][:200]}
+        page = {"data": base64.b64encode(printed.encode()).decode(), "has_more": False}
+        observer = JobObserver(lambda _job: state, remote="box", interval=2.0,
+                               sleep=lambda _seconds: None,
+                               read_tail=lambda *_args, **_query: {"data": printed[-2000:]})
+        owner = SimpleNamespace(read_output=lambda *_args, **_query: page)
+        args = SimpleNamespace(
+            action="plan", image_action=None, remote="box", name="pr-7", target=None, project_dir=None,
+            template=None, environment=None, confirm=False, plan=False, request_id="req-1",
+            timeout=None, json=as_json,
+            _server_cli_argv=["host", "plan", "--remote", "box", "--name", "pr-7",
+                              *(["--json"] if as_json else [])])
+        out, code = io.StringIO(), 0
+        with patch("sandbox.application.server_cli.server_cli_context_if_selected", return_value=None), \
+                patch("sandbox.core._remote.get_remote",
+                      return_value={"joined": True, "control_transport": "tailscale"}), \
+                patch("sandbox.application.server_cli.dispatch_server_cli",
+                      return_value=dict(self.RECEIPT)) as submit, \
+                patch.object(host_wait, "_observer", return_value=(observer, owner)), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            try:
+                self.assertTrue(server_cli_dispatch.dispatch_host_if_selected(args))
+            except SystemExit as exc:
+                code = exc.code
+        submit.assert_called_once()
+        return code, out.getvalue()
+
+    def test_joined_host_plan_relays_blockers_in_text_and_json(self):
+        for cause, message in hosting_cmd._WILDCARD_BLOCKERS.items():
+            blocker = {"code": "wildcard_certificate_unavailable", "cause": cause, "message": message}
+            plan = {"ok": False, "project": "site", "environment": "sandbox", "blockers": [blocker],
+                    "routes": [{"mode": "serve", "hostname": f"h{index}.example.test"}
+                               for index in range(80)]}
+            for as_json in (True, False):
+                with self.subTest(cause=cause, as_json=as_json):
+                    server = io.StringIO()
+                    with redirect_stdout(server):
+                        hosting_cmd._emit(plan, as_json)
+                    code, out = self.joined_plan(server.getvalue(), as_json=as_json)
+                    self.assertEqual(code, 1)
+                    if as_json:
+                        self.assertEqual(json.loads(out), {**plan, "job_id": JOB})
+                    else:
+                        self.assertEqual(out, server.getvalue())
+                        self.assertIn(f"  blocker: wildcard_certificate_unavailable ({cause}): {message}\n",
+                                      out)
+
+    def test_a_joined_plan_that_failed_for_another_reason_keeps_the_job_outcome(self):
+        code, out = self.joined_plan("site / sandbox\n  serve: h.example.test\n", as_json=False)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{JOB} status=failed", out)
+
     def test_a_timeout_the_server_command_refused_has_a_hint(self):
         refusal = "error: --timeout is only available with `host image build-local` or `push-local`\n"
         for text, given, hinted in ((refusal, True, True), (refusal, False, False), ("error: x\n", True, False)):

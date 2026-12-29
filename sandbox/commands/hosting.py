@@ -320,7 +320,8 @@ def _emit(data: dict, as_json: bool) -> None:
     if external:
         print("  DNS managed outside Sandbox (never written): " + ", ".join(external))
     for blocker in data.get("blockers", []):
-        print(f"  blocker: {blocker['code']}: {blocker['message']}")
+        cause = f" ({blocker['cause']})" if blocker.get("cause") else ""
+        print(f"  blocker: {blocker['code']}{cause}: {blocker['message']}")
 
 
 def _validate_all_environments(project_dir: str | Path) -> list[dict]:

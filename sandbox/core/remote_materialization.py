@@ -181,6 +181,9 @@ CONTROL_TIMEOUT_SECONDS = 30
 class RemoteMaterializationUnknown(RuntimeError):
     """Original exclusion is retained; do not replay or manually remove it."""
 
+    error_code = "remote_materialization_unknown"
+    retryable = False
+
     def __init__(self, operation_id: str):
         self.operation_id = operation_id
         super().__init__(
@@ -240,6 +243,8 @@ def _busy_holder(output):
 
 class RemoteMaterializationMeasureFailed(RuntimeError):
     """The coordinator completed the measure and reported failure; release is safe."""
+
+    error_code = "remote_source_measure_failed"
 
 
 class RemoteMaterializationLease:
@@ -302,7 +307,8 @@ class RemoteMaterializationLease:
                 self.step = value["step"]
                 raise RemoteMaterializationMeasureFailed(
                     "could not measure the remote source content "
-                    "(unreadable, changing or unsupported entries under the target)")
+                    "(unreadable, changing or unsupported entries under the target). No job was "
+                    "submitted. `sb remote readiness NAME` checks the server; then retry")
             if action == 'measure' and (
                     not isinstance(value.get('content_digest'), str) or
                     re.fullmatch(r'sha256:[0-9a-f]{64}', value['content_digest']) is None):

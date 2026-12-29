@@ -30,6 +30,7 @@ from sandbox.jobs.process import (ProcessIdentity, capture_process_identity,
                                   signal_owned_process_group, verify_owned_process_identity,
                                   verify_process_identity, is_boot_session_identity,
                                   process_absence_proven)
+from sandbox.jobs.artifacts import ArtifactNotFound
 from sandbox.jobs.registry import JobNotFound, JobTransitionConflict
 from sandbox.jobs.scheduler import HOST_WIDE_REFUSALS, WorkspaceBusy
 from sandbox.sync.projection import ProjectionPending, ProjectionTerminal
@@ -52,6 +53,23 @@ def _require_measured_materialization(submission):
             and submission.source.content_digest is None
             and submission.retry_of_job_id is None):
         raise ValueError('measured_source_contract_required')
+
+
+class SupervisorLaunchFailed(RuntimeError):
+    """The job was recorded, then failed before its supervisor started.
+
+    The message starts with ``supervisor_launch_failed``: callers match it. The
+    cause's own text is withheld for the reason given in ``_launch_failure``.
+    """
+
+    error_code = "supervisor_launch_failed"
+    retryable = False
+
+    def __init__(self, job_id: str, stage: str, exc: BaseException) -> None:
+        super().__init__(
+            f"supervisor_launch_failed: job {job_id} is recorded as failed and its command did "
+            f"not run ({type(exc).__name__} at the {stage} step). `sb job-status {job_id} --json` "
+            "shows the record; fix the cause, then start a new job")
 
 
 def _launch_failure(stage: str, exc: BaseException) -> dict:
@@ -164,6 +182,8 @@ class JobService:
             )
             if replay is not None:
                 return self._accepted(replay, replay=True)
+            # Refuse a full disk now, while no workspace and no job row exist.
+            self.storage.require_capacity(0)
             _require_measured_materialization(submission)
             # Workspace validation/materialization and durable acceptance share
             # the same controller lock as terminal deletion. A checkout cannot
@@ -293,7 +313,7 @@ class JobService:
                 result_json=__import__("json").dumps({"launch_failure": _launch_failure(stage, exc)},
                                                      sort_keys=True))
             self._finalize_terminal_workspace(row["job_id"])
-            raise RuntimeError("supervisor_launch_failed") from exc
+            raise SupervisorLaunchFailed(row["job_id"], stage, exc) from exc
         return self._accepted(row, replay=False)
 
     def _await_input_slot(self, row: dict, parallel_safe: bool, anonymous_input, busy):
@@ -687,7 +707,7 @@ class JobService:
                         result_json=failed_launch_result(_launch_failure(stage, exc)),
                     )
                     self._finalize_terminal_workspace(job_id)
-                    raise RuntimeError("supervisor_launch_failed") from exc
+                    raise SupervisorLaunchFailed(job_id, stage, exc) from exc
         if reconcile:
             if self.scheduler is not None and snapshot["lifecycle"] in {"accepted", "queued", "running", "cancelling"}:
                 self.scheduler.renew(job_id, deadline_seconds=snapshot["deadline_seconds"])
@@ -1593,7 +1613,7 @@ class JobService:
                 with path.open("rb") as handle:
                     handle.seek(query.offset)
                     return handle.read(query.max_bytes)
-        raise RuntimeError("artifact_not_found")
+        raise ArtifactNotFound(job_id, artifact_id)
 
     def retry(self, job_id: str, *, request_id: str | None = None):
         previous = self.repository.get(job_id)

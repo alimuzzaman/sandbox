@@ -678,6 +678,11 @@ bounded human error) and exits non-zero. The envelope marks acceptance as
 `unknown` for submission operations; it never invents a job ID or implies that a
 retry is safe. A malformed or truncated control response is never echoed from
 stdout as an error detail, so retained job pages cannot become traceback text.
+Two refusals are definite (`status: refused`, no unknown acceptance), because the
+server makes them before it writes a job: `job_storage_low` (free disk is below
+the reserve of job storage) and `job_submission_too_large` (the command and its
+metadata exceed 65536 bytes). A command that is too long by itself is refused on
+the controller, before the source is uploaded.
 Inspect remote job state before replaying the request.
 
 Queued jobs expose advisory scheduler evidence in `job-status --json` and the

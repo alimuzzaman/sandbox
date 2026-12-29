@@ -4,7 +4,7 @@ Registry-wide (not instance-scoped): the cache is one shared dir under the
 sandbox root, mounted into every instance. See sandbox/core/_docker.py
 (dl_cache_info / dl_cache_clear) and the dl-cache mu-plugin."""
 from sandbox.core._docker import _human_bytes, dl_cache_clear, dl_cache_info
-from sandbox.core._ui import info, ok
+from sandbox.core._ui import ask_confirmation, info, ok
 from sandbox.registry import register
 
 
@@ -19,9 +19,9 @@ def cmd_cache(cfg, args) -> None:
             ok(f"Download cache already empty ({nfo['dir']}).")
             return
         if not getattr(args, "yes", False):
-            ans = input(f"Clear download cache ({target}, "
-                        f"{_human_bytes(nfo['total_bytes'])} across "
-                        f"{nfo['total_files']} files)? [y/N] ").strip().lower()
+            ans = ask_confirmation(f"Clear download cache ({target}, "
+                                   f"{_human_bytes(nfo['total_bytes'])} across "
+                                   f"{nfo['total_files']} files)? [y/N] ").strip().lower()
             if ans != "y":
                 info("Aborted.")
                 return

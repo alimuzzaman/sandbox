@@ -464,8 +464,8 @@ def cmd_clean(cfg, args) -> None:
     if error is not None:
         die(error.message)
     if not args.yes:
-        ans = input(f"This deletes the DB volume for instance '{inst}'. "
-                    f"Continue? [y/N] ").lower()
+        ans = ask_confirmation(f"This deletes the DB volume for instance '{inst}'. "
+                               f"Continue? [y/N] ").lower()
         if ans != "y":
             return
     compose("down", "-v", instance=inst)

@@ -45,7 +45,37 @@ class JobTransitionConflict(JobRepositoryError):
 
 
 class JobNotFound(JobRepositoryError):
-    pass
+    """No job with this id in the ledger that was asked."""
+
+    error_code = "job_not_found"
+    retryable = False
+
+
+def _job_not_found(job_id: str) -> JobNotFound:
+    return JobNotFound(f"job {job_id!r} was not found in the job ledger of this machine; "
+                       "`sb job-list` shows its jobs, and --remote NAME asks a server")
+
+
+class JobSubmissionTooLarge(ValueError):
+    """The command and its metadata do not fit the durable job record."""
+
+    error_code = "job_submission_too_large"
+    retryable = False
+
+    def __init__(self, problem: str) -> None:
+        super().__init__(f"{problem}. Put the script in a file in the project and run that file")
+
+
+def require_submission_argv_size(argv) -> None:
+    """Refuse a command whose text alone exceeds the durable job record.
+
+    Counted as the record stores it, without the punctuation between arguments,
+    so a command that is refused here can never be accepted.
+    """
+    size = sum(len(json.dumps(value)) - 2 for value in argv)
+    if size > MAX_SUBMISSION_SNAPSHOT_BYTES:
+        raise JobSubmissionTooLarge(
+            f"the job command is too long: {size} bytes, limit {MAX_SUBMISSION_SNAPSHOT_BYTES}")
 
 
 def _now() -> str:
@@ -303,12 +333,15 @@ def _bounded_strings(values: object, label: str, *, maximum: int = MAX_SUBMISSIO
 
 def _bounded_argv(values: object) -> list[str]:
     if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)) or len(values) > MAX_SUBMISSION_ITEMS:
-        raise ValueError("command arguments exceed the durable snapshot limit")
+        raise JobSubmissionTooLarge(
+            f"command arguments exceed the durable snapshot limit ({MAX_SUBMISSION_ITEMS} arguments)")
     result = []
     for value in values:
-        if (not isinstance(value, str) or not value or "\x00" in value or
-                len(value.encode("utf-8")) > MAX_SUBMISSION_SNAPSHOT_BYTES):
-            raise ValueError("command argument is invalid or exceeds the durable snapshot limit")
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise ValueError("command argument is invalid: it is empty or holds a NUL byte")
+        if len(value.encode("utf-8")) > MAX_SUBMISSION_SNAPSHOT_BYTES:
+            raise JobSubmissionTooLarge(
+                f"command argument exceeds the durable snapshot limit ({MAX_SUBMISSION_SNAPSHOT_BYTES} bytes)")
         result.append(value)
     return result
 
@@ -402,7 +435,7 @@ def _canonical_submission_snapshot(submission: JobSubmission) -> str:
             source['content_digest'], 'source content digest', maximum=71)
     payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
     if len(payload.encode("utf-8")) > MAX_SUBMISSION_SNAPSHOT_BYTES:
-        raise ValueError("canonical submission snapshot exceeds 65536 bytes")
+        raise JobSubmissionTooLarge("canonical submission snapshot exceeds 65536 bytes")
     return payload
 
 
@@ -938,7 +971,7 @@ class JobRepository:
     def get(self, job_id: str) -> dict[str, Any]:
         row = self.connection.execute("SELECT * FROM jobs WHERE job_id=?", (validate_job_id(job_id),)).fetchone()
         if row is None:
-            raise JobNotFound(f"job {job_id!r} was not found")
+            raise _job_not_found(job_id)
         return dict(row)
 
     @staticmethod
@@ -993,7 +1026,7 @@ class JobRepository:
                 "SELECT * FROM jobs WHERE job_id=?", (job_id,),
             ).fetchone()
             if row is None:
-                raise JobNotFound(f"job {job_id!r} was not found")
+                raise _job_not_found(job_id)
             if row["lifecycle"] != Lifecycle.QUEUED.value:
                 raise JobRepositoryError("only a queued job can bind a synchronization projection")
             if (
@@ -1027,7 +1060,7 @@ class JobRepository:
                 "SELECT * FROM jobs WHERE job_id=?", (job_id,),
             ).fetchone()
             if row is None:
-                raise JobNotFound(f"job {job_id!r} was not found")
+                raise _job_not_found(job_id)
             if (
                 row["lifecycle"] != Lifecycle.QUEUED.value
                 or row["queue_reason"] != "sync_generation_pending"
@@ -1283,7 +1316,7 @@ class JobRepository:
                 raise ValueError("owned work cessation is uncertain; retain job authority")
             current = connection.execute("SELECT lifecycle, queue_reason FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if current is None:
-                raise JobNotFound(f"job {job_id!r} was not found")
+                raise _job_not_found(job_id)
             if ((expected_lifecycles is not None and current[0] not in expected_lifecycles)
                     or (unless_queue_reason is not None and current[1] == unless_queue_reason)):
                 raise JobTransitionConflict(f"job {job_id!r} is now {current[0]}")

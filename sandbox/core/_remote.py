@@ -103,6 +103,8 @@ REMOTE_RESET_CLIENT_TIMEOUT_SECONDS = (
 class RemotePushTimeout(RuntimeError):
     """Safe, command-free failure for a timed-out source push."""
 
+    error_code = "remote_push_timeout"
+
     def __init__(self, timeout_seconds: int) -> None:
         self.timeout_seconds = timeout_seconds
         super().__init__(
@@ -134,10 +136,54 @@ class RemoteHomeResolutionTimeout(RuntimeError):
 class RemoteHostKeyRejected(RuntimeError):
     """SSH refused the remote's host key, so no retry can work."""
 
+    error_code = "remote_host_key_rejected"
+    retryable = False
+
     def __init__(self) -> None:
         super().__init__(
             "SSH does not trust this remote's host key: it is unknown or it changed. Ask the server's "
             "operator to confirm the key, then update known_hosts. A retry cannot help")
+
+
+class RemoteHomeUnresolved(RuntimeError):
+    """The server answered, but not with a usable Sandbox home. Nothing ran there."""
+
+    error_code = "remote_home_unresolved"
+    retryable = False
+
+
+class RemoteHomeInvalid(ValueError):
+    """The server named a Sandbox home that is not one plain absolute path."""
+
+    error_code = "remote_home_invalid"
+    retryable = False
+
+    def __init__(self) -> None:
+        super().__init__(
+            "resolved remote Sandbox home is invalid: it must be one absolute path. Check "
+            "SANDBOX_HOME on the server, and that its shell profile prints nothing")
+
+
+class RemotePushFailed(RuntimeError):
+    """Git could not push the source to the server."""
+
+    error_code = "remote_push_failed"
+
+
+class DirtyOverlayRefused(ValueError):
+    """An uncommitted change that a deploy cannot carry; refused before the upload.
+
+    The message starts with "dirty deployment identity": callers match it.
+    """
+
+    error_code = "dirty_overlay_unsupported"
+    retryable = False
+
+    def __init__(self, problem: str, path: str | None = None) -> None:
+        where = "" if path is None else f": {path!r}"
+        super().__init__(
+            f"dirty deployment identity {problem}{where}; commit the change, or remove "
+            "the file or add it to .gitignore, then retry")
 
 
 class SourceNotGitCheckout(RuntimeError):
@@ -1413,9 +1459,12 @@ def ssh_process(remote_or_target, command: str, *, input_data=None,
     # the rest of a `while read` loop around this command.
     stdin = {} if input_data is not None else {"stdin": subprocess.DEVNULL}
     with _ssh_session(remote_or_target) as session:
+        # A command may print bytes that are not UTF-8 (a log, a binary): keep the
+        # rest of its output instead of losing all of it to a decoding error.
         return subprocess.run(
             ssh_command_args(remote_or_target, command, **session),
             input=input_data, capture_output=True, text=is_text,
+            errors="replace" if is_text else None,
             timeout=timeout, check=False, **stdin,
         )
 
@@ -1689,16 +1738,16 @@ def deploy_target_slug(project_root) -> str:
 def validate_remote_sandbox_home(value: object) -> str:
     """Validate one canonical, bounded absolute POSIX Sandbox home."""
     if type(value) is not str or not 1 <= len(value) <= 4096:
-        raise ValueError("resolved remote Sandbox home is invalid")
+        raise RemoteHomeInvalid()
     if any(ord(character) < 32 or ord(character) == 127 for character in value):
-        raise ValueError("resolved remote Sandbox home is invalid")
+        raise RemoteHomeInvalid()
     if value == "/" or not value.startswith("/") or value.endswith("/"):
-        raise ValueError("resolved remote Sandbox home is invalid")
+        raise RemoteHomeInvalid()
     components = value.split("/")[1:]
     if not components or any(component in {"", ".", ".."} for component in components):
-        raise ValueError("resolved remote Sandbox home is invalid")
+        raise RemoteHomeInvalid()
     if posixpath.normpath(value) != value:
-        raise ValueError("resolved remote Sandbox home is invalid")
+        raise RemoteHomeInvalid()
     return value
 
 
@@ -1840,9 +1889,10 @@ def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) ->
                 continue
         break
     if res.returncode != 0 or type(res.stdout) is not str or not res.stdout:
-        raise RuntimeError(
+        raise RemoteHomeUnresolved(
             f"could not resolve $SANDBOX_HOME on remote: "
             f"{_safe_remote_diagnostic(res, remote, limit=500)}"
+            "; check the server with `sb remote readiness NAME`, then retry"
         )
     raw_home = res.stdout[:-1] if res.stdout.endswith("\n") else res.stdout
     return validate_remote_sandbox_home(raw_home)
@@ -2905,9 +2955,10 @@ def push_commits(
     if res.returncode != 0:
         if _is_remote_branch_diverged(res):
             raise RemoteBranchDiverged()
-        raise RuntimeError(
+        raise RemotePushFailed(
             f"git push to remote failed: "
             f"{_safe_remote_diagnostic(res, remote, limit=1000)}"
+            "; check the server with `sb remote readiness NAME`, then retry"
         )
     if source_root is not None:
         return tree_commit
@@ -3313,11 +3364,11 @@ def dirty_overlay_entries(project_root, diff_text: str, untracked: list[str],
     deleted = set(filtered_deleted)
     names.difference_update(deleted)
     if len(names) + len(deleted) > max_files:
-        raise ValueError("dirty deployment identity exceeds the file limit")
+        raise DirtyOverlayRefused(f"exceeds the file limit ({len(names) + len(deleted)} files, limit {max_files})")
     for relative in deleted:
         path = Path(relative)
         if path.is_absolute() or ".." in path.parts or "\x00" in relative:
-            raise ValueError("dirty deployment identity contains an unsafe path")
+            raise DirtyOverlayRefused("contains an unsafe path", relative)
     return names, deleted
 
 
@@ -3328,14 +3379,14 @@ def overlay_member(root, relative: str):
     """
     path = Path(relative)
     if path.is_absolute() or ".." in path.parts or "\x00" in relative:
-        raise ValueError("dirty deployment identity contains an unsafe path")
+        raise DirtyOverlayRefused("contains an unsafe path", relative)
     local = Path(root) / path
     if local.is_symlink():
-        raise ValueError("dirty deployment identity does not accept symbolic links")
+        raise DirtyOverlayRefused("does not accept symbolic links", relative)
     if not local.exists():
         return None
     if not local.is_file():
-        raise ValueError("dirty deployment identity accepts regular files only")
+        raise DirtyOverlayRefused("accepts regular files only", relative)
     return local
 
 
@@ -3363,7 +3414,7 @@ def snapshot_dirty_overlay(project_root, diff_text: str, untracked: list[str],
                         break
                     total += len(chunk)
                     if total > max_bytes:
-                        raise ValueError("dirty deployment identity exceeds the byte limit")
+                        raise DirtyOverlayRefused(f"exceeds the byte limit ({max_bytes} bytes)", relative)
                     content.extend(chunk)
             info = tarfile.TarInfo(relative)
             info.size = len(content)
@@ -3511,7 +3562,7 @@ def _apply_uncommitted_unlocked(remote: dict, target_path: str, project_root,
         for relpath in deleted:
             parts = PurePosixPath(relpath)
             if not relpath or "\0" in relpath or parts.is_absolute() or ".." in parts.parts:
-                raise ValueError("dirty deployment identity contains an unsafe path")
+                raise DirtyOverlayRefused("contains an unsafe path", relpath)
         paths = "\0".join(target_path.rstrip('/') + '/' + relpath for relpath in deleted)
         rm_res = lease.run("xargs -0 rm -f --", timeout=30,
                            input_data=paths.encode("utf-8", "surrogateescape"))

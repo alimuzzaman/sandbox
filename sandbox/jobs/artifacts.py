@@ -23,6 +23,17 @@ class ArtifactError(RuntimeError):
     pass
 
 
+class ArtifactNotFound(RuntimeError):
+    """The job exists but has no artifact with this id."""
+
+    error_code = "artifact_not_found"
+    retryable = False
+
+    def __init__(self, job_id: str, artifact_id: str) -> None:
+        super().__init__(f"artifact_not_found: job {job_id} has no artifact {artifact_id!r}; "
+                         f"`sb job-artifacts {job_id}` lists them")
+
+
 def read_private_capture(storage, job_id, metadata, *, offset, max_bytes):
     """Validate the complete small immutable artifact before returning bytes.
 

@@ -12,6 +12,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Job listings show the operation and time spent waiting and running. Missing metrics return a structured error. Remote readiness distinguishes the scheduler, stack and storage limits. Storage status reports when an older scan accounts for more than current disk usage.
 - Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.
 - Update remotes to control protocol 40 to use the new job responses.
+- A failing command no longer ends in a Python traceback. With `--json` it prints one object with `error.code` and `error.message`, otherwise one `error:` line. An unexpected failure is `internal_error` and names a private file with the traceback; `SANDBOX_DEBUG=1` prints the traceback instead. See [docs/cli-first-operation.md](docs/cli-first-operation.md#errors).
+- These failures have their own code and next step: a wrong `--config-file`, a project outside the allowed roots, an unknown job or artifact, an uncommitted symlink or oversized change, a failed push, an unusable remote home, a rejected host key, a failed or unknown source copy, a Tailscale SSH check, a supervisor that did not start, and an incomplete Sandbox copy.
+- `sb storage authority` works again. SSH output that is not UTF-8 no longer fails the command.
+- `sb instance delete`, `sb clean` and `sb cache clear` refuse with `confirmation_required` when stdin is closed.
+- A job is refused before it is recorded when the disk is below the reserve of job storage, and a job command that is too long is refused before the upload. Migrate a remote to get the new answers from its jobs.
 
 ### Added
 - `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input. `--stdin-wait SECONDS` (at most 30) waits longer for the first byte of a slow producer. `sb wp --remote R --stack S` takes both.

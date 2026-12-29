@@ -155,6 +155,24 @@ def _offer_install(label: str, cmd: str, *, verb: str = "Install") -> bool:
     return False
 
 
+def ask_confirmation(prompt: str, *, stream=None) -> str:
+    """The answer to a confirmation prompt; a closed stdin is a refusal.
+
+    ``stream`` receives the prompt when stdout is reserved for JSON.
+    """
+    from sandbox.cli_errors import Refusal
+    if stream is not None:
+        print(prompt, end="", file=stream, flush=True)
+        prompt = ""
+    try:
+        return input(prompt)
+    except EOFError:
+        print(file=stream or sys.stdout)
+    raise Refusal("confirmation_required",
+                  "this command asks for confirmation but stdin is closed; nothing was changed. "
+                  "Pass --yes to confirm, or run it in a terminal")
+
+
 def _prompt(label: str, default: str = "", secret: bool = False) -> str:
     """Prompt the user. Empty input keeps the default (or skips if no default)."""
     if default:

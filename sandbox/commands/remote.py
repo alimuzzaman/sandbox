@@ -18,6 +18,7 @@ from sandbox.core._paths import RUNTIME_DIR
 from sandbox.registry import register
 import sandbox.core._remote as sr
 import sandbox.core._proplugins as pro
+from sandbox.cli_errors import Refusal
 from sandbox.services.redaction import redact_text
 from sandbox.remote_runtime import tailnet_ssh
 from sandbox.remote_runtime.tailnet_ssh import REFUSALS
@@ -1566,8 +1567,27 @@ _TAILNET_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network
 _TAILSCALE_SSH_REFUSALS = REFUSALS
 
 
-def _tailscale_ssh_enabled(entry: dict) -> bool:
-    result = sr.ssh_run(entry, "tailscale debug prefs", timeout=15)
+def _tailscale_ssh_run(entry: dict, command: str, *, timeout: int, changes: bool = False):
+    """One bounded Tailscale command on the server; a timeout is a typed refusal."""
+    try:
+        return sr.ssh_run(entry, command, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        check = tailnet_ssh.symptom(exc) == tailnet_ssh.CHECK_REQUIRED
+    state = ("whether the setting changed is unknown: run `sb remote tailscale-ssh status NAME` first"
+             if changes else "this command changed nothing")
+    if check:
+        # The prompt holds a sign-in URL. Never repeat it.
+        raise Refusal("tailscale_ssh_check_required",
+                      "Tailscale SSH waits for a browser check (re-authentication) before it lets this "
+                      f"machine in; {state}. Run `tailscale ssh` to the server in a terminal and finish "
+                      "the check, then retry")
+    raise Refusal("remote_ssh_timeout",
+                  f"the server did not answer within {timeout} seconds; {state}. Check the connection "
+                  "with `sb remote readiness NAME`", retryable=not changes)
+
+
+def _tailscale_ssh_enabled(entry: dict, *, changed: bool = False) -> bool:
+    result = _tailscale_ssh_run(entry, "tailscale debug prefs", timeout=15, changes=changed)
     if result.returncode != 0:
         die("tailscale_unavailable: could not read Tailscale settings on the remote")
     try:
@@ -1591,7 +1611,10 @@ def _target_is_on_tailnet(entry: dict) -> bool:
 
 def _tailscale_ssh_login(entry: dict, user: str) -> str:
     """Try Sandbox's own kind of login: `ok`, `denied` by policy, or `unknown`."""
-    result = sr.ssh_run(entry, "tailscale ip -4", timeout=15)
+    try:
+        result = sr.ssh_run(entry, "tailscale ip -4", timeout=15)
+    except subprocess.TimeoutExpired:
+        return "unknown"
     address = result.stdout.strip()
     if result.returncode != 0 or not _is_tailnet_ip(address):
         return "unknown"
@@ -1641,9 +1664,10 @@ def _cmd_tailscale_ssh(args, as_json: bool) -> None:
             result["status"] = f"already_{operation}d" if enabled is wanted else "planned"
         else:
             if enabled is not wanted:
-                change = sr.ssh_run(entry, f"sudo -n tailscale set --ssh={'true' if wanted else 'false'}",
-                                    timeout=30)
-                if change.returncode != 0 or _tailscale_ssh_enabled(entry) is not wanted:
+                change = _tailscale_ssh_run(
+                    entry, f"sudo -n tailscale set --ssh={'true' if wanted else 'false'}",
+                    timeout=30, changes=True)
+                if change.returncode != 0 or _tailscale_ssh_enabled(entry, changed=True) is not wanted:
                     die(f"tailscale_ssh_change_failed: could not {operation} Tailscale SSH")
             result.update(enabled=wanted,
                           status=f"{operation}d" if enabled is not wanted else f"already_{operation}d")

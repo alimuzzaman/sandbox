@@ -14,7 +14,10 @@ from .models import validate_job_id
 
 
 class StoragePressureError(RuntimeError):
-    pass
+    """Free disk is below the reserve that job storage keeps."""
+
+    error_code = "job_storage_low"
+    retryable = False
 
 
 class JobStorage:
@@ -50,7 +53,10 @@ class JobStorage:
     def require_capacity(self, incoming_bytes: int) -> None:
         free = shutil.disk_usage(self.root).free
         if free - max(0, incoming_bytes) < self.free_disk_reserve:
-            raise StoragePressureError("job storage free-disk reserve would be crossed")
+            raise StoragePressureError(
+                f"job storage free-disk reserve would be crossed: {free // 1_048_576} MB free, "
+                f"{self.free_disk_reserve // 1_048_576} MB reserved. Free some disk space "
+                "(`sb resources plan` shows what can go), then retry")
 
     def is_under_pressure(self) -> bool:
         return shutil.disk_usage(self.root).free < self.free_disk_reserve

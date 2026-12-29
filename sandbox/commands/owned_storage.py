@@ -71,7 +71,7 @@ def _normalize_kind(kind: str | None) -> str | None:
     return kind
 
 
-def cmd_storage(args: argparse.Namespace) -> None:
+def cmd_storage(_cfg, args: argparse.Namespace) -> None:
     action = getattr(args, "authority_action", None)
     service = build_owned_storage_application_service()
 

@@ -96,6 +96,40 @@ class RemoteHomeTimeout(RemoteJobTransportError):
     retryable = True
 
 
+class RemoteJobRefused(RemoteJobTransportError):
+    """The job was definitely not accepted, and the same request cannot work as it is."""
+
+    code = "remote_job_refused"
+    retryable = False
+    # Read by the server CLI dispatch: this request was never submitted.
+    server_cli_not_submitted = True
+    server_cli_failed_step = "refused"
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message, retryable=False)
+        self.code = code
+
+    def to_payload(self, *, remote: str | None = None,
+                   operation: str | None = None) -> dict:
+        payload = super().to_payload(remote=remote, operation=operation)
+        payload.update(status="refused", acceptance=None)
+        return payload
+
+
+# Refusals the server's job service makes before it writes a job row. Only these
+# prove that nothing was accepted; any other failed answer leaves it unknown.
+_PRE_ACCEPTANCE_REFUSALS = frozenset({"job_storage_low", "job_submission_too_large"})
+
+
+def _require_argv_size(argv) -> None:
+    """Refuse an oversized command here instead of on the server, after an upload."""
+    from sandbox.jobs.registry import JobSubmissionTooLarge, require_submission_argv_size
+    try:
+        require_submission_argv_size(argv)
+    except JobSubmissionTooLarge as exc:
+        raise RemoteJobRefused(exc.error_code, str(exc)) from None
+
+
 class RemoteJobAlreadyTerminal(RemoteJobTransportError):
     """The controller answered that the job already finished: a final outcome."""
 
@@ -1070,6 +1104,7 @@ class RemoteJobTransport:
             require_safe_argv(submission.argv)
         except ValueError:
             raise RemoteJobTransportError(_CREDENTIAL_ARGV_REFUSAL) from None
+        _require_argv_size(submission.argv)
         if submission.sync_relationship_id is not None and self.sync_submit is None:
             raise RemoteJobTransportError(
                 "synchronized job execution is unavailable without an enforced source authority"
@@ -1195,6 +1230,7 @@ class RemoteJobTransport:
                 require_safe_argv(item.argv)
             except ValueError:
                 raise RemoteJobTransportError(_CREDENTIAL_ARGV_REFUSAL) from None
+            _require_argv_size(item.argv)
         first = submissions[0]
         if (first.target_kind != "remote" or not first.remote_name or
                 any(item.target_kind != "remote" or item.remote_name != first.remote_name or
@@ -1565,6 +1601,7 @@ class RemoteJobTransport:
             steps.append(with_ownership_repair(shlex.join(argv), sb, workspace_path))
             controller = " && ".join(steps)
             argv = ["sh", "-lc", controller]
+        _require_argv_size(argv)  # The wrapped command can be longer than the one checked before.
         args += ["--json", "--", *argv]
         unknown = {'acceptance': 'unknown', 'request_id': submission.request_id}
         self._lap('job_submit')
@@ -1582,6 +1619,10 @@ class RemoteJobTransport:
             refused.server_cli_not_submitted = True
             refused.server_cli_failed_step = "here_folder"
             raise refused
+        if (getattr(result, "returncode", 1) == 1 and payload and payload.get("ok") is False
+                and payload.get("code") in _PRE_ACCEPTANCE_REFUSALS):
+            raise RemoteJobRefused(payload["code"],
+                                   f"the server refused the job: {_error_detail(payload, result)}")
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
             raise RemoteJobTransportError(
                 f"remote job acceptance failed: {_error_detail(payload, result)}",

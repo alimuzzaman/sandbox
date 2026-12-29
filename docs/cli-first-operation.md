@@ -57,6 +57,28 @@ If remote source staging times out before a durable job is accepted, the CLI
 returns a typed transport error with `--local` as the safe local fallback; it
 does not expose the underlying subprocess command as a traceback.
 
+### Errors
+
+A command that fails unexpectedly exits 1 and never prints a bare Python
+traceback. With `--json` it prints one object on stdout:
+
+```json
+{"ok": false, "code": "job_not_found", "error": {"code": "job_not_found", "message": "...", "retryable": false}}
+```
+
+Without `--json` it prints one `error:` line on stderr. Read `error.code`; the
+message names the cause and the next step. Refusals that already had their own
+JSON shape keep it.
+
+`internal_error` means Sandbox did not expect the failure. It also has the
+exception `type` and `traceback_file`, a file only you can read, so attach that
+file to a bug report. `SANDBOX_DEBUG=1` prints the traceback on stderr instead,
+for every error that reaches this point. Messages and tracebacks go through the
+shared secret redaction.
+
+A command that asks for confirmation returns `confirmation_required` when stdin
+is closed, and changes nothing. Pass `--yes`.
+
 For an opt-in disposable source relationship, use `sb sync` with explicit
 `--project-dir`, `--remote`, and `--workspace-id` selectors. `live` accepts
 non-blocking event signals, `checkpoint` sends only `sync once --checkpoint`,

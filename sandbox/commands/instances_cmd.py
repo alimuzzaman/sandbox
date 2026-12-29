@@ -22,7 +22,7 @@ from contextlib import redirect_stdout, redirect_stderr
 
 from sandbox.core import (
     CONFIG_LOCAL, ROOT, RUNTIME_DIR, _cert_paths, _cleanup_herd_route, _core, _herd,
-    _proxy_container_running,
+    _proxy_container_running, ask_confirmation,
     _herd_tests_db, _hosts_edit, _local_yaml, _provision_test_harness,
     _valet_proxy_active, _write_local_yaml, active_project_file,
     collect_instance_rows, compose, compose_file, die, ensure_instance, ensure_pyyaml,
@@ -1129,6 +1129,8 @@ def _cmd_instance(cfg, args) -> None:
 
     if action != "delete":
         die("unsupported instance action")
+    # With --json only the result goes to stdout.
+    prompt_stream = sys.stderr if getattr(args, "json", False) else None
 
     owner = _core().registry_find_instance(name)
     context = _creation_context_argument(args)
@@ -1179,8 +1181,9 @@ def _cmd_instance(cfg, args) -> None:
             return
         if not args.yes:
             print(f"\n  This deletes RexEnv site {binding.get('native_name') or '(not created)'}, "
-                  f"its database and its docroot {docroot or '(none)'}.\n")
-            if input(f"  Type the instance name '{name}' to confirm: ").strip() != name:
+                  f"its database and its docroot {docroot or '(none)'}.\n", file=prompt_stream)
+            if ask_confirmation(f"  Type the instance name '{name}' to confirm: ",
+                                stream=prompt_stream).strip() != name:
                 info("cancelled")
                 return
         # Straight to the backend by the record: a changed or deleted project
@@ -1245,14 +1248,14 @@ def _cmd_instance(cfg, args) -> None:
         return
 
     if not args.yes:
-        print(f"\n  This will:")
-        print(f"    • stop + remove all containers for instance '{name}'")
-        print(f"    • delete the DB volume")
-        print(f"    • delete runtime/wp-{name}/ and runtime/snapshots/{name}/")
-        print(f"    • remove instances.{name} from sandbox.local.yml")
-        print(f"    • delete .focus.{name} / .active-project.{name}")
-        print()
-        ans = input(f"  Type the instance name '{name}' to confirm: ").strip()
+        print("\n  This will:\n"
+              f"    • stop + remove all containers for instance '{name}'\n"
+              "    • delete the DB volume\n"
+              f"    • delete runtime/wp-{name}/ and runtime/snapshots/{name}/\n"
+              f"    • remove instances.{name} from sandbox.local.yml\n"
+              f"    • delete .focus.{name} / .active-project.{name}\n", file=prompt_stream)
+        ans = ask_confirmation(f"  Type the instance name '{name}' to confirm: ",
+                               stream=prompt_stream).strip()
         if ans != name:
             info("cancelled")
             return

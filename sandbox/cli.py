@@ -204,6 +204,7 @@ def _dispatch_remote_transport_error(exc: RemoteJobTransportError, args) -> None
         print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
     else:
         suffix = (
+            "Nothing was submitted." if payload.get("status") == "refused" else
             "No remote job receipt was established; retrying the same command is safe."
             if payload.get("retryable")
             else "No remote job receipt was established; inspect remote state before retrying."
@@ -1918,6 +1919,8 @@ Per-project (each plugin carries its own sandbox.config.json):
             COMMANDS[args.cmd]({}, args)
         except RemoteJobAdmissionError as exc:
             _dispatch_remote_admission_error(exc, args)
+        except RemoteJobTransportError as exc:
+            _dispatch_remote_transport_error(exc, args)
         return
 
     # `setup` prepares the whole registry and is deliberately not an
@@ -2390,5 +2393,6 @@ Per-project (each plugin carries its own sandbox.config.json):
 
 
 if __name__ == "__main__":
-
-    main()
+    from sandbox.cli_errors import ErrorBoundary
+    with ErrorBoundary():
+        main()

@@ -22,6 +22,7 @@ from sandbox.jobs import digest
 from sandbox.jobs.models import (ArtifactQuery, JobSubmission, OutputQuery, SourceIdentity,
                                  TargetRequest, normalize_output_page_bytes,
                                  normalize_output_wait_seconds)
+from sandbox.jobs.artifacts import ArtifactNotFound
 from sandbox.jobs.registry import JobNotFound
 from sandbox.registry import CommandSpec, register_specs
 
@@ -1214,7 +1215,7 @@ def cmd_job_artifact_get(_cfg, args) -> None:
         artifacts = service.list_artifacts(args.job_id)
     metadata = next((item for item in artifacts if item.get("artifact_id") == args.artifact_id), None)
     if metadata is None:
-        raise RuntimeError("artifact_not_found")
+        raise ArtifactNotFound(args.job_id, args.artifact_id)
 
     def fetch(offset: int) -> dict:
         if transport is not None:

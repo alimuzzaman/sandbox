@@ -119,6 +119,15 @@ DEFAULTS: dict = {
 class ConfigError(Exception):
     """Raised for an unreadable, malformed, or disallowed project config."""
 
+    # Read by sandbox.cli_errors when no command renders the error itself.
+    error_code = "project_config_invalid"
+
+
+class ProjectPathNotAllowed(ConfigError):
+    """The project directory is outside every allowed root."""
+
+    error_code = "project_path_not_allowed"
+
 
 def _normalize_wp_cron(data: dict, merged: dict) -> dict:
     """Resolve the explicit WordPress scheduler policy.
@@ -190,7 +199,7 @@ def find_project_root(start) -> Path:
     if not start.exists():
         raise ConfigError(f"project dir does not exist: {start}")
     if not _is_allowed(start):
-        raise ConfigError(
+        raise ProjectPathNotAllowed(
             f"path not allowed: {start} "
             f"(must be under $HOME or a SANDBOX_PROJECT_ROOTS entry)"
         )

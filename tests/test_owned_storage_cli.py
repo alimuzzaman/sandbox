@@ -89,7 +89,7 @@ class TestOwnedStorageCLI(unittest.TestCase):
         ])
         buf = io.StringIO()
         with redirect_stdout(buf):
-            cmd_storage(args)
+            cmd_storage({}, args)
         status_out = json.loads(buf.getvalue())
         self.assertTrue(status_out["ok"])
         self.assertEqual(len(status_out["objects"]), 1)
@@ -104,7 +104,7 @@ class TestOwnedStorageCLI(unittest.TestCase):
         ])
         buf = io.StringIO()
         with redirect_stdout(buf):
-            cmd_storage(args)
+            cmd_storage({}, args)
         preview_out = json.loads(buf.getvalue())
         self.assertTrue(preview_out["ok"])
         self.assertEqual(preview_out["estimated_reclaimable_bytes"], 11)
@@ -123,7 +123,7 @@ class TestOwnedStorageCLI(unittest.TestCase):
         ])
         buf = io.StringIO()
         with redirect_stdout(buf):
-            cmd_storage(args)
+            cmd_storage({}, args)
         reclaim_out = json.loads(buf.getvalue())
         self.assertTrue(reclaim_out["ok"])
         self.assertEqual(reclaim_out["status"], "completed")
@@ -137,7 +137,7 @@ class TestOwnedStorageCLI(unittest.TestCase):
         ])
         buf = io.StringIO()
         with redirect_stdout(buf):
-            cmd_storage(args)
+            cmd_storage({}, args)
         cap_out = json.loads(buf.getvalue())
         self.assertTrue(cap_out["ok"])
         self.assertEqual(cap_out["capability"], "owned-storage-authority-v1")
@@ -148,7 +148,7 @@ class TestOwnedStorageCLI(unittest.TestCase):
                 "--project-identity", self.project_id]
         buf = io.StringIO()
         with redirect_stdout(buf):
-            cmd_storage(self.parser.parse_args(base))
+            cmd_storage({}, self.parser.parse_args(base))
         self.assertIn("tier=implemented_unproven", buf.getvalue())
         self.assertIn("adoptable=False", buf.getvalue())
 
@@ -158,7 +158,7 @@ class TestOwnedStorageCLI(unittest.TestCase):
         path.write_bytes(b"{not json")
         err = io.StringIO()
         with redirect_stderr(err), self.assertRaises(SystemExit) as caught:
-            cmd_storage(self.parser.parse_args(base))
+            cmd_storage({}, self.parser.parse_args(base))
         self.assertEqual(caught.exception.code, 1)
         self.assertIn("authority_unavailable", err.getvalue())
         self.assertEqual(path.read_bytes(), b"{not json")
@@ -172,7 +172,7 @@ class TestOwnedStorageCLI(unittest.TestCase):
             args = self.parser.parse_args(subcmd)
             buf = io.StringIO()
             with redirect_stdout(buf):
-                cmd_storage(args)
+                cmd_storage({}, args)
             output_text = buf.getvalue()
 
             # Verify no host directory paths leaked

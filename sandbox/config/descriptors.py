@@ -47,6 +47,12 @@ def _first_config(home: Path) -> Path | None:
                  if (home / name).exists()), None)
 
 
+class ConfigFileRefused(ValueError):
+    """``--config-file`` does not select a usable project descriptor."""
+
+    error_code = "config_file_invalid"
+
+
 def explicit_primary_config(root: str | Path, config_file: str | Path) -> Path:
     """Validate and return one explicitly selected project descriptor.
 
@@ -58,22 +64,22 @@ def explicit_primary_config(root: str | Path, config_file: str | Path) -> Path:
     raw = Path(config_file).expanduser()
     candidate = raw if raw.is_absolute() else root / raw
     if candidate.name not in CONFIG_BASENAMES:
-        raise ValueError(
+        raise ConfigFileRefused(
             "Sandbox --config-file basename must be sandbox.config.json, "
-            "sandbox.config.yml, or sandbox.config.yaml"
+            f"sandbox.config.yml, or sandbox.config.yaml, not {candidate.name!r}"
         )
     if candidate.parent.is_symlink():
-        raise ValueError("Sandbox --config-file directory must not be a symbolic link")
+        raise ConfigFileRefused("Sandbox --config-file directory must not be a symbolic link")
     try:
         resolved = candidate.resolve(strict=True)
         resolved.relative_to(root)
         mode = candidate.lstat().st_mode
     except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
-        raise ValueError(
+        raise ConfigFileRefused(
             "Sandbox --config-file must be an existing file inside the project root"
         ) from exc
     if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
-        raise ValueError("Sandbox --config-file must be a regular non-symbolic-link file")
+        raise ConfigFileRefused("Sandbox --config-file must be a regular non-symbolic-link file")
     selected_home = resolved.parent
     for family_path in candidate.parent.glob("sandbox.config.*"):
         try:
@@ -82,11 +88,11 @@ def explicit_primary_config(root: str | Path, config_file: str | Path) -> Path:
             family_resolved.relative_to(selected_home)
             family_resolved.relative_to(root)
         except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
-            raise ValueError(
+            raise ConfigFileRefused(
                 "Sandbox explicit config family must stay inside its selected directory"
             ) from exc
         if stat.S_ISLNK(family_mode) or not stat.S_ISREG(family_mode):
-            raise ValueError(
+            raise ConfigFileRefused(
                 f"Sandbox explicit config family file must be a regular "
                 f"non-symbolic-link file: {family_path.name}"
             )

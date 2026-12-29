@@ -90,15 +90,17 @@ sys.path.insert(0, str(ROOT))
 
 
 if __name__ == "__main__":
-    from sandbox.ready_venv import enter_ready_venv
-    enter_ready_venv(ROOT)
-    import fcntl
-    from sandbox.controller_update.usage import open_lock
+    from sandbox.cli_errors import ErrorBoundary
+    with ErrorBoundary():
+        from sandbox.ready_venv import enter_ready_venv
+        enter_ready_venv(ROOT)
+        import fcntl
+        from sandbox.controller_update.usage import open_lock
 
-    with open_lock(ROOT) as checkout_lock:
-        if checkout_lock is not None:
-            fcntl.flock(checkout_lock, fcntl.LOCK_SH)
-        from sandbox.cli import main
+        with open_lock(ROOT) as checkout_lock:
+            if checkout_lock is not None:
+                fcntl.flock(checkout_lock, fcntl.LOCK_SH)
+            from sandbox.cli import main
 
-        main(invocation_started_monotonic=INVOCATION_STARTED_MONOTONIC,
-             release_checkout=checkout_lock.close if checkout_lock is not None else None)
+            main(invocation_started_monotonic=INVOCATION_STARTED_MONOTONIC,
+                 release_checkout=checkout_lock.close if checkout_lock is not None else None)

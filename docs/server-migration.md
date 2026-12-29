@@ -243,7 +243,9 @@ throwaway probe, use a new project name rather than fighting the fence.
 second time answers `already_retired: true` (before decision 0029 it returned
 **`delivery_terminal_conflict`**). It finishes only a cleanup of that same request
 (`host_state_cleanup: completed`), so a staged revision that a later refused apply left
-behind survives. The loop that worked on Lenzora production:
+behind survives. If the retire of an older `sb` ends with `host_state_cleanup: pending` and
+no `next_command`, a repeat with that version cannot finish the cleanup. Update `sb` (on a
+joined remote, the server's) and retire once more, or use the loop below. The loop that worked on Lenzora production:
 
 1. Run the apply again. It refuses fast (about 2 minutes) with
    `unproven_staged_revision`.

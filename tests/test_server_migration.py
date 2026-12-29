@@ -798,7 +798,7 @@ class RetireTests(MigrationScriptTestCase):
                            "host_state_cleanup": "completed"}, 0, ""),
             "pending": ({**pending, "already_retired": True, "next_command": "sb delivery inspect"}, 1,
                         "still fences the target; run the next_command above"),
-            "legacy pending": (pending, 1, "still fences the target; run this script again"),
+            "legacy pending": (pending, 1, "running it again cannot clear it"),
             "expired": ({"ok": False, "code": "delivery_request_expired"}, 1, ""),
             # Before decision 0029 a second retire gave this answer too.
             "legacy repeat": ({"ok": False, "code": "delivery_terminal_conflict"}, 1,
@@ -819,6 +819,28 @@ class RetireTests(MigrationScriptTestCase):
                     self.assertIn(expected, result.stderr)
                 else:
                     self.assertEqual(result.stderr, "")
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_legacy_partial_retire_then_conflict(self):
+        # An sb before decision 0029 commits the retirement, then answers every later
+        # call with a conflict before it looks at host state.
+        pending = json.dumps({"code": "operation_busy", "host_state_cleanup": "pending", "ok": False,
+                              "partial": True}, separators=(",", ":"))
+        conflict = json.dumps({"code": "delivery_terminal_conflict", "ok": False}, separators=(",", ":"))
+        (self.bin / "sb").write_text(RECORDER.format(name="sb", body=(
+            f"if [ -e \"$FAKE_LOG.retired\" ]; then echo '{conflict}'; "
+            f"else : > \"$FAKE_LOG.retired\"; echo '{pending}'; fi; exit 1")))
+        loop = "if that refuses with unproven_staged_revision, retire that apply's request id"
+        for reply, hints in ((pending, ("running it again cannot clear it", "Update sb", loop)),
+                             (conflict, ("nothing to retire, apply again", loop))):
+            with self.subTest(reply=reply):
+                result = self.run_script("retire-failed.sh", "--confirm", *self.BASE,
+                                         "--original-request-id", "req-1")
+                self.assertEqual((result.returncode, result.stdout), (1, reply + "\n"))
+                for hint in hints:
+                    self.assertIn(hint, result.stderr)
+                self.assertNotIn("run this script again", result.stderr)
+        self.assertEqual(len(self.calls("sb")), 2)
 
 
 class PrepareHostTests(MigrationScriptTestCase):

@@ -63,6 +63,12 @@ def prints_answer(args) -> bool:
             or action == "status" and bool(getattr(args, "target", None)))
 
 
+def _ends_with_blockers(text: str) -> bool:
+    """A complete ``host plan`` text answer that exits 1: its blockers are its last lines."""
+    lines = text.splitlines()
+    return bool(lines) and lines[-1].startswith("  blocker: ")
+
+
 def print_json(answer: dict, _as_json: bool) -> None:
     print(json.dumps(answer, sort_keys=True))
 
@@ -187,6 +193,11 @@ def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, re
         if text and not as_json and job_wait.wait_succeeded(accepted):
             print(text, end="" if text.endswith("\n") else "\n")
             return
+        if text and not as_json and accepted.get("status") == "failed" and _ends_with_blockers(text):
+            # The job failed because the plan has blockers. The job's own outcome would
+            # show only the cut end of the log.
+            print(text, end="" if text.endswith("\n") else "\n")
+            raise SystemExit(job_wait.wait_failure_exit_code(accepted))
         result = _last_json(text)
         if as_json or result is None:
             render = print_json

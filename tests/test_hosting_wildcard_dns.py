@@ -439,7 +439,7 @@ class ApplyHelperTests(unittest.TestCase):
                     self.assertNotIn(marker, output)
                     code, output = self.plan({**block, "lego": lego}, as_json=False)
                     self.assertEqual(code, 1)
-                    self.assertIn("blocker: wildcard_certificate_unavailable: "
+                    self.assertIn(f"blocker: wildcard_certificate_unavailable ({cause}): "
                                   + hosting_cmd._WILDCARD_BLOCKERS[cause], output)
                     self.assertNotIn(marker, output)
 

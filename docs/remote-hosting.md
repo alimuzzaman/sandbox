@@ -779,8 +779,9 @@ be combined with `--environment` and is rejected for mutating or remote actions.
 it never prunes unrelated DNS records.
 
 For two refusals that `apply` is certain to make, `plan` exits 1 with `ok: false` and
-lists them in `blockers` (`code` and `message`; a `blocker:` line in text). Without a
-blocker the key is absent and the exit code is 0. The blockers are:
+lists them in `blockers` (`code` and `message`; a `blocker:` line in text, with any
+`cause` in parentheses). Without a blocker the key is absent and the exit code is 0.
+The blockers are:
 
 - `origin_address_missing`: the remote has no recorded public IPv4 address. An IPv6
   address alone is refused too.

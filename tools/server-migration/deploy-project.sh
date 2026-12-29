@@ -54,7 +54,9 @@ Options:
   -h, --help             this help
 
 Exit status: 0 job succeeded, 1 apply or job failed, 3 poll budget ran out while the
-job was still running (it keeps running; poll it with `sb job-status ID`).
+job was still running (it keeps running; poll it with `sb job-status ID`), 75 --clear-fence
+submitted the retirement to a joined remote but it is not confirmed: nothing was applied
+again, and the commands that show the result are printed.
 EOF
 }
 
@@ -281,16 +283,48 @@ sys.stdout.write("\0".join(head + argv[sep:]) + "\0")
   return 1
 }
 
+# On a joined remote `host status --project-dir` answers with the receipt of a server job;
+# `host status --target`, run in the checkout, waits for that job and prints the status.
+STATUS_TARGET="" STATUS_READ=0
 # shellcheck disable=SC2329 # invoked through wait_until
-staged_revision_cleared() {
-  "$SB" host status --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" \
-    --remote "$REMOTE" --json 2>/dev/null | "$PYTHON" -c '
+host_status_json() {
+  if [ -z "$STATUS_TARGET" ]; then
+    "$SB" host status --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" --remote "$REMOTE" --json 2>/dev/null
+    return
+  fi
+  local sb=$SB
+  case $sb in /*) ;; */*) sb=$PWD/$sb ;; esac
+  (cd "$PROJECT_DIR" && "$sb" host status --target "$STATUS_TARGET" --remote "$REMOTE" --json 2>/dev/null)
+}
+
+# "null" or "set" from a status object, "receipt" from a job receipt, else nothing.
+# shellcheck disable=SC2329 # invoked through wait_until
+staged_state() {
+  host_status_json | "$PYTHON" -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
 except ValueError:
-    sys.exit(1)
-sys.exit(0 if isinstance(d, dict) and "staged_revision" in d and d["staged_revision"] is None else 1)'
+    d = None
+if isinstance(d, dict):
+    if "staged_revision" in d:
+        print("null" if d["staged_revision"] is None else "set")
+    elif d.get("job_id") and d.get("ok") is not False:
+        print("receipt")' || true
+}
+
+# shellcheck disable=SC2329 # invoked through wait_until
+staged_revision_cleared() {
+  local state project
+  state=$(staged_state)
+  if [ "$state" = receipt ] && [ -z "$STATUS_TARGET" ]; then
+    project=$("$SB" host validate --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" --json 2>/dev/null | json_field project) || project=""
+    [ -n "$project" ] || return 1
+    STATUS_TARGET=$project/$ENVIRONMENT
+    state=$(staged_state)
+  fi
+  case $state in null | set) STATUS_READ=1 ;; esac
+  [ "$state" = null ]
 }
 
 status=0
@@ -301,11 +335,18 @@ if [ "$status" = 1 ] && printf '%s' "$JOB_OUTPUT" | grep -q unproven_staged_revi
     exit 1
   fi
   log "fence: unproven_staged_revision; retiring the refused request $JOB_REQUEST"
+  retired=0
   "$MIGRATION_LIB_DIR/retire-failed.sh" --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" \
-    --remote "$REMOTE" --original-request-id "$JOB_REQUEST" --confirm --yes \
-    || die "retiring $JOB_REQUEST failed; the fence is still in place"
-  wait_until "$FENCE_TIMEOUT" 10 "staged_revision cleared" staged_revision_cleared \
-    || die "sb host status still shows a staged_revision after retiring $JOB_REQUEST"
+    --remote "$REMOTE" --original-request-id "$JOB_REQUEST" --confirm --yes || retired=$?
+  if [ "$retired" = 75 ]; then
+    printf '%s\n' "not applying again: the retirement of $JOB_REQUEST is not confirmed (commands above). Once it is, run this script again." >&2
+    exit 75
+  fi
+  [ "$retired" = 0 ] || die "retiring $JOB_REQUEST failed; the fence is still in place"
+  if ! wait_until "$FENCE_TIMEOUT" 10 "staged_revision cleared" staged_revision_cleared; then
+    [ "$STATUS_READ" = 0 ] || die "sb host status still shows a staged_revision after retiring $JOB_REQUEST"
+    die "$JOB_REQUEST is retired, but sb host status could not be read, so the fence may already be cleared. Check that staged_revision is null, then run this script again: cd $(shq "$PROJECT_DIR") && $(quote_argv "$SB" host status --target "${STATUS_TARGET:-PROJECT/$ENVIRONMENT}" --remote "$REMOTE" --json)"
+  fi
   log "fence cleared; applying again"
   status=0
   attempt || status=$?

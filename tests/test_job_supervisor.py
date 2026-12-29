@@ -116,12 +116,18 @@ class SupervisorTests(unittest.TestCase):
             # The stored row, not service.get's classified view of it.
             reader = sqlite3.connect(f"file:{Path(temp) / 'registry.sqlite'}?mode=ro", uri=True)
             beats = set()
-            until = time.monotonic() + 3.5
+            # Sampled until the job ends, not for a fixed time: on a loaded
+            # machine the command can start seconds after the submit.
+            until = time.monotonic() + 30
             while time.monotonic() < until:
                 row = reader.execute("SELECT supervisor_at, health_evidence_json FROM heartbeats WHERE job_id=?",
                                      (submitted["job_id"],)).fetchone()
                 if row and (json.loads(row[1] or "{}")).get("stalled"):
                     beats.add(row[0])
+                ended = reader.execute("SELECT lifecycle FROM jobs WHERE job_id=?",
+                                       (submitted["job_id"],)).fetchone()
+                if ended and ended[0] in ("succeeded", "failed", "timed_out", "cancelled", "interrupted"):
+                    break
                 time.sleep(.01)
             reader.close()
             state = self._wait_terminal(service, submitted["job_id"])

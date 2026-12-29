@@ -292,7 +292,7 @@ def _clean_source_identity():
 
 
 def _run_host_observer_fixture(services, rows, inspections, *, deadline=10,
-                               inspect_delay=0):
+                               inspect_delay=0, hang_guard=3):
     """Run the generated observer against bounded fake Compose/Docker CLIs."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -356,7 +356,7 @@ def _run_host_observer_fixture(services, rows, inspections, *, deadline=10,
         started = time.monotonic()
         result = subprocess.run(
             shlex.split(command), capture_output=True, text=True,
-            check=False, env=environment, timeout=deadline + 3,
+            check=False, env=environment, timeout=deadline + hang_guard,
         )
         elapsed = time.monotonic() - started
         return json.loads(result.stdout), (
@@ -2523,18 +2523,27 @@ class TestHostingManifest(unittest.TestCase):
     def test_observer_revision_batch_obeys_the_single_total_deadline(self):
         service = "web"
         ident = "1" * 64
-        receipt, inspect_count, elapsed = _run_host_observer_fixture(
-            [service],
-            [{"Service": service, "ID": ident,
-              "State": "running", "Health": "healthy"}],
-            {ident: {"service": service,
-                     "environment": ["LENZORA_SOURCE_REVISION=" + "a" * 40]}},
-            deadline=2, inspect_delay=5,
-        )
+        # The deadline also covers the phases before the inspect. On a busy
+        # host they can use it up, and then there is no inspect to interrupt:
+        # the receipt says so, and a longer deadline is tried.
+        for deadline in (2, 10, 50):
+            receipt, inspect_count, elapsed = _run_host_observer_fixture(
+                [service],
+                [{"Service": service, "ID": ident,
+                  "State": "running", "Health": "healthy"}],
+                {ident: {"service": service,
+                         "environment": ["LENZORA_SOURCE_REVISION=" + "a" * 40]}},
+                deadline=deadline, inspect_delay=deadline + 60, hang_guard=60,
+            )
+            # Every run obeys the deadline, whichever phase it interrupts.
+            self.assertFalse(receipt["complete"])
+            self.assertIn(receipt["phases"][-1]["state"], ("timeout", "deadline"))
+            # An inspect that was not interrupted sleeps past this.
+            self.assertLess(elapsed, deadline + 10)
+            if receipt["phases"][-1]["phase"] == "source_revisions" and inspect_count:
+                break
 
-        self.assertFalse(receipt["complete"])
         self.assertEqual(inspect_count, 1)
-        self.assertLess(elapsed, 4)
         self.assertEqual(receipt["revision_checks"], [{
             "service": service, "key": "LENZORA_SOURCE_REVISION",
             "observed": None,

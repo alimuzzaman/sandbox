@@ -417,8 +417,6 @@ class JobTests(unittest.TestCase):
             process.kill()
             process.wait()
         stopped = self.state(job)
-        if sys.platform == "darwin" and "PermissionError" in stopped["result_json"]:
-            self.skipTest("macOS refuses a signal to a group that has just ended; the supervisor records a failure")
         self.assertEqual((stopped["lifecycle"], stopped[digest.FIELD]), ("cancelled", self.TEXT))
 
     def test_output_that_the_job_could_not_store_whole_is_named(self):

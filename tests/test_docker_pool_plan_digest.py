@@ -1,6 +1,7 @@
 """Spec 063 US4: the Docker-pool plan is bound to a digest of what restarts."""
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import os
@@ -13,11 +14,14 @@ import unittest
 from unittest.mock import patch
 
 from sandbox.core import _remote
-from tests.subprocess_support import synthetic_environment
+from tests.subprocess_support import run_test_process, synthetic_environment
 
 
-_DOCKER = '''#!/usr/bin/env python3
-import datetime, json, os, sys
+# Not ``env python3``: that can be a version-manager shim, several times slower
+# to start than Python, and one program run starts a dozen of these.
+_PYTHON = f"#!{sys.executable}\n"
+
+_DOCKER = _PYTHON + '''import datetime, json, os, sys, time
 args = sys.argv[1:]
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(here)
@@ -47,6 +51,8 @@ if args[:2] == ["ps", "-q"]:
         extra.append("c-late")
     print("\\n".join(BASE + extra))
 elif args[:2] == ["ps", "-aq"]:
+    if flag("slow_ps_all"):
+        time.sleep(3)
     print("\\n".join(BASE))
 elif args[:2] == ["network", "ls"]:
     print("network-one")
@@ -88,11 +94,11 @@ class ProgramDigestTests(unittest.TestCase):
         for name in (*flags, *(("grow",) if grow else ())):
             (binary / name).write_text("")
         _write(binary / "docker", _DOCKER)
-        _write(binary / "ip", "#!/usr/bin/env python3\nprint('[]')\n")
-        _write(binary / "dockerd", "#!/usr/bin/env python3\nraise SystemExit(0)\n")
+        _write(binary / "ip", _PYTHON + "print('[]')\n")
+        _write(binary / "dockerd", _PYTHON + "raise SystemExit(0)\n")
         restarts = root / "restarts"
         _write(binary / "systemctl",
-               "#!/usr/bin/env python3\nimport sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+               _PYTHON + "import sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
                % str(restarts))
         config = root / "daemon.json"
         original = {"log-driver": "json-file"}
@@ -118,8 +124,9 @@ class ProgramDigestTests(unittest.TestCase):
             f"pathlib.Path({str(root / 'pool.lock')!r})")
         environment = synthetic_environment()
         environment["PATH"] = str(binary) + os.pathsep + environment.get("PATH", "")
-        result = subprocess.run([sys.executable, "-c", source], capture_output=True,
-                                text=True, env=environment, check=False, timeout=15)
+        # The timeout only ends a hung program; no assertion depends on it.
+        result = run_test_process([sys.executable, "-c", source], capture_output=True,
+                                  text=True, env=environment, check=False)
         return result, config, original, restarts
 
     def _assert_untouched(self, config, original, restarts):
@@ -196,14 +203,23 @@ class ProgramDigestTests(unittest.TestCase):
             self.assertEqual(json.loads(config.read_text()), original)
             self.assertFalse(restarts.exists())
 
-    def test_interrupted_recovery_runs_without_digest(self):
-        since = __import__("datetime").datetime.now(
-            __import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def _recover(self, root, **options):
+        since = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return self._run(root, confirm=True, plan_digest=None, recover_interrupted=True,
+                         expected_running=3, recovery_since=since, **options)
+
+    def test_recovery_counts_containers_started_while_it_inspects(self):
+        # The fake's containers report that they started when they were
+        # inspected, here seconds after the program began.
         with tempfile.TemporaryDirectory() as temporary:
-            result, _, _, restarts = self._run(
-                Path(temporary), confirm=True, plan_digest=None, recover_interrupted=True,
-                expected_running=3, recovery_since=since)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            result, _, _, _ = self._recover(Path(temporary), flags=("slow_ps_all",))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["recovery_evidence_count"], 3)
+
+    def test_interrupted_recovery_runs_without_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result, _, _, restarts = self._recover(Path(temporary))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             payload = json.loads(result.stdout)
             self.assertEqual(payload["status"], "recovery_complete")
             self.assertNotIn("plan_digest", payload)

@@ -913,10 +913,12 @@ class RemoteJobTransport:
             for parameter in parameters
         )
 
-    def _remote_command(self, remote: dict, argv: list[str]) -> str:
+    def _remote_command(self, remote: dict, argv: list[str], *, deadline: float | None = None) -> str:
         mapped = None
+        shared = deadline is not None and self._accepts_keyword(self.remote_sb_path, "deadline")
         try:
-            sb_path = self.remote_sb_path(remote)
+            sb_path = (self.remote_sb_path(remote, deadline=deadline) if shared
+                       else self.remote_sb_path(remote))
         except Exception as exc:
             # Resolving the remote sb path resolves the remote home over SSH;
             # its timeout is a typed, retryable outcome, not a traceback.
@@ -1018,7 +1020,7 @@ class RemoteJobTransport:
             if deadline is not None or _transient_ssh_failure(result) is None:
                 return result
         self._read_timeout(timeout, deadline)
-        command = self._remote_command(remote, argv)
+        command = self._remote_command(remote, argv, deadline=deadline)
         return self._run(remote, command, timeout=timeout, deadline=deadline)
 
     def _execution_remote(self, name: str, *, installed_revision: str | None = None) -> dict:
@@ -1705,8 +1707,9 @@ class RemoteJobTransport:
 
         def recover(error, *, refused=False):
             """The accepted job's receipt after one read-only lookup, else raise ``error``."""
-            return lost_job_answer.recover(self, remote, submission, argv, expected_source,
-                                           error, refused=refused)
+            return lost_job_answer.recover(
+                self, remote, submission, argv, expected_source, error, refused=refused,
+                workspace_path=workspace_path, deployed=deployed)
 
         result = lost = None
         try:

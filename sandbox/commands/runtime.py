@@ -312,7 +312,8 @@ _REMOTE_EXEC_TERMINAL_STATES = frozenset({
 })
 _REMOTE_EXEC_ACTIVE_STATES = frozenset({"accepted", "queued", "running", "cancelling"})
 _REMOTE_EXEC_OUTPUT_PAGE_BYTES = 65_536
-_REMOTE_EXEC_STATUS_TIMEOUT_SECONDS = 5
+# One trip: the remote home lookup (15) and the command (5).
+_REMOTE_EXEC_STATUS_TIMEOUT_SECONDS = 20
 _REMOTE_EXEC_OUTPUT_TIMEOUT_SECONDS = 25
 _REMOTE_EXEC_OBSERVATION_GRACE_SECONDS = 5
 
@@ -443,6 +444,7 @@ def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str
             state = transport.status(
                 remote_name, job_id,
                 timeout=min(_REMOTE_EXEC_STATUS_TIMEOUT_SECONDS, int(remaining)),
+                budget_seconds=remaining,  # Shared by every step of this read.
             )
         except Exception:  # noqa: BLE001 - the job is accepted; only this read failed
             state = None

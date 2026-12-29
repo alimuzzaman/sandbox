@@ -86,6 +86,44 @@ class RemoteTestReportingTests(unittest.TestCase):
                 self.assertIn("sb job-status " + "d" * 32
                               + " --remote vps --wait --follow-children", err)
 
+    def test_remote_test_wait_stops_on_settled_failure(self):
+        """The real output follow and transport; only SSH and the registry are doubles."""
+        import json
+        from sandbox.core import _remote
+        from sandbox.remote_runtime import tailnet_ssh
+        from sandbox.transports.remote_jobs import RemoteJobTransport, TailnetSshDenied
+        missing = SimpleNamespace(returncode=1, stderr="", stdout=json.dumps(
+            {"ok": False, "code": "job_not_found", "error": "no such job"}))
+        refused = TailnetSshDenied("login refused")
+        for name, joined, answer, verbs in (
+                ("refused login", True, SimpleNamespace(returncode=255, stdout="", stderr=""),
+                 ["job-output"]),
+                ("missing job", False, missing, ["job-output", "job-status"])):
+            with self.subTest(failure=name):
+                calls = []
+
+                def ssh(_remote_record, command, **_kwargs):
+                    calls.append(next(verb for verb in ("job-output", "job-status") if verb in command))
+                    return answer
+                record = {"provisioned": True}
+                transport = RemoteJobTransport(deploy=None, ssh_run=ssh, remote_lookup=lambda _n: record)
+                err = StringIO()
+                with patch.object(_remote, "get_remote", return_value=record), \
+                        patch.object(_remote, "ssh_run", ssh), \
+                        patch.object(_remote, "remote_sb_path", lambda _remote: "sb"), \
+                        patch.object(tailnet_ssh, "refusal_error",
+                                     return_value=refused if joined else None), \
+                        patch("sandbox.commands.debug.time.sleep") as sleep, \
+                        redirect_stdout(StringIO()), redirect_stderr(err), \
+                        self.assertRaises(SystemExit) as ended:
+                    debug._report_remote_test("d" * 32, "vps", cli_json=False, wait=True,
+                                              transport=transport)
+                self.assertEqual(ended.exception.code, 1)
+                self.assertEqual(calls, verbs)
+                sleep.assert_not_called()
+                self.assertNotIn("has no result yet", err.getvalue())
+                self.assertEqual(err.getvalue().count("error:"), 1)
+
     def test_wait_exit_code_of_a_readable_running_job_is_unchanged(self):
         self.assertEqual(self._wait([{"lifecycle": "running"}])[0], 1)
 

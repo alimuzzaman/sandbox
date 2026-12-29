@@ -1202,10 +1202,12 @@ class LostJobReplyTests(unittest.TestCase):
                                   launcher=lambda _descriptor: None)
         self.source = SourceIdentity("sha256:deployed", "a" * 40, "b" * 64, "sha256:" + "e" * 64)
         self.server = JobSubmission("test", "/srv/server", self.PROJECT, "local", "unit",
-                                    ("echo", "ok"), 60, self.source, request_id="once")
+                                    ("echo", "ok"), 60, self.source, request_id="once",
+                                    materialization_source_root="/srv/deploy-src")
         self.client = replace(self.server, target_kind="remote", remote_name="box",
-                              project_root="/project", source=SourceIdentity("caller"))
-        self.deployed = {"target_path": "/srv/server", "identity": self.source.identity,
+                              project_root="/project", source=SourceIdentity("caller"),
+                              materialization_source_root=None)
+        self.deployed = {"target_path": "/srv/deploy-src", "identity": self.source.identity,
                          "commit": self.source.commit, "dirty_digest": self.source.dirty_digest,
                          "dirty": True, "content_digest": self.source.content_digest}
         self.record = {"provisioned": True, "ssh_host": "first",
@@ -1329,11 +1331,16 @@ class LostJobReplyTests(unittest.TestCase):
                 client = replace(self.client, request_id=f"req-{index}")
                 self.job_id = self.accept(**{"request_id": client.request_id, **change})["job_id"]
                 self.assert_unknown("mismatch", client)
+                # What the list shows decides first; only the rest needs a status read.
+                shown = name not in ("command", "folder", "content")
+                self.assertEqual(self.verbs(), ["job-start", "job-list"]
+                                 + ([] if shown else ["job-status"]))
         self.calls.clear()
         self.job_id = self.accept()["job_id"]
         page = json.loads(self.ledger("job-status"))
         for key, value in (("project_identity", "project:" + "d" * 64), ("job_id", "f" * 32),
-                           ("request_digest", None), ("command_json", "not JSON")):
+                           ("request_digest", None), ("request_digest", "d" * 64),
+                           ("submission", None)):
             with self.subTest(status_field=key):
                 self.calls.clear()
                 self.replies["job-status"] = {**page, key: value}
@@ -1352,10 +1359,90 @@ class LostJobReplyTests(unittest.TestCase):
     def test_the_replies_of_a_protocol_41_runtime_are_understood(self):
         recorded = json.loads((Path(__file__).parent / "fixtures" /
                                "job_ledger_replies_protocol_41.json").read_text())
-        self.replies = {verb: recorded[verb] for verb in ("job-list", "job-status")}
+        self.replies = recorded["original"]
         receipt = self.transport.submit(self.client)
-        self.assertEqual(receipt["job_id"], recorded["job-status"]["job_id"])
-        self.assertEqual(receipt["request_digest"], recorded["job-status"]["request_digest"])
+        self.assertEqual(receipt["job_id"], self.replies["job-status"]["job_id"])
+        self.assertEqual(receipt["request_digest"], self.replies["job-status"]["request_digest"])
+
+    def test_lost_ack_rejects_retry_and_different_project_root(self):
+        from sandbox.jobs.models import Lifecycle
+        recorded = json.loads((Path(__file__).parent / "fixtures" /
+                               "job_ledger_replies_protocol_41.json").read_text())
+        with self.subTest(row="protocol 41 retry"):
+            self.replies = recorded["retry"]
+            self.assertEqual(self.replies["job-status"]["attempt"], 2)
+            self.assert_unknown("mismatch")
+        self.replies = {}
+        with self.subTest(row="retry"):
+            self.calls.clear()
+            first = self.accept(request_id="first")["job_id"]
+            self.repository.transition(first, Lifecycle.FAILED, termination_reason="exit_nonzero")
+            with patch.object(self.service, "submit",
+                              side_effect=lambda item: self.repository.accept(item)[0]):
+                self.job_id = self.service.retry(first, request_id="once")["job_id"]
+            self.assert_unknown("mismatch")
+        for index, change in enumerate(({"project_root": "/srv/other"},
+                                        {"materialization_source_root": "/srv/other"})):
+            with self.subTest(row=change):
+                self.calls.clear()
+                client = replace(self.client, request_id=f"root-{index}")
+                self.job_id = self.accept(request_id=client.request_id, **change)["job_id"]
+                self.assert_unknown("mismatch", client)
+
+    def test_the_digest_equals_the_one_the_servers_job_start_records(self):
+        """The sent words go through the real server parser, target and job-start."""
+        import argparse
+        import shlex
+        from sandbox.application.target_service import TargetService
+        from sandbox.commands import jobs_runtime
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        targets = TargetService(
+            config_loader=lambda root, **_kwargs: {"root": root, "runtime": {
+                "outputProfiles": {"smart": {"mode": "errors"}}}},
+            remote_lookup=lambda _name: None)
+        ssh = self.ssh
+
+        def server(record, command, **kwargs):
+            if "job-start" in command:
+                parser = argparse.ArgumentParser()
+                jobs_runtime.configure_start_parser(parser)
+                words = shlex.split(command)
+                with patch.object(jobs_runtime, "durable_job_dependencies", return_value={
+                        "target_service": targets, "job_service": SimpleNamespace(
+                            submit=lambda item: rows.append(self.repository.accept(item)[0])
+                            or self.service._accepted(rows[-1], replay=False), get=None)}), \
+                        patch.object(jobs_runtime, "_require_local_executable"), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    jobs_runtime.cmd_job_start(None, parser.parse_args(
+                        words[words.index("job-start") + 1:]))
+                self.job_id = rows[-1]["job_id"]
+            return ssh(record, command, **kwargs)
+        from sandbox.config.runtime import resolve_execution_policy
+        policy = resolve_execution_policy({}, workspace="unit", timeout_seconds=90)
+        resolved = {"deadline_seconds": policy.deadline_seconds,
+                    "deadline_source": policy.deadline_source,
+                    "deadline_reminder": policy.deadline_reminder,
+                    "stall_seconds": policy.stall_seconds,
+                    "execution_profile": policy.execution_profile,
+                    "execution_policy_provenance": policy.provenance}
+        self.assertTrue(policy.provenance)
+        for index, change in enumerate((
+                {}, {"kind": "exec", "argv": ("sb", "test", "--local")},
+                {"kind": "runtime-exec", "config_file": "sandbox.config.json"})):
+            with self.subTest(change=sorted(change)):
+                rows = []
+                self.calls.clear()
+                client = replace(self.client, request_id=f"wire-{index}", **resolved, **change)
+                with patch.object(self.transport, "ssh_run", server), \
+                        patch.object(self.transport, "_prepare_workspace", return_value=str(workspace)):
+                    receipt = self.transport.submit(client)
+                self.assertTrue(receipt["receipt_recovered"])
+                self.assertEqual(receipt["request_digest"], rows[0]["request_digest"])
+                self.assertEqual(self.verbs(), ["job-start", "job-list", "job-status"])
+
+    def test_the_servers_own_output_profile_does_not_prevent_recovery(self):
+        self.job_id = self.accept(output_profile_definition={"mode": "errors"})["job_id"]
+        self.assertEqual(self.transport.submit(self.client)["job_id"], self.job_id)
 
     def test_a_failed_lookup_keeps_the_first_error(self):
         self.replies["job-list"] = subprocess.TimeoutExpired("fixture", 1)

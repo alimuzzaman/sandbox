@@ -121,9 +121,12 @@ def _report_remote_test(job_id: str, remote_name: str | None, cli_json: bool,
             tail_bytes=None, lines=None, since=None, max_bytes=65536, wait_seconds=5,
             encoding="utf8", profile="full", json=False, follow=True, job_id_option=None))
         unread = False
-    except SystemExit:
+        stopped = None
+    except SystemExit as exc:
+        if getattr(exc.__context__, "settled", False):
+            raise  # A refused login or an unknown remote; it was just reported.
         # Reading the output failed; the job's own status still decides.
-        unread = True
+        unread, stopped = True, exc
     state = {}
     for _ in range(30):
         try:
@@ -132,6 +135,10 @@ def _report_remote_test(job_id: str, remote_name: str | None, cli_json: bool,
             state = {}
         unread = unread or status_unread(state or None)  # Not known yet.
         if state.get("lifecycle") in _TERMINAL_JOB_LIFECYCLES:
+            break
+        if state.get("observation_settled") is True:
+            if stopped is not None:
+                raise stopped  # The follow already reported why, with its exit code.
             break
         time.sleep(2)
     lifecycle = state.get("lifecycle", "unknown")

@@ -721,9 +721,14 @@ checks. If the submission had a `--request-id`, `sb` then looks for that ID once
 `job-list` for the project and one `job-status`, at most 20 seconds together, on the
 server registration the submission used. It never submits again.
 
-When exactly one job has the ID and its kind, project, workspace, folder, command,
-output profile, execution policy and source match what was sent, the command goes on
-with that job's receipt, marked `receipt_recovered: true`. Otherwise the acceptance
+When exactly one job has the ID and it is this very submission, the command goes on
+with that job's receipt, marked `receipt_recovered: true`. `sb` compares the project,
+workspace, policy and source shown by the list. Only if they agree does it read the
+job's status and compare the request digest, which covers everything that was sent,
+the project folder on the server and the retry lineage. A `job-retry` that used the
+same ID is never taken for the submission. That status read is an ordinary
+`job-status`: like any other, it can start a waiting job in the server's queue or
+record that a job has ended. Otherwise the acceptance
 stays `unknown`. The error then has `detail.lookup_cmd`, the `sb job-list` command that
 lists the project's jobs on that remote, and `detail.lookup`:
 

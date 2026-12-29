@@ -88,7 +88,7 @@ class RemoteFirstCliTests(unittest.TestCase):
                     "target": {"kind": "remote", "remote": "vps"}, "remote": "vps"}
         remote_transport = SimpleNamespace(
             submit=lambda submission: submissions.append(submission) or accepted,
-            status=lambda remote, job_id, *, timeout: status_calls.append(
+            status=lambda remote, job_id, *, timeout, budget_seconds: status_calls.append(
                 (remote, job_id, timeout)) or {
                     "ok": True, "job_id": job_id, "lifecycle": "succeeded", "exit_code": 0,
                 },
@@ -111,7 +111,7 @@ class RemoteFirstCliTests(unittest.TestCase):
         self.assertEqual(result["target"]["remote"], "vps")
         self.assertEqual(result["result"]["lifecycle"], "succeeded")
         self.assertEqual(result["output"]["data"], "remote-pass\n")
-        self.assertEqual(status_calls, [("vps", "a" * 32, 5)])
+        self.assertEqual(status_calls, [("vps", "a" * 32, 20)])
         self.assertEqual(output_calls[0][2]["profile"], "agent")
         self.assertEqual(output_calls[0][2]["max_bytes"], 65536)
         self.assertEqual(submissions[0].output_profile_definition, {"mode": "errors"})
@@ -174,7 +174,7 @@ class RemoteFirstCliTests(unittest.TestCase):
                                  workspace_label="default", runtime_policy={})
         now, submitted = [0.0], []
 
-        def status(_remote, _job_id, *, timeout):
+        def status(_remote, _job_id, *, timeout, budget_seconds):
             state = states.pop(0) if len(states) > 1 else states[0]
             if isinstance(state, BaseException):
                 raise state
@@ -218,6 +218,42 @@ class RemoteFirstCliTests(unittest.TestCase):
         self.assertEqual(result["job_id"], "e" * 32)
         self.assertEqual(result["resume_cmd"], "sb job-status " + "e" * 32
                          + " --remote vps --wait --follow-children")
+
+    def test_remote_exec_status_shares_wait_deadline(self):
+        import subprocess
+        from sandbox.commands import runtime
+        from sandbox.transports.remote_jobs import RemoteJobTransport
+        for one_trip in (True, False):
+            with self.subTest(one_trip=one_trip):
+                now, trips = [0.0], []
+
+                def spend(seconds, deadline):
+                    limit = seconds if deadline is None else min(seconds, deadline - now[0])
+                    now[0] += max(limit, 0)
+
+                def ssh(_remote, _command, timeout=30, *, deadline=None):
+                    trips.append("ssh")
+                    spend(timeout, deadline)
+                    raise subprocess.TimeoutExpired("ssh", timeout)
+
+                def sb_path(_remote, *, deadline=None):
+                    trips.append("home")
+                    spend(15, deadline)
+                    return "/srv/sb"
+                if one_trip:
+                    sb_path.shell_word = lambda _remote: "sb"
+                transport = RemoteJobTransport(deploy=None, ssh_run=ssh, remote_sb_path=sb_path,
+                                               remote_lookup=lambda _name: {"provisioned": True})
+                output = StringIO()
+                with patch("time.monotonic", side_effect=lambda: now[0]), \
+                        patch("time.sleep", side_effect=lambda s: now.__setitem__(0, now[0] + s)), \
+                        patch("sys.stdout", output), self.assertRaises(SystemExit) as ended:
+                    runtime._follow_remote_exec(
+                        transport, "vps", {"job_id": "e" * 32}, "e" * 32,
+                        SimpleNamespace(deadline_seconds=60), "default", as_json=True)
+                self.assertEqual(ended.exception.code, 75)
+                self.assertGreater(len(trips), 1)
+                self.assertLessEqual(now[0], 65)
 
     def test_remote_exec_survives_failed_status_reads(self):
         code, output, _errors, _waited = self._follow_states(
@@ -284,7 +320,7 @@ class RemoteFirstCliTests(unittest.TestCase):
         accepted = {"ok": True, "status": "accepted", "job_id": "f" * 32}
         transport = SimpleNamespace(
             submit=lambda _submission: accepted,
-            status=lambda _remote, job_id, *, timeout: {
+            status=lambda _remote, job_id, *, timeout, budget_seconds: {
                 "ok": True, "job_id": job_id, "lifecycle": "failed", "exit_code": 23,
             },
             read_output=lambda _remote, job_id, **_kwargs: {
@@ -326,7 +362,7 @@ class RemoteFirstCliTests(unittest.TestCase):
              "cursor": "cursor-2", "has_more": False},
         ))
         output_calls = []
-        def read_status(_remote, job_id, *, timeout):
+        def read_status(_remote, job_id, *, timeout, budget_seconds):
             lifecycle = next(states)
             return {"ok": True, "job_id": job_id, "lifecycle": lifecycle,
                     "exit_code": 0 if lifecycle == "succeeded" else None}
@@ -360,7 +396,7 @@ class RemoteFirstCliTests(unittest.TestCase):
         status_calls = []
         transport = SimpleNamespace(
             submit=lambda _submission: accepted,
-            status=lambda remote, job_id, *, timeout: status_calls.append(timeout) or {
+            status=lambda remote, job_id, *, timeout, budget_seconds: status_calls.append(timeout) or {
                 "ok": True, "job_id": job_id, "lifecycle": "running",
             },
             read_output=lambda *_args, **_kwargs: self.fail("non-terminal JSON waits do not fetch output"),
@@ -379,7 +415,7 @@ class RemoteFirstCliTests(unittest.TestCase):
              self.assertRaises(SystemExit) as raised:
             cmd_exec(None, self._args(remote="vps", timeout=1, json=True))
         self.assertEqual(raised.exception.code, 1)
-        self.assertEqual(status_calls, [5])
+        self.assertEqual(status_calls, [6])
         result = json.loads(output.getvalue())
         self.assertFalse(result["ok"])
         self.assertEqual(result["acceptance"], "accepted")
@@ -397,7 +433,7 @@ class RemoteFirstCliTests(unittest.TestCase):
                          "lifecycle": "succeeded", **terminal_fields}
                 transport = SimpleNamespace(
                     submit=lambda _submission: accepted,
-                    status=lambda _remote, _job_id, *, timeout: state,
+                    status=lambda _remote, _job_id, *, timeout, budget_seconds: state,
                     read_output=lambda *_args, **_kwargs: self.fail(
                         "malformed successful status must not read output"),
                 )

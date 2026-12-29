@@ -3031,7 +3031,7 @@ class ExecOkTests(unittest.TestCase):
         job = "e" * 32
 
         class Transport:
-            def status(self, _remote, job_id, timeout):
+            def status(self, _remote, job_id, timeout, budget_seconds):
                 return {"ok": True, "job_id": job_id, **state}
 
             def read_output(self, _remote, job_id, **_kwargs):

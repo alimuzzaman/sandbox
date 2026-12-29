@@ -1512,22 +1512,55 @@ class LostJobReplyTests(unittest.TestCase):
                 patch.object(content, "checkout_guard", lambda _root: contextlib.nullcontext()), \
                 self.assertRaises(job_service.SupervisorLaunchFailed):
             self.service.submit(self.server)
+        self.assertIsNone(self.repository.get(self.job_id)["queued_at"])
         self.assertEqual(seen, [(self.job_id, ["job-start", "job-list", "job-status"])])
         self.calls.clear()
         self.assert_unknown("launch_failed")
+
+    def test_queued_job_whose_later_launch_failed_is_still_recovered_as_failed(self):
+        """The real queue launch fails after ``job-start`` answered with a receipt."""
+        from sandbox.application import job_service, job_wait
+        from sandbox.commands import jobs_runtime
+        self.job_id = self.accept(reached="queued")["job_id"]
+
+        def launch(_descriptor):
+            raise OSError("no supervisor")
+        self.service.launcher = launch
+        with self.assertRaises(job_service.SupervisorLaunchFailed):
+            self.service.get(self.job_id)
+        receipt = self.submit()
+        self.assertEqual(self.verbs(), ["job-start", "job-list", "job-status"])
+        self.assertEqual(
+            (receipt["job_id"], receipt["receipt_recovered"], receipt["lifecycle"],
+             receipt["termination_reason"]),
+            (self.job_id, True, "failed", "supervisor_launch_failed"))
+        # A caller that waits on this receipt ends with the job's failure.
+        observer = jobs_runtime._job_observer(
+            jobs_runtime._remote_status_reader(self.transport, "box"), self.transport,
+            interval=0, remote="box")
+        state = job_wait.wait_for_receipt(
+            receipt, observer, budget_seconds=5, request_id="once", announce=False)
+        self.assertEqual(state["lifecycle"], "failed")
+        self.assertFalse(job_wait.wait_succeeded(receipt))
+        self.assertEqual(job_wait.wait_failure_exit_code(receipt), 1)
 
     def test_only_a_queued_or_started_job_is_recovered(self):
         for index, (steps, lookup) in enumerate((
                 ((), "not_launched_yet"), (("cancelled",), "not_launched_yet"),
                 (("interrupted",), "not_launched_yet"), (("queued",), None), (("running",), None),
                 (("queued", "cancelled"), None), (("running", "succeeded"), None),
-                (("running", "failed"), None))):
+                (("running", "failed"), None), (("launch_failed",), "launch_failed"),
+                (("queued", "launch_failed"), None))):
             with self.subTest(steps=steps):
                 self.calls.clear()
                 client = replace(self.client, request_id=f"step-{index}")
                 self.job_id = self.accept(reached=None, request_id=client.request_id)["job_id"]
                 for step in steps:
-                    self.repository.transition(self.job_id, step)
+                    if step == "launch_failed":
+                        self.repository.transition(
+                            self.job_id, "failed", termination_reason="supervisor_launch_failed")
+                    else:
+                        self.repository.transition(self.job_id, step)
                 if lookup is None:
                     self.assertEqual(self.submit(client)["job_id"], self.job_id)
                 else:

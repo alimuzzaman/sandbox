@@ -160,16 +160,17 @@ def _look_up(view, submission, argv: list[str], source: dict, workspace_path: st
         # An earlier submission may have used this id under another definition of
         # the output profile. The server then refused this one, and that was lost.
         return "unproven", {"recorded_job_id": job_id}
-    if state.get("termination_reason") == "supervisor_launch_failed":
-        # The server recorded the job but its command never ran. That answer
-        # was an error, and it stays one.
-        return "launch_failed", {"recorded_job_id": job_id}
     # ``job-start`` commits the row as ``accepted`` first and launches after. Only
     # two things show that it could no longer fail: it queued the job, its last
-    # step before it answers, or the supervisor it started recorded the start. A
-    # job cancelled or interrupted without either may still have been refused.
-    if not (state.get("queued_at") or state.get("started_at")):
-        return "not_launched_yet", {"recorded_job_id": job_id}
+    # step before it answers, or the supervisor it started recorded the start.
+    if not state.get("queued_at"):
+        if state.get("termination_reason") == "supervisor_launch_failed":
+            # ``job-start`` launched the job itself and failed: that answer was an
+            # error. After a queue it was a receipt, whatever a later launch did.
+            return "launch_failed", {"recorded_job_id": job_id}
+        if not state.get("started_at"):
+            # Also a job cancelled or interrupted by now may have been refused.
+            return "not_launched_yet", {"recorded_job_id": job_id}
     return "found", {**receipt, "receipt_recovered": True}
 
 

@@ -17,6 +17,7 @@ reads and writes only local registry rows.
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 
 from .exec_reaper import BOUND_KINDS
 from .models import Lifecycle
@@ -37,15 +38,16 @@ def uncertain_stops(connection, job_id: str) -> list[dict]:
     return [stop if isinstance(stop, dict) else {} for stop in stops]
 
 
-def settle_uncertain_stop(repository, job_id: str, process: dict, *, before_end=None) -> bool | None:
+def settle_uncertain_stop(repository, job_id: str, process: dict, *, ending=None) -> bool | None:
     """End a job with an uncertain stop once its work is proven gone.
 
     ``None``: the job has no uncertain stop. ``False``: it stays fenced.
     ``True``: it is now ``interrupted`` and its leases may be released. The
     result never claims ``owned_work_stopped``: this proves that the recorded
     processes ended, not the supervisor's fuller check that a target lease
-    takeover relies on. ``before_end`` runs once the proof holds, while the
-    job still owns its workspace; when it returns False the job stays fenced.
+    takeover relies on. ``ending``, a context manager, is entered once the
+    proof holds, while the job still owns its workspace; when it yields False
+    the job stays fenced.
     """
     stops = uncertain_stops(repository.connection, job_id)
     if not stops:
@@ -63,17 +65,18 @@ def settle_uncertain_stop(repository, job_id: str, process: dict, *, before_end=
         # Its container can outlive every process recorded here, and ending the
         # job frees the instance that container may still be writing to.
         return False
-    if before_end is not None and before_end() is False:
-        return False
-    repository.append_event(job_id, RESOLVED, proof)
-    try:
-        repository.transition(
-            job_id, Lifecycle.INTERRUPTED,
-            termination_reason=row.get("termination_reason") or "supervisor_lost",
-            output_completeness="partial",
-            result_json=json.dumps({**stops[-1], "reconciled": True,
-                                    "evidence": "recorded processes are proven gone",
-                                    "cessation": proof}, sort_keys=True))
-    except ValueError:
-        return False  # another reconcile ended it first
+    with nullcontext(True) if ending is None else ending as may_end:
+        if not may_end:
+            return False
+        repository.append_event(job_id, RESOLVED, proof)
+        try:
+            repository.transition(
+                job_id, Lifecycle.INTERRUPTED,
+                termination_reason=row.get("termination_reason") or "supervisor_lost",
+                output_completeness="partial",
+                result_json=json.dumps({**stops[-1], "reconciled": True,
+                                        "evidence": "recorded processes are proven gone",
+                                        "cessation": proof}, sort_keys=True))
+        except ValueError:
+            return False  # another reconcile ended it first
     return True

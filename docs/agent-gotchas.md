@@ -159,7 +159,7 @@ Published ports are loopback-only: `_port_lines` in `sandbox/core/_docker.py` bi
 
 ## 39. Collecting job artifacts
 
-Read `docs/decisions/0028-job-artifact-collection-lock.md` before you change how a job ends or how its declared files are copied. Code that ends a job whose supervisor is lost calls `keep_after_loss` first, and leaves the job, its leases and its workspace alone when it returns False.
+Read `docs/decisions/0028-job-artifact-collection-lock.md` before you change how a job ends or how its declared files are copied. A reconciler that ends a job does it inside `with ending(...)`, and leaves the job, its leases and its workspace alone when that yields False.
 
 ## Clean URLs
 

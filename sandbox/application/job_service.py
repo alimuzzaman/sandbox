@@ -739,14 +739,16 @@ class JobService:
                     # of ownership loss. Use the classifier's same observation;
                     # an unavailable second probe cannot invalidate that proof.
                     reason = None
-                if reason is not None and artifact_store.keep_after_loss(self.storage, self.repository, job_id):
-                    try:
-                        self.repository.transition(job_id, Lifecycle.INTERRUPTED,
-                            termination_reason=reason, output_completeness="partial",
-                            result_json=json.dumps({"reconciled": True,
-                                "evidence": evidence.get("reasons", [])}, sort_keys=True))
-                    except ValueError:
-                        pass
+                if reason is not None:
+                    with artifact_store.ending(self.storage, self.repository, job_id) as may_end:
+                        if may_end:
+                            try:
+                                self.repository.transition(job_id, Lifecycle.INTERRUPTED,
+                                    termination_reason=reason, output_completeness="partial",
+                                    result_json=json.dumps({"reconciled": True,
+                                        "evidence": evidence.get("reasons", [])}, sort_keys=True))
+                            except ValueError:
+                                pass
                 snapshot = self.repository.snapshot(job_id)
             snapshot["health"] = health.value
             snapshot["health_evidence"] = evidence
@@ -1289,15 +1291,16 @@ class JobService:
                 if child_observed is None:
                     continue
                 reason = "child_process_identity_mismatch"
-                if not artifact_store.keep_after_loss(self.storage, self.repository, row["job_id"]):
-                    continue
                 try:
-                    self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
-                        termination_reason=reason, output_completeness="partial",
-                        result_json=__import__("json").dumps({
-                            "reconciled": True,
-                            "evidence": "recorded child identity no longer matches",
-                        }, sort_keys=True))
+                    with artifact_store.ending(self.storage, self.repository, row["job_id"]) as may_end:
+                        if not may_end:
+                            continue
+                        self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
+                            termination_reason=reason, output_completeness="partial",
+                            result_json=__import__("json").dumps({
+                                "reconciled": True,
+                                "evidence": "recorded child identity no longer matches",
+                            }, sort_keys=True))
                     if self.scheduler is not None:
                         self.scheduler.release(row["job_id"])
                     interrupted.append(row["job_id"])
@@ -1306,23 +1309,24 @@ class JobService:
                 continue
             settled = settle_uncertain_stop(
                 self.repository, row["job_id"], process,
-                before_end=lambda lost=row["job_id"]: artifact_store.keep_after_loss(self.storage, self.repository, lost))
+                ending=artifact_store.ending(self.storage, self.repository, row["job_id"]))
             if settled is not None:
                 if settled:
                     if self.scheduler is not None:
                         self.scheduler.release(row["job_id"])
                     interrupted.append(row["job_id"])
                 continue
-            if not artifact_store.keep_after_loss(self.storage, self.repository, row["job_id"]):
-                # Another reconciler is still copying from the workspace. The
-                # job keeps it; that reconciler, or a later one, ends the job.
-                continue
             try:
-                self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
-                    termination_reason="supervisor_lost", output_completeness="partial",
-                    result_json=__import__("json").dumps({
-                        "reconciled": True, "evidence": "recorded supervisor identity no longer matches"
-                    }, sort_keys=True))
+                with artifact_store.ending(self.storage, self.repository, row["job_id"]) as may_end:
+                    if not may_end:
+                        # Another collector is still copying from the workspace.
+                        # The job keeps it; a later reconcile looks again.
+                        continue
+                    self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
+                        termination_reason="supervisor_lost", output_completeness="partial",
+                        result_json=__import__("json").dumps({
+                            "reconciled": True, "evidence": "recorded supervisor identity no longer matches"
+                        }, sort_keys=True))
                 if self.scheduler is not None:
                     self.scheduler.release(row["job_id"])
                 interrupted.append(row["job_id"])

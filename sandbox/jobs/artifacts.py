@@ -10,12 +10,12 @@ import os
 import shlex
 import stat
 import tarfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from sandbox.services.redaction import REDACTED, redact_text
+from sandbox.services.redaction import redact_text
 from .models import Lifecycle, TERMINAL_LIFECYCLES
 from .storage import StoragePressureError
 
@@ -334,7 +334,7 @@ def _collect_one(storage, repository, job_id: str, *, root: Path, destination: P
         repository.add_artifact(
             job_id, artifact_id=artifact_id, display_name=display_name,
             stored_relative_path=str(Path("artifacts") / artifact_id), declared_path=shown,
-            size_bytes=size, sha256=digest, kind=kind, media_type=media_type,
+            size_bytes=size, sha256=digest, kind=kind, media_type=media_type, replace=True,
         )
     except BaseException:
         stored.unlink(missing_ok=True)
@@ -375,68 +375,85 @@ def _claim(directory: Path, *, wait: bool) -> Iterator[None]:
 
 
 def collect(storage, repository, job_id: str, *, project_root: str | Path,
-            declared_paths: tuple[str, ...], wait: bool = True) -> list[dict]:
-    """Keep every declared path that can be kept, once per job.
+            declared_paths: tuple[str, ...], by_supervisor: bool = True) -> list[dict]:
+    """Keep every declared path that can be kept.
 
     Each path that cannot is recorded with its reason; the first such error is
     raised after all paths were tried. The claim is held for the whole copy.
-    The job's artifact directory records that a collection began: once it
-    exists no caller collects again, even when the collector died. While
-    another collector holds the claim, ``wait`` waits for it to finish;
-    otherwise ``ArtifactCollectionBusy`` is raised.
+
+    The supervisor waits for another collector to finish, then keeps the files
+    that one recorded and collects only the paths that it did not: it may have
+    died halfway, or looked before the command wrote the file. A reconciler
+    does not wait (``ArtifactCollectionBusy``) and never repeats a collection
+    that began, which the job's artifact directory records.
     """
     root = Path(project_root).resolve()
     directory = storage.job_dir(job_id)
-    with _claim(directory, wait=wait):
+    with _claim(directory, wait=by_supervisor):
         destination = directory / "artifacts"
+        resumed = False
         try:
             destination.mkdir(mode=0o700)
         except FileExistsError:
-            raise ArtifactError("artifacts of this job were already collected") from None
+            if not by_supervisor:
+                raise ArtifactError("artifacts of this job were already collected") from None
+            resumed = True
         # Checked after mkdir: another collector may have finished, the job
         # ended and cleanup removed the directory since the caller looked.
         if repository.get(job_id)["lifecycle"] in TERMINAL_LIFECYCLES:
-            destination.rmdir()
+            if not resumed:
+                destination.rmdir()
             raise ArtifactError("the job already ended; its workspace is no longer its own")
+        kept = {row["artifact_id"]: row for row in repository.snapshot(job_id)["artifacts"]
+                if row["status"] == "available"} if resumed else {}
         return _collect_all(storage, repository, job_id, root=root, destination=destination,
-                            declared_paths=declared_paths)
+                            declared_paths=declared_paths, kept=kept)
 
 
 def _collect_all(storage, repository, job_id: str, *, root: Path, destination: Path,
-                 declared_paths: tuple[str, ...]) -> list[dict]:
+                 declared_paths: tuple[str, ...], kept: dict[str, dict]) -> list[dict]:
     results: list[dict] = []
     first_error = None
+    total_size = sum(row["size_bytes"] for row in kept.values())
     for index, declared in enumerate(_literal_paths(declared_paths)):
+        artifact_id = _artifact_id(job_id, declared)
+        if artifact_id in kept:
+            results.append({name: kept[artifact_id][name] for name in (
+                "artifact_id", "display_name", "kind", "size_bytes", "sha256", "media_type")})
+            continue
         try:
             if index >= MAX_ARTIFACTS:
                 raise ArtifactError("artifact count limit exceeded")
+            # Bytes without a row: a collector died while it copied them.
+            (destination / artifact_id).unlink(missing_ok=True)
             results.append(_collect_one(
                 storage, repository, job_id, root=root, destination=destination, declared=declared,
-                total_size=sum(item["size_bytes"] for item in results)))
+                total_size=total_size))
+            total_size += results[-1]["size_bytes"]
         except Exception as exc:  # noqa: BLE001 - one bad path must not lose the others
             first_error = first_error or exc
             shown, display_name = _shown_names(declared, Path(declared).name or declared)
             repository.add_artifact(
-                job_id, artifact_id=_artifact_id(job_id, declared),
+                job_id, artifact_id=artifact_id,
                 display_name=display_name, stored_relative_path="",
                 declared_path=shown, size_bytes=0, sha256="",
                 status=MISSING if isinstance(exc, ArtifactMissing) else NOT_COLLECTED,
-                reason=_reason(exc))
+                reason=_reason(exc), replace=True)
     if first_error is not None:
         raise first_error
     return results
 
 
-def keep_after_failure(storage, repository, descriptor: dict, *, wait: bool = True) -> bool:
+def keep_after_failure(storage, repository, descriptor: dict, *, by_supervisor: bool = True) -> bool:
     """Collect a job that did not succeed; never changes or hides its outcome.
 
-    False only without ``wait``: another collector is still copying, so the
+    False only for a reconciler: another collector is still copying, so the
     caller must not end the job or give up its workspace.
     """
     try:
         if descriptor.get("artifact_paths") and descriptor.get("execution_runtime") != "managed_native":
             collect(storage, repository, descriptor["job_id"], project_root=descriptor["cwd"],
-                    declared_paths=tuple(descriptor["artifact_paths"]), wait=wait)
+                    declared_paths=tuple(descriptor["artifact_paths"]), by_supervisor=by_supervisor)
     except ArtifactCollectionBusy:
         return False
     except Exception:  # noqa: BLE001 - recorded per path; the job's own failure stands
@@ -445,11 +462,10 @@ def keep_after_failure(storage, repository, descriptor: dict, *, wait: bool = Tr
 
 
 def keep_after_loss(storage, repository, job_id: str) -> bool:
-    """Collect for a job whose supervisor is gone, from its retained descriptor.
+    """Collect for a reconciler, from the job's retained descriptor.
 
-    Call it before the job ends: its workspace is still its own until then.
-    On False another collector is still copying: leave the job as it is, and a
-    later reconcile ends it.
+    False: another collector is still copying. Reconcilers use ``ending``,
+    which also holds the claim while the job ends.
     """
     try:
         if repository.get(job_id)["lifecycle"] not in (Lifecycle.RUNNING.value, Lifecycle.CANCELLING.value):
@@ -458,8 +474,29 @@ def keep_after_loss(storage, repository, job_id: str) -> bool:
     except Exception:  # noqa: BLE001 - without it nothing can be located
         return True
     if isinstance(descriptor, dict) and descriptor.get("job_id") == job_id:
-        return keep_after_failure(storage, repository, descriptor, wait=False)
+        return keep_after_failure(storage, repository, descriptor, by_supervisor=False)
     return True
+
+
+@contextmanager
+def ending(storage, repository, job_id: str) -> Iterator[bool]:
+    """Collect for a job a reconciler is about to end; True when it may end it.
+
+    End the job inside the block: the claim is held there, so no supervisor
+    copies from a workspace that is being given up. On False another collector
+    has the claim, perhaps the job's own supervisor with its real result:
+    leave the job as it is, and a later reconcile looks again.
+    """
+    with ExitStack() as held:
+        free = keep_after_loss(storage, repository, job_id)
+        if free:
+            try:
+                held.enter_context(_claim(storage.job_dir(job_id), wait=False))
+            except ArtifactCollectionBusy:
+                free = False
+            except OSError:
+                pass  # no job directory to lock, so nothing can be copied into it
+        yield free
 
 
 def _declared_after_end(state: dict) -> tuple[str, ...]:
@@ -519,20 +556,17 @@ def require_available(row: dict) -> None:
 
 
 def _without_row(job: dict, rows) -> int:
-    """How many entries ``listed`` adds to ``rows``, for a local or remote state.
-
-    A remote state arrives redacted: a path that held a credential no longer
-    gives its artifact ID, so such a path is matched by its shown name.
-    """
+    """How many entries ``listed`` adds to ``rows``, for a state of this ledger."""
     ids = {row.get("artifact_id") for row in rows}
-    shown = {row.get("declared_path") for row in rows}
-    return sum(_artifact_id(job["job_id"], declared) not in ids
-               and not (REDACTED in declared and declared in shown)
-               for declared in _declared_after_end(job))
+    return sum(_artifact_id(job["job_id"], declared) not in ids for declared in _declared_after_end(job))
 
 
 def fetch_hint(state: dict, remote: str | None = None) -> str:
-    """How to fetch what an unsuccessful job, or its children, declared; or empty."""
+    """How to fetch what an unsuccessful job, or its children, declared; or empty.
+
+    A remote's hint counts recorded rows only: an older runtime there lists
+    nothing for a declared path without one, so the command would show nothing.
+    """
     if state.get("lifecycle") not in TERMINAL_LIFECYCLES or state["lifecycle"] == Lifecycle.SUCCEEDED.value:
         return ""
     where = ["--remote", remote] if remote else []
@@ -540,7 +574,7 @@ def fetch_hint(state: dict, remote: str | None = None) -> str:
     for job in (state, *(state.get("children") or ())):
         rows = job.get("artifacts") or ()
         available = sum(row.get("status") == "available" for row in rows)
-        absent = len(rows) - available + _without_row(job, rows)
+        absent = len(rows) - available + (0 if remote else _without_row(job, rows))
         if available + absent and job.get("lifecycle") != Lifecycle.SUCCEEDED.value:
             commands.append(f"`{shlex.join(['sb', 'job-artifacts', job['job_id'], *where])}` "
                             f"({available} kept, {absent} not available)")

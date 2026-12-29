@@ -1442,9 +1442,11 @@ class JobRepository:
         )
 
     def add_artifact(self, job_id: str, *, artifact_id: str, display_name: str,
-                     stored_relative_path: str, size_bytes: int, sha256: str, **fields: Any) -> None:
+                     stored_relative_path: str, size_bytes: int, sha256: str,
+                     replace: bool = False, **fields: Any) -> None:
         self.connection.execute(
-            """INSERT INTO artifacts(artifact_id, job_id, declared_path, stored_relative_path,
+            f"INSERT {'OR REPLACE ' if replace else ''}" + """INTO artifacts(
+               artifact_id, job_id, declared_path, stored_relative_path,
                display_name, kind, size_bytes, sha256, media_type, created_at, expires_at,
                status, reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (artifact_id, job_id, fields.get("declared_path"), stored_relative_path,

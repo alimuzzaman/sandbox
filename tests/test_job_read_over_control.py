@@ -313,14 +313,27 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(limits, [10, 18, 30])
 
     def test_a_read_that_hangs_is_ended_with_its_children(self):
-        self.sb(f"sleep 30 & echo $! > {self.home}/child; wait\n")
+        self.sb(f"sleep 300 & echo $! > {self.home}/child; wait\n")
+        recorded = self.home / "child"
+        wait_for = asyncio.wait_for
+
+        async def once_the_child_runs(answer, limit):
+            # The limit counts from the moment there is a child to end.
+            answer = asyncio.ensure_future(answer)
+            end = time.monotonic() + 60
+            while not (recorded.exists() and recorded.read_text().strip()):
+                self.assertLess(time.monotonic(), end, "the child never started")
+                await asyncio.sleep(0.02)
+            return await wait_for(answer, limit)
         with mock.patch.object(job_read, "RUN_SECONDS", 1), \
+                mock.patch.object(asyncio, "wait_for", once_the_child_runs), \
                 self.assertRaises(job_read.ReadRefused) as caught:
             self.serve("job-list", "--json")
         self.assertEqual(caught.exception.status, 504)
         self.assertEqual(job_read._running, 0)
-        child = int((self.home / "child").read_text())
-        for _ in range(50):
+        child = int(recorded.read_text())
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
             state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(child)],
                                    capture_output=True, text=True).stdout.strip()
             if not state or state.startswith("Z"):

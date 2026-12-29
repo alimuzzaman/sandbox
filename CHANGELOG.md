@@ -12,6 +12,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Job listings show the operation and time spent waiting and running. Missing metrics return a structured error. Remote readiness distinguishes the scheduler, stack and storage limits. Storage status reports when an older scan accounts for more than current disk usage.
 - Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.
 - Update remotes to control protocol 40 to use the new job responses.
+- `sb job-cancel --force`, a deadline or a stall stop on macOS no longer ends a job as `failed` with `supervisor_error` when its processes exit just before the stop signal. The job ends as `cancelled` or `timed_out`.
+- `sb remote docker-pool --recover-interrupted` counts containers that start while it inspects a busy host. Before, it could refuse with `docker_pool_recovery_evidence_mismatch`.
 
 ### Added
 - `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input. `--stdin-wait SECONDS` (at most 30) waits longer for the first byte of a slow producer. `sb wp --remote R --stack S` takes both.

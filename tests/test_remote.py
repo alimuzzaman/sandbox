@@ -3707,9 +3707,10 @@ class TestRemoteDockerPool(unittest.TestCase):
     def _run_transaction(self, root: Path, *, systemctl_ok: bool = True):
         binary = root / "bin"
         binary.mkdir()
+        # Not ``env python3``: a version-manager shim makes each start slow.
+        python = f"#!{sys.executable}\n"
         scripts = {
-            "docker": '''#!/usr/bin/env python3
-import json, sys
+            "docker": python + '''import json, sys
 args = sys.argv[1:]
 if args[:2] == ["ps", "-q"]: print("container-one")
 elif args[:2] == ["network", "ls"]: print("network-one")
@@ -3718,15 +3719,13 @@ elif args[:2] == ["network", "inspect"]:
 elif args and args[0] == "inspect": print("no")
 raise SystemExit(0)
 ''',
-            "ip": '''#!/usr/bin/env python3
-print("[]")
+            "ip": python + '''print("[]")
 ''',
-            "dockerd": '''#!/usr/bin/env python3
-import json, sys
+            "dockerd": python + '''import json, sys
 path = sys.argv[sys.argv.index("--config-file") + 1]
 json.load(open(path))
 ''',
-            "systemctl": "#!/usr/bin/env python3\nraise SystemExit(%d)\n" % (
+            "systemctl": python + "raise SystemExit(%d)\n" % (
                 0 if systemctl_ok else 1),
         }
         for name, source in scripts.items():
@@ -3745,9 +3744,10 @@ json.load(open(path))
             f'pathlib.Path({str(root / "transaction.lock")!r})')
         env = dict(synthetic_environment())
         env["PATH"] = str(binary) + os.pathsep + env.get("PATH", "")
-        result = subprocess.run(
+        # The timeout only ends a hung program; no assertion depends on it.
+        result = run_test_process(
             [sys.executable, "-c", source], text=True, capture_output=True,
-            timeout=15, env=env, check=False)
+            env=env, check=False)
         return result, config
 
     def test_fixed_transaction_program_compiles_and_has_rollback_recovery(self):

@@ -14,6 +14,13 @@ or operation_busy. This runs:
     --original-request-id REQ --confirm --json
 With --job-id the request id is read from `sb job-status JOB --json`.
 
+On a joined remote sb answers with the receipt of a server job. The script then waits
+for that job (sb job-status JOB --remote NAME --wait) and reads its answer
+(sb job-output JOB --remote NAME --stream stdout).
+
+Exit status: 0 retired, 75 submitted to a joined remote but not confirmed (the
+commands that show the result are printed), anything else is a refusal or an error.
+
 Only retire a delivery whose job has ended (failed, timed_out, cancelled,
 interrupted). Read `sb job-output JOB` first: the record is the evidence of what failed.
 
@@ -23,6 +30,24 @@ Options:
   --yes       skip the interactive prompt
   -h, --help  this help
 EOF
+}
+
+# The last line of stdin that is a JSON object, or nothing. With an operation, only
+# an object that names it.
+last_json() { # [operation]
+  "$PYTHON" -c '
+import json, sys
+found = ""
+for line in sys.stdin:
+    try:
+        value = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(value, dict) and (len(sys.argv) < 2 or value.get("operation") == sys.argv[1]):
+        found = line.strip()
+if found:
+    print(found)
+' "$@"
 }
 
 PROJECT_DIR="" ENVIRONMENT="" REMOTE="" REQUEST_ID="" JOB_ID=""
@@ -71,6 +96,32 @@ out=$("$SB" host retire-delivery --project-dir "$PROJECT_DIR" --environment "$EN
 rc=$?
 set -e
 printf '%s\n' "$out"
+# A joined remote answers with the receipt of its own job: accepted, not yet retired.
+retire_job=""
+if [ "$rc" = 0 ] && [ -z "$(printf '%s\n' "$out" | last_json retire-delivery)" ]; then
+  retire_job=$(printf '%s\n' "$out" | last_json | json_field job_id)
+fi
+if [ -n "$retire_job" ]; then
+  log "waiting for job $retire_job on $REMOTE"
+  waited=0
+  "$SB" job-status "$retire_job" --remote "$REMOTE" --wait --json >/dev/null 2>&1 || waited=$?
+  out=""
+  if [ "$waited" != 75 ]; then
+    out=$("$SB" job-output "$retire_job" --remote "$REMOTE" --stream stdout 2>/dev/null | last_json retire-delivery) || out=""
+  fi
+  if [ -z "$out" ]; then
+    {
+      printf '%s\n' "the retirement of $REQUEST_ID was submitted as job $retire_job but is not confirmed. See its result with:"
+      printf '  %s\n' "$(quote_argv "$SB" job-status "$retire_job" --remote "$REMOTE" --wait)" \
+        "$(quote_argv "$SB" job-output "$retire_job" --remote "$REMOTE")"
+    } >&2
+    exit 75
+  fi
+  printf '%s\n' "$out"
+  # Only the command's own ok: true in a job that succeeded means retired.
+  rc=1
+  if [ "$waited" = 0 ] && [ "$(printf '%s' "$out" | json_field ok)" = True ]; then rc=0; fi
+fi
 case $out in
   *'"host_state_cleanup":"pending"'*)
     case $out in

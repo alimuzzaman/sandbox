@@ -436,10 +436,16 @@ else:
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "daemon.json"
             prepare(config)
+            # The pool parser proceeds to inventory after a successful read.
+            # A daemon on the developer's machine must not affect this fixture.
+            docker = Path(directory) / "docker"
+            docker.write_text('#!/bin/sh\n[ "$*" = "network ls --no-trunc -q" ] || exit 2\n')
+            docker.chmod(0o755)
             source = _remote._REMOTE_NETWORK_CAPACITY_PROGRAM.replace(
                 'Path("/etc/docker/daemon.json")', f"Path({str(config)!r})")
-            process = subprocess.run([sys.executable, "-c", source], capture_output=True,
-                                     text=True, env=synthetic_environment(), check=False)
+            from tests.subprocess_support import run_test_process
+            process = run_test_process([sys.executable, "-c", source], capture_output=True,
+                                       text=True, env={"PATH": directory}, check=False)
         self.assertEqual(process.returncode, 0, process.stderr)
         return json.loads(process.stdout.strip().splitlines()[-1])
 

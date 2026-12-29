@@ -13,7 +13,7 @@ from unittest.mock import patch
 from sandbox.hosting import login_service as login
 from sandbox.hosting.login_service import runtime
 from sandbox.hosting.share import stack_page
-from tests.test_share_gate_runtime import StackPageTests, GATE, HUB, WP_KEY
+from tests import test_share_gate_runtime as share_gate
 
 
 class _ObservedExchangeLock:
@@ -36,23 +36,23 @@ class _ObservedExchangeLock:
         self._lock.release()
 
 
-class StackActionsTests(StackPageTests):
+class StackActionsTests(share_gate._StackPageFixture):
     def v2(self):
         cookie, link_id = self.stack_cookie()
         store = self.public.gate.sites["share"]
         old = store.stack(link_id, self.config)
         page = {**old, "schema": runtime.STACK_SCHEMA_V2, "notes": ["Shared development stack"],
                 "inbox": None, "companions": [],
-                "hosts": [{"hostname": HUB, "role": "hub", "probe": "internal", "commit": None,
+                "hosts": [{"hostname": share_gate.HUB, "role": "hub", "probe": "internal", "commit": None,
                            "state": "serving", "access": "qa"}],
-                "wordpress": {**old["wordpress"], "claim_origin": "https://" + GATE}}
+                "wordpress": {**old["wordpress"], "claim_origin": "https://" + share_gate.GATE}}
         runtime._write_private(store.stacks / (link_id + ".json"), json.dumps(page))
         return cookie, link_id, page
 
     def post_action(self, cookie, action="qa", **changes):
         _, body = self.view(cookie)
         csrf = re.search(rb'name="stack-csrf" content="([0-9a-f]+)"', body).group(1).decode()
-        headers = {"Cookie": cookie, "Origin": "https://" + GATE, "X-Sandbox-Stack-Action": "1",
+        headers = {"Cookie": cookie, "Origin": "https://" + share_gate.GATE, "X-Sandbox-Stack-Action": "1",
                    "Content-Type": "application/json"}
         headers.update(changes.pop("headers", {}))
         return self.request("POST", runtime.STACK_ACTION_PATH,
@@ -137,8 +137,8 @@ class StackActionsTests(StackPageTests):
         cookie, _, _ = self.v2()
         response, body = self.view(cookie)
         self.assertEqual(response.status, 200)
-        self.assertIn(('data-action="qa">' + HUB).encode(), body)
-        self.assertNotIn(('href="https://' + HUB + '/"').encode(), body)
+        self.assertIn(('data-action="qa">' + share_gate.HUB).encode(), body)
+        self.assertNotIn(('href="https://' + share_gate.HUB + '/"').encode(), body)
         self.assertFalse(self.public.gate.is_live("qa"))
 
     def wp_request(self, cookie):
@@ -152,7 +152,7 @@ class StackActionsTests(StackPageTests):
 
     def callback(self, payload):
         message = "sandbox-share-wp-claim-request.v1|{kid}|{token_sha256}|{nonce}|{at}".format(**payload)
-        data = {**payload, "mac": hmac.new(bytes.fromhex(WP_KEY), message.encode(), hashlib.sha256).hexdigest()}
+        data = {**payload, "mac": hmac.new(bytes.fromhex(share_gate.WP_KEY), message.encode(), hashlib.sha256).hexdigest()}
         return self.request("POST", runtime.WP_CLAIM_PATH, body=json.dumps(data), headers={"Content-Type": "application/json"})
 
     def test_wp_receipt_decoded_key_and_single_use(self):
@@ -163,7 +163,10 @@ class StackActionsTests(StackPageTests):
         receipt = json.loads(body)
         self.assertEqual(set(receipt), {"ok", "kid", "token_sha256", "nonce", "at", "expires_at", "mac"})
         message = "sandbox-share-wp-claim-response.v1|{kid}|{token_sha256}|{nonce}|{at}|{expires_at}".format(**receipt)
-        self.assertEqual(receipt["mac"], hmac.new(bytes.fromhex(WP_KEY), message.encode(), hashlib.sha256).hexdigest())
+        self.assertEqual(
+            receipt["mac"],
+            hmac.new(bytes.fromhex(share_gate.WP_KEY), message.encode(), hashlib.sha256).hexdigest(),
+        )
         self.assertEqual(receipt["expires_at"], int(url.partition("#")[2].split(".")[0]))
         self.assertEqual(self.callback(payload)[0].status, 404)
         self.assertNotIn(page["wordpress"]["key"], " ".join(self.logs))
@@ -184,7 +187,7 @@ class StackActionsTests(StackPageTests):
         cookie, _, _ = self.v2()
         _, payload = self.wp_request(cookie)
         message = "sandbox-share-wp-claim-request.v1|{kid}|{token_sha256}|{nonce}|{at}".format(**payload)
-        payload["mac"] = hmac.new(bytes.fromhex(WP_KEY), message.encode(), hashlib.sha256).hexdigest()
+        payload["mac"] = hmac.new(bytes.fromhex(share_gate.WP_KEY), message.encode(), hashlib.sha256).hexdigest()
         with ThreadPoolExecutor(max_workers=8) as workers:
             results = list(workers.map(lambda _: self.public.gate.wordpress_claim("share", payload), range(8)))
         self.assertEqual(sum(result is not None for result in results), 1)
@@ -269,7 +272,7 @@ class StackActionsTests(StackPageTests):
         requests = []
         messages = {}
         settings = {**self.config["entries"]["qa"]["magic_link"],
-                    "link_pattern": rf"https://{re.escape(HUB)}/verify\?token=[A-Za-z0-9_-]+"}
+                    "link_pattern": rf"https://{re.escape(share_gate.HUB)}/verify\?token=[A-Za-z0-9_-]+"}
 
         request_entered = threading.Event()
         def request_mail(_settings, email):
@@ -277,7 +280,7 @@ class StackActionsTests(StackPageTests):
             requests.append(identifier)
             messages[identifier] = {"To": [{"Address": email}],
                 "Created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "Text": f"https://{HUB}/verify?token={identifier}"}
+                "Text": f"https://{share_gate.HUB}/verify?token={identifier}"}
             request_entered.set()
             if identifier == "mail-1":
                 self.assertTrue(release_first.wait(5))
@@ -350,6 +353,6 @@ class StackActionsTests(StackPageTests):
         cookie, _, _ = self.v2()
         response, _ = self.request("POST", runtime.STACK_ACTION_PATH,
             body='{"action":"qa","action":"qa","csrf":"' + "0" * 64 + '"}',
-            headers={"Cookie": cookie, "Origin": "https://" + GATE,
+            headers={"Cookie": cookie, "Origin": "https://" + share_gate.GATE,
                      "X-Sandbox-Stack-Action": "1", "Content-Type": "application/json"})
         self.assertEqual(response.status, 404)

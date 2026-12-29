@@ -67,6 +67,10 @@ class RowStateTests(unittest.TestCase):
             raise subprocess.TimeoutExpired("ssh", 10)
         timed = rows.reachability(slow, REMOTE, "vps")
         self.assertEqual((timed["state"], timed["probe_state"]), ("unknown", "timeout"))
+        client_timeout = subprocess.CompletedProcess(
+            [], 255, "", "ssh: connect to host 203.0.113.7 port 22: Operation timed out\n")
+        self.assertEqual(rows.reachability(lambda *_a, **_kw: client_timeout, REMOTE, "vps"),
+                         timed)
 
     def test_runtime_compatibility_states(self):
         ready, revision = rows.runtime_compatibility(
@@ -105,6 +109,46 @@ class RowStateTests(unittest.TestCase):
         self.assertEqual((too_old["state"], too_old["reason"]), ("not_ready", "protocol_newer"))
         strict, _ = rows.runtime_compatibility(status(behind, strict=True), REMOTE, "vps")
         self.assertEqual(strict["state"], "not_ready")
+
+    def test_undeclared_unjoined_runtime_needs_live_matching_job_contracts(self):
+        from sandbox.jobs.acceptance import CONTRACT
+        from sandbox.remote_runtime.verdict import compatibility
+        from sandbox.transports.remote_jobs import RemoteJobTransport
+
+        marker = "d" * 24
+        capabilities = ["job.exec", "job.execution-policy.v1", CONTRACT, "job.source-content.v1"]
+        remote = {**REMOTE, "capabilities": capabilities,
+                  "mcp_service": {"ownership_marker": marker, "runtime_revision": REVISION}}
+        observed = {"ok": True, "schema_version": 1, "capabilities": capabilities,
+                    "ownership_marker": marker, "runtime_revision": REVISION}
+        transport = RemoteJobTransport(deploy=None, ssh_run=None, remote_lookup=lambda _: remote)
+
+        def status(_remote, *, strict=False):
+            verdict = compatibility(local_revision="e" * 24, installed_revision=REVISION,
+                                     installed_protocol=None, strict=strict)
+            return {"installed_runtime_revision": REVISION, "compatibility": verdict.as_mapping()}
+
+        with patch.object(transport, "control", return_value=observed) as control:
+            verdict, _ = rows.runtime_compatibility(status, remote, "vps",
+                                                       verify_legacy_jobs=transport.check_execution)
+            self.assertEqual(verdict["state"], "ready")
+            control.assert_called_once_with("vps", ["job-capabilities"], timeout=15)
+
+        for invalid in ({"runtime_revision": "f" * 24}, {"ownership_marker": "f" * 24},
+                        {"capabilities": capabilities[:-1]}):
+            with self.subTest(invalid=invalid), patch.object(
+                    transport, "control", return_value={**observed, **invalid}):
+                verdict, _ = rows.runtime_compatibility(
+                    status, remote, "vps", verify_legacy_jobs=transport.check_execution)
+                self.assertEqual((verdict["state"], verdict["reason"]), ("not_ready", "exact_only"))
+
+        with patch.object(transport, "control", side_effect=AssertionError) as control:
+            for selected, probe in (({**remote, "joined": True}, status),
+                                    (remote, lambda record: status(record, strict=True))):
+                verdict, _ = rows.runtime_compatibility(
+                    probe, selected, "vps", verify_legacy_jobs=transport.check_execution)
+                self.assertEqual(verdict["state"], "not_ready")
+            control.assert_not_called()
 
     def test_capacity_states(self):
         self.assertEqual(rows.capacity(
@@ -163,6 +207,14 @@ class RowStateTests(unittest.TestCase):
 
 
 class CheckTests(unittest.TestCase):
+    def test_strict_mode_requires_a_fresh_probe(self):
+        with tempfile.TemporaryDirectory() as home:
+            probes = _probes(home)
+            check.run("/work/project", "vps", probes=probes)
+            self.assertIsNotNone(check.reusable("vps", "project-identity", probes=probes))
+            with patch("sandbox.remote_runtime.verdict.strict_requested", return_value=True):
+                self.assertIsNone(check.reusable("vps", "project-identity", probes=probes))
+
     def test_explicit_readiness_reports_all_disk_safeguards_without_admission_probes(self):
         gb = 1024 ** 3
         with tempfile.TemporaryDirectory() as home:

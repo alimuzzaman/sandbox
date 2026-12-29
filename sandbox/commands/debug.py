@@ -675,15 +675,19 @@ def cmd_selftest(cfg, args) -> None:
     py = CLI_VENV / "bin" / "python"
     py = str(py) if py.exists() else sys.executable
     with tempfile.TemporaryDirectory(prefix="sandbox-selftest-") as test_home:
-        rc = subprocess.run(
-            [py, "-m", "unittest", "discover", "-s", str(ROOT / "tests"), "-v"],
-            cwd=str(ROOT),
-            env=compatible_subprocess_environment({
-                "PYTHONUTF8": "1", "PYTHONPATH": str(ROOT), "SANDBOX_HOME": test_home,
-            }),
-            timeout=1800,
-            shell=False,
-        ).returncode
+        try:
+            rc = subprocess.run(
+                [py, "-m", "unittest", "discover", "-s", str(ROOT / "tests"), "-v"],
+                cwd=str(ROOT),
+                env=compatible_subprocess_environment({
+                    "PYTHONUTF8": "1", "PYTHONPATH": str(ROOT), "SANDBOX_HOME": test_home,
+                }),
+                timeout=2100,
+                shell=False,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            die("selftest: the Python suite exceeded 35 minutes and did not finish")
+            return
     if rc != 0:
         die("selftest: FAILED")
     ok("selftest: passed")

@@ -799,7 +799,7 @@ class BuildFingerprintReceiptModelTests(unittest.TestCase):
                 hosting_cmd._verify_receipt_bound_local_images(
                     validated, {}, "synthetic-remote", "sha256:" + "d" * 64, revision, revision,
                     "synthetic-machine", {},
-                    source_dir="/synthetic/source", runtime_dir="/synthetic/runtime", runtime={})
+                    source_dir="/synthetic/source", runtime={})
         self.assertTrue(captured)
 
 

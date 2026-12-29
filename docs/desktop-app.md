@@ -34,6 +34,12 @@ authenticates the app-to-proxy channel; the upstream `./sb web` service still re
 its existing loopback access boundary. End-to-end backend bearer authentication needs a
 versioned backend contract and is intentionally not simulated in Electron.
 
+When a request carries `Origin`, the proxy requires exactly one header matching the
+renderer’s loopback origin. It forwards that header as the pinned backend origin so
+Mailpit sharing and other same-origin dashboard actions pass the backend’s `Host`
+check. Only `GET` and `HEAD` may omit `Origin`, and those requests reach the backend
+without one.
+
 ## Production-readiness plan
 
 The secure shell, universal unsigned package, icon, hardened-runtime configuration,

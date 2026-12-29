@@ -63,8 +63,8 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(plan["outside_range"], ["shared"])
         self.assertEqual(plan["text"], (
             "networks:\n"
-            "  backend:\n    ipam:\n      config:\n        - subnet: 10.200.0.64/26\n"
-            "  default:\n    ipam:\n      config:\n        - subnet: 10.200.0.0/26\n"))
+            '  "backend":\n    ipam:\n      config:\n        - subnet: 10.200.0.64/26\n'
+            '  "default":\n    ipam:\n      config:\n        - subnet: 10.200.0.0/26\n'))
 
     def test_a_created_network_without_a_grant_is_refused(self):
         with self.assertRaises(override.OverrideError) as caught:

@@ -14,7 +14,7 @@ import shlex
 from pathlib import Path
 
 from sandbox.core import die
-from sandbox.hosting.follow import git, units
+from sandbox.hosting.follow import diagnostics, git, units
 from sandbox.hosting.follow import spec as follow_spec
 from sandbox.hosting.follow.spec import FollowError
 from sandbox.hosting.follow.store import FollowStore, empty_state, utc_now
@@ -177,6 +177,12 @@ def _status_payload(args, store: FollowStore, actor: str) -> dict:
     # The log is several MB: read it once, not once per follow.
     lines = store.audit_lines() if records else []
     follows = [_view(store, record, lines) for record in records]
+    failures = [follow for follow in follows if diagnostics.failed_attempt(follow.get("attempt"))]
+    if failures:
+        with diagnostics.job_reader(store.root.parent.parent) as read_job:
+            for follow in failures:
+                follow["failure"] = diagnostics.project(follow["name"], follow["attempt"], read_job)
+                diagnostics.add_commands(follow, getattr(args, "remote", None))
     store.audit("status", getattr(args, "name", None) or "*", actor=actor)
     return {"ok": True, "action": "follow-status", "follows": follows,
             "timer": {"name": units.TIMER, "installed": units.installed(), "interval": units.INTERVAL}}
@@ -357,6 +363,24 @@ def _render(payload: dict) -> str:
                 lines.append(f"  last attempt {attempt.get('id')}: {attempt.get('status')}"
                              + (f" ({attempt['reason']})" if attempt.get("reason") else "")
                              + (f" job {attempt['job_id']}" if attempt.get("job_id") else ""))
+            failure = follow.get("failure")
+            if failure:
+                lines.append(f"  {failure['phase']} failure ({failure['code']})")
+                if failure.get("apply_job_id"):
+                    lines.append(f"  apply job {failure['apply_job_id']}")
+                if failure.get("error") and failure["error"] != check.get("error"):
+                    lines.append(f"  {failure['error']}")
+                if failure.get("log_excerpt"):
+                    lines.extend(f"    {line}" for line in failure["log_excerpt"].splitlines())
+                elif failure.get("job_id"):
+                    lines.append("  retained job output unavailable")
+                lines.append(f"  {failure['next_step']}")
+                if failure.get("next_cmd"):
+                    lines.append(f"  next: {failure['next_cmd']}")
+                if failure.get("log_cmd") and failure["log_cmd"] != failure.get("next_cmd"):
+                    lines.append(f"  log: {failure['log_cmd']}")
+            if check.get("error") and check.get("error") != attempt.get("reason"):
+                lines.append(f"  last check error: {check['error']}")
         return "\n".join(lines)
     return json.dumps(payload, sort_keys=True)
 
@@ -455,6 +479,8 @@ def read_remote_status(args, entry: dict) -> bool:
             die(f"{payload.get('code')}: {payload.get('error')}{job}")
         print(json.dumps(payload, sort_keys=True))
         raise SystemExit(1)
+    for follow in payload.get("follows", ()):
+        diagnostics.add_commands(follow, args.remote)
     print(json.dumps(payload, sort_keys=True) if getattr(args, "json", False) else _render(payload))
     return True
 

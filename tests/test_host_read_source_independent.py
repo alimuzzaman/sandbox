@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from sandbox.commands import host_stack
 from sandbox.hosting import server_cli_dispatch as dispatch
+from tests.subprocess_support import run_test_process
 
 JOINED = {"joined": True, "control_transport": "tailscale"}
 NOT_A_CHECKOUT = "/nonexistent/not-a-checkout"
@@ -335,7 +336,7 @@ class OutsideACheckoutTests(unittest.TestCase):
         ("stack sweep", _args("stack", "sweep")),
         ("stack reap --confirm", _args("stack", "reap", confirm=True)),
         *((f"{action} {flag}", _args(action, **{flag: value}))
-          for action in ("status", "plan", "refresh-front-door", "retire-delivery")
+          for action in ("status", "diagnose", "plan", "refresh-front-door", "retire-delivery")
           for flag, value in (("name", "dev"), ("target", "p/e"))),
     )
     NEEDS_SOURCE = (
@@ -383,23 +384,48 @@ class OutsideACheckoutTests(unittest.TestCase):
                 self.assertTrue(self.without_source)
         self.assertEqual(self.down_owner.call_args.args[2], self.folder)
 
-    def test_a_git_checkout_is_still_the_source_of_its_own_commands(self):
-        run_git = lambda *argv: subprocess.run(  # noqa: E731
-            ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", *argv], check=True, capture_output=True)
-        run_git("init", "-q")
-        run_git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x")
-        self.assertEqual(self.source_of(self._outside(_args("status", name="dev"))), self.folder)
-        self.assertFalse(self.without_source)
+    def test_named_reads_skip_git_and_the_caller_manifest(self):
+        for argv in (["init", "-q"], ["commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x"]):
+            run_test_process(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", *argv],
+                             env={"HOME": self.runtime}, check=True, capture_output=True)
+        for action in ("status", "diagnose"):
+            with self.subTest(action=action), patch.object(dispatch, "_manifest_here") as manifest, \
+                    patch.object(dispatch.subprocess, "run") as git:
+                self.assertEqual(self.source_of(_args(action, name="dev", project_dir=None)), self.folder)
+                self.assertTrue(self.without_source)
+                git.assert_not_called()
+                manifest.assert_not_called()
 
     def test_commands_that_read_the_project_are_never_sent_without_it(self):
         for label, args in self.NEEDS_SOURCE:
             with self.subTest(label):
                 self.assertFalse(dispatch.source_optional(self._outside(args)))
-        (self.folder / "sandbox.hosting.yml").write_text("version: 1\n")
-        # The manifest here may define the target, so the job needs this folder.
+        (self.folder / "sandbox.hosting.yml").write_text("project: p\nenvironments: {e: {}}\n")
+        # This manifest declares the requested target, so the job needs this folder.
         self.assertFalse(dispatch.source_optional(self._outside(_args("status", target="p/e"))))
         self.assertEqual(self.source_of(self._outside(_args("status", target="p/e"))), self.folder)
         self.assertFalse(self.without_source)
+        self.assertEqual(self.source_of(_args("status", name="dev", project_dir=".")), self.folder)
+        self.assertFalse(self.without_source)
+
+    def test_unrelated_manifests_do_not_trigger_uploads(self):
+        manifest = self.folder / "sandbox.hosting.yml"
+        for content in ("project: other\nenvironments: {e: {}}", "project: p\nenvironments: {other: {}}",
+                        "version: 1", "project: ["):
+            manifest.write_text(content)
+            for action in ("status", "diagnose"):
+                with self.subTest(content=content, action=action):
+                    self.source_of(_args(action, target="p/e", project_dir=None))
+                    self.assertTrue(self.without_source)
+                    self.assertFalse(dispatch.source_optional(_args(action, target="p/e", project_dir=".")))
+
+    def test_checkout_based_diagnose_keeps_its_existing_route(self):
+        (self.folder / "sandbox.hosting.yml").write_text("project: p\nenvironments: {e: {}}\n")
+        for selectors in ({"target": "p/e", "project_dir": None}, {"name": "dev", "project_dir": "."},
+                          {"environment": "dev", "project_dir": None}):
+            with self.subTest(selectors=selectors):
+                self.assertFalse(dispatch._dispatch_host_if_selected(_args("diagnose", **selectors)))
+        self.submit.assert_not_called()
 
     def test_a_bare_status_lists_everything_on_the_remote(self):
         args = self._outside(_args("status"))
@@ -449,10 +475,12 @@ class OutsideACheckoutTests(unittest.TestCase):
         code, out, _ = self.list_names(answer, as_json=True)
         self.assertEqual((code, json.loads(out)["names"][0]["fqdn"]), (0, "mail-dev.example.test"))
 
-    def ask(self, action, pages, *, status="succeeded", as_json=False, **fields):
-        """``sb host ACTION --name dev`` whose job printed ``pages``."""
-        argv = ("host", action, "--name", "dev", "--remote", "box", *(("--json",) if as_json else ()))
-        args = _args(action, project_dir=None, name="dev", json=as_json, _server_cli_argv=argv, **fields)
+    def ask(self, action, pages, *, status="succeeded", as_json=False, target=None, **fields):
+        """An owner read whose job printed ``pages``."""
+        selector = ("--target", target) if target else ("--name", "dev")
+        argv = ("host", action, *selector, "--remote", "box", *(("--json",) if as_json else ()))
+        args = _args(action, project_dir=None, name=None if target else "dev", target=target,
+                     json=as_json, _server_cli_argv=argv, **fields)
         self.reads = []
 
         def read(_remote, _job, *, stream, encoding, **position):
@@ -475,9 +503,9 @@ class OutsideACheckoutTests(unittest.TestCase):
                 code = exc.code
         return code, out.getvalue()
 
-    def test_status_and_plan_of_a_stack_print_what_the_command_printed(self):
+    def test_status_plan_and_diagnose_of_a_stack_print_the_answer(self):
         text = "hub-dev / sandbox (box)\n  health: ready \u2713\n"
-        for action in ("status", "plan"):
+        for action in ("status", "plan", "diagnose"):
             for wait in (False, True):
                 with self.subTest(action, wait=wait):
                     # A page may end inside a character.
@@ -494,6 +522,14 @@ class OutsideACheckoutTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out), {**answer, "job_id": "a" * 32})
 
+    def test_targeted_status_relays_the_owner_answer_from_an_unrelated_checkout(self):
+        (self.folder / "sandbox.hosting.yml").write_text("project: other\nenvironments: {e: {}}\n")
+        answer = {"ok": True, "project": "p", "environment": "e"}
+        code, out = self.ask("status", [json.dumps(answer).encode()], target="p/e", as_json=True)
+        self.assertEqual((code, json.loads(out)), (0, {**answer, "job_id": "a" * 32}))
+        self.assertTrue(self.submit.call_args.kwargs["without_source"])
+        self.assertEqual(self.ask("status", [b"p/e is ready\n"], target="p/e"), (0, "p/e is ready\n"))
+
     def test_a_missing_failed_or_late_answer_is_never_a_success(self):
         refused = json.dumps({"ok": False, "code": "host_target_unknown", "error": "no stack"}).encode()
         for label, pages, status, code, field in (
@@ -506,6 +542,13 @@ class OutsideACheckoutTests(unittest.TestCase):
                 self.assertEqual((got, payload["ok"], payload[field[0]], payload["job_id"]),
                                  (code, False, field[1], "a" * 32))
                 self.assertEqual(self.ask("status", pages, status=status)[0], code)
+
+    def test_failed_named_read_relays_the_refusal_to_text_callers(self):
+        refused = {"ok": False, "code": "host_target_unknown", "error": "check sb host stack list"}
+        code, out = self.ask("diagnose", [json.dumps(refused).encode()], status="failed")
+        self.assertEqual(code, 1)
+        self.assertIn("host_target_unknown", out)
+        self.assertIn("check sb host stack list", out)
 
     def test_a_sweep_without_an_owner_shows_the_name_but_does_not_send_it(self):
         for name, owner, shown in (("Ann O'Neil", None, "--owner 'Ann O'\"'\"'Neil'"),

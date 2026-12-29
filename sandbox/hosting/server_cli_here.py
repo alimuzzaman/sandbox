@@ -351,7 +351,7 @@ def job_state(job_id: str) -> dict | None:
 
 def _wait(job_id: str, deadline: float, *, view, sleep=time.sleep, clock=time.monotonic) -> dict:
     delay, missing = 0.2, 0
-    while True:
+    while clock() < deadline:
         state = view(job_id)
         if isinstance(state, _Missing):
             missing += 1
@@ -365,18 +365,20 @@ def _wait(job_id: str, deadline: float, *, view, sleep=time.sleep, clock=time.mo
         state = state or {}
         if state.get("lifecycle") in _TERMINAL:
             return state
-        if clock() >= deadline:
-            raise HereRefusal("host_here_job_unfinished",
-                              f"job {job_id} has not finished; inspect it with `sb job-status {job_id}`",
-                              job_id=job_id, unknown=True)
-        sleep(delay)
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min(delay, remaining))
         delay = min(delay * 2, 2.0)
+    raise HereRefusal("host_here_job_unfinished",
+                      f"job {job_id} has not finished; inspect it with `sb job-status {job_id}`",
+                      job_id=job_id, unknown=True)
 
 
 RELAY_MAX_PAGES = 256
 
 
-def _stdout_tail(job_id: str, *, service=None) -> str:
+def _stdout_tail(job_id: str, *, service=None, deadline: float | None = None, clock=time.monotonic) -> str:
     """The last ``MAX_RELAY_BYTES`` of the job's stdout, read to its end in pages the
     job output API admits (at most ``MAX_OUTPUT_PAGE_BYTES``, and the output profile's
     own cap), following its cursor. The tail selection starts on an event boundary,
@@ -390,6 +392,8 @@ def _stdout_tail(job_id: str, *, service=None) -> str:
                         encoding="base64")
     window, seen = b"", set()
     for _ in range(RELAY_MAX_PAGES):
+        if deadline is not None and clock() >= deadline:
+            break
         try:
             page = service.read_output(job_id, query)
         except RuntimeError as exc:
@@ -449,6 +453,8 @@ def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
         capability=None, sleep=time.sleep, clock=time.monotonic) -> dict:
     """Submit and wait; returns the command's own JSON result (with ``job_id``)."""
     from sandbox.hosting import owner_origin
+    limit = getattr(args, "_here_wait_seconds", None)
+    deadline = None if limit is None else clock() + limit
     if not selected(args):
         raise HereRefusal("host_here_unsupported",
                           "--here supports host stack up|list|down|ttl|sweep|limits, "
@@ -493,6 +499,7 @@ def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
     request_id = getattr(args, "request_id", None) or "host-here-" + secrets.token_hex(12)
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", request_id) is None:
         raise HereRefusal("host_here_argv_invalid", "--request-id is invalid")
+    args._here_request_id = request_id
     if args.action == "stack" and args.image_action == "list":
         if any(True for _ in _path_options(original)):
             raise HereRefusal("host_here_argv_invalid",
@@ -509,7 +516,8 @@ def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
         root = _no_source_root(owner)
         return _submit_and_wait(args, job_argv(args, original, owner=owner, record=record,
                                 capability=capability, request_id=request_id, root=root),
-                                request_id, submit=submit, view=view, output=output, sleep=sleep, clock=clock)
+                                request_id, submit=submit, view=view, output=output, sleep=sleep, clock=clock,
+                                deadline=deadline)
     from sandbox.hosting import here_source
     try:
         root = _source_root(args)
@@ -534,16 +542,32 @@ def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
                           "the project directory, template or a path option does not exist") from None
 
 
-def _submit_and_wait(args, argv, request_id, *, submit, view, output, sleep, clock) -> dict:
+def _submit_and_wait(args, argv, request_id, *, submit, view, output, sleep, clock,
+                     deadline: float | None = None) -> dict:
+    args._here_request_id = request_id
+    limit = getattr(args, "_here_wait_seconds", None)
+    if deadline is None and limit is not None:
+        deadline = clock() + limit
+    submit_options = {}
+    if deadline is not None:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise HereRefusal("server_cli_admission_deadline",
+                              "The caller's wait limit expired before this submission could start.",
+                              unknown=bool(getattr(args, "request_id", None)))
+        if submit is None:
+            submit_options = {"timeout": min(180, remaining)}
     if submit is None:
         from sandbox.commands.host_stack import _submit as submit
     if view is None:
         view = job_state
-    output = output or _stdout_tail
+    if output is None:
+        output = _stdout_tail if deadline is None else (
+            lambda job_id: _stdout_tail(job_id, deadline=deadline, clock=clock))
     from sandbox.commands.host_stack import StackCommandError, SUBMISSION_UNKNOWN
     args._here_submitted = True
     try:
-        job_id = submit(argv)
+        job_id = submit(argv, **submit_options)
     except StackCommandError as exc:
         raise HereRefusal("server_cli_acceptance_unknown" if exc.code == SUBMISSION_UNKNOWN
                           else "server_cli_execution_unavailable", exc.args[-1] if exc.args else str(exc),
@@ -551,8 +575,8 @@ def _submit_and_wait(args, argv, request_id, *, submit, view, output, sleep, clo
     args._here_job_id = job_id
     print(f"host --here: job {job_id} (request {request_id})", file=sys.stderr)
     timeout = int(argv[argv.index("--timeout") + 1])
-    limit = getattr(args, "_here_wait_seconds", None)  # The caller's own limit (`host follow kick`).
-    state = _wait(job_id, clock() + (timeout + WAIT_GRACE_SECONDS if limit is None else limit),
+    until = clock() + timeout + WAIT_GRACE_SECONDS if deadline is None else deadline
+    state = _wait(job_id, until,
                   view=view, sleep=sleep, clock=clock)
     text = output(job_id)
     result = _last_json(text)
@@ -582,6 +606,10 @@ def outcome(args) -> dict:
     except HereRefusal as exc:
         payload = {"ok": False, "code": exc.code, "error": exc.message,
                    "acceptance": "unknown" if exc.unknown else ("accepted" if exc.job_id else "not_accepted")}
+        if getattr(args, "_here_wait_seconds", None) is not None:
+            payload["request_id"] = getattr(args, "_here_request_id", None)
+            if exc.job_id and exc.job_id == getattr(args, "_here_job_id", None):
+                payload["acceptance"] = "accepted"
         if exc.job_id:
             payload["job_id"] = exc.job_id
         payload.update({key: value for key, value in exc.extra.items() if key not in payload})
@@ -594,6 +622,8 @@ def outcome(args) -> dict:
                    "acceptance": ("accepted" if job_id else "unknown") if submitted else "not_accepted"}
         if job_id:
             payload["job_id"] = job_id
+        if getattr(args, "_here_wait_seconds", None) is not None:
+            payload["request_id"] = getattr(args, "_here_request_id", None)
         return payload
 
 

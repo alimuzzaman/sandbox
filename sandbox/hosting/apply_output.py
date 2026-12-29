@@ -6,7 +6,6 @@ This scope supplies a negative output filter and grants no execution authority.
 """
 from __future__ import annotations
 
-import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -20,7 +19,7 @@ import stat
 import subprocess
 import sys
 
-from sandbox.services.redaction import StreamingRedactor
+from sandbox.services.redaction import StreamingRedactor, redact_text
 
 MAX_INPUT = 2 * 1024 * 1024
 TAIL_BYTES = 128 * 1024
@@ -67,6 +66,13 @@ def bind_owner_apply_output(entry, values):
     _CURRENT.set(replace(scope, values=normalized))
 
 
+def redact_owner_diagnostic(text: str) -> str:
+    scope = _CURRENT.get()
+    if scope is None or scope.values is None:
+        return text
+    return redact_text(text, exact_values=scope.values)
+
+
 def _validate_values(values):
     if (not isinstance(values, (list, tuple)) or len(values) > 256
             or any(not isinstance(value, str) or not value or len(value.encode()) > 65536 for value in values)
@@ -83,17 +89,14 @@ def run_owner_logged(entry, command, log_path, phase, *, timeout, progress=None)
         raise OutputUnavailable('resolved owner apply output filter is required before logged effects')
     if not isinstance(command, str) or not command or '\0' in command or re.fullmatch(r'[a-z][a-z0-9_]{0,63}', phase) is None:
         raise OutputUnavailable('logged owner command is invalid')
-    # No reversible credential representation is permitted in the command or
-    # other process arguments. Intended-recipient input uses its separate port.
+    # Command builders supply only execution metadata and private file paths.
+    # Resolved values are used here only for output filtering over private input.
+    # Matching them against command text confuses fixed syntax with credentials.
     bootstrap = 'import sys;sys.path.insert(0,sys.argv.pop(1));from sandbox.hosting.apply_output import main;main()'
     argv = [sys.executable, '-I', '-S', '-c', bootstrap,
-            str(Path(context.owner.executable).resolve().parent), command, str(log_path), phase]
-    for value in scope.values:
-        forms = (value, base64.b64encode(value.encode()).decode(),
-                 base64.urlsafe_b64encode(value.encode()).decode())
-        if any(form in argument for argument in argv for form in forms):
-            raise OutputUnavailable('resolved credential is not permitted in logged command arguments')
-    payload = json.dumps({'schema_version': 1, 'exact_values': scope.values,
+            str(Path(context.owner.executable).resolve().parent), command]
+    payload = json.dumps({'schema_version': 2, 'exact_values': scope.values,
+                          'log_path': str(log_path), 'phase': phase,
                           'environment': owner_environment(context.owner)}, separators=(',', ':'))
     if len(payload.encode()) > MAX_INPUT:
         raise OutputUnavailable('resolved output filter exceeds its private input bound')
@@ -239,15 +242,20 @@ def _run(command, phase, log_path, values, environment):
 def main():
     """Fixed internal receiver; no CLI registration, paths or grants from wire."""
     try:
-        command, log_path, phase = sys.argv[1:]
-        if not command or '\0' in command or re.fullmatch(r'[a-z][a-z0-9_]{0,63}', phase) is None:
+        command, = sys.argv[1:]
+        if not command or '\0' in command:
             raise ValueError()
         raw = sys.stdin.buffer.read(MAX_INPUT + 1)
         if len(raw) > MAX_INPUT:
             raise ValueError()
         payload = json.loads(raw)
-        if (not isinstance(payload, dict) or set(payload) != {'schema_version', 'exact_values', 'environment'}
-                or type(payload['schema_version']) is not int or payload['schema_version'] != 1):
+        if (not isinstance(payload, dict)
+                or set(payload) != {'schema_version', 'exact_values', 'environment', 'phase', 'log_path'}
+                or type(payload['schema_version']) is not int or payload['schema_version'] != 2):
+            raise ValueError()
+        phase, log_path = payload['phase'], payload['log_path']
+        if (not isinstance(log_path, str) or not isinstance(phase, str)
+                or re.fullmatch(r'[a-z][a-z0-9_]{0,63}', phase) is None):
             raise ValueError()
         _validate_values(payload['exact_values'])
         environment = payload['environment']

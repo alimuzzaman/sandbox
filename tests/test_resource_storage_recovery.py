@@ -48,9 +48,14 @@ class StorageRecoveryTests(unittest.TestCase):
         ns['directory_cache_read'] = lambda: {'mounts': {'/': {
             'rows': [[1, '/var']], 'complete': False, 'created_at': ns['time'].time()}}}
         ns['directory_cache_write'] = lambda payload: True
-        ns['walk_rows'] = lambda *a: ([(2, '/')], True)
+        def walk_rows(argv, timeout, multiplier, keep_prefixes, *, keep_paths):
+            self.assertEqual(keep_paths, {'/'})
+            return [(2, '/')], 'complete'
+
+        ns['walk_rows'] = walk_rows
         result = ns['directory_index']('/', ['du'], 1024, 5, ())
         self.assertTrue(result['complete'])
+        self.assertEqual(result['rows'], [(2, '/')])
         self.assertEqual(result['source'], 'scan')
 
     def test_timeout_guidance_includes_required_request_identity(self):

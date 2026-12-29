@@ -81,11 +81,17 @@ DIRECTORY_DEPTH = min(max(int(REQUEST.get("directory_depth") or 6), 1), 12)
 
 
 INDEX_ROWS = {}
+INDEX_MANAGED_ROWS = {}
+ROOT_INDEX = None
 
 
 def indexed_size(path):
     # Reuse one host walk instead of paying for a du per managed path.
     return INDEX_ROWS.get(str(path))
+
+
+def indexed_resource_size(path):
+    return INDEX_MANAGED_ROWS.get(str(path), indexed_size(path))
 
 
 def emit(payload):
@@ -155,7 +161,7 @@ def bounded(argv, seconds):
     # signal it; only a bound that runs *inside* sudo can stop it on time.
     if TIMEOUT_TOOL and list(argv[:2]) == ["sudo", "-n"]:
         return list(argv[:2]) + [
-            TIMEOUT_TOOL, "-k", "1", str(max(int(seconds), 1)),
+            TIMEOUT_TOOL, "-k", "1", f"{max(seconds, 0.01):.3f}",
         ] + list(argv[2:])
     return list(argv)
 
@@ -168,13 +174,13 @@ def spawn(argv, stderr=subprocess.PIPE, env=None):
     # own budget.  A dedicated session lets one killpg end the whole tree.
     return subprocess.Popen(
         argv, text=True, stdout=subprocess.PIPE, stderr=stderr,
-        start_new_session=True, env=env,
+        start_new_session=True, env=env, errors="replace",
     )
 
 
 def terminate(process):
     try:
-        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        os.killpg(process.pid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
         try:
             process.kill()
@@ -183,7 +189,9 @@ def terminate(process):
 
 
 def run(argv, timeout):
-    remaining = max(min(float(timeout), DEADLINE - time.monotonic()), 0.01)
+    remaining = min(float(timeout), DEADLINE - time.monotonic())
+    if remaining <= 0:
+        return 124, "", "overall budget exhausted"
     try:
         process = spawn(bounded(argv, remaining))
     except OSError:
@@ -194,9 +202,10 @@ def run(argv, timeout):
     except subprocess.TimeoutExpired:
         terminate(process)
         try:
-            stdout, stderr = process.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            stdout, stderr = "", ""
+            stdout, stderr = process.communicate(timeout=0.25)
+        except subprocess.TimeoutExpired as exc:
+            stdout = (exc.stdout or b"").decode(errors="replace")
+            stderr = (exc.stderr or b"").decode(errors="replace")
         return 124, (stdout or "")[:4000000], ((stderr or "") + "\ntimed out")[:4096]
 
 
@@ -212,15 +221,16 @@ def only_vanished(errors):
     )
 
 
-def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
+def walk_rows(argv, timeout, multiplier, keep_prefixes=(), *, keep_paths=()):
     # Stream a directory walk, keeping material and managed rows only.
     #
-    # Returns ``(rows, complete)``.  A walk that runs out of time keeps every
+    # Returns ``(rows, status)``. A walk that runs out of time keeps every
     # row it already produced instead of discarding the whole measurement.
-    deadline = time.monotonic() + max(
-        min(float(timeout), DEADLINE - time.monotonic()), 0.01,
-    )
+    deadline = min(time.monotonic() + float(timeout), DEADLINE)
     rows = []
+    if deadline <= time.monotonic():
+        return rows, "timed_out"
+    prefixes = tuple(prefix.rstrip("/") for prefix in keep_prefixes)
     # A file, not a pipe: nobody reads the messages during the walk, and a full
     # pipe would stop it.
     try:
@@ -229,58 +239,60 @@ def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
         errors = open(os.devnull, "w+b")
     try:
         # The C locale, because only_vanished() reads the messages.
-        process = spawn(bounded(argv, deadline - time.monotonic()), errors,
-                        dict(os.environ, LC_ALL="C"))
+        command = bounded(argv, deadline - time.monotonic())
+        process = spawn(["env", "LC_ALL=C", *command], errors)
     except OSError:
         errors.close()
-        return rows, False
-    complete = False
+        return rows, "unavailable"
+    state = "timed_out"
+    pending = b""
     try:
-        while True:
+        while len(rows) < DIRECTORY_MAX_ROWS:
             waiting = deadline - time.monotonic()
             if waiting <= 0:
                 break
-            # readline() alone can block past the budget on a slow subtree.
+            # Read the ready descriptor directly so a buffered readline never
+            # waits for a newline or leaves buffered rows behind select().
             if not select.select([process.stdout], (), (), waiting)[0]:
                 break
-            line = process.stdout.readline()
-            if not line:
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
                 try:
-                    code = process.wait(timeout=2)
-                    complete = code == 0 or (code == 1 and only_vanished(errors))
+                    code = process.wait(timeout=max(deadline - time.monotonic(), 0))
                 except subprocess.TimeoutExpired:
-                    complete = False
-                break
-            parts = line.strip().split(None, 1)
-            if len(parts) != 2:
-                continue
-            try:
-                measured = int(parts[0]) * multiplier
-            except ValueError:
-                continue
-            path = parts[1].strip()
-            normalized_path = path.rstrip("/") or "/"
-            keep_managed = False
-            for prefix in keep_prefixes:
-                p = prefix.rstrip("/")
-                if normalized_path == p:
-                    keep_managed = True
                     break
-                # Not one row per job: a host keeps tens of thousands of them,
-                # and no measurement reads a job directory's own size.
-                if (normalized_path.startswith(p + "/")
-                        and not normalized_path.startswith(JOB_ROWS)):
-                    rel = normalized_path[len(p) + 1:]
-                    if rel.count("/") <= 1:
-                        keep_managed = True
-                        break
-            if measured < DIRECTORY_MIN_BYTES and not keep_managed:
-                continue
-            rows.append((measured, path))
-            # Two levels of every checkout are kept at any size, about 25 rows
-            # each, so this leaves room for a few thousand checkouts.
-            if len(rows) >= DIRECTORY_MAX_ROWS:
+                if code == 0 or (code == 1 and only_vanished(errors)):
+                    state = "complete"
+                elif code not in {124, 137}:
+                    state = "unavailable"
                 break
+            *lines, pending = (pending + chunk).split(b"\n")
+            if len(pending) > 65536:
+                state = "unavailable"
+                break
+            for raw in lines:
+                line = raw.decode(errors="replace")
+                parts = line.split("\t", 1) if "\t" in line else line.split(None, 1)
+                if len(parts) != 2 or not parts[1]:
+                    continue
+                try:
+                    measured = int(parts[0]) * multiplier
+                except ValueError:
+                    continue
+                path = parts[1].rstrip("/") or "/"
+                # Skip small job directories, which can outnumber the row cap.
+                keep_managed = path in keep_paths or any(
+                    path == prefix or (path.startswith(prefix + "/")
+                        and not path.startswith(JOB_ROWS)
+                        and path.count("/", len(prefix) + 1) <= 1)
+                    for prefix in prefixes
+                )
+                if measured < 0 or (measured < DIRECTORY_MIN_BYTES and not keep_managed):
+                    continue
+                rows.append((measured, path))
+                if len(rows) >= DIRECTORY_MAX_ROWS:
+                    state = "truncated"
+                    break
     finally:
         if process.poll() is None:
             terminate(process)
@@ -290,10 +302,10 @@ def walk_rows(argv, timeout, multiplier, keep_prefixes=()):
         except OSError:
             pass
         try:
-            process.wait(timeout=5)
+            process.wait(timeout=0.25)
         except subprocess.TimeoutExpired:
             pass
-    return rows, complete
+    return rows, state
 
 
 def walk_budget():
@@ -301,7 +313,7 @@ def walk_budget():
     # an ordinary deep pass leaves room for the other categories.
     remaining = DEADLINE - time.monotonic()
     share = 0.9 if DIRECTORY_CACHE_MODE == "refresh" else 0.7
-    return max(min(remaining * share, remaining - 15), 1.0)
+    return max(min(remaining * share, remaining - 5), 0.0)
 
 
 def directory_cache_read():
@@ -329,6 +341,16 @@ def directory_cache_write(payload):
     return True
 
 
+def directory_rows(value):
+    if not isinstance(value, list):
+        return {}
+    return {os.path.normpath(path): measured for row in value
+            if isinstance(row, (list, tuple)) and len(row) == 2
+            for measured, path in (row,)
+            if type(measured) is int and measured >= 0
+            and isinstance(path, str) and path.startswith("/")}
+
+
 def directory_index(mount, argv, multiplier, timeout, keep_prefixes):
     # Return a ranked directory index for one mount, cache-first.
     #
@@ -343,19 +365,19 @@ def directory_index(mount, argv, multiplier, timeout, keep_prefixes):
     )
     now = time.time()
     if isinstance(entry, dict) and isinstance(entry.get("rows"), list):
-        age = max(now - float(entry.get("created_at") or 0), 0)
+        created = entry.get("created_at")
+        created = created if type(created) in {int, float} and 0 < created <= now else 0
+        age = now - created
         fresh = age <= DIRECTORY_CACHE_TTL
         if (fresh and entry.get("complete")) or SAVED_INDEX_ONLY:
-            cached_rows = [
-                (int(item[0]), str(item[1]))
-                for item in entry["rows"]
-                if isinstance(item, (list, tuple)) and len(item) == 2
-            ]
-            INDEX_ROWS.update({path: measured for measured, path in cached_rows})
+            paths = directory_rows(entry["rows"])
+            cached_rows = [(measured, path) for path, measured in paths.items()]
+            INDEX_ROWS.update(paths)
+            INDEX_MANAGED_ROWS.update(directory_rows(entry.get("managed_rows")))
             return {
                 "rows": cached_rows,
-                "complete": bool(entry.get("complete")),
-                "created_at": float(entry.get("created_at") or 0),
+                "complete": bool(entry.get("complete")) and mount in paths,
+                "created_at": created or None,
                 "age_seconds": int(age),
                 "stale": not fresh,
                 "source": "cache",
@@ -365,11 +387,14 @@ def directory_index(mount, argv, multiplier, timeout, keep_prefixes):
             "rows": [], "complete": False, "created_at": None,
             "age_seconds": None, "stale": True, "source": "cache_missing",
         }
-    rows, complete = walk_rows(argv, timeout, multiplier, keep_prefixes)
+    rows, state = walk_rows(argv, timeout, multiplier, keep_prefixes, keep_paths={mount})
+    complete = state == "complete" and any(path == mount for _, path in rows)
+    if state == "complete" and not complete:
+        state = "unavailable"
     INDEX_ROWS.update({path: measured for measured, path in rows})
     index = {
         "rows": rows, "complete": complete, "created_at": now,
-        "age_seconds": 0, "stale": False, "source": "scan",
+        "age_seconds": 0, "stale": False, "source": "scan", "scan_state": state,
     }
     if rows:
         # Read again: another walk may have finished while this one ran.
@@ -387,6 +412,8 @@ def directory_index(mount, argv, multiplier, timeout, keep_prefixes):
                 "created_at": now, "complete": complete,
                 "rows": [[measured, path] for measured, path in rows],
             }
+            if DOCKER_DATA_ROOT is not None:
+                payload["docker_root"] = str(DOCKER_DATA_ROOT)
             payload["schema_version"] = 1
             index["cached"] = directory_cache_write(payload)
     return index
@@ -415,11 +442,11 @@ def index_paths(paths, seconds, elevated=False, count_links=False):
         # separate per-path du would.
         argv.append("-l")
     argv.extend(paths)
-    rows, _complete = walk_rows(argv, seconds, 1024, keep_prefixes=tuple(paths))
     wanted = set(paths)
+    rows, state = walk_rows(argv, seconds, 1024, keep_paths=wanted)
     INDEX_ROWS.update({path: measured for measured, path in rows if path in wanted})
     missing = [path for path in paths if path not in INDEX_ROWS]
-    deadline_hit = time.monotonic() - started >= seconds - 0.25
+    deadline_hit = state == "timed_out"
     if deadline_hit:
         UNREACHED_PATHS.update(missing)
     return missing, deadline_hit
@@ -502,7 +529,7 @@ def budget_outcome(category, status):
 
 
 def size(path, thorough):
-    indexed = indexed_size(path)
+    indexed = indexed_resource_size(path)
     if indexed is not None:
         return "measured", indexed, None
     if not thorough:
@@ -695,12 +722,19 @@ def _json_rows(text):
         return None
     return value
 
-def docker_inventory():
+def docker_inventory(*, budget=None):
     outcomes = []
     inventory = {
         "containers": [], "volumes": [], "networks": [], "images": [],
         "build_cache": [],
     }
+    deadline = DEADLINE if budget is None else min(DEADLINE, time.monotonic() + budget)
+
+    def inventory_run(argv, timeout):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 124, "", "inventory budget exhausted"
+        return run(argv, min(timeout, remaining))
     # Container metadata (state, labels, mounts) decides what is safe to clean,
     # so it is read in full first.  ``--size`` makes the engine walk every
     # writable layer; container_sizes() pays for that last, inside its own
@@ -714,7 +748,7 @@ def docker_inventory():
     )
     for key, list_argv, inspect_argv in commands:
         category = "docker_" + key
-        code, out, _err = run(list_argv, 10)
+        code, out, _err = inventory_run(list_argv, 10)
         identifiers = list(dict.fromkeys(out.split()))
         list_failed = code != 0
         if not identifiers:
@@ -735,13 +769,15 @@ def docker_inventory():
             batch = identifiers[
                 offset:offset + DOCKER_INSPECT_BATCH_SIZE
             ]
-            code, inspected, _err = run(inspect_argv + batch, 20)
+            code, inspected, _err = inventory_run(inspect_argv + batch, 20)
             parsed = _json_rows(inspected)
             if parsed is not None:
                 rows.extend(parsed)
             if code == 124:
                 inspect_timed_out = True
                 inspect_failed = True
+                if time.monotonic() >= deadline:
+                    break
             elif code != 0 or parsed is None or len(parsed) < len(batch):
                 # Usually an object removed between the listing and this
                 # inspect (CI jobs create and remove containers all the time).
@@ -757,7 +793,7 @@ def docker_inventory():
                 for identifier in batch:
                     if any(value == identifier or value.startswith(identifier) for value in found):
                         continue
-                    one_code, one_out, one_err = run(inspect_argv + [identifier], 10)
+                    one_code, one_out, one_err = inventory_run(inspect_argv + [identifier], 10)
                     one = _json_rows(one_out)
                     if one_code == 0 and one:
                         rows.extend(one)
@@ -778,7 +814,7 @@ def docker_inventory():
                 else "unavailable"
             )
         outcomes.append({"category": category, "status": status})
-    code, out, _err = run(
+    code, out, _err = inventory_run(
         ["docker", "buildx", "du", "--format=json"], 20,
     )
     build_rows = []
@@ -812,7 +848,7 @@ def docker_inventory():
             if REQUEST.get("target_kind") == "container"
             and str(row.get("Id") or row.get("Name") or "") == target
         ]
-    container_sizes(sized)
+    container_sizes(sized, deadline=deadline)
     inventory["containers_complete"] = any(
         row.get("category") == "docker_containers" and row.get("status") == "complete"
         for row in outcomes)
@@ -824,7 +860,7 @@ def docker_inventory():
 CONTAINER_SIZE_STATE = "not_measured"
 
 
-def container_sizes(rows, share=0.35):
+def container_sizes(rows, share=0.35, *, deadline=None):
     # Add SizeRw to inspected container rows, bounded to a share of what is
     # left so the deployment and artifact categories still get measured.
     global CONTAINER_SIZE_STATE
@@ -834,7 +870,7 @@ def container_sizes(rows, share=0.35):
         if identifier:
             by_id[identifier] = row
     identifiers = list(by_id)
-    stop = min(time.monotonic() + budget_share(share), DEADLINE)
+    stop = min(time.monotonic() + budget_share(share), deadline or DEADLINE)
     state = "complete"
     for offset in range(0, len(identifiers), DOCKER_INSPECT_BATCH_SIZE):
         left = stop - time.monotonic()
@@ -1121,13 +1157,9 @@ def rank_directory_rows(
         "/var/lib/containerd": "containerd content store",
     }
     safe_roots.update(safe_labels or {})
-    ranked = []
-    total = None
-    for measured, path in rows:
-        if path.rstrip("/") == str(root).rstrip("/"):
-            total = measured
-        else:
-            ranked.append((measured, path))
+    by_path = directory_rows(list(rows))
+    total = by_path.pop(root.rstrip("/") or "/", None)
+    ranked = [(measured, path) for path, measured in by_path.items()]
     ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
     findings = [
         deep_finding(
@@ -1160,11 +1192,9 @@ def rank_directory_rows(
                 return True
             current = parent
 
-    frontier_total = sum(
-        measured for measured, path in ranked
-        if not has_measured_ancestor(path)
-    )
-    return findings, total if total is not None else frontier_total
+    if total is None and ranked:
+        total = sum(measured for measured, path in ranked if not has_measured_ancestor(path))
+    return findings, total
 
 
 def parse_ranked_sizes(
@@ -1410,6 +1440,7 @@ def docker_deep_findings(output):
     )
 
 def deep_attribution(capacity, managed_roots=()):
+    global ROOT_INDEX
     deep_started = time.monotonic()
     rows, mount_status = df_rows()
     if not rows:
@@ -1477,14 +1508,14 @@ def deep_attribution(capacity, managed_roots=()):
     # runtime-level attribution survives the noise filter.
     keep_prefixes = tuple(str(path) for path in (
         HOME, DEPLOY, RUNTIME, Path("/var/lib/containerd"),
-    ))
+    )) + ((str(docker_root / "volumes"),) if docker_root else ())
     public_mount_ids = {
         row.get("mount_id"): rid(
             "mount", str(row.get("mount_id")) + "\0" + row["mount_point"],
         )
         for row in rows if row.get("mount_id")
     }
-    for index, row in enumerate(rows):
+    for ordinal, row in enumerate(rows, start=1):
         mount = row["mount_point"]
         selected_mount = mount in selected
         filesystem_id = rid(
@@ -1535,6 +1566,8 @@ def deep_attribution(capacity, managed_roots=()):
                     mount, argv, multiplier, walk_budget(), keep_prefixes,
                 )
             directory_indexes[mount] = index
+            if mount == "/":
+                ROOT_INDEX = index
             if index["rows"]:
                 try:
                     ranked, observed = rank_directory_rows(
@@ -1571,7 +1604,10 @@ def deep_attribution(capacity, managed_roots=()):
                     state = "complete" if index["complete"] else "partial"
                     hardlinks = "confirmed" if index["complete"] else "partial"
                     if state == "partial":
-                        reason = "directory_measurement_timed_out_with_partial"
+                        reason = {
+                            "timed_out": "directory_measurement_timed_out_with_partial",
+                            "truncated": "directory_measurement_row_limit",
+                        }.get(index.get("scan_state"), "directory_measurement_failed_with_partial")
                     if index["source"] == "cache":
                         state = "complete" if (
                             index["complete"] and not index["stale"]
@@ -1582,24 +1618,26 @@ def deep_attribution(capacity, managed_roots=()):
                             else "directory_index_cache_partial"
                         )
                     directory_allocated += observed
-                    if index["source"] == "scan" and index["complete"]:
+                    if (index["source"] == "scan" and index["complete"]
+                            and time.monotonic() - category_started <= 3):
                         attribution_rechecks.append((
                             mount, observed,
                             "gdu" if multiplier == 1 else "du",
                             tuple(nested_mounts),
                         ))
             else:
-                state = (
-                    "unavailable" if index["source"] == "cache_missing"
-                    else "timed_out"
-                )
+                state = "timed_out" if index.get("scan_state") == "timed_out" else "unavailable"
                 reason = (
-                    "directory_index_cache_missing"
-                    if index["source"] == "cache_missing"
-                    else "directory_measurement_timed_out"
+                    "directory_index_cache_missing" if index["source"] == "cache_missing"
+                    else "directory_measurement_timed_out" if state == "timed_out"
+                    else "directory_measurement_unavailable"
                 )
         elif selected_mount:
             state, reason = "timed_out", "overall_budget_exhausted"
+            directory_indexes[mount] = {
+                "rows": [], "source": "not_measured", "complete": False,
+                "stale": True, "age_seconds": None,
+            }
         else:
             state, reason = "not_selected", "unrelated_filesystem"
         if selected_mount:
@@ -1609,7 +1647,7 @@ def deep_attribution(capacity, managed_roots=()):
             "device": row.get("device"),
             "display_name": (
                 "root filesystem" if mount == host_mount
-                else "filesystem " + str(index + 1)
+                else "filesystem " + str(ordinal)
             ),
             "filesystem_type": row.get("filesystem_type") or "unknown",
             "total_bytes": row["total_bytes"],
@@ -1685,7 +1723,7 @@ def deep_attribution(capacity, managed_roots=()):
     if lsof and not FAST and time.monotonic() < DEADLINE:
         try:
             code, out, _err = run(
-                prefix + [lsof, "-nP", "-FpcfDitsn", "+L1"], 20,
+                prefix + [lsof, "-nP", "-FpcfDitsn", "+L1"], min(20, budget_share(0.25)),
             )
         except Exception:
             code, out = 127, ""
@@ -1751,7 +1789,7 @@ def deep_attribution(capacity, managed_roots=()):
     try:
         code, out, _err = (
             (127, "", "") if FAST else run(
-                ["docker", "system", "df", "-v", "--format", "json"], 30,
+                ["docker", "system", "df", "-v", "--format", "json"], min(30, budget_share(0.5)),
             )
         )
     except Exception:
@@ -1810,7 +1848,7 @@ def deep_attribution(capacity, managed_roots=()):
     ), reverse=True)
     attributed_before = 0
     attributed_after = 0
-    attributed_rechecks_complete = bool(attribution_rechecks)
+    attributed_rechecks_complete = bool(selected_rows) and len(attribution_rechecks) == len(selected_rows)
     for mount, previous, recheck_scanner, nested_mounts in attribution_rechecks:
         if time.monotonic() >= DEADLINE:
             attributed_rechecks_complete = False
@@ -1828,7 +1866,7 @@ def deep_attribution(capacity, managed_roots=()):
         argv.extend("--exclude=" + path for path in nested_mounts)
         argv.append(mount)
         try:
-            code, out, _err = run(argv, 30)
+            code, out, _err = run(argv, min(5, budget_share(0.5)))
         except Exception:
             attributed_rechecks_complete = False
             continue
@@ -1901,6 +1939,9 @@ def deep_attribution(capacity, managed_roots=()):
     # Do not expose them in the compact public payload.
     for item in filesystems:
         item.pop("device", None)
+    index_entries = tuple(directory_indexes.values())
+    index_sources = {item["source"] for item in index_entries}
+    index_ages = [item["age_seconds"] for item in index_entries if item["age_seconds"] is not None]
     return {
         "status": "partial" if incomplete else "complete",
         "capacity_scope_id": (
@@ -1909,11 +1950,11 @@ def deep_attribution(capacity, managed_roots=()):
         ),
         "filesystems": filesystems,
         "directory_index": ({
-            "mount": next(iter(directory_indexes)),
-            "source": next(iter(directory_indexes.values()))["source"],
-            "complete": next(iter(directory_indexes.values()))["complete"],
-            "stale": next(iter(directory_indexes.values()))["stale"],
-            "age_seconds": next(iter(directory_indexes.values()))["age_seconds"],
+            "mount": next(iter(directory_indexes)) if len(index_entries) == 1 else None,
+            "source": next(iter(index_sources)) if len(index_sources) == 1 else "mixed",
+            "complete": all(item["complete"] for item in index_entries),
+            "stale": any(item["stale"] for item in index_entries),
+            "age_seconds": max(index_ages, default=None),
             "depth": DIRECTORY_DEPTH,
             "minimum_row_bytes": DIRECTORY_MIN_BYTES,
             "ttl_seconds": int(DIRECTORY_CACHE_TTL),
@@ -2161,13 +2202,14 @@ def host_capacity_resources(thorough):
         (Path("/etc"), "host /etc"),
     )
     roots = tuple((path, display) for path, display in roots if path_present(path))
-    if not FAST:
+    index_only = FAST or REQUEST.get("deep")
+    if not index_only:
         pending = [path for path, _display in roots
                    if indexed_size(path) is None and cached_directory_size(path) is None]
         index_paths(pending, budget_share(0.9), elevated=True)
     for path, display in roots:
         indexed = indexed_size(path)
-        if indexed is None:
+        if indexed is None and not REQUEST.get("deep"):
             indexed = cached_directory_size(path)
         if indexed is not None:
             resources.append(observation(
@@ -2178,9 +2220,14 @@ def host_capacity_resources(thorough):
                 capacity_accounted=True,
             ))
             continue
-        if FAST:
-            # The fast path answers from the cached index or not at all.
+        if index_only:
             status = "partial"
+            resources.append(observation(
+                "host_root", str(path), display, "host", REQUEST.get("remote_name"),
+                "retained", "not_measured", None, 0, ("monitoring_only",),
+                ("filesystem_capacity_root",), ("missing directory index row",),
+                capacity_accounted=True,
+            ))
             continue
         if time.monotonic() >= DEADLINE or str(path) in UNREACHED_PATHS:
             status = "timed_out"
@@ -2222,6 +2269,11 @@ def docker_data_root():
     global DOCKER_DATA_ROOT, DOCKER_DATA_ROOT_PROBED
     if not DOCKER_DATA_ROOT_PROBED:
         DOCKER_DATA_ROOT_PROBED = True
+        if FAST:
+            value = (directory_cache_read() or {}).get("docker_root")
+            if isinstance(value, str) and Path(value).is_absolute() and value != "/":
+                DOCKER_DATA_ROOT = Path(value)
+            return DOCKER_DATA_ROOT
         code, output, _err = run(["docker", "info", "--format", "{{json .DockerRootDir}}"], 4)
         if code == 0:
             try:
@@ -2253,7 +2305,8 @@ def docker_storage_resources(thorough):
         # reports it, so a docker-only report silently loses that space.
         (Path("/var/lib/containerd"), "containerd content store"),
     )
-    if not FAST:
+    index_only = FAST or REQUEST.get("deep")
+    if not index_only:
         pending = [path for path, _display in roots
                    if indexed_size(path) is None and cached_directory_size(path) is None
                    and path_present(path)]
@@ -2261,7 +2314,7 @@ def docker_storage_resources(thorough):
         index_paths(pending, budget_share(0.5), elevated=True)
     for path, display in roots:
         indexed = indexed_size(path)
-        if indexed is None:
+        if indexed is None and not REQUEST.get("deep"):
             indexed = cached_directory_size(path)
         if indexed is not None:
             resources.append(observation(
@@ -2271,8 +2324,14 @@ def docker_storage_resources(thorough):
                 ("docker_storage_root", "directory_index"), (),
             ))
             continue
-        if FAST:
-            status = "partial"
+        if index_only:
+            if path_present(path):
+                status = "partial"
+                resources.append(observation(
+                    "engine_storage", str(path), display, "host", REQUEST.get("remote_name"),
+                    "retained", "not_measured", None, 0, ("monitoring_only",),
+                    ("docker_storage_root",), ("missing directory index row",),
+                ))
             continue
         if time.monotonic() >= DEADLINE or str(path) in UNREACHED_PATHS:
             status = "timed_out"
@@ -2327,67 +2386,108 @@ def build_cache_bytes():
     return BUILD_CACHE_BYTES
 
 
-def storage_groups(used_bytes):
-    # Say what fills the root filesystem, from the index the last full walk
-    # saved.  None is "not measured"; a complete index without a row means the
-    # folder is absent or below the index's row floor.
-    entry = ((directory_cache_read() or {}).get("mounts") or {}).get("/")
-    entry = entry if isinstance(entry, dict) and isinstance(entry.get("rows"), list) else {}
-    complete = entry.get("complete") is True
-    sizes = {str(row[1]): int(row[0]) for row in entry.get("rows") or ()
-             if isinstance(row, (list, tuple)) and len(row) == 2}
-
-    def total(*paths):
-        found = [sizes.get(str(path), 0 if complete else None) for path in paths]
-        return None if None in found else sum(found)
-
-    def less(whole, *parts):
-        return None if whole is None or None in parts else max(whole - sum(parts), 0)
-
-    docker = docker_data_root() or Path("/var/lib/docker")
-    volumes = total(docker / "volumes")
-    cache = build_cache_bytes() if entry else None
-    layers = less(total(docker, "/var/lib/containerd"), volumes or 0, cache or 0)
-    checkouts = [path for path in sizes if path.startswith(str(DEPLOY) + "/")
-                 and "/" not in path[len(str(DEPLOY)) + 1:]
-                 and any(marker in path for marker in WORKSPACE_MARKERS)]
-    workspaces = total(RUNTIME / "workspaces", *checkouts)
-    stacks = total(DEPLOY / "hosts", RUNTIME / "hosting", RUNTIME / "stacks")
-    sources = less(total(DEPLOY), total(DEPLOY / "hosts", *checkouts))
-    tool = less(total(HOME), workspaces, stacks, sources)
-
-    def miu_folder(path):
+def storage_groups(used_bytes, *, live_cache=True):
+    # The capacity summary is a partition of one root-filesystem observation.
+    # BuildKit's logical total has its own provenance and never enters it.
+    cached = directory_cache_read() or {}
+    entry = ROOT_INDEX if ROOT_INDEX and ROOT_INDEX["rows"] else cached.get("mounts", {}).get("/")
+    entry = entry if isinstance(entry, dict) else {}
+    source = entry.get("source", "cache") if entry else "cache_missing"
+    sizes = directory_rows(entry.get("rows"))
+    complete = entry.get("complete") is True and "/" in sizes
+    configured_docker = cached.get("docker_root")
+    docker = DOCKER_DATA_ROOT or Path(
+        configured_docker if isinstance(configured_docker, str)
+        and configured_docker.startswith("/") and configured_docker != "/"
+        else "/var/lib/docker"
+    )
+    roots = {
+        "/": "system",
+        "/home": "home_other",
+        str(HOME): "sandbox_other",
+        str(DEPLOY): "deploy_sources",
+        str(DEPLOY / "hosts"): "hosted_stacks",
+        str(RUNTIME / "hosting"): "hosted_stacks",
+        str(RUNTIME / "stacks"): "hosted_stacks",
+        str(RUNTIME / "workspaces"): "workspaces",
+        str(docker): "docker_images",
+        "/var/lib/containerd": "docker_images",
+        str(docker / "volumes"): "docker_volumes",
+    }
+    for path in sizes:
+        parent, name = os.path.split(path)
+        if parent == str(DEPLOY) and any(marker in name for marker in WORKSPACE_MARKERS):
+            roots[path] = "workspaces"
         parts = path.strip("/").split("/")
-        return len(parts) in (2, 3) and MIU_FOLDER.fullmatch(parts[-1]) \
-            and not any(MIU_FOLDER.fullmatch(part) for part in parts[:-1]) \
-            and not inside(Path(path), HOME)
+        if (path not in roots and len(parts) in (2, 3) and MIU_FOLDER.fullmatch(parts[-1])
+                and not any(MIU_FOLDER.fullmatch(part) for part in parts[:-1])
+                and not inside(Path(path), HOME)):
+            roots[path] = "miu"
 
-    miu = [path for path in sizes if miu_folder(path)]
-    homes = less(total("/home"), total(*[path for path in miu if path.startswith("/home/")]),
-                 total(HOME) if inside(HOME, Path("/home")) else 0)
-    known = (layers, cache or 0, volumes, workspaces, sources, stacks, tool, total(*miu), homes)
-    groups = [{"id": name, "label": label, "bytes": measured, "source": source}
-              for name, label, measured, source in (
-        ("docker_images", "Docker images and container layers"
-         + (" (build cache included)" if cache is None else ""), layers, "index"),
-        ("docker_build_cache", "Docker build cache", cache, "live"),
-        ("docker_volumes", "Docker volumes", volumes, "index"),
-        ("workspaces", "workspaces", workspaces, "index"),
-        ("deploy_sources", "deploy sources", sources, "index"),
-        ("hosted_stacks", "hosted stacks (files)", stacks, "index"),
-        ("sandbox_other", "Sandbox: jobs, releases, other", tool, "index"),
-        ("miu", "Miu folders (outside Sandbox)", total(*miu), "index"),
-        ("home_other", "other home folders (outside Sandbox)", homes, "index"),
-        ("system", "system and other (outside Sandbox)",
-         less(sizes.get("/"), *known), "index"),
-    )]
+    # Subtract only the immediately nested measured groups. Where the walk
+    # did not reach a parent, its children are independent observed roots.
+    # If cached children exceed their parent, keep the parent and mark the
+    # subdivisions incomplete rather than counting both observations.
+    children = {}
+    measured_roots = roots.keys() & sizes.keys()
+    for path in measured_roots:
+        if path == "/":
+            children.setdefault(None, []).append(path)
+            continue
+        parent = os.path.dirname(path)
+        while parent != "/" and parent not in measured_roots:
+            parent = os.path.dirname(parent)
+        children.setdefault(parent if parent in measured_roots else None, []).append(path)
+
+    totals = {}
+    consistent = True
+
+    def partition(path):
+        nonlocal consistent
+        nested = children.get(path, ())
+        nested_bytes = sum(sizes[child] for child in nested)
+        if nested_bytes > sizes[path]:
+            consistent = False
+            nested, nested_bytes = (), 0
+        name = roots[path]
+        totals[name] = totals.get(name, 0) + sizes[path] - nested_bytes
+        for child in nested:
+            partition(child)
+
+    for path in children.get(None, ()):
+        partition(path)
+
+    cache = build_cache_bytes() if entry and live_cache else None
+    groups = []
+    for name, label in (
+        ("docker_images", "Docker images and container layers (including build cache)"),
+        ("docker_build_cache", "Docker build cache (logical, overlaps allocated storage)"),
+        ("docker_volumes", "Docker volumes"),
+        ("workspaces", "workspaces"),
+        ("deploy_sources", "deploy sources"),
+        ("hosted_stacks", "hosted stacks (files)"),
+        ("sandbox_other", "Sandbox: jobs, releases, other"),
+        ("miu", "Miu folders (outside Sandbox)"),
+        ("home_other", "other home folders (outside Sandbox)"),
+        ("system", "system and other (outside Sandbox)"),
+    ):
+        logical = name == "docker_build_cache"
+        groups.append({
+            "id": name,
+            "label": label,
+            "bytes": cache if logical else totals.get(name, 0 if complete and consistent else None),
+            "source": "live" if logical else "index",
+            "capacity_accounted": not logical,
+        })
     created = entry.get("created_at")
-    grouped_bytes = sum(item["bytes"] or 0 for item in groups)
+    grouped_bytes = sum(totals.values())
     difference = used_bytes - grouped_bytes
     return {
         "index_age_seconds": max(int(time.time() - created), 0)
-        if isinstance(created, (int, float)) else None,
+        if type(created) in {int, float} and 0 < created <= time.time() else None,
         "index_complete": complete,
+        "index_consistent": consistent,
+        "index_source": source,
         "groups": groups,
         "grouped_bytes": grouped_bytes,
         "unexplained_bytes": max(difference, 0),
@@ -2635,8 +2735,8 @@ def entry_mtime(path):
     return newest
 
 
-def bounded_entry_size(path):
-    indexed = indexed_size(path)
+def bounded_entry_size(path, *, index_only=False):
+    indexed = indexed_resource_size(path)
     if indexed is not None:
         return "measured", indexed
     cached = cached_directory_size(path)
@@ -2646,7 +2746,7 @@ def bounded_entry_size(path):
         # The shared walk ran out of time inside this subtree; a second du
         # would spend the rest of the budget on it again.
         return "timed_out", None
-    if FAST or DEADLINE - time.monotonic() < 4:
+    if FAST or index_only or DEADLINE - time.monotonic() < 4:
         return "not_measured", None
     code, out, _err = run(["du", "-sx", "-sk", str(path)], 5)
     if code:
@@ -2658,7 +2758,7 @@ def bounded_entry_size(path):
 
 
 def reclaim_inventory(inventory, protected_paths, terminal_bindings, projection,
-                      engine_complete, lifecycle_complete):
+                      engine_complete, lifecycle_complete, *, index_only=False):
     hosted = hosted_site_names()
     index_names, index_ok = indexed_workspace_names(projection)
     binds = {}
@@ -2717,7 +2817,7 @@ def reclaim_inventory(inventory, protected_paths, terminal_bindings, projection,
         block["reason"] = "deployment_root_unreadable"
         block["deployment_inventory_complete"] = False
         return block
-    if not FAST:
+    if not FAST and not index_only:
         # One streamed du for every unindexed entry instead of one du per
         # entry with a 5 s cap: a ~1 GB workspace (node_modules) cannot finish
         # in 5 s on a busy host, so it stayed unmeasured, and so outside every
@@ -2726,7 +2826,7 @@ def reclaim_inventory(inventory, protected_paths, terminal_bindings, projection,
         for child in children:
             try:
                 if (child.is_dir() and not child.is_symlink()
-                        and indexed_size(child) is None
+                        and indexed_resource_size(child) is None
                         and cached_directory_size(child) is None):
                     pending.append(child)
             except OSError:
@@ -2772,7 +2872,7 @@ def reclaim_inventory(inventory, protected_paths, terminal_bindings, projection,
         except OSError:
             canonical = path
         references = protected_paths.get(canonical, ())
-        state, measured = bounded_entry_size(child)
+        state, measured = bounded_entry_size(child, index_only=index_only)
         if state not in {"measured", "cached"}:
             block["unmeasured_count"] += 1
             if block["status"] == "complete":
@@ -2837,7 +2937,7 @@ def reclaim_inventory(inventory, protected_paths, terminal_bindings, projection,
         block["volumes"].append({
             "name": name,
             "project": owner(volume.get("Labels")),
-            "size_bytes": indexed_size(Path(mountpoint)) if mountpoint else None,
+            "size_bytes": indexed_resource_size(Path(mountpoint)) if mountpoint else None,
             "mounted_running": name in running_volumes,
         })
     try:
@@ -3725,6 +3825,7 @@ def scan():
     target_kind = REQUEST.get("target_kind")
     target_locator = str(REQUEST.get("target_locator") or "")
     targeted = bool(target_kind and target_locator)
+    indexed_status = deep_requested and not targeted and focus is None
     usage = shutil.disk_usage("/")
     root_stat = os.stat("/")
     root_device = (
@@ -3761,7 +3862,7 @@ def scan():
     if show_groups:
         # Next, so a probe killed in a later step still says what fills the disk.
         try:
-            ENVELOPE["storage_groups"] = storage_groups(capacity["used_bytes"])
+            ENVELOPE["storage_groups"] = storage_groups(capacity["used_bytes"], live_cache=False)
         except Exception:
             ENVELOPE["storage_groups"] = None
     # Read before any evidence: a checkout that replaces this one later must
@@ -3807,6 +3908,10 @@ def scan():
                 "docker_images", "docker_build_cache",
             )
         ]
+    elif indexed_status:
+        # Leave the directory observation and final projection their own
+        # budget even when the engine is busy responding to metadata reads.
+        inventory, outcomes = docker_inventory(budget=budget_share(0.35, reserve=8))
     else:
         inventory, outcomes = docker_inventory()
     outcomes.extend(lifecycle_outcomes)
@@ -3814,7 +3919,7 @@ def scan():
     resources = []
     PROGRESS = (resources, outcomes)
     deep = None
-    if not targeted and focus is None and deep_requested:
+    if indexed_status:
         enter_phase("deep_attribution")
         try:
             deep = deep_attribution(
@@ -3823,14 +3928,16 @@ def scan():
             )
             # Later checkpoints and a failure record keep the finished result.
             ENVELOPE["deep_attribution"] = deep
-            if show_groups:
-                # This pass may have saved a newer index.
-                ENVELOPE["storage_groups"] = storage_groups(capacity["used_bytes"])
         except Exception:
             outcomes.append({
                 "category": "deep_attribution", "status": "unavailable",
                 "reason": "category_failure_isolated",
             })
+        if show_groups:
+            try:
+                ENVELOPE["storage_groups"] = storage_groups(capacity["used_bytes"], live_cache=False)
+            except Exception:
+                pass  # Keep the early cached summary if the fresh projection failed.
     def host_breakdown():
         global PHASE
         for category, measure in (
@@ -3860,6 +3967,8 @@ def scan():
     active_volumes = set()
     active_sources = set()
     active_projects = set()
+    volume_users = {}
+    image_users = {}
     enter_phase("docker_resource_classification")
     for container in inventory["containers"]:
         running = bool((container.get("State") or {}).get("Running"))
@@ -3867,9 +3976,13 @@ def scan():
         project = owner(labels)
         if running and project:
             active_projects.add(project)
+        if container.get("Image"):
+            image_users.setdefault(container["Image"], []).append(container)
         for mount in container.get("Mounts") or ():
-            if running and mount.get("Type") == "volume" and mount.get("Name"):
-                active_volumes.add(mount["Name"])
+            if mount.get("Type") == "volume" and mount.get("Name"):
+                volume_users.setdefault(mount["Name"], []).append(container)
+                if running:
+                    active_volumes.add(mount["Name"])
             if running and mount.get("Type") == "bind" and mount.get("Source"):
                 active_sources.add(str(mount["Source"]))
     for container in inventory["containers"]:
@@ -3956,7 +4069,13 @@ def scan():
             classification = "retained"
         else:
             classification = "unverified"
-        if thorough and focus != "cache" and project and not active \
+        size_evidence = ()
+        if indexed_status:
+            mountpoint = str(volume.get("Mountpoint") or "")
+            measured_size = indexed_resource_size(mountpoint) if mountpoint else None
+            if measured_size is not None:
+                state, size_evidence = "measured", ("directory_index",)
+        elif thorough and focus != "cache" and project and not active \
                 and "workspace_active_reference" not in owner_evidence:
             mountpoint = str(volume.get("Mountpoint") or "")
             code, out, _err = run([
@@ -3980,6 +4099,7 @@ def scan():
             and not owner_protected
             and project not in protected_projects
             and lifecycle_complete
+            and not indexed_status
             and state == "measured"
         ):
             classification = "stale_candidate"
@@ -4010,10 +4130,10 @@ def scan():
             classification, state, measured_size,
             measured_size if classification == "stale_candidate" else 0,
             references,
-            volume_evidence,
+            volume_evidence + size_evidence,
             (error,) if error else (),
             engine_identity=engine_identity,
-            engine=review_metadata("volume", volume, inventory["containers"], inventory.get("containers_complete", False)),
+            engine=review_metadata("volume", volume, volume_users.get(name, ()), inventory.get("containers_complete", False)),
         ))
     for network in inventory["networks"]:
         network_id = network.get("Id")
@@ -4144,7 +4264,7 @@ def scan():
                 if owner_protected or project in protected_projects else ()
             ),
             owner_evidence,
-            engine=review_metadata("image", image, inventory["containers"], inventory.get("containers_complete", False)),
+            engine=review_metadata("image", image, image_users.get(locator, ()), inventory.get("containers_complete", False)),
         ))
     for record in inventory["build_cache"]:
         locator = record.get("ID")
@@ -4326,7 +4446,7 @@ def scan():
                 ):
                     continue
                 state, measured_size, error = size(
-                    path, (thorough or is_cache) and not FAST,
+                    path, (thorough or is_cache) and not (FAST or indexed_status),
                 )
                 classification = "unverified" if is_cache else "retained"
                 if is_cache and state != "measured":
@@ -4442,6 +4562,7 @@ def scan():
             reclaim = reclaim_inventory(
                 inventory, protected_paths, terminal_bindings, workspace_projection,
                 engine_complete, lifecycle_complete,
+                index_only=indexed_status,
             )
         except Exception:
             reclaim = {
@@ -4456,6 +4577,12 @@ def scan():
             "status": reclaim.get("status", "unavailable"),
             "reason": reclaim.get("reason"),
         })
+    if show_groups and not FAST:
+        enter_phase("storage_groups")
+        try:
+            ENVELOPE["storage_groups"] = storage_groups(capacity["used_bytes"])
+        except Exception:
+            pass
     enter_phase("serialize")
     return {
         "identity": identity,

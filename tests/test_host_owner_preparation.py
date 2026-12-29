@@ -69,7 +69,8 @@ class FreshOwnerInvocationTests(unittest.TestCase):
         # existing explicitly synthetic port in the original-job fixture.
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.addCleanup(listener.close)
-        listener.bind(str(fixture.home / 'fixture-control.sock'))
+        # Stay below Darwin's AF_UNIX limit inside a nested worker directory.
+        listener.bind(str(fixture.home / 'peer.sock'))
         listener.listen(1)
         # SO_ACCEPTCONN is Linux-only on this platform. Its observation is a
         # fixture port; production verification remains strict and unchanged.

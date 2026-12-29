@@ -2,13 +2,15 @@
 id: 0014
 title: Remote jobs accept a runtime behind the global protocol when the job payloads are unchanged
 status: proposed
-updated: 2026-12-10
+updated: 2026-12-29
 paths:
   - sandbox/remote_runtime/verdict.py
   - sandbox/remote_runtime/shapes.py
   - sandbox/remote_runtime/control_shapes.json
   - sandbox/resources/detached.py
   - sandbox/readiness/rows.py
+  - sandbox/readiness/check.py
+  - sandbox/transports/remote_jobs.py
   - sandbox/application/workspace_service.py
   - sandbox/resources/cleanup_routine/host.py
   - sandbox/commands/resources.py
@@ -125,6 +127,13 @@ mode, no change to checks that bind a remote-written artifact to its writer
 - **Rejected: removing the `joined(record)` condition** (the audit's smaller
   option). `adopt_compatible_join_revision` requires the tailnet join pins and
   refuses every other record.
+- **Chosen: a live capability check for unjoined runtimes with no declaration.**
+  In non-strict mode, job readiness admits an undeclared runtime at a different
+  revision only when its installed CLI reports the required execution, retained
+  receipt and measured source contracts. The answer must match the registered
+  ownership marker, and its revision must match both the registration and the
+  service status observation. Joined runtimes use their normal compatibility
+  checks. Strict checks probe again instead of reusing a non-strict result.
 
 ## Invariants / Traps
 
@@ -143,3 +152,12 @@ mode, no change to checks that bind a remote-written artifact to its writer
 - 2026-12-10: proposed with the fixes for audit findings 5, 8 and 10.
 - 2026-12-10: review fixes: argv modules count for `job.exec`, a verb change
   under a recorded protocol is refused, behaviour tests use fixed numbers.
+- 2026-12-29: add live job capability evidence for older unjoined SSH runtimes.
+- 2026-12-29: record protocol 41 for the revised command shapes. Mailpit
+  inbox sharing requires its own advertised server capability.
+- Format 11 preserves the protocol 40 job execution minimum. Compare the
+  parent and current manifests with the same fingerprint algorithm. Exclude
+  local download bookkeeping, validation of the existing job and stream
+  labels on protocol 40 output pages, controller transport options, and the CLI
+  parser flags for managed desktop and negotiated inbox sharing. Retain
+  every field of the inline artifact response and all remote argv flags.

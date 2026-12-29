@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +44,39 @@ class ProcessIdentityTests(unittest.TestCase):
              mock.patch("sandbox.jobs.process.os.killpg") as killpg:
             self.assertTrue(signal_owned_process_group(expected, 15))
             killpg.assert_called_once_with(42, 15)
+
+    def test_a_refused_group_signal_is_an_exit_race_only_when_no_member_is_alive(self):
+        from sandbox.jobs import process
+
+        with mock.patch.object(process.platform, "system", return_value="Darwin") as system, \
+             mock.patch.object(process, "GROUP_END_PROOF_SECONDS", 0), \
+             mock.patch.object(process.os, "killpg", side_effect=PermissionError) as killpg, \
+             mock.patch.object(process, "group_members") as members:
+            for ended in ([(42, "Z+")], [(42, "Z"), (43, "Zs")], []):
+                members.return_value = ended
+                self.assertFalse(process.signal_process_group(42, 15))
+            members.return_value = [(42, "Z"), (43, "S")]
+            with self.assertRaises(PermissionError):
+                process.signal_process_group(42, 15)
+            members.side_effect = subprocess.TimeoutExpired(["ps"], 2)
+            with self.assertRaises(PermissionError):
+                process.signal_process_group(42, 15)
+            self.assertEqual(killpg.call_count, 5)
+            members.side_effect, members.return_value = None, []
+            system.return_value = "Linux"
+            with self.assertRaises(PermissionError):
+                process.signal_process_group(42, 15)
+
+    def test_signalling_a_group_whose_unreaped_leader_exited_is_not_an_error(self):
+        from sandbox.jobs import process
+
+        child = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
+        try:
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            process.signal_process_group(child.pid, 15)
+        finally:
+            child.wait()
+        self.assertFalse(process.signal_process_group(child.pid, 15))
 
     def test_recorded_work_is_gone_only_with_complete_evidence(self):
         from sandbox.jobs.process import recorded_work_ceased

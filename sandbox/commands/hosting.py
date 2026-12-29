@@ -437,15 +437,17 @@ def _cloudflare_drift(plan: dict) -> dict:
     return result
 
 
-def _secret_status(validated: dict) -> tuple[dict[str, str], list[str]]:
-    values: dict[str, str] = {}
+def _secret_status(validated: dict, *, provider_values=None) -> tuple[dict[str, str], list[str]]:
+    from sandbox.hosting.secret_resolution import resolve_provider_values
+
+    values = dict(resolve_provider_values(validated) if provider_values is None else provider_values)
     missing: list[str] = []
-    mappings = {**validated["secrets"]["required"], **validated["secrets"]["generated"]}
-    source_keys = set(mappings.values())
-    basic_auth = validated.get("basic_auth") or {}
-    if basic_auth:
-        source_keys.add(basic_auth["password_secret"])
-    for source_key in sorted(source_keys):
+    provider_keys = validated["secrets"].get("provider_profiles", {})
+    for source_key in sorted(_declared_secret_sources(validated)):
+        if source_key in provider_keys:
+            if not values.get(source_key):
+                missing.append(source_key)
+            continue
         value = personal_secrets.resolve_secret(source_key)
         if value:
             values[source_key] = value
@@ -493,6 +495,10 @@ def _cmd_host_image_build_local(args) -> None:
             source_revision, _source_checkout = remote._source_tree_commit(
                 source_dir, source_dir, commit)
             source_root_relative = source_dir.relative_to(materialized.resolve()).as_posix()
+            if validated["secrets"].get("provider_profiles"):
+                raise local_images.LocalImageError(
+                    "hosting_secret_profile_denied",
+                    "hosting use profiles require the ordinary Compose apply path")
             source_values, missing = _secret_status(validated)
             if missing:
                 raise local_images.LocalImageError(
@@ -722,12 +728,19 @@ def _generate_missing_secrets(validated: dict, missing) -> list[str]:
 
 
 def _cmd_host_secrets(validated: dict, args) -> None:
-    values, missing = _secret_status(validated)
+    from sandbox.hosting.secret_resolution import HostingSecretRefusal, resolve_provider_values
+
     set_key = getattr(args, "set_secret", None)
     if set_key:
+        if set_key in validated["secrets"].get("provider_profiles", {}):
+            raise HostingSecretRefusal(
+                "hosting_secret_profile_denied", "provider-backed items cannot be set through host secrets")
         declared = _declared_secret_sources(validated)
         if set_key not in declared:
             die(f"'{set_key}' is not declared by this hosting environment")
+    provider_values = resolve_provider_values(validated)
+    values, missing = _secret_status(validated, provider_values=provider_values)
+    if set_key:
         value = getpass(f"Value for {set_key}: ")
         if not value:
             die("secret value cannot be empty")
@@ -736,7 +749,7 @@ def _cmd_host_secrets(validated: dict, args) -> None:
         missing = [key for key in missing if key != set_key]
     if getattr(args, "generate_secrets", False):
         _generate_missing_secrets(validated, missing)
-        values, missing = _secret_status(validated)
+        values, missing = _secret_status(validated, provider_values=provider_values)
     result = {
         "ok": not missing,
         "project": validated["project"],
@@ -777,7 +790,8 @@ _COMPOSE_PUBLISH_LOCK_PATH = "/run/lock/sandbox-hosting-compose-publish.lock"
 
 def _remote_failure_message(text: str, limit: int = 2000) -> str:
     """Report the decisive failure line rather than the head of the stream."""
-    text = remote.redact_text(text or "")
+    from sandbox.hosting.apply_output import redact_owner_diagnostic
+    text = remote.redact_text(redact_owner_diagnostic(text or ""))
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     if not lines:
         return "remote command failed"
@@ -812,10 +826,15 @@ class HostComposePublishBusy(HostRemoteCommandFailed):
 def _run_locked_compose_up(entry, command, **kwargs):
     """_remote_checked for a _locked_host_compose_up command, naming a busy lock."""
     from sandbox.hosting import ports
+    from sandbox.remote_network.override import classify_create_failure
     try:
         return _remote_checked(entry, command, **kwargs)
     except HostRemoteCommandFailed as exc:
         if exc.exit_code != ports.LOCK_BUSY_EXIT:
+            if classify_create_failure(str(exc)):
+                raise hosting.HostingRefusal(
+                    "range_network_collision", "Docker refused the network subnet; "
+                    "inspect the host's network-range list before retrying") from None
             raise
         raise HostComposePublishBusy(
             "hosting_compose_publish_busy: another target's compose up held the server's "
@@ -2369,7 +2388,8 @@ def _compose_publish_lock_wait(validated) -> int:
     return min(_COMPOSE_PUBLISH_MAX_WAIT_SECONDS, max(30, budget - 120))
 
 
-def _locked_host_compose_up(validated, runtime, command):
+def _locked_host_compose_up(command, *, compose, compose_project, loopback_port,
+                           port_identity, port_engine_id, wait, login_gate=False):
     """Same admitted pair, same up, under the server's compose-publish lock.
 
     The lock serialises port recheck + Compose up between targets, so no other
@@ -2381,30 +2401,36 @@ def _locked_host_compose_up(validated, runtime, command):
     Privilege is only for the root-owned lock. Run probe and Compose back as
     the observed account, never as root merely because flock requires sudo.
     Route transactions must remain outside this command to avoid nesting.
+
+    The command references the private Compose environment file by path.
+    Only Compose configuration and port metadata enter the lock arguments.
     """
     from sandbox.hosting import ports, login_service
-    identity = runtime.get("port_identity")
-    if not identity:
+    if not port_identity:
         raise hosting.HostingError("hosting_port_observation_required")
-    owner = {"project": runtime["compose_project"],
-             "service": validated["compose"]["service"],
-             "container_port": validated["compose"]["container_port"]}
+    owner = {"project": compose_project, "service": compose["service"],
+             "container_port": compose["container_port"]}
     gate = ({"project": owner["project"], "service": login_service.SERVICE_NAME,
              "container_port": login_service.INTERNAL_PORT}
-            if validated.get("login_service") else None)
-    check = ports.recheck_command(identity=identity,
-        runtime_dir=f"{identity['home']}/runtime", port=runtime["loopback_port"],
+            if login_gate else None)
+    check = ports.recheck_command(identity=port_identity,
+        runtime_dir=f"{port_identity['home']}/runtime", port=loopback_port,
         owner=owner, gate_owner=gate, gate_offset=login_service.GATE_PORT_OFFSET,
-        engine_id=runtime["port_engine_id"])
+        engine_id=port_engine_id)
     joined = check + " && " + command
-    return ports.lock_context_command(joined, uid=identity["uid"],
+    return ports.lock_context_command(joined, uid=port_identity["uid"],
                                       locks=(_COMPOSE_PUBLISH_LOCK_PATH,),
-                                      wait=_compose_publish_lock_wait(validated))
+                                      wait=wait)
+
+
+class HostSideComposePublicationUnknown(hosting.HostingError):
+    """The side file may have been replaced without a trustworthy receipt."""
 
 
 class _SideLoad:
     """Blue-green apply by side-loading (docs/research/blue-green-stack-apply.md).
 
+    prepare() admits the side network against the candidate Compose inputs.
     start() runs the new revision's colored services as the side project on
     P + 1000, health-checks them and moves the route there, so the base can be
     recreated while the side serves. A failure before the route moves leaves
@@ -2413,7 +2439,8 @@ class _SideLoad:
     """
 
     def __init__(self, entry: dict, validated: dict, runtime: dict, *, edge, caddy_name: str,
-                 previous_route: str | None, previous_entry: dict, runtime_dir: str):
+                 previous_route: str | None, previous_entry: dict, runtime_dir: str,
+                 remote_home: str):
         from sandbox.hosting import blue_green, login_service
         self.bg = blue_green
         self.gate = login_service.SERVICE_NAME
@@ -2433,9 +2460,11 @@ class _SideLoad:
         self.route = None
         self.colored: list[str] = []
         self.shared: list[str] = []
-        self.side_model: dict | None = None
         self.side_file = f"{runtime_dir}/side.compose.json"
+        self.remote_home = remote_home
         self.skipped: str | None = None
+        self.subnet: str | None = None
+        self.resume_route: str | None = None
 
     # -- helpers ---------------------------------------------------------
     def _ineligible(self, reason: str, progress) -> bool:
@@ -2497,31 +2526,59 @@ class _SideLoad:
                 f"sleep {self.CONNECT_DELAY_SECONDS}; done; done; }}")
         return " && ".join(steps) if steps else "true"
 
-    def _load(self, prefix: str, progress) -> bool:
-        """Resolve the model and the shared/colored split; no effects."""
-        raw = remote.ssh_run_bounded(self.entry, f"{prefix} config --format json",
-                                     timeout=120, max_output=4 * 1024 * 1024,
-                                     terminate_on_output_limit=True)
-        if (raw.returncode or getattr(raw, "termination_reason", None)
-                or getattr(raw, "stdout_truncated", False)):
-            return self._ineligible("the resolved Compose model is unavailable", progress)
+    def _load(self, prefix: str, progress, *, candidate: str | None = None) -> bool:
+        """Resolve privately on the host. Only the service split crosses the transport."""
+        from sandbox.hosting import blue_green_render
+
+        publication = None if candidate is not None else (
+            self.side_file, {"colored": self.colored, "shared": self.shared})
+        owner_publication = publication is not None and is_owner_target(self.entry)
+        command = blue_green_render.command(
+            prefix, self.validated, base=self.runtime["compose_project"], gate=self.gate,
+            port=self.side_port, publication=publication)
         try:
-            model = json.loads(raw.stdout)
-            split = self.bg.split(model, self.validated, gate_service=self.gate)
-            self.colored, self.shared = split["colored"], split["shared"]
-            self.side_model = self.bg.render_side(
-                model, self.validated, base_project=self.runtime["compose_project"],
-                colored=self.colored, shared=self.shared, port=self.side_port)
-        except (ValueError, TypeError, KeyError) as exc:
-            reason = str(exc) if isinstance(exc, self.bg.Ineligible) else "the resolved Compose model is unusable"
-            return self._ineligible(reason, progress)
+            receipt = json.loads(_remote_checked(self.entry, command, timeout=120,
+                                                input_data=candidate))
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+            if publication is None and not isinstance(exc, (HostRemoteCommandFailed, ValueError, TypeError)):
+                raise
+            receipt = None
+        status = receipt.get("status") if isinstance(receipt, dict) else None
+        ineligible = (status == "ineligible" and set(receipt) == {"status", "reason"}
+                      and isinstance(receipt["reason"], str))
+        if publication is not None:
+            if receipt == {"status": "ready"}:
+                return True
+            if receipt == {"status": "changed"}:
+                return self._ineligible("the Compose service split changed after admission", progress)
+            if receipt == {"status": "publication_refused"}:
+                raise hosting.HostingError("runtime file publication refused before replacement")
+            if not ineligible and receipt != {"status": "unavailable"}:
+                if owner_publication:
+                    from sandbox.hosting.server_cli_target import withhold_owner_completion
+                    withhold_owner_completion(self.entry)
+                raise HostSideComposePublicationUnknown(
+                    "blue_green_side_publication_unknown: preserve the original operation") from None
+        if ineligible:
+            return self._ineligible(remote.redact_text(receipt["reason"])[:500], progress)
+        if status != "ready":
+            return self._ineligible("the resolved Compose model is unavailable", progress)
+        compose = self.validated["compose"]
+        declared = {compose["service"], *compose.get("background_services", ()),
+                    *compose.get("init_services", ()), self.gate}
+        colored, shared = receipt.get("colored"), receipt.get("shared")
+        if (not isinstance(colored, list) or not isinstance(shared, list)
+                or any(not isinstance(name, str) or name not in declared for name in colored + shared)
+                or compose["service"] not in colored or set(colored) & set(shared)):
+            return self._ineligible("the resolved Compose service split is unusable", progress)
+        self.colored, self.shared = colored, shared
         missing = [name for name in self._connected() if not _remote_checked(
             self.entry, self._base_running(name), timeout=30).strip()]
         if missing:
             return self._ineligible("shared services are not running: " + ", ".join(missing), progress)
         return True
 
-    def _leftover_unusable(self, prefix: str, present: bool, progress) -> str | None:
+    def _leftover_unusable(self, prefix: str, candidate: str, present: bool) -> str | None:
         """None when the side a failed apply left serving can keep serving."""
         if not present:
             return "the side the route points at is gone"
@@ -2531,7 +2588,7 @@ class _SideLoad:
             return "the side the route points at is unhealthy"
         strategy, self.strategy = self.strategy, "auto"  # report, never refuse, here
         try:
-            loaded = self._load(prefix, None)
+            loaded = self._load(prefix, None, candidate=candidate)
         finally:
             self.strategy = strategy
         if not loaded:
@@ -2545,10 +2602,9 @@ class _SideLoad:
         return None
 
     # -- phases ----------------------------------------------------------
-    def start(self, prefix: str, runtime_dir: str, env_file: str, progress=None,
-              apply_log: str | None = None, *, images_verified: bool = False) -> bool:
-        """Steps 2-5. True when the side serves; False to recreate in place."""
-        from sandbox.hosting import login_service
+    def prepare(self, prefix: str, rendered: str, environment: str, progress=None) -> bool:
+        """Admit a new side, or recognize the side already serving on a retry."""
+        from sandbox.hosting import login_service, network_ranges
         if self.strategy == "in-place":
             return False
         if login_service.is_private(self.validated.get("login_service")):
@@ -2559,14 +2615,12 @@ class _SideLoad:
             return self._ineligible("no earlier apply on this loopback port", progress)
         route = self.edge.read_previous(self.caddy_name)
         present = self._side_present()
+        candidate = json.dumps({"override": rendered, "environment": environment})
         if self.bg.serves_port(route, self.side_port):
             # A previous apply failed after its switch: the route is on the side.
-            reason = self._leftover_unusable(prefix, present, progress)
+            reason = self._leftover_unusable(prefix, candidate, present)
             if reason is None:
-                _remote_checked(self.entry, self.connect_script(), timeout=120)
-                self.serving, self.route = True, route
-                if progress is not None:
-                    progress(f"Blue-green: the side project already serves on {self.side_port}")
+                self.resume_route = route
                 return True
             # The base is not serving either, so recreating it in place costs no
             # extra downtime, and the normal route render moves traffic back to P.
@@ -2583,34 +2637,75 @@ class _SideLoad:
                 return self._ineligible("a stale side project could not be removed", progress)
         if not self.bg.serves_port(route, self.port):
             return self._ineligible(f"the installed route does not serve 127.0.0.1:{self.port}", progress)
-        primary = shlex.quote(self.validated["compose"]["service"])
-        if not _remote_checked(self.entry, f"{prefix} ps -q --status running {primary}",
-                               timeout=60).strip():
+        primary = self._base_running(self.validated["compose"]["service"])
+        if not _remote_checked(self.entry, f"{primary} --filter status=running", timeout=60).strip():
             return self._ineligible("the base primary service is not running", progress)
-        if not self._load(prefix, progress):
+        if not self._load(prefix, progress, candidate=candidate):
             return False
-        # The resolved model carries interpolated secrets: 0600, never logged,
-        # deleted at teardown.
-        _write_remote_text(self.entry, self.side_file, json.dumps(self.side_model, sort_keys=True), "0600")
+        self.subnet = network_ranges.side_subnet(
+            self.entry, self.remote_home, self.runtime["compose_project"])
+        return True
+
+    def release_unused_admission(self, progress) -> None:
+        """Release after a pre-start failure only when inventory proves absence."""
+        from sandbox.hosting.network_ranges import release_command
+        from sandbox.hosting.server_cli_target import owner_effect_unknown
+
+        if self.subnet is None or owner_effect_unknown(self.entry):
+            return
+        try:
+            _remote_checked(self.entry, release_command(
+                self.remote_home, self.runtime["compose_project"], side_only=True), timeout=120)
+        except Exception as exc:
+            if progress is not None:
+                progress(f"Blue-green: side subnet cleanup incomplete ({remote.redact_text(str(exc))[:200]})")
+
+    def start(self, prefix: str, env_file: str, progress=None,
+              apply_log: str | None = None, *, images_verified: bool = False) -> bool:
+        """Start the admitted side after the base files and images are ready."""
+        if self.resume_route is not None:
+            _remote_checked(self.entry, self.connect_script(), timeout=120)
+            self.serving, self.route = True, self.resume_route
+            if progress is not None:
+                progress(f"Blue-green: the side project already serves on {self.side_port}")
+            return True
+        subnet_flag = f" --subnet {shlex.quote(self.subnet)}" if self.subnet else ""
         base = shlex.quote(self.runtime["compose_project"])
         net = shlex.quote(self.network)
-        up = ("{ docker network inspect " + net + " >/dev/null 2>&1 || docker network create "
-              f"--label sandbox.hostside={base} {net} >/dev/null; }} && "
+        owned_networks = self._owned_networks()
+        up = (f"{{ networks=$({owned_networks}) && "
+              f"{{ [ -n \"$networks\" ] || docker network create{subnet_flag} "
+              f"--label sandbox.hostside={base} {net} >/dev/null; }}; }} && "
               f"{{ {self.connect_script()}; }} && "
               f"{self._side_prefix(env_file)} up -d --no-build "
               f"--pull {'never' if images_verified else 'missing'} --no-deps "
               + " ".join(shlex.quote(name) for name in self.colored))
         side_runtime = {**self.runtime, "compose_project": self.project,
                         "loopback_port": self.side_port}
-        command = _locked_host_compose_up({**self.validated, "login_service": None},
-                                          side_runtime, up)
+        publish_wait = _compose_publish_lock_wait(self.validated)
+        try:
+            command = _locked_host_compose_up(
+                up, compose=self.validated["compose"], compose_project=self.project,
+                loopback_port=self.side_port, port_identity=self.runtime.get("port_identity"),
+                port_engine_id=self.runtime.get("port_engine_id"), wait=publish_wait)
+            # Use the stable live paths so the side model retains valid references
+            # to any Compose input paths that survive interpolation.
+            loaded = self._load(prefix, progress)
+        except HostSideComposePublicationUnknown:
+            raise
+        except Exception:
+            self.release_unused_admission(progress)
+            raise
+        if not loaded:
+            self.release_unused_admission(progress)
+            return False
         if progress is not None:
             progress(f"Blue-green: starting {', '.join(self.colored)} beside the running "
                      f"revision on 127.0.0.1:{self.side_port} (shared: {', '.join(self.shared) or 'none'})")
         try:
             _run_locked_compose_up(self.entry, command, timeout=max(300, int(
                 self.validated["compose"].get("build_timeout_seconds", 900)))
-                + _compose_publish_lock_wait(self.validated),
+                + publish_wait,
                 progress=progress, log_path=apply_log, log_phase="blue_green_side_start")
         except HostComposePublishBusy:
             # Nothing started; an in-place recreate would wait on the same lock.
@@ -2667,18 +2762,26 @@ class _SideLoad:
     def teardown(self, progress=None) -> None:
         """Remove the side (containers with their anonymous volumes, network,
         side file); never the base's named volumes. Raises when incomplete."""
+        from sandbox.hosting.network_ranges import release_command
+
         label = shlex.quote(f"label=com.docker.compose.project={self.project}")
-        network = shlex.quote(self.network)
         side_file = shlex.quote(self.side_file)
         _remote_checked(self.entry, (
             f"docker ps -aq --filter {label} | xargs -r docker rm -f -v >/dev/null && "
-            f"{{ if docker network inspect {network} >/dev/null 2>&1; then "
-            f"for c in $(docker network inspect -f '{{{{range $k, $v := .Containers}}}}{{{{$k}}}} {{{{end}}}}' {network}); do "
-            f"docker network disconnect -f {network} \"$c\" >/dev/null 2>&1 || true; done; "
-            f"docker network rm {network} >/dev/null; fi; }} && "
+            f"{{ networks=$({self._owned_networks()}) || exit 1; "
+            'for network in $networks; do '
+            "containers=$(docker network inspect -f '{{range $k, $v := .Containers}}{{$k}} {{end}}' \"$network\") || exit 1; "
+            'for c in $containers; do docker network disconnect -f "$network" "$c" >/dev/null 2>&1 || true; done; '
+            'docker network rm "$network" >/dev/null || exit 1; done; } && '
+            f"{{ {release_command(self.remote_home, self.runtime['compose_project'], side_only=True)}; }} && "
             f"rm -f {side_file}"), timeout=120)
         if progress is not None:
             progress("Blue-green: side project removed")
+
+    def _owned_networks(self) -> str:
+        label = shlex.quote(f"label=sandbox.hostside={self.runtime['compose_project']}")
+        name = shlex.quote(f"name=^{re.escape(self.network)}$")
+        return f"docker network ls -q --filter {label} --filter {name}"
 
     def finish(self, progress=None) -> None:
         """After the route is verified back on the base: the side is no longer
@@ -2706,7 +2809,7 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
                  local_images_verified: bool = False,
                  local_images_delivered: dict[str, str] | None = None,
                  side_load: "_SideLoad | None" = None,
-                 before_recreate=None) -> None:
+                 before_recreate=None, remote_home: str | None = None) -> None:
     """``before_recreate`` runs last before the containers are replaced, after every build."""
     _assert_login_service_applicable(validated)
     proof = runtime_convergence_proof or {}
@@ -2730,105 +2833,125 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
         )
     override = f"{runtime_dir}/compose.override.yml"
     env_file = f"{runtime_dir}/environment.env"
-    _write_remote_text(entry, override, runtime["compose_override"], "0600")
-    _write_remote_text(entry, env_file, runtime["environment"], "0600")
-    if apply_log and not is_owner_target(entry):
-        _remote_checked(
-            entry,
-            f"umask 077; : >> {shlex.quote(apply_log)}; chmod 0600 {shlex.quote(apply_log)}",
-            timeout=30,
-        )
+    rendered = runtime["compose_override"]
+    if remote_home is not None:
+        from sandbox.hosting import network_ranges
+        rendered = network_ranges.compose_override(
+            entry, home=remote_home, project=hosting.compose_project_name(validated),
+            source_dir=source_dir, compose_files=validated["compose"]["files"],
+            environment=runtime["environment"], base=rendered)
     prefix = _compose_prefix(validated, source_dir, override, env_file)
-    if validated.get("login_service"):
-        _preflight_login_service(entry, prefix, validated, runtime.get("loopback_port"))
-    runtime_services = [
-        shlex.quote(validated["compose"]["service"]),
-        *(shlex.quote(service) for service in validated["compose"].get("background_services", [])),
-    ]
-    service_args = " ".join(runtime_services)
-    built_services = [validated["compose"]["service"], *validated["compose"].get("background_services", [])]
-    build = validated["compose"].get("build", True)
-    build_timeout = validated["compose"].get("build_timeout_seconds", 900)
-    if not build:
-        declared_services = [
-            validated["compose"]["service"],
-            *validated["compose"].get("background_services", []),
-            *validated["compose"].get("init_services", []),
-        ]
-        # Claim used images before preflight (decision 0009); for --local-images,
-        # record verified delivered artifact IDs so destroy can safely remove them.
-        _record_built_images(entry, prefix, declared_services, runtime_dir, progress,
-                             mode="claim", recorded_images=local_images_delivered)
-        _preflight_no_build_images(
-            entry, prefix, declared_services, progress=progress,
-        )
     init_services = tuple(validated["compose"].get("init_services", ()))
-    initializer_marker = f"{runtime_dir}/.initializer-started-at"
-    if force_recreate and init_services:
-        _remote_checked(
-            entry,
-            "umask 077; "
-            f"printf '%s\\n' \"$(date +%s)\" > {shlex.quote(initializer_marker)}; "
-            f"chmod 0600 {shlex.quote(initializer_marker)}",
-            timeout=30,
-        )
-    if force_recreate and build and init_services:
-        init_args = " ".join(shlex.quote(service) for service in init_services)
+    side_admitted = False
+    if side_load is not None:
+        if init_services and side_load.strategy != "in-place":
+            side_load._ineligible("init services run as Compose dependencies of the recreate", progress)
+        elif force_recreate and not init_services:
+            side_admitted = side_load.prepare(prefix, rendered, runtime["environment"], progress)
+    try:
+        _write_remote_text(entry, override, rendered, "0600")
+        _write_remote_text(entry, env_file, runtime["environment"], "0600")
+        if apply_log and not is_owner_target(entry):
+            _remote_checked(
+                entry,
+                f"umask 077; : >> {shlex.quote(apply_log)}; chmod 0600 {shlex.quote(apply_log)}",
+                timeout=30,
+            )
+        if validated.get("login_service"):
+            _preflight_login_service(entry, prefix, validated, runtime.get("loopback_port"))
+        runtime_services = [
+            shlex.quote(validated["compose"]["service"]),
+            *(shlex.quote(service) for service in validated["compose"].get("background_services", [])),
+        ]
+        service_args = " ".join(runtime_services)
+        built_services = [validated["compose"]["service"], *validated["compose"].get("background_services", [])]
+        build = validated["compose"].get("build", True)
+        build_timeout = validated["compose"].get("build_timeout_seconds", 900)
+        if not build:
+            declared_services = [
+                validated["compose"]["service"],
+                *validated["compose"].get("background_services", []),
+                *validated["compose"].get("init_services", []),
+            ]
+            # Claim used images before preflight (decision 0009); for --local-images,
+            # record verified delivered artifact IDs so destroy can safely remove them.
+            _record_built_images(entry, prefix, declared_services, runtime_dir, progress,
+                                 mode="claim", recorded_images=local_images_delivered)
+            _preflight_no_build_images(
+                entry, prefix, declared_services, progress=progress,
+            )
+        initializer_marker = f"{runtime_dir}/.initializer-started-at"
+        if force_recreate and init_services:
+            _remote_checked(
+                entry,
+                "umask 077; "
+                f"printf '%s\\n' \"$(date +%s)\" > {shlex.quote(initializer_marker)}; "
+                f"chmod 0600 {shlex.quote(initializer_marker)}",
+                timeout=30,
+            )
+        if force_recreate and build and init_services:
+            init_args = " ".join(shlex.quote(service) for service in init_services)
+            if progress is not None:
+                progress("Initializer image build started")
+            _record_built_images(entry, prefix, list(init_services), runtime_dir, progress, mode="pending")
+            _build_checked(
+                entry, prefix, f"{prefix} build --with-dependencies {init_args}", init_args,
+                timeout=build_timeout, progress=progress, log_path=apply_log,
+                log_phase="initializer_build",
+            )
+            _record_built_images(entry, prefix, list(init_services), runtime_dir, progress)
+            if progress is not None:
+                progress("Initializer image build completed")
+        build_flag = " --build" if force_recreate and build else " --no-build"
         if progress is not None:
-            progress("Initializer image build started")
-        _record_built_images(entry, prefix, list(init_services), runtime_dir, progress, mode="pending")
-        _build_checked(
-            entry, prefix, f"{prefix} build --with-dependencies {init_args}", init_args,
-            timeout=build_timeout, progress=progress, log_path=apply_log,
-            log_phase="initializer_build",
+            progress(
+                f"Compose {'build/recreate' if force_recreate else 'targeted convergence'} started "
+                f"(timeout {build_timeout}s; "
+                f"build={'enabled' if build else 'disabled'})"
+            )
+        # Replace the image's anonymous application volume on each deployment so
+        # code/config changes are not shadowed by a previous container. Persistent
+        # data must be declared as named volumes (for WordPress: database/uploads).
+        converge_flags = (
+            f"{build_flag} --force-recreate --always-recreate-deps --renew-anon-volumes"
+            if force_recreate else " --no-build" if not build else ""
         )
-        _record_built_images(entry, prefix, list(init_services), runtime_dir, progress)
-        if progress is not None:
-            progress("Initializer image build completed")
-    build_flag = " --build" if force_recreate and build else " --no-build"
-    if progress is not None:
-        progress(
-            f"Compose {'build/recreate' if force_recreate else 'targeted convergence'} started "
-            f"(timeout {build_timeout}s; "
-            f"build={'enabled' if build else 'disabled'})"
-        )
-    # Replace the image's anonymous application volume on each deployment so
-    # code/config changes are not shadowed by a previous container. Persistent
-    # data must be declared as named volumes (for WordPress: database/uploads).
-    converge_flags = (
-        f"{build_flag} --force-recreate --always-recreate-deps --renew-anon-volumes"
-        if force_recreate else " --no-build" if not build else ""
-    )
-    if force_recreate and build:
-        # Build before touching containers: a build failure is then a known,
-        # effect-free failure with its own phase in apply.log, instead of an
-        # uncertain one buried in interleaved `up --build` output.
-        # --with-dependencies: `up --no-build` below starts depends_on services
-        # too, and on a fresh host their images do not exist yet.
-        _record_built_images(entry, prefix, built_services, runtime_dir, progress, mode="pending")
-        _build_checked(
-            entry, prefix,
-            f"{_build_context_probe_command(source_dir)}; "
-            f"{prefix} build --with-dependencies {service_args}", service_args,
-            timeout=build_timeout, progress=progress, log_path=apply_log,
-            log_phase="compose_build",
-        )
-        _record_built_images(entry, prefix, built_services, runtime_dir, progress)
-        converge_flags = " --no-build --force-recreate --always-recreate-deps --renew-anon-volumes"
+        if force_recreate and build:
+            # Build before touching containers: a build failure is then a known,
+            # effect-free failure with its own phase in apply.log, instead of an
+            # uncertain one buried in interleaved `up --build` output.
+            # --with-dependencies: `up --no-build` below starts depends_on services
+            # too, and on a fresh host their images do not exist yet.
+            _record_built_images(entry, prefix, built_services, runtime_dir, progress, mode="pending")
+            _build_checked(
+                entry, prefix,
+                f"{_build_context_probe_command(source_dir)}; "
+                f"{prefix} build --with-dependencies {service_args}", service_args,
+                timeout=build_timeout, progress=progress, log_path=apply_log,
+                log_phase="compose_build",
+            )
+            _record_built_images(entry, prefix, built_services, runtime_dir, progress)
+            converge_flags = " --no-build --force-recreate --always-recreate-deps --renew-anon-volumes"
+    except Exception:
+        if side_admitted:
+            side_load.release_unused_admission(progress)
+        raise
     pull_flag = " --pull never" if local_images_verified else ""
     command = f"{prefix} up -d{pull_flag}{converge_flags} --remove-orphans {service_args}"
-    if (side_load is not None and force_recreate and not init_services
-            and side_load.start(prefix, runtime_dir, env_file, progress, apply_log,
-                                images_verified=local_images_verified)):
+    if side_admitted and side_load.start(prefix, env_file, progress, apply_log,
+                                        images_verified=local_images_verified):
         command = side_load.base_up_command(prefix, pull_flag)
-    elif side_load is not None and init_services and side_load.strategy != "in-place":
-        side_load._ineligible("init services run as Compose dependencies of the recreate", progress)
-    command = _locked_host_compose_up(validated, runtime, command)
+    publish_wait = _compose_publish_lock_wait(validated)
+    command = _locked_host_compose_up(
+        command, compose=validated["compose"], compose_project=runtime["compose_project"],
+        loopback_port=runtime["loopback_port"], port_identity=runtime.get("port_identity"),
+        port_engine_id=runtime.get("port_engine_id"), wait=publish_wait,
+        login_gate=bool(validated.get("login_service")))
     if before_recreate is not None:
         before_recreate()
     try:
         _run_locked_compose_up(
-            entry, command, timeout=build_timeout + _compose_publish_lock_wait(validated),
+            entry, command, timeout=build_timeout + publish_wait,
             progress=progress, log_path=apply_log,
             log_phase="compose_recreate" if force_recreate else "compose_converge",
         )
@@ -3693,6 +3816,7 @@ def _nonsecret_host_intent(validated: dict) -> str:
         for name in ("values", "required", "generated")
         if isinstance(declared_secrets.get(name), dict)
     }
+    provider_profiles = declared_secrets.get("provider_profiles", {})
     return canonical_digest({
         "project": validated.get("project"),
         "environment": validated.get("environment"),
@@ -3706,6 +3830,7 @@ def _nonsecret_host_intent(validated: dict) -> str:
                        (validated.get("basic_auth") or {}).items()
                        if key != "password"},
         "secret_shape": secret_shape,
+        **({"provider_profiles": provider_profiles} if provider_profiles else {}),
     })
 
 
@@ -3998,8 +4123,12 @@ def _accept_hosting_operation(state: dict, key: str, *, validated: dict,
             except ValueError:
                 binding_key, key_version = personal_secrets.prepare_hosting_binding_key()
                 publish_binding_key = True
+        provider_profiles = validated["secrets"].get("provider_profiles", {})
+        file_values = {name: value for name, value in secret_values.items()
+                       if name not in provider_profiles}
         prospective = personal_secrets.prospective_hosting_binding_reference(
-            key, secret_values, key=binding_key, key_version=key_version)
+            key, file_values, key=binding_key, key_version=key_version,
+            provider_bound=bool(provider_profiles))
         preflight = json.loads(json.dumps(operation))
         # Environment overrides cannot authorize recovery because the
         # registered secret source cannot prove they still match. Refuse before
@@ -4024,8 +4153,8 @@ def _accept_hosting_operation(state: dict, key: str, *, validated: dict,
             if published_key != binding_key or published_version != key_version:
                 raise RuntimeError("hosting recovery binding key changed before publication")
         binding_metadata = personal_secrets.write_hosting_binding_metadata(
-            key, secret_values, key=binding_key, key_version=key_version,
-            prepared=prospective)
+            key, file_values, key=binding_key, key_version=key_version,
+            prepared=prospective, provider_bound=bool(provider_profiles))
         if (binding_metadata.get("revision") != prospective["revision"] or
                 binding_metadata.get("key_version") != prospective["key_version"]):
             raise RuntimeError("hosting secret binding revision changed")
@@ -5563,7 +5692,15 @@ def _refresh_host_front_door(validated: dict, entry: dict, remote_name: str, *,
     """
     secret_values: dict = {}
     try:
-        secret_values, _missing = _secret_status(validated)
+        if validated["secrets"].get("provider_profiles"):
+            auth = validated.get("basic_auth") or {}
+            if auth:
+                key = auth["password_secret"]
+                value = personal_secrets.resolve_secret(key)
+                if value:
+                    secret_values[key] = value
+        else:
+            secret_values, _missing = _secret_status(validated)
         if not confirm:
             prepared = _prepare_front_door_refresh(
                 validated, entry, remote_name, hosting.load_host_state(), secret_values)
@@ -6786,25 +6923,47 @@ def _hold_controller_awake():
 
 
 def _verify_remote_local_image_model(validated: dict, entry: dict, receipt: dict,
-                                     source_dir: str, runtime_dir: str,
-                                     runtime: dict, *,
+                                     source_dir: str, runtime: dict, *,
                                      manifest_binding_verified: bool = False,
                                      published_images: dict | None = None) -> None:
     """Prove the references Compose will use under the actual remote apply inputs."""
     from sandbox.hosting import local_images
 
-    override = f"{runtime_dir}/compose.override.yml"
-    env_file = f"{runtime_dir}/environment.env"
-    _write_remote_text(entry, override, runtime["compose_override"], "0600")
-    _write_remote_text(entry, env_file, runtime["environment"], "0600")
-    prefix = _compose_prefix(validated, source_dir, override, env_file)
+    # Stage both candidate inputs for the lifetime of this probe. Compose
+    # publishes the live inputs only after the network allocator accepts them.
+    compose_args = ["-p", hosting.compose_project_name(validated)]
+    for file_name in validated["compose"]["files"]:
+        compose_args.extend(["-f", str(Path(source_dir) / file_name)])
+    config_command = (
+        'docker compose --env-file "$SANDBOX_HOST_ENV_FILE" '
+        f'{shlex.join(compose_args)} -f "${{SANDBOX_HOST_ENV_FILE%/*}}/compose.override.yml" '
+        "--profile '*' config --format json"
+    )
     refs = sorted({ref for artifact in receipt["artifacts"].values()
                    for ref in artifact["refs"]} | set(local_images.pinned_refs(receipt)))
     command = local_images.probe_argv(
-        config_command=f"{prefix} --profile '*' config --format json",
+        config_command=config_command,
         services=local_images.declared_services(validated), refs=refs)
+    stage = (
+        "import json, os, pathlib, sys; "
+        "inputs = json.load(sys.stdin); "
+        "env = pathlib.Path(os.environ['SANDBOX_HOST_ENV_FILE']); "
+        "env.write_bytes(inputs['environment'].encode()); "
+        "env.with_name('compose.override.yml').write_bytes(inputs['override'].encode())"
+    )
     observation = local_images.parse_probe_output(
-        _remote_checked(entry, shlex.join(command), timeout=120))
+        _remote_checked(
+            entry,
+            'set -eu; umask 077; '
+            'probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-host-image-probe.XXXXXXXXXX"); '
+            """trap 'rm -rf -- "$probe_dir"' EXIT; trap 'exit 1' HUP INT TERM; """
+            'export SANDBOX_HOST_ENV_FILE="$probe_dir/environment.env"; '
+            f"{shlex.join(['python3', '-c', stage])}; {shlex.join(command)}",
+            timeout=120,
+            input_data=json.dumps({
+                "environment": runtime["environment"], "override": runtime["compose_override"],
+            }),
+        ))
     # The generated override can change build fields, so compare the actual
     # service references here; the source build definitions were checked above.
     mismatches = []
@@ -6833,8 +6992,7 @@ def _verify_receipt_bound_local_images(validated: dict, entry: dict,
                                        source_commit: str, published_revision: str,
                                        machine_identity: str,
                                        secret_values: dict[str, str], *,
-                                       source_dir: str, runtime_dir: str,
-                                       runtime: dict) -> dict:
+                                       source_dir: str, runtime: dict) -> dict:
     """Re-prove remote local-image evidence before the first Compose effect."""
     from sandbox.delivery.context import registered_host_digest
     from sandbox.hosting import local_images
@@ -6923,7 +7081,7 @@ def _verify_receipt_bound_local_images(validated: dict, entry: dict,
             "local image receipt verification refused: "
             + local_images.mismatch_summary(mismatches))
     _verify_remote_local_image_model(
-        validated, entry, receipt, source_dir, runtime_dir, runtime,
+        validated, entry, receipt, source_dir, runtime,
         manifest_binding_verified=manifest_binding_verified,
         published_images=published_images)
     delivered_images = {
@@ -7005,7 +7163,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                 local_images_digest: str | None = None,
                 active_image_lease=None,
                 allow_record_overwrite: bool = False,
-                before_effects=None, summary_recorder=None) -> dict:
+                before_effects=None, summary_recorder=None, provider_values=None) -> dict:
     # Validate genuine retained child/source evidence before secret publication or effects.
     from sandbox.delivery.context import require_delivery_capabilities
     require_delivery_capabilities(['delivery_outcomes_v1',
@@ -7027,7 +7185,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                     if recovery_repository is not None else nullcontext())
     with broker_guard:
         clock.lap("secrets")
-        secret_values, missing = _secret_status(validated)
+        secret_values, missing = (_secret_status(validated, provider_values=provider_values)
+                                  if provider_values is not None else _secret_status(validated))
         if missing:
             raise hosting.HostingError("missing hosting secrets: " + ", ".join(missing))
         from sandbox.hosting.apply_output import bind_owner_apply_output
@@ -7249,7 +7408,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     edge_live = {"new": False}
     side_load = (_SideLoad(entry, validated, runtime, edge=edge, caddy_name=caddy_name,
                            previous_route=previous_caddy, previous_entry=previous_entry,
-                           runtime_dir=runtime_dir)
+                           runtime_dir=runtime_dir, remote_home=home)
                  if private_closure is None else None)
 
     def rollback() -> None:
@@ -7368,7 +7527,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             local_image_evidence = _verify_receipt_bound_local_images(
                 validated, entry, remote_name, local_images_digest,
                 base_commit, sha, machine_identity, secret_values,
-                source_dir=target, runtime_dir=runtime_dir, runtime=runtime)
+                source_dir=target, runtime=runtime)
             local_images_delivered = local_image_evidence.get("delivered_images") or None
             state["hosts"][key]["local_images"] = {
                 field: local_image_evidence[field]
@@ -7403,6 +7562,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                     local_images_delivered=local_images_delivered,
                     side_load=side_load,
                     before_recreate=list_shares,
+                    remote_home=home,
                 )
             finally:
                 # Also after a failed Compose run: it may have replaced the gate first.
@@ -10315,11 +10475,21 @@ def _login_url_for_controller_stack(args, entry) -> bool:
 def cmd_host(cfg, args) -> None:
     # One $SANDBOX_HOME lookup per remote for the whole host action (apply,
     # plan, status, destroy, heal, stack ...); the cache ends with this command.
-    with remote.remote_home_cache():
-        _cmd_host(cfg, args)
+    from sandbox.hosting.secret_resolution import HostingSecretRefusal
+
+    try:
+        with remote.remote_home_cache():
+            _cmd_host(cfg, args)
+    except HostingSecretRefusal as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "code": exc.code, "error": exc.detail}, sort_keys=True))
+            raise SystemExit(1) from None
+        die(str(exc))
 
 
 def _cmd_host(cfg, args) -> None:
+    if getattr(args, "inbox", False) and args.action != "share":
+        die("--inbox is only accepted by `host share`")
     if getattr(args, "permanent", False):
         if args.action != "login-url":
             die("--permanent is only available with host login-url")
@@ -10497,16 +10667,28 @@ def _cmd_host(cfg, args) -> None:
             and not getattr(args, "remote", None)):
         die("--remote is required for host plan, status, diagnose, apply, recover, retire-delivery, refresh-front-door, logs, sync, and login-url")
     resolved = None
+    server_records_only = False
+    recorded_state = None
     if args.action in {"plan", "logs", "status", "diagnose", "refresh-front-door", "retire-delivery", "login-url"} and (
             getattr(args, "target", None) or getattr(args, "name", None)):
         # Spec 074: a recorded stack resolves to its rendered manifest, never
         # the template in the current directory (feedback da5d522e).
         from sandbox.hosting import target_resolution
         try:
+            if args.action in {"status", "diagnose"}:
+                from sandbox.application.server_cli import server_cli_context_if_selected
+                context = server_cli_context_if_selected()
+                if context is not None:
+                    server_records_only = context.source_commit is None
+                    if context.origin_remote_name != args.remote:
+                        raise target_resolution.TargetRefusal(
+                            target_resolution.TARGET_INVALID, "the retained job belongs to a different remote")
+                    if server_records_only:
+                        recorded_state = hosting.load_host_state()
             resolved = target_resolution.resolve(
                 args.remote, target=getattr(args, "target", None),
                 name=getattr(args, "name", None), project_dir=args.project_dir,
-                environment=args.environment)
+                environment=args.environment, state=recorded_state, server_records_only=server_records_only)
         except hosting.HostingError as exc:
             if args.action == "logs" and getattr(exc, "code", None) == target_resolution.TARGET_UNKNOWN:
                 try:
@@ -10516,7 +10698,7 @@ def _cmd_host(cfg, args) -> None:
                 if found is not None:
                     _print_host_logs(args, found)
                     return
-            if getattr(args, "json", False):
+            if getattr(args, "json", False) or server_records_only:
                 print(json.dumps({"ok": False, "code": getattr(exc, "code", None) or "host_target_invalid",
                                   "error": getattr(exc, "detail", None) or str(exc)}, sort_keys=True))
                 raise SystemExit(1)
@@ -10531,11 +10713,26 @@ def _cmd_host(cfg, args) -> None:
             raise hosting.HostingError("recorded stack manifest no longer matches the selected target")
         # Preserve command provenance separately from the manifest's source root.
         validated['_invocation_root'] = str(Path(args.project_dir or '.').resolve())
-    except hosting.HostingError as exc:
+    except (hosting.HostingError, OSError) as exc:
+        if server_records_only:
+            plan = shlex.join(["sb", "host", "stack", "repair-source", "--remote", args.remote,
+                               "--name", resolved.slug, "--repair-source", "deployed", "--plan", "--json"])
+            print(json.dumps({"ok": False, "code": "host_target_manifest_unavailable",
+                              "error": f"The server could not validate the rendered manifest or source for "
+                                       f"{resolved.label}. If its worktree is missing, check `{plan}`."}, sort_keys=True))
+            raise SystemExit(1) from None
+        if not isinstance(exc, hosting.HostingError):
+            raise
         if getattr(exc, "code", None) and getattr(args, "json", False):
             print(json.dumps({"ok": False, "code": exc.code, "error": str(exc)}, sort_keys=True))
             raise SystemExit(1)
         die(str(exc))
+    if server_records_only and (
+            (validated["project"], validated["environment"]) != (resolved.project, resolved.environment)
+            or (validated.get("stack") or {}).get("slug") != resolved.slug):
+        print(json.dumps({"ok": False, "code": "host_target_invalid",
+                          "error": "the server's rendered manifest does not match its recorded stack"}, sort_keys=True))
+        raise SystemExit(1)
     if args.action == "secrets":
         _cmd_host_secrets(validated, args)
         return
@@ -10549,6 +10746,10 @@ def _cmd_host(cfg, args) -> None:
             _cmd_host_image_authority(validated, args)
             return
         if getattr(args, "image_action", None) == "provision":
+            if validated["secrets"].get("provider_profiles"):
+                from sandbox.hosting.secret_resolution import HostingSecretRefusal
+                raise HostingSecretRefusal("hosting_secret_profile_denied",
+                                           "hosting use profiles require the ordinary Compose apply path")
             _cmd_host_image_provision(cfg, validated, args)
             return
         if getattr(args, "image_action", None) == "status":
@@ -10565,6 +10766,7 @@ def _cmd_host(cfg, args) -> None:
     if not args.remote:
         die("--remote is required for host plan, status, diagnose, apply, recover, retire-delivery, refresh-front-door, logs, sync, and login-url")
     branch = None
+    provider_values = None
     if args.action == "apply":
         if not args.confirm:
             die("host apply is protected; review `./sb host plan` then pass --confirm")
@@ -10579,6 +10781,15 @@ def _cmd_host(cfg, args) -> None:
         if local_images_digest is not None and isinstance(cfg, dict) \
                 and cfg.get("hostingImages") is not None:
             die("--local-images cannot satisfy the declared hostingImages authority")
+        if validated.get("secrets", {}).get("provider_profiles"):
+            from sandbox.hosting.secret_resolution import (
+                HostingSecretRefusal, require_provider_apply_owner, resolve_provider_values,
+            )
+            if local_images_digest is not None:
+                raise HostingSecretRefusal("hosting_secret_profile_denied",
+                                           "hosting use profiles require the ordinary Compose apply path")
+            require_provider_apply_owner(validated, host_target(args.remote))
+            provider_values = resolve_provider_values(validated)
         if _submit_existing_owner_apply(validated, args):
             return
         try:
@@ -10603,13 +10814,15 @@ def _cmd_host(cfg, args) -> None:
             die(eligibility["code"] + "; prepare with: " + shlex.join(eligibility["prepare_argv"]))
         if getattr(args, "generate_secrets", False):
             # Only in the job that applies: a guided or nested submission passed the flag on.
-            created = _generate_missing_secrets(validated, _secret_status(validated)[1])
+            _, missing = (_secret_status(validated, provider_values=provider_values)
+                          if provider_values is not None else _secret_status(validated))
+            created = _generate_missing_secrets(validated, missing)
             if created and not args.json:
                 info("host apply: created generated secrets: " + ", ".join(created))
     entry = host_target(args.remote)
     if not entry:
         die(f"no remote named '{args.remote}'")
-    state = hosting.load_host_state()
+    state = recorded_state if recorded_state is not None else hosting.load_host_state()
     if args.action == "retire-delivery":
         _cmd_host_retire_delivery(validated, args.remote, args)
         return
@@ -10689,10 +10902,16 @@ def _cmd_host(cfg, args) -> None:
                 print(f"  reason: {result['health']['reason']}")
         return
     if args.action == "diagnose":
-        result = _host_runtime_diagnose(
-            validated, entry, args.remote, state,
-            initializer_service=getattr(args, "initializer", None),
-        )
+        try:
+            result = _host_runtime_diagnose(
+                validated, entry, args.remote, state,
+                initializer_service=getattr(args, "initializer", None),
+            )
+        except hosting.HostingError as exc:
+            if not server_records_only:
+                raise
+            print(json.dumps({"ok": False, "code": "host_diagnose_invalid", "error": str(exc)}, sort_keys=True))
+            raise SystemExit(1) from None
         if args.json:
             print(json.dumps({"ok": True, **result}, sort_keys=True))
         else:
@@ -10945,6 +11164,7 @@ def _cmd_host(cfg, args) -> None:
                             allow_record_overwrite=bool(getattr(args, "allow_record_overwrite", False)),
                             before_effects=prepare_coverage,
                             summary_recorder=summary_recorder,
+                            **({"provider_values": provider_values} if provider_values is not None else {}),
                         ))
                         # The deferred summary write has run; its succeeded commit is now on the host.
                         _record_target_apply(current_entry, validated, result)
@@ -11046,9 +11266,15 @@ def _cmd_host(cfg, args) -> None:
         # why. The text is redacted because a subprocess error can quote a
         # remote command line.
         # Keep the tail: build and migrate errors end with their cause.
-        message = remote.redact_text(str(exc))
+        if provider_values:
+            from sandbox.services.redaction import redact_text
+            message = redact_text(str(exc) + _differs_text(exc), exact_values=provider_values.values())
+            differences = ""
+        else:
+            message = remote.redact_text(str(exc))
+            differences = _differs_text(exc)
         payload['message'] = (message if len(message) <= 2000 else '... ' + message[-1996:]) \
-            + _differs_text(exc)
+            + differences
         if isinstance(exc, HostRemoteCommandFailed):
             payload['failed_phase'] = exc.phase
             payload['exit_code'] = exc.exit_code
@@ -11072,6 +11298,11 @@ def _cmd_host(cfg, args) -> None:
                                   'whole wait; nothing ran, retry the apply')
             if isinstance(getattr(exc, 'holder', None), dict):
                 payload['holder'] = exc.holder
+        if provider_values:
+            from sandbox.services.redaction import redact_structure
+            for field in ('detail', 'holder'):
+                if field in payload:
+                    payload[field] = redact_structure(payload[field], exact_values=provider_values.values())
         if args.json:
             print(json.dumps(payload, sort_keys=True))
             raise SystemExit(status)
@@ -11142,8 +11373,10 @@ def _cmd_host(cfg, args) -> None:
 
 def _host_predispatch_policy(args) -> bool:
     """Keep observation recovery ahead of compatibility state writers."""
-    return (getattr(args, "action", None) in {"recover", "stage", "image", "plan", "apply", "stack", "follow"}
-            or (getattr(args, "action", None) == "status" and bool(getattr(args, "all", False))))
+    action = getattr(args, "action", None)
+    return (action in {"recover", "stage", "image", "plan", "apply", "stack", "follow"}
+            or (action == "status" and bool(getattr(args, "all", False)))
+            or (action in {"status", "diagnose"} and bool(getattr(args, "name", None) or getattr(args, "target", None))))
 
 
 def _runtime_mismatch_remedies(remote_name: str) -> list[str]:

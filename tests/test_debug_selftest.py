@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,5 +22,11 @@ class TestSelftestEnvironment(unittest.TestCase):
         self.assertIn("sandbox-selftest-", child_environment["SANDBOX_HOME"])
         self.assertFalse(Path(child_environment["SANDBOX_HOME"]).exists())
         self.assertNotIn("UNRELATED_SYNTHETIC", child_environment)
-        self.assertEqual(run.call_args.kwargs["timeout"], 1800)
+        self.assertEqual(run.call_args.kwargs["timeout"], 2100)
         self.assertIs(run.call_args.kwargs["shell"], False)
+
+    @patch("sandbox.commands.debug.die")
+    @patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["unittest"], 2100))
+    def test_suite_timeout_is_a_bounded_failure(self, _run, die):
+        cmd_selftest({}, SimpleNamespace())
+        die.assert_called_once_with("selftest: the Python suite exceeded 35 minutes and did not finish")

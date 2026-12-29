@@ -1408,11 +1408,20 @@ class LocalResourceAdapter:
         if progress:
             progress("docker")
         engine_budget = self._engine_budget(budget_seconds)
-        inventory, docker_outcomes = self._docker_inventory(
-            min(deadline, time.monotonic() + engine_budget),
-            request.cancellation,
-            scale=max(1.0, engine_budget / self.ENGINE_BASE_BUDGET_SECONDS),
-        )
+        cache_only = deep and directory_cache == "cache_only"
+        if cache_only:
+            inventory = {kind: [] for kind in ("containers", "volumes", "networks", "images", "build_cache")}
+            docker_outcomes = [
+                {"category": "docker_" + kind, "status": "not_measured",
+                 "reason": "fast_mode_engine_inventory_skipped"}
+                for kind in inventory
+            ]
+        else:
+            inventory, docker_outcomes = self._docker_inventory(
+                min(deadline, time.monotonic() + engine_budget),
+                request.cancellation,
+                scale=max(1.0, engine_budget / self.ENGINE_BASE_BUDGET_SECONDS),
+            )
 
         def terminal_snapshot(resources, outcomes, reason):
             terminal = request.terminal_status() or "cancelled"
@@ -1443,16 +1452,10 @@ class LocalResourceAdapter:
         }
         if progress:
             progress("sandbox_paths")
-        # A deep refresh owns the expensive host walk. Avoid spending the
-        # same budget on one ``du`` per managed path before that walk starts;
-        # the collector will persist the ranked rows and the next cache-only
-        # read can answer those sizes without another traversal.
+        # In deep mode the collector owns disk walks and joins measured sizes
+        # back onto the independently observed resource identities.
         path_resources, path_outcomes = self._path_resources(
-            thorough=(
-                thorough and not (deep and directory_cache in {
-                    "refresh", "cache_only",
-                })
-            ),
+            thorough=thorough and not deep,
             deadline=deadline, active_sources=active_sources,
             protected_paths=protected_paths,
             workspace_ownership=workspace_ownership,
@@ -1471,7 +1474,7 @@ class LocalResourceAdapter:
                 "request_ended_after_path_inventory",
             )
         job_resources, job_outcome = self._job_artifact_resources(
-            job_records, thorough=thorough, deadline=deadline,
+            job_records, thorough=thorough and not deep, deadline=deadline,
             cancellation=request.cancellation,
         )
         if request.is_terminal():
@@ -1490,7 +1493,7 @@ class LocalResourceAdapter:
             *path_resources,
             *job_resources,
             *self._docker_resources(
-                inventory, thorough=thorough, deadline=deadline,
+                inventory, thorough=thorough and not deep, deadline=deadline,
                 protected_projects=protected_projects,
                 workspace_ownership=workspace_ownership,
                 cancellation=request.cancellation,
@@ -1501,7 +1504,7 @@ class LocalResourceAdapter:
                 resources, (*docker_outcomes, *path_outcomes, job_outcome),
                 "request_ended_after_typed_inventory",
             )
-        if thorough:
+        if thorough and not deep:
             for path, name in ((Path("/var/log"), "host_logs"), (Path("/var/cache"), "host_package_cache")):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

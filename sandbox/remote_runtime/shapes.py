@@ -142,7 +142,7 @@ VERB_ARGV_SOURCES = {
 
 # Bumped when the fingerprint method changes (not the payloads): a manifest
 # recorded with an older format may be re-recorded under the same protocol.
-FORMAT = 10
+FORMAT = 11
 _EMBEDDED_DEPTH = 2
 
 _KEY_METHODS = frozenset({"get", "pop", "setdefault"})
@@ -385,14 +385,55 @@ def verb_flags(verb: str, root: Path = ROOT) -> list[str]:
     for path in VERB_SOURCES[verb] + VERB_ARGV_SOURCES.get(verb, ()):
         flags: set[str] = set()
         _flags(ast.parse((root / path).read_text(encoding="utf-8")), flags, _EMBEDDED_DEPTH)
+        if verb == "job.exec" and path == "sandbox/cli.py":
+            # A local web launch and a separately negotiated sharing command.
+            # An occurrence in any remote argv builder still counts.
+            flags.difference_update({"--desktop-managed", "--inbox"})
         found.extend(f"{path}:{flag}" for flag in flags)
     return sorted(found)
+
+
+def _job_wire_keys(path: str, entries: list[str]) -> list[str]:
+    """Omit controller bookkeeping from the execution minimum only.
+
+    Keep the complete shapes in the global guard. Include even unknown new
+    sites here by default, including every submission and receipt field.
+    """
+    if path == "sandbox/transports/remote_jobs.py":
+        local = {
+            "RemoteJobTransport._execution_remote:read[runtime_revision]",
+            "RemoteJobTransport._read_ssh_options:options={timeout}",
+            "RemoteJobTransport._read_ssh_options:options[deadline]=",
+            "RemoteJobTransport.status:budget={deadline}",
+            "RemoteJobTransport.submit_server_cli:budget={deadline}",
+            "RemoteJobTransport._submit_deployed:budget={deadline}",
+            "RemoteJobTransport._submit_deployed:budget#2={deadline}",
+            "RemoteJobTransport.artifact_file_chunk:read[provisioned]",
+            # Protocol 40 already labels output pages. Checking those
+            # identities locally adds no new requirement to job submission.
+            "RemoteJobTransport.read_output:read[job_id]",
+            "RemoteJobTransport.read_output:read[stream]",
+        }
+        if "RemoteJobTransport.read_output:read[stream]" in entries:
+            local.add("stream")  # flat index, other sites stay fingerprinted
+        return [key for key in entries if key not in local]
+    if path == "sandbox/commands/jobs_runtime.py":
+        # Saving a file is local. The inline artifact reply moved from a
+        # nested fetch function to the command itself. Keep all its keys.
+        return sorted(key.replace("cmd_job_artifact_get.fetch:return=",
+                                  "cmd_job_artifact_get:result=")
+                      for key in entries if key != "output_file"
+                      and not key.startswith("_download_artifact_file:"))
+    return entries
 
 
 def verb_digest(shapes: dict, verb: str, root: Path = ROOT) -> str:
     """Digest of the shapes and CLI flags one verb's payloads depend on."""
     keys = set(VERB_SOURCES[verb]) | {key for key in shapes if key.startswith("receipt:")}
     subset = {key: shapes.get(key) for key in sorted(keys)}
+    if verb == "job.exec":
+        subset = {key: _job_wire_keys(key, entries) if entries else entries
+                  for key, entries in subset.items()}
     subset["flags"] = verb_flags(verb, root)
     return hashlib.sha256(json.dumps(subset, sort_keys=True).encode()).hexdigest()
 

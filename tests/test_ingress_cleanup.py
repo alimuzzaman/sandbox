@@ -1,11 +1,13 @@
 import unittest
 
-from tests.test_ingress_service import TestIngressServiceMutation
+from tests import test_ingress_service as ingress_fixtures
 
 
 class TestIngressCleanup(unittest.TestCase):
     def fixture(self):
-        helper = TestIngressServiceMutation(methodName="test_cleanup_preserves_drift_and_removes_unchanged")
+        helper = ingress_fixtures.TestIngressServiceMutation(
+            methodName="test_cleanup_preserves_drift_and_removes_unchanged"
+        )
         self.addCleanup(helper.doCleanups)
         return helper, helper.service()
 

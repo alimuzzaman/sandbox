@@ -1227,12 +1227,16 @@ def _emit(payload: dict, as_json: bool) -> None:
 def _emit_storage_groups(report: dict, remote: str | None) -> None:
     """What fills the disk, one line per group, then what no group explains."""
     age = report.get("index_age_seconds")
-    scan = f"sb resources status --remote {remote} --deep --refresh --budget 1800 --detach"
+    target = f" --remote {remote}" if remote else ""
+    scan = f"sb resources status{target} --deep --refresh --budget 1800 --detach"
     if age is None:
         print(f"  no saved scan of this disk yet; start one: {scan}")
     else:
-        partial = "" if report.get("index_complete") else " (that scan did not finish)"
-        print(f"  what uses the space, from the scan saved {age / 3600:.1f} h ago{partial}:")
+        partial = "" if report.get("index_complete") else " (partial coverage)"
+        origin = "this scan" if report.get("index_source") == "scan" else f"the scan saved {age / 3600:.1f} h ago"
+        print(f"  what uses the space, from {origin}{partial}:")
+    if report.get("index_consistent") is False:
+        print("  some directory sizes disagree with their parent; showing the parent totals")
     for item in report.get("groups") or ():
         measured = item.get("bytes")
         size = "not measured" if measured is None else _human_bytes(measured)

@@ -552,6 +552,12 @@ fn error_response((status, error): Failure) -> ProxyResponse {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
     use super::*;
 
     async fn upstream() -> (Url, tokio::task::JoinHandle<()>) {
@@ -759,6 +765,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(redirect.status(), StatusCode::FOUND);
+        upstream_task.abort();
+    }
+
+    /// Starts a chunked POST without Content-Length and sends `size` decoded
+    /// bytes. The body is left open: the terminating chunk is not sent.
+    async fn open_chunked_post(proxy: &Proxy, cookie: &str, size: usize) -> TcpStream {
+        let authority = &proxy.context.authority;
+        let mut stream = TcpStream::connect(authority).await.unwrap();
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{authority}\r\n\
+             Cookie: {cookie}\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let block = vec![b'a'; 64 * 1024];
+        let mut left = size;
+        while left > 0 {
+            let length = left.min(block.len());
+            let prefix = format!("{length:x}\r\n");
+            stream.write_all(prefix.as_bytes()).await.unwrap();
+            stream.write_all(&block[..length]).await.unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+            left -= length;
+        }
+        stream
+    }
+
+    async fn status_line(stream: &mut TcpStream) -> String {
+        let mut status = [0; 12];
+        stream.read_exact(&mut status).await.unwrap();
+        String::from_utf8(status.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_chunked_oversize_is_never_forwarded() {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let seen = Arc::clone(&connections);
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let service = service_fn(|request: Request<Incoming>| async move {
+                    let body = request.into_body().collect().await?.to_bytes();
+                    assert_eq!(body.len(), 2);
+                    Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::new())))
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(socket), service));
+            }
+        });
+        let proxy = Proxy::start().unwrap();
+        proxy.set_backend(Some(Backend::new(url, None).unwrap()));
+        let cookie = format!("{COOKIE_NAME}={}", proxy.context.cookie);
+        let prompt = REQUEST_TIMEOUT / 2;
+
+        // Authentication answers while the body is still open.
+        let mut anonymous = open_chunked_post(&proxy, "other=1", 1).await;
+        let status = timeout(prompt, status_line(&mut anonymous)).await.unwrap();
+        assert_eq!(status, "HTTP/1.1 401");
+
+        let complete = async {
+            let mut stream = open_chunked_post(&proxy, &cookie, MAX_REQUEST_BYTES + 1).await;
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
+            let status = timeout(prompt, status_line(&mut stream)).await.unwrap();
+            assert_eq!(status, "HTTP/1.1 413");
+        };
+        // One byte past the discard limit ends the request at once.
+        let size_bound = async {
+            let mut stream = open_chunked_post(&proxy, &cookie, MAX_DISCARDED_BYTES).await;
+            let early = timeout(Duration::from_millis(500), stream.readable()).await;
+            assert!(early.is_err(), "answered before the discard limit");
+            stream.write_all(b"1\r\na").await.unwrap();
+            let status = timeout(prompt, status_line(&mut stream)).await.unwrap();
+            assert_eq!(status, "HTTP/1.1 413");
+        };
+        // A stalled body below the discard limit ends at the time limit.
+        let time_bound = async {
+            let started = Instant::now();
+            let mut stream = open_chunked_post(&proxy, &cookie, MAX_REQUEST_BYTES + 1).await;
+            let status = timeout(REQUEST_TIMEOUT + prompt, status_line(&mut stream))
+                .await
+                .unwrap();
+            assert_eq!(status, "HTTP/1.1 413");
+            assert!(started.elapsed() >= REQUEST_TIMEOUT);
+        };
+        tokio::join!(complete, size_bound, time_bound);
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+        // The same kind of request within the limit does reach the upstream.
+        let mut small = open_chunked_post(&proxy, &cookie, 2).await;
+        small.write_all(b"0\r\n\r\n").await.unwrap();
+        let status = timeout(prompt, status_line(&mut small)).await.unwrap();
+        assert_eq!(status, "HTTP/1.1 200");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
         upstream_task.abort();
     }
 }

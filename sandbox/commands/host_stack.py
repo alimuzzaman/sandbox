@@ -397,11 +397,11 @@ def _submission_timeout(validated: dict) -> int:
                + 3 * _COMPOSE_PUBLISH_MAX_WAIT_SECONDS)
 
 
-def _submit(argv: list[str], *, environment: dict | None = None) -> str:
+def _submit(argv: list[str], *, environment: dict | None = None, timeout: float = 180) -> str:
     from sandbox.core._paths import BASE
     from sandbox.services.environment import compatible_subprocess_environment
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=180,
+        result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout,
                                 env=compatible_subprocess_environment(
                                     {**(environment or {}), "SANDBOX_HOME": str(BASE)}))
     except subprocess.TimeoutExpired:
@@ -954,6 +954,9 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
         clock.lap("preview")
         checked, _rendered, hostnames = preview(registry.data, state, ports)
         clock.lap("secrets")
+        if checked["secrets"].get("provider_profiles"):
+            from sandbox.hosting.secret_resolution import require_provider_apply_owner
+            require_provider_apply_owner(checked, entry)
         _secrets_gate(checked, generate=bool(getattr(args, "generate_secrets", False)), confirm=True)
         # The remote claim is the last refusal and the first remote change.
         clock.lap("claim")

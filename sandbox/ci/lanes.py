@@ -35,9 +35,9 @@ _WORKSPACE_SUFFIX = re.compile(r"-workspace-[0-9a-f]{14}$")
 _SETUP_ACTION = re.compile(r"[\w.-]+/(?:action-)?setup(?:-|@|$)", re.I)
 
 
-def _memory(limits) -> int:
+def exceeds_shared_memory(limits) -> bool:
     given = dict(str(item).split("=", 1) for item in limits if "=" in str(item)).get("memory", "3g")
-    return int(given[:-1]) * 1024 ** {"k": 1, "m": 2, "g": 3}[given[-1]]
+    return int(given[:-1]) * 1024 ** {"k": 1, "m": 2, "g": 3}[given[-1]] > SHARED_MEMORY
 
 
 def _names(config: dict, key: str, file: str) -> list[str]:
@@ -114,7 +114,7 @@ def refusal(data: dict, job_id: str, *, runtime: str, cells: int = 1, limits=(),
     if cells > 1:
         return "its run has more cells in the same checkout"
     try:
-        if _memory(limits) > SHARED_MEMORY:
+        if exceeds_shared_memory(limits):
             return "it may use more than 3 GB"
         if any(item.startswith("--network") for item in act_args) or _host_sets_network():
             return "its network is already chosen"
@@ -223,3 +223,19 @@ def free_lane(runtime_dir: Path, *, sleep=time.sleep):
     finally:
         for handle in handles:
             handle.close()  # Closing gives the lane back.
+
+
+@contextmanager
+def execution_slot(runtime_dir: Path, project_lock, *, parallel: bool, exclusive: bool):
+    if parallel:
+        with free_lane(runtime_dir) as lane:
+            yield lane
+        return
+
+    with project_lock(runtime_dir / LANES[0]):
+        if exclusive:
+            # While the first lock is held no legacy or named run can start there.
+            with project_lock(runtime_dir / LANES[1]):
+                yield None
+        else:
+            yield None

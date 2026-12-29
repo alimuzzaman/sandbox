@@ -194,7 +194,7 @@ class TestRemoteResourceAdapter(unittest.TestCase):
             '["sudo", "-n", "true"]',
             # A killed sudo leaves the real worker holding the pipe, so the
             # probe must end the whole process group to keep its budget.
-            "os.killpg(os.getpgid(process.pid), signal.SIGKILL)",
+            "os.killpg(process.pid, signal.SIGKILL)",
             "directory_measurement_timed_out_with_partial",
             "resource_thorough = thorough and not deep_requested",
         ):
@@ -569,13 +569,13 @@ class TestRemoteResourceAdapter(unittest.TestCase):
                 return 0, "{}", ""
             raise AssertionError(argv)
 
-        def walk_rows(argv, _timeout, multiplier, _keep_prefixes=()):
+        def walk_rows(argv, _timeout, multiplier, _keep_prefixes=(), **_kwargs):
             commands.append(tuple(argv))
             if "/gdu" in argv:
-                return [], False
+                return [], "unavailable"
             return [
                 (10240 * multiplier, "/var"), (51200 * multiplier, "/"),
-            ], True
+            ], "complete"
 
         namespace["run"] = run
         namespace["walk_rows"] = walk_rows
@@ -764,6 +764,10 @@ class TestRemoteProbeResilience(unittest.TestCase):
         }).split("\nACTIONS = {", 1)[0]
         namespace = {}
         exec(source, namespace)
+        spawn = namespace["spawn"]
+        namespace["spawn"] = lambda argv, stderr=subprocess.PIPE: spawn(
+            argv, stderr, synthetic_environment(),
+        )
         return namespace
 
     @staticmethod
@@ -887,12 +891,11 @@ class TestRemoteProbeResilience(unittest.TestCase):
                 if generator.random() < 0.2:
                     path += "/"
                 rows.append((generator.randint(1, 1000), path))
-            paths = {os.path.normpath(path) for _size, path in rows}
+            paths = {os.path.normpath(path): size for size, path in rows}
             expected = sum(
-                size for size, path in rows
+                size for path, size in paths.items()
                 if not any(
-                    parent != os.path.normpath(path)
-                    and os.path.normpath(path).startswith(parent.rstrip("/") + os.sep)
+                    parent != path and path.startswith(parent.rstrip("/") + os.sep)
                     for parent in paths
                 )
             )
@@ -1013,7 +1016,7 @@ class TestRemoteProbeResilience(unittest.TestCase):
         self.assertIn((1024, "/home/alim/sandbox/deploy-src/ws"), rows)
         self.assertIn((2048 * 1024, "/var"), rows)
         self.assertNotIn((1024, "/tmp"), rows)
-        self.assertTrue(complete)
+        self.assertEqual(complete, "complete")
 
     def test_a_file_that_vanishes_during_the_walk_leaves_it_complete(self):
         namespace = self._probe_namespace()
@@ -1021,13 +1024,24 @@ class TestRemoteProbeResilience(unittest.TestCase):
         walk = lambda script: namespace["walk_rows"](
             ["sh", "-c", "printf '2048 /\\n'; " + script], 20, 1024)
         gone = "echo \"du: cannot access '/a/b': No such file or directory\" >&2; "
-        self.assertEqual(walk(gone + "exit 1"), ([(2048 * 1024, "/")], True))
-        self.assertFalse(walk(gone + "echo \"du: cannot read '/r': Permission denied\" >&2; exit 1")[1])
-        self.assertFalse(walk("exit 1")[1])
-        self.assertFalse(walk(gone + "exit 124")[1])
+        self.assertEqual(walk(gone + "exit 1"), ([(2048 * 1024, "/")], "complete"))
+        self.assertEqual(walk(gone + "echo \"du: cannot read '/r': Permission denied\" >&2; exit 1")[1], "unavailable")
+        self.assertEqual(walk("exit 1")[1], "unavailable")
+        self.assertEqual(walk(gone + "exit 124")[1], "timed_out")
         # More messages than a pipe holds must not stop the walk.
         many = "i=0; while [ $i -lt 4000 ]; do " + gone + "i=$((i+1)); done; "
         self.assertEqual(walk(many + "printf '4096 /z\\n'; exit 1")[0][-1], (4096 * 1024, "/z"))
+
+    def test_walk_with_an_unterminated_line_returns_completed_rows_on_deadline(self):
+        namespace = self._probe_namespace()
+        start = time.monotonic()
+        rows, state = namespace["walk_rows"](
+            ["sh", "-c", "printf '4 /fixture\\n'; printf '8 /unfinished'; sleep 10"],
+            0.2, 1024, keep_paths={"/fixture"},
+        )
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(rows, [(4096, "/fixture")])
+        self.assertEqual(state, "timed_out")
 
     def test_a_truncated_walk_never_replaces_a_complete_one(self):
         namespace = self._probe_namespace()
@@ -1035,10 +1049,10 @@ class TestRemoteProbeResilience(unittest.TestCase):
         stored = {"mounts": {"/": dict(old)}}
         namespace["directory_cache_write"] = lambda payload: stored.update(payload) or True
         namespace["directory_cache_read"] = lambda: stored
-        namespace["walk_rows"] = lambda *_args, **_kwargs: ([(4096, "/var")], False)
+        namespace["walk_rows"] = lambda *_args, **_kwargs: ([(4096, "/var")], "timed_out")
         self.assertFalse(namespace["directory_index"]("/", ["du"], 1024, 5, ())["complete"])
         self.assertEqual(stored["mounts"]["/"], old)
-        namespace["walk_rows"] = lambda *_args, **_kwargs: ([(4096, "/")], True)
+        namespace["walk_rows"] = lambda *_args, **_kwargs: ([(4096, "/")], "complete")
         namespace["directory_index"]("/", ["du"], 1024, 5, ())
         self.assertEqual(stored["mounts"]["/"]["rows"], [[4096, "/"]])
 
@@ -1051,7 +1065,7 @@ class TestRemoteProbeResilience(unittest.TestCase):
 
         def walk(*_args, **_kwargs):
             stored["mounts"]["/"] = whole  # another process finished its walk
-            return [(4096, "/var")], False
+            return [(4096, "/var")], "timed_out"
 
         namespace["walk_rows"] = walk
         namespace["directory_index"]("/", ["du"], 1024, 5, ())
@@ -1063,7 +1077,7 @@ class TestRemoteProbeResilience(unittest.TestCase):
                   "  print(f'4\\t/h/deploy-src/w{c}/d{d}')")
         rows, complete = namespace["walk_rows"](
             [sys.executable, "-c", script], 60, 1024, ("/h/deploy-src",))
-        self.assertEqual((len(rows), complete), (25000, True))
+        self.assertEqual((len(rows), complete), (25000, "complete"))
 
     def test_small_job_directories_take_no_rows(self):
         # xspeed-dev has 53,000 of them, which filled the row limit every time.
@@ -1072,7 +1086,7 @@ class TestRemoteProbeResilience(unittest.TestCase):
         big, small, other = runtime + "/jobs/big", runtime + "/jobs/small", runtime + "/hosts/x"
         rows, complete = namespace["walk_rows"](
             ["printf", f"40000 {big}\n4 {small}\n4 {other}\n"], 20, 1024, (runtime,))
-        self.assertEqual(([path for _size, path in rows], complete), ([big, other], True))
+        self.assertEqual(([path for _size, path in rows], complete), ([big, other], "complete"))
         # A path asked for by name still gets its answer.
         rows, _complete = namespace["walk_rows"](["printf", f"4 {small}\n"], 20, 1024, (small,))
         self.assertEqual(rows, [(4096, small)])
@@ -1103,7 +1117,7 @@ class TestRemoteProbeResilience(unittest.TestCase):
         namespace["directory_cache_write"] = lambda payload: stored.update(payload) or True
         namespace["directory_cache_read"] = lambda: stored or None
         namespace["walk_rows"] = lambda *_args, **_kwargs: (
-            [(4096, "/var"), (8192, "/")], True,
+            [(4096, "/var"), (8192, "/")], "complete",
         )
         fresh = namespace["directory_index"]("/", ["du"], 1024, 5, ())
         self.assertEqual(fresh["source"], "scan")
@@ -1115,6 +1129,84 @@ class TestRemoteProbeResilience(unittest.TestCase):
         self.assertEqual(cached["source"], "cache")
         self.assertEqual(cached["rows"], [(4096, "/var"), (8192, "/")])
         self.assertFalse(cached["stale"])
+
+    def test_reclaim_totals_use_indexed_checkout_and_volume_sizes(self):
+        import tempfile
+
+        from sandbox.resources.reclaim import build_report
+
+        namespace = self._probe_namespace()
+        now = time.time()
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            deploy, runtime = home / "deploy-src", home / "runtime"
+            checkout = deploy / "acme-workspace-orphan"
+            retained = deploy / "sandbox-host-retained"
+            checkout.mkdir(parents=True)
+            retained.mkdir()
+            retired_at = now - 10 * 86400
+            os.utime(checkout, (retired_at, retired_at))
+            volume_name = "sandbox-acme-workspace-orphan_node_modules"
+            mountpoint = str(home / "engine" / volume_name / "_data")
+            namespace.update(DEPLOY=deploy, RUNTIME=runtime, LEASE_DIR=runtime / "leases")
+            namespace["directory_cache_read"] = lambda: {"mounts": {
+                "/": {
+                    "created_at": now, "complete": True,
+                    "rows": [[1048576, "/"], [1024, mountpoint]],
+                    "managed_rows": [[65536, str(checkout)], [32768, mountpoint]],
+                },
+                str(home): {
+                    "created_at": now, "complete": True,
+                    "rows": [[8192, str(retained)]],
+                },
+            }}
+            no_walk = mock.Mock(side_effect=AssertionError("unexpected directory walk"))
+            namespace.update(walk_rows=no_walk, index_paths=no_walk, run=no_walk)
+            index = namespace["directory_index"]("/", [], 1024, 5, ())
+            self.assertEqual(index["source"], "cache")
+
+            block = namespace["reclaim_inventory"](
+                {"volumes": [{"Name": volume_name, "Mountpoint": mountpoint}]},
+                {}, {}, {"records": []}, True, True, index_only=True,
+            )
+
+        no_walk.assert_not_called()
+        report = build_report(block, None, now=now)
+        entries = {entry["name"]: entry for entry in report["entries"]}
+        self.assertEqual(entries[checkout.name]["size_bytes"], 65536)
+        self.assertEqual(entries[retained.name]["size_state"], "cached")
+        self.assertIn("cached_size", entries[retained.name]["evidence"])
+        self.assertEqual(entries[retained.name]["class"], "PROTECTED")
+        self.assertEqual(report["volumes"]["records"][0]["size_bytes"], 32768)
+        self.assertEqual(report["tiers"]["safe"], {"candidates": 2, "bytes": 98304})
+
+    def test_second_selected_mount_preserves_partial_directory_evidence(self):
+        namespace = self._probe_namespace()
+        rows = [
+            {
+                "source": source, "mount_point": mount, "device": device,
+                "total_bytes": 50000, "used_bytes": 32000,
+                "available_bytes": 18000, "writable": True,
+            }
+            for source, mount, device in (("root", "/", "8:1"), ("data", "/data", "8:2"))
+        ]
+        namespace["df_rows"] = lambda: (rows, "complete")
+        namespace["docker_data_root"] = lambda: Path("/data/docker")
+        namespace["run"] = lambda *_args: (127, "", "unavailable")
+        namespace["directory_cache_read"] = lambda: None
+        namespace["directory_cache_write"] = lambda _payload: True
+
+        def walk(argv, _timeout, _multiplier, _prefixes, **_kwargs):
+            if argv[-1] == "/data":
+                return [(4096, "/data/docker")], "unavailable"
+            return [(8192, "/")], "complete"
+
+        namespace["walk_rows"] = walk
+        report = namespace["deep_attribution"](rows[0])
+        self.assertEqual([item["status"] for item in report["filesystems"]], ["complete", "partial"])
+        self.assertFalse(report["directory_index"]["complete"])
+        self.assertEqual(report["reconciliation"]["directory_allocated_bytes"], 12288)
+        self.assertIn("directory_measurement_failed_with_partial", [item["reason"] for item in report["coverage"]])
 
     def test_fast_mode_never_walks_and_says_the_index_is_missing(self):
         namespace = self._probe_namespace({
@@ -1171,14 +1263,15 @@ class TestRemoteProbeResilience(unittest.TestCase):
 
     def test_storage_groups_name_every_large_user_and_leave_a_small_rest(self):
         report, groups = self._groups(self.HOST_ROWS)
-        self.assertEqual(groups["docker_images"], 120)  # 120 + 200 - volumes - cache
+        self.assertEqual(groups["docker_images"], 220)  # 120 + 200 - volumes
         self.assertEqual(groups["docker_build_cache"], 100)
         self.assertEqual(groups["docker_volumes"], 100)
         self.assertEqual(groups["workspaces"], 65)
         self.assertEqual(groups["deploy_sources"], 30)
         self.assertEqual(groups["hosted_stacks"], 70)
         self.assertEqual(groups["miu"], 100)  # its own subfolder once, "miura" never
-        self.assertEqual(sum(groups.values()), 900)
+        self.assertEqual(report["grouped_bytes"], 900)
+        self.assertEqual(sum(row["bytes"] for row in report["groups"] if row["capacity_accounted"]), 900)
         self.assertEqual(report["unexplained_bytes"], 100)
         self.assertEqual((report["index_age_seconds"] // 60, report["index_complete"]), (60, True))
 
@@ -1192,17 +1285,26 @@ class TestRemoteProbeResilience(unittest.TestCase):
         report, groups = self._groups(self.HOST_ROWS, cache=(124, "", ""))
         self.assertIsNone(groups["docker_build_cache"])
         self.assertEqual(groups["docker_images"], 220)
-        self.assertIn("build cache included", report["groups"][0]["label"])
+        self.assertIn("including build cache", report["groups"][0]["label"])
         report, groups = self._groups({"/var/lib/docker/volumes": 100}, complete=False)
-        self.assertEqual((groups["docker_volumes"], groups["miu"], groups["system"]), (100, 0, None))
+        self.assertEqual((groups["docker_volumes"], groups["miu"], groups["system"]), (100, None, None))
         self.assertIsNone(groups["docker_images"])
         report, groups = self._groups(None)
         self.assertIsNone(report["index_age_seconds"])
         self.assertEqual(report["unexplained_bytes"], 1000)
 
     def test_the_build_cache_is_read_in_decimal_units(self):
-        _report, groups = self._groups(self.HOST_ROWS, cache=(0, "Shared:\t1GB\nTotal:\t\t25.27GB\n", ""))
+        report, groups = self._groups(self.HOST_ROWS, cache=(0, "Shared:\t1GB\nTotal:\t\t25.27GB\n", ""))
         self.assertEqual(groups["docker_build_cache"], 25_270_000_000)
+        self.assertEqual(report["grouped_bytes"], 900)
+        self.assertEqual(report["overage_bytes"], 0)
+
+    def test_storage_groups_partition_nested_and_inconsistent_cached_rows(self):
+        report, groups = self._groups({**self.HOST_ROWS, "/home/miu": 300})
+        self.assertFalse(report["index_consistent"])
+        self.assertEqual(report["grouped_bytes"], 900)
+        self.assertEqual(groups["home_other"], 330)
+        self.assertIsNone(groups["workspaces"])
 
     def test_a_probe_stopped_in_its_first_step_already_sent_the_groups(self):
         namespace = self._probe_namespace({
@@ -1210,7 +1312,7 @@ class TestRemoteProbeResilience(unittest.TestCase):
             "managed_host": True, "remote_name": "remote-a", "storage_groups": True})
         sent = []
         namespace["emit"] = lambda payload: sent.append(json.loads(json.dumps(payload)))
-        namespace["storage_groups"] = lambda used: {"groups": [], "unexplained_bytes": used}
+        namespace["storage_groups"] = lambda used, **_kwargs: {"groups": [], "unexplained_bytes": used}
 
         def stopped():
             raise KeyboardInterrupt

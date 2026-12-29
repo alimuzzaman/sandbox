@@ -10,7 +10,7 @@ from sandbox import cli
 from sandbox.application.job_wait import PENDING_EXIT_CODE, wait_exit_code, wait_for_receipt
 from sandbox.commands import jobs_runtime
 from sandbox.core import _remote as sr
-from sandbox.transports.remote_jobs import RemoteJobTransport, TailnetSshCheckRequired
+from sandbox.transports.remote_jobs import RemoteJobTransport, RemoteSshTimeout, TailnetSshCheckRequired
 from tests.test_joined_ssh_denied import CHECK_PROMPT, JOINED, POLICY_REFUSAL
 
 HOME_COMMAND = "echo ${SANDBOX_HOME:-$HOME/sandbox}"
@@ -224,6 +224,84 @@ class AcceptedWaitResilienceTests(unittest.TestCase):
         self.assertEqual(accepted["job_id"], JOB)
         self.assertEqual(accepted["status"], "pending")
         self.assertEqual(wait_exit_code(accepted), PENDING_EXIT_CODE)
+
+
+class ReadBudgetTests(unittest.TestCase):
+    def test_remote_status_and_output_share_their_budget_with_registration_adoption(self):
+        for read, elapsed in (("status", .75), ("read_output", .75), ("read_output", 1)):
+            with self.subTest(read=read, elapsed=elapsed):
+                clock, calls = FakeClock(), []
+
+                def adopt(_name, record, *, budget_seconds):
+                    calls.append(("adoption", budget_seconds))
+                    clock.sleep(elapsed)
+                    return record
+
+                def ssh(_remote, _command, *, timeout, deadline):
+                    calls.append(("ssh", timeout, deadline))
+                    if read == "read_output":
+                        payload = {"ok": True, "job_id": JOB, "stream": "combined", "data": ""}
+                    else:
+                        payload = {"ok": True, "job_id": JOB, "lifecycle": "succeeded"}
+                    return subprocess.CompletedProcess([], 0, stdout=json.dumps(payload))
+
+                transport = RemoteJobTransport(deploy=None, ssh_run=ssh, remote_lookup=sr.get_remote)
+                with mock.patch.object(sr.time, "monotonic", clock), \
+                        mock.patch.object(sr, "_remote_block", return_value={"vps": REMOTE}), \
+                        mock.patch("sandbox.remote_runtime.join_adoption.needs_adoption", return_value=True), \
+                        mock.patch("sandbox.remote_runtime.join_adoption.adopt_missing", side_effect=adopt):
+                    if elapsed == 1:
+                        with self.assertRaises(RemoteSshTimeout):
+                            transport.read_output("vps", JOB, budget_seconds=1)
+                        self.assertEqual(calls, [("adoption", 1)])
+                    else:
+                        self.assertTrue(getattr(transport, read)("vps", JOB, budget_seconds=1)["ok"])
+                        self.assertEqual(calls, [("adoption", 1), ("ssh", .25, 1)])
+
+    def test_http_fallback_and_ssh_share_the_status_budget(self):
+        clock = FakeClock()
+
+        def control_read(_remote, _argv, timeout):
+            self.assertEqual(timeout, 1)
+            clock.sleep(.75)
+            return None
+
+        def path(_remote):
+            self.fail("a budgeted cold read should use the staged shell word")
+
+        path.control_read = control_read
+        path.shell_word = lambda _remote: "sb"
+        calls = []
+
+        def ssh(_remote, command, timeout):
+            calls.append((command, timeout))
+            return RESET
+
+        transport = RemoteJobTransport(deploy=None, ssh_run=ssh, remote_lookup=lambda _: REMOTE,
+                                       remote_sb_path=path)
+        with mock.patch("sandbox.transports.remote_jobs.time.monotonic", clock):
+            result = transport.status("vps", JOB, budget_seconds=1)
+        self.assertEqual(calls, [(f"sb job-status {JOB} --json", .25)])
+        self.assertEqual(result["lifecycle"], "unknown")
+
+    def test_openssh_timeout_is_typed_and_control_is_sent_only_once(self):
+        calls = []
+
+        def ssh(_remote, command, timeout):
+            calls.append(command)
+            return CONNECT_TIMEOUT
+
+        transport = RemoteJobTransport(deploy=None, ssh_run=ssh, remote_lookup=lambda _: REMOTE)
+        result = transport.status("vps", JOB)
+        self.assertEqual((result["code"], result["job_id"]), ("remote_ssh_timeout", JOB))
+        self.assertTrue(result["retryable"])
+        self.assertNotIn("203.0.113.7", str(result))
+        self.assertEqual(calls, [f"sb job-status {JOB} --json"])
+
+        with self.assertRaises(RemoteSshTimeout) as raised:
+            transport.control("vps", ["job-cancel", JOB])
+        self.assertFalse(raised.exception.retryable)
+        self.assertEqual(calls[1:], [f"sb job-cancel {JOB} --json"])
 
 
 if __name__ == "__main__":

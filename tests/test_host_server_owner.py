@@ -276,7 +276,7 @@ class DispatchTests(unittest.TestCase):
         self.submit.assert_called_once()
 
 
-class OwnerTargetTests(unittest.TestCase):
+class _OwnerTargetFixture(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.owner = sdk.ServerCliOwner(os.geteuid(), str(self.home), str(self.home),
@@ -290,6 +290,37 @@ class OwnerTargetTests(unittest.TestCase):
         self.selected_context = self.enterContext(patch.object(sdk, "server_cli_context_if_selected", return_value=self.context))
         self.entry = targets.selected_owner_target("box")
 
+    def _assert_fixed_recipient_writer(self, *, parent_exists):
+        from sandbox.commands.hosting import _write_remote_text
+        from sandbox.core._hosting import HostingError
+        from tests.subprocess_support import run_test_process
+        import stat
+
+        def run(owner, command, *, timeout, input_data):
+            return run_test_process(shlex.split(command), input=input_data,
+                env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
+                capture_output=True, timeout=5)
+
+        destination = self.home / "runtime/hosts/project/dev/recipient.txt"
+        self.assertEqual(destination.parent.exists(), parent_exists)
+        self.assertFalse(destination.exists())
+        with patch.object(sdk, "owner_process", side_effect=run):
+            _write_remote_text(self.entry, str(destination), "synthetic-private-recipient")
+            self.assertEqual(destination.read_text(), "synthetic-private-recipient")
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o600)
+            linked = destination.with_name("linked.txt")
+            linked.symlink_to(destination)
+            with self.assertRaises(HostingError):
+                _write_remote_text(self.entry, str(linked), "unintended-write")
+            self.assertEqual(destination.read_text(), "synthetic-private-recipient")
+            linked.unlink()
+            os.link(destination, linked)
+            with self.assertRaises(HostingError):
+                _write_remote_text(self.entry, str(linked), "unintended-write")
+            self.assertEqual(destination.read_text(), "synthetic-private-recipient")
+
+
+class OwnerTargetTests(_OwnerTargetFixture):
     def test_only_original_alias_selects_owner_and_no_dict_can_grant_it(self):
         self.assertIsNone(targets.selected_owner_target("different-alias"))
         self.assertFalse(targets.is_owner_target({"owner": self.owner, "local": True}))
@@ -424,32 +455,10 @@ class OwnerTargetTests(unittest.TestCase):
         release.assert_not_called()
 
     def test_fixed_recipient_writer_persists_only_private_intended_file_and_rejects_links(self):
-        from sandbox.commands.hosting import _write_remote_text
-        from sandbox.core._hosting import HostingError
-        from tests.subprocess_support import run_test_process
-        import stat
-        def run(owner, command, *, timeout, input_data):
-            return run_test_process(shlex.split(command), input=input_data,
-                env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
-                capture_output=True, timeout=5)
-        destination = self.home / "runtime/hosts/project/dev/recipient.txt"
-        with patch.object(sdk, "owner_process", side_effect=run):
-            _write_remote_text(self.entry, str(destination), "synthetic-private-recipient")
-            self.assertEqual(destination.read_text(), "synthetic-private-recipient")
-            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o600)
-            linked = destination.with_name("linked.txt")
-            linked.symlink_to(destination)
-            with self.assertRaises(HostingError):
-                _write_remote_text(self.entry, str(linked), "unintended-write")
-            self.assertEqual(destination.read_text(), "synthetic-private-recipient")
-            linked.unlink()
-            os.link(destination, linked)
-            with self.assertRaises(HostingError):
-                _write_remote_text(self.entry, str(linked), "unintended-write")
-            self.assertEqual(destination.read_text(), "synthetic-private-recipient")
+        self._assert_fixed_recipient_writer(parent_exists=False)
 
 
-class ServerSelectionTests(OwnerTargetTests):
+class ServerSelectionTests(_OwnerTargetFixture):
     def setUp(self):
         super().setUp()
         self.source = self.home / "deploy-src/hosts/project"
@@ -495,6 +504,9 @@ class ServerSelectionTests(OwnerTargetTests):
         # A Linux machine running these tests has a real engine socket.
         self.socket = self.enterContext(patch(
             "sandbox.hosting.docker_engine_read.resolve_owner_socket", return_value=None))
+
+    def test_fixed_recipient_writer_persists_only_private_intended_file_and_rejects_links(self):
+        self._assert_fixed_recipient_writer(parent_exists=True)
 
     def test_a_deploy_folder_other_accounts_can_write_to_names_its_fix(self):
         self.source.chmod(0o775)

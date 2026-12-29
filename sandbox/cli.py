@@ -789,6 +789,8 @@ Per-project (each plugin carries its own sandbox.config.json):
 
     web = sub.add_parser("web",
         help="Serve the browser dashboard (this machine only, or the tailnet with --host tailscale)")
+    web.add_argument("--desktop-managed", action="store_true",
+        help="serve a private loopback dashboard for the desktop app until its input pipe closes")
     web.add_argument("--host", action="append", default=None,
         help="address to listen on: an IP, or 'tailscale' for this machine's tailnet "
              "address, which gives every tailnet device full control; repeat to listen "
@@ -1259,7 +1261,9 @@ Per-project (each plugin carries its own sandbox.config.json):
              "stack's expiry to this. host share create: the link's "
              "lifetime (default 7d, at most 30d)")
     host_p.add_argument("--stack", dest="stack", default=None, metavar="SLUG",
-        help="host share create|list|revoke: the stack page of this recorded stack")
+        help="host share create|list|revoke: the recorded stack")
+    host_p.add_argument("--inbox", action="store_true",
+        help="host share create|list|revoke: only read-only Mailpit inbox links and their sessions")
     host_p.add_argument("--path", dest="share_path", default=None, metavar="/PREFIX/",
         help="host share create: share one folder (ending in /) or one page instead of the whole site")
     host_p.add_argument("--entry", dest="entry", default=None, metavar="NAME",
@@ -2052,7 +2056,10 @@ Per-project (each plugin carries its own sandbox.config.json):
     archive_plugin_check = (
         args.cmd == "plugin-check" and bool(getattr(args, "archive", None))
     )
-    predispatch_skip = covered_creation or archive_plugin_check or (
+    # The desktop may select a fresh application directory. Merely opening
+    # the panel must never move a legacy installation there or regenerate it.
+    managed_web = args.cmd == "web" and getattr(args, "desktop_managed", False)
+    predispatch_skip = covered_creation or archive_plugin_check or managed_web or (
         args.cmd == "wp" and (bool(getattr(args, "remote", None)) or bool(getattr(args, "stack", None)))
     ) or bool(
         command_spec is not None

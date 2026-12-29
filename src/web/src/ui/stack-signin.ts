@@ -68,10 +68,8 @@ export function stackSignInAction(stack: StackSignInTarget): string {
   }
   const pending = pendingSignIns.has(signInKey(stack.remote, stack.slug));
   const host = primarySignInHost(stack);
-  const hostAttrs = host
-    ? ` data-host="${esc(host)}" onpointerenter="sb.preconnectSignIn(this)" onfocus="sb.preconnectSignIn(this)"`
-    : "";
-  return `<div class="mt-2 text-left sm:text-right"><button type="button" data-signin data-remote="${esc(stack.remote)}" data-stack="${esc(stack.slug)}"${hostAttrs} ${pending ? "disabled" : ""} onclick="sb.signInStack(this)" class="text-[13px] text-blue-700 hover:underline dark:text-blue-300">${pending ? "Opening WordPress admin…" : "WordPress admin"}</button><p role="status" class="mt-0.5 text-[11px] ${quiet}">${pending ? "Waiting for the one-time sign-in response." : "Opens a fresh one-time login."}</p></div>`;
+  const hostAttrs = host ? ` data-host="${esc(host)}"` : "";
+  return `<div class="mt-2 text-left sm:text-right"><button type="button" data-signin data-remote="${esc(stack.remote)}" data-stack="${esc(stack.slug)}"${hostAttrs} ${pending ? "disabled" : ""} class="text-[13px] text-blue-700 hover:underline dark:text-blue-300">${pending ? "Opening WordPress admin…" : "WordPress admin"}</button><p role="status" class="mt-0.5 text-[11px] ${quiet}">${pending ? "Waiting for the one-time sign-in response." : "Opens a fresh one-time login."}</p></div>`;
 }
 
 export function signInPendingPage(stack: string): string {
@@ -88,20 +86,55 @@ export function advancePendingPage(doc: Document | null | undefined, user: strin
   if (note) note.textContent = `One-time sign-in ready for ${user}. Signing into WordPress…`;
 }
 
+function showDesktopSignInLink(url: URL): void {
+  const dialog = document.createElement("dialog");
+  dialog.className = `m-auto max-w-sm p-5 ${theme.panel}`;
+  dialog.setAttribute("aria-label", "WordPress sign-in ready");
+  dialog.innerHTML = `<p class="${theme.label}">Continue to WordPress admin in your browser.</p>
+    <form method="dialog" class="mt-4 flex flex-wrap items-center justify-end gap-2">
+      <button type="submit" class="${theme.button}">Cancel</button>
+      <a class="${theme.primary}" rel="noreferrer" autofocus>Open WordPress admin</a>
+    </form>`;
+  const link = dialog.querySelector("a")!;
+  link.href = url.href;
+  // Give the desktop shell the native anchor navigation before dismissing it.
+  link.addEventListener("click", () => setTimeout(() => dialog.close(), 0), { once: true });
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+export function initStackSignIn(detail: HTMLElement): void {
+  const preconnect = (event: Event): void => {
+    const button = event.target;
+    if (button instanceof HTMLButtonElement && button.matches("[data-signin][data-host]")) preconnectSignIn(button);
+  };
+  detail.addEventListener("focus", preconnect, true);
+  detail.addEventListener("pointerenter", preconnect, true);
+  detail.addEventListener("click", event => {
+    if (!(event.target instanceof Element)) return;
+    const button = event.target.closest<HTMLButtonElement>("button[data-signin]");
+    if (button && !button.matches(":disabled")) void signInStack(button);
+  });
+}
+
 export async function signInStack(button: HTMLButtonElement): Promise<void> {
   const remote = button.dataset.remote, stack = button.dataset.stack;
   if (!remote || !stack || button.disabled) return;
   const key = signInKey(remote, stack);
   if (pendingSignIns.has(key)) { toast('WordPress sign-in is already pending for this stack.', 'info'); return; }
-  const tab = window.open('about:blank', '_blank');
-  if (!tab) { toast('Allow popups to open WordPress admin.', 'err'); return; }
-  try {
-    tab.document.open();
-    tab.document.write(signInPendingPage(stack));
-    tab.document.close();
-    injectPopupPreconnect(tab, button.dataset.host || null);
-  } catch { /* ignore restricted popup documents */ }
-  tab.opener = null;
+  let tab: Window | null = null;
+  if (!window.sandboxDesktop) {
+    tab = window.open('about:blank', '_blank');
+    if (!tab) { toast('Allow popups to open WordPress admin.', 'err'); return; }
+    try {
+      tab.document.open();
+      tab.document.write(signInPendingPage(stack));
+      tab.document.close();
+      injectPopupPreconnect(tab, button.dataset.host || null);
+    } catch { /* ignore restricted popup documents */ }
+    tab.opener = null;
+  }
   pendingSignIns.add(key);
   button.disabled = true;
   button.textContent = 'Opening WordPress admin…';
@@ -110,10 +143,12 @@ export async function signInStack(button: HTMLButtonElement): Promise<void> {
     if (!result.ok) throw new Error(result.message);
     const url = new URL(result.url);
     if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid sign-in response.');
-    try { advancePendingPage(tab.document, result.user); } catch { /* ignore restricted popup documents */ }
-    tab.location.replace(url.href);
+    if (tab) {
+      try { advancePendingPage(tab.document, result.user); } catch { /* ignore restricted popup documents */ }
+      tab.location.replace(url.href);
+    } else showDesktopSignInLink(url);
   } catch (error) {
-    tab.close();
+    tab?.close();
     toast(error instanceof Error ? error.message : 'Sign-in unavailable. Check this stack\'s WordPress autologin setup.', 'err');
   } finally {
     pendingSignIns.delete(key);

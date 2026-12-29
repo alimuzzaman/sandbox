@@ -326,6 +326,21 @@ allocations live on the remote under `$SANDBOX_HOME/runtime/network-ranges/`
   public admission refusal's `allocation_table`. A stack killed any other
   way keeps its subnets, attributed and counted, until one of those runs. A
   host with no range state runs none of this.
+- On a host with assigned ranges, `host apply` and `host stack up` allocate
+  IPv4 subnets for new hosted Compose networks and for temporary blue-green
+  side networks. Compose applies each grant through its generated override.
+  External networks, explicit IPAM, IPv6-only networks, and the live addresses
+  of existing owned networks are preserved. A hosted network reuses its grant
+  on reapply. If its recorded subnet conflicts with Docker inventory, or a
+  different owner holds the Docker name, apply refuses with
+  `range_network_collision`. Inspect the target and `remote network-range
+  list` to resolve the conflict. An allocation refusal keeps the current
+  runtime environment, Compose override, allocation and network in place.
+- Hosted allocations appear as `owner_kind: hosted` in the range listing.
+  Long Compose project names use a stable digest in allocation identifiers.
+  Stack down, expiry reap and host destroy release grants after confirming the
+  owned networks are gone. A fully removed blue-green side releases its own
+  allocation separately.
 
 The Docker-pool transaction also treats a client-side timeout as an unknown
 outcome. The safe error omits the generated transaction command (including its
@@ -547,6 +562,11 @@ There is no built-in base: when it is unset, `--expose` (and MCP
 DNS for that hostname must already point at the VPS. In MCP, `remote_deploy(...)`
 defaults to `ensure=true` and `expose=true`, so agents get the full remote instance and
 public URL path unless they explicitly opt out.
+
+WordPress apply uses the configured source and activation state for each declared
+plugin slug, including paths such as `./plugins/my-plugin`. `--plugin-slug` selects
+the slug for the ad-hoc root-plugin fallback when that slug is absent from the
+resolved plugin map. An existing link to another source stays in place.
 
 Remote `ensure` runs one bounded, non-multiplexed SSH liveness probe before source
 deployment. If the probe fails, it returns `remote_unreachable` with the safe state
@@ -829,6 +849,69 @@ reports names only; `--generate` creates declared generated values and `--set KE
 stores a required value through a hidden prompt. `./sb host apply --generate` creates the
 missing generated values too, also when the apply runs as a job on the server. A missing
 required value still stops the apply.
+
+### Infisical-backed Compose inputs
+
+An environment can bind up to eight of its required source names to exact
+[Infisical use profiles](secret-inspection.md#infisical-sources-over-tailscale).
+For example, add this to the environment in `sandbox.hosting.yml`:
+
+```yaml
+secrets:
+  required:
+    APP_PASSWORD:
+      source: APP_PASSWORD_SOURCE
+      provider_profile: app-database
+```
+
+Declare the corresponding profile alongside the registered Infisical source
+in the Sandbox project configuration:
+
+```yaml
+secrets:
+  useProfiles:
+    app-database:
+      consumer: hosting
+      source: database-item
+      key: DATABASE_PASSWORD
+      project: example-app
+      environment: production
+      destination: APP_PASSWORD
+```
+
+The profile names the exact Infisical key from `secrets.sources.database-item`.
+The project, hosting environment, and Compose destination must match the
+manifest. Set `deploy.require_clean: true` and use a reviewed Compose source
+that is trusted to receive the value. The deployment owner registers the
+provider credential on the server with `sb secrets credential-set`, using
+`--project-dir` for the directory containing the hosting manifest or, for a
+rendered stack, the original template on that server. The credential is bound
+to that canonical directory. Review the configuration and place the credential
+again when its authority changes. Use a controller release with hosting
+profile support, which is included in the normal runtime revision digest.
+
+`sb host validate` checks the declaration without reading the provider.
+`sb host secrets` and plans use the broker to check availability and report
+names and status. `sb host secrets --set` refuses a provider-backed source name.
+Server-owner apply and stack up check provider access before reserving a
+target, publishing source, generating local values, or starting a deployment.
+An unknown or mismatched profile returns `hosting_secret_profile_denied`.
+A denied, missing, empty, or unreachable item returns `hosting_secret_unavailable`
+with a bounded reason code. Explicit provider bindings have no environment or
+personal-file fallback. Source names without a provider binding use the usual
+hosting resolution.
+
+The broker keeps audit entries to names and status. The approved item goes to
+the existing owner-only Compose environment file. Hosting uses the credential
+backend already installed on the server. Use nonempty single-line
+text without control characters, single quotes, or backslashes. These profiles
+are for ordinary server-owner Compose apply with protected logging. Image
+provisioning, direct SSH apply, Basic Auth, login capture, and value-mode
+fingerprints are outside this contract. Interrupted provider-backed applies
+cannot use personal-file-based receipt recovery. Their binding metadata records
+that provider custody was involved, without recording provider values.
+
+### Derived runtime values
 
 A clean-tree deployment may derive non-secret runtime values from the exact source
 selected by `host apply`:
@@ -1167,6 +1250,8 @@ reinstalled a route `nginx -t` rejected. A read whose bytes do not match refuses
 remote and refuse with `front_door_nginx_missing`, `front_door_nginx_inactive`,
 `front_door_include_missing` (nginx.conf does not include `conf.d/*.conf`),
 `front_door_nginx_invalid` (the existing config already fails `nginx -t`),
+`front_door_nginx_dump_failed` (`nginx -T` failed, so includes and hostname
+conflicts are unknown and `includes_conf_d` is null in status),
 `front_door_caddy_present`, or `front_door_hostname_conflict`. A conflict is any
 `server_name` in another file (exact, wildcard either way, `.example.com`, or regex) that
 covers a declared hostname. The refusal names the file and whether a panel or another
@@ -2410,6 +2495,8 @@ nothing. Only a remote whose release predates this read runs `status` as a job, 
 other commands. Every other failure is reported as it is and starts no job. On the host
 itself, `sb host follow status --here` is the same read.
 
+For a failed follow, [`host follow status` includes the retained failure and the next read](host-follow-diagnosis.md).
+
 <a id="kick"></a>**After a push: `kick`.** `sb host follow kick --remote R --name NAME --wait` looks for
 new commits now, not at the next poll, builds them and waits. It prints one result, so
 there is no need to read `status` again and again. On the host itself use `--here` in
@@ -2424,8 +2511,9 @@ place of `--remote R`.
 | `still_running` | 75 | the wait is over (480 s, or `--max-wait`) and the build goes on, or something else holds the stack (`reason`): run `wait_cmd` |
 | `unknown` | 75 | the kick or the build ran, but its answer could not be read: run `wait_cmd` |
 
-With `--json` the result is `{ok, stack, result, heads, seconds, reason, error, log_tail,
-log_cmd, wait_cmd, next_cmd}`, without the keys that do not apply. `wait_cmd` is the same
+With `--json` the result includes `ok`, `stack`, `result`, `heads`, `seconds`, `reason`, `error`,
+`log_tail`, `log_cmd`, `wait_cmd` and `next_cmd` when they apply. Failed attempts can also
+include `phase`, `failure_code` and `next_step`. `wait_cmd` is the same
 kick, and it is always safe to run again. If a build is already running, the kick joins
 it and then looks once more, because that build may be of older commits. A stack never
 gets two builds at a time. Commits that failed before are not built again: the kick
@@ -2739,6 +2827,11 @@ failing with `stack_template_requires_stack_up`:
 ./sb host logs --remote myvps --target hub-pr-12/sandbox --lines 200
 ./sb host status --remote myvps --name pr-12 --json
 ```
+
+For status and diagnosis, a named stack uses the server record. An implicit
+checkout is uploaded for `--target P/E` only when its nearest hosting manifest
+declares project P and environment E. Use `--project-dir` to select a checkout
+explicitly.
 
 ### Tailnet-only hostnames (`sb host tailnet-name`, spec 078)
 

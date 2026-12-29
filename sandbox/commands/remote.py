@@ -2284,7 +2284,9 @@ def _cmd_edge(args, as_json: bool) -> None:
         report = nginx_edge.status(entry)
     except (FrontDoorError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         die(sr.redact_ssh_connection(str(exc), entry))
-    healthy = (report["nginx_active"] and report["config_valid"] and not report["unloaded_routes"]
+    healthy = (report["nginx_active"] and report["config_valid"] and report.get("config_dump_ok") is not False
+               and report.get("includes_conf_d") is not False
+               and not report["unloaded_routes"]
                and not report["conflicts"] and not report["certificate_problems"])
     data = {"ok": True, "name": name, "healthy": healthy, **report}
     if as_json:
@@ -2293,6 +2295,10 @@ def _cmd_edge(args, as_json: bool) -> None:
     print(f"{name}: front door nginx {report['nginx_version'] or '?'} "
           f"({'active' if report['nginx_active'] else 'INACTIVE'}, "
           f"config {'valid' if report['config_valid'] else 'INVALID'})")
+    if report.get("config_dump_ok") is False:
+        print("  nginx -T failed. Includes and hostname conflicts are unknown.")
+    elif report.get("includes_conf_d") is False:
+        print("  the Sandbox route directory is not included")
     for row in report["routes"]:
         loaded = {True: "loaded", False: "NOT LOADED", None: "unknown"}[row.get("loaded")]
         fallback_tag = " (coverage fallback)" if row.get("coverage_fallback") else ""

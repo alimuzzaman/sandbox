@@ -46,9 +46,8 @@ DIGEST_SECONDS = 2.0
 SHELL_WAIT_SECONDS = 480
 # An explicit wait may be this long, for a caller that runs it in the background.
 WAIT_MAX_SECONDS = 7200
-# A remote read is an SSH call and a Python start on the server, so a long wait
-# reads less often: every 10 s after two minutes, every 20 s after four.
-STEADY_READ_SECONDS = 120
+# A remote read starts the CLI on the server. Back off when it keeps seeing
+# the same state, up to this interval, and reset when the job progresses.
 MAX_READ_INTERVAL = 20.0
 # EX_TEMPFAIL: the job was accepted and is not finished (or not observable
 # yet). Resume with resume_cmd; a new submission would start a second job.
@@ -59,9 +58,9 @@ TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "interrup
 MAX_READ_FAILURES = 4
 TAIL_BYTES = 2000
 
-ReadStatus = Callable[[str], dict]
+ReadStatus = Callable[..., dict]
 # Returns a retained-output page (or plain text) for the job's tail.
-ReadTail = Callable[[str], object]
+ReadTail = Callable[..., object]
 
 
 class ObservationReadError(RuntimeError):
@@ -209,6 +208,7 @@ class JobObserver:
 
     def __init__(self, read_status: ReadStatus, *, remote: str | None = None,
                  read_tail: ReadTail | None = None, interval: float = 2.0,
+                 bounded_reads: bool = False,
                  clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep,
                  max_read_failures: int = MAX_READ_FAILURES) -> None:
@@ -216,82 +216,90 @@ class JobObserver:
         self.remote = remote
         self.read_tail = read_tail
         self.interval = interval
+        self.bounded_reads = bounded_reads
         self.clock = clock
         self.sleep = sleep
         self.max_read_failures = max_read_failures
         # The parent's last good status read, kept for callers that also
         # report the raw retained snapshot.
         self.last_state: dict | None = None
-        self.started = clock()
 
     # -- reads -----------------------------------------------------------
-    def _read(self, job_id: str) -> dict | None:
+    def _read(self, job_id: str, deadline: float) -> dict | None:
+        remaining = deadline - self.clock()
+        if remaining <= 0:
+            return None
         try:
-            state = self.read_status(job_id)
+            options = {"budget_seconds": remaining} if self.bounded_reads else {}
+            state = self.read_status(job_id, **options)
         except ObservationReadError:
             return None
         return None if _read_failed(state) else state
 
-    def _tail(self, job_id: str) -> str | None:
-        if self.read_tail is None:
+    def _tail(self, job_id: str, deadline: float) -> str | None:
+        remaining = deadline - self.clock()
+        if self.read_tail is None or remaining <= 0:
             return None
         try:
-            return page_text(self.read_tail(job_id))
+            options = {"budget_seconds": remaining} if self.bounded_reads else {}
+            return page_text(self.read_tail(job_id, **options))
         except Exception:  # noqa: BLE001 - the tail is a courtesy, never the outcome
             return None
-
-    def _read_interval(self) -> float:
-        elapsed = self.clock() - self.started
-        if not self.remote or elapsed < STEADY_READ_SECONDS:
-            return self.interval
-        return max(self.interval, min(MAX_READ_INTERVAL, elapsed / 12))
 
     def _until_terminal(self, job_id: str, deadline: float,
                         first: dict | None = None) -> tuple[str, dict | None]:
         """Return ("terminal"|"pending"|"unavailable", last good state)."""
         last_good = None
         failures = 0
-        running = False
+        progress = None
+        interval = self.interval
         offered = first
-        while True:
+        while offered is not None or self.clock() < deadline:
             if offered is not None:
                 state = None if _read_failed(offered) else offered
                 offered = None
             else:
-                state = self._read(job_id)
+                state = self._read(job_id, deadline)
             if state is None:
                 failures += 1
+                if failures >= self.max_read_failures:
+                    break
+                delay = self.interval * 2 ** (failures - 1)
+                interval = self.interval
+                progress = None
+            elif state.get("lifecycle") in TERMINAL:
+                return "terminal", self._with_digest(job_id, state, deadline) if last_good else state
             else:
-                failures = 0
                 last_good = state
-                if state.get("lifecycle") in TERMINAL:
-                    return "terminal", self._with_digest(job_id, state, deadline) if running else state
-                running = True
+                failures = 0
+                observed = (state.get("lifecycle"), state.get("health"), state.get("phase"))
+                interval = (min(MAX_READ_INTERVAL, interval * 2)
+                            if self.remote and observed == progress else self.interval)
+                delay = interval
+                progress = observed
             remaining = deadline - self.clock()
-            if failures >= self.max_read_failures:
-                return "unavailable", last_good
             if remaining <= 0:
-                return ("unavailable" if state is None else "pending"), last_good
-            # Back off on read failures, inside the same budget.
-            delay = self._read_interval() * (2 ** (failures - 1) if failures else 1)
+                break
             self.sleep(min(delay, remaining))
+        return ("unavailable" if failures else "pending"), last_good
 
     def _with_digest(self, job_id: str, state: dict, deadline: float) -> dict:
         """Look again, briefly: a job's end is published before the digest of its log."""
         until = min(deadline, self.clock() + DIGEST_SECONDS)
         while digest.pending(state) and self.clock() < until:
             self.sleep(min(.25, until - self.clock()))
-            again = self._read(job_id)
+            again = self._read(job_id, until)
             if again is not None and again.get("lifecycle") == state["lifecycle"]:
                 state = again
         return state
 
     # -- outcome -----------------------------------------------------------
     def observe(self, job_id: str, *, budget_seconds: int, request_id: str | None = None,
-                follow_children: bool = False, first: dict | None = None) -> dict:
+                follow_children: bool = False, first: dict | None = None,
+                deadline: float | None = None) -> dict:
         budget = clamp_wait_seconds(budget_seconds)
-        self.started = self.clock()
-        deadline = self.started + budget
+        until = self.clock() + budget
+        deadline = until if deadline is None else min(until, deadline)
         resume = resume_command(job_id, self.remote)
         phase, state = self._until_terminal(job_id, deadline, first)
         self.last_state = state
@@ -303,10 +311,10 @@ class JobObserver:
 
         if phase == "unavailable":
             return out(status="observation_unavailable", error_code="observation_unavailable",
-                       next_step=("The job was accepted but its status could not be read. "
+                       next_step=("The job's status could not be read. "
                                   f"Run `{resume}`; never resubmit the job."))
         if phase == "pending":
-            return out(status="pending", phase=state.get("lifecycle"),
+            return out(status="pending", phase=(state or {}).get("lifecycle"),
                        error_code="wait_budget_expired",
                        next_step=f"The job is still running. Run `{resume}` to keep waiting.")
         lifecycle = state.get("lifecycle")
@@ -315,7 +323,8 @@ class JobObserver:
             output_cmd = shlex.join(["sb", "job-output", job_id,
                                      *(["--remote", self.remote] if self.remote else ["--local"])])
             return out(**delivery, status=lifecycle, error_code=f"job_{lifecycle}",
-                       error=_child_error(state), tail_output=self._tail(job_id), **digest.field(state),
+                       error=_child_error(state), tail_output=self._tail(job_id, deadline),
+                       **digest.field(state),
                        resume_cmd=None, next_step=f"Inspect `{output_cmd}`.")
         children = state.get("child_jobs") if follow_children else None
         if not children:
@@ -351,7 +360,7 @@ class JobObserver:
                                       f"Run `{resume}`; never resubmit the job."))
             if phase == "pending":
                 return out(status="pending", child_job_id=child_id,
-                           child_status=child.get("lifecycle"), phase="child_running",
+                           child_status=(child or entry).get("lifecycle"), phase="child_running",
                            error_code="wait_budget_expired",
                            next_step=f"The child job is still running. Run `{resume}`.")
             merged.update({key: value for key, value in _delivery_fields(child).items() if value})
@@ -359,7 +368,8 @@ class JobObserver:
                 return out(**merged, status="child_" + str(child.get("lifecycle")),
                            child_job_id=child_id, child_status=child.get("lifecycle"),
                            error_code=f"child_job_{child.get('lifecycle')}",
-                           error=_child_error(child), tail_output=self._tail(child_id), **digest.field(child),
+                           error=_child_error(child), tail_output=self._tail(child_id, deadline),
+                           **digest.field(child),
                            resume_cmd=None,
                            next_step=f"The parent was accepted but child job {child_id} "
                                      "did not succeed.")
@@ -455,7 +465,7 @@ def acceptance_unknown_from_error(exc: BaseException, *, request_id: str | None,
 
 
 def wait_for_receipt(accepted: dict, observer: JobObserver, *, budget_seconds: object,
-                     request_id: str | None, announce: bool) -> dict:
+                     request_id: str | None, announce: bool, deadline: float | None = None) -> dict:
     """Observe an accepted job inside the budget and merge the outcome into ``accepted``.
 
     Returns the last good status read (empty when none), which callers keep
@@ -465,11 +475,14 @@ def wait_for_receipt(accepted: dict, observer: JobObserver, *, budget_seconds: o
     if announce:
         # The receipt is the one thing a caller must not lose: print it before
         # the wait so an interrupted wait can still be resumed.
-        print(f"accepted job_id={accepted['job_id']} request_id={request_id}",
+        resume = resume_command(accepted["job_id"], observer.remote)
+        print(f"accepted job_id={accepted['job_id']} request_id={request_id}\n"
+              f"Wait for it with: {resume}",
               file=sys.stderr, flush=True)
     budget = clamp_wait_seconds(budget_seconds, default=WAIT_DEFAULT_SECONDS)
+    bound = {} if deadline is None else {"deadline": deadline}
     summary = observer.observe(accepted["job_id"], budget_seconds=budget,
-                               request_id=request_id, follow_children=True)
+                               request_id=request_id, follow_children=True, **bound)
     accepted.update(summary)
     accepted["acceptance"] = "accepted"
     return observer.last_state or {}

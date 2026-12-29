@@ -126,23 +126,26 @@ Use fast status for capacity and cheap inventory:
 ```
 
 On a remote, every status starts with what uses the space, one line per group:
-Docker images and container layers, Docker build cache, Docker volumes, workspaces,
+Docker images and container layers (including build cache), Docker volumes, workspaces,
 deploy sources, hosted stacks (their files), other Sandbox data, Miu folders, other
-home folders, and the system. The sizes come from the scan of the whole disk that the
-daily cleanup saves on the server, and the first line says how old that scan is. Only
-the build cache is measured live, because the scan cannot tell it from image layers
-(`--fast` does not ask Docker: images and build cache are then one line). These lines
-are sent before any slow step, so they are there even when the budget runs out.
+home folders, and the system. These groups partition one root-filesystem scan. The
+summary names its age or identifies measurements from the current scan. The probe
+sends this summary before starting the slow checks. When the engine replies within
+the budget, the report also shows BuildKit's live logical cache size. The cache
+figure overlaps allocated storage and carries `capacity_accounted: false`.
+`--fast` reads the index without asking Docker.
 
-The summary compares the total of measured groups with current filesystem use.
+The summary compares the allocated groups with current root-filesystem use.
+If child measurements exceed a recorded parent, the report keeps the parent size
+and marks `index_consistent: false`.
 `unexplained` can include data written since the scan, deleted files that a process
 still holds open, and filesystem overhead. When the measured groups exceed current
 usage, the summary shows the excess and the scan's age. The excess measures a
 difference between observations. Reclaim estimates come from the cleanup plan.
 A new scan (`--deep --refresh --budget 1800 --detach`) updates the saved measurements.
 A group without a number says `not measured`. In JSON, `data.storage_groups`
-includes `grouped_bytes`, `unexplained_bytes`, `overage_bytes` and
-`index_age_seconds`. Older servers may omit these fields.
+includes `grouped_bytes`, `unexplained_bytes`, `overage_bytes`, `index_source`
+and `index_age_seconds`. Older servers may omit these fields.
 
 Use a bounded thorough scan when worktrees, private engine volumes, backups, or
 other slow categories need measurement:
@@ -183,31 +186,35 @@ on the host itself, under `$SANDBOX_HOME/runtime/resources/directory-index.json`
 ./sb resources status --remote scaleway-sandbox --fast
 ```
 
-- `--refresh` walks each selected filesystem to depth 4, keeping every row at
+- `--refresh` walks each selected filesystem to depth 6 on the remote inline
+  probe and depth 4 on the host-local worker, keeping every row at
   or above 32 MiB plus every row under a managed root (`$SANDBOX_HOME`,
   `deploy-src`, `runtime`, the containerd store) at any size, then stores the
   result. Default budget 900s, of which the walk keeps 90%. A large or busy
   host needs more: a 190 GB, inode-dense host took over 17 minutes, so give it
   `--budget 1800` and expect `complete: false` if it still runs out. An
   incomplete index is still used, still reported as incomplete, and is never
-  allowed to replace a complete one, however old. A file that disappears while
-  `du` walks does not make the index incomplete; any other `du` error does.
+  allowed to replace a complete one, however old. The remote probe distinguishes
+  a deadline, a row limit, and a walk error in directory coverage. A `du` exit that
+  reports only vanished files can still provide a complete walk.
 - `--fast` never walks and never inventories the engine. It answers from the
   cache, or says `directory_index.source = cache_missing` and tells the
   operator to run `--refresh`. Default budget 10s.
 - Detached host-local workers honor the same `--refresh`/`--fast` cache mode.
   A refresh does not spend its budget repeating one `du` per managed path
   before the filesystem walk; the completed or partial frontier is persisted
-  atomically. After the walk, one bounded multi-path `du -s` pass resolves
-  worktree, runtime, and Docker-volume resource IDs; subsequent cache reads
-  replay those measurements with their provenance.
+  atomically. The remote probe answers its filesystem and volume breakdown
+  from the rows already collected. The host-local worker can spend part of the
+  remaining budget measuring missing managed paths in batches. Supplemental
+  sizes stay separate from the filesystem rows and include measurement provenance.
 - Plain `--deep` on a remote reuses a cached index younger than 36 hours, so last
   night's scan answers it; on this machine the limit is 6 hours. Otherwise it walks
   within its own budget, writing whatever it completed. A truncated walk is
   never allowed to replace a complete one.
 - Every report states the index provenance: `source` (`scan`, `cache`,
   `cache_missing`, `not_measured`), `complete`, `stale`, `age_seconds`,
-  `depth`, and `minimum_row_bytes`.
+  `depth`, and `minimum_row_bytes`. When selected filesystems have different
+  sources, the summary says `mixed` and per-filesystem metadata describes each index.
 
 ## Run a detached deep scan
 
@@ -240,6 +247,9 @@ The indexed result reports host filesystem roots, Docker storage roots, and
 per-resource worktree, runtime, and Docker-volume sizes. The resource rows
 carry `directory_index` evidence so a later cache-only read can reproduce the
 same logical domain totals without another full inode walk.
+Remote deep status uses those same indexed sizes, including supplemental managed
+measurements, in its reclaim estimates. Reclaim eligibility still requires the
+existing ownership, activity, and retention evidence.
 
 Sandbox-managed directories are named by their path relative to the managed
 root (`Sandbox home/deploy-src/<workspace>`); directories outside a managed root
@@ -323,9 +333,9 @@ fallback. It never installs host packages during a scan. Existing passwordless,
 non-interactive `sudo -n` may improve visibility, but missing privilege is
 reported as partial coverage instead of prompting.
 On inode-dense hosts using the standard fallback, use a larger finite budget;
-completed entries and parseable timeout output are retained if the scan still
-times out. A bounded local or remote request is expected to return within its
-budget plus five seconds; this is a contract target, not live-proof evidence.
+completed entries and parseable output are retained when a walk times out or returns
+an error. A bounded local or remote request is expected to return within its budget
+plus five seconds.
 
 A scan reports raw total, used, available, attributed, unknown, and estimated
 reclaimable bytes. Each resource includes an owner or ownership gap, lifecycle

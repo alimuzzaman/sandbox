@@ -173,6 +173,30 @@ def _exited(process: subprocess.Popen) -> bool:
     An unreaped leader keeps its pid, so ``killpg(process.pid)`` can only reach
     prepare's own process group.
     """
+    if sys.platform == "darwin" and not hasattr(os, "waitid"):
+        # Older macOS Python builds lack waitid. A proc filter observes exit
+        # without releasing the PID. Never use Popen.poll() here, as it reaps.
+        import contextlib
+        import errno
+        import select
+
+        event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
+                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                              fflags=select.KQ_NOTE_EXIT)
+        with contextlib.closing(select.kqueue()) as queue:
+            try:
+                events = queue.control([event], 1, 0)
+            except ProcessLookupError:
+                return True
+        if not events:
+            return False
+        observed = events[0]
+        if observed.flags & select.KQ_EV_ERROR:
+            # A child already in the zombie state cannot be registered.
+            if observed.data == errno.ESRCH:
+                return True
+            raise OSError(observed.data, os.strerror(observed.data))
+        return bool(observed.fflags & select.KQ_NOTE_EXIT)
     try:
         return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:
@@ -203,6 +227,7 @@ def _only_zombies_left(pgid: int) -> bool:
 
 def _stop_group(process: subprocess.Popen, grace: float) -> None:
     """SIGTERM prepare's group, SIGKILL it after the grace period, then reap the leader."""
+    probe_error = None
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(process.pid, sig)
@@ -212,8 +237,15 @@ def _stop_group(process: subprocess.Popen, grace: float) -> None:
             if sys.platform != "darwin" or not _exited(process) or not _only_zombies_left(process.pid):
                 raise
         if sig == signal.SIGTERM:
-            _wait(process, time.monotonic() + grace, [])
+            try:
+                _wait(process, time.monotonic() + grace, [])
+            except OSError as exc:
+                # A failed non-reaping probe cannot safely establish cessation.
+                # Finish escalation while this leader still pins the group.
+                probe_error = exc
     process.wait()
+    if probe_error is not None and sys.exc_info()[0] is None:
+        raise probe_error
 
 
 def run_prepare(argv: list[str], *, cwd: Path, env: dict, timeout: int,

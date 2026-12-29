@@ -233,9 +233,8 @@ def _cmd_deploy(cfg, args) -> None:
         # worktree name must be a typed refusal here, before any remote work.
         sr.deploy_target_slug(root)
     except (sc.ConfigError, ValueError) as e:
-        _fail(remote_name, f"{e}; the remote deploy path is derived from the checkout "
-              f"directory name {root.name!r} (or deploySlug), so deploy from a checkout whose "
-              "directory name is a valid slug, or set a valid deploySlug", as_json, source_ref=source_ref)
+        _fail(remote_name, f"{e}; set deploySlug in sandbox.config.json to select "
+              "the remote deploy path", as_json, source_ref=source_ref)
     project_kind = pconf.get("kind", "wordpress")
     capability = _REMOTE_DEPLOY_CAPABILITIES.get(project_kind)
     if capability is None:
@@ -404,7 +403,8 @@ def _cmd_deploy(cfg, args) -> None:
                     or pconf.get("slug")
                     or sr.deploy_target_slug(root)
                 )
-                sr.activate_remote_plugin(entry, target, instance_name, plugin_slug)
+                if plugin_slug not in (pconf.get("plugins_resolved") or {}):
+                    sr.activate_remote_plugin(entry, target, instance_name, plugin_slug)
             attempt.evidence('runtime')
         if getattr(args, "expose", False):
             label = instance.get("label") or "default"

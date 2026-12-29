@@ -19,6 +19,7 @@ import base64
 import calendar
 import collections
 import contextlib
+import email.policy
 import fcntl
 import hashlib
 import hmac
@@ -36,6 +37,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from email.parser import BytesParser
 from pathlib import Path
 
 PUBLIC_ADDRESS = ("0.0.0.0", 8080)
@@ -76,6 +78,12 @@ VOUCH_VERSION = "v1"
 MIN_VOUCH_KEY_LENGTH = 32
 SHARE_PREFIX = "/s/"
 STACK_PAGE_PATH = "/__sandbox/stack"
+MAIL_SCOPE = "/mail/"
+MAIL_VIEW = "/mail/readonly/"
+MAIL_PAGE_SIZE = 25
+MAIL_MAX_BYTES = 8 * 1024 * 1024
+MAIL_LIST_PROBE_SECONDS = 3
+SHARE_KINDS = ("site", "stack", "mail")
 ROBOTS_TAG = "noindex, nofollow, noarchive"
 ROBOTS_DENY_BODY = b"User-agent: *\nDisallow: /\n"
 # A share link lives up to 30 days; a session ends sooner (session_ttl_seconds).
@@ -110,6 +118,8 @@ _LINK_ID = re.compile(r"l-[0-9a-f]{12}|l-[0-9a-f]{32}")
 # A short link's token: 128 bits, 22 URL-safe characters.
 _SHORT_TOKEN = re.compile(r"[A-Za-z0-9_-]{22}")
 _SITE_SESSION_ID = re.compile(r"s-[0-9a-f]{32}")
+_MAIL_ID = re.compile(r"[A-Za-z0-9]{1,64}")
+_MAIL_VIEW_MESSAGE = re.compile(re.escape(MAIL_VIEW) + r"message/([A-Za-z0-9]{1,64})(/raw)?")
 _SCOPE_CHARS = re.compile(r"/[A-Za-z0-9._~!$&'()*+,=:@%/-]*")
 _UNSAFE_RAW = ("%2f", "%5c", "%2e", "%00", "%25", "\\", ";", "//", "#")
 _STACK_TITLE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -251,7 +261,9 @@ class SiteStore:
         if not MIN_LINK_SECONDS <= expires - issued <= MAX_SHARE_SECONDS:
             return None
         scope = raw.get("scope")
-        if not isinstance(scope, str) or not valid_scope(scope) or raw.get("kind") not in ("site", "stack"):
+        if not isinstance(scope, str) or not valid_scope(scope) or raw.get("kind") not in SHARE_KINDS:
+            return None
+        if raw["kind"] == "mail" and (self.name != "share" or scope != MAIL_SCOPE):
             return None
         return raw
 
@@ -330,7 +342,8 @@ class SiteStore:
                 or not isinstance(link_digest, str) or not _HASH.fullmatch(link_digest)
                 or type(created) is not int or type(expires) is not int
                 or not isinstance(scope, str) or not valid_scope(scope)
-                or raw.get("kind") not in ("site", "stack")):
+                or raw.get("kind") not in SHARE_KINDS
+                or (raw["kind"] == "mail" and (self.name != "share" or scope != MAIL_SCOPE))):
             return None
         return raw
 
@@ -419,7 +432,7 @@ class SiteStore:
             raw = json.loads(text)
         except ValueError:
             return {"ok": False, "code": "site_record_invalid"}
-        if not isinstance(raw, dict) or set(raw) != {"link", "stack"}:
+        if not isinstance(raw, dict) or set(raw) - {"config_digest"} != {"link", "stack"}:
             return {"ok": False, "code": "site_record_invalid"}
         link = raw["link"]
         record = self._valid_link(link if isinstance(link, dict) and link.get("schema") == SITE_LINK_SCHEMA else None)
@@ -435,11 +448,24 @@ class SiteStore:
                 return {"ok": False, "code": "site_record_invalid"}
         elif raw["stack"] is not None:
             return {"ok": False, "code": "site_record_invalid"}
+        mail_entry = None
+        if record["kind"] == "mail":
+            mail_entry = config["entries"].get(self.name, {})
+            if _mail_proxy_path(mail_entry) != MAIL_SCOPE:
+                return {"ok": False, "code": "mail_share_unavailable"}
+            if raw.get("config_digest") != _config_digest(config):
+                return {"ok": False, "code": "share_applied_policy_changed"}
+        elif "config_digest" in raw:
+            return {"ok": False, "code": "site_record_invalid"}
         if stack is not None and stack["schema"] == STACK_SCHEMA and len(json.dumps(stack).encode()) > MAX_RECORD_BYTES:
             return {"ok": False, "code": "site_record_invalid"}
         if self.clock() >= service_ends_at or record["expires_at"] > service_ends_at:
             return {"ok": False, "code": "login_service_expired"}
+        if mail_entry is not None and not _mail_list_available(mail_entry["mail_upstream"]):
+            return {"ok": False, "code": "mailpit_list_unavailable"}
         with self._mint_lock():
+            if self.clock() >= service_ends_at:
+                return {"ok": False, "code": "login_service_expired"}
             return self._admit(record, stack)
 
     @contextlib.contextmanager
@@ -470,7 +496,7 @@ class SiteStore:
         _write_private(target, json.dumps(record, sort_keys=True))
         return {"ok": True, "id": record["id"], "expires_at": record["expires_at"], "uses": record["uses"]}
 
-    def listing(self):
+    def listing(self, *, mail_only=False):
         """Ids, times, scopes and counts only: never a token, a secret, a key or a hash.
 
         Spent links are listed too (``used`` equals ``uses``): they count toward
@@ -480,33 +506,37 @@ class SiteStore:
         links = [{"id": record["id"], "kind": record["kind"], "scope": record["scope"],
                   "issued_at": record["issued_at"], "expires_at": record["expires_at"],
                   "uses": record["uses"], "used": self.spent(record)}
-                 for _, record in self._links()]
+                 for _, record in self._links() if not mail_only or record["kind"] == "mail"]
         sessions = [{"id": record["id"], "link": record["link"], "created_at": record["created_at"],
                      "expires_at": record["expires_at"]}
-                    for _, record in self._sessions() if self.clock() < record["expires_at"]]
+                    for _, record in self._sessions() if self.clock() < record["expires_at"]
+                    and (not mail_only or record["kind"] == "mail")]
         return {"ok": True, "links": sorted(links, key=lambda item: item["issued_at"]),
                 "sessions": sorted(sessions, key=lambda item: item["created_at"])}
 
-    def revoke(self, target):
+    def revoke(self, target, *, mail_only=False):
         """Revoke one link (with its sessions and stack page), one session, or everything."""
         links = sessions = 0
+        mail_link = False
         if target == "all" or _LINK_ID.fullmatch(target or ""):
             for path, record in list(self._links()):
-                if target == "all" or record["id"] == target:
+                if (not mail_only or record["kind"] == "mail") and (target == "all" or record["id"] == target):
                     links += self._drop_link(path, record)
+                    mail_link = record["kind"] == "mail"
             for path, record in list(self._sessions()):
-                if target == "all" or record["link"] == target:
+                if (not mail_only or record["kind"] == "mail") and (target == "all" or record["link"] == target):
                     sessions += _unlink(path)
-            if target == "all":
+            if target == "all" and not mail_only:
                 for path in self.stacks.glob("*.json"):
                     _unlink(path)
         elif _SITE_SESSION_ID.fullmatch(target or ""):
             for path, record in list(self._sessions()):
-                if record["id"] == target:
+                if record["id"] == target and (not mail_only or record["kind"] == "mail"):
                     sessions += _unlink(path)
         if target != "all" and not links and not sessions:
             return {"ok": False, "code": "site_link_unknown"}
-        return {"ok": True, "revoked_links": links, "revoked_sessions": sessions}
+        return {"ok": True, "revoked_links": links, "revoked_sessions": sessions,
+                **({"kind": "mail"} if mail_link and not mail_only and target != "all" else {})}
 
 
 def _validate_stack_email(value):
@@ -720,6 +750,42 @@ def _mail_proxy_path(entry):
     if parsed.scheme != "http" or not parsed.hostname or parsed.port is None:
         return None
     return path
+
+
+def _mail_listing(raw):
+    listing = json.loads(raw)
+    messages = listing.get("messages") if isinstance(listing, dict) else None
+    if not isinstance(messages, list):
+        raise ValueError("invalid Mailpit listing")
+    return messages
+
+
+def _mail_list_available(upstream):
+    """Check the viewer's list endpoint in the gate's network before minting."""
+    available = False
+
+    def probe():
+        nonlocal available
+        try:
+            origin = urllib.parse.urlsplit(upstream)
+            with contextlib.closing(http.client.HTTPConnection(
+                    origin.hostname, origin.port, timeout=MAIL_LIST_PROBE_SECONDS)) as connection:
+                connection.request("GET", f"{MAIL_SCOPE}api/v1/messages?start=0&limit=1")
+                with connection.getresponse() as response:
+                    if response.status != 200:
+                        return
+                    raw = response.read(MAIL_MAX_BYTES + 1)
+            if len(raw) <= MAIL_MAX_BYTES:
+                _mail_listing(raw)
+                available = True
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            return
+
+    # The operator process can exit on a stalled DNS lookup or a slow response.
+    worker = threading.Thread(target=probe, daemon=True)
+    worker.start()
+    worker.join(MAIL_LIST_PROBE_SECONDS)
+    return not worker.is_alive() and available
 
 
 def scope_covers(scope, raw_path):
@@ -1347,7 +1413,7 @@ class _PublicHandler(http.server.BaseHTTPRequestHandler):
     def gate(self):
         return self.server.gate
 
-    def _reply(self, status, body=b"", headers=()):
+    def _reply(self, status, body=b"", headers=(), *, still_allowed=None):
         self.send_response(status)
         if not any(name.lower() == "referrer-policy" for name, _ in headers):
             self.send_header("Referrer-Policy", "no-referrer")
@@ -1358,8 +1424,16 @@ class _PublicHandler(http.server.BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        if self.command != "HEAD":
+        if self.command == "HEAD":
+            return
+        if still_allowed is None:
             self.wfile.write(body)
+            return
+        for offset in range(0, len(body), 65536):
+            if not still_allowed():
+                self.close_connection = True
+                return
+            self.wfile.write(body[offset:offset + 65536])
 
     def _not_found(self):
         self._drain()
@@ -1463,10 +1537,17 @@ class _PublicHandler(http.server.BaseHTTPRequestHandler):
         if mail_path is not None:
             mail_root = mail_path.rstrip("/")
             if raw_path == mail_root or raw_path.startswith(mail_path):
+                inbox = next((item for item in reversed(sessions) if item["kind"] == "mail"), None)
+                if raw_path.startswith(MAIL_VIEW):
+                    if inbox is None:
+                        return self._not_found()
+                    return self._mail_view(entry, store, inbox, raw_path)
                 session = next((item for item in reversed(sessions)
                                 if item["kind"] == "stack"
                                 or (item["kind"] == "site" and scope_covers(item["scope"], mail_path))), None)
                 if session is None:
+                    if inbox is not None and raw_path in (mail_root, mail_path):
+                        return self._mail_view(entry, store, inbox, MAIL_VIEW)
                     return self._not_found()
                 if raw_path == mail_root:
                     if self.command not in ("GET", "HEAD"):
@@ -1494,6 +1575,119 @@ class _PublicHandler(http.server.BaseHTTPRequestHandler):
         return self._forward((upstream.hostname, upstream.port), self._site_headers(entry),
                              session["expires_at"], lambda: store.session_alive(session["digest"]),
                              late_headers=vouch)
+
+    def _mail_view(self, entry, store, session, path):
+        """Serve a small viewer using only Mailpit reads that leave mailbox state intact."""
+        # Do not accept a body or a protocol upgrade on any part of the viewer.
+        if (self._content_length() != 0 or "Transfer-Encoding" in self.headers
+                or "Upgrade" in self.headers):
+            self.close_connection = True
+            return self._fail(400, "bad_request")
+        if self.command not in ("GET", "HEAD"):
+            return self._reply(405, b"", [("Allow", "GET, HEAD")])
+        if self.path.split("?", 1)[0] != path:
+            return self._reply(303, b"", [("Location", MAIL_VIEW)])
+
+        match = _MAIL_VIEW_MESSAGE.fullmatch(path)
+        if path == MAIL_VIEW:
+            try:
+                params = urllib.parse.parse_qs(self.path.partition("?")[2], max_num_fields=3)
+            except ValueError:
+                return self._fail(400, "bad_request")
+            query = params.get("query", [""])[0][:300]
+            start_value = params.get("start", ["0"])[0]
+            start = int(start_value) if re.fullmatch(r"[0-9]{1,6}", start_value) else 0
+            api_path = "search" if query else "messages"
+            api_query = urllib.parse.urlencode({"start": start, "limit": MAIL_PAGE_SIZE,
+                                                **({"query": query} if query else {})})
+            target = f"{MAIL_SCOPE}api/v1/{api_path}?{api_query}"
+        elif match:
+            target = f"{MAIL_SCOPE}api/v1/message/{match[1]}/raw"
+        else:
+            return self._answer_not_found()
+
+        upstream = urllib.parse.urlsplit(entry["mail_upstream"])
+        connection = http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=UPSTREAM_TIMEOUT_SECONDS)
+        try:
+            # No visitor headers, cookies, request body or URL reach Mailpit.
+            if not store.session_alive(session["digest"]):
+                return self._answer_not_found()
+            connection.request("GET", target)
+            response = connection.getresponse()
+            if match and response.status == 404:
+                return self._answer_not_found()
+            if response.status != 200:
+                return self._fail(502, "mailpit_unavailable")
+            raw = response.read(MAIL_MAX_BYTES + 1)
+            if len(raw) > MAIL_MAX_BYTES:
+                return self._fail(413, "mail_response_too_large")
+            if match and match[2]:
+                body, content = raw, [("Content-Type", "application/octet-stream"),
+                    ("Content-Disposition", f'attachment; filename="{match[1]}.eml"')]
+            elif match:
+                body, content = self._mail_page(self._mail_message(match[1], raw))
+            else:
+                body, content = self._mail_page(self._mail_index(raw, query, start))
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            return self._fail(502, "mailpit_unavailable")
+        finally:
+            connection.close()
+        def allowed():
+            return self.gate.enabled() and store.session_alive(session["digest"])
+
+        if not allowed():
+            return self._answer_not_found()
+        return self._reply(200, body, [*content, ("X-Content-Type-Options", "nosniff")], still_allowed=allowed)
+
+    @staticmethod
+    def _mail_page(content):
+        body = ('<!doctype html><html lang="en"><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<title>Mailpit inbox</title><main><h1>Mailpit inbox</h1>'
+                f"<p>Read-only access</p>{content}</main></html>").encode()
+        return body, [("Content-Type", "text/html; charset=utf-8"),
+                      ("Content-Security-Policy",
+                       "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")]
+
+    @staticmethod
+    def _mail_index(raw, query, start):
+        messages = _mail_listing(raw)
+        links = []
+        for item in messages[:MAIL_PAGE_SIZE]:
+            ident = item.get("ID") if isinstance(item, dict) else None
+            if not isinstance(ident, str) or not _MAIL_ID.fullmatch(ident):
+                continue
+            subject = html.escape(str(item.get("Subject") or "(No subject)"))
+            sender = item.get("From")
+            address = html.escape(str(sender.get("Address") or "")) if isinstance(sender, dict) else ""
+            links.append(f'<li><a href="{MAIL_VIEW}message/{ident}">{subject}</a> {address}</li>')
+        navigation = []
+        for offset, label, visible in ((max(0, start - MAIL_PAGE_SIZE), "Previous", start > 0),
+                                       (start + MAIL_PAGE_SIZE, "Next", len(messages) >= MAIL_PAGE_SIZE)):
+            if visible:
+                params = html.escape(urllib.parse.urlencode({"query": query, "start": offset}))
+                navigation.append(f'<a href="{MAIL_VIEW}?{params}">{label}</a>')
+        results = f"<ul>{''.join(links)}</ul>" if links else "<p>No messages found.</p>"
+        return (f'<form action="{MAIL_VIEW}" method="get"><label>Search <input name="query" '
+                f'value="{html.escape(query)}" maxlength="300"></label> <button>Search</button></form>'
+                f"{results}<nav>{' '.join(navigation)}</nav>")
+
+    @staticmethod
+    def _mail_message(ident, raw):
+        message = BytesParser(policy=email.policy.default).parsebytes(raw)
+        part = message.get_body(preferencelist=("plain", "html"))
+        try:
+            preview = part.get_content() if part is not None else ""
+        except (LookupError, ValueError):
+            preview = ""
+        # Mail content is data, including HTML-only messages and embedded links.
+        subject = html.escape(str(message.get("Subject") or "(No subject)"))
+        sender = html.escape(str(message.get("From") or ""))
+        recipients = html.escape(str(message.get("To") or ""))
+        preview = html.escape(preview[:262144]) if isinstance(preview, str) and preview else "No text preview."
+        return (f'<nav><a href="{MAIL_VIEW}">Inbox</a> · '
+                f'<a href="{MAIL_VIEW}message/{ident}/raw">Download email source</a></nav>'
+                f"<h2>{subject}</h2><p>From {sender} · To {recipients}</p><pre>{preview}</pre>")
 
     def _share_open_short(self, name, entry, store):
         """``/s/``: a page that posts the fragment's token, then the token-for-cookie swap.
@@ -1558,6 +1752,8 @@ class _PublicHandler(http.server.BaseHTTPRequestHandler):
     def _start_share(self, name, store, record):
         """A claimed link becomes a session; the cookie keeps this browser's other shares."""
         gate = self.gate
+        if record["kind"] == "mail" and _mail_proxy_path(gate.config["entries"][name]) != MAIL_SCOPE:
+            return self._answer_not_found()
         started = store.start_session(record, gate.config["session_ttl_seconds"],
                                       gate.config["enabled_until_epoch"])
         if started is None:
@@ -1572,7 +1768,7 @@ class _PublicHandler(http.server.BaseHTTPRequestHandler):
         value = ".".join([*(item["secret"] for item in kept), secret])
         cookie = (f"{SHARE_COOKIE}={value}; Path=/; Max-Age={max(1, latest - int(gate.clock()))}; "
                   "Secure; HttpOnly; SameSite=Lax")
-        landing = STACK_PAGE_PATH if record["kind"] == "stack" else record["scope"]
+        landing = {"stack": STACK_PAGE_PATH, "mail": MAIL_VIEW}.get(record["kind"], record["scope"])
         return self._reply(303, b"", [("Location", landing), ("Set-Cookie", cookie)])
 
     def _json_reply(self, payload):
@@ -2119,6 +2315,10 @@ def _log(line):
     print(line, file=sys.stderr, flush=True)
 
 
+def _config_digest(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def manage(config, argv, state_dir, *, stdin, stdout, clock=time.time):
     """``site mint|list|revoke <entry> [id]``, run by the operator inside the service.
 
@@ -2137,8 +2337,7 @@ def manage(config, argv, state_dir, *, stdin, stdout, clock=time.time):
     if verb == "capabilities" and not extra:
         return emit({"ok": True, "capabilities": ["stack-page-v2", "stack-signin-pool-v1",
                      "wordpress-claim-v1", "companion-status-v1", "owner-panel-gate-v1"],
-                     "config_digest": hashlib.sha256(json.dumps(config, sort_keys=True,
-                         separators=(",", ":")).encode()).hexdigest(),
+                     "config_digest": _config_digest(config),
                      "panel_access_digest": config.get("panel_access_digest"),
                      "panel_target_digest": config.get("panel_target_digest"),
                      "panel_agent_mint": config.get("panel_share", {}).get("agent_mint") is True,
@@ -2148,10 +2347,10 @@ def manage(config, argv, state_dir, *, stdin, stdout, clock=time.time):
     if verb == "mint" and not extra:
         return emit(store.mint(stdin.read(MAX_STACK_PAGE_BYTES * 2 + MAX_RECORD_BYTES), service_ends_at=config["enabled_until_epoch"],
                                config=config))
-    if verb == "list" and not extra:
-        return emit(store.listing())
-    if verb == "revoke" and len(extra) == 1:
-        return emit(store.revoke(extra[0]))
+    if verb == "list" and (not extra or (name == "share" and tuple(extra) == ("mail",))):
+        return emit(store.listing(mail_only=bool(extra)))
+    if verb == "revoke" and (len(extra) == 1 or (len(extra) == 2 and name == "share" and extra[1] == "mail")):
+        return emit(store.revoke(extra[0], mail_only=len(extra) == 2))
     return emit({"ok": False, "code": "site_usage"})
 
 

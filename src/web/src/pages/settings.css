@@ -1,0 +1,17 @@
+.sb-settings { padding: clamp(18px, 4vw, 44px); max-width: 860px; margin: 0 auto; color: var(--sb-text); }
+.sb-settings h1 { font-size: 25px; font-weight: 650; letter-spacing: -.6px; }
+.sb-settings section, .sb-feedback dl { background: var(--sb-surface); border: 1px solid var(--sb-line); border-radius: 12px; margin-top: 18px; }
+.sb-settings section { padding: clamp(15px, 3vw, 24px); }
+.sb-settings h2 { font-size: 17px; font-weight: 600; }
+.sb-settings p, .sb-feedback p { color: var(--sb-muted); font-size: 13px; margin: 6px 0 12px; }
+.sb-settings legend { color: var(--sb-muted); font-size: 12px; font-weight: 600; padding-top: 12px; }
+.sb-settings fieldset > div { margin: 9px 0; display: flex; flex-wrap: wrap; gap: 7px; }
+.sb-settings button { text-transform: capitalize; border: 1px solid var(--sb-line); border-radius: 7px; padding: 7px 12px; font-size: 13px; }
+.sb-settings button[aria-pressed=true], .sb-settings button:hover { background: color-mix(in srgb,var(--sb-accent) 8%,transparent); border-color: var(--sb-accent); color: var(--sb-accent); }
+.sb-settings section a { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; justify-content: space-between; border-top: 1px solid var(--sb-line); padding: 15px 0; overflow-wrap: anywhere; font-size: 14px; }
+.sb-settings section a span { color: var(--sb-accent); font-size: 13px; }
+.sb-settings section a:hover strong { text-decoration: underline; }
+.sb-feedback dl { display: grid; grid-template-columns: repeat(auto-fit,minmax(104px,1fr)); padding: 12px; gap: 6px; margin: 9px 0; }
+.sb-feedback dl div { padding: 6px; }
+.sb-feedback dt { font-size: 12px; color: var(--sb-muted); text-transform: capitalize; }
+.sb-feedback dd { font-size: 21px; font-weight: 600; font-variant-numeric: tabular-nums; }

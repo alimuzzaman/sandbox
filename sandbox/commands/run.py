@@ -11,6 +11,7 @@ import shlex
 import shutil
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 from sandbox.registry import CommandSpec, register_specs
@@ -37,7 +38,8 @@ def configure(parser) -> None:
   sb run --node 22 --install --step types='npm run type-check' --step unit='npm test -- --run' --get coverage
   sb run --php 8.3 --install --with ../xspeed --step lint@php7.4='php -l xspeed-pro.php' --step unit=vendor/bin/phpunit
 
-exit code: the highest of the steps; 124 time limit, 125 nothing ran, 75 still running (run the printed command)."""
+exit code: the highest of the steps; 124 step time limit, 125 failed or unknown result,
+75 submission or result pending (run the printed command)."""
     where = parser.add_argument_group("what to run, and where")
     where.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND",
                        help="one command; a single quoted argument runs in a shell")
@@ -54,12 +56,12 @@ exit code: the highest of the steps; 124 time limit, 125 nothing ran, 75 still r
     where.add_argument("--install", action="append", nargs="?", const=".", default=[], metavar="FOLDER",
                        help="composer install / npm ci first, only when a lock file changed")
     where.add_argument("--get", action="append", default=[], metavar="PATH",
-                       help="bring back what the run made or changed there; other files it makes are not kept")
+                       help="return changes here (other files it makes are not kept)")
     limits = parser.add_argument_group("limits")
     limits.add_argument("--timeout", type=int, default=1800, metavar="SECONDS",
                         help="stop a step after this long (default 1800)")
     limits.add_argument("--max-wait", type=int, metavar="SECONDS",
-                        help="stop waiting after this long, with exit 75; the run goes on")
+                        help="limit submission and result waiting; exit 75 if there may already be a run")
     limits.add_argument("--cpus", type=float, help="CPUs for each step (default: 4 shared by the steps)")
     limits.add_argument("--memory", help="memory for each step, for example 4g (default: 6g, 4g or 3g by steps)")
     later = parser.add_argument_group("a run that was started before").add_mutually_exclusive_group()
@@ -243,9 +245,15 @@ class Progress:
     def __init__(self) -> None:
         self.waiting_for = ()
         self.accepted = self.running = self.ending = False
+        self.receipt = None
 
     def __call__(self, state: dict) -> None:
-        self.accepted = True
+        if state["status"] == "submitting":
+            return
+        if not self.accepted:
+            self.accepted = True
+            if self.receipt and state.get("result") != "not_submitted":
+                say(self.receipt)
         holders = tuple(state.get("waiting_for") or ())
         if holders and holders != self.waiting_for:
             say("waiting for a free slot; " + "; ".join(holders))
@@ -278,15 +286,18 @@ def finish(args, name: str, state: dict, folder: Path) -> int:
     return code
 
 
-def pending(args, name: str, run_id: str, reason: str, code: int, ended: bool = False) -> int:
+def pending(args, name: str, run_id: str, reason: str, code: int, ended: bool = False,
+            acceptance_unknown: bool = False) -> int:
     command = again(name, run_id)
+    result = "acceptance_unknown" if acceptance_unknown else "ended" if ended else "running"
     if args.json:
         print(json.dumps({"ok": False, "id": run_id, "remote": name, "reason": reason,
-                          "result": "ended" if ended else "running",
+                          "result": result,
                           "exit_code": code, "wait_cmd": command, "stop_cmd": again(name, run_id, "--stop")},
                          sort_keys=True))
     else:
-        print(f"{reason}; run {run_id} {'has ended' if ended else 'goes on'}.\nwait for it: {command}\n"
+        status = "has no acceptance confirmation" if acceptance_unknown else "has ended" if ended else "goes on"
+        print(f"{reason}; run {run_id} {status}.\nwait for it: {command}\n"
               f"stop it:     {again(name, run_id, '--stop')}")
     return code
 
@@ -295,16 +306,19 @@ def wait_limit(args) -> float | None:
     return None if args.max_wait is None else time.monotonic() + args.max_wait
 
 
-def watch(args, name: str, target: dict, run_id: str, folder: Path, until: float | None, **started) -> int:
+def watch(args, name: str, target: dict, run_id: str, folder: Path, until: float | None, *,
+          channel=None, progress: Progress | None = None, started: bool = False) -> int:
     from sandbox.quick_run import client
+    progress = progress if progress is not None else Progress()
     try:
-        state = client.follow(target, run_id, until=until, folder=folder, on_state=Progress(), **started)
+        state = client.follow(target, run_id, channel, started=started, until=until, folder=folder, on_state=progress)
     except client.WaitOver as over:
-        return pending(args, name, run_id, f"no result after {args.max_wait} s", PENDING, over.ended)
+        return pending(args, name, run_id, f"no result after {args.max_wait} s", PENDING, over.ended,
+                       acceptance_unknown=not progress.accepted and not over.ended)
     except client.ConnectionLost as error:
-        return pending(args, name, run_id, str(error), PENDING)
+        return pending(args, name, run_id, str(error), PENDING, acceptance_unknown=not progress.accepted)
     except client.Interrupted:
-        return pending(args, name, run_id, "stopped waiting", INTERRUPTED)
+        return pending(args, name, run_id, "stopped waiting", INTERRUPTED, acceptance_unknown=not progress.accepted)
     return finish(args, name, state, folder)
 
 
@@ -320,12 +334,15 @@ def start(args) -> int:
         raise Usage("--install takes a folder of the project; the folders of --with are installed too")
     until = wait_limit(args)
     name, target = choose_remote(args)
-    folder = local_folder(request["id"])
+    run_id = request["id"]
+    folder = local_folder(run_id)
+    progress = Progress()
+    limit = partial(client.remaining, until)
 
     def trees():
         found = []
         for number, (path, given) in enumerate(folders):
-            tree = source.collect(path, given)
+            tree = source.collect(path, given, limit=limit)
             # The other folders are there to be used by the first one: only their top is installed.
             asked = install if number == 0 else ["."] if install else []
             found.append((tree, {"key": folder_key(tree.root), "install": asked}))
@@ -336,16 +353,26 @@ def start(args) -> int:
 
     def told(count: int, size: int, sent: list) -> None:
         names = ", ".join(tree.name for tree in sent)
-        say(f"{request['id']} on {name}: sent {count} changed files of {names} ({max(1, size // 1024)} KB). "
-            f"If this call is cut off: {again(name, request['id'])}")
+        say("upload complete locally; waiting for the remote to confirm acceptance")
+        progress.receipt = (f"{run_id} on {name}: sent {count} changed files of {names} "
+                            f"({max(1, size // 1024)} KB); run accepted")
         left_out = [path for tree in sent for path in tree.left_out]
         if left_out:
             say("not sent (secrets or other repositories): " + ", ".join(left_out[:8])
                 + (f" and {len(left_out) - 8} more" if len(left_out) > 8 else ""))
 
     clean_up()
-    channel = client.start(target, request, trees, told, until)
-    return watch(args, name, target, request["id"], folder, until, channel=channel, started=True)
+    say(f"{run_id} on {name}. If this call is cut off: {again(name, run_id)}")
+    try:
+        channel = client.start(target, request, trees, told, until, say)
+    except client.SubmissionFailed as error:
+        return _fail(args, str(error), FAILED, id=run_id, remote=name, result="not_submitted")
+    except client.Interrupted as error:
+        if error.may_start:
+            return pending(args, name, run_id, "stopped waiting", INTERRUPTED, acceptance_unknown=True)
+        return _fail(args, "stopped while sending the files; nothing ran", INTERRUPTED,
+                     id=run_id, remote=name, result="not_submitted")
+    return watch(args, name, target, run_id, folder, until, channel=channel, progress=progress, started=True)
 
 
 def show_log(args, name: str, target: dict) -> int:
@@ -354,7 +381,7 @@ def show_log(args, name: str, target: dict) -> int:
     with client.Channel(target, {"op": "log", "id": args.log}) as channel:
         while (message := channel.event())["event"] != "output":
             if message["event"] == "unknown":
-                raise client.RunError(f"there is no run {args.log} on {name}")
+                raise client.RunError(f"there is no submission record for run {args.log} on {name}")
         client.receive(channel, folder)
     logs = {path.stem: str(path) for path in sorted(folder.glob("*.log"))}
     if args.json:
@@ -423,10 +450,10 @@ def cmd_run(_cfg, args) -> None:
     raise SystemExit(code)
 
 
-def _fail(args, message: str, code: int) -> int:
+def _fail(args, message: str, code: int, **fields) -> int:
     from sandbox.services.redaction import redact_text
     message = redact_text(message)
-    print(json.dumps({"ok": False, "exit_code": code, "error": message}) if args.json
+    print(json.dumps({"ok": False, "exit_code": code, "error": message, **fields}) if args.json
           else f"sb run: {message}", file=sys.stdout if args.json else sys.stderr)
     return code
 

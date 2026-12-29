@@ -9,6 +9,7 @@ import re
 
 from sandbox.secrets.formats import SUPPORTED_FORMATS
 from sandbox.secrets.provider_identity import canonical_https_origin
+from sandbox.hosting.names import TARGET_PART_RE
 
 
 _SAFE_SLUG = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -25,6 +26,9 @@ _INFISICAL_SOURCE_KEYS = frozenset((
 _PROFILE_KEYS = frozenset((
     "source", "key", "argv", "destination", "timeoutSeconds",
     "maxOutputBytes", "mcp",
+))
+_HOSTING_USE_PROFILE_KEYS = frozenset((
+    "consumer", "source", "key", "project", "environment", "destination",
 ))
 _DANGEROUS_DESTINATIONS = frozenset((
     "NODE_OPTIONS", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "RUBYOPT",
@@ -272,6 +276,23 @@ def _destination(value: object) -> str:
 def _normalize_profile(name: object, value: object, sources: Mapping[str, dict]) -> tuple[str, dict]:
     profile_name = _slug(name, "profile name")
     descriptor = _mapping(value, f"secret use profile {profile_name!r}")
+    if "consumer" in descriptor:
+        source = descriptor.get("source")
+        if (descriptor.keys() != _HOSTING_USE_PROFILE_KEYS
+                or descriptor["consumer"] != "hosting"
+                or not isinstance(source, str)
+                or sources.get(source, {}).get("type") != "infisical"
+                or descriptor["key"] != sources[source]["key"]):
+            raise ValueError("hosting use profile requires its exact registered Infisical item")
+        for field in ("project", "environment"):
+            part = descriptor[field]
+            if not isinstance(part, str) or not TARGET_PART_RE.fullmatch(part):
+                raise ValueError("hosting use profile requires an exact project and environment")
+        destination = _destination(descriptor["destination"])
+        if (destination.upper().startswith(("COMPOSE_", "DOCKER_", "SANDBOX_"))
+                or destination.upper() in {"PATH", "HOME"}):
+            raise ValueError("hosting use profile destination is reserved")
+        return profile_name, {**descriptor, "destination": destination}
     _unknown_keys(descriptor, _PROFILE_KEYS, f"secret use profile {profile_name!r}")
     required = ("source", "key", "argv", "destination")
     missing = [key for key in required if key not in descriptor]

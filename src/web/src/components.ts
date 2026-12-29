@@ -38,15 +38,10 @@ export function pillLink(href: string, label: string, enabled: boolean): string 
 export const toolBtn =
   "px-2.5 py-1.5 rounded border border-brd dark:border-neutral-700 text-[12.5px] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-neutral-800";
 
-export function opBtn(name: string, action: string, label: string,
-                      extra?: Record<string, unknown>): string {
-  return `<button class="${toolBtn}" onclick='sb.op(${JSON.stringify(name)},${JSON.stringify(action)},${JSON.stringify(extra || {})})'>${label}</button>`;
-}
-
 export function snippet(text: string): string {
   return `<div class="flex items-center gap-2 bg-app dark:bg-neutral-950 border border-brd dark:border-neutral-800 rounded px-2.5 py-1.5">
     <code class="flex-1 text-[12px] text-neutral-700 dark:text-neutral-200 truncate">${esc(text)}</code>
-    <button onclick='sb.copyText(${JSON.stringify(text)}, this)' class="text-[11px] text-accent dark:text-blue-400 hover:underline shrink-0">copy</button></div>`;
+    <button data-copy-text="${esc(text)}" class="text-[11px] text-accent dark:text-blue-400 hover:underline shrink-0">copy</button></div>`;
 }
 
 export function infoCard(title: string, body: string): string {

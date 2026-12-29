@@ -186,8 +186,11 @@ def describe(error: RangeError) -> str:
         workspace = row.get("workspace_id") if isinstance(row, dict) else None
         if isinstance(workspace, str) and _WORKSPACE.fullmatch(workspace) and workspace not in seen:
             seen.append(workspace)
-            lines.append(f"  held by workspace {workspace}: ./sb workspace release {workspace}"
-                         "; ./sb workspace reap --confirm")
+            if row.get("owner_kind") == "hosted":
+                lines.append(f"  held by hosted stack {workspace}")
+            else:
+                lines.append(f"  held by workspace {workspace}: ./sb workspace release {workspace}"
+                             "; ./sb workspace reap --confirm")
     return "\n".join(lines)
 
 

@@ -2,12 +2,13 @@
 import hashlib
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from sandbox.jobs import output as output_module
-from sandbox.jobs.models import JobSubmission, OutputQuery, SourceIdentity
+from sandbox.jobs.models import JobSubmission, Lifecycle, OutputQuery, SourceIdentity
 from sandbox.jobs.output import JobOutputStore, OutputError
 from sandbox.jobs.registry import JobRepository
 from sandbox.jobs.storage import JobStorage
@@ -142,6 +143,159 @@ class JobOutputLinearTests(unittest.TestCase):
         self.assertEqual((store.directory / "stdout.bin").read_bytes(), b"one\ntwo\nthree\n")
         self.assertFalse((store.directory / "stdout").exists())
         self.assertEqual(store.read(OutputQuery(stream="stdout", tail_bytes=6))["data"], "three\n")
+
+    def reopened(self, store):
+        other = JobOutputStore(self.storage, self.repository, store.job_id)
+        other.segment_bytes = store.segment_bytes
+        return other
+
+    def one_event_pages(self, store):
+        cursor, pages = None, []
+        while True:
+            page = store.read(OutputQuery(cursor=cursor, max_events=1))
+            pages.append(page["data"])
+            cursor = page["cursor"]
+            if not page["has_more"]:
+                return pages
+
+    def assert_consistent(self, store):
+        """Sequences are distinct, and rows and offsets match the files."""
+        events = [json.loads(line) for line in store._events_path.read_bytes().splitlines()]
+        self.assertEqual([event["sequence"] for event in events], list(range(len(events))))
+        rows = self.rows(store)
+        for stream in ("stdout", "stderr"):
+            paths = store._segment_paths(stream)
+            if paths:
+                data = b"".join(path.read_bytes() for path in paths)
+                self.assertEqual((rows[stream]["bytes_stored"], rows[stream]["sha256"]),
+                                 (len(data), hashlib.sha256(data).hexdigest()))
+                self.assertTrue(all(event["offset"] + event["size"] <= len(data)
+                                    for event in events if event["stream"] == stream))
+        self.assertEqual(rows["combined"]["sha256"],
+                         hashlib.sha256(store._events_path.read_bytes()).hexdigest())
+
+    def test_a_job_can_be_started_by_only_one_supervisor(self):
+        store = self.store("fence")
+        self.repository.transition(store.job_id, Lifecycle.RUNNING)
+        with self.assertRaisesRegex(ValueError, "invalid job lifecycle transition"):
+            self.repository.transition(store.job_id, Lifecycle.RUNNING)
+
+    def test_interleaved_writers_and_rollover_failure_preserve_cursor_bytes(self):
+        with self.subTest("a writer paused before its index entry"):
+            first = self.store("paused")
+            first.append("stdout", b"zero\n")
+            self.reopened(first).append("stderr", b"one\n")
+            stored, committed, failures = threading.Event(), threading.Event(), []
+
+            def other_writer():
+                try:
+                    # Its own SQLite connection, as another process would have.
+                    repository = JobRepository(self.repository.path)
+                    try:
+                        second = JobOutputStore(self.storage, repository, first.job_id)
+                        self.assertTrue(stored.wait(10))
+                        second.append("stderr", b"from B\n")
+                        committed.set()
+                    finally:
+                        repository.close()
+                except BaseException as exc:  # noqa: BLE001 - reported below
+                    failures.append(exc)
+
+            append_stream = first._append_stream
+
+            def paused(*args):
+                offset = append_stream(*args)
+                stored.set()
+                # The other writer has every chance to commit here, and must not.
+                self.assertFalse(committed.wait(.5))
+                return offset
+
+            thread = threading.Thread(target=other_writer)
+            thread.start()
+            with patch.object(first, "_append_stream", paused):
+                first.append("stdout", b"from A\n")
+            thread.join(10)
+            self.assertEqual((failures, committed.is_set()), ([], True))
+            self.assertEqual(self.one_event_pages(first), ["zero\n", "one\n", "from A\n", "from B\n"])
+            first.append("stdout", b"after\n")
+            first.complete()
+            self.assert_consistent(first)
+
+        with self.subTest("a writer that died after starting the next segment"):
+            first = self.store("rollover")
+            first.segment_bytes = 4
+            second = self.reopened(first)
+            first.append("stdout", b"aaa\n")
+            # It stored its bytes in a new segment and never reached the index.
+            second._append_stream(second._writer_state("stdout"), "stdout", b"BBB\n")
+            event = first.append("stdout", b"ccc\n")
+            self.assertEqual((event.sequence, event.offset), (1, 8))
+            self.assertEqual(self.one_event_pages(first), ["aaa\n", "ccc\n"])
+            self.assert_consistent(first)
+
+        with self.subTest("a last segment replaced at the same size"):
+            store = self.store("replaced")
+            store.append("stdout", b"old\n")
+            path = store.directory / "stdout" / "00000000.bin"
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(b"new\n")
+            replacement.replace(path)
+            store.append("stdout", b"next\n")
+            self.assertEqual(self.one_event_pages(store), ["new\n", "next\n"])
+            self.assert_consistent(store)
+
+        with self.subTest("an earlier segment truncated"):
+            store = self.store("truncated")
+            store.segment_bytes = 4
+            for data in (b"aaa\n", b"bbb\n", b"ccc\n"):
+                store.append("stdout", data)
+            (store.directory / "stdout" / "00000000.bin").write_bytes(b"a")
+            store.complete()
+            self.assertEqual(self.rows(store)["stdout"]["bytes_stored"], 9)
+            event = self.reopened(store).append("stdout", b"ddd\n")
+            self.assertEqual((event.sequence, event.offset), (3, 9))
+            self.assertEqual(store.read(OutputQuery(tail_bytes=4))["data"], "ddd\n")
+
+    def test_segment_visits_scale_with_retained_output(self):
+        visits = []
+        real_stat, real_open, real_glob = Path.stat, Path.open, Path.glob
+
+        def segment(path):
+            return path.suffix == ".bin"
+
+        def stat(path, **kwargs):
+            visits.extend([path] * segment(path))
+            return real_stat(path, **kwargs)
+
+        def opened(path, *args, **kwargs):
+            visits.extend([path] * segment(path))
+            return real_open(path, *args, **kwargs)
+
+        def glob(path, *args, **kwargs):
+            found = list(real_glob(path, *args, **kwargs))
+            visits.extend(found)
+            return found
+
+        writes, pages = {}, {}
+        with patch.object(Path, "stat", stat), patch.object(Path, "open", opened), \
+                patch.object(Path, "glob", glob):
+            for chunks in (32, 128):
+                store = self.store(f"segments{chunks}")
+                store.segment_bytes = 8
+                visits.clear()
+                for number in range(chunks):
+                    store.append("stdout", b"%07d\n" % number)
+                writes[chunks] = len(visits)
+                visits.clear()
+                page = store.read(OutputQuery())
+                pages[chunks] = len(visits)
+                self.assertEqual(page["events_read"], chunks)
+        # Per append: the last segment, the next one and the write.
+        self.assertLessEqual(writes[32], 32 * 3)
+        self.assertLessEqual(writes[128], 128 * 3)
+        # Per page: list and measure each segment once, then open the one an event is in.
+        self.assertLessEqual(pages[32], 32 * 3)
+        self.assertLessEqual(pages[128], 128 * 3)
 
 
 if __name__ == "__main__":

@@ -8,11 +8,14 @@ test process.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
 import re
 import time
+from bisect import bisect_right
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from itertools import chain
@@ -245,25 +248,26 @@ class _EventIndex:
         return low
 
 
+def _signature(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
 class _WriterState:
     """What the writer knows of the retained files, so appends never reread them."""
 
-    def __init__(self, segments: dict[str, list[tuple[Path, int]]]) -> None:
+    def __init__(self, segments: dict[str, list[Path]]) -> None:
         self.segments = segments
+        self.stream_bytes = dict.fromkeys(segments, 0)
+        self.last_segment_bytes = dict.fromkeys(segments, 0)
         self.stream_digests = {stream: hashlib.sha256() for stream in segments}
         self.stream_events = dict.fromkeys(segments, 0)
-        self.index_exists = False
-        self.index_bytes = 0
         self.index_digest = hashlib.sha256()
         self.next_sequence = 0
         self.event_bytes = 0
-
-    def stream_size(self, stream: str) -> int:
-        return sum(size for _path, size in self.segments[stream])
+        # Each file as this writer last left it; one it has not seen is absent.
+        self.signatures: dict[Path, tuple[int, int, int]] = {}
 
     def add_index_line(self, line: bytes, event: OutputEvent | None) -> None:
-        self.index_exists = True
-        self.index_bytes += len(line)
         self.index_digest.update(line)
         if event is not None:
             self.stream_events[event.stream] += 1
@@ -301,22 +305,43 @@ class JobOutputStore:
         legacy = self._legacy_path(stream)
         return [legacy] if legacy.exists() else []
 
+    @contextmanager
+    def _writer_lock(self) -> Iterator[None]:
+        """Exclude every other writer of this job, in this process or another.
+
+        The lock is on the output directory itself, so it adds no file to it and
+        the kernel drops it when a writer dies.
+        """
+        try:
+            descriptor = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(descriptor)
+        except OSError as exc:
+            raise OutputError("durable output storage failed") from exc
+
     def _load_state(self) -> _WriterState:
         """Read the retained files once: on the first write, and to seal them."""
-        state = _WriterState({stream: [(path, path.stat().st_size) for path in self._segment_paths(stream)]
-                              for stream in self._redactors})
+        state = _WriterState({stream: self._segment_paths(stream) for stream in self._redactors})
         for stream, segments in state.segments.items():
-            for path, _size in segments:
+            for path in segments:
+                size = 0
                 with path.open("rb") as handle:
                     for chunk in iter(lambda: handle.read(65_536), b""):
                         state.stream_digests[stream].update(chunk)
+                        size += len(chunk)
+                    state.signatures[path] = _signature(os.fstat(handle.fileno()))
+                state.stream_bytes[stream] += size
+                state.last_segment_bytes[stream] = size
         if self._events_path.exists():
-            state.index_exists = True
             last = b""
             with self._events_path.open("rb") as handle:
                 for line in handle:
                     state.add_index_line(line, _parse_event(line) if line.strip() else None)
                     last = line
+                state.signatures[self._events_path] = _signature(os.fstat(handle.fileno()))
             state.next_sequence = self._next_sequence(last)
         return state
 
@@ -324,62 +349,90 @@ class JobOutputStore:
     def _next_sequence(last: bytes) -> int:
         return int(json.loads(last)["sequence"]) + 1 if last else 0
 
+    def _next_segment(self, stream: str, segments: list[Path]) -> Path:
+        number = int(segments[-1].stem) + 1 if segments else 0
+        return self._segments_dir(stream) / f"{number:08d}.bin"
+
+    def _is_legacy(self, stream: str, segments: list[Path]) -> bool:
+        return bool(segments) and segments[-1] == self._legacy_path(stream)
+
     def _writer_state(self, stream: str) -> _WriterState:
-        """The writer state, reloaded when the files are not as this store left them."""
+        """The writer state, reloaded when the files are not as this store left them.
+
+        Call it under the writer lock. Another writer's commit changes the index;
+        one that died before its commit changed the last segment or began the
+        next one. Earlier segments are full and never written again, so they are
+        read only by a reload: a fresh store, or sealing.
+        """
         state = self._state
         if state is not None:
-            expected = [(self._events_path, state.index_bytes)] if state.index_exists else []
-            expected += state.segments[stream][-1:]
-            try:
-                current = all(path.stat().st_size == size for path, size in expected)
-            except FileNotFoundError:
-                current = False
-            if not current or (not state.index_exists and self._events_path.exists()):
-                state = None
+            segments = state.segments[stream]
+            unseen = (self._segments_dir(stream) if self._is_legacy(stream, segments)
+                      else self._next_segment(stream, segments))
+            for path in (self._events_path, *segments[-1:], unseen):
+                try:
+                    current = _signature(path.stat())
+                except FileNotFoundError:
+                    current = None
+                if current != state.signatures.get(path):
+                    state = None
+                    break
         if state is None:
             state = self._state = self._load_state()
         return state
 
+    @staticmethod
+    def _append_file(state: _WriterState, path: Path, content) -> None:
+        with path.open("ab", buffering=0) as handle:
+            os.chmod(path, 0o600); written = handle.write(content); os.fsync(handle.fileno())
+            state.signatures[path] = _signature(os.fstat(handle.fileno()))
+        if written != len(content):
+            raise OSError("durable output write was incomplete")
+
     def _append_stream(self, state: _WriterState, stream: str, content: bytes) -> int:
         """Append bytes to numbered segments and return the logical stream offset."""
-        offset = state.stream_size(stream)
+        offset = state.stream_bytes[stream]
         segments = state.segments[stream]
         # Old persisted jobs predate segmentation. Keep their one-file layout
         # readable and appendable instead of relocating logs during a read/write.
-        legacy = bool(segments) and segments[-1][0] == self._legacy_path(stream)
-        directory = self._segments_dir(stream)
+        legacy = self._is_legacy(stream, segments)
         if not legacy:
-            directory.mkdir(mode=0o700, exist_ok=True)
+            self._segments_dir(stream).mkdir(mode=0o700, exist_ok=True)
         remaining = memoryview(content)
         while remaining:
-            if not segments or (not legacy and segments[-1][1] >= self.segment_bytes):
-                segments.append((directory / f"{len(segments):08d}.bin", 0))
-            path, current = segments[-1]
-            amount = len(remaining) if legacy else min(len(remaining), self.segment_bytes - current)
-            with path.open("ab", buffering=0) as handle:
-                os.chmod(path, 0o600); written = handle.write(remaining[:amount]); os.fsync(handle.fileno())
-            if written != amount:
-                raise OSError("durable output write was incomplete")
+            if not segments or (not legacy and state.last_segment_bytes[stream] >= self.segment_bytes):
+                segments.append(self._next_segment(stream, segments))
+                state.last_segment_bytes[stream] = 0
+            amount = len(remaining) if legacy else min(
+                len(remaining), self.segment_bytes - state.last_segment_bytes[stream])
+            self._append_file(state, segments[-1], remaining[:amount])
             state.stream_digests[stream].update(remaining[:amount])
-            segments[-1] = (path, current + amount)
+            state.last_segment_bytes[stream] += amount
+            state.stream_bytes[stream] += amount
             remaining = remaining[amount:]
         return offset
 
-    def _read_stream(self, stream: str, offset: int, size: int) -> bytes:
-        remaining_offset, remaining_size, chunks = offset, size, []
-        for path in self._segment_paths(stream):
-            segment_size = path.stat().st_size
-            if remaining_offset >= segment_size:
-                remaining_offset -= segment_size
-                continue
-            with path.open("rb") as handle:
-                handle.seek(remaining_offset)
-                chunk = handle.read(remaining_size)
+    def _segment_ends(self, stream: str) -> tuple[list[Path], list[int]]:
+        """The stream's segments and the logical offset after each."""
+        paths, ends, end = self._segment_paths(stream), [], 0
+        for path in paths:
+            end += path.stat().st_size
+            ends.append(end)
+        return paths, ends
+
+    def _read_stream(self, stream: str, offset: int, size: int,
+                     segments: tuple[list[Path], list[int]] | None = None) -> bytes:
+        paths, ends = segments or self._segment_ends(stream)
+        chunks = []
+        for number in range(bisect_right(ends, offset), len(paths)):
+            with paths[number].open("rb") as handle:
+                handle.seek(offset - (ends[number - 1] if number else 0))
+                chunk = handle.read(size)
             chunks.append(chunk)
-            remaining_size -= len(chunk)
-            if remaining_size <= 0:
+            size -= len(chunk)
+            if size <= 0:
                 break
-            remaining_offset = 0
+            offset = ends[number]
         return b"".join(chunks)
 
     @property
@@ -396,15 +449,17 @@ class JobOutputStore:
             self.storage.require_capacity(len(chunk) + 512)
         except StoragePressureError as exc:
             raise OutputError("durable output storage pressure") from exc
-        content = self._redactors[stream].feed(chunk)
-        return self._append_ready(stream, content, timestamp=timestamp)
+        with self._writer_lock():
+            content = self._redactors[stream].feed(chunk)
+            return self._append_ready(stream, content, timestamp=timestamp)
 
     def finish(self, stream: str, *, timestamp: float | None = None) -> OutputEvent | None:
         if stream not in self._redactors:
             raise OutputError("output stream is invalid")
-        event = self._append_ready(stream, self._redactors[stream].finish(), timestamp=timestamp)
-        self._index(stream, complete=True)
-        return event
+        with self._writer_lock():
+            event = self._append_ready(stream, self._redactors[stream].finish(), timestamp=timestamp)
+            self._index(self._writer_state(stream), stream, complete=True)
+            return event
 
     def complete(self) -> str:
         """Seal all retained stream indexes and return combined integrity hash.
@@ -412,13 +467,14 @@ class JobOutputStore:
         The sealed counts and hashes come from the files as they are on disk now,
         not from what the writer remembers.
         """
-        self._state = None
-        self._index("stdout", complete=True)
-        self._index("stderr", complete=True)
-        self._index("combined", complete=True)
-        return self._state.index_digest.hexdigest()
+        with self._writer_lock():
+            state = self._state = self._load_state()
+            for stream in ("stdout", "stderr", "combined"):
+                self._index(state, stream, complete=True)
+            return state.index_digest.hexdigest()
 
     def _append_ready(self, stream: str, content: bytes, *, timestamp: float | None) -> OutputEvent | None:
+        """Store redacted bytes, then the index entry that publishes them, under the writer lock."""
         if not content:
             return None
         try:
@@ -433,18 +489,13 @@ class JobOutputStore:
             offset = self._append_stream(state, stream, content)
             event = OutputEvent(state.next_sequence, stream, offset, len(content), timestamp or _utc())
             line = (json.dumps(event.as_dict(), separators=(",", ":")) + "\n").encode()
-            with self._events_path.open("ab", buffering=0) as handle:
-                os.chmod(self._events_path, 0o600)
-                written = handle.write(line)
-                os.fsync(handle.fileno())
-            if written != len(line):
-                raise OSError("durable output index write was incomplete")
+            self._append_file(state, self._events_path, line)
             state.add_index_line(line, event)
             state.next_sequence += 1
             self._state = state
             self.repository.append_event(self.job_id, "output", event.as_dict())
-            self._index(stream)
-            self._index("combined")
+            self._index(state, stream)
+            self._index(state, "combined")
             return event
         except OSError as exc:
             raise OutputError("durable output storage failed") from exc
@@ -487,20 +538,18 @@ class JobOutputStore:
             raise OutputCursorError("output cursor is outside the retained range")
         return position
 
-    def _index(self, stream: str, *, complete: bool = False) -> None:
+    def _index(self, state: _WriterState, stream: str, *, complete: bool = False) -> None:
         if stream == "combined":
-            state = self._writer_state("stdout")
             count = sum(state.stream_events.values())
             self.repository.upsert_output_stream(self.job_id, stream, bytes_stored=state.event_bytes,
                 events_stored=count, next_sequence=count, complete=complete,
-                sha256=state.index_digest.hexdigest() if state.index_exists else None)
+                sha256=state.index_digest.hexdigest() if self._events_path in state.signatures else None)
             return
-        state = self._writer_state(stream)
         segments, count = state.segments[stream], state.stream_events[stream]
-        self.repository.upsert_output_stream(self.job_id, stream, bytes_stored=state.stream_size(stream),
+        self.repository.upsert_output_stream(self.job_id, stream, bytes_stored=state.stream_bytes[stream],
             events_stored=count, next_sequence=count, complete=complete,
             sha256=state.stream_digests[stream].hexdigest() if segments else None,
-            segments=len(segments), last_segment_bytes=segments[-1][1] if segments else 0)
+            segments=len(segments), last_segment_bytes=state.last_segment_bytes[stream])
 
     @staticmethod
     def _selected(events: Iterable[OutputEvent], stream: str) -> Iterator[OutputEvent]:
@@ -569,6 +618,9 @@ class JobOutputStore:
             consumed_events = 0
             next_sequence, next_offset = start_sequence, start_offset
             current: tuple[OutputEvent, ...] = ()
+            # One listing serves the whole page: the index was opened first, so
+            # every event in it already has its bytes in these segments.
+            segments: dict[str, tuple[list[Path], list[int]]] = {}
             for event in events:
                 current = (event,)
                 event_offset = start_offset if event.sequence == start_sequence else 0
@@ -590,7 +642,10 @@ class JobOutputStore:
                 # Read only the bounded suffix needed by this page.  In particular,
                 # profile caps applied by the service cannot cause an entire large
                 # retained event to be loaded before it is truncated.
-                raw = self._read_event(event, stream, event_offset, read_limit)
+                if event.stream not in segments:
+                    segments[event.stream] = self._segment_ends(event.stream)
+                raw = self._read_event(event, stream, event_offset, read_limit,
+                                       segments=segments[event.stream])
                 if not raw:
                     next_sequence, next_offset = event.sequence + 1, 0
                     continue
@@ -624,11 +679,12 @@ class JobOutputStore:
                              "next_sequence": last.sequence + 1 if last else 0}}
 
     def _read_event(self, event: OutputEvent, stream: str, offset: int = 0,
-                    size: int | None = None) -> bytes:
+                    size: int | None = None, *,
+                    segments: tuple[list[Path], list[int]] | None = None) -> bytes:
         available = max(0, event.size - offset)
         if size is None:
             size = available
-        return self._read_stream(event.stream, event.offset + offset, min(size, available))
+        return self._read_stream(event.stream, event.offset + offset, min(size, available), segments)
 
 
 def present_output(page: dict[str, Any], profile: OutputProfile) -> dict[str, Any]:

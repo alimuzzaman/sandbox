@@ -1336,7 +1336,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--local-images", default=None, metavar="DIGEST",
         help="immutable remote local-image receipt for `host apply`")
     host_p.add_argument("--timeout", type=int, default=None, metavar="SECONDS",
-        help="bounded local image build or aggregate transfer timeout; host exec: 1-3600 seconds, default 300")
+        help="bounded local image build or aggregate transfer timeout; host exec: 1-3600 seconds, default 300; "
+             "other host commands on a joined remote: the server job's deadline, default 900")
     host_p.add_argument("--artifact-timeout", type=int, default=None, metavar="SECONDS",
         help="per-artifact local image transfer timeout")
     host_p.add_argument("--upload-streams", type=int, default=None, metavar="N",
@@ -1383,7 +1384,7 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--initializer", default=None, metavar="SERVICE",
         help="with diagnose, read-only proof for one declared compose.init_services entry")
     host_p.add_argument("--request-id", default=None,
-        help="replay-safe host sync/recovery request identity")
+        help="replay-safe request identity, 1 to 64 letters, digits, . _ : or -")
     host_p.add_argument("--verified-plan", default=None, metavar="PATH",
         help="closed VerifiedImagePlan v1 or VerifiedImagePlanSet v2 JSON for host stage")
     host_p.add_argument("--machine-plan-set-policy", default=None, metavar="PATH",

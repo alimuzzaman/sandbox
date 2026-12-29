@@ -21,7 +21,7 @@ import sys
 import time
 import math
 import tempfile
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 from sandbox.jobs.models import JobSubmission, SourceIdentity, validate_argv, validate_job_id
 
@@ -697,6 +697,33 @@ class FixedServerCLI:
         return owner_environment(owner)
 
 
+class _Progress:
+    """How far one dispatch got: the step to name, and whether its job was sent."""
+
+    def __init__(self):
+        self.step, self.sent = 'request', False
+
+    def lap(self, phase: str) -> None:
+        """Follow the transport's phases; ``job_submit`` starts right before the send."""
+        if phase == 'source_upload':
+            self.step = None  # The transport names its own source steps.
+        elif phase == 'job_submit':
+            self.sent = True
+
+
+@contextmanager
+def _marking_unsent():
+    """Mark an error raised before the job was sent, so the caller never calls it unknown."""
+    progress = _Progress()
+    try:
+        yield progress
+    except Exception as exc:
+        if not progress.sent and not getattr(exc, 'server_cli_not_submitted', False):
+            exc.server_cli_not_submitted = True
+            exc.server_cli_failed_step = progress.step
+        raise
+
+
 def dispatch_server_cli(remote_name: str, argv, *, project_dir: str,
                         request_id: str, timeout_seconds: int = 900,
                         source_ref: str | None = None, required_capabilities: tuple[str, ...] = (),
@@ -712,60 +739,62 @@ def dispatch_server_cli(remote_name: str, argv, *, project_dir: str,
     Returns the original remote durable acceptance receipt; never retries an
     unknown acceptance, streams child stdio, or invokes a self remote alias.
     """
-    from sandbox.core import _remote
-    from sandbox.services.redaction import require_safe_argv
-    from sandbox.config.facade import project_identity
-    from sandbox.config.runtime import resolve_execution_policy
-    values = _command_argv(argv)
-    require_safe_argv(values)
-    if (not isinstance(required_capabilities, tuple) or len(required_capabilities) > 16
-            or any(not isinstance(value, str) or re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,127}', value) is None
-                   for value in required_capabilities)):
-        raise ValueError('invalid required server CLI capabilities')
-    if source_ref is not None and (not isinstance(source_ref, str)
-            or re.fullmatch('[0-9a-f]{40}', source_ref) is None):
-        raise ValueError('server CLI source ref must be an exact resolved commit')
-    if not request_id:
-        raise ValueError('server CLI requires the original request identity')
-    if deadline is not None and not without_source:
-        raise ValueError('a bounded server CLI admission requires a no-source job')
-    # JobSubmission validates all caller input before lookup or transport.
-    root = str(Path(project_dir).resolve())
-    canonical = project_identity({'root': root})
-    policy = resolve_execution_policy({}, workspace='server-cli', execution_profile='exec',
-                                      timeout_seconds=timeout_seconds)
-    label = 'server-cli'
-    if without_source:
-        label += '-' + hashlib.sha256(request_id.encode()).hexdigest()[:24]
-    submission = JobSubmission(kind=KIND, project_root=root,
-        project_identity=canonical['identity'], target_kind='remote', remote_name=remote_name,
-        workspace_label=label, argv=values, deadline_seconds=policy.deadline_seconds,
-        source=SourceIdentity('server-cli-request'), request_id=request_id,
-        execution_profile=policy.execution_profile, output_profile='smart',
-        deadline_source=policy.deadline_source, deadline_reminder=policy.deadline_reminder,
-        stall_seconds=policy.stall_seconds, cancel_grace_seconds=policy.cancel_grace_seconds,
-        cancel_on_stall=policy.cancel_on_stall, cleanup_policy=policy.cleanup_policy,
-        execution_policy_provenance=policy.provenance)
-    budget = {} if deadline is None else {'budget_seconds': admission_time_left(deadline, 15)}
-    entry = _remote.get_remote(remote_name, **budget)
-    if not isinstance(entry, dict) or entry.get('joined') is not True or entry.get('control_transport') != 'tailscale':
-        raise ServerCLIUnavailable('server CLI requires an admitted joined Tailnet registration')
-    from sandbox.hosting.phase_timing import PhaseClock, stderr_emit
-    clock = PhaseClock(stderr_emit, scope='dispatch')
-    try:
-        with _remote.remote_home_cache():
-            return _dispatch_server_cli_selected(
-                remote_name, entry, submission, clock=clock, source_ref=source_ref,
-                required_capabilities=required_capabilities,
-                source_branch_bound=source_branch_bound, nested_apply=nested_apply,
-                without_source=without_source, deadline=deadline)
-    finally:
-        clock.finish()
+    with _marking_unsent() as progress:
+        from sandbox.core import _remote
+        from sandbox.services.redaction import require_safe_argv
+        from sandbox.config.facade import project_identity
+        from sandbox.config.runtime import resolve_execution_policy
+        values = _command_argv(argv)
+        require_safe_argv(values)
+        if (not isinstance(required_capabilities, tuple) or len(required_capabilities) > 16
+                or any(not isinstance(value, str) or re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,127}', value) is None
+                       for value in required_capabilities)):
+            raise ValueError('invalid required server CLI capabilities')
+        if source_ref is not None and (not isinstance(source_ref, str)
+                or re.fullmatch('[0-9a-f]{40}', source_ref) is None):
+            raise ValueError('server CLI source ref must be an exact resolved commit')
+        if not request_id:
+            raise ValueError('server CLI requires the original request identity')
+        if deadline is not None and not without_source:
+            raise ValueError('a bounded server CLI admission requires a no-source job')
+        # JobSubmission validates all caller input before lookup or transport.
+        root = str(Path(project_dir).resolve())
+        canonical = project_identity({'root': root})
+        policy = resolve_execution_policy({}, workspace='server-cli', execution_profile='exec',
+                                          timeout_seconds=timeout_seconds)
+        label = 'server-cli'
+        if without_source:
+            label += '-' + hashlib.sha256(request_id.encode()).hexdigest()[:24]
+        submission = JobSubmission(kind=KIND, project_root=root,
+            project_identity=canonical['identity'], target_kind='remote', remote_name=remote_name,
+            workspace_label=label, argv=values, deadline_seconds=policy.deadline_seconds,
+            source=SourceIdentity('server-cli-request'), request_id=request_id,
+            execution_profile=policy.execution_profile, output_profile='smart',
+            deadline_source=policy.deadline_source, deadline_reminder=policy.deadline_reminder,
+            stall_seconds=policy.stall_seconds, cancel_grace_seconds=policy.cancel_grace_seconds,
+            cancel_on_stall=policy.cancel_on_stall, cleanup_policy=policy.cleanup_policy,
+            execution_policy_provenance=policy.provenance)
+        progress.step = 'server'
+        budget = {} if deadline is None else {'budget_seconds': admission_time_left(deadline, 15)}
+        entry = _remote.get_remote(remote_name, **budget)
+        if not isinstance(entry, dict) or entry.get('joined') is not True or entry.get('control_transport') != 'tailscale':
+            raise ServerCLIUnavailable('server CLI requires an admitted joined Tailnet registration')
+        from sandbox.hosting.phase_timing import PhaseClock, stderr_emit
+        clock = PhaseClock(stderr_emit, scope='dispatch')
+        try:
+            with _remote.remote_home_cache():
+                return _dispatch_server_cli_selected(
+                    remote_name, entry, submission, clock=clock, progress=progress, source_ref=source_ref,
+                    required_capabilities=required_capabilities,
+                    source_branch_bound=source_branch_bound, nested_apply=nested_apply,
+                    without_source=without_source, deadline=deadline)
+        finally:
+            clock.finish()
 
 
 def _dispatch_server_cli_selected(remote_name, entry, submission, *, clock, source_ref,
                                   required_capabilities, source_branch_bound, nested_apply,
-                                  without_source=False, deadline=None):
+                                  without_source=False, deadline=None, progress=None):
     from sandbox.core import _remote
     from sandbox.transports.remote_jobs import (
         RemoteJobTransport, RemoteJobTransportError, TailnetSshCheckRequired, TailnetSshDenied)
@@ -791,18 +820,23 @@ def _dispatch_server_cli_selected(remote_name, entry, submission, *, clock, sour
     transport = RemoteJobTransport(deploy=deploy,
         ssh_run=_remote.ssh_run, remote_lookup=lambda name: entry if name == remote_name else None,
         remote_sb_path=_remote.remote_sb_path)
-    transport.phase = clock.lap
+    def lap(phase):
+        if progress is not None:
+            progress.lap(phase)
+        clock.lap(phase)
+    transport.phase = lap
     clock.lap('capabilities')
     try:
         budget = {} if deadline is None else {'deadline': deadline}
         observed = transport.control(remote_name, ['job-capabilities'], **budget)
     except (TailnetSshDenied, TailnetSshCheckRequired):
         raise
-    except RemoteJobTransportError:
+    except RemoteJobTransportError as exc:
         # This constant operation only observes the installed contract. The
         # source/job submission below has not been invoked, even if its reply
         # is unavailable. Do not strand a request as unknown acceptance.
-        raise ServerCLIUnavailable('installed server CLI capability could not be observed') from None
+        raise ServerCLIUnavailable(
+            f'installed server CLI capability could not be observed: {exc}') from None
     from sandbox.jobs.acceptance import CONTRACT as ACCEPTANCE_CONTRACT
     from sandbox.hosting.server_cli_dispatch import STACK_REF_CONTRACT
     required = {CONTRACT, ACCEPTANCE_CONTRACT, 'job.source-content.v1'}

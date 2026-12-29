@@ -2395,8 +2395,8 @@ no `--name`, `up` generates `<branch>-<owner>-<n>` (the lowest free `n`, shorten
 the template's slug rule), so every copy gets its own hostnames, ports, volumes,
 database and Mailpit. `down` and `ttl` refuse a stack another owner holds
 (`stack_not_owner`) unless `--force-owner` is given; the override is recorded.
-On a joined remote the controller sends your `git config user.name` with `down`, and
-refuses before it submits a job when the stack belongs to someone else. The server
+On a joined remote the controller sends your `git config user.name` with `up` and `down`.
+For `down` it refuses before it submits a job when the stack belongs to someone else. The server
 compares the owner again before it removes anything. When neither knows who you are,
 the refusal is `stack_owner_unknown` and names the recorded owner; pass `--owner`.
 

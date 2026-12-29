@@ -204,47 +204,7 @@ def dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     try:
         dispatched = _dispatch_host_if_selected(args, deadline=deadline)
     except Exception as error:
-        code = getattr(error, "code", None)
-        unknown = bool(getattr(error, "completion_unknown", False)) or (
-            bool(getattr(args, "_server_cli_submission_started", False))
-            and code != "server_cli_capability_unavailable")
-        busy = _source_busy(error)
-        _tailnet_ssh_failure(args, error, fresh=generated_request_id)
-        from sandbox.core._remote import RemoteBranchDiverged
-        if deadline is not None:
-            from sandbox.application.server_cli import ServerCLIDeadlineExpired
-            if isinstance(error, ServerCLIDeadlineExpired):
-                _failure(args, "server_cli_admission_deadline", unknown=not generated_request_id,
-                         error="The caller's wait limit expired before this submission could start.")
-        if isinstance(error, RemoteBranchDiverged) and generated_request_id:
-            # Git refused the source push, so this fresh request was never
-            # submitted. Say so instead of reporting unknown acceptance.
-            _failure(args, RemoteBranchDiverged.error_code, unknown=False,
-                     error="Not submitted: " + str(error))
-        if busy is not None and generated_request_id:
-            # The source lock refused before this request's job submission,
-            # and no earlier attempt can have used this fresh request id.
-            _failure(args, "server_cli_source_busy", unknown=False, busy=busy)
-        from sandbox.transports.remote_jobs import RemoteJobWorkspaceBusy
-        if isinstance(error, RemoteJobWorkspaceBusy) and generated_request_id:
-            # Refused while the source was copied, before the job submission.
-            _failure(args, error.code, unknown=False, holder=error.holder_job_id,
-                     error=_workspace_busy_message(args, error))
-        if getattr(error, "server_cli_not_submitted", False) and generated_request_id:
-            # A step before the job submission failed, and no earlier attempt
-            # can have used this fresh request id.
-            from sandbox.transports.remote_jobs import RemoteJobAdmissionError
-            # Only an admission refusal's envelope describes this refusal; a
-            # generic transport envelope would say "unknown".
-            detail = error.to_payload() if isinstance(error, RemoteJobAdmissionError) else None
-            own = detail.get("code") if isinstance(detail, dict) else code
-            if not isinstance(own, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", own) is None:
-                own = "server_cli_source_unavailable"
-            _failure(args, own, unknown=False, detail=detail,
-                     error="Not submitted: " + _not_submitted_step(error)[0] + " ("
-                           + type(error).__name__ + ")." + _source_failure_hint(args, error, detail))
-        _failure(args, "server_cli_acceptance_unknown" if unknown else
-                 "server_cli_execution_unavailable", unknown=unknown, busy=busy)
+        report_dispatch_failure(args, error, fresh=generated_request_id, deadline=deadline)
     accepted = getattr(args, "_server_cli_receipt", None)
     if waiting and accepted is not None and not getattr(args, "_kick_inner", False):
         # Outside the handler above: a failed wait never means a failed submission.
@@ -256,30 +216,105 @@ def dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     return dispatched
 
 
+def report_dispatch_failure(args, error, *, fresh, deadline=None):
+    """Print one refusal for a server CLI dispatch that raised, and exit 1.
+
+    ``server_cli_acceptance_unknown`` is only for a job that may have reached
+    the server. Every failure before that names its own cause and says
+    ``submitted: false``. ``fresh``: Sandbox made the request id, so no earlier
+    attempt can have used it. With the caller's own id such a failure keeps
+    ``acceptance: unknown``, because this attempt cannot see an earlier one.
+    """
+    from sandbox.core._remote import RemoteBranchDiverged
+    from sandbox.transports.remote_jobs import (
+        RemoteJobAdmissionError, RemoteJobTransportError, RemoteJobWorkspaceBusy)
+    code = getattr(error, "code", None)
+    unsent = bool(getattr(error, "server_cli_not_submitted", False))
+    _tailnet_ssh_failure(args, error, fresh=fresh)
+    if deadline is not None:
+        from sandbox.application.server_cli import ServerCLIDeadlineExpired
+        if isinstance(error, ServerCLIDeadlineExpired):
+            _not_sent(args, "server_cli_admission_deadline",
+                      "the caller's wait limit expired before this submission could start.", fresh=fresh)
+    if code == "server_cli_capability_unavailable" or (unsent and code == "server_cli_stdin_unavailable"):
+        # Raised with this codebase's own text, always before the submission.
+        _failure(args, "server_cli_execution_unavailable", unknown=False,
+                 error="Not submitted: " + _cause_text(error))
+    busy = _source_busy(error)
+    if isinstance(error, RemoteBranchDiverged):
+        # Git refused the source push.
+        _not_sent(args, error.error_code, str(error), fresh=fresh)
+    if busy is not None:
+        # The source lock refused before this request's job submission.
+        _not_sent(args, "server_cli_source_busy", None, fresh=fresh, busy=busy)
+    if isinstance(error, RemoteJobWorkspaceBusy):
+        # Refused while the source was copied, before the job submission.
+        _not_sent(args, error.code, _workspace_busy_message(args, error), fresh=fresh,
+                  holder=error.holder_job_id)
+    if unsent:
+        # Only an admission refusal's envelope describes this refusal; a
+        # generic transport envelope would say "unknown".
+        detail = error.to_payload() if isinstance(error, RemoteJobAdmissionError) else None
+        own = detail.get("code") if isinstance(detail, dict) else code
+        step, _hint, fallback = _not_submitted_step(error)
+        _not_sent(args, own if _is_code(own) else fallback,
+                  step + " (" + type(error).__name__ + ")." + _source_failure_hint(args, error, detail),
+                  # No server accepts an invalid command under any request id.
+                  fresh=fresh or getattr(error, "server_cli_failed_step", None) == "request", detail=detail)
+    if (not getattr(error, "completion_unknown", False)
+            and not getattr(args, "_server_cli_submission_started", False)):
+        # A step on this machine, before the dispatcher was called.
+        specific = _is_code(code) and code != RemoteJobTransportError.code
+        _failure(args, code if specific else "server_cli_execution_unavailable", unknown=False,
+                 error="Not submitted: " + _cause_text(error))
+    if isinstance(error, RemoteJobTransportError):
+        # The job was sent. The transport's text is bounded and redacted.
+        _failure(args, "server_cli_acceptance_unknown", unknown=True,
+                 error=_cause_text(error) + ". " + _INSPECT_ORIGINAL)
+    _failure(args, "server_cli_acceptance_unknown", unknown=True)
+
+
+_INSPECT_ORIGINAL = "Inspect the original request/job; execution is not safe to replay."
+
+
+def _is_code(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) is not None
+
+
+def _cause_text(error) -> str:
+    """The exception's own message, redacted, on one line and bounded."""
+    from sandbox.services.redaction import redact_text
+    return " ".join(redact_text(str(error)).split())[:500].rstrip(" .") or type(error).__name__
+
+
+def _not_sent(args, code, message, *, fresh, **fields):
+    """A failure before the job submission. ``message`` is None when ``busy`` has the text."""
+    error = None if message is None else "Not submitted: " + message
+    _failure(args, code, unknown=not fresh, error=error, sent=False, **fields)
+
+
 def _tailnet_ssh_failure(args, error, *, fresh):
     """Report a joined remote's Tailscale SSH refusal; return if ``error`` is not one.
 
-    A proven login refusal means this attempt ran nothing, so only a fresh
-    request id is not accepted. A reused id may belong to an earlier attempt
-    whose receipt was lost, and its ledger cannot be read without SSH. Check
-    mode never shows whether the command ran.
+    A proven login refusal means this attempt ran nothing. A caller's own id
+    may still belong to an earlier attempt whose receipt was lost, and its
+    ledger cannot be read without SSH. Check mode never shows whether the
+    command ran, unless the job was provably never sent.
     """
     from sandbox.transports.remote_jobs import TailnetSshCheckRequired, TailnetSshDenied
-    if isinstance(error, TailnetSshDenied) and fresh:
-        _failure(args, TailnetSshDenied.code, unknown=False, error="Not submitted: " + str(error))
     if isinstance(error, TailnetSshDenied):
-        _failure(args, TailnetSshDenied.code, unknown=True, error=str(error)
-                 + " This request id was given, so an earlier attempt may already be accepted;"
-                   " once SSH works, inspect the original request/job before any retry.")
+        _not_sent(args, TailnetSshDenied.code, str(error), fresh=fresh)
     if isinstance(error, TailnetSshCheckRequired):
+        if getattr(error, "server_cli_not_submitted", False):
+            _not_sent(args, TailnetSshCheckRequired.code, str(error), fresh=fresh)
         _failure(args, TailnetSshCheckRequired.code, unknown=True, error=str(error))
 
 
 def _workspace_busy_message(args, error):
     if error.holder_job_id is None:
-        return ("Not submitted: another command is using the server's copy of this source."
+        return ("another command is using the server's copy of this source."
                 " Nothing ran; retry.")
-    return (f"Not submitted: job {error.holder_job_id} is using the server's copy of this source."
+    return (f"job {error.holder_job_id} is using the server's copy of this source."
             " Nothing ran; retry when that job has finished"
             f" (sb job-status {error.holder_job_id} --remote {args.remote}).")
 
@@ -305,13 +340,18 @@ _SOURCE_HINT_GIT_STATUS = (" Git could not list the checkout's changed files: ch
 _SOURCE_HINT_GENERIC = (" Check that --project-dir names a git checkout with at least one commit"
                         " and retry; nothing was submitted.")
 _SOURCE_HINT_WORKSPACE = " Check `sb remote service status <remote>`, then retry."
-# The step that failed, set by the transport as ``server_cli_failed_step``: what
-# to say, and the next step when the error itself is not a known one.
+# The step that failed, set by the transport or ``dispatch_server_cli`` as
+# ``server_cli_failed_step``: what to say, the next step when the error itself
+# is not a known one, and the code when the error has none.
 _NOT_SUBMITTED_STEPS = {
-    "workspace": ("the server could not copy the source into the job's folder", _SOURCE_HINT_WORKSPACE),
+    "workspace": ("the server could not copy the source into the job's folder", _SOURCE_HINT_WORKSPACE,
+                  "server_cli_source_unavailable"),
     "here_folder": ("the server could not create its folder for commands without a source",
                     " Check the free space and the owner of `runtime/hosting/here` in the server's"
-                    " Sandbox home, then retry."),
+                    " Sandbox home, then retry.", "server_cli_source_unavailable"),
+    "request": ("the command cannot run as a server job", "", "server_cli_request_invalid"),
+    "server": ("the server could not be checked before the job submission", _SOURCE_HINT_WORKSPACE,
+               "server_cli_execution_unavailable"),
 }
 # Exact messages (or prefixes ending in a space) raised by the local deploy
 # steps in sandbox/core/_remote.py and the transport. Only the fixed hint is
@@ -332,6 +372,12 @@ _SOURCE_HINTS = (
     ("deployment source did not resolve to a full lowercase commit", _SOURCE_HINT_NO_COMMIT),
     ("deploy branch is required for a working-tree source",
      " A working-tree upload needs a named branch: check out a branch and retry."),
+    ("invalid deploySlug ",
+     " `deploySlug` in sandbox.config.json must be lowercase letters, numbers, hyphens or"
+     " underscores (at most 63)."),
+    ("invalid Compose deployment name ",
+     " The project's name (`slug`, or its folder name) must be lowercase letters, numbers, dots,"
+     " hyphens or underscores (at most 63): rename it or set `deploySlug` in sandbox.config.json."),
     ("git push to remote failed: ",
      " The git push to the remote failed: check `sb remote readiness <remote>`, then retry."),
     ("remote source deployment timed out",
@@ -363,14 +409,16 @@ def _source_checkout_state(root):
 def _not_submitted_step(error):
     return _NOT_SUBMITTED_STEPS.get(
         getattr(error, "server_cli_failed_step", None),
-        ("source deployment failed before the job submission", _SOURCE_HINT_GENERIC))
+        ("source deployment failed before the job submission", _SOURCE_HINT_GENERIC,
+         "server_cli_source_unavailable"))
 
 
 def _source_failure_hint(args, error, detail):
     """One fixed, closed next step for a source deployment that failed before submission.
 
-    Never echoes the exception text, a host path or remote output: the text is
-    only compared against known messages from this codebase.
+    A deploy error's text can carry a host path or remote output, so it is only
+    compared against known messages from this codebase. The errors whose text
+    says what is wrong without that (``_shows_cause``) are printed, redacted.
     """
     if isinstance(detail, dict):
         # A typed admission refusal carries its own redacted envelope.
@@ -389,17 +437,31 @@ def _source_failure_hint(args, error, detail):
         if message == known or (message.startswith(known)
                                 and (known.endswith(" ") or message[len(known)] in " ;:")):
             return hint
-    return _not_submitted_step(error)[1]
+    hint = _not_submitted_step(error)[1]
+    return f" Cause: {_cause_text(error)}.{hint}" if _shows_cause(error) else hint
 
 
-def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail=None, holder=None):
+def _shows_cause(error) -> bool:
+    from sandbox.transports.remote_jobs import RemoteJobTransportError
+    return (getattr(error, "server_cli_failed_step", None) in {"request", "server"}
+            # The transport bounds and redacts its text; a ConfigError names a
+            # local setting (matched by name, like sandbox/core/_domains.py).
+            or isinstance(error, RemoteJobTransportError) or type(error).__name__ == "ConfigError")
+
+
+_OWN_REQUEST_ID = (" This attempt sent nothing. The request id was given, so an earlier attempt may already"
+                   " be accepted: retry with the same --request-id, which never runs the command twice.")
+
+
+def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail=None, holder=None,
+             sent=None):
+    """``sent`` False: this attempt sent no job, whatever an earlier one with its id did."""
     request_id = getattr(args, "_server_cli_request_id", None) or getattr(args, "request_id", None)
     if not isinstance(request_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_id) is None:
         request_id = None
     payload = {"ok": False, "code": code, "request_id": request_id,
         "acceptance": "unknown" if unknown else "not_accepted",
-        "error": ("Inspect the original request/job; execution is not safe to replay."
-                  if unknown else "Server execution is unavailable; no controller fallback was attempted.")}
+        "error": (_INSPECT_ORIGINAL if unknown else "Server execution is unavailable; no controller fallback was attempted.")}
     if error is not None:
         payload["error"] = error
     if isinstance(detail, dict):
@@ -409,8 +471,11 @@ def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail
         # Fixed text from sandbox/core/_remote.py: names an operation id and the
         # inspect command, nothing from the remote.
         payload["source_busy"] = True
-        payload["error"] = (("Not submitted: " if not unknown else "") + busy[:400] +
-                            ("" if not unknown else "; the original request may still be accepted"))
+        payload["error"] = "Not submitted: " + busy[:400]
+    if not unknown or sent is False:
+        payload["submitted"] = False
+    if unknown and sent is False:
+        payload["error"] += _OWN_REQUEST_ID
     if holder is not None:
         # Another request's job, so never under this request's ``job_id``.
         payload["holder_job_id"] = holder
@@ -612,6 +677,21 @@ def control_source_checkout() -> Path:
     return target
 
 
+def _without_option(argv: list[str], option: str) -> list[str]:
+    """``argv`` without ``option VALUE`` or ``option=VALUE``, up to any ``--``."""
+    kept, index = [], 0
+    while index < len(argv):
+        if argv[index] == "--":
+            return kept + argv[index:]
+        if argv[index] == option:
+            index += 2
+            continue
+        if not argv[index].startswith(option + "="):
+            kept.append(argv[index])
+        index += 1
+    return kept
+
+
 def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     original = getattr(args, "_server_cli_argv", None)
     remote_name = getattr(args, "remote", None)
@@ -675,6 +755,14 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
                 "credential_project", "credential_source", "credential_source_revision",
                 "credential_profile", "credential_profile_revision")):
         raise ValueError("joined hosting requires server-held credentials")
+    from sandbox.jobs.models import validate_request_id
+    try:
+        validate_request_id(args._server_cli_request_id)
+    except ValueError:
+        _failure(args, "server_cli_request_id_invalid", unknown=False,
+                 error=f"Not submitted: --request-id must be 1 to 64 letters, digits, '.', '_', ':' or '-',"
+                       f" starting with a letter or digit; this one has {len(args._server_cli_request_id)}"
+                       f" characters. Retry with a valid id.")
     if action == "follow" and stack_action == "status":
         from sandbox.commands.host_follow import read_remote_status
         if read_remote_status(args, entry):
@@ -720,6 +808,15 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         argv.append('--server-cli-stack-ref=' + json.dumps({
             'ref': ref.ref, 'commit': ref.commit, 'ref_branch': ref.ref_branch},
             sort_keys=True, separators=(',', ':')))
+        if not getattr(args, 'owner', None):
+            # Only this machine knows the caller's git name; the server's copy
+            # of the template has none.
+            from sandbox.hosting.lifetime import naming
+            try:
+                argv.append('--owner=' + naming.owner_label(root, None))
+            except naming.HostingRefusal as exc:
+                if exc.code != naming.OWNER_UNKNOWN:
+                    raise
     if action == 'stack' and stack_action == 'down' and getattr(args, 'confirm', False):
         from sandbox.commands.host_stack import dispatched_down_owner
         from sandbox.core._hosting import HostingRefusal
@@ -791,7 +888,12 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
                 argv[index + 1] = relocated
                 index += 1
         index += 1
+    if getattr(args, "timeout", None) is not None:
+        # It is this job's deadline (below); the server's own command refuses it.
+        argv = _without_option(argv, "--timeout")
     request_id = args._server_cli_request_id
+    # From here a failure is unknown unless ``dispatch_server_cli`` marks it
+    # ``server_cli_not_submitted`` (report_dispatch_failure).
     args._server_cli_submission_started = True
     timeout = getattr(args, "timeout", None)
     if not timeout:

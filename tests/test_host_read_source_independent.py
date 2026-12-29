@@ -530,6 +530,14 @@ class OutsideACheckoutTests(unittest.TestCase):
         self.assertTrue(self.submit.call_args.kwargs["without_source"])
         self.assertEqual(self.ask("status", [b"p/e is ready\n"], target="p/e"), (0, "p/e is ready\n"))
 
+    def test_targeted_status_in_the_targets_own_checkout_prints_the_status(self):
+        # tools/server-migration/deploy-project.sh reads staged_revision this way.
+        (self.folder / "sandbox.hosting.yml").write_text("project: p\nenvironments: {e: {}}\n")
+        answer = {"ok": True, "project": "p", "environment": "e", "staged_revision": None}
+        code, out = self.ask("status", [json.dumps(answer).encode()], target="p/e", as_json=True)
+        self.assertEqual((code, json.loads(out)), (0, {**answer, "job_id": "a" * 32}))
+        self.assertFalse(self.submit.call_args.kwargs.get("without_source"))
+
     def test_a_missing_failed_or_late_answer_is_never_a_success(self):
         refused = json.dumps({"ok": False, "code": "host_target_unknown", "error": "no stack"}).encode()
         for label, pages, status, code, field in (

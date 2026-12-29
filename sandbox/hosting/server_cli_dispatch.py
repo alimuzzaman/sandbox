@@ -214,7 +214,6 @@ def dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
             from sandbox.commands.host_tailnet_name import _emit as render
         host_wait.finish(accepted, remote=args.remote, as_json=bool(getattr(args, "json", False)),
                          render=render, relay=answer_wanted,
-                         plan=getattr(args, "action", None) == "plan",
                          timeout_given=getattr(args, "timeout", None) is not None)
     return dispatched
 

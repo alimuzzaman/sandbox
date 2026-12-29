@@ -738,6 +738,53 @@ class DeployProjectTests(MigrationScriptTestCase):
         self.assertIn("staged_revision", result.stderr)
         self.assertEqual(sum(1 for c in self.sb_calls() if c[0] == "job-start"), 1)
 
+    def joined_sb(self, *, waited=0, target_status='{"ok": true, "staged_revision": null, "job_id": "s2"}'):
+        """A joined remote: retire and status by project directory answer with a job receipt."""
+        body = textwrap.dedent(f"""\
+            case "$1 $2 $3" in
+              "host retire-delivery "*) echo '{{"ok": true, "status": "accepted", "job_id": "r1"}}'; exit 0 ;;
+              "host validate "*) echo '{{"ok": true, "project": "site", "environment": "dev"}}'; exit 0 ;;
+              "host status --project-dir") echo '{{"ok": true, "status": "accepted", "job_id": "s1"}}'; exit 0 ;;
+              "host status --target") [ -e README ] || exit 8; echo '{target_status}'; exit 0 ;;
+              "job-status r1 "*) echo '{{}}'; exit {waited} ;;
+              "job-output r1 "*) echo '{{"ok": true, "operation": "retire-delivery"}}'; exit 0 ;;
+            esac
+            """)
+        (self.bin / "sb").write_text(RECORDER.format(name="sb", body=body + FAKE_SB_BODY))
+
+    def test_clear_fence_preserves_unconfirmed_retirement(self):
+        self.joined_sb(waited=75)
+        result = self.deploy("--confirm", "--clear-fence", env={"FAKE_FENCE": "1"})
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("submitted as job r1 but is not confirmed", result.stderr)
+        self.assertIn("not applying again", result.stderr)
+        self.assertNotIn("still in place", result.stderr)
+        sb = self.sb_calls()
+        self.assertEqual(sum(1 for c in sb if c[0] == "job-start"), 1)
+        self.assertNotIn(["host", "status"], [c[:2] for c in sb])
+
+    def test_clear_fence_reads_the_status_object_of_a_joined_remote(self):
+        self.joined_sb()
+        result = self.deploy("--confirm", "--clear-fence", env={"FAKE_FENCE": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sb = self.sb_calls()
+        self.assertEqual([c for c in sb if c[:2] == ["host", "status"]][-1],
+                         ["host", "status", "--target", "site/dev", "--remote", "new-remote", "--json"])
+        self.assertEqual(sum(1 for c in sb if c[0] == "job-start"), 2)
+
+    def test_clear_fence_says_when_the_joined_status_was_not_read(self):
+        for status, expected in (('{"ok": false, "code": "host_target_unknown", "job_id": "s2"}',
+                                  "could not be read, so the fence may already be cleared"),
+                                 ('{"ok": true, "staged_revision": "abc"}', "still shows a staged_revision")):
+            with self.subTest(status=status):
+                self.log.write_text("")
+                Path(f"{self.log}.jobs").unlink(missing_ok=True)
+                self.joined_sb(target_status=status)
+                result = self.deploy("--confirm", "--clear-fence", "--fence-timeout", "1", env={"FAKE_FENCE": "1"})
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(sum(1 for c in self.sb_calls() if c[0] == "job-start"), 1)
+
     def test_revision_mismatch_names_remote_up(self):
         result = self.deploy("--confirm", "--skip-preflight", env={"FAKE_APPLY": "mismatch"})
         self.assertEqual(result.returncode, 1)
@@ -870,6 +917,35 @@ class RetireTests(MigrationScriptTestCase):
         self.assertEqual((result.returncode, result.stdout.splitlines()[1:]), (0, [line]))
         # An answer from a job that did not succeed is not a retirement.
         self.assertEqual(self.joined_retire(retired, waited=1)[0].returncode, 1)
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_retire_success_with_conflict_text_in_request_id_exits_zero(self):
+        # Valid request ids that hold the words the script looks for.
+        for request_id in ("delivery_terminal_conflict", "retry-host_state_cleanup:pending",
+                           "already_retired:true"):
+            reply = {"operation": "retire-delivery", "ok": True, "retired": {
+                "request_id": request_id, "code": "delivery_terminal_conflict",
+                "host_state_cleanup": "pending", "already_retired": True}}
+            line = json.dumps(reply, sort_keys=True, separators=(",", ":"))
+            with self.subTest(request_id=request_id, path="direct"):
+                (self.bin / "sb").write_text(RECORDER.format(name="sb", body=f"echo '{line}'"))
+                result = self.run_script("retire-failed.sh", "--confirm", *self.BASE,
+                                         "--original-request-id", request_id)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, line + "\n", ""))
+            with self.subTest(request_id=request_id, path="joined"):
+                result, line = self.joined_retire(reply, waited=0)
+                self.assertEqual((result.returncode, result.stdout.splitlines()[1:]), (0, [line]))
+                self.assertNotIn("nothing to retire", result.stderr)
+                self.assertNotIn("still fences", result.stderr)
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_retire_refusal_and_unreadable_answer_are_not_success(self):
+        for reply, code in (('{"ok":false,"code":"delivery_terminal_conflict","operation":"retire-delivery"}', 1),
+                            ('{"ok":false,"operation":"retire-delivery"}', 0), ("no answer", 0)):
+            with self.subTest(reply=reply):
+                (self.bin / "sb").write_text(RECORDER.format(name="sb", body=f"echo '{reply}'; exit {code}"))
+                result = self.run_script("retire-failed.sh", "--confirm", *self.BASE, "--original-request-id", "r")
+                self.assertEqual(result.returncode, 1)
 
     @unittest.skipUnless(shutil.which("bash"), "needs bash")
     def test_joined_retire_without_a_result_is_not_confirmed(self):

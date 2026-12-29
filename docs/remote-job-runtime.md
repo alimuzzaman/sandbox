@@ -234,9 +234,10 @@ retained output. It prints one document with
 the receipt, the outcome, and the command's own result under `result`. The exit codes
 are the same. Without `--wait` these commands print the receipt and return at once.
 On a joined remote `sb host status --name` and `sb host plan --name` always wait, and
-print the command's own answer in place of that document. When a plan fails on its
-`blockers`, text mode prints only the `blocker:` lines this controller knows and exits 1;
-the rest of the plan can hold configured values. `--json` prints the whole answer. If a successful read job's
+print the command's own answer in place of that document. A plan that fails on its
+`blockers` exits 1. Read them with `--json`, which prints the whole answer, or in the
+job's output (`sb job-output JOB --remote NAME`): in text mode the command reports only the
+failed job and the digest or end of its log. If a successful read job's
 complete answer cannot be retrieved in time, the command reports
 `host_result_unavailable` with the job ID so its retained output can be read separately.
 

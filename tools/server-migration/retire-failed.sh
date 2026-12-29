@@ -96,20 +96,23 @@ out=$("$SB" host retire-delivery --project-dir "$PROJECT_DIR" --environment "$EN
 rc=$?
 set -e
 printf '%s\n' "$out"
+# Only parsed top-level fields decide below: a request id or a detail may hold any text.
+reply=$(printf '%s\n' "$out" | last_json retire-delivery)
+[ -n "$reply" ] || reply=$(printf '%s\n' "$out" | last_json)
+field() { printf '%s' "$reply" | json_field "$1"; }
+
 # A joined remote answers with the receipt of its own job: accepted, not yet retired.
 retire_job=""
-if [ "$rc" = 0 ] && [ -z "$(printf '%s\n' "$out" | last_json retire-delivery)" ]; then
-  retire_job=$(printf '%s\n' "$out" | last_json | json_field job_id)
-fi
+if [ "$rc" = 0 ] && [ "$(field operation)" != retire-delivery ]; then retire_job=$(field job_id); fi
 if [ -n "$retire_job" ]; then
   log "waiting for job $retire_job on $REMOTE"
   waited=0
   "$SB" job-status "$retire_job" --remote "$REMOTE" --wait --json >/dev/null 2>&1 || waited=$?
-  out=""
+  reply=""
   if [ "$waited" != 75 ]; then
-    out=$("$SB" job-output "$retire_job" --remote "$REMOTE" --stream stdout 2>/dev/null | last_json retire-delivery) || out=""
+    reply=$("$SB" job-output "$retire_job" --remote "$REMOTE" --stream stdout 2>/dev/null | last_json retire-delivery) || reply=""
   fi
-  if [ -z "$out" ]; then
+  if [ -z "$reply" ]; then
     {
       printf '%s\n' "the retirement of $REQUEST_ID was submitted as job $retire_job but is not confirmed. See its result with:"
       printf '  %s\n' "$(quote_argv "$SB" job-status "$retire_job" --remote "$REMOTE" --wait)" \
@@ -117,27 +120,30 @@ if [ -n "$retire_job" ]; then
     } >&2
     exit 75
   fi
-  printf '%s\n' "$out"
-  # Only the command's own ok: true in a job that succeeded means retired.
-  rc=1
-  if [ "$waited" = 0 ] && [ "$(printf '%s' "$out" | json_field ok)" = True ]; then rc=0; fi
+  printf '%s\n' "$reply"
+  [ "$waited" = 0 ] || rc=1
 fi
-case $out in
-  *'"host_state_cleanup":"pending"'*)
-    case $out in
-      *'"next_command":'*) next="run the next_command above" ;;
-      # An sb without next_command has committed the retirement and answers every later
-      # call with delivery_terminal_conflict, so a repeat never reaches the cleanup.
-      *) next="this sb is too old to finish that, and running it again cannot clear it. Update sb (on a joined remote, the server's) and retire once more, or apply again; if that refuses with unproven_staged_revision, retire that apply's request id" ;;
-    esac
-    printf '%s\n' "delivery $REQUEST_ID is retired, but host state still fences the target; $next" >&2 ;;
-  *'"host_state_cleanup":"completed"'*) ;;
-  *'"already_retired":true'*)
+ok=$(field ok)
+# Only the command's own ok: true means retired.
+if [ "$rc" = 0 ] && [ "$ok" != True ]; then rc=1; fi
+cleanup=$(field host_state_cleanup)
+if [ "$cleanup" = pending ]; then
+  if [ -n "$(field next_command)" ]; then
+    next="run the next_command above"
+  else
+    # An sb without next_command has committed the retirement and answers every later
+    # call with delivery_terminal_conflict, so a repeat never reaches the cleanup.
+    next="this sb is too old to finish that, and running it again cannot clear it. Update sb (on a joined remote, the server's) and retire once more, or apply again; if that refuses with unproven_staged_revision, retire that apply's request id"
+  fi
+  printf '%s\n' "delivery $REQUEST_ID is retired, but host state still fences the target; $next" >&2
+elif [ "$ok" = True ]; then
+  if [ "$cleanup" != completed ] && [ "$(field already_retired)" = True ]; then
     # The retire that clears a stale staged revision only runs on a fresh record, so
     # let the next apply refuse, then retire that request instead.
-    printf '%s\n' "delivery $REQUEST_ID was already retired; if the next apply refuses with unproven_staged_revision, retire that apply's request id" >&2 ;;
-  *delivery_terminal_conflict*)
-    # An older sb gives this answer for a second retire too.
-    die "delivery $REQUEST_ID already has a final outcome; nothing to retire, apply again; if that refuses with unproven_staged_revision, retire that apply's request id" ;;
-esac
+    printf '%s\n' "delivery $REQUEST_ID was already retired; if the next apply refuses with unproven_staged_revision, retire that apply's request id" >&2
+  fi
+elif [ "$(field code)" = delivery_terminal_conflict ]; then
+  # An older sb gives this answer for a second retire too.
+  die "delivery $REQUEST_ID already has a final outcome; nothing to retire, apply again; if that refuses with unproven_staged_revision, retire that apply's request id"
+fi
 exit $rc

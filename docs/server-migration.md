@@ -197,7 +197,9 @@ What happens:
   `lifecycle` and `exit_code`; success is `succeeded` with exit code 0, nothing less.
   Exit 0 means the job succeeded, 1 means it failed (the script prints the last 200
   lines of output and the retire or fence-clearing command), and 3 means the budget ran
-  out while the job keeps running.
+  out while the job keeps running. 75 means `--clear-fence` submitted the retirement to a
+  joined remote but could not confirm it: the script prints the commands that show the
+  result and does not apply again.
 
 Inside the job, apply builds, runs initializers, checks Docker health of every service,
 writes the nginx include `/etc/nginx/conf.d/sandbox-host-<project>-<env>.conf`, upserts
@@ -262,7 +264,10 @@ joined remote, the server's) and retire once more, or use the loop below. The lo
 `deploy-project.sh` detects step 1. Without `--clear-fence` it prints steps 2-4 with the
 request id filled in. With `--clear-fence --confirm` it runs them once: retire,
 wait for `staged_revision: null` (bounded by `--fence-timeout`, default 120 s), and
-apply again. It never loops more than once.
+apply again. It never loops more than once. On a joined remote `sb host status
+--project-dir` answers with a job receipt, so the script reads the status with
+`sb host status --target PROJECT/ENVIRONMENT`, run in the checkout, which waits for the
+server's answer. If that cannot be read either, it says so and prints the command.
 
 **A failed apply removes the runtime secrets.** Its rollback deletes the files under
 `/run/secrets/`, so the database container crash-loops with

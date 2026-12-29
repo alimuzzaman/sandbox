@@ -797,7 +797,8 @@ preflight and provider-managed DNS records have their own fields. The plan also 
 check that each service has a health check, because an image can bring its own. `apply`
 names such a service when it stops: `... did not become fully ready before deadline: web
 running/no health check`. On a joined remote the server makes the plan, so it reports
-blockers only after that server is migrated.
+blockers only after that server is migrated. There, read them with `--name ... --json` or
+in the job's output; the text summary reports only the failed job and the end of its log.
 
 Before `apply` contacts the remote, Sandbox
 checks the local Git branch and clean-tree policy declared for the target environment.

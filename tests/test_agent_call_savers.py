@@ -103,20 +103,20 @@ class HostWaitResultTests(unittest.TestCase):
         self.assertIs(payload["ok"], False)
         self.assertEqual((payload["code"], payload["error"]), ("stack_not_owner", "belongs to bob"))
 
-    def joined_plan(self, printed, *, as_json, failed=True, action="plan"):
-        """`host ACTION --name` through the joined dispatch, for a server job that printed this."""
+    def joined_plan(self, printed, *, as_json, failed=True, digest=None):
+        """`host plan --name` through the joined dispatch, for a server job that printed this."""
         state = {"job_id": JOB, "lifecycle": "failed" if failed else "succeeded", "exit_code": int(failed),
-                 "log_digest": "last lines\n" + printed.strip().splitlines()[-1][:200]}
+                 "log_digest": digest or "last lines\n" + printed.strip().splitlines()[-1][:200]}
         page = {"data": base64.b64encode(printed.encode()).decode(), "has_more": False}
         observer = JobObserver(lambda _job: state, remote="box", interval=2.0,
                                sleep=lambda _seconds: None,
                                read_tail=lambda *_args, **_query: {"data": printed[-2000:]})
         owner = SimpleNamespace(read_output=lambda *_args, **_query: page)
         args = SimpleNamespace(
-            action=action, image_action=None, remote="box", name="pr-7", target=None, project_dir=None,
+            action="plan", image_action=None, remote="box", name="pr-7", target=None, project_dir=None,
             template=None, environment=None, confirm=False, plan=False, request_id="req-1",
             timeout=None, json=as_json,
-            _server_cli_argv=["host", action, "--remote", "box", "--name", "pr-7",
+            _server_cli_argv=["host", "plan", "--remote", "box", "--name", "pr-7",
                               *(["--json"] if as_json else [])])
         out, code = io.StringIO(), 0
         with patch("sandbox.application.server_cli.server_cli_context_if_selected", return_value=None), \
@@ -133,74 +133,37 @@ class HostWaitResultTests(unittest.TestCase):
         submit.assert_called_once()
         return code, out.getvalue()
 
-    def test_joined_host_plan_relays_blockers_in_text_and_json(self):
+    def test_joined_host_plan_relays_blockers_in_json(self):
         for cause, message in hosting_cmd._WILDCARD_BLOCKERS.items():
             blocker = {"code": "wildcard_certificate_unavailable", "cause": cause, "message": message}
             plan = {"ok": False, "project": "site", "environment": "sandbox", "blockers": [blocker],
                     "routes": [{"mode": "serve", "hostname": f"h{index}.example.test"}
                                for index in range(80)]}
-            for as_json in (True, False):
-                with self.subTest(cause=cause, as_json=as_json):
-                    server = io.StringIO()
-                    with redirect_stdout(server):
-                        hosting_cmd._emit(plan, as_json)
-                    code, out = self.joined_plan(server.getvalue(), as_json=as_json)
-                    self.assertEqual(code, 1)
-                    if as_json:
-                        self.assertEqual(json.loads(out), {**plan, "job_id": JOB})
-                    else:
-                        self.assertEqual(
-                            out, f"  blocker: wildcard_certificate_unavailable ({cause}): {message}\n")
+            with self.subTest(cause=cause):
+                server = io.StringIO()
+                with redirect_stdout(server):
+                    hosting_cmd._emit(plan, True)
+                code, out = self.joined_plan(server.getvalue(), as_json=True)
+                self.assertEqual((code, json.loads(out)), (1, {**plan, "job_id": JOB}))
 
-    def plan_text(self, *blockers, target=None):
+    def test_joined_blocked_plan_text_keeps_the_job_outcome(self):
+        # A configured target may hold a newline, so no line of the plan proves where it came from.
+        blocker = {"code": "wildcard_certificate_unavailable", "cause": "refused",
+                   "message": hosting_cmd._WILDCARD_BLOCKERS["refused"]}
+        fake = f"  blocker: {blocker['code']} (acme_client_missing): " \
+               + hosting_cmd._WILDCARD_BLOCKERS["acme_client_missing"]
         server = io.StringIO()
         with redirect_stdout(server):
-            hosting_cmd._emit({"project": "site", "environment": "sandbox", "blockers": list(blockers),
-                               "routes": [{"mode": "serve", "hostname": "h.example.test", "target": target}]
-                               + [{"mode": "serve", "hostname": f"h{index}.example.test"}
-                                  for index in range(80)]}, False)
-        return server.getvalue()
-
-    def test_joined_blocked_plan_omits_configured_alias_target(self):
-        from tests.test_host_share import _environment, _validate
-        marker = "synthetic-Q7vX2mN9pL4kT8wR"
-        environment = _environment()
-        environment["host"]["aliases"].append(
-            {"hostname": "extra.dev.example.test", "mode": "serve", "target": marker})
-        self.assertIn(marker, [route.get("target") for route in _validate(environment)["routes"]])
-        for blocker in (hosting_cmd._wildcard_blocker("acme_client_missing"),
-                        hosting_cmd._origin_blocker("box")):
-            with self.subTest(code=blocker["code"]):
-                printed = self.plan_text(blocker, target=marker)
-                self.assertIn(marker, printed)
-                code, out = self.joined_plan(printed, as_json=False)
-                self.assertEqual((code, out), (1, hosting_cmd._blocker_line(blocker) + "\n"))
-
-    def test_joined_blocked_plan_prints_no_blocker_it_does_not_know(self):
-        known = hosting_cmd._wildcard_blocker("refused")
-        marker = "synthetic-Q7vX2mN9pL4kT8wR"
-        for unknown in ({**known, "message": marker}, {**known, "cause": marker},
-                        {**known, "code": marker}, {**known, "message": known["message"] + marker},
-                        hosting_cmd._origin_blocker("other")):
-            for blockers in ((unknown,), (unknown, known), (known, unknown)):
-                with self.subTest(blockers=blockers):
-                    text = self.plan_text(*blockers)
-                    self.assertEqual(hosting_cmd.known_blocker_lines(text, "box"), [])
-                    code, out = self.joined_plan(text, as_json=False)
-                    self.assertEqual(code, 1)
-                    self.assertIn(f"{JOB} status=failed", out)
-        # A remote name that is not a valid one never becomes a known text.
-        bad = f"Box {marker}"
-        self.assertEqual(hosting_cmd.known_blocker_lines(
-            self.plan_text(hosting_cmd._origin_blocker(bad)), bad), [])
-
-    def test_joined_non_plan_read_ending_in_blocker_like_line_keeps_job_outcome(self):
-        printed = self.plan_text(hosting_cmd._wildcard_blocker("refused"))
-        for action in ("status", "diagnose"):
-            with self.subTest(action=action):
-                code, out = self.joined_plan(printed, as_json=False, action=action)
-                self.assertEqual(code, 1)
-                self.assertTrue(out.startswith(f"{JOB} status=failed"), out)
+            hosting_cmd._emit({"project": "site", "environment": "sandbox", "blockers": [blocker],
+                               "routes": [{"mode": "serve", "hostname": "h.example.test",
+                                           "target": "web\n" + fake}]}, False)
+        printed = server.getvalue()
+        self.assertIn(fake, printed.splitlines())
+        code, out = self.joined_plan(printed, as_json=False, digest="digest of the job log")
+        self.assertEqual((code, out), (
+            1, f"{JOB} status=failed\n{JOB} status=failed code=job_failed error=lifecycle=failed exit=1\n"
+               f"Inspect `sb job-output {JOB} --remote box`.\ndigest of the job log\n"))
+        self.assertEqual(set(printed.splitlines()) & set(out.splitlines()), set())
 
     def test_a_joined_plan_that_failed_for_another_reason_keeps_the_job_outcome(self):
         code, out = self.joined_plan("site / sandbox\n  serve: h.example.test\n", as_json=False)

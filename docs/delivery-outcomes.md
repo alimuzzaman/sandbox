@@ -135,9 +135,11 @@ attempt as `interrupted`, leaves `evidence_completeness` at whatever was
 actually retained, and pins the reason that a human closed it. It refuses while
 the owning job is active (`accepted`, `queued`, `running`, or `cancelling`),
 when the owner itself closed the record (`delivery_terminal_conflict`), and when the
-request is unknown. Retiring the same request again changes nothing: it exits 0 with
-`already_retired: true`. If the target still has a fence for that request, it exits 1
-with `host_state_cleanup: pending` and leaves the fence. Use it
+request is unknown. Retiring the same request again exits 0 with `already_retired: true`
+and leaves the delivery record as it is. If the first retire could not get the host state
+lock, the second one clears the unproven revision and adds `host_state_cleanup: completed`.
+While a fence for that request remains, for example of a recovery or an image activation,
+it exits 1 with `host_state_cleanup: pending` and the command to run in `next_command`. Use it
 only after `./sb delivery inspect` shows the attempt has no
 `terminal_snapshot_digest` and its job has stopped.
 

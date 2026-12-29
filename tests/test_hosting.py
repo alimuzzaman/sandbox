@@ -4394,7 +4394,7 @@ subprocess.Popen, selectors.DefaultSelector = Process, Selector
         calls, _, error = self._authenticated_probe([401] + [530] * 30)
         self.assertEqual(calls, 31)
         self.assertEqual(
-            str(error), "authenticated edge verification failed for example.test: HTTP 530 (path /)")
+            str(error), "authenticated edge verification failed for example.test: HTTP 530 (healthcheck path)")
 
     def _edge_failure(self, route, **kwargs):
         with patch("sandbox.commands.hosting.urllib.request.build_opener") as build_opener, \
@@ -4405,15 +4405,14 @@ subprocess.Popen, selectors.DefaultSelector = Process, Selector
                 hosting_cmd._verify_edge([route], **kwargs)
         return str(raised.exception)
 
-    def test_edge_failure_names_the_probed_path_without_its_query(self):
+    def test_edge_failure_names_the_probe_but_never_the_path(self):
         route = {"hostname": "example.test", "mode": "serve"}
         self.assertEqual(
-            self._edge_failure(route, healthcheck_path="/healthz?key=do-not-print"),
-            "edge verification failed for example.test: HTTP 404 (path /healthz)")
+            self._edge_failure(route, healthcheck_path="/healthz"),
+            "edge verification failed for example.test: HTTP 404 (healthcheck path)")
         self.assertEqual(
             self._edge_failure({**route, "mode": "redirect"}, healthcheck_path="/healthz"),
-            "edge verification failed for example.test: HTTP 404 (path /)")
-        self.assertLess(len(self._edge_failure(route, healthcheck_path="/" + "a" * 5000)), 300)
+            "edge verification failed for example.test: HTTP 404 (root path)")
 
 
     def test_host_apply_and_recovery_share_target_single_flight(self):

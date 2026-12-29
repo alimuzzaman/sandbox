@@ -240,9 +240,10 @@ out was a new commit). If retire itself refuses, the target stays fenced; for a
 throwaway probe, use a new project name rather than fighting the fence.
 
 **Clearing the fence when the request was already retired.** Retiring a request a
-second time changes nothing and answers `already_retired: true` (before decision 0029
-it returned **`delivery_terminal_conflict`**), so a staged revision that a later refused
-apply left behind survives. The loop that worked on Lenzora production:
+second time answers `already_retired: true` (before decision 0029 it returned
+**`delivery_terminal_conflict`**). It finishes only a cleanup of that same request
+(`host_state_cleanup: completed`), so a staged revision that a later refused apply left
+behind survives. The loop that worked on Lenzora production:
 
 1. Run the apply again. It refuses fast (about 2 minutes) with
    `unproven_staged_revision`.

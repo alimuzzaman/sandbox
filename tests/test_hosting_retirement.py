@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from sandbox.commands import hosting as command
 from sandbox.delivery import hosting as delivery
-from sandbox.delivery.models import DeliveryError, request_scope
+from sandbox.delivery.models import DeliveryError, new_operation, request_scope, target_digest
 from sandbox.delivery.repository import DeliveryRepository
 from tests.test_delivery_models import make_operation, make_target
 
@@ -60,6 +60,107 @@ class RetirementOutcomes(unittest.TestCase):
 
     def retained(self):
         return self.repository.lookup_request(self.scope, 'abandoned-apply')['operation']
+
+    def recorded(self, target=None, request_id='abandoned-apply'):
+        """What a target's hosting record says about one attempt."""
+        target = target or self.target
+        return {'request_id': request_id, 'project_identity': target['project_identity'],
+                'project_root_digest': target['project_root_digest'],
+                'target': {'remote': target['remote_name'], 'environment': target['environment']}}
+
+    def answer(self, json_mode=True):
+        """(exit code, payload or text) of one retire."""
+        for stream in (self.output, self.errors):
+            stream.truncate(0), stream.seek(0)
+        code = 0
+        try:
+            self.invoke(json_mode)
+        except SystemExit as stopped:
+            code = stopped.code
+        text = self.output.getvalue()
+        return code, json.loads(text) if json_mode else text + self.errors.getvalue()
+
+    def unproven_after_a_timeout(self):
+        """The first retire closed the record, then never got the state lock."""
+        revision = 'a' * 40
+        self.state['hosts'][self.key] = {
+            'staged_revision': revision, 'recorded_revision': revision,
+            'runtime': {'state': 'unverified'}, 'config_digest': 'cfg',
+            'source_state_identity': 'src', 'hosting_operation': self.recorded()}
+        self.exhaust_lock()
+        self.assertEqual(self.answer()[0], 1)
+        self.assertEqual(self.retained()['execution_state'], 'interrupted')
+        return self.state['hosts'][self.key]
+
+    @staticmethod
+    def decision(record):
+        return command._runtime_apply_decision(
+            previous=record, requested_revision='a' * 40, config_digest='cfg',
+            source_state_identity='src', source_state_clean=True, exact_runtime_proven=False)
+
+    def test_repeat_retire_reports_unproven_recorded_revision(self):
+        record = self.unproven_after_a_timeout()
+        self.assertEqual(self.decision(record), 'refuse')
+        # The lock is still busy: the repeat says so and names the command to run.
+        code, payload = self.answer()
+        self.assertEqual((code, payload['ok'], payload['host_state_cleanup']), (1, False, 'pending'))
+        self.assertEqual(payload['next_command'],
+                         'sb host retire-delivery --remote fixture-remote --project-dir . '
+                         '--environment qa --original-request-id abandoned-apply --confirm --json')
+        self.assertIn('run: sb host retire-delivery', self.answer(False)[1])
+        self.assertEqual(self.decision(record), 'refuse')
+        self.save.assert_not_called()
+        # With the lock free it finishes the cleanup, so the same commit can apply.
+        self.lock.side_effect = None
+        code, payload = self.answer()
+        self.assertEqual((code, payload['already_retired'], payload['host_state_cleanup']),
+                         (0, True, 'completed'))
+        self.assertEqual(self.decision(record), 'full_recreate')
+        self.save.assert_called_once_with(self.state)
+        code, payload = self.answer()
+        self.assertEqual((code, 'host_state_cleanup' in payload), (0, False))
+        self.save.assert_called_once()
+
+    def test_repeat_retire_never_cleans_a_record_that_changed_hands(self):
+        self.unproven_after_a_timeout()
+        self.lock.side_effect = None
+        before = copy.deepcopy(self.state)
+        newer = copy.deepcopy(self.state)
+        newer['hosts'][self.key]['hosting_operation'] = self.recorded(request_id='newer-apply')
+        reads = [self.state, self.state, newer]
+        self.load.side_effect = lambda: reads.pop(0)
+        self.assertEqual(self.answer()[0], 0)
+        self.assertEqual(reads, [])
+        # The same request id from another checkout is another attempt.
+        self.load.side_effect = None
+        self.state['hosts'][self.key]['hosting_operation'] = self.recorded(
+            {**self.target, 'project_identity': 'other-checkout'})
+        code, payload = self.answer()
+        self.assertEqual((code, payload['host_state_cleanup']), (1, 'pending'))
+        self.assertIn('sb delivery inspect', payload['next_command'])
+        self.assertNotIn('retired_unproven_runtime', self.state['hosts'][self.key])
+        self.assertEqual(before['hosts'][self.key]['staged_revision'],
+                         self.state['hosts'][self.key]['staged_revision'])
+        self.save.assert_not_called()
+
+    def test_repeat_retire_preserves_current_scope_conflict(self):
+        self.invoke()
+        other = {**self.target, 'project_identity': 'other-checkout'}
+        reused = new_operation(other, {**self.original_operation['requested_outcome'],
+                                      'target_digest': target_digest(other)},
+                               '22222222-2222-4222-8222-222222222222', 'abandoned-apply')
+        self.repository.reserve_request(
+            request_scope(other), reused['request_id'], reused['operation_id'],
+            reused['intent_digest'], operation=reused)
+        delivery.HostingAttempt.retained(reused).finish(False, failure_stage='runtime')
+        with patch.object(delivery, 'target_for_project', return_value=other):
+            code, payload = self.answer()
+        self.assertEqual((code, payload['code']), (1, 'delivery_terminal_conflict'))
+        self.assertNotIn('already_retired', payload)
+        # The checkout that retired its own attempt still gets its own answer.
+        code, payload = self.answer()
+        self.assertEqual((code, payload['retired']['operation_id']),
+                         (0, self.original_operation['operation_id']))
 
     def exhaust_lock(self):
         @contextmanager
@@ -160,6 +261,7 @@ class RetirementOutcomes(unittest.TestCase):
         self.invoke()
         self.output.truncate(0), self.output.seek(0)
         later = {**self.target, 'project_identity': 'later-checkout'}
+        self.state['hosts'][self.key]['hosting_operation'] = self.recorded()
         with patch.object(delivery, 'target_for_project', return_value=later):
             self.invoke()
         self.assertTrue(json.loads(self.output.getvalue())['already_retired'])
@@ -179,6 +281,7 @@ class RetirementOutcomes(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 1)
         payload = json.loads(self.output.getvalue())
         self.assertEqual((payload['host_state_cleanup'], payload['already_retired']), ('pending', True))
+        self.assertIn('sb delivery inspect', payload['next_command'])
         self.assertEqual(record['active_operation'], 'recovery')
         self.save.assert_not_called()
         # A newer apply owns the target now: its fence says nothing about this request.
@@ -191,6 +294,7 @@ class RetirementOutcomes(unittest.TestCase):
     def test_two_concurrent_retires_both_succeed(self):
         write = DeliveryRepository.write_operation
         raced = []
+        self.state['hosts'].clear()  # the other retire has also finished its cleanup
 
         def race(repository, operation):
             if not raced:
@@ -405,3 +509,48 @@ class ClosingOrder(unittest.TestCase):
             self.harness.apply(self.project)
         bind.assert_called_once()
         self.assertEqual([item['uncertain'] for item in finished], [True])
+
+    def test_edge_error_omits_path_credentials(self):
+        import urllib.error
+        key = 'synthetic-Q7vX2mN9pL4kT8wR'
+
+        def not_found(*_args, **_kwargs):
+            raise urllib.error.HTTPError(f'https://alpha.example.test/health/{key}', 404, key, {}, io.BytesIO())
+
+        def probe(*_args):
+            with patch('sandbox.commands.hosting.urllib.request.build_opener') as opener, \
+                    patch.object(command.time, 'sleep'):
+                opener.return_value.open.side_effect = not_found
+                command._verify_edge([{'hostname': 'alpha.example.test', 'mode': 'serve'}],
+                                     healthcheck_path=f'/health/{key}?token={key}')
+
+        def not_ready(*_args):
+            validated = {'compose': {'service': 'web'}, 'deploy': {}}
+            seen = {'complete': True, 'configured_services': ['web'],
+                    'rows': [{'Service': 'web', 'State': key, 'Health': f'GET /health/{key}'}]}
+            clock = [0.0]
+            with patch.object(command, '_observe_host_runtime', return_value=seen), \
+                    patch.object(command.time, 'monotonic', side_effect=lambda: clock[0]), \
+                    patch.object(command.time, 'sleep',
+                                 side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+                command._poll_post_compose_host_observation(
+                    validated, {}, '/source', '/runtime', 'a' * 40, deadline_seconds=3)
+        for effect, expected in (
+                (probe, 'edge verification failed for alpha.example.test: HTTP 404 (healthcheck path)'),
+                (not_ready, 'remote runtime source/topology/health did not become fully ready '
+                            'before deadline: web unknown/unknown')):
+            with self.subTest(effect=effect.__name__):
+                self.harness.effects['alpha'] = effect
+                payload = self.harness.apply(self.project)
+                self.assertEqual(payload['message'], expected)
+                self.assertNotIn(key, json.dumps(payload))
+                args = types.SimpleNamespace(
+                    action='apply', remote='myvps', project_dir=self.project,
+                    environment=self.harness.validated[self.project]['environment'],
+                    confirm=True, json=False, lock_wait=5, plan=False)
+                with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err, \
+                        self.assertRaises(SystemExit):
+                    command.cmd_host(None, args)
+                printed = out.getvalue() + err.getvalue() + ''.join(self.harness.output)
+                self.assertIn(expected, printed)
+                self.assertNotIn(key, printed)

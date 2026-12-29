@@ -1773,8 +1773,9 @@ The edge check of an apply asks this computer for the address of each hostname. 
 answer is "no such name", which a resolver can remember for 30 minutes or more, the check
 asks 1.1.1.1 and then 8.8.8.8 over HTTPS and connects to the address they give. TLS is
 still verified for the hostname. Behind an HTTPS proxy (`https_proxy`) it does not do this.
-A failed check names the hostname, the cause and the path it asked for, without a query:
-`edge verification failed for app.example.com: HTTP 404 (path /healthz)`.
+A failed check names the hostname, the cause and which check it was, never the path itself:
+`edge verification failed for app.example.com: HTTP 404 (healthcheck path)`. The other
+labels are `root path` and `gate check path`.
 
 Cloudflare can keep the DNS record of a hostname itself, for example for the custom domain
 of a Worker. Such a record is read-only. `host plan` lists these names in

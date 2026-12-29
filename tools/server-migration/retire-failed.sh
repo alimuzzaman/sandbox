@@ -72,6 +72,9 @@ rc=$?
 set -e
 printf '%s\n' "$out"
 case $out in
+  *'"host_state_cleanup":"pending"'*)
+    printf '%s\n' "delivery $REQUEST_ID is retired, but host state still fences the target; run the next_command above" >&2 ;;
+  *'"host_state_cleanup":"completed"'*) ;;
   *'"already_retired":true'*)
     # The retire that clears a stale staged revision only runs on a fresh record, so
     # let the next apply refuse, then retire that request instead.

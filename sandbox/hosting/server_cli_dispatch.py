@@ -5,6 +5,7 @@ adapter owns admission, source staging, deadlines and the original receipt.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -266,6 +267,8 @@ def report_dispatch_failure(args, error, *, fresh, deadline=None):
         specific = _is_code(code) and code != RemoteJobTransportError.code
         _not_sent(args, code if specific else "server_cli_execution_unavailable", _cause_text(error) + ".",
                   fresh=fresh)
+    if getattr(error, "request_id_conflict", False):
+        _failure(args, "server_cli_request_id_conflict", unknown=True, error=_REQUEST_ID_CONFLICT)
     if isinstance(error, RemoteJobTransportError):
         # The job was sent. The transport's text is bounded and redacted.
         _failure(args, "server_cli_acceptance_unknown", unknown=True,
@@ -274,16 +277,37 @@ def report_dispatch_failure(args, error, *, fresh, deadline=None):
 
 
 _INSPECT_ORIGINAL = "Inspect the original request/job; execution is not safe to replay."
+_REQUEST_ID_CONFLICT = (
+    "The server already has this request id for a different submission: the command, its source,"
+    " --timeout or the server's Sandbox version differs. This one was not accepted. Repeat the original"
+    " command unchanged to get its job, or use a new --request-id to run this one.")
 
 
 def _is_code(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) is not None
 
 
+@contextmanager
+def _local_step(name):
+    """Name the local step in an error whose own text cannot say it (``_cause_text``)."""
+    try:
+        yield
+    except (OSError, subprocess.SubprocessError) as exc:
+        exc.server_cli_local_step = name
+        raise
+
+
 def _cause_text(error) -> str:
-    """The exception's own message, redacted, on one line and bounded."""
-    from sandbox.services.redaction import redact_text
-    return " ".join(redact_text(str(error)).split())[:500].rstrip(" .") or type(error).__name__
+    """The exception's own message, redacted, on one line and bounded.
+
+    Never the arguments of a child command, nor the path of an ``OSError``: a
+    private path or ref looks like any other word, so redaction keeps it.
+    """
+    from sandbox.cli_errors import safe_message
+    text = (error.strerror if isinstance(error, OSError) and isinstance(error.strerror, str)
+            else safe_message(error) if str(error) else "")
+    step = getattr(error, "server_cli_local_step", None)
+    return (f"{step}: " if step else "") + (text[:500].rstrip(" .") or type(error).__name__)
 
 
 def _not_sent(args, code, message, *, fresh, **fields):
@@ -801,9 +825,11 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         root = control_source_checkout()
     elif project_dir is None and template:
         from sandbox.commands.host_stack import template_checkout
-        root, _ = template_checkout(Path(template).expanduser().resolve(strict=True))
+        with _local_step("finding the template's checkout"):
+            root, _ = template_checkout(Path(template).expanduser().resolve(strict=True))
     else:
-        root = Path(project_dir or ".").expanduser().resolve(strict=True)
+        with _local_step("opening the project directory"):
+            root = Path(project_dir or ".").expanduser().resolve(strict=True)
     # Recorded reads always use the server's source. Keep the existing staging
     # rules for other commands, including reads with explicit source selectors.
     without_source = kick or recorded_read or (
@@ -818,7 +844,8 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
                 value.split('=', 1)[0] == '--server-cli-stack-ref' for value in argv):
             raise ValueError('server_cli_stack_ref_reserved')
         from sandbox.commands.host_stack import resolve_ref
-        ref = resolve_ref(root, getattr(args, 'ref', None))
+        with _local_step("resolving the stack ref"):
+            ref = resolve_ref(root, getattr(args, 'ref', None))
         source_ref = ref.commit
         argv.append('--server-cli-stack-ref=' + json.dumps({
             'ref': ref.ref, 'commit': ref.commit, 'ref_branch': ref.ref_branch},
@@ -894,6 +921,7 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
                 argv[index + 1] = relocated
                 index += 1
         index += 1
+    forwarded = argv
     if getattr(args, "timeout", None) is not None:
         # It is this job's deadline (below); the server's own command refuses it.
         argv = _without_option(argv, "--timeout")
@@ -908,13 +936,23 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         # (decision 0002), so it never waits behind follow builds.
         timeout = (FAST_LANE_MAX_DEADLINE_SECONDS
                    if ("host", action, stack_action) in FAST_LANE_CONTROL_COMMANDS else 900)
-    receipt = dispatch_server_cli(remote_name, argv, project_dir=str(root),
-        request_id=request_id, timeout_seconds=timeout,
-        **({'source_ref': source_ref} if source_ref is not None else {}),
-        **({'source_branch_bound': True} if source_branch_bound else {}),
-        **({'nested_apply': True} if source_branch_bound and action == 'apply' else {}),
-        **({'without_source': True} if without_source else {}),
-        **({'deadline': deadline} if deadline is not None else {}))
+    def submit(command):
+        return dispatch_server_cli(remote_name, command, project_dir=str(root),
+            request_id=request_id, timeout_seconds=timeout,
+            **({'source_ref': source_ref} if source_ref is not None else {}),
+            **({'source_branch_bound': True} if source_branch_bound else {}),
+            **({'nested_apply': True} if source_branch_bound and action == 'apply' else {}),
+            **({'without_source': True} if without_source else {}),
+            **({'deadline': deadline} if deadline is not None else {}))
+    try:
+        receipt = submit(argv)
+    except Exception as exc:
+        if forwarded == argv or not getattr(exc, "request_id_conflict", False):
+            raise
+        # Older controllers left --timeout in the command, and the command is part
+        # of the request's digest. The server proved that it holds this id, so
+        # sending the old form can return that job but never start a new one.
+        receipt = submit(forwarded)
     # The adapter returns the retained original receipt, including unknown
     # acceptance. Never reinterpret it as execution or delivery success.
     if not isinstance(receipt, dict):

@@ -121,7 +121,9 @@ interactive sign-in, WSL path selection or a signed distribution.
   when it reconnects from the recovery page. The proxy checks request
   authority and origin and pins
   upstream connections to the configured loopback address.
-- Requests are capped at 4 MiB. Responses are capped at 32 MiB, with a 4 MiB
+- Requests are capped at 4 MiB. The proxy reads and discards an oversized
+  body up to 16 MiB so the client receives the 413 response; it closes the
+  connection on anything larger. Responses are capped at 32 MiB, with a 4 MiB
   cap for HTML parsed for CSP. Connections and I/O have finite deadlines.
   The proxy drops cookies and hop-by-hop headers in both directions.
 - Dashboard CSP uses hashes for inline scripts, styles, and event

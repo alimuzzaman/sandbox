@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Operations
+- The Tauri desktop proxy reads and discards an oversized upload, up to 16 MiB, before it answers. The client now receives the 413 response instead of a connection reset. The macOS CI check works with old and new versions of `lipo`.
 - `sb ensure`, `sb apply` and `sb test` say why a declared plugin is unresolved. Each plugin gets a fixed code such as `vendor_missing`, `missing_dependency`, `requires_php` or `source_not_readable`, the reason and the fix. `--json` lists them under `error.plugins`. A plugin that failed only because another one stopped the batch is now retried alone, so a second `sb apply` is no longer needed for it. See [docs/sandbox-config-reference.md](docs/sandbox-config-reference.md#unresolved-declared-plugins).
 - Concurrent first uses of `sb run` recognize the directory just initialized by a peer. Unmarked nonempty directories remain protected.
 - On macOS Python builds without `waitid`, follow preparation observes process exit through kqueue and retains the process group until cleanup.

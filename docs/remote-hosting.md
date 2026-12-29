@@ -2395,8 +2395,8 @@ no `--name`, `up` generates `<branch>-<owner>-<n>` (the lowest free `n`, shorten
 the template's slug rule), so every copy gets its own hostnames, ports, volumes,
 database and Mailpit. `down` and `ttl` refuse a stack another owner holds
 (`stack_not_owner`) unless `--force-owner` is given; the override is recorded.
-On a joined remote the controller sends your `git config user.name` with `up` and `down`.
-For `down` it refuses before it submits a job when the stack belongs to someone else. The server
+On a joined remote the controller sends your `git config user.name` with `down`, and
+refuses before it submits a job when the stack belongs to someone else. The server
 compares the owner again before it removes anything. When neither knows who you are,
 the refusal is `stack_owner_unknown` and names the recorded owner; pass `--owner`.
 
@@ -2842,7 +2842,7 @@ request was sent.
   was not kept. `host_exec_job_timed_out`, `host_exec_job_cancelled` and
   `host_exec_job_interrupted` mean the server job itself was stopped; the text says
   whether the command had started. `host_exec_result_missing` means the job failed
-  without printing a result.
+  without printing a result. `sb` exits 1 for these four.
 - `host_exec_output_write_failed`: the command finished, but the program reading `sb`'s
   output had stopped, as with `| head`. The message goes to stderr and has the
   command's exit code. `sb` exits with that code, or 1 if it was 0.

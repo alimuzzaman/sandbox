@@ -9,7 +9,7 @@ from .models import (DeliveryError, canonical_digest, new_operation, now,
                      operation_summary, TERMINAL, append_event, require_same)
 from .repository import DeliveryRepository
 from .server_binding import current_binding
-from .service import evaluate_operation, normalize_recovery_projection, outcome_summary
+from .service import evaluate_operation, is_server_owned, normalize_recovery_projection, outcome_summary
 
 
 def _observed_event(operation, value):
@@ -221,9 +221,15 @@ class HostingAttempt:
         preflight = self.repository.preflight_request(self.scope, request_id,
             self.operation['operation_id'], self.operation['intent_digest'])
         if preflight['status'] != 'available':
-            raise RetainedDelivery(preflight['status'], preflight['operation_id'], preflight['operation'],
-                                   self.selector)
+            raise self._retained(preflight)
         self.reserved = False
+
+    def _retained(self, found):
+        """The refusal for a request this store already has, with what its next command needs."""
+        operation = found['operation']
+        return RetainedDelivery(found['status'], found['operation_id'], operation, {
+            **self.selector,
+            'server_owned': operation is not None and is_server_owned(self.repository, operation)})
 
     def reserve(self, admission=None):
         if admission is not None:
@@ -239,8 +245,7 @@ class HostingAttempt:
             self.operation['operation_id'], self.operation['intent_digest'], operation=self.operation,
             server_binding=current_binding(self.operation))
         if result['status'] != 'reserved':
-            raise RetainedDelivery(result['status'], result['operation_id'], result['operation'],
-                                   self.selector)
+            raise self._retained(result)
         self.operation, self.reserved = result['operation'], True
 
     def checkpoint(self, phase, effect=None, *, state='unknown'):

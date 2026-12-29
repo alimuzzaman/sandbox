@@ -560,17 +560,32 @@ def evaluate_operation(operation):
             "reason": reason, "next_action": _next_action(projected)}
 
 
-def next_command(operation, *, project_dir=None, stack=None, observed=False):
+def is_server_owned(repository, operation):
+    """Whether a joined remote's own job made this delivery.
+
+    Its job is then in that server's ledger. Any other delivery ran in a job of
+    the machine that keeps this record.
+    """
+    try:
+        return repository.lookup_server_binding(
+            operation["job_id"], operation_id=operation["operation_id"]) is not None
+    except ValueError:  # DeliveryError included: no job, or no usable binding.
+        return False
+
+
+def next_command(operation, *, project_dir=None, stack=None, observed=False, server_owned=False):
     """The one read-only command that helps an unfinished delivery, or None.
 
     It never retries, retires or recovers. ``stack`` is a recorded stack's slug,
     which resolves from any directory; otherwise ``project_dir`` is used.
+    ``server_owned`` says whose job ledger has the delivery's job.
     """
     if operation["delivery_succeeded"]:
         return None
     target, action = operation["target"], _next_action(operation)
     if action is not None and action["command"] == "job-status":
-        return shlex.join(["sb", "job-status", operation["job_id"], "--json"])
+        from sandbox.application.job_wait import resume_command
+        return resume_command(operation["job_id"], target["remote_name"] if server_owned else None)
     project = ["--project-dir", project_dir or "."]
     remote = ["--remote", target["remote_name"]]
     if action is not None:
@@ -590,7 +605,7 @@ def next_command(operation, *, project_dir=None, stack=None, observed=False):
                        *attempt, "--observe", "--json"])
 
 
-def outcome_summary(operation, *, project_dir=None, stack=None):
+def outcome_summary(operation, *, project_dir=None, stack=None, server_owned=False):
     """``operation_summary`` for a command's result: an unfinished one names its checks.
 
     The stored and listed summary keeps its closed fields; these two are added
@@ -599,7 +614,8 @@ def outcome_summary(operation, *, project_dir=None, stack=None):
     summary = operation_summary(operation)
     if not summary["delivery_succeeded"]:
         summary.update(unverified_checks=unverified_checks(operation),
-                       next_command=next_command(operation, project_dir=project_dir, stack=stack))
+                       next_command=next_command(operation, project_dir=project_dir, stack=stack,
+                                                 server_owned=server_owned))
     return summary
 
 
@@ -762,7 +778,8 @@ class DeliveryService:
             if not selected["delivery_succeeded"]:
                 result["unverified_checks"] = unverified_checks(selected)
                 result["next_command"] = next_command(selected, project_dir=project_dir, stack=stack,
-                                                      observed=observe)
+                                                      observed=observe,
+                                                      server_owned=is_server_owned(self.repository, selected))
             original_id = selected['operation_id']
         if original_id is not None:
             try:

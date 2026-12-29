@@ -620,7 +620,7 @@ show their commit. Declare the variable, pass it to every service and apply agai
 
 | Delivery | Command |
 |---|---|
-| Still running | `job-status` of its job |
+| Still running | `job-status --wait` of its job, with `--remote NAME` when a joined remote's own job made the delivery and `--local` otherwise |
 | Hosted, execution succeeded or retired | `host status` |
 | Hosted, outcome unknown | `host diagnose` |
 | Hosted, execution failed | `host logs --apply-log` |

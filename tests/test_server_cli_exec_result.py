@@ -155,7 +155,7 @@ class ExecResultTests(unittest.TestCase):
         self.assertEqual(self.control.call_count, 3)
 
     def test_a_job_that_ended_without_output_is_a_named_final_answer(self):
-        for lifecycle, code, status in (('timed_out', 'host_exec_job_timed_out', 124),
+        for lifecycle, code, status in (('timed_out', 'host_exec_job_timed_out', 1),
                 ('cancelled', 'host_exec_job_cancelled', 1), ('interrupted', 'host_exec_job_interrupted', 1),
                 ('failed', 'host_exec_result_missing', 1)):
             for started, says in (('2026-12-29T00:00:00Z', 'may have run in part'), (None, 'nothing ran')):

@@ -1553,9 +1553,11 @@ refuses, after it the previous route is restored); the next line starts on its o
 a partial one never hides it. The target record keeps `front_door_refresh` (last
 outcome) and `front_door_declaration`.
 
-A delivery fence does not stop a refresh. A refused or interrupted `host apply` leaves its
-delivery record `unknown` (`effect_unknown`), which makes the next apply refuse
-`required_evidence_missing`. The refresh holds the same effect lock and target lease as an
+A delivery fence does not stop a refresh. A `host apply` that is interrupted, or that fails
+after it may have changed something, leaves its delivery record `unknown` (`effect_unknown`),
+which makes the next apply refuse `required_evidence_missing`. An apply refused before any
+change closes its record as `failed`, and the next apply is admitted
+([decision 0029](decisions/0029-close-apply-refused-before-effects.md)). The refresh holds the same effect lock and target lease as an
 apply (so no apply or recovery is running), binds only fields a successful delivery
 writes, and leaves that record as it is. Retire the attempt only before the next real
 apply: `host retire-delivery` also marks an unproven runtime retired, so that apply

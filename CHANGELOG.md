@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Operations
+- `sb host apply` closes its own delivery as `failed` when it is refused after admission and before it changes anything, for example by the front-door or wildcard preflight. The next apply is admitted without `sb host retire-delivery`. A failure after a possible change still blocks the next apply. Retiring the same request again exits 0 with `already_retired: true` and changes nothing. See [docs/delivery-outcomes.md](docs/delivery-outcomes.md#retiring-an-attempt-that-left-no-evidence).
 - `sb ensure`, `sb apply` and `sb test` say why a declared plugin is unresolved. Each plugin gets a fixed code such as `vendor_missing`, `missing_dependency`, `requires_php` or `source_not_readable`, the reason and the fix. `--json` lists them under `error.plugins`. A plugin that failed only because another one stopped the batch is now retried alone, so a second `sb apply` is no longer needed for it. See [docs/sandbox-config-reference.md](docs/sandbox-config-reference.md#unresolved-declared-plugins).
 - Concurrent first uses of `sb run` recognize the directory just initialized by a peer. Unmarked nonempty directories remain protected.
 - On macOS Python builds without `waitid`, follow preparation observes process exit through kqueue and retains the process group until cleanup.

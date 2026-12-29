@@ -141,6 +141,70 @@ class RetirementOutcomes(unittest.TestCase):
         self.assertEqual(self.errors.getvalue(), '')
         self.save.assert_called_once_with(self.state)
 
+    def test_a_second_retire_succeeds_and_changes_nothing(self):
+        self.invoke()
+        first = json.loads(self.output.getvalue())
+        self.assertNotIn('already_retired', first)
+        stored, state = self.retained(), copy.deepcopy(self.state)
+        self.save.reset_mock()
+        self.output.truncate(0), self.output.seek(0)
+        self.invoke()
+        self.assertEqual(json.loads(self.output.getvalue()), {**first, 'already_retired': True})
+        self.output.truncate(0), self.output.seek(0)
+        self.invoke(False)
+        self.assertIn('abandoned-apply was already retired at ', self.output.getvalue())
+        self.assertEqual((self.retained(), self.state), (stored, state))
+        self.save.assert_not_called()
+
+    def test_a_second_retire_from_a_later_checkout_finds_the_retired_attempt(self):
+        self.invoke()
+        self.output.truncate(0), self.output.seek(0)
+        later = {**self.target, 'project_identity': 'later-checkout'}
+        with patch.object(delivery, 'target_for_project', return_value=later):
+            self.invoke()
+        self.assertTrue(json.loads(self.output.getvalue())['already_retired'])
+        for field in ('remote_name', 'environment', 'runtime_identity'):
+            with self.subTest(field=field), self.assertRaises(SystemExit), \
+                    patch.object(delivery, 'target_for_project', return_value={**later, field: 'other'}):
+                self.invoke()
+
+    def test_a_second_retire_reports_and_keeps_a_fence_on_the_target(self):
+        self.invoke()
+        self.output.truncate(0), self.output.seek(0)
+        self.save.reset_mock()
+        record = self.state['hosts'][self.key]
+        record.update(hosting_operation={'request_id': 'abandoned-apply'}, active_operation='recovery')
+        with self.assertRaises(SystemExit) as stopped:
+            self.invoke()
+        self.assertEqual(stopped.exception.code, 1)
+        payload = json.loads(self.output.getvalue())
+        self.assertEqual((payload['host_state_cleanup'], payload['already_retired']), ('pending', True))
+        self.assertEqual(record['active_operation'], 'recovery')
+        self.save.assert_not_called()
+        # A newer apply owns the target now: its fence says nothing about this request.
+        record['hosting_operation'] = {'request_id': 'newer-apply'}
+        self.output.truncate(0), self.output.seek(0)
+        self.invoke()
+        self.assertTrue(json.loads(self.output.getvalue())['ok'])
+        self.assertEqual(record['active_operation'], 'recovery')
+
+    def test_two_concurrent_retires_both_succeed(self):
+        write = DeliveryRepository.write_operation
+        raced = []
+
+        def race(repository, operation):
+            if not raced:
+                raced.append(True)
+                raced.append(delivery.retire_interrupted_operation(
+                    self.validated, 'fixture-remote', 'abandoned-apply',
+                    job_lookup=lambda _job: {'lifecycle': 'failed'}))
+                operation = {**operation, 'updated_at': '2030-01-01T00:00:00Z'}
+            return write(repository, operation)
+        with patch.object(DeliveryRepository, 'write_operation', race):
+            self.invoke()
+        self.assertTrue(json.loads(self.output.getvalue())['already_retired'])
+        self.assertEqual(self.retained()['finished_at'], raced[1]['finished_at'])
+
     def test_delivery_refusal_does_not_claim_partial_retirement(self):
         with patch.object(delivery, 'retire_interrupted_operation',
                           side_effect=DeliveryError('authority_pending')), \
@@ -179,3 +243,165 @@ class RetirementOutcomes(unittest.TestCase):
         self.assertEqual(fenced['hosts'][self.key]['active_operation'], {'action': 'destroy'})
         self.assertEqual(self.retained()['execution_state'], 'interrupted')
         self.save.assert_not_called()
+
+
+class PreEffectFailure(unittest.TestCase):
+    """Decision 0029: only an apply that provably changed nothing closes as failed.
+
+    The real delivery body, record and ``host apply`` failure path run; the
+    remote calls are the synthetic ones of the hosting owner fixture.
+    """
+
+    def setUp(self):
+        from tests.test_hosting import _HostingOwnerFixture
+        self.owner = _HostingOwnerFixture(self)
+        self.holder = {}
+
+    def fail(self, *, before_effects=None):  # noqa: A003 -- one failing apply
+        with self.assertRaises(command._HOST_APPLY_FAILURES) as raised:
+            self.owner.apply(delivery_holder=self.holder, before_effects=before_effects)
+        self.assertTrue(self.holder['admission_committed'])
+        command._close_failed_delivery(raised.exception, self.holder)
+        return self.owner.delivery()['operation']
+
+    def next_apply(self):
+        """The next request's own predecessor check, against the recorded operation."""
+        previous = self.owner.repository.load()['hosts'][self.owner.key]['hosting_operation']
+        attempt = delivery.HostingAttempt.retained(copy.deepcopy(self.owner.delivery()['operation']))
+        attempt.operation['request_id'] = 'next-request'
+        attempt.require_previous_snapshot(previous)
+
+    def preflight(self, error):
+        return self.owner.patch.object(command._CaddyHostEdge, 'preflight', side_effect=error)
+
+    def assert_fenced(self, record):
+        self.assertEqual(record['execution_state'], 'unknown')
+        self.assertIsNone(record['terminal_snapshot_digest'])
+        with self.assertRaisesRegex(DeliveryError, 'required_evidence_missing'):
+            self.next_apply()
+
+    def test_an_edge_preflight_refusal_is_final_and_admits_the_next_apply(self):
+        self.preflight(command.hosting.HostingError('wildcard_name_ineligible: fixture'))
+        record = self.fail()
+        self.assertEqual((record['execution_state'], record['delivery_state'], record['failure_stage']),
+                         ('failed', 'failed', 'admission'))
+        self.assertEqual(record['effects'], [])
+        self.assertIsNotNone(record['terminal_snapshot_digest'])
+        self.next_apply()
+        self.owner.prepare.assert_not_called()
+        self.owner.push.assert_not_called()
+        # The apply log has nothing of this attempt.
+        self.assertIn('sb host status', self.holder['summary']['next_command'])
+
+    def test_a_refused_route_read_is_final(self):
+        self.owner.patch.object(command, '_read_remote_optional',
+                                side_effect=command.hosting.HostingError('route state unknown'))
+        self.assertEqual(self.fail()['execution_state'], 'failed')
+
+    def test_a_failure_after_source_publish_keeps_the_fence(self):
+        self.owner.push.side_effect = RuntimeError('push failed')
+        record = self.fail()
+        self.assertEqual([item['name'] for item in record['effects']], ['source_publish'])
+        self.assert_fenced(record)
+
+    def test_a_failed_checkpoint_write_keeps_the_fence(self):
+        write = DeliveryRepository.write_operation
+        failed = []
+
+        def once(repository, operation):
+            if not failed:
+                failed.append(True)
+                raise OSError('disk full')
+            return write(repository, operation)
+        with patch.object(DeliveryRepository, 'write_operation', once):
+            record = self.fail()
+        self.assert_fenced(record)
+
+    def test_a_shared_zone_claim_keeps_the_fence(self):
+        self.preflight(RuntimeError('probe failed'))
+        self.assert_fenced(self.fail(
+            before_effects=lambda: self.holder.update(unrecorded_effect=True)))
+
+    def test_a_lost_owner_reply_keeps_the_fence(self):
+        self.preflight(RuntimeError('probe failed'))
+        with patch('sandbox.hosting.server_cli_target.owner_effect_unknown', return_value=True):
+            self.assert_fenced(self.fail())
+
+    def test_an_interrupted_apply_keeps_its_record_open(self):
+        self.preflight(KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            self.owner.apply(delivery_holder=self.holder)
+        command._close_failed_delivery(raised.exception, self.holder)
+        record = self.owner.delivery()['operation']
+        self.assertEqual(record['execution_state'], 'running')
+        with self.assertRaisesRegex(DeliveryError, 'required_evidence_missing'):
+            self.next_apply()
+
+    def test_the_closing_write_never_replaces_a_retired_record(self):
+        def retire_then_refuse(*_args):
+            delivery.retire_interrupted_operation(
+                self.owner.validated, self.owner.remote_name, self.owner.context['request_id'],
+                job_lookup=lambda _job: {'lifecycle': 'failed'})
+            raise command.hosting.HostingError('refused')
+        self.preflight(retire_then_refuse)
+        self.assertEqual(self.fail()['execution_state'], 'interrupted')
+        self.assertTrue(self.holder['record_incomplete'])
+
+
+class ClosingOrder(unittest.TestCase):
+    """The whole ``host apply`` command, with the delivery body replaced."""
+
+    def setUp(self):
+        from tests.test_hosting_state_lock_reservation import ApplyHarness
+        self.harness = ApplyHarness(self)
+        self.project = self.harness.target('alpha', 'alpha.example.test')
+
+    def attempt(self, finish):
+        from tests.test_hosting_state_lock_reservation import FakeAttempt
+        attempt = FakeAttempt(reserved=True)
+        attempt.recorded_no_effect = True
+        attempt.finish = finish
+        return attempt
+
+    def test_a_waiting_apply_starts_only_after_the_record_is_closed(self):
+        import threading
+        from tests.test_hosting_state_lock_reservation import deliver
+        order, entered = [], threading.Event()
+        waiting = threading.Thread(target=lambda: self.harness.apply(self.project), daemon=True)
+
+        def refused(_validated, _runtime, _state, kwargs):
+            def finish(*_args, **options):
+                entered.wait(0.2)  # room for the waiting apply to enter too early
+                order.append(('closed', options['uncertain'], options['failure_stage']))
+            kwargs['delivery_holder'].update(attempt=self.attempt(finish), admission_committed=True)
+            self.harness.effects['alpha'] = second
+            waiting.start()
+            raise command.hosting.HostingError('front_door_hostname_conflict')
+
+        def second(*args):
+            entered.set()
+            order.append('next')
+            return deliver(*args)
+        self.harness.effects['alpha'] = refused
+        payload = self.harness.apply(self.project)
+        waiting.join(20)
+        self.assertFalse(payload['ok'])
+        self.assertEqual(order, [('closed', False, 'admission'), 'next'])
+
+    def test_a_shared_zone_bind_marks_an_unrecorded_effect(self):
+        finished = []
+
+        def bound(_validated, _runtime, _state, kwargs):
+            kwargs['delivery_holder'].update(
+                attempt=self.attempt(lambda *_a, **options: finished.append(options)),
+                admission_committed=True)
+            kwargs['before_effects']()
+            raise RuntimeError('edge preflight failed')
+        self.harness.effects['alpha'] = bound
+        decision = {'mode': 'shared', 'zone': 'example.test', 'generation': 1}
+        with patch.object(command, '_coverage_decision', return_value=decision), \
+                patch.object(command, 'ZoneCoverageClient'), \
+                patch.object(command.targets, 'bind_pending') as bind:
+            self.harness.apply(self.project)
+        bind.assert_called_once()
+        self.assertEqual([item['uncertain'] for item in finished], [True])

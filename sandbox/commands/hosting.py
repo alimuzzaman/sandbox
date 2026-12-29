@@ -4924,17 +4924,30 @@ class RetireCleanupPending(Exception):
         self.summary = summary
 
 
+def _retire_left_fences(record, request_id: str) -> bool:
+    """Whether the target still names this request and has a fence retirement clears."""
+    if not isinstance(record, dict) or (record.get("hosting_operation") or {}).get("request_id") != request_id:
+        return False
+    activation = record.get("image_activation")
+    return (record.get("active_operation") is not None or record.get("recovery_uncertainty") is not None
+            or (isinstance(activation, dict) and activation.get("active") is not None)
+            or bool(record.get("staged_revision")
+                    and record.get("staged_revision") != record.get("recorded_revision")))
+
+
 def retire_delivery(validated: dict, remote_name: str, original: str, *, lock_wait: int) -> dict:
     """Retire one interrupted delivery attempt and clear the fences it left in host state.
 
     Raises ``DeliveryError`` with nothing changed, ``HostingRefusal``
     (``host_destroy_owns_target``) when a destroy holds the target, and
     ``RetireCleanupPending`` when the attempt was retired but host state was not cleaned.
+    A repeated retire changes nothing and returns ``already_retired: True``.
     """
     from sandbox.delivery.hosting import retire_interrupted_operation
     from sandbox.core._hosting import HostingRefusal
     target_key = hosting.state_key(remote_name, validated)
-    if _destroy_owns(hosting.load_host_state(), target_key):
+    current = hosting.load_host_state()
+    if _destroy_owns(current, target_key):
         raise HostingRefusal("host_destroy_owns_target",
                              "host destroy owns this target; finish or re-run it with --clear-fenced first; "
                              "no record was changed")
@@ -4942,6 +4955,12 @@ def retire_delivery(validated: dict, remote_name: str, original: str, *, lock_wa
         validated, remote_name, original, job_lookup=_recovery_job_lookup,
         recorded_operation=lambda: ((hosting.load_host_state().get("hosts") or {}).get(
             target_key) or {}).get("hosting_operation"))
+    if summary.get("already_retired"):
+        # Never clear a fence here: since the first retire, a recovery, an
+        # activation or a newer apply may have set it.
+        if _retire_left_fences((current.get("hosts") or {}).get(target_key), original):
+            raise RetireCleanupPending(summary)
+        return summary
     try:
         from sandbox.hosting.recovery.repository import RecoveryRepository
         # Under the state lock, so a destroy fence written after this read
@@ -5017,16 +5036,23 @@ def _cmd_host_retire_delivery(validated: dict, remote_name: str, args) -> None:
     except RetireCleanupPending as exc:
         guidance = ("delivery retirement was recorded, but host state cleanup is pending; "
                     "inspect the retained delivery record and host state before any further action")
+        repeated = exc.summary.pop("already_retired", False)
         payload = {"ok": False, "code": "operation_busy", "operation": "retire-delivery",
                    "original_request_id": original.strip(), "partial": True,
-                   "retired": exc.summary, "host_state_cleanup": "pending", "guidance": guidance}
+                   "retired": exc.summary, "host_state_cleanup": "pending", "guidance": guidance,
+                   **({"already_retired": True} if repeated else {})}
         if getattr(args, "json", False):
             print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
             raise SystemExit(1)
         die("operation_busy; " + guidance)
-    payload = {"ok": True, "operation": "retire-delivery", "retired": summary}
+    repeated = summary.pop("already_retired", False)
+    payload = {"ok": True, "operation": "retire-delivery", "retired": summary,
+               **({"already_retired": True} if repeated else {})}
     if getattr(args, "json", False):
         print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+        return
+    if repeated:
+        print(f"{summary['request_id']} was already retired at {summary['finished_at']}; nothing was changed")
         return
     print(f"retired {summary['request_id']} as {summary['execution_state']} "
           f"(evidence {summary['evidence_completeness']})")
@@ -8229,6 +8255,52 @@ def _host_apply_release_proof(exc: BaseException, delivery_holder: dict) -> dict
     return {"admission": "acceptance_unknown", "effects_started": None}
 
 
+# The failures the apply reports as an envelope. Any other exception, and any
+# interruption, leaves the delivery record open.
+_HOST_APPLY_FAILURES = (hosting.HostingError, cloudflare.CloudflareError, RuntimeError, ValueError,
+                        subprocess.SubprocessError, OSError)
+
+
+def _refused_before_effects(delivery_holder: dict) -> bool:
+    """Whether this admitted apply provably changed nothing on the server (decision 0029).
+
+    Three facts are needed: the attempt recorded no checkpoint, no effect outside
+    the record was entered (a shared zone claim), and no reply of the server
+    owner's own child was lost.
+    """
+    from sandbox.hosting.server_cli_target import owner_effect_unknown
+    return (getattr(delivery_holder["attempt"], "recorded_no_effect", False) is True
+            and not delivery_holder.get("unrecorded_effect")
+            and not owner_effect_unknown(delivery_holder.get("entry")))
+
+
+def _close_failed_delivery(exc: BaseException, delivery_holder: dict) -> None:
+    """Write a failed apply's outcome to its delivery record, once.
+
+    Called while the target lock is held, so the next apply of this target reads
+    the closed record. ``failed`` needs proof that nothing changed; everything
+    else stays ``unknown`` and keeps the fence.
+    """
+    attempt = delivery_holder.get("attempt")
+    if (delivery_holder.get("closing") or isinstance(exc, RetainedDelivery)
+            or not isinstance(exc, _HOST_APPLY_FAILURES)
+            or not delivery_holder.get("admission_committed") or attempt is None
+            or not attempt.reserved or attempt.operation["finished_at"] is not None):
+        return
+    delivery_holder["closing"] = True
+    refused = _refused_before_effects(delivery_holder)
+    built = isinstance(exc, HostRemoteCommandFailed) and exc.phase in _PRE_EFFECT_PHASES
+    try:
+        delivery_holder["summary"] = attempt.finish(
+            False, uncertain=not (refused or built),
+            failure_stage="admission" if refused else attempt.operation["phase"],
+            reason_message=("Refused after admission, before any change to the server." if refused else
+                            f"Remote {exc.phase} exited {exc.exit_code}; no runtime change was made."
+                            if built else None))
+    except (ValueError, OSError, RuntimeError):
+        delivery_holder["record_incomplete"] = True
+
+
 _ZONE_SSL_LOCK_WAIT_SECONDS = 120
 
 
@@ -11124,6 +11196,7 @@ def _cmd_host(cfg, args) -> None:
                         RESERVATION_FIELD] = reservation
                     recovery_repository._write(state)
                 delivery_holder["reservation"] = reservation
+                delivery_holder["entry"] = current_entry
 
                 # Phase B (effects): the state lock is free. Every checkpoint
                 # commits only this target's record, read fresh and checked
@@ -11137,6 +11210,8 @@ def _cmd_host(cfg, args) -> None:
                         # Persist every claim before a new bind or target effects.
                         scoped_repository._write(state)
                     if current_zone:
+                        # A server write that no checkpoint records.
+                        delivery_holder["unrecorded_effect"] = True
                         targets.bind_pending(
                             store_client, current_zone, target_key,
                             validated["routes"][0]["hostname"],
@@ -11216,6 +11291,7 @@ def _cmd_host(cfg, args) -> None:
                     _finish_host_apply_reservation(
                         recovery_repository, target_key, reservation,
                         _host_apply_release_proof(exc, delivery_holder), lock_wait)
+                    _close_failed_delivery(exc, delivery_holder)
                     raise
                 # Phase C (commit): the record now holds the port and names.
                 try:
@@ -11236,23 +11312,15 @@ def _cmd_host(cfg, args) -> None:
         if not payload['ok']:
             raise SystemExit(1)
         return
-    except (hosting.HostingError, cloudflare.CloudflareError, RuntimeError, ValueError,
-            subprocess.SubprocessError, OSError) as exc:
+    except _HOST_APPLY_FAILURES as exc:
         attempt = delivery_holder.get('attempt')
-        summary = None
         admitted = delivery_holder.get('admission_committed', False)
-        record_incomplete = bool(admitted and attempt is not None and not attempt.reserved)
-        known_failure = (isinstance(exc, HostRemoteCommandFailed)
-                         and exc.phase in _PRE_EFFECT_PHASES)
-        if admitted and attempt.reserved and attempt.operation['finished_at'] is None:
-            try:
-                summary = attempt.finish(
-                    False, uncertain=not known_failure,
-                    failure_stage=attempt.operation['phase'],
-                    reason_message=(f'Remote {exc.phase} exited {exc.exit_code}; no runtime change was made.'
-                                    if known_failure else None))
-            except (ValueError, OSError, RuntimeError):
-                record_incomplete = True
+        # Normally closed under the target lock already; this covers a failure
+        # that only appeared while the locks were released.
+        _close_failed_delivery(exc, delivery_holder)
+        summary = delivery_holder.get('summary')
+        record_incomplete = bool(delivery_holder.get('record_incomplete')
+                                 or (admitted and attempt is not None and not attempt.reserved))
         payload = {'ok': False, 'code': 'delivery_record_incomplete' if record_incomplete else
                    (getattr(exc, 'code', None) or
                     (str(exc) if str(exc) in {'source_artifact_unavailable',

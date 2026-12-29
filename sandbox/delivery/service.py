@@ -594,7 +594,8 @@ def next_command(operation, *, project_dir=None, stack=None, observed=False, ser
     if target["target_kind"] == "hosted":
         selector = [*remote, "--name", stack] if stack else [*project, *remote, "--environment", target["environment"]]
         execution = operation["execution_state"]
-        if execution in STOPPED - {"interrupted"}:
+        # An apply refused at admission wrote nothing to the apply log.
+        if execution in STOPPED - {"interrupted"} and operation["failure_stage"] != "admission":
             return shlex.join(["sb", "host", "logs", *selector, "--apply-log", "--lines", "200"])
         return shlex.join(["sb", "host", "diagnose" if execution == "unknown" else "status", *selector, "--json"])
     if observed:

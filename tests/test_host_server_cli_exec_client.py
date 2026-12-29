@@ -626,14 +626,23 @@ class NamedCauseTests(ClientFixture, unittest.TestCase):
             self.assertIn(f"finished with exit {status}", result["error"])
             self.assertIn("sb job-artifact-get", result["hint"])
 
+    def test_empty_timed_out_exec_preserves_cli_exit_status(self):
+        """The job ended at its deadline with empty stdout: a named cause, but still exit 1."""
+        from sandbox.application.server_cli_exec_cause import with_stopped_result
+        receipt = {"execution_policy": {"provenance": {"server_cli.remote_name": "box"}}}
+        self.read.return_value = with_stopped_result(
+            {"status": "timed_out", "job_id": "a" * 32, "receipt": receipt}, {"lifecycle": "timed_out"})
+        result, status = self.run_failure()
+        self.assertEqual((result["code"], result["exit_code"], status), ("host_exec_job_timed_out", 1, 1))
+
     def test_plain_output_names_the_code_and_job_of_a_stopped_command(self):
         self.args.json = False
-        self.read.return_value = {"status": "timed_out", "result": {"ok": False, "exit_code": 124,
+        self.read.return_value = {"status": "timed_out", "result": {"ok": False, "exit_code": 1,
             "code": "host_exec_job_timed_out", "error": "stopped at its deadline", "hint": "read it"}}
         errors = io.StringIO()
         with redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
             dispatch.dispatch_host_if_selected(self.args)
-        self.assertEqual(failure.exception.code, 124)
+        self.assertEqual(failure.exception.code, 1)
         self.assertIn("host_exec_job_timed_out: stopped at its deadline", errors.getvalue())
         self.assertIn("job_id=" + "a" * 32, errors.getvalue())
         self.assertIn("hint: read it", errors.getvalue())

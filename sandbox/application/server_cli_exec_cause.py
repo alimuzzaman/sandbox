@@ -132,8 +132,10 @@ def is_transient(error) -> bool:
     return CAUSES[failure_cause(error)].transient
 
 
+# (code, exit status, text). Such a job always exited 1, before it had these
+# codes too; 124 is only for a command whose own result says it timed out.
 _STOPPED = {
-    "timed_out": ("host_exec_job_timed_out", 124, "the server stopped the job at its deadline"),
+    "timed_out": ("host_exec_job_timed_out", 1, "the server stopped the job at its deadline"),
     "cancelled": ("host_exec_job_cancelled", 1, "the job was cancelled"),
     "interrupted": ("host_exec_job_interrupted", 1, "the job's server process ended early"),
     "failed": ("host_exec_result_missing", 1, "the job failed without printing a result"),

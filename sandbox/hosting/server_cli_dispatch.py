@@ -259,14 +259,13 @@ def report_dispatch_failure(args, error, *, fresh, deadline=None):
         step, _hint, fallback = _not_submitted_step(error)
         _not_sent(args, own if _is_code(own) else fallback,
                   step + " (" + type(error).__name__ + ")." + _source_failure_hint(args, error, detail),
-                  # No server accepts an invalid command under any request id.
-                  fresh=fresh or getattr(error, "server_cli_failed_step", None) == "request", detail=detail)
+                  fresh=fresh, detail=detail)
     if (not getattr(error, "completion_unknown", False)
             and not getattr(args, "_server_cli_submission_started", False)):
         # A step on this machine, before the dispatcher was called.
         specific = _is_code(code) and code != RemoteJobTransportError.code
-        _failure(args, code if specific else "server_cli_execution_unavailable", unknown=False,
-                 error="Not submitted: " + _cause_text(error))
+        _not_sent(args, code if specific else "server_cli_execution_unavailable", _cause_text(error) + ".",
+                  fresh=fresh)
     if isinstance(error, RemoteJobTransportError):
         # The job was sent. The transport's text is bounded and redacted.
         _failure(args, "server_cli_acceptance_unknown", unknown=True,
@@ -457,8 +456,11 @@ def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail
              sent=None):
     """``sent`` False: this attempt sent no job, whatever an earlier one with its id did."""
     request_id = getattr(args, "_server_cli_request_id", None) or getattr(args, "request_id", None)
-    if not isinstance(request_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_id) is None:
-        request_id = None
+    from sandbox.jobs.models import validate_request_id
+    try:
+        validate_request_id(request_id)
+    except ValueError:
+        request_id = None  # Never show a refused id: it may be a pasted secret.
     payload = {"ok": False, "code": code, "request_id": request_id,
         "acceptance": "unknown" if unknown else "not_accepted",
         "error": (_INSPECT_ORIGINAL if unknown else "Server execution is unavailable; no controller fallback was attempted.")}
@@ -678,15 +680,22 @@ def control_source_checkout() -> Path:
 
 
 def _without_option(argv: list[str], option: str) -> list[str]:
-    """``argv`` without ``option VALUE`` or ``option=VALUE``, up to any ``--``."""
+    """``argv`` without ``option VALUE`` or ``option=VALUE``, up to any ``--``.
+
+    Shortened spellings go too. Only for an ``argv`` the parser accepted with
+    this option set: it refuses a prefix that could mean another option.
+    """
+    def names_it(word):
+        return len(word) > 2 and option.startswith(word)
+
     kept, index = [], 0
     while index < len(argv):
         if argv[index] == "--":
             return kept + argv[index:]
-        if argv[index] == option:
+        if names_it(argv[index]):
             index += 2
             continue
-        if not argv[index].startswith(option + "="):
+        if not ("=" in argv[index] and names_it(argv[index].split("=", 1)[0])):
             kept.append(argv[index])
         index += 1
     return kept
@@ -754,7 +763,8 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
             getattr(args, field, None) is not None for field in (
                 "credential_project", "credential_source", "credential_source_revision",
                 "credential_profile", "credential_profile_revision")):
-        raise ValueError("joined hosting requires server-held credentials")
+        _failure(args, "server_cli_execution_unavailable", unknown=False,
+                 error="Not submitted: joined hosting requires server-held credentials.")
     from sandbox.jobs.models import validate_request_id
     try:
         validate_request_id(args._server_cli_request_id)
@@ -767,6 +777,11 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         from sandbox.commands.host_follow import read_remote_status
         if read_remote_status(args, entry):
             return True
+    if getattr(args, "timeout", None) is not None and args.timeout <= 0:
+        # Zero must not turn into the default deadline below.
+        _not_sent(args, "server_cli_request_invalid",
+                  "--timeout must be a whole number of seconds, 1 or more.",
+                  fresh=not getattr(args, "request_id", None))
     try:
         from sandbox.application.server_cli import dispatch_server_cli
     except ModuleNotFoundError as exc:
@@ -808,15 +823,6 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         argv.append('--server-cli-stack-ref=' + json.dumps({
             'ref': ref.ref, 'commit': ref.commit, 'ref_branch': ref.ref_branch},
             sort_keys=True, separators=(',', ':')))
-        if not getattr(args, 'owner', None):
-            # Only this machine knows the caller's git name; the server's copy
-            # of the template has none.
-            from sandbox.hosting.lifetime import naming
-            try:
-                argv.append('--owner=' + naming.owner_label(root, None))
-            except naming.HostingRefusal as exc:
-                if exc.code != naming.OWNER_UNKNOWN:
-                    raise
     if action == 'stack' and stack_action == 'down' and getattr(args, 'confirm', False):
         from sandbox.commands.host_stack import dispatched_down_owner
         from sandbox.core._hosting import HostingRefusal

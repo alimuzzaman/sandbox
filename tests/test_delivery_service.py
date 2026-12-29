@@ -21,7 +21,7 @@ from sandbox.delivery.models import (
 from sandbox.delivery.repository import DeliveryRepository
 from sandbox.delivery.service import (
     DeliveryService, evaluate_operation, normalize_creation_receipt,
-    normalize_job_projection, normalize_recovery_projection, next_command, outcome_lines,
+    normalize_job_projection, normalize_recovery_projection, next_command, outcome_lines, outcome_summary,
     unverified_checks, _next_action_reason,
 )
 from sandbox.server_config.models import creation_digest, validate_creation_context, validate_creation_receipt
@@ -325,7 +325,38 @@ class TestOpenChecksAreNamed(unittest.TestCase):
         operation.update(evaluate_operation(operation))
         self.assertEqual([(item['check'], item['state'], item['observed']) for item in unverified_checks(operation)],
                          [('runtime_identity', 'pending', 'missing'), ('edge_proof', 'pending', 'missing')])
-        self.assertEqual(next_command(operation), 'sb job-status job-hosted --json')
+        self.assertEqual(next_command(operation), 'sb job-status job-hosted --local --wait --follow-children')
+
+    def test_delivery_next_command_reads_the_remote_ledger(self):
+        """A server's own delivery names the remote; this machine's job stays in the local ledger."""
+        from sandbox.delivery.hosting import HostingAttempt, RetainedDelivery
+        job_id = 'a' * 32
+        source = hosted_source_operation()
+        binding = {'schema_version': 1, 'job_id': job_id, 'target_identity': 'a' * 24,
+                   'ownership_marker': 'b' * 24, 'runtime_revision': 'c' * 24, 'target': source['target'],
+                   'request_id': 'request-hosted'}
+        for owned, where in ((True, '--remote fixture-remote'), (False, '--local')):
+            with self.subTest(server_owned=owned), tempfile.TemporaryDirectory() as folder:
+                home = Path(folder)
+                operation = new_operation(source['target'], source['requested_outcome'], str(uuid.uuid4()),
+                                          'request-hosted', job_id)
+                operation.update(execution_state='running', phase='runtime')
+                with mock.patch('sandbox.delivery.hosting.RUNTIME_DIR', home / 'runtime'), \
+                        mock.patch('sandbox.delivery.hosting.current_binding', return_value=dict(
+                            binding, operation_id=operation['operation_id']) if owned else None):
+                    attempt = HostingAttempt.retained(operation)
+                    attempt.selector = {'project_dir': '/work/app'}
+                    attempt.reserve()
+                    expected = f'sb job-status {job_id} {where} --wait --follow-children'
+                    service = DeliveryService(DeliveryRepository(home), target_resolver=lambda **_query: source['target'])
+                    result = service.inspect(project_dir='/work/app', remote='fixture-remote',
+                                             environment='qa', request_id='request-hosted')
+                    self.assertEqual(result['next_command'], expected)
+                    # What a repeated apply prints about the attempt that still runs.
+                    with self.assertRaises(RetainedDelivery) as existing:
+                        attempt.reserve()
+                    retained = existing.exception
+                    self.assertEqual(outcome_summary(retained.operation, **retained.selector)['next_command'], expected)
 
     def test_conflicting_check_is_named(self):
         operation = hosted_source_operation(edge_revision=SOURCE_COMMIT)

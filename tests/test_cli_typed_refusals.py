@@ -473,13 +473,14 @@ class OversizedSubmissionTests(unittest.TestCase):
                          (code, "refused", "not_accepted", False))
         self.assertTrue(exc.server_cli_not_submitted)
         from sandbox.hosting.server_cli_dispatch import report_dispatch_failure
-        out = StringIO()
-        with redirect_stdout(out), self.assertRaises(SystemExit):
-            # The caller's own request id: an oversized command is never accepted under any id.
-            report_dispatch_failure(SimpleNamespace(json=True, request_id="own-1"), exc, fresh=False)
-        sent = json.loads(out.getvalue())
-        self.assertEqual((sent["code"], sent["acceptance"], sent["submitted"]), (code, "not_accepted", False))
-        self.assertIn("Cause: ", sent["error"])
+        # An earlier command under the caller's own request id may have been accepted.
+        for fresh, acceptance in ((True, "not_accepted"), (False, "unknown")):
+            out = StringIO()
+            with redirect_stdout(out), self.assertRaises(SystemExit):
+                report_dispatch_failure(SimpleNamespace(json=True, request_id="own-1"), exc, fresh=fresh)
+            sent = json.loads(out.getvalue())
+            self.assertEqual((sent["code"], sent["acceptance"], sent["submitted"]), (code, acceptance, False))
+            self.assertIn("Cause: ", sent["error"])
 
     def test_oversized_command_is_refused_before_the_upload(self):
         from sandbox.transports.remote_jobs import RemoteJobRefused

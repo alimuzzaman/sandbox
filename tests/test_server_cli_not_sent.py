@@ -101,8 +101,8 @@ class NotSentTests(unittest.TestCase):
 
     def test_an_invalid_command_is_refused_with_its_reason(self):
         payload = self._refuse(self._args(request_id="mine", timeout=-5))
-        self.assertEqual((payload["code"], payload["acceptance"]),
-                         ("server_cli_request_invalid", "not_accepted"))
+        self.assertEqual((payload["code"], payload["acceptance"], payload["submitted"]),
+                         ("server_cli_request_invalid", "unknown", False))
         self.assertIn("Not submitted: ", payload["error"])
         self.assertRegex(payload["error"], "(?i)timeout|deadline")
         self.identity.assert_not_called()
@@ -196,10 +196,59 @@ class NotSentTests(unittest.TestCase):
                 self.assertEqual(call.kwargs["timeout_seconds"], 120)
                 self.assertFalse([item for item in call.args[1] if item.startswith("--timeout") or item == "120"])
 
-    def test_stack_up_sends_the_callers_git_name(self):
-        self.assertIn("--owner=Fixture Person", self._up().args[1])
-        given = self._up("--owner", "Someone", owner="Someone").args[1]
-        self.assertEqual([item for item in given if item.startswith("--owner")], ["--owner"])
+    def test_joined_timeout_zero_and_abbreviated_option(self):
+        # argparse accepts any unique prefix, and the server would refuse it after acceptance.
+        plain = self._up().args[1]
+        for extra in (("--timeo", "120"), ("--ti=120",), ("--timeout", "60", "--timeou", "120")):
+            with self.subTest(extra=extra):
+                call = self._up(*extra, timeout=120)
+                self.assertEqual(call.kwargs["timeout_seconds"], 120)
+                self.assertEqual(call.args[1], plain)
+        for value in (0, -5):
+            with self.subTest(timeout=value), patch.object(sdk, "dispatch_server_cli") as submit:
+                payload = self._refuse(self._args(extra=("--timeout", str(value)), timeout=value))
+                self.assertEqual((payload["code"], payload["acceptance"], payload["submitted"]),
+                                 ("server_cli_request_invalid", "not_accepted", False))
+                self.assertIn("--timeout", payload["error"])
+                submit.assert_not_called()
+
+    def test_stack_up_replays_preupgrade_request(self):
+        """The argv is part of the request digest, so it stays what older controllers sent."""
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(self.root), check=True,
+                                capture_output=True, text=True).stdout.strip()
+        reference = "--server-cli-stack-ref=" + json.dumps(
+            {"commit": commit, "ref": "HEAD", "ref_branch": "main"}, sort_keys=True, separators=(",", ":"))
+        sent = ["host", "stack", "up", "--remote", "box", "--project-dir", ".",
+                "--template", "sandbox.hosting.yml"]
+        self.assertEqual(self._up(request_id="mine").args[1], [*sent, reference])
+        self.assertEqual(self._up("--owner", "Someone", owner="Someone").args[1],
+                         [*sent, "--owner", "Someone", reference])
+
+    def test_unsent_retry_preserves_prior_acceptance_uncertainty(self):
+        """A local refusal cannot say what an earlier attempt with the same id did."""
+        retries = {"zero": {"timeout": 0}, "negative": {"timeout": -5}, "too long": {"timeout": 10 ** 9},
+                   "no folder": {"project_dir": str(self.root / "missing")}}
+        for name, change in retries.items():
+            for request_id, acceptance in (("mine", "unknown"), (None, "not_accepted")):
+                with self.subTest(name, request_id=request_id):
+                    payload = self._refuse(self._args(request_id=request_id, **change))
+                    self.assertEqual((payload["acceptance"], payload["submitted"]), (acceptance, False))
+                    self.assertEqual("an earlier attempt may already" in payload["error"], request_id == "mine")
+        self.identity.assert_not_called()
+        self.assertEqual(self.jobs, [])
+
+    def test_invalid_request_id_is_never_echoed(self):
+        """Someone may paste a secret into the option."""
+        for request_id in ("r" * 65, "A1" * 64, "x" * 129, "no spaces here"):
+            for as_json in (True, False):
+                with self.subTest(length=len(request_id), json=as_json):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit):
+                        dispatch.dispatch_host_if_selected(self._args(request_id=request_id, json=as_json))
+                    shown = stdout.getvalue() + stderr.getvalue()
+                    self.assertNotIn(request_id, shown)
+                    self.assertIn("1 to 64", shown)
+                    self.assertIn(f"has {len(request_id)} characters", shown)
 
 
 if __name__ == "__main__":

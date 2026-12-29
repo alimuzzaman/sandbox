@@ -911,21 +911,24 @@ has `submitted: false`, and never uses `server_cli_acceptance_unknown`:
 
 | `code` | Cause |
 |---|---|
-| `server_cli_request_id_invalid` | `--request-id` is not 1 to 64 letters, digits, `.`, `_`, `:` or `-`. Nothing was read from the remote. `sb secrets` says `remote_metadata_request_invalid`. |
-| `server_cli_request_invalid` | the command cannot run as a server job, such as a `--timeout` out of range |
+| `server_cli_request_id_invalid` | `--request-id` is not 1 to 64 letters, digits, `.`, `_`, `:` or `-`. Nothing was read from the remote. `sb secrets` says `remote_metadata_request_invalid`. The refused id is never shown, only its length. |
+| `server_cli_request_invalid` | the command cannot run as a server job, such as a `--timeout` of 0 or out of range |
 | the error's own code, such as `remote_budget_exhausted` | the server's identity or contract could not be read |
 | `server_cli_execution_unavailable` | the same without an own code, a remote without the needed contract, or a local step that failed; `error` says which |
 | `server_cli_source_unavailable`, `server_cli_source_busy`, `remote_branch_diverged` | the source could not be published |
 
 `acceptance` is `not_accepted` when Sandbox made the request id: run the command again. With
-your own id a failure to read the server or publish the source keeps `acceptance: unknown`,
-because an earlier attempt with that id may have been accepted. Run it again with the same id:
+your own id a local mistake, or a failure to read the server or publish the source, reports
+`acceptance: unknown`, because an earlier attempt with that id may have been accepted. The
+exceptions are refusals of a missing server contract, of credential options and of another
+owner's stack. Correct the cause and run it again with the same id:
 the server returns the first job and never runs the command twice.
 
 `server_cli_acceptance_unknown` means the job was sent and no valid receipt came back. Its
 `error` includes what the server or SSH answered. Inspect the request before you use a new id.
 
 `--timeout` on these host commands is the server job's deadline (default 900 seconds).
+It is not part of the command the server runs, however you spell or shorten the option.
 
 ## Cancellation, retry, and cleanup
 

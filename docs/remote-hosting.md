@@ -2737,6 +2737,9 @@ working-directory or environment option, and none is added.
   project. The target must also be recorded in this controller's hosting state for
   that remote, else `host_target_unknown`. `--service` must be one of the deployed
   Compose services (`config --services`), else `host_exec_unknown_service`.
+  A folder without the target's `sandbox.hosting.yml` is refused with a request for
+  `--project-dir`. If a stack's rendered source lost its Git repository because the
+  repository moved, the refusal names the old path and the `git worktree repair` command.
 - **stdin.** The caller's stdin descriptor is handed to the `ssh` child, so the
   bytes go straight to the command's stdin and end at end of input. Sandbox never
   reads them, so they never reach the remote command line, the child's environment,
@@ -2818,6 +2821,35 @@ first, and an older server refuses a busy slot at once. Each result read has
 a separate finite 60-second budget for authenticated status, output metadata and
 artifact retrieval. A terminal read may finish after the effect deadline; it
 does not submit or repeat the command. Missing or cancelled capture still refuses.
+
+Every other failure on a joined remote says how far it got. In `--json` output,
+`acceptance` is one of:
+
+| `acceptance` | Meaning | What to do |
+|---|---|---|
+| `not_accepted` | nothing ran | follow `hint`, then run the command again |
+| `unknown` | the request was sent and no receipt came back; it may have run | look for `request_id` with the `sb job-list` command in `hint` before running it again |
+| `accepted` | the server has the job, but this machine could not read its result or write its output | read the job with the `sb job-status` and `sb job-artifact-get` commands in `hint` |
+
+When the cause is known, `step` (`identity`, `target`, `capability`, `stdin`, `submit`,
+`job`, `output` or `capture`) and `cause` name it, for example `step: identity`,
+`cause: remote_unreachable`. `error_type` is added for an unexpected error. No server
+path or raw error text is printed. A read-only step that fails for a passing reason,
+such as a dropped connection, is tried once more. Nothing is repeated after the
+request was sent.
+
+- `host_exec_timeout`: the command reached `--timeout`. It ran in part and its output
+  was not kept. `host_exec_job_timed_out`, `host_exec_job_cancelled` and
+  `host_exec_job_interrupted` mean the server job itself was stopped; the text says
+  whether the command had started. `host_exec_result_missing` means the job failed
+  without printing a result.
+- `host_exec_output_write_failed`: the command finished, but the program reading `sb`'s
+  output had stopped, as with `| head`. The message goes to stderr and has the
+  command's exit code. `sb` exits with that code, or 1 if it was 0.
+- `host_exec_unknown_service` lists the running services in `services`.
+
+A pipe between two `sb host exec` commands needs `--stdin-wait 30` on the reader,
+because the writer's first byte takes longer than 5 seconds.
 
 **`--target` on read-only commands.** `host logs`, `host status` and `host diagnose`
 take the same `--target` or `--name` with `--remote` and resolve them the same way,

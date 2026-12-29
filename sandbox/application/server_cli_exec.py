@@ -2,20 +2,26 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import functools
 import hashlib
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 import re
 import shlex
+import subprocess
 import time
 import base64
 
 from sandbox.application.server_cli import (ServerCLIUnavailable, ServerCLIDeadlineExpired,
     read_current_server_owner, validate_target_metadata)
 from sandbox.application.server_cli_targets import inspect_current_server_target
+from sandbox.application.server_cli_exec_cause import (failure_cause, is_transient, tagged,
+    with_running_services, with_stopped_result)
 from sandbox.jobs.anonymous_input import capture_input
 from sandbox.jobs.models import JobSubmission, SourceIdentity, validate_argv
+from sandbox.transports.remote_jobs import RemoteJobTransportError
 
 CONTRACT = 'job.server-cli.exec-stdin.v1'
 
@@ -234,6 +240,13 @@ def receive_server_cli_exec(args, *, stdin_fd):
                 else 'server_cli_exec_target_unavailable',
                 'server exec target evidence is unavailable or busy',
                 reason=getattr(refusal, 'reason', None), locator=getattr(refusal, 'locator', None)) from None
+        except ServerCLIUnavailable:
+            raise
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            # Before acceptance, so a refusal. Left alone, the sender would get
+            # no receipt and could not tell whether a job was accepted.
+            raise ServerCLIExecRefused('server_cli_exec_target_unavailable',
+                'server exec target could not be read', reason='probe_failed') from None
         if any(value[field] != getattr(owner, field) for field in
                ('target_identity', 'ownership_marker', 'runtime_revision')):
             raise ServerCLIExecRefused('server_cli_exec_identity_changed', 'server exec receiver identity changed')
@@ -302,8 +315,11 @@ def receive_server_cli_exec(args, *, stdin_fd):
 
 class ServerCLIExecAcceptanceUnknown(RuntimeError):
     code = 'acceptance_unknown'
-    def __init__(self, request_id, *, expected=None):
+    def __init__(self, request_id, *, expected=None, cause=None):
         self.request_id = request_id
+        self.exec_step, self.exec_cause = 'submit', cause
+        # What the ledger said about this request; see recover_server_cli_exec_acceptance.
+        self.lookup = None
         # What the one submission bound (remote, selector digest, provenance and
         # source). Only a ledger row carrying exactly these may recover it.
         self.expected = expected
@@ -312,7 +328,10 @@ class ServerCLIExecAcceptanceUnknown(RuntimeError):
 
 class ServerCLIExecObservationUnavailable(RuntimeError):
     code = 'server_cli_exec_observation_unavailable'
-    def __init__(self, receipt):
+    def __init__(self, receipt, *, step=None, cause=None, lifecycle=None):
+        # Which read failed and why (server_cli_exec_cause), and the job's state
+        # when that much was proven.
+        self.exec_step, self.exec_cause, self.lifecycle = step, cause, lifecycle
         self.job_id = receipt.get('job_id') if isinstance(receipt, dict) else None
         self.request_id = receipt.get('request_id') if isinstance(receipt, dict) else None
         super().__init__('original server exec is retained; its current result could not be validated, so do not replay it')
@@ -332,9 +351,39 @@ def read_exec_capabilities_beside(remote_name, record):
         remote_name, ['job-capabilities'], timeout=15))
 
 
+def _capability_answer(remote_name, record, installed, remaining):
+    """The server's capability answer; one transient transport failure is read again."""
+    def read():
+        return _transport(remote_name, record).control(
+            remote_name, ['job-capabilities'], timeout=min(15, remaining()))
+    try:
+        return read() if installed is None else installed()
+    except RemoteJobTransportError as error:
+        if not is_transient(error):
+            raise
+    return read()
+
+
+def _says_what_was_sent(submit):
+    """Prove on every exception whether a request may have reached the server."""
+    @functools.wraps(submit)
+    def run(*args, **options):
+        sending = SimpleNamespace(maybe=False, step='submit')
+        try:
+            return submit(*args, sending=sending, **options)
+        except BaseException as error:
+            if not sending.maybe:
+                error.nothing_sent = True
+            if not hasattr(error, 'exec_step'):
+                error.exec_step = sending.step
+            raise
+    return run
+
+
+@_says_what_was_sent
 def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, request_id,
                            timeout_seconds=300, output_mode='artifact', reobserve=None, installed=None,
-                           registration=None, stdin_wait_seconds=None):
+                           registration=None, stdin_wait_seconds=None, sending=None):
     """Send original stdin by FD, without a controller checkout or secret source.
 
     ``stdin_wait_seconds`` replaces the default wait for the first byte of
@@ -350,6 +399,10 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
     observation authenticated the target's identity, so it is not read a second
     time. It proves nothing about another machine: if the alias names a
     different endpoint or pin by now, this refuses before any stdin leaves.
+
+    An exception that carries ``nothing_sent`` proves that no request reached
+    the server, or that the server explicitly refused the last one. ``sending``
+    is the decorator's record of that.
     """
     import os
     from sandbox.core import _remote
@@ -358,8 +411,6 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
     from sandbox.application.server_cli_targets import validate_target_snapshot
     from sandbox.services.process import BoundedProcessRunner
     from sandbox.remote_runtime.verdict import strict_requested
-    from types import SimpleNamespace
-    from sandbox.transports.remote_jobs import RemoteJobTransportError
     from sandbox.hosting.host_exec import (SERVER_POST_COMMAND_SECONDS, SERVER_STDIN_INTAKE_SECONDS,
         STDIN_FIRST_BYTE_SECONDS, SERVER_WIRE_MAX_BYTES, TIMEOUT_MIN, named_refusal, named_refusal_reason)
     if (not isinstance(output_mode, str) or output_mode not in {'artifact', 'utf8'} or type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 3600
@@ -367,6 +418,7 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
             or not isinstance(service, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', service) is None
             or (reobserve is not None and not callable(reobserve))):
         raise ServerCLIExecRefused('server_cli_exec_request_invalid', 'server exec request is invalid')
+    sending.step = 'identity'
     values = _exec_argv(argv)
     # The server clamps the command to what is left after its kill grace and
     # lease release, so reserve those here: the command keeps the requested
@@ -388,31 +440,37 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
     owner = SimpleNamespace(target_identity=identity['target_identity'],
         ownership_marker=binding.get('ownership_marker'), runtime_revision=binding.get('runtime_revision'))
     validate_target_snapshot(snapshot, owner=owner, origin_remote_name=remote_name)
+    sending.step = 'capability'
     try:
-        installed = (installed() if installed is not None else _transport(remote_name, record).control(
-            remote_name, ['job-capabilities'], timeout=min(15, remaining())))
-    except RemoteJobTransportError:
-        raise ServerCLIExecRefused('server_cli_exec_capability_unavailable',
-            'installed server exec capability could not be observed; no job was submitted') from None
+        installed = _capability_answer(remote_name, record, installed, remaining)
+    except RemoteJobTransportError as error:
+        raise tagged(ServerCLIExecRefused('server_cli_exec_capability_unavailable',
+            'installed server exec capability could not be observed; no job was submitted'),
+            failure_cause(error)) from None
     if (not isinstance(installed, dict) or installed.get('ok') is not True
             or any(installed.get(field) != getattr(owner, field) for field in
-                   ('target_identity', 'ownership_marker', 'runtime_revision'))
-            or not isinstance(installed.get('server_exec_capabilities'), list)
+                   ('target_identity', 'ownership_marker', 'runtime_revision'))):
+        raise tagged(ServerCLIExecRefused('server_cli_exec_capability_unavailable',
+            'installed server exec contract is unavailable or changed'), 'runtime_changed')
+    if (not isinstance(installed.get('server_exec_capabilities'), list)
             or installed['server_exec_capabilities'] != [CONTRACT]):
-        raise ServerCLIExecRefused('server_cli_exec_capability_unavailable',
-                                   'installed server exec contract is unavailable or changed')
+        raise tagged(ServerCLIExecRefused('server_cli_exec_capability_unavailable',
+            'installed server exec contract is unavailable or changed'), 'contract_missing')
     if output_mode == 'artifact':
         from sandbox.application.server_cli_capture import CONTRACT as CAPTURE_CONTRACT
         if installed.get('server_exec_capture_capabilities') != [CAPTURE_CONTRACT]:
-            raise ServerCLIExecRefused('server_cli_exec_capability_unavailable',
-                                       'installed binary capture contract is unavailable; no job was submitted')
+            raise tagged(ServerCLIExecRefused('server_cli_exec_capability_unavailable',
+                'installed binary capture contract is unavailable; no job was submitted'), 'contract_missing')
+    sending.step = 'target'
     if not any(item['name'] == service and item['index'] == 1 for item in snapshot['services']):
-        raise ServerCLIExecRefused('host_exec_unknown_service',
-                                   'selected owner service has no unique running first container')
+        raise with_running_services(ServerCLIExecRefused('host_exec_unknown_service',
+            'selected owner service has no unique running first container'), snapshot)
     label = snapshot['project'] + '/' + snapshot['environment']
+    sending.step = 'stdin'
     with capture_input(stdin_fd, timeout_seconds=min(SERVER_STDIN_INTAKE_SECONDS, remaining()),
                        first_byte_seconds=stdin_wait_seconds or STDIN_FIRST_BYTE_SECONDS) as original_input:
         for attempt in range(1, TARGET_CHANGE_ATTEMPTS + 1):
+            sending.step = 'target'
             if attempt > 1:
                 # The explicit refusal proved nothing was accepted. Observe the
                 # target again; it must still be the same target and service.
@@ -420,17 +478,17 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
                     snapshot = reobserve(budget_seconds=max(1, min(45, remaining() - 5)))
                 except ServerCLIExecRefused:
                     raise
-                except Exception:
+                except Exception as error:
                     # The last send was refused and nothing was sent since, so a
                     # failed re-observation is still "not accepted".
-                    raise ServerCLIExecRefused('server_cli_exec_target_unavailable',
-                                               'server exec target could not be observed again') from None
+                    raise tagged(ServerCLIExecRefused('server_cli_exec_target_unavailable',
+                        'server exec target could not be observed again'), failure_cause(error)) from None
                 validate_target_snapshot(snapshot, owner=owner, origin_remote_name=remote_name)
                 if snapshot['project'] + '/' + snapshot['environment'] != label:
                     raise ServerCLIExecRefused(TARGET_CHANGED, 'server exec target selection changed')
                 if not any(item['name'] == service and item['index'] == 1 for item in snapshot['services']):
-                    raise ServerCLIExecRefused('host_exec_unknown_service',
-                                               'selected owner service has no unique running first container')
+                    raise with_running_services(ServerCLIExecRefused('host_exec_unknown_service',
+                        'selected owner service has no unique running first container'), snapshot)
                 if remaining() < SERVER_POST_COMMAND_SECONDS + TIMEOUT_MIN + 15:
                     # Re-observation used the time a resend needs; nothing was sent.
                     raise ServerCLIExecRefused('server_cli_exec_deadline_expired',
@@ -455,8 +513,8 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
                 'server_cli.absolute_deadline_at': deadline.isoformat()}
             expected_source = {'commit': snapshot['source_commit'],
                 'identity': 'sha256:' + hashlib.sha256(snapshot['source_dir'].encode()).hexdigest()}
-            def unknown():
-                return ServerCLIExecAcceptanceUnknown(request_id, expected={'remote_name': remote_name,
+            def unknown(cause):
+                return ServerCLIExecAcceptanceUnknown(request_id, cause=cause, expected={'remote_name': remote_name,
                     'selector_digest': snapshot['selector_digest'], 'provenance': dict(expected),
                     'source': dict(expected_source)})
             command = (['--strict-runtime'] if strict_requested() else []) + [
@@ -478,19 +536,23 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
             # Every send starts at the first retained byte: an earlier refused
             # send left the shared offset at the end of input.
             os.lseek(original_input.fileno(), 0, os.SEEK_SET)
+            sending.maybe, sending.step = True, 'submit'
             result = BoundedProcessRunner(max_output=65536, terminate_on_output_limit=True).run(tuple(ssh),
                 env={'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C.UTF-8'},
                 stdin=original_input.fileno(), timeout=remaining())
             if result.termination_reason is not None or result.stdout_truncated or result.stderr_truncated:
-                raise unknown()
+                raise unknown('submit_timeout' if result.termination_reason == 'timeout' else 'connection_lost'
+                              if result.termination_reason is not None else 'reply_unreadable')
             try:
                 receipt = json.loads(result.stdout)
             except (ValueError, TypeError):
-                raise unknown() from None
+                raise unknown('connection_lost' if result.returncode == 255 else 'receiver_failed'
+                              if result.returncode else 'reply_unreadable') from None
             if (isinstance(receipt, dict) and receipt.get('ok') is False
                     and receipt.get('status') == 'refused' and 'job_id' not in receipt):
                 # An explicit refusal: the server accepted nothing. A server
                 # older than named refusals sends only the catch-all.
+                sending.maybe = False
                 refused = named_refusal(receipt, REFUSAL_CODES)
                 if (refused != TARGET_CHANGED or reobserve is None or attempt == TARGET_CHANGE_ATTEMPTS
                         or remaining() < SERVER_POST_COMMAND_SECONDS + TIMEOUT_MIN + 15):
@@ -503,14 +565,14 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
             if (result.returncode or not isinstance(receipt, dict) or receipt.get('ok') is not True
                     or receipt.get('request_id') != request_id or receipt.get('selector_digest') != snapshot['selector_digest']
                     or not isinstance(receipt.get('job_id'), str) or re.fullmatch(r'[0-9a-f]{32}', receipt['job_id']) is None):
-                raise unknown()
+                raise unknown('receiver_failed' if result.returncode else 'reply_mismatch')
             retained_policy = receipt.get('execution_policy')
             proof = retained_policy.get('provenance') if isinstance(retained_policy, dict) else None
             source = receipt.get('source')
             if (not isinstance(proof, dict) or any(proof.get(key) != value for key, value in expected.items())
                     or not isinstance(source, dict) or source.get('commit') != expected_source['commit']
                     or source.get('identity') != expected_source['identity']):
-                raise unknown()
+                raise unknown('reply_mismatch')
             return receipt
     raise ServerCLIExecRefused(TARGET_CHANGED, 'server exec target kept changing before acceptance')
 
@@ -527,10 +589,14 @@ def recover_server_cli_exec_acceptance(remote_name, unknown, *, budget_seconds=A
     source equal what this client submitted. Never resubmits and never falls
     back to the controller. The budget is checked against both clocks, because
     the monotonic clock stops while a Mac sleeps.
+
+    ``unknown.lookup`` says what the ledger showed: ``no_match``, ``ambiguous``,
+    ``mismatch`` or, when it could not be read, ``failed``.
     """
     from sandbox.core import _remote
     from sandbox.application.server_cli import KIND
     from sandbox.transports.remote_jobs import RemoteJobTransport
+    unknown.lookup = 'failed'
     request_id = getattr(unknown, 'request_id', None)
     expected = getattr(unknown, 'expected', None)
     if not isinstance(request_id, str) or not request_id or not isinstance(expected, dict):
@@ -562,6 +628,7 @@ def recover_server_cli_exec_acceptance(remote_name, unknown, *, budget_seconds=A
             return None
         matches = [row for row in rows if isinstance(row, dict) and row.get('request_id') == request_id]
         if len(matches) != 1:
+            unknown.lookup = 'ambiguous' if matches else 'no_match'
             return None
         row = matches[0]
         job_id = row.get('job_id')
@@ -569,6 +636,7 @@ def recover_server_cli_exec_acceptance(remote_name, unknown, *, budget_seconds=A
                 or re.fullmatch(r'[0-9a-f]{32}', job_id) is None
                 or row.get('source_commit', source.get('commit')) != source.get('commit')
                 or row.get('source_identity', source.get('identity')) != source.get('identity')):
+            unknown.lookup = 'mismatch'
             return None
         state = transport.control(remote_name, ['job-status', job_id], timeout=remaining())
         remaining()
@@ -581,6 +649,7 @@ def recover_server_cli_exec_acceptance(remote_name, unknown, *, budget_seconds=A
                 or any(retained.get(key) != value for key, value in proof.items())
                 or state.get('source_commit') != source.get('commit')
                 or state.get('source_identity') != source.get('identity')):
+            unknown.lookup = 'mismatch'
             return None
     except Exception:
         return None
@@ -604,8 +673,8 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait
     from sandbox.application.server_cli_registration import pinned_machine, same_registration
     from sandbox.application.server_cli_result_wait import EarlyResult
     from sandbox.resources.context import authenticated_target_identity
-    from sandbox.transports.remote_jobs import RemoteJobTransportError
     from sandbox.resources.host_memory.remote import RemoteProtocolError
+    reading = SimpleNamespace(step='receipt', cause='record_mismatch', lifecycle=None)
     if (not isinstance(receipt, dict) or not isinstance(receipt.get('job_id'), str)
             or re.fullmatch(r'[0-9a-f]{32}', receipt['job_id']) is None
             or not isinstance(receipt.get('request_id'), str)
@@ -623,9 +692,10 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait
     def remaining():
         value = deadline - time.monotonic()
         if value <= 0:
-            raise ServerCLIExecObservationUnavailable(receipt)
+            raise ServerCLIExecObservationUnavailable(receipt, cause='remote_budget_exhausted')
         return value
     try:
+        reading.step, reading.cause = 'identity', 'registration_changed'
         record = (_remote.get_remote(remote_name, budget_seconds=remaining())
                   if registration is not None else None)
         if same_registration(registration, record):
@@ -639,6 +709,7 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait
                 or target_identity != proof.get('server_cli.target_identity')
                 or (record.get('mcp_service') or {}).get('ownership_marker') != proof.get('server_cli.ownership_marker')):
             raise ServerCLIExecObservationUnavailable(receipt)
+        reading.step, reading.cause = 'job', 'record_mismatch'
         transport = _transport(remote_name, record)
         output = ['job-output', receipt['job_id'], '--stream', 'stdout', '--encoding', 'base64', '--max-bytes', '65536']
         def control(argv, limit=None):
@@ -663,6 +734,7 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait
             'status': lifecycle, 'receipt': receipt, 'result': None}
         if lifecycle in {'accepted', 'queued', 'running', 'cancelling'}:
             return result
+        reading.step, reading.cause, reading.lifecycle = 'output', 'result_incomplete', lifecycle
         if state.get('termination_reason') == 'anonymous_stdin_capacity_unavailable':
             return {**result, 'result': {'ok': False, 'code': 'anonymous_stdin_capacity_unavailable',
                 'exit_code': 1, 'error': 'no job effect was dispatched: no server job slot became free '
@@ -690,6 +762,9 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait
             seen.add(cursor)
         else:
             raise ServerCLIExecObservationUnavailable(receipt)
+        if not total and lifecycle != 'succeeded':
+            # The job ended without printing a result: reading again never helps.
+            return with_stopped_result(result, state)
         outcome = json.loads(b''.join(chunks))
         if (not isinstance(outcome, dict) or type(outcome.get('ok')) is not bool
                 or not isinstance(outcome.get('code'), str) or type(state.get('exit_code')) is not int):
@@ -706,14 +781,24 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait
             raise ServerCLIExecObservationUnavailable(receipt)
         if proof.get('server_cli.output_contract') == 'artifact.v1':
             from sandbox.application.server_cli_capture import read_server_cli_capture, CaptureUnavailable
+            reading.step, reading.cause = 'capture', 'capture_unusable'
             try:
                 decoded = read_server_cli_capture(outcome, receipt=receipt, state=state,
                     control=control if early is None else early.control)
-            except CaptureUnavailable:
-                raise ServerCLIExecObservationUnavailable(receipt) from None
+            except CaptureUnavailable as error:
+                raise ServerCLIExecObservationUnavailable(
+                    receipt, cause=getattr(error, 'exec_cause', None)) from None
             return {**result, 'result': decoded}
         if ('capture' in outcome or any(not isinstance(outcome.get(key), str) for key in ('stdout', 'stderr'))):
             raise ServerCLIExecObservationUnavailable(receipt)
         return {**result, 'result': outcome}
-    except (RemoteJobTransportError, RemoteProtocolError, ServerCLIUnavailable, OSError, ValueError, TypeError, KeyError):
-        raise ServerCLIExecObservationUnavailable(receipt) from None
+    except ServerCLIExecObservationUnavailable as error:
+        error.exec_step, error.lifecycle = reading.step, reading.lifecycle
+        error.exec_cause = error.exec_cause or reading.cause
+        raise
+    except (ValueError, TypeError, KeyError):
+        raise ServerCLIExecObservationUnavailable(receipt, step=reading.step, cause=reading.cause,
+                                                  lifecycle=reading.lifecycle) from None
+    except (RemoteJobTransportError, RemoteProtocolError, ServerCLIUnavailable, OSError) as error:
+        raise ServerCLIExecObservationUnavailable(receipt, step=reading.step, cause=failure_cause(error),
+                                                  lifecycle=reading.lifecycle) from None

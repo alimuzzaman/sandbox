@@ -305,6 +305,11 @@ def resolve(remote_name: str | None, *, target: str | None = None, name: str | N
             project_dir=_stack_directory(record, server_listing=server_listing), slug=str(record["slug"]),
             last_apply_job_id=(record.get("last_apply") or {}).get("job_id") or None)
     directory = str(Path(project_dir or ".").resolve())
+    if not Path(directory).is_file() and not (Path(directory) / "sandbox.hosting.yml").is_file():
+        raise TargetRefusal(
+            TARGET_UNKNOWN,
+            f"{project}/{env} is recorded for remote {remote_name}, but {directory} has no "
+            "sandbox.hosting.yml; run this in the target's checkout or pass --project-dir CHECKOUT")
     try:
         validated = hosting.validate_manifest(directory, env)
     except stack_template.StackTemplateError as exc:

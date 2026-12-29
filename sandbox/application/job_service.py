@@ -739,8 +739,7 @@ class JobService:
                     # of ownership loss. Use the classifier's same observation;
                     # an unavailable second probe cannot invalidate that proof.
                     reason = None
-                if reason is not None:
-                    artifact_store.keep_after_loss(self.storage, self.repository, job_id)
+                if reason is not None and artifact_store.keep_after_loss(self.storage, self.repository, job_id):
                     try:
                         self.repository.transition(job_id, Lifecycle.INTERRUPTED,
                             termination_reason=reason, output_completeness="partial",
@@ -1290,7 +1289,8 @@ class JobService:
                 if child_observed is None:
                     continue
                 reason = "child_process_identity_mismatch"
-                artifact_store.keep_after_loss(self.storage, self.repository, row["job_id"])
+                if not artifact_store.keep_after_loss(self.storage, self.repository, row["job_id"]):
+                    continue
                 try:
                     self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
                         termination_reason=reason, output_completeness="partial",
@@ -1313,7 +1313,10 @@ class JobService:
                         self.scheduler.release(row["job_id"])
                     interrupted.append(row["job_id"])
                 continue
-            artifact_store.keep_after_loss(self.storage, self.repository, row["job_id"])
+            if not artifact_store.keep_after_loss(self.storage, self.repository, row["job_id"]):
+                # Another reconciler is still copying from the workspace. The
+                # job keeps it; that reconciler, or a later one, ends the job.
+                continue
             try:
                 self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
                     termination_reason="supervisor_lost", output_completeness="partial",

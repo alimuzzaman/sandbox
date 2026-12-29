@@ -39,6 +39,7 @@ MAX_AGGREGATE_RESULT_BYTES = 262_144
 SOURCE_CONTENT_VERSION = 1
 SYNC_LAUNCH_HANDOFF_GRACE_SECONDS = 30
 from sandbox.jobs.launch_recovery import failed_launch_result, launch_lost, lost_launch_result, slot_held
+from sandbox.jobs import artifacts as artifact_store
 from sandbox.jobs.stop_recovery import settle_uncertain_stop
 
 QUEUE_EXPIRY_GRACE_SECONDS = 24 * 60 * 60
@@ -719,6 +720,7 @@ class JobService:
                     # an unavailable second probe cannot invalidate that proof.
                     reason = None
                 if reason is not None:
+                    artifact_store.keep_after_loss(self.storage, self.repository, job_id)
                     try:
                         self.repository.transition(job_id, Lifecycle.INTERRUPTED,
                             termination_reason=reason, output_completeness="partial",
@@ -970,7 +972,7 @@ class JobService:
                 "exit_code": child.get("exit_code"),
                 "termination_reason": child.get("termination_reason"),
                 "output_completeness": child.get("output_completeness"),
-                "artifact_count": len(child.get("artifacts", ())),
+                "artifact_count": artifact_store.kept_count(child.get("artifacts", ())),
                 "compatibility_difference_count": len(child.get("compatibility_differences", ())),
                 "cleanup": {"policy": child.get("cleanup_policy"), "state": child.get("cleanup_state")},
             }
@@ -1268,6 +1270,7 @@ class JobService:
                 if child_observed is None:
                     continue
                 reason = "child_process_identity_mismatch"
+                artifact_store.keep_after_loss(self.storage, self.repository, row["job_id"])
                 try:
                     self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
                         termination_reason=reason, output_completeness="partial",
@@ -1281,13 +1284,16 @@ class JobService:
                 except ValueError:
                     pass
                 continue
-            settled = settle_uncertain_stop(self.repository, row["job_id"], process)
+            settled = settle_uncertain_stop(
+                self.repository, row["job_id"], process,
+                before_end=lambda lost=row["job_id"]: artifact_store.keep_after_loss(self.storage, self.repository, lost))
             if settled is not None:
                 if settled:
                     if self.scheduler is not None:
                         self.scheduler.release(row["job_id"])
                     interrupted.append(row["job_id"])
                 continue
+            artifact_store.keep_after_loss(self.storage, self.repository, row["job_id"])
             try:
                 self.repository.transition(row["job_id"], Lifecycle.INTERRUPTED,
                     termination_reason="supervisor_lost", output_completeness="partial",
@@ -1534,7 +1540,8 @@ class JobService:
         return self.repository.snapshot(job_id)
 
     def list_artifacts(self, job_id: str):
-        return self.repository.snapshot(job_id)["artifacts"]
+        snapshot = self.repository.snapshot(job_id)
+        return artifact_store.listed(snapshot, snapshot["artifacts"])
 
     def read_metrics(self, job_id: str, *, limit: int = 500):
         from sandbox.jobs import metrics
@@ -1580,7 +1587,7 @@ class JobService:
         for artifact in self.list_artifacts(job_id):
             if artifact["artifact_id"] == artifact_id:
                 if artifact.get("status", "available") != "available":
-                    raise RuntimeError("artifact_unavailable")
+                    artifact_store.require_available(artifact)
                 from sandbox.jobs.artifacts import ArtifactError, PRIVATE_CAPTURE_KIND, read_private_capture
                 if artifact.get('kind') == PRIVATE_CAPTURE_KIND:
                     completed = self._capture_read_completion(job_id)

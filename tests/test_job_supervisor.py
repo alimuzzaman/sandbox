@@ -344,12 +344,12 @@ class SupervisorTests(unittest.TestCase):
                 return cmd
 
             try:
-                with patch("sandbox.jobs.supervisor.subprocess.Popen", tracking_launch), \
-                        patch("sandbox.jobs.supervisor.collect_artifacts") as collect:
+                with patch("sandbox.jobs.supervisor.subprocess.Popen", tracking_launch):
                     rc = run_descriptor(descriptor_path)
-                collect.assert_not_called()
                 self.assertEqual(rc, 124)
                 snap = repo.snapshot(row["job_id"])
+                self.assertEqual([(item["declared_path"], item["status"]) for item in snap["artifacts"]],
+                                 [("missing-result.txt", "missing")])
                 self.assertEqual(snap["lifecycle"], "timed_out")
                 self.assertEqual(snap["termination_reason"], "deadline_exceeded")
                 self.assertEqual(snap["exit_code"], 124)

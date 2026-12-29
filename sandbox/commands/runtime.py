@@ -106,7 +106,7 @@ _GUIDE_INTENTS = (
          "job poll state"),
         ("./sb job-artifact-get <child-id> <artifact-id> --remote <R> --output-file <file>",
          "Fetch a file a job made, whole: declare it in a test plan step's artifacts, run `./sb test matrix --plan <plan>`, "
-         "then list ids with job-artifacts. Never print base64: job-output may remove parts of it.",
+         "then list ids with job-artifacts. A failed, timed out or cancelled job keeps its files too. Never print base64: job-output may remove parts of it.",
          "fetch download copy file image base64 artifact"),
         ("./sb job-output <id> --remote <R> --stream stderr --tail-bytes 8192 --wait-seconds 20 --json",
          "Read bounded retained job output.", "job output logs tail wait"),

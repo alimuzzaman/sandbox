@@ -753,7 +753,7 @@ become durable child dependencies. Sandbox never discovers package scripts or
 test commands automatically.
 
 A step's `artifacts` are project-relative paths that Sandbox keeps byte for byte
-when the step exits 0. Use them to fetch an image, archive or other file from a
+however the step ends. Use them to fetch an image, archive or other file from a
 job, because `job-output` can remove parts of base64 text. For example, in
 `sandbox.config.json`:
 
@@ -779,6 +779,18 @@ The verified file download keeps encoded pages inside the transfer path and
 writes artifact bytes only to the destination file. Artifact metadata and
 inline remote reads continue through the usual response redaction, and
 `job-output` continues to redact retained logs.
+
+A job that fails, times out, is cancelled or is interrupted keeps its declared files
+too, under the same limits and cleanup. Its exit code, lifecycle and reason do not
+change. `job-artifacts` lists every declared path once the job has ended. `status` is
+`available`, `expired` (cleanup removed it), `missing` (the job did not make it) or
+`not_collected` (a limit, a full disk or a lost supervisor), and `reason` says why.
+`job-artifact-get` refuses the last three with `artifact_unavailable` and the reason.
+Plain `job-status`, and `next_step` of a wait on a failed job, print the command that
+lists the files. A command that exits 0 without making a declared file still fails its job.
+
+Artifact bytes are not redacted, so do not declare a file that holds secrets. A file
+left in the same directory by an earlier run is kept as if this run had made it.
 
 ## Health and recovery
 
@@ -1040,7 +1052,7 @@ remain protected. Output writes fail explicitly as `storage_pressure` if the
 reserve is crossed, never as a false successful test.
 Artifact collection rejects symlinks, devices, sockets, FIFOs, path escapes, and
 per-job count/size limits. Files that grow, shrink, change identity, or cross a live byte
-limit during collection fail rather than producing a misleading hash. Literal directories
+limit during collection are listed as `not_collected` rather than kept with a misleading hash. Literal directories
 become sorted deterministic tar archives with normalized metadata. Retrieve artifacts by immutable ID with
 `./sb job-artifacts JOB --json` and `./sb job-artifact-get JOB ARTIFACT --output-file PATH`.
 CLI file retrieval downloads every bounded chunk to a same-directory temporary file,

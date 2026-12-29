@@ -35,7 +35,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from sandbox.jobs import digest
+from sandbox.jobs import artifacts, digest
 
 # Long enough for most jobs and still under a 10-minute agent shell limit. A
 # shorter default made agents poll in a loop.
@@ -325,11 +325,14 @@ class JobObserver:
             return out(**delivery, status=lifecycle, error_code=f"job_{lifecycle}",
                        error=_child_error(state), tail_output=self._tail(job_id, deadline),
                        **digest.field(state),
-                       resume_cmd=None, next_step=f"Inspect `{output_cmd}`.")
+                       resume_cmd=None, next_step=self._with_files(f"Inspect `{output_cmd}`.", state))
         children = state.get("child_jobs") if follow_children else None
         if not children:
             return out(**delivery, ok=True, status="succeeded", resume_cmd=None, **digest.field(state))
         return self._follow_children(state, children, deadline, out, delivery)
+
+    def _with_files(self, step: str, state: dict) -> str:
+        return " ".join(filter(None, (step, artifacts.fetch_hint(state, self.remote))))
 
     def _follow_children(self, parent: dict, children: object, deadline: float,
                          out: Callable[..., dict], delivery: dict) -> dict:
@@ -371,8 +374,8 @@ class JobObserver:
                            error=_child_error(child), tail_output=self._tail(child_id, deadline),
                            **digest.field(child),
                            resume_cmd=None,
-                           next_step=f"The parent was accepted but child job {child_id} "
-                                     "did not succeed.")
+                           next_step=self._with_files(
+                               f"The parent was accepted but child job {child_id} did not succeed.", child))
             last_child = child_id
         return out(**merged, ok=True, status="succeeded", child_job_id=last_child,
                    child_status="succeeded", resume_cmd=None)

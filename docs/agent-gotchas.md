@@ -159,7 +159,7 @@ Published ports are loopback-only: `_port_lines` in `sandbox/core/_docker.py` bi
 
 ## 39. Collecting job artifacts
 
-`sandbox/jobs/artifacts.py` copies a job's declared files while it holds a `flock` on the job's own directory. Lock held: a collector is copying. Lock free and `artifacts/` exists: collection began earlier and is never repeated, even when that collector crashed (the kernel drops its lock, so it cannot hold the job). A path that ends a job whose supervisor is lost must call `keep_after_loss` first and leave the job, its leases and its workspace alone when it returns False. Supervisor paths wait for the lock instead.
+Read `docs/decisions/0028-job-artifact-collection-lock.md` before you change how a job ends or how its declared files are copied. Code that ends a job whose supervisor is lost calls `keep_after_loss` first, and leaves the job, its leases and its workspace alone when it returns False.
 
 ## Clean URLs
 

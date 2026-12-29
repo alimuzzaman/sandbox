@@ -793,7 +793,7 @@ change. `job-artifacts` lists every declared path once the job has ended. `statu
 `not_collected` (a limit, a full disk or a lost supervisor), and `reason` says why.
 `job-artifact-get` refuses the last three with `artifact_unavailable` and the reason.
 Plain `job-status`, and `next_step` of a wait on a failed job, print the command that
-lists the files. A command that exits 0 without making a declared file still fails its job.
+lists the files, also for a job that ended before it was launched. A command that exits 0 without making a declared file still fails its job.
 When the supervisor is lost, the job stays active, with its workspace, until its files are
 copied; a second status read or reconcile meanwhile leaves it as it is.
 

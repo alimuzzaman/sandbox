@@ -23,6 +23,8 @@ from sandbox.jobs.registry import JobRepository
 from sandbox.jobs.scheduler import JobScheduler
 from sandbox.jobs.storage import JobStorage
 from sandbox.jobs.supervisor import run_descriptor
+from sandbox.services.redaction import redact_structure
+from tests.subprocess_support import synthetic_environment
 
 BOOT = "11111111-2222-3333-4444-555555555555"
 OTHER_BOOT = "22222222-3333-4444-5555-666666666666"
@@ -195,6 +197,76 @@ class FailedJobArtifactTests(unittest.TestCase):
         self.assertEqual(scheduler.active(), [])
         self._assert_kept(job_id)
 
+    def test_a_supervisor_waits_for_a_collector_before_it_ends_the_job(self):
+        scheduler = JobScheduler(self.repository, min_free_memory_mb=0, min_free_disk_mb=0)
+        service = JobService(self.repository, self.storage, components=None,
+                             launcher=lambda _path: None, scheduler=scheduler)
+        job_id = self._submit("while [ ! -e go ]; do sleep .02; done; exit 3", service=service)
+        (self.project / "report.xml").write_text("report")
+        copying, waiting, finish = threading.Event(), threading.Event(), threading.Event()
+        copy, claim, transition, order, errors = artifacts._copy_exact, artifacts._claim, JobRepository.transition, [], []
+
+        def held_copy(*args):
+            copying.set()
+            if not finish.wait(30):
+                raise RuntimeError("the test did not release the copy")
+            order.append("copied")
+            return copy(*args)
+
+        def observed_claim(directory, *, wait):
+            if wait:  # Only the supervisor waits. Prove that the lock is held right now.
+                with self.assertRaises(artifacts.ArtifactCollectionBusy), claim(directory, wait=False):
+                    pass
+                waiting.set()
+            return claim(directory, wait=wait)
+
+        def observed_transition(repository, job, target, **fields):
+            if str(getattr(target, "value", target)) in TERMINAL:
+                order.append("ended")
+            return transition(repository, job, target, **fields)
+
+        def thread(work):
+            def run():
+                try:
+                    work()
+                except BaseException as exc:  # noqa: BLE001 - reported by the test
+                    errors.append(exc)
+            started = threading.Thread(target=run, daemon=True)
+            started.start()
+            return started
+
+        def collect():
+            repository = JobRepository(self.repository.path)
+            try:
+                self.assertTrue(artifacts.keep_after_loss(self.storage, repository, job_id))
+            finally:
+                repository.close()
+
+        with patch("sandbox.jobs.artifacts._copy_exact", held_copy), \
+                patch("sandbox.jobs.artifacts._claim", observed_claim), \
+                patch.object(JobRepository, "transition", observed_transition):
+            threads = [thread(lambda: run_descriptor(self.storage.job_dir(job_id) / "descriptor.json"))]
+            try:
+                until = time.monotonic() + 15
+                while self.repository.get(job_id)["lifecycle"] != "running" and time.monotonic() < until:
+                    time.sleep(.02)
+                threads.append(thread(collect))
+                self.assertTrue(copying.wait(30), errors)
+                (self.project / "go").touch()
+                self.assertTrue(waiting.wait(30), errors)
+                self.assertEqual(self.repository.get(job_id)["lifecycle"], "running")
+                self.assertEqual([lease["job_id"] for lease in scheduler.active()], [job_id])
+            finally:
+                (self.project / "go").touch()
+                finish.set()
+                for started in threads:
+                    started.join(30)
+        self.assertEqual((errors, order), ([], ["copied", "ended"]))
+        state = self.repository.get(job_id)
+        self.assertEqual((state["lifecycle"], state["exit_code"]), ("failed", 3))
+        self.assertEqual(scheduler.active(), [])
+        self._assert_kept(job_id)
+
     def test_a_collector_that_died_does_not_hold_the_job(self):
         job_id = self._submit("exit 0")
         (self.project / "report.xml").write_text("report")
@@ -203,7 +275,7 @@ class FailedJobArtifactTests(unittest.TestCase):
             "with _claim(Path(sys.argv[1]), wait=False):\n"
             "    (Path(sys.argv[1]) / 'artifacts').mkdir(); print('held', flush=True); sys.stdin.read()"),
             str(self.storage.job_dir(job_id))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-            cwd=Path(__file__).resolve().parents[1])
+            cwd=Path(__file__).resolve().parents[1], env=synthetic_environment())
         try:
             self.assertEqual(holder.stdout.readline(), "held\n")
             with self._running_without_supervisor(job_id):
@@ -334,6 +406,31 @@ class FailedJobArtifactTests(unittest.TestCase):
         self.assertIn(f"sb job-artifacts {job_id} --remote R", artifacts.fetch_hint(state, "R"))
         parent = {"job_id": "f" * 32, "lifecycle": "failed", "artifacts": [], "children": [state]}
         self.assertIn(f"sb job-artifacts {job_id}", artifacts.fetch_hint(parent))
+
+    def test_cancelled_before_launch_status_and_wait_link_to_artifacts(self):
+        job_id = self._submit("exit 0")
+        self.repository.transition(job_id, "cancelled")
+        self.assertEqual(self.repository.snapshot(job_id)["artifacts"], [])
+        self.assertEqual(len(self.service.list_artifacts(job_id)), 2)
+        link = f"`sb job-artifacts {job_id}` (0 kept, 2 not available)"
+        self.assertIn(link, self._cli(jobs_runtime.cmd_job_status, job_id=job_id, json=False))
+        waited = io.StringIO()
+        with patch.object(jobs_runtime, "durable_job_dependencies", return_value={"job_service": self.service}), \
+                contextlib.redirect_stdout(waited), self.assertRaises(SystemExit):
+            jobs_runtime.cmd_job_status(None, SimpleNamespace(
+                remote=None, job_id=job_id, json=False, wait=True, max_seconds=5))
+        self.assertIn(link, waited.getvalue())
+        parent = {"job_id": "f" * 32, "lifecycle": "cancelled", "artifacts": [],
+                  "children": [self.service.get(job_id)]}
+        self.assertIn(link, artifacts.fetch_hint(parent))
+        nothing_declared = self._submit("exit 0", paths=())
+        self.repository.transition(nothing_declared, "cancelled")
+        self.assertEqual(artifacts.fetch_hint(self.service.get(nothing_declared)), "")
+
+    def test_the_hint_counts_a_redacted_remote_state_once(self):
+        secret = "ghp_" + "a1B2c3D4e5" * 4
+        state = redact_structure(self._run("exit 3", paths=(f"out/{secret}.txt",)))
+        self.assertIn("(0 kept, 1 not available)", artifacts.fetch_hint(state, "R"))
 
     def _cli(self, command, **args):
         out = io.StringIO()

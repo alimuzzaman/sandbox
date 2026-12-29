@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from sandbox.services.redaction import redact_text
+from sandbox.services.redaction import REDACTED, redact_text
 from .models import Lifecycle, TERMINAL_LIFECYCLES
 from .storage import StoragePressureError
 
@@ -462,6 +462,17 @@ def keep_after_loss(storage, repository, job_id: str) -> bool:
     return True
 
 
+def _declared_after_end(state: dict) -> tuple[str, ...]:
+    """The paths an ended job declared; empty while it runs or when unknown."""
+    submission = state.get("submission")
+    if state.get("lifecycle") not in TERMINAL_LIFECYCLES or not isinstance(submission, dict):
+        return ()
+    try:
+        return _literal_paths(tuple(submission.get("artifact_paths") or ()))
+    except (ArtifactError, TypeError):
+        return ()
+
+
 def listed(snapshot: dict, recorded: list[dict]) -> list[dict]:
     """The job's artifact rows, plus one for each declared path without a row.
 
@@ -473,15 +484,8 @@ def listed(snapshot: dict, recorded: list[dict]) -> list[dict]:
     for row in recorded:
         shown, display_name = _shown_names(row.get("declared_path"), row["display_name"], row.get("kind"))
         rows.append({**row, "declared_path": shown, "display_name": display_name})
-    submission = snapshot.get("submission")
-    if snapshot["lifecycle"] not in TERMINAL_LIFECYCLES or not isinstance(submission, dict):
-        return rows
     known = {row["artifact_id"] for row in rows}
-    try:
-        declared_paths = _literal_paths(tuple(submission.get("artifact_paths") or ()))
-    except ArtifactError:
-        return rows
-    for declared in declared_paths:
+    for declared in _declared_after_end(snapshot):
         artifact_id = _artifact_id(snapshot["job_id"], declared)
         if artifact_id not in known:
             shown, display_name = _shown_names(declared, Path(declared).name or declared)
@@ -514,6 +518,19 @@ def require_available(row: dict) -> None:
         raise ArtifactUnavailable(f"artifact_unavailable: {problem}")
 
 
+def _without_row(job: dict, rows) -> int:
+    """How many entries ``listed`` adds to ``rows``, for a local or remote state.
+
+    A remote state arrives redacted: a path that held a credential no longer
+    gives its artifact ID, so such a path is matched by its shown name.
+    """
+    ids = {row.get("artifact_id") for row in rows}
+    shown = {row.get("declared_path") for row in rows}
+    return sum(_artifact_id(job["job_id"], declared) not in ids
+               and not (REDACTED in declared and declared in shown)
+               for declared in _declared_after_end(job))
+
+
 def fetch_hint(state: dict, remote: str | None = None) -> str:
     """How to fetch what an unsuccessful job, or its children, declared; or empty."""
     if state.get("lifecycle") not in TERMINAL_LIFECYCLES or state["lifecycle"] == Lifecycle.SUCCEEDED.value:
@@ -523,8 +540,8 @@ def fetch_hint(state: dict, remote: str | None = None) -> str:
     for job in (state, *(state.get("children") or ())):
         rows = job.get("artifacts") or ()
         available = sum(row.get("status") == "available" for row in rows)
-        absent = len(rows) - available
-        if rows and job.get("lifecycle") != Lifecycle.SUCCEEDED.value:
+        absent = len(rows) - available + _without_row(job, rows)
+        if available + absent and job.get("lifecycle") != Lifecycle.SUCCEEDED.value:
             commands.append(f"`{shlex.join(['sb', 'job-artifacts', job['job_id'], *where])}` "
                             f"({available} kept, {absent} not available)")
     if not commands:

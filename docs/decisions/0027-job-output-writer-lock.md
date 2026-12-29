@@ -35,8 +35,10 @@ cover readers, which take no lock.
   in memory, and append, finish and seal each take an exclusive `flock` on the
   output directory itself. Under the lock the writer compares inode, size and
   mtime of the index and the last segment, and checks whether a next segment
-  exists; any difference reloads the state from disk. A failed write also
-  reloads. `complete()` always recomputes counts and hashes from the files.
+  exists; any difference reloads the state from disk. A failed file append
+  drops the in-memory state, so the next operation reloads it; a failed
+  registry write does not. `complete()` always recomputes counts and hashes
+  from the files.
 - **Rejected:** trusting the single-supervisor rule alone. A second writer
   object in the same or another process would reuse a sequence number and a
   paging reader could skip an event.
@@ -53,14 +55,19 @@ cover readers, which take no lock.
   together. Do not move the registry write outside it.
 - Earlier segments are immutable while a writer runs. A manual `truncate`, an
   in-place restore or log rotation under a live writer is corruption from
-  outside: later offsets stay as published until the writer reopens or seals.
-- Readers never take the lock. Do not add one: `job-output` must stay
-  read-only and must not block a writer.
+  outside. Nothing rewrites the event index, so a reader can get different
+  bytes at an already published offset; reopening or sealing reloads the
+  writer's counts but does not repair those offsets.
+- Readers never take the lock. Do not add one: `job-output` must not change
+  the retained output files and must not block a writer. It may still create
+  an absent `output/` directory.
 - A page lists a stream's segment files once. Paging through a whole log
   still costs pages times segments; this is known and not yet addressed.
-- Tests count parsed index entries and segment operations, never wall-clock
-  time: `test_interleaved_writers_and_rollover_failure_preserve_cursor_bytes`
-  and `test_segment_visits_scale_with_retained_output`.
+- The scaling test counts parsed index entries and segment operations, never
+  wall-clock time: `test_segment_visits_scale_with_retained_output`. The
+  writer test,
+  `test_interleaved_writers_and_rollover_failure_preserve_cursor_bytes`, still
+  uses a half-second wait to show the competing writer has not committed.
 
 ## Pointers
 

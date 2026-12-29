@@ -397,7 +397,7 @@ class ShapeGuardTests(unittest.TestCase):
             "RemoteJobTransport._submit_deployed:read[stream]"]))
         self.assertNotEqual(digest(before), digest(before + ["RemoteJobTransport.status:read[new]"]))
         manifest = shapes.read_manifest()
-        if manifest["spoken"] == 41:
+        if manifest["spoken"] in (41, 42):
             self.assertEqual(manifest["verbs"]["job.exec"]["since"], 40)
 
     def test_a_new_cli_flag_in_a_verb_source_moves_its_minimum(self):

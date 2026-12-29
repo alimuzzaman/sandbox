@@ -1974,6 +1974,9 @@
    "_require_local_executable:payload={code,error,ok}",
    "_require_local_executable:read[code]",
    "_require_local_executable:read[error]",
+   "_require_safe_local_argv:payload={acceptance,code,error,ok,operation,retryable,status}",
+   "_require_safe_local_argv:read[code]",
+   "_require_safe_local_argv:read[error]",
    "_resolved_output_profile:read[outputProfile]",
    "_resolved_output_profile:read[outputProfiles]",
    "_resolved_output_profile:read[workspace]",
@@ -5547,6 +5550,7 @@
    "RemoteJobAdmissionError.to_payload:recovery={automatic_cleanup,automatic_retry,plan}",
    "RemoteJobAdmissionError.to_payload:recovery[guidance]=",
    "RemoteJobAdmissionError.to_payload:recovery[release_commands]=",
+   "RemoteJobArgvRefused.to_payload:return={acceptance,status}",
    "RemoteJobTransport._deploy:deploy_kwargs[push_timeout]=",
    "RemoteJobTransport._execution_remote:read[capabilities]",
    "RemoteJobTransport._execution_remote:read[joined]",
@@ -6421,7 +6425,7 @@
    "submission_json"
   ]
  },
- "spoken": 41,
+ "spoken": 42,
  "verbs": {
   "job.exec": {
    "digest": "da0a8ddc3128dcf4023b57f503655cf39b868fc08c4a7911e77e189c5ce75dd5",

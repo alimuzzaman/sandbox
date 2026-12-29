@@ -4009,9 +4009,13 @@ def remote_wp_cli(
         raise ValueError("remote WordPress timeout must be between 1 and 3600 seconds")
     try:
         validated_argv = validate_argv(argv)
-        require_safe_argv(validated_argv)
     except ValueError:
         raise ValueError("remote WordPress requires a safe, explicit argv list") from None
+    try:
+        require_safe_argv(validated_argv)
+    except ValueError as exc:
+        raise ValueError(
+            f"remote WordPress requires a safe, explicit argv list: {exc}") from None
     from sandbox.wp_argv import requires_stdin
     if requires_stdin(validated_argv):
         raise RemoteWpRefusalError(

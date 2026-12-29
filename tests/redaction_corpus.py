@@ -67,6 +67,44 @@ STRUCTURE_CASES = (
 )
 
 
+# Ordinary output that must stay readable, as (name, text).
+HARMLESS_TEXT_CASES = (
+    ("http_status", "renderer /capacity with token: 200"),
+    ("count_zero", "TEMP_SECRET_FILES_LEFT=0"),
+    ("count_after_flag_name", "has --secrets-stdin: 1\nnext line"),
+    ("status_word", "XS_TOKEN: missing\r\nAPI_KEY = present"),
+    ("end_marker", "CONSTANT UnprovenToken\n===END ./tlc/DevAttach-UnprovenToken.cfg==="),
+    ("unittest_ruler", "ERROR: test_expired_token\n======\nTraceback"),
+    ("pytest_banner", "tests/test_secret\n\n=== short test summary ==="),
+    ("branch_name", "switched to task-fix-the-disk-usage-page"),
+    ("passed", "remote healthcheck passed"),
+)
+
+# Credentials shaped like the harmless cases above.
+NEAR_MISS_CASES = (
+    RedactionCase("status_then_more", "x_token: 200 synthetic", ("200",)),
+    RedactionCase("status_prefix", "x_token: 200synthetic", ("200", "synthetic")),
+    RedactionCase("status_joined", "x_token: 200,synthetic", ("200",)),
+    RedactionCase("four_digits", "DB_SECRET=4821", ("4821",)),
+    RedactionCase("short_password", "DB_PASSWORD=123", ("123",)),
+    RedactionCase("password_word", "db_password: missing", ("missing",)),
+    RedactionCase("cvv", "card_secret_cvv: 321", ("321",)),
+    RedactionCase("cookie", "session_cookie=set", ("=set",)),
+    RedactionCase("bearer_status", "x_token: Bearer 200", ("200",)),
+    RedactionCase("three_letters", "x_token: qzx", ("qzx",)),
+    RedactionCase("word_with_tail", "x_token: missing-synthetic", ("missing", "synthetic")),
+    RedactionCase("value_after_line_break", "x_token:\n200", ("200",)),
+    RedactionCase("after_ruler", f"x_token\n===\napi_key={ASSIGNMENT_TOKEN}", (ASSIGNMENT_TOKEN,)),
+    RedactionCase("inside_banner", f"x_token\n===END token={ASSIGNMENT_TOKEN} ===", (ASSIGNMENT_TOKEN,)),
+    RedactionCase("equals_glued", f"x_token\n==={ASSIGNMENT_TOKEN}", (ASSIGNMENT_TOKEN,)),
+    RedactionCase("equals_glued_banner", f"x_token\n==={ASSIGNMENT_TOKEN} x===", (ASSIGNMENT_TOKEN,)),
+    RedactionCase("next_line_assignment", f"x_token\n= {ASSIGNMENT_TOKEN}", (ASSIGNMENT_TOKEN,)),
+    RedactionCase("key_after_word", f"task-{OPENAI}", (OPENAI,)),
+    RedactionCase("key_after_escape", "\\task-" + "c0ffee" * 5, ("c0ffee" * 5,)),
+    RedactionCase("random_after_word", "task-" + "Ab1Cd2" * 5, ("Ab1Cd2" * 5,)),
+)
+
+
 def nested_exception() -> BaseException:
     try:
         raise ValueError(f"token={ASSIGNMENT_TOKEN}")
@@ -84,6 +122,6 @@ ALL_FORBIDDEN = tuple(dict.fromkeys(
 
 __all__ = [
     "ALL_FORBIDDEN", "ASSIGNMENT_TOKEN", "BASIC_PASSWORD", "BASIC_USER", "BEARER",
-    "GITHUB", "OPENAI", "QUERY_TOKEN", "SLACK", "STRUCTURE_CASES", "TEXT_CASES",
+    "AWS", "GITHUB", "GOOGLE", "HARMLESS_TEXT_CASES", "NEAR_MISS_CASES", "OPENAI", "QUERY_TOKEN", "SLACK", "STRUCTURE_CASES", "TEXT_CASES",
     "nested_exception",
 ]

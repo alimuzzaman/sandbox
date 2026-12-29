@@ -46,7 +46,8 @@ class BoundaryTests(unittest.TestCase):
     def setUp(self):
         self.temp = _tempdir(self)
         for patcher in (patch.object(tempfile, "tempdir", str(self.temp)),
-                        patch.dict(os.environ, {cli_errors.DEBUG_ENVIRONMENT: ""})):
+                        patch.dict(os.environ, {cli_errors.DEBUG_ENVIRONMENT: "",
+                                                "SANDBOX_HOME": str(self.temp / "absent")})):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -122,6 +123,97 @@ class BoundaryTests(unittest.TestCase):
         for exc in (subprocess.TimeoutExpired(command, 15), subprocess.CalledProcessError(3, command)):
             out, _ = self.run_boundary(exc, "x", "--json")
             self.assertNotIn("private-host", out)
+
+    def traceback_outputs(self, exc: BaseException) -> dict[str, str]:
+        """Everything the boundary writes for ``exc``, saved and in debug mode."""
+        out, err = self.run_boundary(exc, "x", "--json")
+        saved = Path(json.loads(out)["error"]["traceback_file"]).read_text()
+        with patch.dict(os.environ, {cli_errors.DEBUG_ENVIRONMENT: "1"}):
+            debug = "".join(self.run_boundary(exc, "x", "--json"))
+        return {"saved": saved, "json": out + err, "debug": debug}
+
+    def test_traceback_omits_positional_subprocess_secret(self):
+        secret = "hunter2secret"
+        lists = (["/usr/bin/mysql", "--password", secret], ("mysql", "-p", secret),
+                 [Path("/usr/bin/mysql"), b"-p", secret.encode()])
+        cases = [kind(*args) for command in (*lists, f"mysql -p {secret}", f"MYSQL_PWD={secret} mysql")
+                 for kind, args in ((subprocess.CalledProcessError, (3, command, secret, secret)),
+                                    (subprocess.TimeoutExpired, (command, 15, secret, secret)))]
+        for exc in cases:
+            with self.subTest(repr(exc)):
+                for name, text in self.traceback_outputs(exc).items():
+                    self.assertNotIn(secret, text, name)
+                    if name != "json":
+                        self.assertIn(type(exc).__name__, text)
+                        self.assertIn("run_boundary", text)
+        saved = self.traceback_outputs(cases[0])["saved"]
+        self.assertIn("Command <mysql with 2 arguments> returned non-zero exit status 3", saved)
+
+    def test_traceback_omits_child_arguments_across_the_chain(self):
+        secret = "hunter2secret"
+        command = ["mysql", "-p", secret]
+        child = subprocess.CalledProcessError(3, command)
+        cause, context, suppressed = (RuntimeError(f"step failed: {child}") for _ in range(3))
+        cause.__cause__ = child
+        context.__context__ = child
+        suppressed.__context__ = child
+        suppressed.__suppress_context__ = True
+        joined = RuntimeError(f"step failed: {shlex.join(command)}")
+        joined.__cause__ = child
+        noted = RuntimeError("step failed")
+        noted.add_note(f"ran {command}")
+        cases = {
+            "cause": cause, "context": context, "suppressed": suppressed, "joined": joined, "noted": noted,
+            "group": ExceptionGroup("step failed", [ValueError("other"), child]),
+            "text only": RuntimeError(f"step failed: {command}"),
+            "cut text": RuntimeError(f"step failed: {str(command)[:-4]}"),
+        }
+        for label, exc in cases.items():
+            with self.subTest(label):
+                for name, text in self.traceback_outputs(exc).items():
+                    self.assertNotIn("hunter2", text, name)
+                    self.assertIn("step failed", text, name)
+        text = self.traceback_outputs(cause)["saved"]
+        self.assertIn("direct cause of the following exception", text)
+        self.assertLess(text.index("CalledProcessError"), text.index("RuntimeError"))
+        self.assertNotIn("CalledProcessError", self.traceback_outputs(suppressed)["saved"])
+        cause.error_code = "some_code"
+        self.assertNotIn(secret, cli_errors.describe(cause)["message"])
+
+    def test_a_cyclic_exception_chain_ends(self):
+        first, second = RuntimeError("first"), RuntimeError("second")
+        first.__cause__, second.__cause__ = second, first
+        self.assertEqual(self.traceback_outputs(first)["saved"].count("RuntimeError: "), 2)
+
+    def test_traceback_is_private_in_the_state_directory_and_bounded(self):
+        home = self.temp.resolve() / "home"
+        home.mkdir()
+        with patch.dict(os.environ, {"SANDBOX_HOME": str(home)}), \
+                patch.object(cli_errors, "TRACEBACKS_KEPT", 2):
+            for _ in range(4):
+                out, _err = self.run_boundary(KeyError("x"), "x", "--json")
+        saved = Path(json.loads(out)["error"]["traceback_file"])
+        self.assertEqual(saved.parent, home / "tracebacks")
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(saved.parent.stat().st_mode), 0o700)
+        self.assertTrue(saved.exists())
+        self.assertEqual(len(list(saved.parent.iterdir())), 2)
+
+    def test_state_home_matches_the_shared_resolver(self):
+        from sandbox.core._paths import _sandbox_base
+        hint = self.temp / ".config" / "sandbox" / "home"
+        hint.parent.mkdir(parents=True)
+        for home, text in (("", ""), ("", "relative"), ("", str(self.temp / "chosen")),
+                           (str(self.temp / "explicit"), str(self.temp / "chosen"))):
+            hint.write_text(text + "\n")
+            with self.subTest(home=home, hint=text), \
+                    patch.dict(os.environ, {"HOME": str(self.temp), "SANDBOX_HOME": home}):
+                self.assertEqual(cli_errors._state_home(), _sandbox_base())
+
+    def test_traceback_does_not_create_a_missing_state_directory(self):
+        out, _ = self.run_boundary(KeyError("x"), "x", "--json")
+        self.assertEqual(Path(json.loads(out)["error"]["traceback_file"]).parent, self.temp)
+        self.assertFalse((self.temp / "absent").exists())
 
     def test_interrupts_exits_and_closed_pipes_pass_unchanged(self):
         for exc in (KeyboardInterrupt(), SystemExit(75), BrokenPipeError(32, "closed")):

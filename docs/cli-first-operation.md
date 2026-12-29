@@ -72,9 +72,12 @@ JSON shape keep it.
 
 `internal_error` means Sandbox did not expect the failure. It also has the
 exception `type` and `traceback_file`, a file only you can read, so attach that
-file to a bug report. `SANDBOX_DEBUG=1` prints the traceback on stderr instead,
-for every error that reaches this point. Messages and tracebacks go through the
-shared secret redaction.
+file to a bug report. It is in `$SANDBOX_HOME/tracebacks`, which keeps the newest
+20, or in the system temporary directory when that home does not exist or cannot
+be written. `SANDBOX_DEBUG=1` prints the traceback on stderr instead, for every
+error that reaches this point. Messages and tracebacks go through the shared
+secret redaction. A child command that failed or timed out appears as its program
+name and argument count, never with its arguments.
 
 A command that asks for confirmation returns `confirmation_required` when stdin
 is closed, and changes nothing. Pass `--yes`.

@@ -3,111 +3,370 @@ import type { RemoteInventory, ResourceRow } from "../types";
 import { localHostPath, remoteInstancePath, remotePath } from "../router";
 import { remoteLabel, store } from "../state";
 import { theme } from "../theme";
-import { hostRail } from "./hosts";
 import { hostedTargetsSection } from "./hosting";
 import { CPU_LABEL, CPU_TITLE, folderScan, snapshotLabel, storageEvidenceNotes } from "../ui/hostlabels";
 
-const bytes = (value?: number | null): string => {
-  if (value == null) return "unknown";
+const reading = (value?: number | null, max = Number.POSITIVE_INFINITY): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= max ? value : null;
+
+export const formatResourceBytes = (value?: number | null): string => {
+  let amount = reading(value);
+  if (amount === null) return "unknown";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let n = Math.max(0, value), unit = 0;
-  while (n >= 1024 && unit < units.length - 1) { n /= 1024; unit++; }
-  return `${n.toFixed(unit > 1 ? 1 : 0)} ${units[unit]}`;
+  let unit = 0;
+  while (amount >= 1024 && unit < units.length - 1) {
+    amount /= 1024;
+    unit++;
+  }
+  return `${amount.toFixed(unit > 1 ? 1 : 0)} ${units[unit]}`;
 };
+const bytes = formatResourceBytes;
 const number = (value?: number | null): string =>
   value == null || !Number.isFinite(value) ? "unknown" : String(value);
-const metric = (label: string, value: string, note = "") => `<div class="${theme.panel} p-4">
-  <div class="${theme.label}">${esc(label)}</div>
-  <div class="mt-1 text-[20px] font-semibold tabular-nums text-neutral-900 dark:text-white">${esc(value)}</div>
-  ${note ? `<div class="mt-1 text-[11px] ${theme.quiet}">${esc(note)}</div>` : ""}</div>`;
 
-// A collapsed section for detail most visits do not need. Its open state
-// survives polls because redraws patch the page in place.
-function fold(id: string, title: string, note: string, body: string): string {
-  return `<details id="${id}" class="group ${theme.panel}"><summary class="flex cursor-pointer list-none items-center gap-2 px-5 py-3.5 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500">
-    <svg aria-hidden="true" class="h-4 w-4 shrink-0 text-neutral-400 transition-transform group-open:rotate-90" viewBox="0 0 24 24" fill="none"><path d="m9 6 6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    <h2 class="text-[13px] font-semibold">${esc(title)}</h2>${note ? `<span class="ml-auto text-[11px] ${theme.quiet}">${esc(note)}</span>` : ""}</summary>
-    <div class="border-t border-neutral-200 p-4 dark:border-neutral-800">${body}</div></details>`;
+function utilization(used?: number | null, total?: number | null): number | null {
+  const capacity = reading(total);
+  const measured = reading(used, capacity ?? 0);
+  return capacity && measured !== null ? measured / capacity * 100 : null;
 }
 
-function table(title: string, rows: ResourceRow[], columns: Array<[string, string, (row: ResourceRow) => string]>, empty: string): string {
-  const body = rows.length ? rows.map(row => `<tr class="border-b border-brd/70 dark:border-brd-dark/70 last:border-0">${columns.map(([, , format]) => `<td class="py-2.5 pr-4 text-[12px] text-neutral-600 dark:text-neutral-300">${esc(format(row))}</td>`).join("")}</tr>`).join("") : `<tr><td colspan="${columns.length}" class="py-4 text-[12px] text-neutral-400">${esc(empty)}</td></tr>`;
-  return `<section class="${theme.panel} p-4"><div class="flex items-center justify-between gap-3 mb-3"><h2 class="text-[13px] font-semibold">${esc(title)}</h2><span class="text-[11px] ${theme.quiet}">${rows.length} observed</span></div><div class="overflow-x-auto"><table class="w-full text-left"><thead><tr>${columns.map(([key, label]) => `<th scope="col" class="pb-2 pr-4 ${theme.label}">${esc(label || key)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div></section>`;
+const formatPercent = (value: number | null): string =>
+  value === null ? "unknown" : `${Number(value.toFixed(1))}%`;
+const cpuPercent = (value?: number | null): string =>
+  reading(value) === null ? "unknown" : `${value}%`;
+
+type HostReading = { load: number | null; memory: number | null; disk: number | null };
+type HostSample = HostReading & { at: number };
+type ReceivedInventory = RemoteInventory & { panel_received_at?: number };
+const maxSamples = 32;
+const maxHistoryHosts = 24;
+const historyWindow = 2 * 60 * 60 * 1000;
+const maxLineGap = 2 * 60 * 1000;
+const hostHistory = new Map<string, HostSample[]>();
+
+export function hostMetricValues(data?: RemoteInventory): HostReading {
+  const host = data?.ok !== false && data?.evidence_status !== "unavailable" ? data?.host : undefined;
+  return {
+    load: reading(host?.load_1m),
+    memory: reading(host?.memory_used_percent, 100),
+    disk: utilization(host?.disk_used_bytes, host?.disk_total_bytes),
+  };
 }
 
-export function remoteView(name: string, data?: RemoteInventory, selectedInstance?: string): string {
-  if (!data) return `<div class="${theme.page}"><div class="${theme.shell}">${hostRail(name)}<div role="status" class="py-16 text-center text-neutral-500 dark:text-neutral-400 text-[13px]">Loading ${esc(remoteLabel(name))}…</div></div></div>`;
-  const local = !!store.data.remotes.find(remote => remote.name === name)?.local;
-  const instances = data.instances || { total: 0, running: 0, stopped: 0, rows: [] };
-  const host = data.host || {};
-  const storage = data.storage;
-  const diskPct = host.disk_total_bytes ? Math.min(100, Math.max(0, (host.disk_used_bytes || 0) * 100 / host.disk_total_bytes)) : 0;
-  const perInstance = (data.per_instance_usage || []) as ResourceRow[];
-  const instanceUsageRows = instances.rows.map(instance => {
-    const usage = perInstance.find(row => row.name === instance.name);
-    return { ...usage, name: instance.name, running: instance.running };
+// Capture every inventory response, including identical readings from successive polls.
+// The wire payload has no timestamp for these host measurements.
+export function recordHostInventory(name: string, data: RemoteInventory, receivedAt = Date.now()): ReceivedInventory {
+  const previous = hostHistory.get(name) || [];
+  const history = previous.filter(sample => sample.at < receivedAt && sample.at >= receivedAt - historyWindow);
+  history.push({ at: receivedAt, ...hostMetricValues(data) });
+  hostHistory.delete(name);
+  hostHistory.set(name, history.slice(-maxSamples));
+  if (hostHistory.size > maxHistoryHosts) {
+    const oldest = hostHistory.keys().next().value;
+    if (oldest !== undefined) hostHistory.delete(oldest);
+  }
+  return { ...data, panel_received_at: receivedAt };
+}
+
+function receiptTime(at: number, short = false): string {
+  const time = new Date(at);
+  const label = time.toLocaleString(undefined, {
+    ...(short ? {} : { month: "short", day: "numeric" }),
+    hour: "numeric", minute: "2-digit", second: "2-digit",
   });
-  const apps = (data.process_view?.apps || []) as ResourceRow[];
-  const processes = (data.process_view?.processes || []) as ResourceRow[];
-  const containers = (data.containers?.rows || []) as ResourceRow[];
-  const refresh = esc(JSON.stringify(name));
+  return `<time datetime="${time.toISOString()}" title="${esc(time.toLocaleString())}">${esc(label)}</time>`;
+}
+
+function historyPlot(history: HostSample[], key: keyof HostReading): string {
+  if (!history.some(sample => sample[key] !== null)) {
+    return `<div class="ops-chart-empty">${history.length ? "No readings available" : "No history collected"}</div>`;
+  }
+  const max = key === "load" ? Math.max(1, Math.ceil(Math.max(...history.map(sample => sample.load ?? 0)))) : 100;
+  const first = history[0].at;
+  const last = history[history.length - 1].at;
+  const width = 300;
+  const height = 100;
+  const inset = 3;
+  const coordinate = (at: number, value: number): [number, number] => {
+    const x = first === last ? width / 2 : inset + (at - first) / (last - first) * (width - 2 * inset);
+    const y = height - inset - value / max * (height - 2 * inset);
+    return [Number(x.toFixed(2)), Number(y.toFixed(2))];
+  };
+  const marks = history.map((sample, i) => {
+    const value = sample[key];
+    if (value === null) return "";
+    const [x, y] = coordinate(sample.at, value);
+    const dot = `<circle cx="${x}" cy="${y}" r="2.4" vector-effect="non-scaling-stroke"/>`;
+    const previous = history[i - 1];
+    const previousValue = previous?.[key];
+    if (previousValue == null || sample.at - previous.at > maxLineGap) return dot;
+    const [x1, y1] = coordinate(previous.at, previousValue);
+    return `<line class="ops-chart-series" x1="${x1}" x2="${x}" y1="${y1}" y2="${y}" vector-effect="non-scaling-stroke"/>${dot}`;
+  }).join("");
+  const ticks = [1, 0.75, 0.5, 0.25, 0];
+  return `<div class="ops-chart" aria-hidden="true">
+      <div class="ops-chart-y">${ticks.map(fraction => `<span>${fraction * max}${key === "load" ? "" : "%"}</span>`).join("")}</div>
+      <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">${ticks.map(fraction => {
+        const y = height - inset - fraction * (height - 2 * inset);
+        return `<line class="ops-chart-grid" x2="${width}" y1="${y}" y2="${y}" vector-effect="non-scaling-stroke"/>`;
+      }).join("")}${marks}</svg>
+      <div class="ops-chart-x">${receiptTime(first, true)}${first === last ? "" : receiptTime(last, true)}</div>
+    </div>`;
+}
+
+export function hostResourcePanel(name?: string, data?: ReceivedInventory, hostHref = ""): string {
+  const history = name ? hostHistory.get(name) || [] : [];
+  const current = hostMetricValues(data);
+  const host = data?.host;
+  const pressure = data?.storage?.reclaim?.capacity_pressure?.level;
+  const memoryTotal = reading(host?.memory_total_mb);
+  const panels: Array<{ key: keyof HostReading; label: string; value: string; note: string; warn?: boolean }> = [
+    { key: "load", label: "CPU load", value: number(current.load), note: "One-minute load average" },
+    { key: "memory", label: "Memory usage", value: formatPercent(current.memory),
+      note: memoryTotal && current.memory !== null ? `Of ${bytes(memoryTotal * 1024 ** 2)} RAM` : "Host RAM" },
+    { key: "disk", label: "Disk usage", value: formatPercent(current.disk),
+      note: current.disk === null ? "Root filesystem" : `${bytes(host?.disk_used_bytes)} used of ${bytes(host?.disk_total_bytes)}`,
+      warn: pressure === "warning" || pressure === "critical" },
+  ];
+  const source = name ? esc(remoteLabel(name)) : "";
+  const hostLabel = hostHref && source ? `<a class="ops-link" href="${esc(hostHref)}" data-link>${source}</a>` : source;
+  const received = data?.panel_received_at;
+  const time = received !== undefined ? `Last received ${receiptTime(received)}` : data ? "Receipt time unavailable"
+    : name ? "Awaiting a host snapshot" : "No host resource feed available";
+  const historyRows = [...history].reverse().map(sample =>
+    `<tr><td>${receiptTime(sample.at)}</td><td>${number(sample.load)}</td><td>${formatPercent(sample.memory)}</td><td>${formatPercent(sample.disk)}</td></tr>`).join("");
+  return `<section class="ops-resources" aria-label="Host resources">
+    <div class="ops-section-heading"><h2>Host resources${hostLabel ? ` <span class="ops-host-source">${hostLabel}</span>` : ""}</h2>
+      <p>${time}${data?.evidence_status === "partial" ? " · some values unknown" : ""}</p></div>
+    <div class="ops-metric-grid">${panels.map(panel => `<article class="ops-panel ops-metric ops-metric--${panel.key}${panel.warn ? " ops-metric--warn" : ""}">
+      <h3>${panel.label}</h3><div class="ops-metric-value" data-known="${current[panel.key] !== null}">${esc(panel.value)}</div>
+      <p class="ops-muted">${esc(panel.note)}</p>${historyPlot(history, panel.key)}
+    </article>`).join("")}</div>
+    ${history.length ? `<details class="ops-samples" id="host-resource-history"><summary>Recent readings <span>${history.length}</span></summary>
+      <p class="ops-muted">Times show when this tab received each snapshot.</p>
+      <div class="ops-table-scroll" tabindex="0" role="region" aria-label="Host reading history"><table class="ops-table"><thead><tr><th scope="col">Received</th><th scope="col">CPU load (1m)</th><th scope="col">Memory</th><th scope="col">Disk</th></tr></thead><tbody>${historyRows}</tbody></table></div></details>` : ""}
+  </section>`;
+}
+
+const metric = (label: string, value: string, note = "") => `<div class="ops-stat">
+  <div class="ops-stat-label">${esc(label)}</div>
+  <div class="ops-stat-value">${esc(value)}</div>
+  ${note ? `<p class="ops-muted">${esc(note)}</p>` : ""}</div>`;
+
+// Open sections and focused controls survive polling because page redraws patch in place.
+function fold(id: string, title: string, note: string, body: string, open = false): string {
+  return `<details id="${id}" class="ops-panel ops-fold"${open ? " open" : ""}>
+    <summary><span aria-hidden="true" class="ops-chevron"></span><h2>${esc(title)}</h2>${note ? `<span class="ops-muted">${esc(note)}</span>` : ""}</summary>
+    <div class="ops-fold-body">${body}</div></details>`;
+}
+
+function dataTable<T>(label: string, rows: T[], columns: Array<[string, (row: T) => string, string?]>, empty: string): string {
+  const body = rows.length ? rows.map(row => `<tr>${columns.map(([, format]) => `<td>${format(row)}</td>`).join("")}</tr>`).join("")
+    : `<tr><td colspan="${columns.length}" class="ops-muted">${esc(empty)}</td></tr>`;
+  const headers = columns.map(([heading, , tip]) =>
+    `<th scope="col"${tip ? ` title="${esc(tip)}"` : ""}>${esc(heading)}</th>`).join("");
+  return `<div class="ops-table-scroll" tabindex="0" role="region" aria-label="${esc(label)}"><table class="ops-table"><thead><tr>${headers}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function resourceTable(title: string, rows: ResourceRow[], columns: Array<[string, (row: ResourceRow) => string, string?]>, empty: string): string {
+  const formatted: typeof columns = columns.map(([label, format, tip]) => [label, row => esc(format(row)), tip]);
+  return `<section class="ops-panel ops-card"><div class="ops-section-heading"><h3>${esc(title)}</h3><p>${rows.length ? `${rows.length} observed` : ""}</p></div>
+    ${dataTable(title, rows, formatted, empty)}</section>`;
+}
+
+function capacityPanel(data: RemoteInventory): string {
+  const available = data.ok !== false && data.evidence_status !== "unavailable";
+  const storage = available ? data.storage : undefined;
+  const host = available ? data.host : undefined;
+  // Storage evidence can be cached while the host snapshot is fresh. Keep each
+  // set of capacity totals together so a report never mixes observation times.
+  const fromStorage = !!storage?.capacity;
+  const capacity = storage?.capacity ?? {
+    used_bytes: host?.disk_used_bytes, available_bytes: host?.disk_free_bytes, total_bytes: host?.disk_total_bytes,
+  };
+  const percent = utilization(capacity.used_bytes, capacity.total_bytes);
+  const pressure = storage?.reclaim?.capacity_pressure?.level;
+  const lowSpace = pressure === "warning" || pressure === "critical";
+  const age = reading(storage?.observed_age_seconds);
+  const source = fromStorage
+    ? age === null ? "Storage snapshot" : age < 60 ? "Storage snapshot · under 1 min old" : `Storage snapshot · ${Math.floor(age / 60)} min old`
+    : "Root filesystem · host snapshot";
+  return `<div class="ops-panel ops-card ops-capacity${lowSpace ? " ops-capacity--warn" : ""}">
+    <div class="ops-section-heading"><h3>Disk capacity</h3><p>${source}</p></div>
+    <p class="ops-capacity-number">${esc(formatPercent(percent))}${percent === null ? "" : " used"}</p>
+    ${percent === null ? "" : `<div class="ops-capacity-track"><meter min="0" max="100" value="${percent}" aria-label="Disk used">${esc(formatPercent(percent))}</meter></div>`}
+    <dl class="ops-capacity-facts">
+      <div><dt>Used</dt><dd>${esc(bytes(capacity.used_bytes))}</dd></div>
+      <div><dt>Available</dt><dd>${esc(bytes(capacity.available_bytes))}</dd></div>
+      <div><dt>Total</dt><dd>${esc(bytes(capacity.total_bytes))}</dd></div>
+    </dl>
+    ${lowSpace ? `<p class="ops-notice" role="status">${pressure === "critical" ? "Disk space is critically low." : "Available space is below the warning threshold."}</p>` : ""}
+  </div>`;
+}
+
+function storageSection(name: string, data: RemoteInventory, busy: boolean): string {
+  const storage = data.storage;
+  const rec = storage?.reconciliation;
+  const idx = storage?.directory_index;
+  const findings = storage?.top_findings || [];
+  const reclaim = storage?.reclaim;
+  const routine = storage?.routine;
+  const volume = reclaim?.volumes;
+  const tierEntries = Object.entries(reclaim?.tiers || {});
+  const scan = folderScan(idx, storage?.index_refresh);
+  const evidenceNotes = storageEvidenceNotes(storage);
+  const scanned = (value?: number | null): string => scan.measured ? bytes(value) : "not measured yet";
+  const routineBroken = routine?.enabled && routine.unit_healthy === false;
+  const disabled = busy ? "disabled" : "";
+  const attribution = storage?.status === "pending" ? "Storage checks still running"
+    : storage?.attribution_status === "complete" ? "Attribution complete"
+    : storage?.attribution_status === "partial" ? "Attribution incomplete" : "Attribution unknown";
+
+  const breakdown = `${rec ? `<div class="ops-stats">
+    ${metric("Accounted for", scanned(rec.accounted_bytes))}
+    ${metric("Not explained", scanned(rec.residual_unexplained_bytes))}
+    ${metric("Indexed folders", scanned(rec.directory_allocated_bytes))}
+    ${metric("Deleted, still open", bytes(rec.deleted_open_bytes), "Files still held by a process")}
+  </div>` : `<p class="ops-muted">No storage reconciliation reported.</p>`}
+  ${reclaim?.classes?.length ? `<div class="ops-evidence-section"><h3>Deployed source copies</h3>
+    ${dataTable("Deployed source copies", reclaim.classes, [
+      ["Class", row => esc(row.class)],
+      ["Count", row => `${esc(number(row.count))}${row.unmeasured ? ` <span class="ops-muted">(${esc(row.unmeasured)} not measured)</span>` : ""}`],
+      ["Tier", row => esc(row.tier || "protected")],
+      ["Size", row => esc(bytes(row.bytes))],
+    ], "")}
+  </div>` : ""}
+  ${findings.length ? `<div class="ops-evidence-section"><h3>Largest storage users</h3>
+    ${dataTable("Largest storage users", findings, [
+      ["Location", row => `<code class="ops-break">${esc(row.display_name)}</code>`],
+      ["Kind", row => esc(row.kind)],
+      ["Guidance", row => esc(row.guidance.replace(/_/g, " "))],
+      ["Size", row => esc(bytes(row.observed_bytes))],
+    ], "")}
+  </div>` : ""}
+  <p class="ops-muted ops-evidence-section">Container and folder measurements can overlap.</p>`;
+
+  const cleanup = `<article class="ops-panel ops-card ops-cleanup-card">
+    <div class="ops-section-heading"><h3>Cleanup</h3>
+      <button type="button" class="ops-button" ${disabled} data-page-action="open-cleanup" data-remote="${esc(name)}">Review cleanup plan</button>
+    </div>
+    ${tierEntries.length || volume ? `<dl class="ops-cleanup-estimates">
+      ${tierEntries.map(([tier, info]) => `<div><dt>${esc(tier === "all" ? "All expired" : tier === "safe" ? "Safe" : tier === "tmp" ? "Temporary" : tier)}</dt>
+        <dd>${esc(bytes(info?.bytes))} <span class="ops-muted">(${esc(number(info?.candidates ?? info?.count))})</span></dd></div>`).join("")}
+      ${volume ? `<div><dt>Unused volumes</dt><dd>${esc(bytes(volume.eligible_bytes))} <span class="ops-muted">(${esc(number(volume.eligible))})</span></dd></div>` : ""}
+      </dl><p class="ops-muted">Estimates only. Tiers overlap.${reclaim?.truncated ? " The scan was limited." : ""}${reclaim?.unmeasured_count ? ` ${esc(reclaim.unmeasured_count)} sizes unmeasured.` : ""}</p>`
+      : `<p class="ops-muted">Cleanup estimates are unavailable. A plan checks eligible targets before removal.</p>`}
+    <div class="ops-cleanup-schedule">
+      <h4>Scheduled cleanup</h4>
+      <p>${routine ? routine.enabled ? `On · ${esc(routine.cadence || "cadence unknown")}` : "Off" : "Unknown"}${routine?.exclusions_count ? ` · ${esc(routine.exclusions_count)} exclusions` : ""}</p>
+      ${routine?.last_run?.outcome ? `<p class="ops-muted">Last run · ${esc(routine.last_run.outcome)}${routine.last_run.bytes_reclaimed != null ? ` · ${esc(bytes(routine.last_run.bytes_reclaimed))} reclaimed` : ""}</p>` : ""}
+      ${routineBroken ? `<div role="alert" class="ops-notice">Cleanup service is unhealthy${routine.exec_exists === false ? " (missing binary)" : ""}${routine.result ? ` · ${esc(routine.result)}` : ""}. Run <code>sb resources routine --refresh</code> or activate a fixed release.</div>` : ""}
+    </div>
+  </article>`;
+
+  return `<section id="storage" class="ops-storage" aria-labelledby="host-storage-heading">
+    <div class="ops-section-heading"><h2 id="host-storage-heading">Storage &amp; cleanup</h2><p>${attribution}</p></div>
+    <div class="ops-storage-grid">${capacityPanel(data)}${cleanup}</div>
+    <div class="ops-storage-evidence"><p class="ops-muted">${esc(scan.note)}</p>
+      ${evidenceNotes.length ? `<div class="ops-notice"><h3>Incomplete storage checks</h3><ul>${evidenceNotes.map(note => `<li>${esc(note)}</li>`).join("")}</ul></div>` : ""}
+    </div>
+    ${fold("remote-storage-breakdown", "Storage breakdown", idx?.source ? `Index source · ${idx.source}` : "", breakdown, true)}
+  </section>`;
+}
+
+export function remoteView(name: string, data?: RemoteInventory, selectedInstance?: string, storageOnly = false): string {
+  const remote = store.data.remotes.find(entry => entry.name === name);
+  const local = !!remote?.local;
+  const label = esc(remoteLabel(name));
   const busy = !!store.remoteBusy[name];
+  const disabled = busy ? "disabled" : "";
+  const remoteAttr = `data-remote="${esc(name)}"`;
+  const tone = data?.evidence_status === "complete" ? "good" : data?.evidence_status === "partial" ? "warn" : "quiet";
+  const evidence = data ? `<span class="ops-badge" data-tone="${tone}">${esc(snapshotLabel(data.evidence_status, data.scan_mode))}</span>` : "";
+  const back = storageOnly ? `<a href="${remotePath(name)}" data-link class="ops-link">Host overview</a>`
+    : local ? `<a href="${localHostPath()}" data-link class="ops-link">Dev instances and hosted apps</a>` : "";
+  const header = `<header class="ops-header"><div>
+      <h1>${storageOnly ? "Storage" : label}</h1>
+      <div class="ops-header-meta">${storageOnly ? `<span>${label}</span>` : ""}${evidence}${back}</div>
+    </div>
+    <div class="ops-actions">
+      ${storageOnly ? "" : `<a href="${remotePath(name)}/storage" data-link class="ops-button">Storage</a>`}
+      ${busy ? '<span role="status" class="ops-muted">Refreshing…</span>' : ""}
+      <button type="button" ${disabled} class="ops-button" data-page-action="refresh-remote" ${remoteAttr}>Refresh</button>
+      ${data ? `<button type="button" ${disabled} class="ops-button ops-button--primary" title="Re-reads storage and container attribution, and starts a fresh folder scan on the server" data-page-action="refresh-remote" ${remoteAttr} data-scan-mode="deep">Full rescan</button>` : ""}
+    </div></header>`;
+
+  const page = (content: string): string => `<div class="${theme.page} ops-page"><div class="${theme.shell} ops-shell">${header}${content}</div></div>`;
+  if (!data) {
+    const message = busy || (!store.sync?.error && remote?.control_ready !== false)
+      ? `Waiting for ${label}'s first snapshot…`
+      : `No snapshot available for ${label}. Check the host connection and refresh.`;
+    return page(`<p class="ops-panel ops-card ops-muted" role="status">${message}</p>`);
+  }
+  const warnings = data.partial_reasons?.length ? `<div role="status" class="ops-notice">Some values could not be read: ${esc(data.partial_reasons.join(", "))}.</div>` : "";
+  const storage = storageSection(name, data, busy);
+  if (storageOnly) return page(warnings + storage);
+  const reasons = data.partial_reasons || [];
+  const instances = reasons.includes("instance_inventory_unavailable") ? undefined : data.instances;
+  const hosted = reasons.includes("hosted_target_inventory_unavailable") ? undefined : data.hosted_targets;
+  const perInstance = data.per_instance_usage || [];
+  const instanceUsageRows = (instances?.rows || []).map(instance => ({
+    ...perInstance.find(row => row.name === instance.name), ...instance,
+  }));
+  const apps = data.process_view?.apps || [];
+  const processes = data.process_view?.processes || [];
+  const containers = data.containers?.rows || [];
+  const containerCountsKnown = data.containers?.status === "complete" || containers.length > 0;
   const selectedUsage = selectedInstance ? perInstance.find(row => row.name === selectedInstance) : undefined;
-  const selectedMeta = selectedInstance ? instances.rows.find(row => row.name === selectedInstance) : undefined;
-  const instanceDetail = selectedInstance ? `<section class="${theme.panel} p-5"><div class="flex items-start justify-between gap-4"><div><div class="${theme.label}">${local ? "Instance" : "Remote instance"} · read only</div><h2 class="mt-1 text-[20px] font-semibold">${esc(selectedInstance)}</h2><p class="mt-1 text-[12px] ${theme.quiet}">${esc(selectedMeta?.project || "Project unavailable")} · ${esc(selectedMeta?.server || "server unknown")}</p></div><a href="${remotePath(name)}" data-link class="${theme.button}">Back to host</a></div><div class="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">${metric("State", selectedMeta ? (selectedMeta.running ? "running" : "stopped") : "not reported")}${metric("RAM", bytes(selectedUsage?.memory_used_bytes))}${metric("CPU", `${number(selectedUsage?.cpu_percent)}%`)}${metric("Containers", number(selectedUsage?.container_count))}</div><p class="mt-4 text-[12px] ${theme.quiet}">Start, stop and other controls for this instance are not available from this view yet. Resource values come from the containers matched to it.</p></section>` : "";
-  const storageSection = (() => {
-    const rec = storage?.reconciliation;
-    const idx = storage?.directory_index;
-    const findings = storage?.top_findings || [];
-    const reclaim = storage?.reclaim;
-    const routine = storage?.routine;
-    const routineBroken = !!(routine?.enabled && routine.unit_healthy === false);
-    const tierEntries = Object.entries(reclaim?.tiers || {});
-    const classRows = reclaim?.classes || [];
-    // Technical detail stays one hover away instead of in the summary line.
-    const technical = [`status ${storage?.status || "unavailable"}`, `attribution ${storage?.attribution_status || "unknown"}`,
-      idx ? `index ${idx.source || "unknown"}${idx.complete ? ", complete" : ", partial"}${idx.stale ? ", stale" : ""}${idx.age_seconds != null ? `, ${Math.round(idx.age_seconds / 60)} min old` : ""}` : ""]
-      .filter(Boolean).join(" · ");
-    const scan = folderScan(idx, storage?.index_refresh);
-    const evidenceNotes = storageEvidenceNotes(storage);
-    const scanned = (value?: number | null): string => scan.measured ? bytes(value) : "not measured yet";
-    const breakdown = `${rec ? `<p class="mb-3 text-[12px] ${theme.muted}">${esc(scan.note)}</p><div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div class="${theme.inset} p-3"><div class="${theme.label}">Accounted for</div><div class="mt-1 text-[15px] font-semibold tabular-nums">${esc(scanned(rec.accounted_bytes))}</div></div>
-        <div class="${theme.inset} p-3"><div class="${theme.label}">Not explained</div><div class="mt-1 text-[15px] font-semibold tabular-nums">${esc(scanned(rec.residual_unexplained_bytes))}</div></div>
-        <div class="${theme.inset} p-3"><div class="${theme.label}">Indexed folders</div><div class="mt-1 text-[15px] font-semibold tabular-nums">${esc(scanned(rec.directory_allocated_bytes))}</div></div>
-        <div class="${theme.inset} p-3" title="Space held by deleted files that a process still has open"><div class="${theme.label}">Deleted, still open</div><div class="mt-1 text-[15px] font-semibold tabular-nums">${esc(bytes(rec.deleted_open_bytes))}</div></div>
-      </div>` : ""}
-      ${tierEntries.length ? `<div class="mt-4 flex flex-wrap gap-2 text-[12px]">${tierEntries.map(([tier, info]) => `<span class="${theme.inset} px-2.5 py-1 tabular-nums" title="Cleanup tier ${esc(tier)}"><span class="font-semibold">${esc(tier)}</span>: ${esc(bytes(info?.bytes))} (${esc(String(info?.candidates ?? info?.count ?? 0))})</span>`).join("")}${reclaim?.volumes ? `<span class="${theme.inset} px-2.5 py-1 tabular-nums" title="Orphaned Docker volumes"><span class="font-semibold">unused volumes</span>: ${esc(bytes(reclaim.volumes.eligible_bytes))} (${esc(String(reclaim.volumes.eligible))})</span>` : ""}</div>` : ""}
-      ${classRows.length ? `<div class="mt-4"><div class="${theme.label} mb-2" title="Managed deploy-src checkouts used by remote deploys">Deployed source copies</div><div class="overflow-x-auto"><table class="w-full text-left"><thead><tr><th class="pb-1.5 pr-4 ${theme.label}">Class</th><th class="pb-1.5 pr-4 ${theme.label}">Count</th><th class="pb-1.5 pr-4 ${theme.label}">Tier</th><th class="pb-1.5 text-right ${theme.label}">Size</th></tr></thead><tbody>${classRows.map(row => `<tr class="border-t border-neutral-200 dark:border-neutral-800"><td class="py-1.5 pr-4 text-[12px] font-medium">${esc(row.class)}</td><td class="py-1.5 pr-4 text-[12px] tabular-nums">${esc(String(row.count))}${row.unmeasured ? ` <span class="${theme.quiet}">(${esc(String(row.unmeasured))} not measured)</span>` : ""}</td><td class="py-1.5 pr-4 text-[12px] ${theme.quiet}">${esc(row.tier || "protected")}</td><td class="py-1.5 text-right text-[12px] tabular-nums">${esc(bytes(row.bytes))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
-      ${findings.length ? `<div class="mt-4"><div class="${theme.label} mb-2">Largest storage users</div><div class="overflow-x-auto"><table class="w-full text-left"><thead><tr><th class="pb-1.5 pr-4 ${theme.label}">Location</th><th class="pb-1.5 pr-4 ${theme.label}">Kind</th><th class="pb-1.5 pr-4 ${theme.label}">Guidance</th><th class="pb-1.5 text-right ${theme.label}">Size</th></tr></thead><tbody>${findings.map(row => `<tr class="border-t border-neutral-200 dark:border-neutral-800"><td class="py-1.5 pr-4 font-mono text-[11px] break-all">${esc(row.display_name)}</td><td class="py-1.5 pr-4 text-[12px] ${theme.quiet}">${esc(row.kind)}</td><td class="py-1.5 pr-4 text-[12px] ${theme.quiet}">${esc(row.guidance)}</td><td class="py-1.5 text-right text-[12px] tabular-nums">${esc(bytes(row.observed_bytes))}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
-      ${evidenceNotes.length ? `<div class="mt-4 text-[12px] ${theme.muted}">
-        <p class="font-medium">Incomplete storage checks</p>
-        <ul class="mt-1 list-disc pl-4">${evidenceNotes.map(note => `<li>${esc(note)}</li>`).join("")}</ul>
-      </div>` : ""}`;
-    return `<section class="space-y-3">
-      <div class="${theme.panel} p-5 space-y-3">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 class="text-[14px] font-semibold">Storage &amp; cleanup</h2>
-            <p class="mt-1 text-[12px] ${theme.muted}" title="${esc(technical)}">${esc(bytes(storage?.capacity?.used_bytes))} used · ${esc(bytes(storage?.capacity?.available_bytes))} available</p>
-          </div>
-          <button type="button" ${busy ? "disabled" : ""} class="${theme.button}" onclick="sb.openCleanup(${refresh})">Clean up storage</button>
-        </div>
-        ${routineBroken ? `<div role="alert" class="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-[12px] text-rose-900 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-100">Scheduled cleanup routine is enabled (${esc(routine?.cadence || "scheduled")}) but its systemd unit is unhealthy${routine?.exec_exists === false ? " (missing binary)" : ""}${routine?.result ? ` · result ${esc(routine.result)}` : ""}. Run <code>sb resources routine --refresh</code> or activate a fixed release.</div>` : ""}
-        ${routine ? `<div class="text-[12px] ${theme.quiet}">Scheduled cleanup: ${routine.enabled ? `on (${esc(routine.cadence || "scheduled")})` : "off"}${routine.exclusions_count ? ` · ${esc(String(routine.exclusions_count))} exclusions` : ""}${routine.last_run?.outcome ? ` · last run ${esc(routine.last_run.outcome)}${routine.last_run.bytes_reclaimed ? ` (${esc(bytes(routine.last_run.bytes_reclaimed))} freed)` : ""}` : ""}</div>` : ""}
-      </div>
-      ${fold("remote-storage-breakdown", "Storage breakdown", technical, breakdown)}
-    </section>`;
-  })();
-  const status = busy ? `<span role="status" class="mr-1 text-[12px] ${theme.quiet}">Refreshing…</span>` : "";
-  const subtitle = snapshotLabel(data.evidence_status, data.scan_mode);
-  const backToInstances = local ? ` · <a href="${localHostPath()}" data-link class="text-blue-700 hover:underline dark:text-blue-300">Dev instances and hosted apps</a>` : "";
-  const header = `<header class="space-y-4">${hostRail(name)}<div class="flex flex-col gap-4 md:flex-row md:items-end"><div class="flex-1"><div class="${theme.label}">${local ? "Sandbox server · resources" : "Remote host"}</div><h1 class="mt-1 text-[26px] font-semibold tracking-tight">${esc(remoteLabel(name))}</h1><p class="mt-1 text-[12px] ${theme.muted}"><span title="Evidence ${esc(data.evidence_status)} · ${esc(data.scan_mode || "fast")} scan">${esc(subtitle)}</span>${backToInstances}</p></div><div class="flex flex-wrap items-center gap-2">${status}<button ${busy ? "disabled" : ""} class="${theme.button}" onclick="sb.refreshRemote(${refresh})">Refresh</button><button ${busy ? "disabled" : ""} class="${theme.primary}" title="Slower: re-reads storage, matches containers to instances again and starts a new folder scan on the server" onclick="sb.refreshRemote(${refresh},true)">Full rescan</button></div></div></header>`;
-  const partial = data.partial_reasons?.length ? `<div role="status" class="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-[12px] text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">Some values could not be read: ${esc(data.partial_reasons.join(", "))}. Unknown values are not counted as zero.</div>` : "";
-  const disk = `<section class="${theme.panel} p-5"><div class="flex items-end justify-between gap-3"><div><div class="${theme.label}">Disk</div><div class="mt-1 text-[18px] font-semibold">${bytes(host.disk_used_bytes)} used <span class="font-normal ${theme.quiet}">of ${bytes(host.disk_total_bytes)}</span></div></div><div class="text-right text-[12px] ${theme.quiet}">${bytes(host.disk_free_bytes)} free</div></div><div class="mt-4 h-3 overflow-hidden rounded-full bg-neutral-200 dark:bg-neutral-800"><div class="h-full bg-blue-700" style="width:${diskPct}%"></div></div><div class="mt-2 text-[11px] ${theme.quiet}">Container values overlap host capacity and are not additive.</div></section>`;
-  const primaryMetrics = `<div class="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-5">${metric("Hosted apps", data.hosted_targets ? String(data.hosted_targets.total) : "unknown", data.hosted_targets ? `${data.hosted_targets.running ?? "checking…"} with running containers` : "not reported by this host")}${metric("Sandbox dev instances", String(instances.total), `${instances.running} running · ${instances.stopped} stopped`)}${metric("RAM used", host.memory_used_percent == null ? "unknown" : `${host.memory_used_percent}%`, `${number(host.memory_used_mb)} of ${number(host.memory_total_mb)} MiB`)}${metric("Load 1m", number(host.load_1m), "point-in-time host sample")}${metric("Disk used", `${diskPct.toFixed(1)}%`, `${bytes(host.disk_free_bytes)} free`)}</div>`;
-  const moreMetrics = `<div class="grid grid-cols-2 gap-3 lg:grid-cols-4">${metric("Active jobs", number(data.jobs?.active), `${number(data.jobs?.queued)} queued`)}${metric("Containers", number(containers.length), data.containers?.status || "unavailable")}${metric("Storage breakdown", storage?.attribution_status || "unknown", storage?.status || "unavailable")}${metric("Unmatched containers", String(data.unattributed_containers?.length ?? "unknown"), "not confidently matched to an app or instance")}</div>`;
-  const devTable = `<section><div class="mb-3 flex flex-wrap items-center justify-between gap-2"><h2 class="text-[14px] font-semibold">Sandbox dev instances on this host</h2><span class="text-[11px] ${theme.quiet}">made with <code>sb up</code> / <code>sb deploy</code>; hosted apps are listed above</span></div><div class="overflow-x-auto ${theme.panel}"><table class="w-full min-w-[520px] text-left"><thead><tr>${["Instance", "State", "RAM", CPU_LABEL, "Container match"].map(label => `<th class="p-3 ${theme.label}" ${label === CPU_LABEL ? `title="${esc(CPU_TITLE)}"` : ""}>${label}</th>`).join("")}</tr></thead><tbody>${instanceUsageRows.length ? instanceUsageRows.map(row => `<tr class="border-t border-neutral-200 dark:border-neutral-800"><td class="p-3 text-[12px] font-medium"><a data-link class="text-blue-700 hover:underline dark:text-blue-300" href="${remoteInstancePath(name, String(row.name))}">${esc(String(row.name))}</a></td><td class="p-3 text-[12px]">${row.running ? "running" : "stopped"}</td><td class="p-3 text-[12px] tabular-nums">${esc(bytes(row.memory_used_bytes))}</td><td class="p-3 text-[12px] tabular-nums">${esc(number(row.cpu_percent))}%</td><td class="p-3 text-[12px] ${theme.quiet}">${esc(String(row.attribution_status || "unattributed"))}</td></tr>`).join("") : `<tr><td colspan="5" class="p-4 text-[12px] ${theme.quiet}">No Sandbox dev instances on this host.</td></tr>`}</tbody></table></div></section>`;
-  const processTables = `<div class="grid gap-4 xl:grid-cols-3">${table("Apps", apps, [["name", "App", row => String(row.name || "unknown")],["process_count", "Processes", row => number(row.process_count)],["rss_bytes", "RSS", row => bytes(row.rss_bytes)],["cpu_percent", "CPU avg", row => `${number(row.cpu_percent)}%`]], data.process_view?.status || "Process view unavailable")}${table("Processes", processes.slice(0, 50), [["pid", "PID", row => number(row.pid)],["name", "Name", row => String(row.name || "unknown")],["rss_bytes", "RSS", row => bytes(row.rss_bytes)],["cpu_percent", "CPU avg", row => `${number(row.cpu_percent)}%`]], "No process rows")}${table("Containers", containers, [["name", "Container", row => String(row.name || "unknown")],["memory_used_bytes", "Memory", row => bytes(row.memory_used_bytes)],["memory_percent", "Memory %", row => `${number(row.memory_percent)}%`],["cpu_percent", CPU_LABEL, row => `${number(row.cpu_percent)}%`]], data.containers?.status || "Container view unavailable")}</div>`;
-  return `<div class="${theme.page}"><div class="${theme.shell} space-y-6">${header}${partial}${instanceDetail}${primaryMetrics}${hostedTargetsSection(name, data.hosted_targets)}${devTable}${disk}${storageSection}${fold("remote-more-measurements", "More measurements", "jobs, containers, matching", moreMetrics)}${fold("remote-processes", "Apps, processes and containers", `${apps.length} apps · ${processes.length} processes · ${containers.length} containers`, processTables)}</div></div>`;
+  const selectedMeta = selectedInstance ? instances?.rows.find(row => row.name === selectedInstance) : undefined;
+  const instanceDetail = selectedInstance ? `<section class="ops-panel ops-card"><div class="ops-section-heading">
+    <h2>${esc(selectedInstance)}</h2><a href="${remotePath(name)}" data-link class="ops-link">Back to host</a></div>
+    <p class="ops-muted">${esc(selectedMeta?.project || "Project unavailable")} · ${esc(selectedMeta?.server || "Server unknown")} · read only</p>
+    <div class="ops-stats">
+      ${metric("State", selectedMeta ? selectedMeta.running ? "Running" : "Stopped" : "Unknown")}
+      ${metric("RAM", bytes(selectedUsage?.container_count ? selectedUsage.memory_used_bytes : null))}
+      ${metric("CPU", cpuPercent(selectedUsage?.container_count ? selectedUsage.cpu_percent : null))}
+      ${metric("Containers", number(containerCountsKnown ? selectedUsage?.container_count : null))}
+    </div><p class="ops-muted">Resource values come from containers matched to this instance.</p>
+  </section>` : "";
+  const summary = `<div class="ops-panel ops-stats">
+    ${metric("Hosted apps", number(hosted?.total), hosted ? `${number(hosted.running)} running` : "")}
+    ${metric("Dev instances", number(instances?.total), instances ? `${instances.running} running · ${instances.stopped} stopped` : "")}
+    ${metric("Active jobs", number(data.jobs?.active), `${number(data.jobs?.queued)} queued`)}
+    ${metric("Containers", containerCountsKnown ? String(containers.length) : "unknown", data.containers?.status || "Unavailable")}
+  </div>`;
+  const detailMetrics = `<div class="ops-stats">
+    ${metric("Storage attribution", data.storage?.attribution_status || "unknown", data.storage?.status || "Unavailable")}
+    ${metric("Unmatched containers", number(containerCountsKnown ? data.unattributed_containers?.length : null), "No confident app or instance match")}
+  </div>`;
+  const devTable = `<section><div class="ops-section-heading"><h2>Sandbox dev instances</h2></div>
+    <div class="ops-panel">${dataTable("Sandbox dev instances", instanceUsageRows, [
+      ["Instance", row => `<a class="ops-link" data-link href="${remoteInstancePath(name, row.name)}">${esc(row.name)}</a>`],
+      ["State", row => row.running ? "Running" : "Stopped"],
+      ["RAM", row => esc(bytes(row.container_count ? row.memory_used_bytes : null))],
+      [CPU_LABEL, row => esc(cpuPercent(row.container_count ? row.cpu_percent : null)), CPU_TITLE],
+      ["Container match", row => esc(row.attribution_status || "unattributed")],
+    ], instances ? "No Sandbox dev instances on this host." : "Dev instance inventory unavailable.")}</div></section>`;
+  const processTables = `<div class="ops-process-grid">
+    ${resourceTable("Apps", apps, [
+      ["App", row => String(row.name || "unknown")], ["Processes", row => number(row.process_count)],
+      ["RSS", row => bytes(row.rss_bytes)], ["CPU avg", row => cpuPercent(row.cpu_percent)],
+    ], data.process_view?.status || "Process view unavailable")}
+    ${resourceTable("Processes", processes.slice(0, 50), [
+      ["PID", row => number(row.pid)], ["Name", row => String(row.name || "unknown")],
+      ["RSS", row => bytes(row.rss_bytes)], ["CPU avg", row => cpuPercent(row.cpu_percent)],
+    ], "No process rows")}
+    ${resourceTable("Containers", containers, [
+      ["Container", row => String(row.name || "unknown")], ["Memory", row => bytes(row.memory_used_bytes)],
+      ["Memory %", row => cpuPercent(row.memory_percent)], [CPU_LABEL, row => cpuPercent(row.cpu_percent), CPU_TITLE],
+    ], data.containers?.status || "Container view unavailable")}
+  </div>`;
+  return page(`${warnings}${instanceDetail}${hostResourcePanel(name, data)}${summary}
+    ${hostedTargetsSection(name, hosted)}${devTable}${storage}
+    ${fold("remote-more-measurements", "More measurements", "", detailMetrics)}
+    ${fold("remote-processes", "Apps, processes and containers", `${apps.length} apps · ${processes.length} processes · ${containers.length} containers`, processTables)}`);
+}
+
+export function storageView(name: string, data?: RemoteInventory): string {
+  return remoteView(name, data, undefined, true);
 }

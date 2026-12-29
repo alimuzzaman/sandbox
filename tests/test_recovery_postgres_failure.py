@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 
 from sandbox.recovery import postgres_helper as helper
 from sandbox.recovery.errors import RecoveryError
+from tests import test_remote_postgres_recovery as postgres_fixtures
 from tests.test_recovery_infisical_profile import infisical
-from tests.test_remote_postgres_recovery import RemotePostgresRecoveryTests, source
 
 CANARY = 'private-row-canary'
 
@@ -112,9 +112,9 @@ class HelperFailureLineTests(unittest.TestCase):
 class TransportFailureTests(unittest.TestCase):
     def invoke(self, **result):
         process = lambda *_args, **_kwargs: SimpleNamespace(**{'stdout': b'', 'stderr': b'', **result})
-        transport = RemotePostgresRecoveryTests._transport(self, process=process)
+        transport = postgres_fixtures.RemotePostgresRecoveryTests._transport(self, process=process)
         with self.assertRaises(RecoveryError) as raised:
-            transport.invoke(source(), 'observe', 'a' * 64)
+            transport.invoke(postgres_fixtures.source(), 'observe', 'a' * 64)
         return raised.exception
 
     def test_helper_failure_line_becomes_message_and_detail(self):

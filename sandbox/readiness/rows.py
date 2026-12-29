@@ -85,26 +85,32 @@ def registration(error_code: str | None, name: str | None, *,
 
 
 def reachability(ssh_run: Callable, remote: dict, name: str) -> dict:
+    from sandbox.transports.remote_jobs import ssh_connect_timed_out
+
     try:
         result = ssh_run(remote, "true", timeout=REACHABILITY_TIMEOUT)
     except subprocess.TimeoutExpired:
         return row("reachability", "unknown", probe_state="timeout",
-                   remedy=f"./sb remote list")
+                   remedy=f"./sb remote readiness {name}")
     except Exception:
         return row("reachability", "unknown", probe_state="unavailable",
                    remedy="./sb remote list")
     if getattr(result, "returncode", 1) == 0:
         return row("reachability", "ready")
+    if ssh_connect_timed_out(result):
+        return row("reachability", "unknown", probe_state="timeout",
+                   remedy=f"./sb remote readiness {name}")
     # ssh exits 255 for refused connections and failed authentication.
     return row("reachability", "not_ready",
                reason="ssh_refused" if getattr(result, "returncode", 1) == 255 else "ssh_failed",
                remedy="./sb remote list")
 
 
-def runtime_compatibility(service_status: Callable, remote: dict,
-                          name: str) -> tuple[dict, str | None]:
+def runtime_compatibility(
+    service_status: Callable, remote: dict, name: str, *, verify_legacy_jobs: Callable | None = None,
+) -> tuple[dict, str | None]:
     """The 061 verdict for the installed runtime, plus its revision."""
-    from sandbox.remote_runtime.verdict import admitted
+    from sandbox.remote_runtime.verdict import EXACT_ONLY, admitted
     try:
         status = service_status(remote)
     except Exception:
@@ -125,6 +131,20 @@ def runtime_compatibility(service_status: Callable, remote: dict,
                    remedy=f"./sb remote service status {name}"), revision
     if ok:
         return row("runtime_compatibility", "ready"), revision
+    verdict = status.get("compatibility")
+    if (state == EXACT_ONLY and isinstance(verdict, dict)
+            and verdict.get("strict") is False
+            and verdict.get("reason") == "undeclared_runtime_requires_exact_revision"
+            and remote.get("joined") is not True and revision and verify_legacy_jobs is not None):
+        # Older provisioned SSH runtimes may serve the job contracts without a
+        # protocol declaration in the service unit. Verify them on the installed
+        # CLI with the recorded ownership marker and the observed revision.
+        try:
+            verify_legacy_jobs(name, installed_revision=revision)
+        except Exception:
+            pass
+        else:
+            return row("runtime_compatibility", "ready"), revision
     if state in (None, "unavailable", "unknown"):
         return row("runtime_compatibility", "unknown", probe_state="unavailable",
                    remedy=f"./sb remote service status {name}"), revision

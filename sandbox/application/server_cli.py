@@ -45,6 +45,15 @@ class ServerCLIDeadlineExpired(ServerCLIUnavailable):
     """The original job's deadline passed; same code, so callers stay unchanged."""
 
 
+def admission_time_left(deadline: float | None, limit: float) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ServerCLIDeadlineExpired('server CLI admission budget expired')
+    return min(remaining, limit)
+
+
 class ServerCLIEffectUnknown(RuntimeError):
     code = 'server_cli_effect_unknown'
     completion_unknown = True
@@ -228,7 +237,11 @@ def capabilities() -> dict:
     from sandbox.hosting.source_repair import CONTRACT as SOURCE_REPAIR_CONTRACT
     from sandbox.hosting.publisher_proof import contract_available as publisher_proof_available, CONTRACT as PUBLISHER_PROOF_CONTRACT
     from sandbox.hosting.server_login_url import CONTRACT as LOGIN_URL_CONTRACT
-    from sandbox.hosting.server_share import CONTRACT as SHARE_CONTRACT, STACK_CONTRACT as SHARE_STACK_CONTRACT
+    from sandbox.hosting.server_share import (
+        CONTRACT as SHARE_CONTRACT,
+        MAIL_CONTRACT as SHARE_MAIL_CONTRACT,
+        STACK_CONTRACT as SHARE_STACK_CONTRACT,
+    )
     from sandbox.workspaces.staged_source import CONTRACT as STAGED_SOURCE_CONTRACT
     return {'schema_version': 1, 'ok': True, 'target_identity': owner.target_identity,
             'ownership_marker': owner.ownership_marker, 'runtime_revision': revision,
@@ -241,7 +254,7 @@ def capabilities() -> dict:
             'server_cli_apply_capabilities': [SOURCE_BRANCH_CONTRACT, NESTED_APPLY_CONTRACT] if source_branch_contract_available() else [],
             # Its own key: `capabilities` admits only contracts every controller knows.
             'host_login_url_capabilities': [LOGIN_URL_CONTRACT],
-            'host_share_capabilities': [SHARE_CONTRACT, SHARE_STACK_CONTRACT],
+            'host_share_capabilities': [SHARE_CONTRACT, SHARE_STACK_CONTRACT, SHARE_MAIL_CONTRACT],
             'staged_source_capabilities': [STAGED_SOURCE_CONTRACT],
             'capabilities': ['job.exec', 'job.execution-policy.v1', ACCEPTANCE_CONTRACT, CONTRACT] +
                 (['job.source-content.v1'] if '--source-content-digest' in parser._option_string_actions
@@ -688,12 +701,13 @@ def dispatch_server_cli(remote_name: str, argv, *, project_dir: str,
                         request_id: str, timeout_seconds: int = 900,
                         source_ref: str | None = None, required_capabilities: tuple[str, ...] = (),
                         source_branch_bound: bool = False, nested_apply: bool = False,
-                        without_source: bool = False) -> dict:
+                        without_source: bool = False, deadline: float | None = None) -> dict:
     """Submit before controller host/CI/provider-secret preflight.
 
     ``without_source`` is for a command that reads no checkout: nothing is
     uploaded, and each request has its own workspace label. Jobs that share a
     label run one at a time, so a read would wait for a long ``destroy``.
+    A caller may supply a monotonic admission deadline for no-source jobs.
 
     Returns the original remote durable acceptance receipt; never retries an
     unknown acceptance, streams child stdio, or invokes a self remote alias.
@@ -713,6 +727,8 @@ def dispatch_server_cli(remote_name: str, argv, *, project_dir: str,
         raise ValueError('server CLI source ref must be an exact resolved commit')
     if not request_id:
         raise ValueError('server CLI requires the original request identity')
+    if deadline is not None and not without_source:
+        raise ValueError('a bounded server CLI admission requires a no-source job')
     # JobSubmission validates all caller input before lookup or transport.
     root = str(Path(project_dir).resolve())
     canonical = project_identity({'root': root})
@@ -730,7 +746,8 @@ def dispatch_server_cli(remote_name: str, argv, *, project_dir: str,
         stall_seconds=policy.stall_seconds, cancel_grace_seconds=policy.cancel_grace_seconds,
         cancel_on_stall=policy.cancel_on_stall, cleanup_policy=policy.cleanup_policy,
         execution_policy_provenance=policy.provenance)
-    entry = _remote.get_remote(remote_name)
+    budget = {} if deadline is None else {'budget_seconds': admission_time_left(deadline, 15)}
+    entry = _remote.get_remote(remote_name, **budget)
     if not isinstance(entry, dict) or entry.get('joined') is not True or entry.get('control_transport') != 'tailscale':
         raise ServerCLIUnavailable('server CLI requires an admitted joined Tailnet registration')
     from sandbox.hosting.phase_timing import PhaseClock, stderr_emit
@@ -741,23 +758,25 @@ def dispatch_server_cli(remote_name: str, argv, *, project_dir: str,
                 remote_name, entry, submission, clock=clock, source_ref=source_ref,
                 required_capabilities=required_capabilities,
                 source_branch_bound=source_branch_bound, nested_apply=nested_apply,
-                without_source=without_source)
+                without_source=without_source, deadline=deadline)
     finally:
         clock.finish()
 
 
 def _dispatch_server_cli_selected(remote_name, entry, submission, *, clock, source_ref,
                                   required_capabilities, source_branch_bound, nested_apply,
-                                  without_source=False):
+                                  without_source=False, deadline=None):
     from sandbox.core import _remote
     from sandbox.transports.remote_jobs import (
         RemoteJobTransport, RemoteJobTransportError, TailnetSshCheckRequired, TailnetSshDenied)
     from sandbox.resources.context import authenticated_target_identity
     clock.lap('identity')
-    identity = authenticated_target_identity(remote_name)
+    budget = {} if deadline is None else {'budget_seconds': admission_time_left(deadline, 15)}
+    identity = authenticated_target_identity(remote_name, **budget)
     # A fresh identity read may have safely reconnected the observed revision
     # cache. Use that current registration, preserving the original owner pin.
-    current = _remote.get_remote(remote_name)
+    budget = {} if deadline is None else {'budget_seconds': admission_time_left(deadline, 15)}
+    current = _remote.get_remote(remote_name, **budget)
     if (not isinstance(current, dict) or current.get('joined') is not True
             or current.get('control_transport') != 'tailscale'
             or (current.get('mcp_service') or {}).get('ownership_marker') !=
@@ -775,7 +794,8 @@ def _dispatch_server_cli_selected(remote_name, entry, submission, *, clock, sour
     transport.phase = clock.lap
     clock.lap('capabilities')
     try:
-        observed = transport.control(remote_name, ['job-capabilities'])
+        budget = {} if deadline is None else {'deadline': deadline}
+        observed = transport.control(remote_name, ['job-capabilities'], **budget)
     except (TailnetSshDenied, TailnetSshCheckRequired):
         raise
     except RemoteJobTransportError:
@@ -813,4 +833,4 @@ def _dispatch_server_cli_selected(remote_name, entry, submission, *, clock, sour
     for field, value in routing.items():
         if not selected.get(field):
             selected[field] = value
-    return transport.submit_server_cli(submission, selected, observed, without_source=without_source)
+    return transport.submit_server_cli(submission, selected, observed, without_source=without_source, **budget)

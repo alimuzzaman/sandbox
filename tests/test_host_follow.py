@@ -972,7 +972,7 @@ class TickTests(FollowCase):
         self.assertEqual((answer["ok"], answer["poll"], answer["attempt"]), (True, row, None))
 
 
-class AttemptTests(FollowCase):
+class _AttemptFixture(FollowCase):
     def setUp(self):
         super().setUp()
         self.add()
@@ -1031,6 +1031,8 @@ class AttemptTests(FollowCase):
         self.store.audit("attempt_submitted", "dev", actor="follower", attempt=attempt_id, job_id=job_id)
         return nested_request_id(job_id, f"follow-dev-{attempt_id}-apply")
 
+
+class AttemptTests(_AttemptFixture):
     def test_a_successful_attempt_prepares_plans_confirms_waits_and_records_applied_heads(self):
         result = self.run_attempt()
         self.assertTrue(result["ok"])
@@ -1236,7 +1238,7 @@ class AttemptTests(FollowCase):
         self.assertIsNone(follow_apply.follow_source({**record, "template": "{dir}/stack.yml"}, self.heads))
 
 
-class InterruptedPredecessorTests(AttemptTests):
+class InterruptedPredecessorTests(_AttemptFixture):
     """feedback 4c09145b: an attempt interrupted mid-apply fenced every later one."""
 
     def test_the_follows_own_interrupted_delivery_is_retired_and_the_apply_goes_on(self):
@@ -1619,6 +1621,27 @@ class PrepareRunnerTests(unittest.TestCase):
         path = self.work / "prepare.py"
         path.write_text("import os, signal, sys, time\n" + body)
         return [sys.executable, "-I", str(path)]
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS process filters")
+    def test_prepare_without_waitid_leaves_exit_code_for_the_owner(self):
+        from sandbox.hosting.follow import apply
+        with subprocess.Popen(self.script("sys.exit(7)"), cwd=self.work,
+                              env=synthetic_environment(), start_new_session=True) as child:
+            with patch.object(apply, "os", SimpleNamespace(strerror=os.strerror)):
+                self.assertTrue(apply._wait(child, time.monotonic() + 10, []))
+                self.assertTrue(apply._exited(child))
+            self.assertIsNone(child.returncode)
+            self.assertEqual(child.wait(timeout=5), 7)
+
+    def test_exit_probe_failure_still_escalates_and_reaps(self):
+        from sandbox.hosting.follow import apply
+        calls = []
+        child = SimpleNamespace(pid=42, wait=lambda: calls.append("reap"))
+        with patch.object(apply, "_exited", side_effect=OSError("probe failed")), \
+                patch.object(os, "killpg", side_effect=lambda pid, sig: calls.append((pid, sig))), \
+                self.assertRaisesRegex(OSError, "probe failed"):
+            apply._stop_group(child, 0)
+        self.assertEqual(calls, [(42, signal.SIGTERM), (42, signal.SIGKILL), "reap"])
 
     def test_arguments_reach_the_program_without_a_shell(self):
         argv = self.script("open('out.txt', 'w').write('\\n'.join(sys.argv[1:]) + '\\n' + os.getcwd())\n")

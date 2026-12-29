@@ -50,8 +50,7 @@ function renderField(f: ModalField): string {
       border-brdin dark:border-neutral-700 p-1">${items
       || `<div class="text-[12px] text-neutral-400 px-2 py-1">none available</div>`}</div>`;
   }
-  const oninput = f.oninput ? ` oninput="${esc(f.oninput)}"` : "";
-  return `<input data-k="${f.key}" data-field="${esc(f.key || "")}"${oninput}
+  return `<input data-k="${f.key}" data-field="${esc(f.key || "")}"
     placeholder="${esc(f.placeholder || "")}" value="${esc((f.value as string) || "")}"
     class="w-full px-3 py-1.5 rounded border border-brdin dark:border-neutral-700 bg-app
     dark:bg-neutral-900 text-[13px] focus:border-accent outline-none">`;
@@ -102,8 +101,8 @@ export function modalValues(): ModalResult {
 }
 
 export function initModal(): void {
-  ($("mCancel") as HTMLButtonElement).onclick = () => closeModal(null);
-  ($("mOk") as HTMLButtonElement).onclick = () => closeModal(modalValues());
+  $("mCancel").addEventListener("click", () => closeModal(null));
+  $("mOk").addEventListener("click", () => closeModal(modalValues()));
   $("modal").addEventListener("keydown", (e) => {
     if (e.key === "Escape") { e.preventDefault(); closeModal(null); }
     // Buttons keep their native Enter behavior, especially Cancel.

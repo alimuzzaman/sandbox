@@ -176,11 +176,12 @@ development, and isolated labels for matrix cells:
 ./sb job-metrics JOB --remote NAME --limit 500 --json
 ```
 
-`sb e2e --remote` needs Node.js on the server. It asks first, and without Node it
-fails with `playwright_node_missing` (exit 1) before it uploads anything or starts a
-job. The Node has to be on the PATH of a plain `ssh` command: these jobs do not read
-login files such as `~/.profile`. Otherwise it returns when the jobs are accepted, not when the tests end; run the
-wait command it prints to get the result.
+`sb e2e --remote` returns once the isolated shard jobs are accepted. Run the
+printed wait command to get their results. Each shard checks the server's
+Playwright toolchain and can fall back to Sandbox's versioned Docker runner
+when Node, npm tooling, or browser dependencies are missing. The fallback
+uses a root npm or pnpm lockfile and reports setup failures in the shard job
+before provisioning WordPress. See [E2E browser preflight](e2e-browser-preflight.md).
 
 Remote `exec` without `--detach` waits for the accepted job's terminal status and
 exits nonzero unless the job succeeded. On an attached human terminal it prints
@@ -206,17 +207,25 @@ Plain output prints them on stderr, so stdout keeps the bare job ID.
   time limit, at most 7200. Use it where a command can run in the background. A job
   whose limit is 300 seconds or less gets only `resume_cmd`.
 
-Both exit 0 when the job and its children succeeded, 1 when one failed, and 75 while the
-job is still running. After 75, run `resume_cmd` again; never submit the job again.
-`--wait-timeout` is another name for `--max-seconds`. A wait on a remote job reads the
-status every 2 seconds for the first two minutes, then every 10 to 20 seconds.
+Both exit 0 when the job and its children succeeded, 1 when one failed, and 75 when the
+job is still running or status reads are unavailable. After 75, run `resume_cmd` again.
+`job-start --wait` prints the accepted job ID and resume command on stderr before it
+starts waiting, including with `--json`, so an interrupted wait can be resumed.
+`--wait-timeout` is another name for `--max-seconds`. Remote status reads start at
+two-second intervals and back off to at most 20 seconds while the state is unchanged.
+State changes and newly followed children start again at two seconds. The parent,
+children and final diagnostic reads share one wait budget. A remote read also spends
+that budget on registration metadata lookup, control transport and SSH setup.
 
 `sb host stack up`, `sb host stack down` and `sb host apply` also accept `--wait`. It
-waits up to 480 seconds for the server job and its apply job, then prints one document:
+has up to 480 seconds to observe the server job and its apply job and read their
+retained output. It prints one document with
 the receipt, the outcome, and the command's own result under `result`. The exit codes
 are the same. Without `--wait` these commands print the receipt and return at once.
 On a joined remote `sb host status --name` and `sb host plan --name` always wait, and
-print the command's own answer in place of that document.
+print the command's own answer in place of that document. If a successful read job's
+complete answer cannot be retrieved in time, the command reports
+`host_result_unavailable` with the job ID so its retained output can be read separately.
 
 ### The digest of a finished job's log
 
@@ -244,6 +253,8 @@ of the log.
 - A matrix parent does not carry the digests of its children. Read the child's status.
 
 `job-output --stream` is for retained `combined`, `stdout`, and `stderr` logs.
+Output belongs to the job ID, even when successive jobs reuse a workspace.
+Remote reads reject pages whose job ID or stream differs from the request.
 Resource samples are a separate bounded control-plane document retrieved with
 `job-metrics`; use `job-status` for the live health summary.
 
@@ -512,6 +523,15 @@ prints the remedy. `ensure --remote` checks readiness before its own
 reachability guard. `unknown` and `not_applicable` never refuse; capacity
 admission still runs during the deploy. A probe still running at the 60 s
 deadline runs on a daemon thread and never delays the answer or the exit.
+An OpenSSH connection timeout reports `reachability: unknown` with
+`probe_state: timeout`. Job control reports `remote_ssh_timeout` and keeps
+uncertain submission acknowledgements as `acceptance_unknown`. A confirmed
+receipt can be resumed with `job-status`, and an uncertain acknowledgement
+can be inspected by request ID.
+A provisioned, unjoined remote whose unit predates protocol declarations can
+pass job readiness when its installed CLI reports the required job contracts
+and matches the recorded ownership marker and observed runtime revision.
+This readiness check applies when strict runtime mode is disabled.
 A capacity verdict is published before its optional range proposal, so a
 slow proposal never hides a completed `not_ready`. Ownership repair is
 `not_applicable` when the remote's registry holds no instance for the
@@ -762,6 +782,16 @@ job, because `job-output` can remove parts of base64 text. For example, in
 ./sb job-artifact-get CHILD ARTIFACT --remote NAME --output-file report.pdf
 ```
 
+`--output-file` reads the full artifact in bounded pages and verifies the
+retained size and SHA-256 before atomically replacing the destination with an
+owner-only file. A failed transfer preserves an existing destination. For
+remote downloads, `--max-bytes` controls page size up to 512 KiB per page.
+
+The verified file download keeps encoded pages inside the transfer path and
+writes artifact bytes only to the destination file. Artifact metadata and
+inline remote reads continue through the usual response redaction, and
+`job-output` continues to redact retained logs.
+
 ## Health and recovery
 
 Status separates lifecycle from health. A quiet process is not failed; suspected
@@ -840,9 +870,12 @@ sync). A server-CLI command refused by a busy lock reports `server_cli_source_bu
 (`acceptance: not_accepted`, `source_busy: true`) when Sandbox generated its request id;
 with your own `--request-id` it stays `server_cli_acceptance_unknown` (an earlier
 attempt with that id may have been accepted) and adds `source_busy: true`. Any other failure while publishing the source (the working directory is not a git checkout, the remote's Docker network capacity or storage floor refuses it) also happens before submission: with a generated request id it reports `acceptance: not_accepted` with its own code (an admission refusal's redacted envelope under `detail`, otherwise `server_cli_source_unavailable`); with your own `--request-id` it stays unknown. Two
-checkouts with the same directory name share one `deploy-src/<name>` tree and so one
-lock; give one of them `"deploySlug"` in its `sandbox.config.json`
-(docs/sandbox-config-reference.md) to publish it to its own tree. To do the same by hand:
+checkouts with the same deployment name share one `deploy-src/<name>` tree and
+lock. Compose linked worktrees default to the primary checkout's name. Set
+`"deploySlug"` in `sandbox.config.json` to pin a legacy worktree binding or
+select a distinct deploy tree. [Remote deploy path](sandbox-config-reference.md#remote-deploy-path-deployslug)
+
+To inspect or reconcile materialization by hand:
 
 ```sh
 ./sb remote materialization inspect   team-dev --project-dir . [--operation-id OP]

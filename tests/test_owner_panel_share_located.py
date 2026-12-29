@@ -25,7 +25,7 @@ OTHER_SOURCE = "b3RoZXIgcnVudGltZQ=="
 LINK = "l-" + "1" * 32
 
 
-class LocatedShareTests(base.SettleTests):
+class LocatedShareTests(base._SettlementFixture):
     def setUp(self):
         super().setUp()
         resolved = str(gate.Path(self.owner.sandbox_home).resolve())
@@ -352,12 +352,6 @@ class LocatedShareTests(base.SettleTests):
         self.assertEqual(result["code"], "share_cleanup_pending")
         self.assertTrue(lease.exists())
         self.assertEqual(self.calls, [])
-
-
-def load_tests(loader, standard_tests, pattern):
-    """Only this module's tests; the borrowed fixtures' own tests run in their module."""
-    return unittest.TestSuite(LocatedShareTests(name) for name in sorted(vars(LocatedShareTests))
-                              if name.startswith("test_"))
 
 
 if __name__ == "__main__":

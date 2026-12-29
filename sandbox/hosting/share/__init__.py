@@ -34,6 +34,8 @@ from typing import Literal
 SHARE_ENTRY = "share"
 LINK_PREFIX = "/s/"
 STACK_PAGE_PATH = "/__sandbox/stack"
+MAIL_ENTRY = "mail"
+MAIL_PATH_PREFIX = "/mail/"
 ROBOTS_TAG = "noindex, nofollow, noarchive"
 INDEXING_VALUES = ("noindex", "public")
 MIN_TTL_SECONDS = 60
@@ -60,7 +62,7 @@ _TTL_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 _SCOPE_CHARS = re.compile(r"/[A-Za-z0-9._~!$&'()*+,=:@%/-]*")
 _UNSAFE_RAW = ("%2f", "%5c", "%2e", "%00", "%25", "\\", ";", "//", "#")
 
-ShareKind = Literal["site", "stack"]
+ShareKind = Literal["site", "stack", "mail"]
 
 
 class ShareRefusal(Exception):
@@ -177,6 +179,8 @@ def clamp_expiry(issued_at: int, ttl_seconds: int, ends_at: int) -> tuple[int, b
 
 
 def _record(request: LinkRequest, link_id: str, token_sha256: str, issued_at: int, expires_at: int) -> dict:
+    if request.kind == "mail" and (request.entry != SHARE_ENTRY or request.scope != MAIL_PATH_PREFIX):
+        raise ShareRefusal("share_scope_invalid", "an inbox link requires the share entry and /mail/ scope")
     return {"schema": "sandbox.share-link.v2", "entry": request.entry, "id": link_id,
             "token_sha256": token_sha256, "issued_at": issued_at,
             "expires_at": expires_at, "uses": request.uses, "scope": request.scope,
@@ -195,6 +199,16 @@ def _lifetime(request: LinkRequest, now: float, ends_at: int) -> tuple[int, int,
         raise ShareRefusal("login_service_expired",
                            "the gate's enabled_until is less than a minute away; extend it and apply")
     return issued, expires, clamped
+
+
+def mail_request(*, ttl: object = None, uses: object = None) -> LinkRequest:
+    return LinkRequest(entry=SHARE_ENTRY, kind="mail", scope=MAIL_PATH_PREFIX,
+                       ttl_seconds=parse_ttl(ttl), uses=parse_uses(uses))
+
+
+def check_inbox_options(*, entry=None, path=None, email=None) -> None:
+    if any(value is not None for value in (entry, path, email)):
+        raise ShareRefusal("share_options_conflict", "--inbox fixes the scope and does not take --entry, --path or --email")
 
 
 def mint(request: LinkRequest, *, now: float, ends_at: int) -> MintedLink:

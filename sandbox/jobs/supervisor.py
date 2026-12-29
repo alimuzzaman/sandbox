@@ -18,7 +18,7 @@ from pathlib import Path
 from . import digest
 from .models import CI_MAX_AGE_SECONDS, Health, Lifecycle
 from .output import JobOutputStore, OutputError
-from .process import capture_process_identity
+from .process import capture_process_identity, group_members as _group_members, signal_process_group
 from .registry import JobRepository
 from .storage import JobStorage
 from .artifacts import collect as collect_artifacts
@@ -582,21 +582,6 @@ def _drain_selector(selector: selectors.DefaultSelector, output: JobOutputStore,
     return True
 
 
-def _group_members(process_group_id: int) -> list[tuple[int, str]]:
-    """Observe group membership without reaping its launch-owned PID anchor."""
-    result = subprocess.run(
-        ["ps", "-axo", "pid=,pgid=,stat="], capture_output=True, text=True,
-        timeout=2, check=True,
-        env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})
-    members = []
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
-            if int(parts[1]) == process_group_id:
-                members.append((int(parts[0]), parts[2]))
-    return members
-
-
 def _group_state(command: subprocess.Popen) -> tuple[bool, bool, list[int]]:
     """Return (leader_alive, any_group_running, active_descendants) for command's launch group."""
     members = _group_members(command.pid)
@@ -1138,12 +1123,9 @@ def _run_managed_native(descriptor, repository, output: JobOutputStore) -> int:
 
 def _signal_group(process_group_id: int, signal_number: int) -> None:
     """Signal the launch-owned group without converting an exit race to failure."""
-    try:
-        os.killpg(process_group_id, signal_number)
-    except ProcessLookupError:
-        # The deadline check and signal can race normal child completion. The
-        # subsequent ``wait`` observes the actual result and finalizes it.
-        pass
+    # The deadline check and signal can race normal child completion. The
+    # subsequent ``wait`` observes the actual result and finalizes it.
+    signal_process_group(process_group_id, signal_number)
 
 
 def main(argv=None) -> int:

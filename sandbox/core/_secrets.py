@@ -366,7 +366,8 @@ def write_hosting_binding_metadata(target_key: str, values: dict[str, str], *,
                                     path: Path | None = None,
                                     secret_path: Path | None = None,
                                     key_path: Path | None = None,
-                                    prepared: dict | None = None) -> dict:
+                                    prepared: dict | None = None,
+                                    provider_bound: bool = False) -> dict:
     """Persist broker-owned opaque bindings without persisting secret material."""
     from sandbox.core._paths import RUNTIME_DIR
     from sandbox.hosting.recovery.models import secret_binding_identities
@@ -383,7 +384,7 @@ def write_hosting_binding_metadata(target_key: str, values: dict[str, str], *,
     metadata = _build_hosting_binding_metadata(
         target_digest, values, key=key, key_version=key_version,
         revision=revision, created_at=created_at, secret_path=secret_path,
-        key_path=key_path)
+        key_path=key_path, provider_bound=provider_bound)
     if prepared is not None and metadata != prepared:
         raise ValueError("hosting secret binding metadata changed before publication")
     _ensure_directory_durable(root)
@@ -426,17 +427,18 @@ def _next_hosting_binding_revision(destination: Path) -> int:
 def _build_hosting_binding_metadata(target_digest: str, values: dict[str, str], *,
                                     key: bytes, key_version: str, revision: int,
                                     created_at: int, secret_path: Path | None,
-                                    key_path: Path | None) -> dict:
+                                    key_path: Path | None, provider_bound: bool) -> dict:
     from sandbox.hosting.recovery.models import secret_binding_identities
 
     if (not isinstance(key_version, str) or
             re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}", key_version) is None):
         raise ValueError("secret binding key version is invalid")
-    secret_epoch = _secret_file_epoch(secret_path)
-    if secret_epoch is None:
+    needs_file = bool(values) or not provider_bound
+    secret_epoch = _secret_file_epoch(secret_path) if needs_file else None
+    if needs_file and secret_epoch is None:
         raise ValueError("hosting secret source is unavailable or unsafe")
     metadata = {
-        "schema_version": 1, "target_digest": "sha256:" + target_digest,
+        "schema_version": 2 if provider_bound else 1, "target_digest": "sha256:" + target_digest,
         "revision": revision, "key_version": key_version,
         "key_identity": "sha256:" + hashlib.sha256(key).hexdigest(),
         "bindings": secret_binding_identities(
@@ -446,6 +448,8 @@ def _build_hosting_binding_metadata(target_digest: str, values: dict[str, str], 
             name for name in values if os.environ.get(name) is not None),
         "created_at": created_at,
     }
+    if provider_bound:
+        metadata["provider_bound"] = True
     metadata["metadata_id"] = _metadata_digest(metadata)
     return metadata
 
@@ -455,7 +459,8 @@ def prospective_hosting_binding_reference(target_key: str,
                                            key: bytes, key_version: str,
                                            path: Path | None = None,
                                            secret_path: Path | None = None,
-                                           key_path: Path | None = None) -> dict:
+                                           key_path: Path | None = None,
+                                           provider_bound: bool = False) -> dict:
     """Compute exact next broker metadata without writing any authority."""
     from sandbox.core._paths import RUNTIME_DIR
     root = Path(path or (RUNTIME_DIR / "hosting" / "secret-bindings")).expanduser()
@@ -467,7 +472,7 @@ def prospective_hosting_binding_reference(target_key: str,
     return _build_hosting_binding_metadata(
         target_digest, values, key=key, key_version=key_version,
         revision=revision, created_at=int(time.time()), secret_path=secret_path,
-        key_path=key_path)
+        key_path=key_path, provider_bound=provider_bound)
 
 
 def _bindings_still_hold(metadata: dict, secret_path: Path | None, epoch: dict,
@@ -580,12 +585,26 @@ def read_hosting_binding_metadata(target_key: str, *, path: Path | None = None,
     required = {"schema_version", "target_digest", "revision", "key_version",
                 "key_identity", "bindings", "secret_file_epoch",
                 "environment_backed", "created_at", "metadata_id"}
-    if not isinstance(metadata, dict) or set(metadata) != required:
+    if not isinstance(metadata, dict):
         raise ValueError("hosting secret binding metadata is invalid")
+    provider_bound = metadata.get("provider_bound") is True
+    if provider_bound:
+        required.add("provider_bound")
+    if set(metadata) != required:
+        raise ValueError("hosting secret binding metadata is invalid")
+    if provider_bound and not compare_values:
+        raise ValueError("hosting secret binding recovery is unavailable for provider-backed inputs")
     claimed = metadata.pop("metadata_id", None) if isinstance(metadata, dict) else None
     revision = metadata.get("revision")
     bindings = metadata.get("bindings")
     epoch = metadata.get("secret_file_epoch")
+    needs_file = not provider_bound or bindings != []
+    epoch_valid = (
+        isinstance(epoch, dict)
+        and set(epoch) == {"device", "inode", "size", "mtime_ns", "ctime_ns"}
+        and all(isinstance(item, int) and not isinstance(item, bool) and item >= 0
+                for item in epoch.values())
+    ) if needs_file else epoch is None
     shape_valid = (
         isinstance(revision, int) and not isinstance(revision, bool) and
         1 <= revision <= MAX_HOSTING_BINDING_REVISION and
@@ -599,25 +618,22 @@ def read_hosting_binding_metadata(target_key: str, *, path: Path | None = None,
             re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest", ""))
             for item in bindings) and
         len({item["reference"] for item in bindings}) == len(bindings) and
-        isinstance(epoch, dict) and
-        set(epoch) == {"device", "inode", "size", "mtime_ns", "ctime_ns"} and
-        all(isinstance(item, int) and not isinstance(item, bool) and item >= 0
-            for item in epoch.values()) and
+        epoch_valid and
         isinstance(metadata.get("environment_backed"), list) and
         all(isinstance(item, str) for item in metadata["environment_backed"]) and
         re.fullmatch(r"sha256:[0-9a-f]{64}", metadata.get("key_identity", "")) is not None and
         re.fullmatch(r"sha256:[0-9a-f]{64}", claimed or "") is not None)
-    secret_epoch = _secret_file_epoch(secret_path)
+    secret_epoch = _secret_file_epoch(secret_path) if needs_file else None
     try:
         current_key, _current_key_version = hosting_binding_key(key_path, create=False)
     except ValueError:
         current_key = None
     reasons = []
-    if secret_epoch is None:
+    if needs_file and secret_epoch is None:
         reasons.append("secret_file_epoch_missing")
     if current_key is None:
         reasons.append("binding_key_missing")
-    if not shape_valid or metadata.get("schema_version") != 1:
+    if not shape_valid or metadata.get("schema_version") != (2 if provider_bound else 1):
         reasons.append("metadata_shape_invalid")
     if metadata.get("target_digest") != "sha256:" + target_digest:
         reasons.append("target_digest_mismatch")

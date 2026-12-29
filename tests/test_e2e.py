@@ -5,6 +5,7 @@ detection logic. Run from the repo root:
 
     .cli-venv/bin/python -m unittest discover -s tests -v
 """
+import csv
 import sys
 import hashlib
 import tempfile
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import sandbox.commands.e2e as e2e  # noqa: E402
+from sandbox import e2e_toolchain  # noqa: E402
 from sandbox.resources.network_capacity import evaluate_network_capacity  # noqa: E402
 from sandbox.transports.remote_jobs import RemoteJobAdmissionError  # noqa: E402
 
@@ -138,18 +140,6 @@ class TestDurableRemoteE2EShards(unittest.TestCase):
                                       sources={"identity": "project:e2e"})
         self.args = SimpleNamespace(concurrency=2, grep="smoke", keep_on_fail=True,
                                     strict_provision=True, passthrough=["--", "--headed"])
-        # The remote is asked for Node before anything is sent; never over real SSH here.
-        self.node = "node=yes\n"
-        for name, value in (("get_remote", lambda _name: {}),
-                            ("ssh_run", lambda *_args, **_kwargs: self.answer())):
-            patcher = patch(f"sandbox.core._remote.{name}", value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    def answer(self):
-        if isinstance(self.node, Exception):
-            raise self.node
-        return SimpleNamespace(returncode=0, stdout=self.node, stderr="")
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -233,6 +223,7 @@ class TestDurableRemoteE2EShards(unittest.TestCase):
                         kind="remote", project_root=str(self.root), remote_name="vps",
                         workspace_label="e2e-dev", sources={"identity": "project:e2e"})),
                 }), \
+                patch("sandbox.core._remote.ssh_run", side_effect=AssertionError("no caller Node probe")), \
                 patch("sandbox.transports.remote_jobs.RemoteJobTransport", Transport):
             output = StringIO()
             with redirect_stdout(output):
@@ -242,13 +233,16 @@ class TestDurableRemoteE2EShards(unittest.TestCase):
         self.assertEqual(payload["workers"], 2)
         self.assertEqual(len(captured), 2)
 
-    def test_remote_without_node_is_refused_before_anything_is_sent(self):
-        args = SimpleNamespace(project_dir=str(self.root), playwright_config=None,
+    def test_remote_config_outside_checkout_is_refused_before_anything_is_sent(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        config_path = Path(outside.name) / "playwright.config.js"
+        config_path.write_text("module.exports = {};\n")
+        args = SimpleNamespace(project_dir=str(self.root), playwright_config=str(config_path),
                                local=False, remote="vps", workspace=None, timeout=120,
                                workers=1, concurrency=None, grep=None, keep_on_fail=False,
                                strict_provision=False, passthrough=[], json=True,
                                shard_index=None, shard_total=None)
-        self.node = "node=no\n"
         with patch.object(e2e, "_core", return_value=SimpleNamespace(
                 load_project_config=lambda _path: {"root": str(self.root)})), \
                 patch("sandbox.application.context.durable_job_dependencies", return_value={
@@ -264,33 +258,7 @@ class TestDurableRemoteE2EShards(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 1)
         payload = __import__("json").loads(output.getvalue())
         self.assertFalse(payload["ok"])
-        self.assertEqual(payload["error"]["code"], "playwright_node_missing")
-        self.assertIn("No job was started", payload["error"]["message"])
-
-    def test_only_a_clear_no_counts_as_missing_node(self):
-        for answer in ("node=yes\n", "", None, RuntimeError("ssh failed")):
-            with self.subTest(answer=answer):
-                self.node = answer
-                self.assertIsNone(e2e._remote_node_preflight("vps"))
-
-    def test_node_only_a_login_shell_finds_counts_as_missing(self):
-        # Matrix jobs start their argv directly with the plain ssh shell's PATH
-        # (tests/test_remote_ci_jobs.py pins that argv), so such a Node cannot run them.
-        import subprocess
-        tools = self.root / "login-tools"
-        tools.mkdir()
-        (tools / "node").write_text("#!/bin/sh\n")
-        (tools / "node").chmod(0o755)
-        (self.root / ".profile").write_text(f"PATH={tools}:$PATH\n")
-
-        def answer(_remote, command, **_options):
-            return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=20,
-                                  env={"HOME": str(self.root), "PATH": self.path})
-        with patch("sandbox.core._remote.ssh_run", answer):
-            self.path = str(self.root)
-            self.assertEqual(e2e._remote_node_preflight("vps")["code"], "playwright_node_missing")
-            self.path = str(tools)
-            self.assertIsNone(e2e._remote_node_preflight("vps"))
+        self.assertEqual(payload["error"]["code"], "playwright_config_outside_project")
 
     def test_remote_capacity_admission_is_rethrown_for_the_cli_boundary(self):
         decision = evaluate_network_capacity({"status": "partial"}, remote_name="vps")
@@ -370,6 +338,124 @@ class TestAggregateResult(unittest.TestCase):
 
         self.assertEqual(report["failed"], 1)
         self.assertEqual(report["by_worker"][0]["output"], "playwright failure")
+
+
+class TestManagedPlaywright(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.scratch = self.root / ".sandbox-e2e-test"
+        self.scratch.mkdir()
+        self.job_id = "a" * 32
+        self.public_ca = b"-----BEGIN CERTIFICATE-----\nY2VydA==\n-----END CERTIFICATE-----\n"
+        self.runner = e2e_toolchain.ManagedPlaywright(self.root, self.scratch, self.job_id, 25,
+                                                     sandbox_caddy=True)
+
+    @patch("sandbox.e2e_toolchain.exec_docker")
+    def test_prepares_locked_dependencies_before_running_the_correct_shard(self, docker):
+        (self.root / "package-lock.json").touch()
+        docker.return_value = SimpleNamespace(returncode=0, termination_reason=None,
+                                              stdout="playwright passed", stderr="")
+        self.assertIsNone(self.runner.prepare())
+        with patch.object(e2e, "_wait_reachable", return_value=True):
+            report = e2e._run_shard(
+                {"url": "http://localhost:42080"}, {"index": 1, "total": 3}, self.root,
+                self.root / "playwright.config.js", "checkout path", [], 25, False, self.runner)
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["output"], "playwright passed")
+        (prepare, shard) = docker.call_args_list
+        for call in (prepare, shard):
+            self.assertIn(e2e_toolchain.IMAGE, call.args)
+            self.assertIn(f"sandbox.job.cleanup={self.job_id}", call.args)
+            self.assertEqual(call.args[call.args.index("--mount") + 1], f"type=bind,source={self.root},target=/work")
+            self.assertLessEqual(call.kwargs["timeout"], 25)
+        self.assertNotIn("--network=host", prepare.args)
+        self.assertEqual(prepare.args[-5:], ("npm", "ci", "--include=dev", "--no-audit", "--no-fund"))
+        self.assertIn("--network=host", shard.args)
+        self.assertIn("WP_BASE_URL=http://localhost:42080", shard.args)
+        self.assertFalse(any(arg.startswith("NODE_EXTRA_CA_CERTS=") for arg in shard.args))
+        self.assertEqual(shard.args[-8:], ("npx", "--no-install", "playwright", "test", "--shard=2/3",
+                                           "--config=playwright.config.js", "--grep", "checkout path"))
+
+    def test_sandbox_caddy_https_uses_one_public_ca_in_a_temporary_home(self):
+        ca_root = self.root / "ca root"
+        ca_root.mkdir()
+        (ca_root / "rootCA.pem").write_bytes(self.public_ca)
+        url = "https://fixture.tst"
+        homes = []
+
+        def docker(*args, **_options):
+            mount = next(arg for arg in args if "target=/sandbox-e2e-home" in arg)
+            fields = dict(field.split("=", 1) for field in next(csv.reader([mount])))
+            home = Path(fields["source"])
+            homes.append(home)
+            self.assertTrue((home / ".pki/nssdb").is_dir())
+            self.assertEqual((home / "rootCA.pem").read_bytes(), self.public_ca)
+            self.assertIn("HOME=/sandbox-e2e-home", args)
+            self.assertIn("NODE_EXTRA_CA_CERTS=/sandbox-e2e-home/rootCA.pem", args)
+            self.assertIn(f"WP_BASE_URL={url}", args)
+            self.assertFalse(any("ignore-certificate" in arg or "NODE_TLS_REJECT_UNAUTHORIZED" in arg
+                                 for arg in args))
+            return SimpleNamespace(returncode=0, termination_reason=None, stdout="passed", stderr="")
+
+        with patch.object(self.runner, "_certificate_tool", side_effect=[str(ca_root), "", ""]) as tool, \
+             patch.object(e2e_toolchain, "exec_docker", side_effect=docker), \
+             patch.object(e2e, "_wait_reachable", return_value=True):
+            result = e2e._run_shard(
+                {"url": url, "domain": "fixture.tst", "server": "nginx"},
+                {"index": 0, "total": 1}, self.root, None, None, [], 25, False, self.runner)
+        self.assertEqual(result["status"], "passed")
+        (home,) = homes
+        self.assertFalse(home.exists())
+        nss = f"sql:{home / '.pki/nssdb'}"
+        self.assertEqual([call.args for call in tool.call_args_list], [
+            ("mkcert", "-CAROOT"),
+            ("certutil", "-N", "-d", nss, "--empty-password"),
+            ("certutil", "-A", "-d", nss, "-n", "Sandbox local CA", "-t", "C,,", "-a", "-i",
+             str(home / "rootCA.pem")),
+        ])
+
+    def test_other_https_origins_do_not_receive_the_sandbox_ca(self):
+        canonical = {"domain": "fixture.tst", "url": "https://fixture.tst", "server": "nginx"}
+        for caddy, entry in ((False, canonical), (True, dict(canonical, server="herd")),
+                             (True, dict(canonical, url="https://elsewhere.test"))):
+            with self.subTest(caddy=caddy, entry=entry):
+                managed = e2e_toolchain.ManagedPlaywright(self.root, self.scratch, self.job_id, 25,
+                                                         sandbox_caddy=caddy)
+                with patch.object(managed, "_certificate_tool") as tool, \
+                     patch.object(e2e_toolchain, "exec_docker") as docker:
+                    managed.run(["npx", "playwright", "test"], {"SANDBOX_E2E_BASE_URL": entry["url"]},
+                                instance=entry)
+                tool.assert_not_called()
+                self.assertFalse(any(arg.startswith("NODE_EXTRA_CA_CERTS=") for arg in docker.call_args.args))
+
+    def test_symlinked_ca_is_refused_before_the_shard_launches(self):
+        ca_root = self.root / "ca"
+        ca_root.mkdir()
+        unrelated = self.root / "unrelated"
+        unrelated.write_bytes(self.public_ca)
+        (ca_root / "rootCA.pem").symlink_to(unrelated)
+        url = "https://fixture.tst"
+        with patch.object(self.runner, "_certificate_tool", return_value=str(ca_root)) as tool, \
+             patch.object(e2e_toolchain, "exec_docker") as docker:
+            with self.assertRaisesRegex(RuntimeError, "mkcert's public rootCA.pem and NSS certutil"):
+                self.runner.run(["npx", "playwright", "test"], {"SANDBOX_E2E_BASE_URL": url},
+                                instance={"domain": "fixture.tst"})
+        tool.assert_called_once_with("mkcert", "-CAROOT")
+        docker.assert_not_called()
+
+    @patch("sandbox.e2e_toolchain.exec_docker")
+    def test_missing_lock_refuses_before_docker_and_pnpm_failure_is_reported(self, docker):
+        self.assertEqual(self.runner.prepare()["code"], "playwright_lockfile_missing")
+        docker.assert_not_called()
+        (self.root / "pnpm-lock.yaml").touch()
+        docker.return_value = SimpleNamespace(returncode=1, termination_reason=None,
+                                              stdout="", stderr="browser setup failed")
+        problem = self.runner.prepare()
+        self.assertEqual(problem["code"], "playwright_runner_setup_failed")
+        self.assertEqual(problem["detail"], "browser setup failed")
+        self.assertEqual(docker.call_args.args[-4:], ("corepack", "pnpm", "install", "--frozen-lockfile"))
 
 
 if __name__ == "__main__":

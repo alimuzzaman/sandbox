@@ -167,11 +167,12 @@ export function folderScan(index: FolderIndexLike | null | undefined, refresh: I
   return { measured, note: last + next };
 }
 
-export type NavKey = "overview" | "hosting" | "instances" | "usage";
+export type NavKey = "overview" | "hosting" | "instances" | "runs" | "usage" | "settings";
 
 /** Primary sections. A server that hosts apps leads with them. */
 export function navOrder(serverMode: boolean): NavKey[] {
-  return serverMode ? ["hosting", "overview", "instances", "usage"] : ["overview", "instances", "hosting", "usage"];
+  return serverMode ? ["hosting", "overview", "runs", "instances", "usage", "settings"]
+    : ["overview", "instances", "hosting", "runs", "usage", "settings"];
 }
 
 /** "Start all" / "Stop all" act on Sandbox dev instances only; hide them when there are none. */

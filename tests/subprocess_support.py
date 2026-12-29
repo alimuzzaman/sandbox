@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import shlex
 import subprocess
+import sys
 from typing import Any
 
 from sandbox.services.environment import (
@@ -36,3 +38,17 @@ def run_test_process(
         shell=False,
         **kwargs,
     )
+
+
+def python_script(source: str) -> str:
+    """An executable script that runs ``source`` with this Python.
+
+    Not ``env python3``: that can be a version-manager shim, several times
+    slower to start. Not a direct shebang: the kernel splits it at a space in
+    the path. To the shell the first lines are ``exec python "$0" "$@"``, to
+    Python they are a string.
+    """
+    return f"""#!/bin/sh
+'''exec' {shlex.quote(sys.executable)} "$0" "$@"
+' '''
+{source}"""

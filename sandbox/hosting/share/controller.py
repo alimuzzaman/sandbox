@@ -210,6 +210,8 @@ class LocatedRuntime:
             if self.gate_stopped:
                 if verb == "list":
                     return {"ok": True, "links": [], "sessions": []}
+                if extra == ("all", "mail"):
+                    return {"ok": True, "revoked_links": 0, "revoked_sessions": 0}
                 raise login.LoginServiceError("site_link_unknown", "the stopped share gate holds no live link")
             raise ShareRefusal("share_runtime_unknown", "the share gate is not running")
         if self.gate_source is None:

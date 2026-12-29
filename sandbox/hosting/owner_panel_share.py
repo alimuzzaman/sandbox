@@ -50,10 +50,10 @@ def _same_original(grant, original):
         raise gate._refuse("owner_share_original_target_changed")
 
 
-def _audit(store, request, op, *, outcome, link_id=None, expires_at=None, code=None):
+def _audit(store, request, op, *, outcome, link_id=None, expires_at=None, code=None, kind=None):
     # The approved policy admits a panel peer, not a named operator.
     share.append_audit(share.audit_record(op, remote=request.remote, target=f"stack:{request.stack}",
-        entry="share", outcome=outcome, code=code, link_id=link_id, expires_at=expires_at,
+        entry=share.SHARE_ENTRY, kind=kind, outcome=outcome, code=code, link_id=link_id, expires_at=expires_at,
         controller="owner-panel", owner="tailnet-panel"), store.root / "audit.jsonl")
 
 
@@ -191,7 +191,8 @@ def _reconcile(store, request, row, *, effects, cache=None):
                 item["gate_revoked"] = item["gate_replaced"] = True
                 store.save(row)
             elif effects:
-                reply = gate._execute(current, "revoke", row, store, grant_id=item["id"])
+                reply = gate._execute(current, "revoke", row, store, grant_id=item["id"],
+                                      **({"mail_only": True} if row.get("kind") == "mail" else {}))
                 item["gate_revoked"] = True
                 counts["revoked_links"] += reply.get("revoked_links", 0)
                 counts["revoked_sessions"] += reply.get("revoked_sessions", 0)
@@ -206,6 +207,7 @@ def _reconcile(store, request, row, *, effects, cache=None):
             item["status"] = "revoked"
             store.save(row)
             _audit(store, request, "revoke", outcome="ok", link_id=item["id"], expires_at=item["expires_at"],
+                   kind=row.get("kind"),
                    code="gate_replaced" if item.get("gate_replaced") else (
                        "expired" if item["expires_at"] <= time.time() else None))
     if all(item["status"] == "revoked" for item in row["grants"]):
@@ -365,6 +367,42 @@ def _create(store, request, parent, rows):
         return result
 
 
+def _create_mail(store, request, parent):
+    declaration = parent.validated["login_service"]
+    if not login.mail_upstream(declaration):
+        raise ShareRefusal("mail_share_unavailable", "this share gate does not serve Mailpit")
+    spec = share.mail_request()
+    minted = share.mint(spec, now=time.time(), ends_at=login.enabled_until_epoch(declaration))
+    target = f"{parent.snapshot['project']}/{parent.snapshot['environment']}"
+    row = {"id": "a-" + uuid.uuid4().hex, "remote": request.remote, "stack": request.stack,
+           "phase": "prepared", "kind": spec.kind, "expires_at": minted.expires_at,
+           "bindings": [_binding(parent)], "grants": [
+               {"id": minted.link_id, "expires_at": minted.expires_at, "status": "planned",
+                "target": f"{request.remote}/{target}", "wordpress": False}]}
+    item = row["grants"][0]
+    with _held([parent], row):
+        store.save(row)
+        _same_original(parent, row["bindings"][0])
+        row["phase"], item["status"] = "minting", "unknown"
+        store.save(row)
+        audit = {"kind": spec.kind, "link_id": minted.link_id, "expires_at": minted.expires_at}
+        _audit(store, request, "create", outcome="started", **audit)
+        gate._execute(parent, "mint", row, store, grant_id=minted.link_id,
+                      payload={"link": share.link_record(spec, minted), "stack": None,
+                               "config_digest": parent.summary["owner_share"]["gate_config_digest"]})
+        item["status"] = "live"
+        store.save(row)
+        _audit(store, request, "create", outcome="ok", **audit)
+        parent.require_current()
+        row["phase"] = "active"
+        store.save(row)
+        parent.require_current()
+    hostname = declaration["entries"][spec.entry]["hostname"]
+    return {"ok": True, "link": share.share_url(hostname, minted.token), "link_id": minted.link_id,
+            "target": target, "entry": spec.entry, "kind": spec.kind, "scope": spec.scope, "hostname": hostname,
+            "expires_at": minted.expires_at, "expires_clamped": minted.clamped, "uses": spec.uses}
+
+
 def execute(request: gate.PanelRequest):
     if type(request) is not gate.PanelRequest or request._seal is not gate._SEAL:
         raise gate._refuse("panel_request_refused")
@@ -375,6 +413,9 @@ def execute(request: gate.PanelRequest):
         _audit(store, request, request.action, outcome="admitted")
         try:
             if request.action == "create":
+                if request.entry == share.MAIL_ENTRY:
+                    pending = _settle_journal(store, request, rows, {})
+                    return _pending(pending[0]) if pending else _create_mail(store, request, parent)
                 return _create(store, request, parent, rows)
             cache = {}
             if request.action == "list":
@@ -399,6 +440,8 @@ def execute(request: gate.PanelRequest):
             if request.link_id.startswith("s-"):
                 return _revoke_session(store, request, rows, cache)
             originals = [row for row in rows if row.get("grants") and row["grants"][0]["id"] == request.link_id]
+            if not originals:
+                return _revoke_session(store, request, rows, cache, external_mail_link=True)
             if len(originals) != 1:
                 raise gate._refuse("owner_share_original_unavailable")
             return _cleanup(store, request, originals[0], cache)
@@ -424,11 +467,13 @@ def _daemon_changed(rows, cache) -> bool:
     return any(value != cache["docker_daemon"] for value in recorded)
 
 
-def _revoke_session(store, request, rows, cache):
+def _revoke_session(store, request, rows, cache, *, external_mail_link=False):
     # A pending link row does not block a session revoke: no lease is shared.
     _settle_journal(store, request, rows, cache)
     current = gate.locate(request)
     if current.gate_id is None:
+        if external_mail_link:
+            raise gate._refuse("owner_share_original_unavailable")
         if not current.gate_stopped or _daemon_changed(rows, cache):
             # No gate container found by its labels is not proof the session is gone,
             # and neither is a stopped gate on another daemon than the links were made on.
@@ -441,16 +486,24 @@ def _revoke_session(store, request, rows, cache):
     # A settled preliminary list proves observation completed, not that this
     # session belongs to an owner-panel parent grant.
     listing = gate._execute(current, "list", row, store)
-    matches = [item for item in listing.get("sessions", []) if item.get("id") == request.link_id]
-    if len(matches) != 1:
-        raise gate._refuse("owner_share_original_unavailable")
-    link = matches[0]["link"]
-    if len([original for original in rows if original.get("grants")
-            and original["grants"][0]["id"] == link]) != 1:
+    if external_mail_link:
+        link = request.link_id
+    else:
+        matches = [item for item in listing.get("sessions", []) if item.get("id") == request.link_id]
+        if len(matches) != 1:
+            store.finish_observation(row)
+            raise gate._refuse("owner_share_original_unavailable")
+        link = matches[0]["link"]
+    inbox = any(item.get("id") == link and item.get("kind") == "mail"
+                and item.get("scope") == share.MAIL_PATH_PREFIX for item in listing.get("links", []))
+    owners = [original for original in rows if original.get("grants") and original["grants"][0]["id"] == link]
+    if (external_mail_link and not inbox) or (not inbox and len(owners) != 1):
+        store.finish_observation(row)
         raise gate._refuse("owner_share_original_unavailable")
     row["original_parent_link"] = link
     store.save(row)
-    reply = gate._execute(current, "revoke", row, store, grant_id=request.link_id)
+    reply = gate._execute(current, "revoke", row, store, grant_id=request.link_id,
+                          **({"mail_only": True} if inbox else {}))
     store.save(row)
     _audit(store, request, "revoke", outcome="ok", link_id=request.link_id)
     store.finish_observation(row)

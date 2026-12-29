@@ -11,7 +11,6 @@ import shutil
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -179,57 +178,6 @@ def _resolved_project_identity(target) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("resolved target has no canonical project identity")
     return value
-
-
-def _download_artifact_file(destination: str | Path, metadata: dict, fetch) -> dict:
-    """Download every bounded page, then atomically publish verified bytes."""
-    if metadata.get("status", "available") != "available":
-        raise RuntimeError("artifact metadata is unavailable")
-    expected_size = metadata.get("size_bytes")
-    expected_sha = metadata.get("sha256")
-    if isinstance(expected_size, bool) or not isinstance(expected_size, int) or expected_size < 0:
-        raise RuntimeError("artifact size metadata is invalid")
-    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
-        raise RuntimeError("artifact sha256 metadata is invalid")
-    target = Path(destination).expanduser().resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-    digest = hashlib.sha256()
-    offset = 0
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            while offset < expected_size:
-                page = fetch(offset)
-                if not isinstance(page, dict) or not page.get("ok", False):
-                    raise RuntimeError("artifact chunk retrieval failed")
-                if page.get("offset") != offset or page.get("encoding", "base64") != "base64":
-                    raise RuntimeError("artifact chunk offset or encoding mismatch")
-                try:
-                    chunk = base64.b64decode(page.get("data", ""), validate=True)
-                except (ValueError, TypeError) as exc:
-                    raise RuntimeError("artifact chunk base64 is invalid") from exc
-                if page.get("bytes_read") != len(chunk):
-                    raise RuntimeError("artifact chunk size mismatch")
-                if not chunk:
-                    raise RuntimeError("artifact download ended before declared size")
-                if offset + len(chunk) > expected_size:
-                    raise RuntimeError("artifact download exceeds declared size")
-                handle.write(chunk)
-                digest.update(chunk)
-                offset += len(chunk)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if offset != expected_size:
-            raise RuntimeError("artifact size validation failed")
-        actual_sha = digest.hexdigest()
-        if actual_sha != expected_sha:
-            raise RuntimeError("artifact sha256 validation failed")
-        os.replace(temporary, target)
-        return {"ok": True, "artifact_id": metadata.get("artifact_id"),
-                "output_file": str(target), "size_bytes": offset, "sha256": actual_sha}
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 def _resolved_execution_policy(target, args):
@@ -570,9 +518,9 @@ def _remote_status_reader(transport, remote_name: str):
     from sandbox.core._remote import RemoteHomeResolutionTimeout
     from sandbox.transports.remote_jobs import RemoteJobTransportError
 
-    def read(job_id: str) -> dict:
+    def read(job_id: str, *, budget_seconds: float | None = None) -> dict:
         try:
-            return transport.status(remote_name, job_id)
+            return transport.status(remote_name, job_id, budget_seconds=budget_seconds)
         except (RemoteJobTransportError, RemoteHomeResolutionTimeout,
                 subprocess.TimeoutExpired, OSError, RuntimeError, ValueError) as exc:
             raise ObservationReadError(type(exc).__name__) from None
@@ -583,12 +531,22 @@ def _job_observer(read_state, owner, *, remote: str | None, interval: float):
     """``owner`` is the remote transport or the local job service (tail reads)."""
     from sandbox.application.job_wait import TAIL_BYTES, JobObserver
     if remote:
-        read_tail = lambda job_id: owner.read_output(remote, job_id, tail_bytes=TAIL_BYTES)
+        def read_tail(job_id, *, budget_seconds):
+            return owner.read_output(remote, job_id, tail_bytes=TAIL_BYTES,
+                                     budget_seconds=budget_seconds)
     else:
         read_tail = lambda job_id: owner.read_output(job_id, OutputQuery(tail_bytes=TAIL_BYTES))
         read_local = read_state
-        read_state = lambda job_id: digest.attach(read_local(job_id), owner)
-    return JobObserver(read_state, remote=remote, read_tail=read_tail, interval=interval)
+
+        def read_state(job_id):
+            from sandbox.application.job_wait import ObservationReadError
+            try:
+                return digest.attach(read_local(job_id), owner)
+            except JobNotFound:
+                raise ObservationReadError("job not found") from None
+
+    return JobObserver(read_state, remote=remote, read_tail=read_tail, interval=interval,
+                       bounded_reads=bool(remote))
 
 
 @_remote_home_cached
@@ -769,7 +727,7 @@ def cmd_job_start(_cfg, args) -> None:
         interval = .2
     waited = bool(getattr(args, "wait", False))
     if waited:
-        # Bounded (default 300 s, at most 480 s): a job still running comes
+        # Bounded (default 300 s, at most 7200 s): a job still running comes
         # back as status=pending with a resume_cmd and exit 75, never as an
         # open wait.
         from sandbox.application.job_wait import wait_for_receipt
@@ -778,7 +736,7 @@ def cmd_job_start(_cfg, args) -> None:
         accepted["result"] = wait_for_receipt(
             accepted, observer, budget_seconds=getattr(args, "wait_timeout", None),
             request_id=getattr(args, "request_id", None),
-            announce=not getattr(args, "json", False))
+            announce=True)
     if not waited and not server_cli and not remote_receiver:
         # Only the CLI a person runs names the next command. A receipt that
         # goes back to a controller keeps its recorded shape.
@@ -1219,6 +1177,8 @@ def cmd_job_artifacts(_cfg, args) -> None:
 def cmd_job_artifact_get(_cfg, args) -> None:
     query = ArtifactQuery(artifact_id=args.artifact_id, offset=args.offset,
                           max_bytes=args.max_bytes, encoding="base64")
+    if args.output_file and query.offset:
+        raise RuntimeError("--offset cannot be combined with --output-file")
     transport = None
     service = None
     if args.remote:
@@ -1234,25 +1194,36 @@ def cmd_job_artifact_get(_cfg, args) -> None:
     if metadata is None:
         raise RuntimeError("artifact_not_found")
 
-    def fetch(offset: int) -> dict:
-        if transport is not None:
-            return transport.artifact_get(args.remote, args.job_id, args.artifact_id,
-                                          offset=offset, max_bytes=args.max_bytes)
-        data = service.get_artifact(args.job_id, args.artifact_id,
-                                    offset=offset, max_bytes=args.max_bytes)
-        return {"ok": True, "job_id": args.job_id, "artifact_id": args.artifact_id,
-                "offset": offset, "data": base64.b64encode(data).decode(),
-                "bytes_read": len(data), "encoding": "base64",
-                "size_bytes": metadata["size_bytes"], "sha256": metadata["sha256"],
-                "next_offset": offset + len(data),
-                "has_more": offset + len(data) < metadata["size_bytes"]}
-
     if args.output_file:
-        if args.offset:
-            raise RuntimeError("--offset cannot be combined with --output-file")
-        _download_artifact_file(args.output_file, metadata, fetch)
+        from sandbox.transports.artifact_transfer import ArtifactTransferError, download_artifact_file
+
+        def fetch(offset: int) -> bytes:
+            if transport is not None:
+                return transport.artifact_file_chunk(args.remote, args.job_id, args.artifact_id,
+                    offset=offset, max_bytes=query.max_bytes, size_bytes=metadata["size_bytes"],
+                    sha256=metadata["sha256"])
+            return service.get_artifact(args.job_id, args.artifact_id,
+                                        offset=offset, max_bytes=query.max_bytes)
+
+        try:
+            download_artifact_file(args.output_file, metadata, fetch)
+        except ArtifactTransferError as exc:
+            _die(str(exc))
         return
-    result = fetch(args.offset)
+
+    offset = query.offset
+    if transport is not None:
+        result = transport.artifact_get(args.remote, args.job_id, args.artifact_id,
+                                        offset=offset, max_bytes=query.max_bytes)
+    else:
+        data = service.get_artifact(args.job_id, args.artifact_id,
+                                    offset=offset, max_bytes=query.max_bytes)
+        result = {"ok": True, "job_id": args.job_id, "artifact_id": args.artifact_id,
+                  "offset": offset, "data": base64.b64encode(data).decode(),
+                  "bytes_read": len(data), "encoding": "base64",
+                  "size_bytes": metadata["size_bytes"], "sha256": metadata["sha256"],
+                  "next_offset": offset + len(data),
+                  "has_more": offset + len(data) < metadata["size_bytes"]}
     result.setdefault("size_bytes", metadata["size_bytes"])
     result.setdefault("sha256", metadata["sha256"])
     result.setdefault("status", metadata.get("status", "available"))

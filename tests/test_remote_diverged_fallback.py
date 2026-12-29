@@ -118,7 +118,7 @@ class DivergedDispatchTests(unittest.TestCase):
 
     @staticmethod
     def _submitting_then_diverged(args):
-        def run(_args):
+        def run(_args, *, deadline=None):
             args._server_cli_request_id = "host-cli-" + "a" * 24
             args._server_cli_submission_started = True
             raise sr.RemoteBranchDiverged()

@@ -219,22 +219,33 @@ class DestroyTests(unittest.TestCase):
 
 
 class SideLoadTests(unittest.TestCase):
-    """_SideLoad.start with every remote call faked."""
+    """_SideLoad admission and startup with every remote call faked."""
 
     ROUTE = "server { location / { proxy_pass http://127.0.0.1:18044; } }\n"
 
     def run_start(self, *, healthy=True, route=ROUTE, side_running=False, strategy="auto",
-                  stopped=(), side_start_fails=None, side_services="edge\nhub\nwordpress\n"):
+                  stopped=(), side_start_fails=None, side_services="edge\nhub\nwordpress\n",
+                  publication_receipt='{"status":"ready"}', owner=False):
         import json
-        import subprocess
+        import shlex
         from unittest import mock
         from sandbox.commands import hosting as hosting_cmd
+        from sandbox.hosting import network_ranges, server_cli_target
         edge = mock.Mock()
         edge.read_previous.return_value = route
         checked = []
+        publish = mock.Mock()
 
         def remote_checked(entry, command, timeout=180, **kwargs):
             checked.append(command)
+            if "def publish_side(" in command:
+                if kwargs.get("input_data") is not None:
+                    split = bg.split(model(), target, gate_service="sandbox-login")
+                    return json.dumps({"status": "ready", **split})
+                publish(*json.loads(shlex.split(command)[-1]))
+                if isinstance(publication_receipt, Exception):
+                    raise publication_receipt
+                return publication_receipt
             if command.startswith("docker ps -aq --filter"):
                 return "abc\n" if side_running else ""
             if command.startswith("docker ps -a --filter") and "--format" in command:
@@ -248,7 +259,7 @@ class SideLoadTests(unittest.TestCase):
         side = hosting_cmd._SideLoad({}, {**target, "login_service": None}, runtime, edge=edge,
                                      caddy_name="sandbox-host-xspeed-hub-demo-sandbox",
                                      previous_route=route, previous_entry={"loopback_port": 18044},
-                                     runtime_dir="/rt")
+                                     runtime_dir="/rt", remote_home="/fixture")
         self.side = side
         original = remote_checked
 
@@ -259,20 +270,22 @@ class SideLoadTests(unittest.TestCase):
             return original(entry, command, timeout, **kwargs)
         health = mock.Mock(side_effect=None if healthy else RuntimeError("remote healthcheck failed"))
         with mock.patch.object(hosting_cmd, "_remote_checked", side_effect=remote_checked), \
-                mock.patch.object(hosting_cmd.remote, "ssh_run_bounded", return_value=subprocess.CompletedProcess(
-                    [], 0, json.dumps(model()), "")), \
-                mock.patch.object(hosting_cmd, "_write_remote_text") as write, \
-                mock.patch.object(hosting_cmd, "_locked_host_compose_up", side_effect=lambda v, r, c: c) as locked, \
+                mock.patch.object(network_ranges, "side_subnet", return_value="10.200.0.0/26"), \
+                mock.patch.object(hosting_cmd, "is_owner_target", return_value=owner), \
+                mock.patch.object(server_cli_target, "withhold_owner_completion") as withhold, \
+                mock.patch.object(hosting_cmd, "_locked_host_compose_up", side_effect=lambda c, **_: c) as locked, \
                 mock.patch.object(hosting_cmd, "_verify_remote_health", health):
             try:
-                result = side.start("BASE", "/rt", "/rt/environment.env")
+                result = (side.prepare("BASE", "services: {}\n", "FIXTURE_REV=new\n")
+                          and side.start("BASE", "/rt/environment.env"))
                 error = None
             except Exception as exc:  # noqa: BLE001 - asserted by callers
                 result, error = None, exc
-        return side, edge, checked, write, locked, result, error
+        self.withhold = withhold
+        return side, edge, checked, publish, locked, result, error
 
     def test_a_healthy_side_switches_only_the_upstream(self):
-        side, edge, checked, write, locked, result, error = self.run_start()
+        side, edge, checked, publish, locked, result, error = self.run_start()
         self.assertIsNone(error)
         self.assertTrue(result and side.serving)
         edge.configure.assert_called_once()
@@ -280,12 +293,13 @@ class SideLoadTests(unittest.TestCase):
         self.assertEqual(content, self.ROUTE.replace("18044", "19044"))
         self.assertEqual(previous, self.ROUTE)
         self.assertEqual(side.route, content)
-        self.assertEqual(write.call_args.args[1], "/rt/side.compose.json")
-        self.assertEqual(write.call_args.args[3], "0600")
+        publish.assert_called_once_with("/rt/side.compose.json", {"colored": side.colored, "shared": side.shared})
         # The side starts under the port recheck for its own project and port.
-        _, side_runtime, command = locked.call_args.args
-        self.assertEqual((side_runtime["compose_project"], side_runtime["loopback_port"]),
+        command, = locked.call_args.args
+        metadata = locked.call_args.kwargs
+        self.assertEqual((metadata["compose_project"], metadata["loopback_port"]),
                          ("sandbox-hostside-xspeed-hub-demo-sandbox", 19044))
+        self.assertIn("docker network create --subnet 10.200.0.0/26", command)
         self.assertIn("up -d --no-build --pull missing --no-deps edge hub wordpress", command)
         self.assertIn("--alias db", command)
         self.assertNotIn("--alias sandbox-login", command)  # the gate stays off the side
@@ -300,7 +314,7 @@ class SideLoadTests(unittest.TestCase):
         import subprocess
         import tempfile
         *_, locked, _, _ = self.run_start()
-        _, _, up = locked.call_args.args
+        up, = locked.call_args.args
         with tempfile.TemporaryDirectory() as root:
             log = os.path.join(root, "calls")
             fake = os.path.join(root, "docker")
@@ -341,11 +355,24 @@ class SideLoadTests(unittest.TestCase):
         self.assertFalse(any("docker network rm" in command for command in checked))
         edge.configure.assert_not_called()
 
+    def test_an_unknown_owner_side_publication_withholds_completion(self):
+        from sandbox.commands import hosting as hosting_cmd
+
+        for receipt in ("", "{", '{"status":"ready","extra":true}', RuntimeError("link lost")):
+            with self.subTest(receipt=receipt):
+                side, edge, checked, *_, result, error = self.run_start(
+                    publication_receipt=receipt, owner=True)
+                self.assertIsNone(result)
+                self.assertIsInstance(error, hosting_cmd.HostSideComposePublicationUnknown)
+                self.withhold.assert_called_once_with(side.entry)
+                self.assertFalse(any("docker network rm " in command for command in checked))
+                edge.configure.assert_not_called()
+
     def test_a_stopped_shared_service_falls_back(self):
-        side, edge, checked, write, *_, result, error = self.run_start(stopped=("wp-db",))
+        side, edge, checked, publish, *_, result, error = self.run_start(stopped=("wp-db",))
         self.assertIs(result, False)
         self.assertIn("shared services are not running: wp-db", side.skipped)
-        write.assert_not_called()
+        publish.assert_not_called()
 
     def test_base_up_never_runs_unscoped(self):
         side, *_ = self.run_start(route="x")  # ineligible: nothing loaded
@@ -362,10 +389,10 @@ class SideLoadTests(unittest.TestCase):
 
     def test_a_side_left_serving_is_reused_with_its_split(self):
         route = self.ROUTE.replace("18044", "19044")
-        side, edge, checked, write, *_ = self.run_start(route=route, side_running=True)
+        side, edge, checked, publish, *_ = self.run_start(route=route, side_running=True)
         self.assertTrue(side.serving)
         self.assertEqual(side.route, route)
-        write.assert_not_called()
+        publish.assert_not_called()
         edge.configure.assert_not_called()
         self.assertTrue(any("--alias db" in command for command in checked))  # reconnected
         base = side.base_up_command("BASE", "")
@@ -440,7 +467,7 @@ esac
                                      {"loopback_port": 18044,
                                       "compose_project": "sandbox-host-xspeed-hub-demo-sandbox"},
                                      edge=mock.Mock(), caddy_name="x", previous_route=None,
-                                     previous_entry={}, runtime_dir="/rt")
+                                     previous_entry={}, runtime_dir="/rt", remote_home="/fixture")
         side.shared = ["wp-setup"]
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch.object(hosting_cmd._SideLoad, "CONNECT_ATTEMPTS", attempts), \

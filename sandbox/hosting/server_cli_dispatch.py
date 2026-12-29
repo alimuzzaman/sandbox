@@ -158,7 +158,7 @@ def bound_source_branch(checkout):
     return value['branch']
 
 
-def dispatch_host_if_selected(args) -> bool:
+def dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     from sandbox.commands import host_follow_kick
     if host_follow_kick.claims(args) and host_follow_kick.run(args):
         return True
@@ -202,7 +202,7 @@ def dispatch_host_if_selected(args) -> bool:
         return True
     generated_request_id = not getattr(args, "request_id", None)
     try:
-        dispatched = _dispatch_host_if_selected(args)
+        dispatched = _dispatch_host_if_selected(args, deadline=deadline)
     except Exception as error:
         code = getattr(error, "code", None)
         unknown = bool(getattr(error, "completion_unknown", False)) or (
@@ -211,6 +211,11 @@ def dispatch_host_if_selected(args) -> bool:
         busy = _source_busy(error)
         _tailnet_ssh_failure(args, error, fresh=generated_request_id)
         from sandbox.core._remote import RemoteBranchDiverged
+        if deadline is not None:
+            from sandbox.application.server_cli import ServerCLIDeadlineExpired
+            if isinstance(error, ServerCLIDeadlineExpired):
+                _failure(args, "server_cli_admission_deadline", unknown=not generated_request_id,
+                         error="The caller's wait limit expired before this submission could start.")
         if isinstance(error, RemoteBranchDiverged) and generated_request_id:
             # Git refused the source push, so this fresh request was never
             # submitted. Say so instead of reporting unknown acceptance.
@@ -426,9 +431,8 @@ def source_independent_read(args) -> bool:
     without ``set``), and ``host stack reap --plan`` without ``--confirm`` (the
     remote's ``reap --here --plan``, which returns before any manifest or write).
 
-    ``host follow status`` is not one: only the server's installed owner may
-    read its follow store (``host_follow.read_remote_status``). ``host status``
-    without ``--all`` validates the local ``sandbox.hosting.yml``.
+    Named status and diagnosis use an installed owner job. Follow status has
+    its own owner read (``host_follow.read_remote_status``).
     """
     action = getattr(args, "action", None)
     sub = getattr(args, "image_action", None)
@@ -492,24 +496,54 @@ def status_lists_everything(args) -> bool:
             and not _manifest_here())
 
 
+def _explicit_source(args) -> bool:
+    return (any(getattr(args, field, None) is not None for field in ("project_dir", "template"))
+            or bool(getattr(args, "checkout", None)))
+
+
+def _declares_target_here(target: str) -> bool:
+    """Only stage an implicit checkout when it actually declares this target."""
+    from sandbox.core._hosting import HostingError, load_manifest
+    from sandbox.hosting.target_resolution import TargetRefusal, parse_target
+    try:
+        project, environment = parse_target(target)
+        _, manifest = load_manifest(".")
+    except (HostingError, TargetRefusal, OSError, UnicodeError):
+        return False
+    environments = manifest.get("environments")
+    return (str(manifest.get("project") or "").strip() == project
+            and isinstance(environments, dict) and isinstance(environments.get(environment), dict))
+
+
+def recorded_host_read(args) -> bool:
+    """A status or diagnosis selected by its server record, independent of Git."""
+    if getattr(args, "action", None) not in {"status", "diagnose"} or _explicit_source(args):
+        return False
+    return bool(getattr(args, "name", None)) or (
+        bool(getattr(args, "target", None)) and not _declares_target_here(args.target))
+
+
 def source_optional(args) -> bool:
     """Whether a server CLI job for this command can run without the caller's source.
 
     True for commands the server answers from its own records: the names it
     holds (``tailnet-name --server-held``), ``destroy``, ``stack down|sweep|
-    reap|limits``, and ``plan|status|refresh-front-door|retire-delivery`` for a
+    reap|limits``, and ``plan|status|diagnose|refresh-front-door|retire-delivery`` for a
     recorded stack (``--name``) or a ``--target`` with no manifest here.
+    Status and diagnosis also skip unrelated implicit manifests.
 
     False where the job reads the checkout: ``apply``, ``recover``, ``stack
     up``, and any command given ``--project-dir``, ``--template``,
     ``--checkout`` or only an ``--environment``.
     """
-    if any(getattr(args, field, None) for field in ("project_dir", "template", "checkout")):
+    if _explicit_source(args):
         return False
     action = getattr(args, "action", None)
     if action == "stack":
         return getattr(args, "image_action", None) != "up"
-    if action in {"plan", "status", "refresh-front-door", "retire-delivery"}:
+    if action in {"status", "diagnose"}:
+        return recorded_host_read(args)
+    if action in {"plan", "refresh-front-door", "retire-delivery"}:
         return bool(getattr(args, "name", None)) or (
             bool(getattr(args, "target", None)) and not _manifest_here())
     return action in {"tailnet-name", "destroy"}
@@ -519,6 +553,11 @@ CONTROL_SOURCE_DIR = "control-source"
 _CONTROL_SOURCE_README = (
     "Placeholder source for Sandbox server CLI commands that read no checkout\n"
     "(host follow). Created by sb; safe to delete.\n")
+
+
+def _control_source_path() -> Path:
+    from sandbox.core._paths import RUNTIME_DIR
+    return Path(RUNTIME_DIR) / "server-cli" / CONTROL_SOURCE_DIR
 
 
 def control_source_checkout() -> Path:
@@ -533,9 +572,8 @@ def control_source_checkout() -> Path:
     import shutil
     import tempfile
     from sandbox.core import _remote
-    from sandbox.core._paths import RUNTIME_DIR
-    parent = Path(RUNTIME_DIR) / "server-cli"
-    target = parent / CONTROL_SOURCE_DIR
+    target = _control_source_path()
+    parent = target.parent
     if (target / ".git").is_dir() and _head_commit(target):
         return target
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -574,7 +612,7 @@ def control_source_checkout() -> Path:
     return target
 
 
-def _dispatch_host_if_selected(args) -> bool:
+def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     original = getattr(args, "_server_cli_argv", None)
     remote_name = getattr(args, "remote", None)
     if not original or not remote_name:
@@ -596,7 +634,8 @@ def _dispatch_host_if_selected(args) -> bool:
     # authority; their fixed remote runner already uses the registered transport.
     # Only an explicit --server-held reaches the names a server published for
     # its own stacks (stack.mail_hostname), with the server's own authority.
-    selected = ((action == "tailnet-name" and bool(getattr(args, "server_held", False))) or
+    recorded_read = recorded_host_read(args)
+    selected = (recorded_read or (action == "tailnet-name" and bool(getattr(args, "server_held", False))) or
                 action in {"plan", "status", "recover", "retire-delivery",
                            "refresh-front-door", "destroy"} or
                 (action == "apply" and getattr(args, "confirm", False)) or
@@ -624,7 +663,11 @@ def _dispatch_host_if_selected(args) -> bool:
         if server_cli_context_if_selected() is not None:
             return False
     from sandbox.core import _remote
-    entry = _remote.get_remote(remote_name)
+    if deadline is None:
+        entry = _remote.get_remote(remote_name)
+    else:
+        from sandbox.application.server_cli import admission_time_left
+        entry = _remote.get_remote(remote_name, budget_seconds=admission_time_left(deadline, 15))
     if not isinstance(entry, dict) or not entry.get("joined") or entry.get("control_transport") != "tailscale":
         return False
     if getattr(args, "credential_scope", None) is not None or any(
@@ -644,7 +687,12 @@ def _dispatch_host_if_selected(args) -> bool:
         raise RuntimeError("server_cli_unavailable: installed server execution adapter is unavailable") from None
     project_dir = getattr(args, "project_dir", None)
     template = getattr(args, "template", None)
-    if action == "follow":
+    kick = action == "follow" and stack_action == "kick"
+    if kick:
+        # Keep the original request's project identity without staging the
+        # placeholder checkout into the server's own folder.
+        root = _control_source_path()
+    elif action == "follow":
         # Owner follow commands read no checkout: stage the fixed one-file
         # source instead, so they run from any directory and upload nothing.
         root = control_source_checkout()
@@ -653,8 +701,11 @@ def _dispatch_host_if_selected(args) -> bool:
         root, _ = template_checkout(Path(template).expanduser().resolve(strict=True))
     else:
         root = Path(project_dir or ".").expanduser().resolve(strict=True)
-    # Not a Git checkout, and nothing in the job reads one: send the command alone.
-    without_source = action != "follow" and source_optional(args) and _head_commit(root) is None
+    # Recorded reads always use the server's source. Keep the existing staging
+    # rules for other commands, including reads with explicit source selectors.
+    without_source = kick or recorded_read or (
+        action not in {"status", "diagnose", "follow"}
+        and source_optional(args) and _head_commit(root) is None)
     # Only for a fixed failure hint (_source_failure_hint); never shown.
     args._server_cli_source_root = None if without_source else str(root)
     argv = list(original)
@@ -701,17 +752,18 @@ def _dispatch_host_if_selected(args) -> bool:
     # config/local-image-hosting with source_root: ../..), source upload stages
     # the Git repository root, so --project-dir must keep its relative subpath.
     stage_root = root
-    try:
-        top = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
-        if top.returncode == 0 and top.stdout.strip():
-            candidate = Path(top.stdout.strip()).resolve(strict=True)
-            root.relative_to(candidate)
-            stage_root = candidate
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+    if not without_source:
+        try:
+            top = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if top.returncode == 0 and top.stdout.strip():
+                candidate = Path(top.stdout.strip()).resolve(strict=True)
+                root.relative_to(candidate)
+                stage_root = candidate
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     head = argv.index("--") if "--" in argv else len(argv)
     index = 0
     while index < head:
@@ -753,7 +805,8 @@ def _dispatch_host_if_selected(args) -> bool:
         **({'source_ref': source_ref} if source_ref is not None else {}),
         **({'source_branch_bound': True} if source_branch_bound else {}),
         **({'nested_apply': True} if source_branch_bound and action == 'apply' else {}),
-        **({'without_source': True} if without_source else {}))
+        **({'without_source': True} if without_source else {}),
+        **({'deadline': deadline} if deadline is not None else {}))
     # The adapter returns the retained original receipt, including unknown
     # acceptance. Never reinterpret it as execution or delivery success.
     if not isinstance(receipt, dict):

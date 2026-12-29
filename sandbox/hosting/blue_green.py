@@ -27,6 +27,10 @@ _SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 class Ineligible(ValueError):
     """This apply cannot side-load; `auto` falls back to in-place."""
 
+    def __init__(self, reason: str, *, safe_reason: str | None = None):
+        super().__init__(reason)
+        self.safe_reason = safe_reason if safe_reason is not None else reason
+
 
 NATIVE_RUNTIME_KIND = "native"
 NATIVE_INELIGIBLE = "native targets manage blue-green via systemd socket proxies / upstream"
@@ -162,7 +166,8 @@ def split(model: dict, validated: dict, *, gate_service: str | None = None) -> d
         outside = sorted(set(service.get("depends_on") or {}) - known)
         if outside:
             # In place would start them as dependencies; the side never does.
-            raise Ineligible(f"{name} depends on services apply does not start: " + ", ".join(outside))
+            reason = f"{name} depends on services apply does not start"
+            raise Ineligible(reason + ": " + ", ".join(outside), safe_reason=reason)
     return {"colored": colored, "shared": sorted(shared & set(services))}
 
 

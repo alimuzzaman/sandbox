@@ -3,12 +3,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.test_ingress_service import TestIngressServiceMutation
+from tests import test_ingress_service as ingress_fixtures
 
 
 class TestIngressRecovery(unittest.TestCase):
     def test_residual_can_retry_without_registry_or_instance_identity(self):
-        helper = TestIngressServiceMutation(methodName="test_cleanup_preserves_drift_and_removes_unchanged")
+        helper = ingress_fixtures.TestIngressServiceMutation(
+            methodName="test_cleanup_preserves_drift_and_removes_unchanged"
+        )
         self.addCleanup(helper.doCleanups)
         service, adapter, _runner, repository = helper.service()
         applied = service.apply_route(helper.planned(service), interactive=True)
@@ -21,7 +23,9 @@ class TestIngressRecovery(unittest.TestCase):
         self.assertNotIn(applied["route_id"], repository.snapshot()["recovery"])
 
     def test_reconcile_aggregates_residuals_without_live_instance_lookup(self):
-        helper = TestIngressServiceMutation(methodName="test_cleanup_preserves_drift_and_removes_unchanged")
+        helper = ingress_fixtures.TestIngressServiceMutation(
+            methodName="test_cleanup_preserves_drift_and_removes_unchanged"
+        )
         self.addCleanup(helper.doCleanups)
         service, adapter, _runner, repository = helper.service()
         applied = service.apply_route(helper.planned(service), interactive=True)

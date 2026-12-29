@@ -14,6 +14,8 @@ import json
 import shlex
 from pathlib import Path
 
+from sandbox.hosting.names import COMPOSE_PROJECT_RE
+
 MAX_RANGES = 16
 MAX_LISTED = 256
 MAX_TABLE = 32
@@ -42,6 +44,11 @@ _HOLDER = _re.compile(r"h-[0-9a-f]{16}")
 
 
 def _emit(value):
+    if _op == "hosted-release":
+        if value.get("ok", True):
+            raise SystemExit(0)
+        print(value["code"] + ": " + value["message"], file=_sys.stderr)
+        raise SystemExit(1)
     value.setdefault("ok", True)
     value["op"] = _op
     print(_json.dumps(value, sort_keys=True))
@@ -67,21 +74,43 @@ def _loads(text):
         return None
 
 
-def _observe():
+def _observe(details=False):
     status, nets, routes = "complete", set(), set()
+    observed = []
     ids = _run(["docker", "network", "ls", "-q", "--no-trunc"])
     if ids is None:
         status = "partial"
+    elif details and len(ids.split()) > MAX_OBSERVED:
+        status = "partial"
     elif ids.split():
         data = _loads(_run(["docker", "network", "inspect", *ids.split()]))
-        if not isinstance(data, list):
+        if not isinstance(data, list) or (details and len(data) != len(ids.split())):
             status = "partial"
         else:
             for item in data:
                 ipam = (item or {}).get("IPAM") if isinstance(item, dict) else None
-                for cfg in ((ipam or {}).get("Config") or []) if isinstance(ipam, dict) else []:
+                cfgs = ipam.get("Config") if isinstance(ipam, dict) else None
+                if details and (not isinstance(ipam, dict) or
+                                not isinstance(item.get("Name"), str) or
+                                not isinstance(item.get("Labels") or {}, dict) or
+                                (cfgs is not None and not isinstance(cfgs, list))):
+                    status = "partial"
+                    continue
+                subnets = set()
+                for cfg in cfgs if isinstance(cfgs, list) else []:
                     if isinstance(cfg, dict) and isinstance(cfg.get("Subnet"), str):
-                        nets.add(cfg["Subnet"])
+                        subnet = cfg["Subnet"]
+                        if details:
+                            try:
+                                ipaddress.ip_network(subnet, strict=False)
+                            except ValueError:
+                                status = "partial"
+                        subnets.add(subnet)
+                    elif details:
+                        status = "partial"
+                nets.update(subnets)
+                if details:
+                    observed.append((item["Name"], item.get("Labels") or {}, subnets))
     data = _loads(_run(["ip", "-j", "-4", "route", "show", "table", "all"]))
     if not isinstance(data, list):
         status = "partial"
@@ -89,11 +118,22 @@ def _observe():
         for item in data:
             dst = item.get("dst") if isinstance(item, dict) else None
             if isinstance(dst, str) and dst != "default":
-                routes.add(dst if "/" in dst else dst + "/32")
+                route = dst if "/" in dst else dst + "/32"
+                if details:
+                    try:
+                        ipaddress.IPv4Network(route, strict=False)
+                    except ValueError:
+                        status = "partial"
+                routes.add(route)
+            elif details and dst != "default":
+                status = "partial"
     if len(nets) > MAX_OBSERVED or len(routes) > MAX_OBSERVED:
         status = "partial"
-    return {"status": status, "networks": sorted(nets)[:MAX_OBSERVED],
-            "routes": sorted(routes)[:MAX_OBSERVED]}
+    result = {"status": status, "networks": sorted(nets)[:MAX_OBSERVED],
+              "routes": sorted(routes)[:MAX_OBSERVED]}
+    if details:
+        result["observed"] = observed
+    return result
 
 
 def _lock(exclusive):
@@ -242,6 +282,9 @@ if _op == "allocate":
         _refuse("range_request_invalid", "allocation request is invalid")
     _fd = _lock(True)
     _state = _load()
+    if any(a["network"] in _names and a["owner_kind"] == "hosted"
+           for a in _state["allocations"]):
+        _refuse("range_network_collision", "a hosted target already owns the network name")
     _have = {(a["workspace_id"], a["network"]): a for a in _state["allocations"]}
     _missing = [n for n in _names if (_ws, n) not in _have]
     _new = []
@@ -296,30 +339,205 @@ if _op == "release-owner":
         _emit({"released": 0})
     _fd = _lock(True)
     _state = _load()
-    _keep = [a for a in _state["allocations"]
-             if not (a["owner_id"] == _owner if _owner else a["workspace_id"] == _ws)]
+    _keep = [a for a in _state["allocations"] if a["owner_kind"] == "hosted"
+             or not (a["owner_id"] == _owner if _owner else a["workspace_id"] == _ws)]
     _released = len(_state["allocations"]) - len(_keep)
     if _released:
         _state["allocations"] = _keep
         _save(_state)
     _emit({"released": _released})
 
-_refuse("range_request_invalid", "unknown operation")
 '''
 
 
-def program_text() -> str:
+_HOSTED_OWNER = r'''
+# The host target lease serializes apply and teardown of one hosted target.
+if not _os.path.isfile(_state_path):
+    _emit({"grants": {}})
+_project, _side = _request.get("project"), _request.get("side_only", False)
+if (not isinstance(_project, str) or
+        not _project.startswith("sandbox-host-") or _project == "sandbox-host-" or
+        not _re.fullmatch(_hosted_project_pattern, _project) or
+        type(_side) is not bool):
+    _refuse("range_request_invalid", "hosted network owner is invalid")
+# Keep existing identifiers where they fit the range store's ID contract.
+# Docker ownership checks use the full project name.
+_hosted_workspace_id = _project
+if not _ID.fullmatch("hosted-side:" + _project):
+    _hosted_workspace_id = "sha256:" + hashlib.sha256(_project.encode()).hexdigest()
+_owner = "hosted:" + _hosted_workspace_id
+_side_owner = "hosted-side:" + _hosted_workspace_id
+'''
+
+_HOSTED_RELEASE = r'''
+_fd = _lock(True)
+_state = _load()
+_owners = {_side_owner} if _side else {_owner, _side_owner}
+if not any(a["owner_id"] in _owners for a in _state["allocations"]):
+    _emit({})
+_labels = ["sandbox.hostside=" + _project]
+if not _side:
+    _labels.append("com.docker.compose.project=" + _project)
+for _label in _labels:
+    _ids = _run(["docker", "network", "ls", "-q", "--filter", "label=" + _label])
+    if _ids is None or _ids.strip():
+        _refuse("range_release_unavailable", "cannot prove the hosted networks are gone")
+_state["allocations"] = [a for a in _state["allocations"] if a["owner_id"] not in _owners]
+_save(_state)
+_emit({})
+'''
+
+_HOSTED_PREPARE = r'''
+import tempfile as _tempfile
+
+
+def _hosted_model(project):
+    files = _request.get("files")
+    if (not isinstance(files, list) or not files or
+            any(not isinstance(path, str) or not path.startswith("/") for path in files)):
+        _refuse("range_request_invalid", "hosted Compose inputs are invalid")
+    inputs = _loads(_sys.stdin.read())
+    if (not isinstance(inputs, dict) or not isinstance(inputs.get("environment"), str) or
+            not isinstance(inputs.get("override"), str)):
+        _refuse("range_request_invalid", "hosted Compose inputs are invalid")
+    try:
+        # Compose reads the candidate environment from disk. Keep it private and
+        # remove it as soon as config exits, before the allocation can change state.
+        with _tempfile.NamedTemporaryFile(prefix="sandbox-host-network-", suffix=".env") as env_file:
+            env_file.write(inputs["environment"].encode())
+            env_file.flush()
+            argv = ["docker", "compose", "--env-file", env_file.name, "-p", project]
+            for path in files:
+                argv.extend(("-f", path))
+            argv += ["-f", "-", "--profile", "*", "config", "--format", "json"]
+            process = _sp.run(argv, input=inputs["override"], capture_output=True, text=True,
+                              timeout=45, env=dict(_os.environ, SANDBOX_HOST_ENV_FILE=env_file.name))
+    except (OSError, UnicodeError, _sp.SubprocessError):
+        process = None
+    model = _loads(process.stdout) if process is not None and process.returncode == 0 else None
+    if not isinstance(model, dict) or model.get("name") != project:
+        _refuse("range_compose_config_unavailable", "cannot resolve the hosted Compose networks")
+    return model
+
+
+def _hosted_owned(labels, project, key, side):
+    if side:
+        return labels.get("sandbox.hostside") == project
+    return (labels.get("com.docker.compose.project") == project and
+            labels.get("com.docker.compose.network") == key)
+
+
+def _hosted_prepare(project, owner, names, pinned, side):
+    observed = _observe(details=True)
+    inventory = inventory_from_payload(observed)
+    if not inventory.complete:
+        _refuse("range_inventory_unknown", "cannot verify the hosted network inventory")
+    occupied = {name: [] for name in names.values()}
+    for name, labels, subnets in observed["observed"]:
+        if name in occupied:
+            occupied[name].append((labels, set(_networks(subnets))))
+    allocations = _state["allocations"]
+    by_name = {}
+    for allocation in allocations:
+        by_name.setdefault(allocation["network"], []).append(allocation)
+    used = [a["subnet"] for a in allocations]
+    blocked = (*inventory.networks, *inventory.routes, *pinned)
+    available = ((dev, subnet) for dev, subnet in free_subnets(_ranges(_state), used)
+                 if not any(subnet.overlaps(other) for other in blocked))
+    grants = {}
+    for key, name in names.items():
+        live = occupied[name]
+        matches = by_name.get(name, [])
+        if (len(live) > 1 or
+                (live and not _hosted_owned(live[0][0], project, key, side)) or
+                len(matches) > 1 or (matches and matches[0]["owner_id"] != owner)):
+            _refuse("range_network_collision", f"hosted network {name} has a conflicting owner")
+        if matches:
+            subnet = ipaddress.IPv4Network(matches[0]["subnet"])
+            if live:
+                foreign = (other for other_name, _, subnets in observed["observed"]
+                           if other_name != name for other in _networks(subnets))
+                collision = (live[0][1] != {subnet} or
+                             any(subnet.overlaps(other) for other in foreign))
+            else:
+                collision = any(subnet.overlaps(other) for other in blocked)
+            if collision:
+                _refuse("range_network_collision",
+                        f"hosted network {name} conflicts with its recorded subnet; "
+                        "the allocation was kept")
+        elif live:
+            # Legacy networks retain their live addressing.
+            continue
+        else:
+            candidate = next(available, None)
+            if candidate is None:
+                _refuse("docker_network_subnet_exhausted", "no free hosted subnet remains; "
+                        "remove an unused stack or assign another range")
+            dev, subnet = candidate
+            seed = "\0".join((project, name, str(subnet), str(_now), owner))
+            allocations.append({
+                "allocation_id": "a-" + hashlib.sha256(seed.encode()).hexdigest()[:16],
+                "range_id": dev.range_id, "subnet": str(subnet), "owner_kind": "hosted",
+                "owner_id": owner, "workspace_id": _hosted_workspace_id, "network": name,
+                "allocated_at": _now,
+            })
+        grants[key] = str(subnet)
+    if len(allocations) != len(used):
+        _save(_state)
+    _emit({"grants": grants})
+
+
+# Resolve Compose outside the store lock. On an assigned host, inspect and
+# compare the resulting network names while holding the allocation lock.
+if not _load()["ranges"]:
+    _emit({"grants": {}})
+_pinned = []
+if _side:
+    _names = {"default": "sandbox-hostside-" + _project.removeprefix("sandbox-host-") + "_net"}
+else:
+    _model = _hosted_model(_project)
+    try:
+        _created, _outside = _override["compose_networks"](_model)
+        _names = _override["docker_names"](_model, _created, hosted=True)
+    except _override["OverrideError"] as exc:
+        _refuse(exc.code, str(exc))
+    for _key in _outside:
+        _spec = _model["networks"][_key]
+        if not _spec.get("external"):
+            _ipam = _spec.get("ipam") or {}
+            _pinned.extend(_networks(row.get("subnet") for row in (_ipam.get("config") or [])
+                                    if isinstance(row, dict)))
+if not _names:
+    _emit({"grants": {}})
+if len(_names) > MAX_NETWORKS_PER_REQUEST:
+    _refuse("range_request_invalid", "the hosted Compose model creates too many networks")
+_fd = _lock(True)
+_state = _load()
+_hosted_prepare(_project, _side_owner if _side else _owner, _names, _pinned, _side)
+'''
+
+
+def program_text(*, hosted_operation: str | None = None) -> str:
     """The ranges module source followed by the driver and its bounds."""
     source = (Path(__file__).with_name("ranges.py")).read_text()
     bounds = (f"\nMAX_RANGES = {MAX_RANGES}\nMAX_LISTED = {MAX_LISTED}\n"
               f"MAX_TABLE = {MAX_TABLE}\nMAX_NETWORKS_PER_REQUEST = {MAX_NETWORKS_PER_REQUEST}\n"
               f"MAX_OBSERVED = {MAX_OBSERVED}\n"
               f"MAX_LIST_ALLOCATION_BYTES = {MAX_LIST_ALLOCATION_BYTES}\n")
-    return source + bounds + _DRIVER
+    hosted_source = ""
+    hosted_owner = f"\n_hosted_project_pattern = {COMPOSE_PROJECT_RE.pattern!r}\n" + _HOSTED_OWNER
+    if hosted_operation == "hosted-release":
+        hosted_source = hosted_owner + _HOSTED_RELEASE
+    elif hosted_operation == "hosted-prepare":
+        override = Path(__file__).with_name("override.py").read_text()
+        hosted_source = (hosted_owner + f"\n_override = {{}}\nexec({override!r}, _override)\n"
+                         + _HOSTED_PREPARE)
+    return source + bounds + _DRIVER + hosted_source + '\n_refuse("range_request_invalid", "unknown operation")\n'
 
 
-def remote_command(request: dict) -> str:
+def remote_command(request: dict, *, home: str | None = None) -> str:
     payload = base64.b64encode(
         json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).decode()
-    return (f"python3 -c {shlex.quote(program_text())} "
-            f"\"${{SANDBOX_HOME:-$HOME/sandbox}}\" {shlex.quote(payload)}")
+    target = shlex.quote(home) if home is not None else '"${SANDBOX_HOME:-$HOME/sandbox}"'
+    source = program_text(hosted_operation=request["op"])
+    return f"python3 -c {shlex.quote(source)} {target} {shlex.quote(payload)}"

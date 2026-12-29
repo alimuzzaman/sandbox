@@ -408,17 +408,18 @@ class Tick:
         except StackCommandError as exc:
             if exc.code == SUBMISSION_UNKNOWN:
                 return {"action": "start", "reason": "submission_unknown", "attempt": attempt_id}
+            error = redact(exc)
             with self.store.lock(name):
                 record = self.store.read(name)
                 attempt = (record or {}).get("state", {}).get("attempt") or {}
                 if record is not None and attempt.get("id") == attempt_id and attempt.get("status") == "submitting":
-                    attempt.update({"status": "failed", "reason": "submission_refused",
+                    attempt.update({"status": "failed", "reason": "submission_refused", "error": error,
                                     "finished_at": utc_now()})
                     record["state"]["failed_heads"] = attempt.get("heads")
                     self.store.write(record)
                     self.store.audit("attempt_finished", name, actor=ACTOR, attempt=attempt_id,
                                      status="failed", reason="submission_refused")
-            return {"action": "start", "reason": "submission_refused", "attempt": attempt_id}
+            return {"action": "start", "reason": "submission_refused", "attempt": attempt_id, "error": error}
         with self.store.lock(name):
             record = self.store.read(name)
             attempt = (record or {}).get("state", {}).get("attempt") or {}

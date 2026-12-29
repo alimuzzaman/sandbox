@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -857,10 +856,10 @@ def _run_cell_with_act(entry: dict, spec: dict, root: Path,
                 return {"status": "failed", "error": str(exc), "matrix": cell}
             cwd = os.path.join(scratch, "cwd")
             os.mkdir(cwd, 0o700)
-        # Runs of one checkout write to the same files, so two of them never have a lane each.
-        with nullcontext() if lane_workflow is None else sc.project_lock(lanes.checkout_lock(RUNTIME_DIR, root)):
-            with (sc.project_lock(RUNTIME_DIR / lanes.LANES[0]) if lane_workflow is None
-                  else lanes.free_lane(RUNTIME_DIR)) as lane:
+        # act binds the checkout in every mode, including when a cell needs a site.
+        with sc.project_lock(lanes.checkout_lock(RUNTIME_DIR, root)):
+            with lanes.execution_slot(RUNTIME_DIR, sc.project_lock, parallel=lane_workflow is not None,
+                                      exclusive=lanes.exceeds_shared_memory(container_limits or ())) as lane:
                 if lane_workflow is not None:
                     lane_mark = lanes.lane_mark(RUNTIME_DIR, lane)
                     lanes.sweep(lane_mark)

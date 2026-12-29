@@ -6,14 +6,14 @@ from pathlib import Path
 from .adapter_manifest import source_kind
 from .authority import bind_provider_authorities
 from .audit import SecretAudit
-from .models import UseProfile
+from .models import HostingUseProfile, UseProfile
 from .service import SecretService
 from .sources import SourceRegistry
 
 
 def build_secret_service(*, project_root, config, personal_path, runtime_root,
                          project_scope=None, provider_adapter=None,
-                         credential_store=None) -> SecretService:
+                         credential_store=None, bootstrap_dependencies=True) -> SecretService:
     secret_config = (config or {}).get("secrets", {})
     raw_sources = secret_config.get("sources", {})
     raw_profiles = secret_config.get("useProfiles", {})
@@ -27,7 +27,14 @@ def build_secret_service(*, project_root, config, personal_path, runtime_root,
             raw_sources, raw_profiles, project_root=project_root, ownership=ownership,
         )
     profiles = {}
+    hosting_use_profiles = {}
     for name, item in raw_profiles.items():
+        if item.get("consumer") == "hosting":
+            hosting_use_profiles[name] = HostingUseProfile(
+                source=item["source"], key=item["key"], project=item["project"],
+                environment=item["environment"], destination=item["destination"],
+            )
+            continue
         profiles[name] = UseProfile(
             name=name, source=item["source"], key=item["key"], argv=tuple(item["argv"]),
             destination=item["destination"], timeout_seconds=item.get("timeoutSeconds", 300),
@@ -69,10 +76,13 @@ def build_secret_service(*, project_root, config, personal_path, runtime_root,
             if credential_store is None:
                 try:
                     from .credentials.manifest import create_credential_store
-                    credential_store = create_credential_store()
-                    prepare = getattr(credential_store, "prepare", None)
-                    if callable(prepare):
-                        prepare()
+                    if bootstrap_dependencies:
+                        credential_store = create_credential_store()
+                        prepare = getattr(credential_store, "prepare", None)
+                        if callable(prepare):
+                            prepare()
+                    else:
+                        credential_store = create_credential_store(bootstrap_dependencies=False)
                 except (ImportError, RuntimeError):
                     credential_store = None
     service = SecretService(
@@ -80,6 +90,7 @@ def build_secret_service(*, project_root, config, personal_path, runtime_root,
         SecretAudit(root / "audit.jsonl"), revision_key_path=root / "revision.key",
         use_profiles=profiles, provider_adapter=provider_adapter,
         credential_store=credential_store, hosting_profiles=hosting_profiles,
+        hosting_use_profiles=hosting_use_profiles,
     )
     if ownership is not None:
         # Attribute only; absent without an ownership block (no behaviour change).

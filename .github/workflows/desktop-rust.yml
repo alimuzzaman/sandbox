@@ -75,7 +75,9 @@ jobs:
           cd target/universal-apple-darwin/release/bundle/macos
           app="Sandbox Desktop.app"
           exe="$app/Contents/MacOS/sandbox-desktop-rust"
-          lipo -verify_arch arm64 x86_64 "$exe"
+          # Newer lipo versions accept only one architecture per check.
+          lipo "$exe" -verify_arch arm64
+          lipo "$exe" -verify_arch x86_64
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
           SANDBOX_DESKTOP_URL=http://127.0.0.1:1 "$exe" &

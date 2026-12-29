@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{
     ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
@@ -22,6 +22,9 @@ use url::Url;
 use crate::{csp, policy};
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+// An oversized upload is read and thrown away up to this size, so the client
+// can finish sending and see the 413 instead of a connection reset.
+const MAX_DISCARDED_BYTES: usize = 4 * MAX_REQUEST_BYTES;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 12;
@@ -327,29 +330,13 @@ fn validate(request: &Request<Incoming>, context: &Context) -> Result<(), Failur
 async fn forward(request: Request<Incoming>, context: &Context) -> Result<ProxyResponse, Failure> {
     validate(&request, context)?;
     let (parts, body) = request.into_parts();
-    if parts
+    let declared = parts
         .headers
         .get(CONTENT_LENGTH)
         .and_then(|n| n.to_str().ok())
         .and_then(|n| n.parse::<usize>().ok())
-        .is_some_and(|n| n > MAX_REQUEST_BYTES)
-    {
-        return Err((StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"));
-    }
-    let body = timeout(
-        REQUEST_TIMEOUT,
-        Limited::new(body, MAX_REQUEST_BYTES).collect(),
-    )
-    .await
-    .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "request_timeout"))?
-    .map_err(|err| {
-        if err.is::<http_body_util::LengthLimitError>() {
-            (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large")
-        } else {
-            (StatusCode::BAD_REQUEST, "invalid_body")
-        }
-    })?
-    .to_bytes();
+        .unwrap_or(0);
+    let body = bounded_request(body, declared).await?;
     let mut headers = end_to_end(&parts.headers);
     for name in [HOST, CONTENT_LENGTH, ACCEPT_ENCODING, REFERER] {
         headers.remove(name);
@@ -425,6 +412,40 @@ async fn forward(request: Request<Incoming>, context: &Context) -> Result<ProxyR
     *response.headers_mut() = headers;
     secure_headers(response.headers_mut(), &policy);
     Ok(response)
+}
+
+async fn bounded_request(mut body: Incoming, declared: usize) -> Result<Bytes, Failure> {
+    let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+    if declared > MAX_DISCARDED_BYTES {
+        return Err(too_large);
+    }
+    let mut oversized = declared > MAX_REQUEST_BYTES;
+    let mut received = 0;
+    let mut kept = BytesMut::new();
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| (StatusCode::BAD_REQUEST, "invalid_body"))?;
+            let Some(data) = frame.data_ref() else {
+                continue;
+            };
+            received += data.len();
+            oversized |= received > MAX_REQUEST_BYTES;
+            if !oversized {
+                kept.extend_from_slice(data);
+            } else if received > MAX_DISCARDED_BYTES {
+                break;
+            } else {
+                kept = BytesMut::new();
+            }
+        }
+        Ok(())
+    };
+    let result = timeout(REQUEST_TIMEOUT, read).await;
+    if oversized {
+        return Err(too_large);
+    }
+    result.map_err(|_| (StatusCode::REQUEST_TIMEOUT, "request_timeout"))??;
+    Ok(kept.freeze())
 }
 
 async fn bounded_upstream(

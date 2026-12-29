@@ -197,6 +197,11 @@ def _internal_message(exc: BaseException) -> str:
     return _one_line(_without_argument_lists(text)) or "no message"
 
 
+def safe_message(exc: BaseException) -> str:
+    """The message of ``exc`` on one redacted line, without any child arguments."""
+    return _internal_message(exc)
+
+
 def describe(exc: BaseException) -> dict:
     """The public ``error`` object for one escaped exception."""
     code = _known_code(exc)

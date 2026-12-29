@@ -53,6 +53,9 @@ class RemoteJobTransportError(RuntimeError):
     # True when the call got no answer from the remote CLI at all (the runner
     # raised, or ssh itself exited 255): a read-only probe may retry it.
     connection_failed: bool = False
+    # True when the server proved that it holds this request id for a different
+    # submission: it accepted nothing now, and the id is not free.
+    request_id_conflict: bool = False
 
     def __init__(self, message: str = "", *, retryable: bool | None = None,
                  detail: dict | None = None) -> None:
@@ -667,6 +670,22 @@ def _control_succeeded(payload: dict) -> bool:
     if payload.get("ok") is True:
         return True
     return "ok" not in payload and isinstance(payload.get("job_id"), str)
+
+
+_REQUEST_ID_CONFLICT = "request id was already used for a different submission"
+
+
+def _request_id_conflict(detail: str, returncode: int) -> bool:
+    """Whether a refused ``job-start`` proves that its request id already has a job.
+
+    ``detail`` is the refusal's ``_error_detail``. The registry raises this only
+    after it read that job's row, and job rows are never deleted. A current
+    runtime answers with exactly this message. An older one ends in a traceback,
+    whose last line is the exception. An unknown id, a lost answer (exit 255) or
+    any other refusal never matches.
+    """
+    return returncode not in (0, 255) and detail.strip().rpartition("\n")[2] in (
+        _REQUEST_ID_CONFLICT, f"sandbox.jobs.registry.RequestIdConflict: {_REQUEST_ID_CONFLICT}")
 
 
 def _error_detail(payload: dict | None, result: object) -> str:
@@ -1699,9 +1718,11 @@ class RemoteJobTransport:
             refused.server_cli_failed_step = "here_folder"
             raise refused
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
-            raise RemoteJobTransportError(
-                f"remote job acceptance failed: {_error_detail(payload, result)}",
-                retryable=False, detail=unknown)
+            answer = _error_detail(payload, result)
+            refused = RemoteJobTransportError(f"remote job acceptance failed: {answer}",
+                                              retryable=False, detail=unknown)
+            refused.request_id_conflict = _request_id_conflict(answer, getattr(result, "returncode", 1))
+            raise refused
         try:
             _require_submission_ack(payload, expected_policy={
                 "profile": submission.execution_profile,

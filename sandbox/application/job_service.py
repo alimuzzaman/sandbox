@@ -1523,7 +1523,11 @@ class JobService:
             raise RuntimeError("process_identity_mismatch")
         # A child can still exit in the short interval after verification.  The
         # supervisor sees the persisted intent and finalizes it as cancelled.
-        if not signal_owned_process_group(identity, 9 if force else 15):
+        try:
+            delivered = signal_owned_process_group(identity, 9 if force else 15)
+        except ProcessLookupError:
+            delivered = False
+        if not delivered:
             # The supervisor still owns terminal classification after a natural
             # exit. Persisted cancelling state is not a claim that a signal ran.
             return self.repository.snapshot(job_id) | {"signal_delivery": "process_unavailable"}

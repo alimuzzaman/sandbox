@@ -13,7 +13,7 @@ from sandbox.commands import hosting as command
 from sandbox.delivery import hosting as delivery
 from sandbox.delivery.models import DeliveryError, new_operation, request_scope, target_digest
 from sandbox.delivery.repository import DeliveryRepository
-from tests.test_delivery_models import make_operation, make_target
+from tests.test_delivery_models import make_operation, make_target, make_terminal
 
 
 class RetirementOutcomes(unittest.TestCase):
@@ -161,6 +161,34 @@ class RetirementOutcomes(unittest.TestCase):
         code, payload = self.answer()
         self.assertEqual((code, payload['retired']['operation_id']),
                          (0, self.original_operation['operation_id']))
+
+    def test_expired_current_scope_request_never_selects_other_checkout(self):
+        here = {**self.target, 'project_identity': 'expired-checkout'}
+        old = '2000-01-01T00:00:00Z'
+        expired = make_terminal(new_operation(
+            here, {**self.original_operation['requested_outcome'], 'requested_at': old,
+                   'target_digest': target_digest(here)},
+            '33333333-3333-4333-8333-333333333333', 'abandoned-apply'))
+        self.repository.reserve_request(
+            request_scope(here), expired['request_id'], expired['operation_id'],
+            expired['intent_digest'], operation=expired)
+        self.assertEqual(self.repository.lookup_request(request_scope(here), 'abandoned-apply')['status'],
+                         'delivery_request_expired')
+
+        def refused():
+            stored, state = self.retained(), copy.deepcopy(self.state)
+            with patch.object(delivery, 'target_for_project', return_value=here):
+                code, payload = self.answer()
+            self.assertEqual((code, payload['code']), (1, 'delivery_request_expired'))
+            self.assertEqual((self.retained(), self.state), (stored, state))
+            self.save.assert_not_called()
+        # The target's hosting record names the other checkout's attempt: open first,
+        # then retired with its revision claim still waiting for a cleanup.
+        self.state['hosts'][self.key]['hosting_operation'] = self.recorded()
+        refused()
+        self.unproven_after_a_timeout()
+        self.lock.side_effect = None
+        refused()
 
     def exhaust_lock(self):
         @contextmanager

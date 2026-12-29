@@ -4414,6 +4414,17 @@ subprocess.Popen, selectors.DefaultSelector = Process, Selector
             self._edge_failure({**route, "mode": "redirect"}, healthcheck_path="/healthz"),
             "edge verification failed for example.test: HTTP 404 (root path)")
 
+    def test_private_gate_failure_uses_fixed_probe_label(self):
+        route = {"hostname": "example.test", "mode": "serve"}
+        key = "synthetic-Q7vX2mN9pL4kT8wR"
+        for sets, label in (({"gate_hostnames": frozenset({"example.test"})}, "gate check path"),
+                            ({"private_hostnames": frozenset({"example.test"})}, "root path")):
+            with self.subTest(label=label):
+                message = self._edge_failure(
+                    route, healthcheck_path=f"/health/{key}", route_tag=key, **sets)
+                self.assertEqual(message, "edge verification failed for example.test: HTTP 404 without "
+                                          "this apply's route tag; an older route or a cache "
+                                          f"answered ({label})")
 
     def test_host_apply_and_recovery_share_target_single_flight(self):
         from sandbox.hosting.recovery.repository import RecoveryRepository

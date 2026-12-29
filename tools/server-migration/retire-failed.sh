@@ -73,13 +73,18 @@ set -e
 printf '%s\n' "$out"
 case $out in
   *'"host_state_cleanup":"pending"'*)
-    printf '%s\n' "delivery $REQUEST_ID is retired, but host state still fences the target; run the next_command above" >&2 ;;
+    case $out in
+      *'"next_command":'*) next="run the next_command above" ;;
+      *) next="run this script again" ;; # an sb without next_command
+    esac
+    printf '%s\n' "delivery $REQUEST_ID is retired, but host state still fences the target; $next" >&2 ;;
   *'"host_state_cleanup":"completed"'*) ;;
   *'"already_retired":true'*)
     # The retire that clears a stale staged revision only runs on a fresh record, so
     # let the next apply refuse, then retire that request instead.
     printf '%s\n' "delivery $REQUEST_ID was already retired; if the next apply refuses with unproven_staged_revision, retire that apply's request id" >&2 ;;
   *delivery_terminal_conflict*)
-    die "delivery $REQUEST_ID already has a final outcome; nothing to retire, apply again" ;;
+    # An older sb gives this answer for a second retire too.
+    die "delivery $REQUEST_ID already has a final outcome; nothing to retire, apply again; if that refuses with unproven_staged_revision, retire that apply's request id" ;;
 esac
 exit $rc

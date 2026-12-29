@@ -1700,11 +1700,19 @@ class _NginxHostEdge:
             raise hosting.HostingError(f"rollback_incomplete: nginx restore failed: {exc}") from exc
 
 
+def _wildcard_refusal(cause: str, message: str) -> hosting.HostingError:
+    """A wildcard refusal that carries a ``_WILDCARD_BLOCKERS`` key for ``host plan``."""
+    refusal = hosting.HostingError(message)
+    refusal.wildcard_cause = cause
+    return refusal
+
+
 def _host_edge_wildcard_front_door(validated: dict, entry: dict) -> None:
     from sandbox.hosting.front_door import front_door_mode
     if hosting.wildcard_zone(validated) and front_door_mode(entry) != "nginx":
-        raise hosting.HostingError("front_door_capability_unavailable: cloudflare.dns: wildcard "
-                                   "needs the nginx front door")
+        raise _wildcard_refusal("front_door_not_nginx",
+                                "front_door_capability_unavailable: cloudflare.dns: wildcard "
+                                "needs the nginx front door")
 
 
 def _host_edge_preflight(validated: dict, entry: dict) -> None:
@@ -3738,6 +3746,48 @@ def _no_origin_address(remote_name: str) -> str:
             "run `./sb remote set-origin`")
 
 
+# What ``host plan`` says for each cause. Fixed text only: the refusals themselves can
+# hold configured values, such as the path of the ACME client.
+_WILDCARD_BLOCKERS = {
+    "front_door_not_nginx": "cloudflare.dns: wildcard needs the nginx front door on this remote",
+    "zone_not_found": "the parent of the host names is not a Cloudflare zone this token can manage; "
+                      "every host name must sit directly under the zone",
+    "name_has_own_record": "a declared host name has its own DNS record that this target did not "
+                           "create; remove it or use cloudflare.dns: exact",
+    "names_below_name": "DNS names exist below a declared host name, so the wildcard would not "
+                        "answer for it; use cloudflare.dns: exact",
+    "wildcard_dns_conflict": "the zone's wildcard DNS record does not match this remote; correct "
+                             "it in Cloudflare",
+    "zone_not_listed": "the zone is not in tailnet_names.zones, so no certificate can be issued",
+    "issuer_not_configured": "tailnet_names is missing or not valid in sandbox.local.yml",
+    "acme_client_missing": "the ACME client lego was not found; install it or correct "
+                           "tailnet_names.lego",
+    "acme_client_untrusted": "the ACME client lego is not trusted; check its location, owner, "
+                             "permissions and tailnet_names.lego_sha256",
+    "issuer_not_ready": "the wildcard certificate issuer is not ready",
+    "refused": "host apply refuses this wildcard target",
+}
+
+
+def _wildcard_front_door_cause(exc: BaseException) -> str:
+    """The ``_WILDCARD_BLOCKERS`` key of a front-door refusal, from its codes only."""
+    from sandbox.hosting.front_door import wildcard_cert
+    from sandbox.hosting.tailnet_names import models
+    code = getattr(exc, "code", None)
+    if code == wildcard_cert.WILDCARD_DNS_CONFLICT:
+        return "wildcard_dns_conflict"
+    if code != wildcard_cert.WILDCARD_ISSUER_UNAVAILABLE:
+        return "refused"
+    # The issuer check wraps the broker's own refusal; only an unlisted zone has none.
+    if exc.__context__ is None:
+        return "zone_not_listed"
+    return {models.CONFIG_MISSING: "issuer_not_configured",
+            models.CONFIG_INVALID: "issuer_not_configured",
+            models.ACME_CLIENT_MISSING: "acme_client_missing",
+            models.ACME_CLIENT_UNTRUSTED: "acme_client_untrusted",
+            }.get(getattr(exc.__context__, "code", None), "issuer_not_ready")
+
+
 def _host_plan_blockers(validated: dict, entry: dict, remote_name: str,
                         target_record) -> list[dict]:
     """What ``host apply`` refuses with this manifest and remote, found by reads alone.
@@ -3747,7 +3797,6 @@ def _host_plan_blockers(validated: dict, entry: dict, remote_name: str,
     its own health check) is not a blocker. A shared zone coverage refusal stays
     exit-0 data under ``dns_coverage`` (spec 070).
     """
-    from sandbox.cli_errors import safe_message
     blockers = []
     if not entry.get("origin_ipv4"):
         blockers.append({"code": "origin_address_missing",
@@ -3758,8 +3807,9 @@ def _host_plan_blockers(validated: dict, entry: dict, remote_name: str,
             _host_edge_wildcard_front_door(validated, entry)
             _wildcard_preflight(entry, validated, target_record, cloudflare.Client())
         except hosting.HostingError as exc:
-            blockers.append({"code": "wildcard_certificate_unavailable",
-                             "message": remote.redact_text(safe_message(exc))[:800]})
+            cause = getattr(exc, "wildcard_cause", "refused")
+            blockers.append({"code": "wildcard_certificate_unavailable", "cause": cause,
+                             "message": _WILDCARD_BLOCKERS[cause]})
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             pass  # The provider or the server did not answer: nothing is proven.
     return blockers
@@ -5358,38 +5408,42 @@ def _wildcard_preflight(entry: dict, validated: dict, state_entry, client) -> di
     from sandbox.hosting.front_door import FrontDoorError, front_door_mode, wildcard_cert
     zone = hosting.wildcard_zone(validated)
     if front_door_mode(entry) != "nginx":
-        raise hosting.HostingError("front_door_capability_unavailable: cloudflare.dns: wildcard "
-                                   "needs the nginx front door")
+        raise _wildcard_refusal("front_door_not_nginx",
+                                "front_door_capability_unavailable: cloudflare.dns: wildcard "
+                                "needs the nginx front door")
     try:
         zone_row = client.zone(zone)
     except cloudflare.CloudflareError as exc:
         if getattr(exc, "code", None) != "zone_not_found":
             # A transport, auth or rate-limit failure says nothing about the zone.
             raise
-        raise hosting.HostingError(
+        raise _wildcard_refusal(
+            "zone_not_found",
             f"cloudflare.dns: wildcard: {zone} is not a Cloudflare zone this token can "
             "manage; every host name must sit directly under the zone") from None
     if zone_row.get("name") != zone:
-        raise hosting.HostingError(f"cloudflare.dns: wildcard: {zone} is not a zone apex")
+        raise _wildcard_refusal("zone_not_found", f"cloudflare.dns: wildcard: {zone} is not a zone apex")
     owned = _owned_record_ids((state_entry or {}).get("records")
                               if isinstance(state_entry, dict) else None)
     external = set(hosting.external_dns_hostnames(validated))
     for hostname in sorted({route["hostname"] for route in validated["routes"]} - external):
         for row in client.records(zone_row["id"], hostname):
             if not (row.get("type") in {"A", "AAAA"} and row.get("id") in owned):
-                raise hosting.HostingError(
+                raise _wildcard_refusal(
+                    "name_has_own_record",
                     f"{wildcard_cert.WILDCARD_NAME_INELIGIBLE}: {hostname} has its own "
                     f"{row.get('type')} record that this target did not create, so the "
                     "wildcard would not answer for it; remove it or use cloudflare.dns: exact")
         if client.records_under(zone_row["id"], hostname):
-            raise hosting.HostingError(
+            raise _wildcard_refusal(
+                "names_below_name",
                 f"{wildcard_cert.WILDCARD_NAME_INELIGIBLE}: names exist below {hostname}, so "
                 "the wildcard would not answer for it; use cloudflare.dns: exact")
     try:
         wildcard_cert.check_record(client, zone_row["id"], zone, entry)
         wildcard_cert.issuer_preflight(zone)
     except FrontDoorError as exc:
-        raise hosting.HostingError(str(exc)) from None
+        raise _wildcard_refusal(_wildcard_front_door_cause(exc), str(exc)) from None
     return zone_row
 
 

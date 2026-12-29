@@ -140,13 +140,17 @@ def names_operation(recorded, operation_id):
 def _selected_operation(validated, remote_name, original_request_id, recorded_operation):
     """The one retained attempt this checkout's request selects: its own scope first.
 
-    Another scope is read only when this one has no such request, and only through the
-    hosting record of the target.
+    Another scope is read only when this one never had such a request, and only through
+    the hosting record of the target. A request whose detail has expired still belongs
+    to this checkout, so it refuses ``delivery_request_expired``.
     """
     target = target_for_project(validated.get('manifest_root') or validated['project_root'], remote_name,
                                 environment=validated['environment'])
     repository = DeliveryRepository(RUNTIME_DIR.parent)
-    operation = repository.lookup_request(request_scope(target), original_request_id)['operation']
+    found = repository.lookup_request(request_scope(target), original_request_id)
+    operation = found['operation']
+    if operation is None and found['guard'] is not None:
+        raise DeliveryError('delivery_request_expired')
     if operation is None:
         # A stack's later checkout has another identity; the target's own hosting
         # record still names the attempt the next apply's predecessor check reads.
@@ -161,7 +165,8 @@ def _retirable_operation(validated, remote_name, original_request_id, *, job_loo
     """The retained attempt ``original_request_id`` if it is open and its owner has ended.
 
     Read-only. Raises the refusal retirement would give: ``delivery_terminal_conflict``
-    when it is already closed, ``authority_pending`` while its job can still report.
+    when it is already closed, ``authority_pending`` while its job can still report,
+    ``delivery_request_expired`` when only its request guard is left.
     """
     repository, target, operation = _selected_operation(
         validated, remote_name, original_request_id, recorded_operation)

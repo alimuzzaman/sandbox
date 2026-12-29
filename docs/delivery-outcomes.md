@@ -134,7 +134,8 @@ The command observes nothing and changes no runtime effect. It records the
 attempt as `interrupted`, leaves `evidence_completeness` at whatever was
 actually retained, and pins the reason that a human closed it. It refuses while
 the owning job is active (`accepted`, `queued`, `running`, or `cancelling`),
-when the owner itself closed the record (`delivery_terminal_conflict`), and when the
+when the owner itself closed the record (`delivery_terminal_conflict`), when the detail
+of this checkout's request has expired (`delivery_request_expired`), and when the
 request is unknown. Retiring the same request again exits 0 with `already_retired: true`
 and leaves the delivery record as it is. If the first retire could not get the host state
 lock, the second one clears the unproven revision and adds `host_state_cleanup: completed`.

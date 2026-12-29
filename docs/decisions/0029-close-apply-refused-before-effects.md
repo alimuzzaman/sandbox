@@ -67,9 +67,13 @@ argument, which needs a protocol change.
 - **Chosen:** a second retire of the same request returns the stored summary
   with `already_retired: true` and exit 0. It never writes the delivery record.
   It reads the request in the scope of the current checkout. Only when that
-  scope has no such request does it read the attempt that the target's hosting
+  scope never had such a request does it read the attempt that the target's hosting
   record names, which is how a later checkout of a stack finds it. If neither
   has it, the answer is `required_evidence_missing`.
+- **Chosen:** when retention has deleted the detail of the current scope's
+  request and only its guard is left, every retire refuses with
+  `delivery_request_expired`. It reads and changes no other checkout's
+  attempt.
 - **Chosen:** a second retire also checks host state. If the first one closed
   the delivery record but could not take the state lock, the second one takes
   the lock, clears the unproven revision claims and adds
@@ -134,3 +138,5 @@ argument, which needs a protocol change.
 - 2026-12-30: After an external review, a second retire no longer reports
   success while the request still fences the target, and no longer reads
   another checkout's record by request id.
+- 2026-12-30: After the second review, an expired request of the current
+  checkout refuses instead of selecting the attempt of another one.

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import shlex
 
-from sandbox.delivery.service import inspect_with_factory
+from sandbox.delivery.service import inspect_with_factory, outcome_lines
 from sandbox.registry import CommandSpec, register_specs
 
 
@@ -88,7 +88,9 @@ def format_projection(result):
     lines.append("Next action: " + (action["command"] if action else "none"))
     if action:
         selectors = action["selectors"]
-        if action["command"] == "job-status":
+        if result.get("next_command"):
+            argv = None  # printed below, with the selected project
+        elif action["command"] == "job-status":
             argv = ["./sb", "job-status", selectors["job_id"], "--json"]
         elif action["command"] == "host image status":
             argv = ["./sb", "host", "image", "status", "--project-dir", "."]
@@ -102,6 +104,7 @@ def format_projection(result):
             lines.append("Command template: " + shlex.join(argv))
     if result.get("next_action_reason") is not None:
         lines.append(result["next_action_reason"]["message"])
+    lines.extend(outcome_lines(result))
     recoveries = result.get('recovery_operations')
     if recoveries is not None:
         lines.append('Related recovery evidence: ' + recoveries['completeness'])
@@ -134,6 +137,8 @@ def _recorded_target_selectors(args):
             "message": getattr(exc, "detail", None) or str(exc)}}
     selectors = {"project_dir": resolved.project_dir, "remote": args.remote,
                  "environment": resolved.environment, "label": None}
+    if getattr(resolved, "slug", None):
+        selectors["stack"] = resolved.slug
     record = (_hosting.load_host_state().get("hosts") or {}).get(resolved.state_key) or {}
     operation = record.get("hosting_operation") if isinstance(record, dict) else None
     target = (operation.get("target") or {}) if isinstance(operation, dict) else {}

@@ -588,13 +588,60 @@ not_declared` means that no variable in `deploy.derived_environment` carries
 `pushed_commit_sha`, so the running containers cannot show which commit they
 were built from.
 
+## Open checks
+
+A delivery that is not complete names what is open, in the `delivery` object of
+`host apply --json`, in `delivery inspect --json` and in the plain output of both:
+
+```json
+{"delivery_state": "incomplete", "execution_state": "succeeded",
+ "reason": {"code": "required_evidence_missing",
+            "message": "Unverified checks: workload, runtime_identity, runtime_health, initializer."},
+ "unverified_checks": [
+   {"check": "runtime_identity", "state": "unverified", "observed": "partial/unknown",
+    "detail": "The running services reported no source revision. In the manifest set ..."}],
+ "next_command": "sb host status --remote NAME --name STACK --json"}
+```
+
+The list above is shortened to one entry. `state` is `failed`, `conflicting`,
+`pending` (the delivery still runs) or `unverified`. `observed` is the recorded
+evidence state and result. The names are the declared requirements (`workload`,
+`runtime_identity`, `runtime_health`, `initializer`, `exposure`,
+`public_release_identity`, `edge_proof`), the `admission` or `creation`
+prerequisite, `execution` when the operation did not end in success,
+`generation` when the evidence names more than one, and `requirements` when none
+was declared.
+
+An apply whose manifest has no `pushed_commit_sha` variable leaves four checks
+open for one reason, given under `runtime_identity`: the running services cannot
+show their commit. Declare the variable, pass it to every service and apply again.
+
+`next_command` is one read-only command. It never retries, retires or recovers.
+
+| Delivery | Command |
+|---|---|
+| Still running | `job-status` of its job |
+| Hosted, execution succeeded or retired | `host status` |
+| Hosted, outcome unknown | `host diagnose` |
+| Hosted, execution failed | `host logs --apply-log` |
+| Incomplete image activation | `host image status` |
+| Deploy or preview | `delivery inspect --observe`; `null` when that was the query |
+
+A hosted apply whose execution succeeded is final even with open checks: a new
+apply is allowed and `retire-delivery` is not needed.
+
+Checks are computed when the result is printed, so records made before this
+change are explained too. The stored records, the history rows and the control
+protocol are unchanged. `delivery inspect --server-owned` returns only its four
+closed fields and names no check.
+
 ## Diagnosis guidance compatibility
 
 `next_action_reason` explains failure at the retained stage or the absence of an
 authorized continuation. Complete failures do not ask the user to repeat the same
-diagnosis for missing proof. The only generated actions are the original active
+diagnosis for missing proof. The only generated `next_action` values are the original active
 job's `job-status` or an incomplete immutable attempt's `host image status`, with
-exact selectors. Human output gives a template for the same controller and project.
+exact selectors. Human output prints the matching `next_command` for the selected project.
 Neither authorizes recovery. Historical dotted action names and messages remain
 unchanged inside retained records; current query guidance is separate. This is an
 additive schema-v1 query field, with legacy projections still readable. Candidate

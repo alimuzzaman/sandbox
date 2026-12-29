@@ -12,6 +12,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Job listings show the operation and time spent waiting and running. Missing metrics return a structured error. Remote readiness distinguishes the scheduler, stack and storage limits. Storage status reports when an older scan accounts for more than current disk usage.
 - Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.
 - Update remotes to control protocol 40 to use the new job responses.
+- `sb host apply` and `sb delivery inspect` name each check that keeps a delivery from being complete, with its state, what was observed, why, and one `next_command`. Older records are explained too. An apply without a `pushed_commit_sha` variable now says that this is the reason. See [docs/delivery-outcomes.md](docs/delivery-outcomes.md#open-checks).
 
 ### Added
 - `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input. `--stdin-wait SECONDS` (at most 30) waits longer for the first byte of a slow producer. `sb wp --remote R --stack S` takes both.

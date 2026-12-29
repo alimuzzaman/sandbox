@@ -43,6 +43,7 @@ from sandbox.hosting.zone_coverage import COVERAGE_NAME_INELIGIBLE, COVERAGE_STO
 from sandbox.hosting.zone_coverage.client import ZoneCoverageClient
 from sandbox.delivery.hosting import HostingAttempt, RetainedDelivery
 from sandbox.delivery.models import DeliveryError, operation_summary
+from sandbox.delivery.service import outcome_lines, outcome_summary
 from sandbox.hosting.recovery.models import (
     MAX_RECEIPT_BYTES, RecoveryAction, RecoveryRequest, TargetIdentity,
     canonical_digest, validate_edge_intent,
@@ -11006,12 +11007,12 @@ def _cmd_host(cfg, args) -> None:
                     # apply of this target replaces it.
                     pass
     except RetainedDelivery as exc:
-        retained = operation_summary(exc.operation) if exc.operation else None
+        retained = outcome_summary(exc.operation, **exc.selector) if exc.operation else None
         payload = {'ok': bool(exc.status == 'existing' and retained and retained['delivery_succeeded']),
                    'code': exc.status, 'operation_id': exc.operation_id, 'delivery': retained,
                    'effects_started': False, 'lookup_only': True}
         print(json.dumps(payload, sort_keys=True) if args.json else
-              'Original delivery ' + exc.operation_id + ': ' + exc.status)
+              '\n'.join(['Original delivery ' + exc.operation_id + ': ' + exc.status, *outcome_lines(retained)]))
         if not payload['ok']:
             raise SystemExit(1)
         return
@@ -11104,7 +11105,7 @@ def _cmd_host(cfg, args) -> None:
                 f"--remote {shlex.quote(args.remote)} --environment {shlex.quote(validated['environment'])} "
                 f"--original-request-id {shlex.quote(prev_req_id)} --confirm"
             )
-        die(msg)
+        die('\n'.join([msg, *outcome_lines(summary)]))
     evidence = {
         "ok": True,
         "project": validated["project"],
@@ -11133,6 +11134,8 @@ def _cmd_host(cfg, args) -> None:
             f"applied {validated['project']} / {validated['environment']} to {args.remote} "
             f"at {result['commit']} (remote_selection=explicit)"
         )
+        for line in outcome_lines(result.get("delivery")):
+            info(line)
         if external_dns:
             info("DNS managed outside Sandbox (left untouched): " + ", ".join(external_dns))
 

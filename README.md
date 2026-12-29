@@ -655,6 +655,7 @@ for both the durable parent and child:
 
 Inspect the retained job with `job-status`/`job-output`, then use
 `./sb delivery inspect` (or MCP `delivery_inspect`) for the joined outcome.
+Anything but a complete delivery lists its open checks and one `next_command`.
 The default query is recorded-only; `--observe` adds bounded current
 read-only evidence. `latest_attempt`, `latest_retained_complete_success`, and
 `current_observation` remain separate. For historical results, use the exact

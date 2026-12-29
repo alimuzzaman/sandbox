@@ -912,7 +912,7 @@ has `submitted: false`, and never uses `server_cli_acceptance_unknown`:
 | `code` | Cause |
 |---|---|
 | `server_cli_request_id_invalid` | `--request-id` is not 1 to 64 letters, digits, `.`, `_`, `:` or `-`. Nothing was read from the remote. `sb secrets` says `remote_metadata_request_invalid`. The refused id is never shown, only its length. |
-| `server_cli_request_invalid` | the command cannot run as a server job, such as a `--timeout` of 0 or out of range |
+| `server_cli_request_invalid` | the command cannot run as a server job |
 | the error's own code, such as `remote_budget_exhausted` | the server's identity or contract could not be read |
 | `server_cli_execution_unavailable` | the same without an own code, a remote without the needed contract, or a local step that failed; `error` says which. When a local command such as Git failed or timed out, it names the step and the exit status or limit, never the command's arguments |
 | `server_cli_source_unavailable`, `server_cli_source_busy`, `remote_branch_diverged` | the source could not be published |
@@ -921,22 +921,16 @@ has `submitted: false`, and never uses `server_cli_acceptance_unknown`:
 your own id a local mistake, or a failure to read the server or publish the source, reports
 `acceptance: unknown`, because an earlier attempt with that id may have been accepted. The
 exceptions are refusals of a missing server contract, of credential options and of another
-owner's stack. Correct the cause and run it again with the same id:
-the server returns the first job and never runs the command twice.
+owner's stack. Correct the cause and repeat the identical command with the request id you
+gave the first time: the server returns the first job and never runs it twice. This holds only
+for an identical invocation with an originally supplied `--request-id`. Any other option, a
+changed source, or an id added later makes a different submission.
 
 `server_cli_acceptance_unknown` means the job was sent and no valid receipt came back. Its
 `error` includes what the server or SSH answered. Inspect the request before you use a new id.
 
-`server_cli_request_id_conflict` means the server already has a job with your `--request-id`
-for a different submission, so it did not accept this one. The command, the source, `--timeout`
-and the server's Sandbox version all count. `acceptance` stays `unknown`, because the earlier
-request may have run. Repeat the original command unchanged to get its job.
-
-`--timeout` on these host commands is the server job's deadline (default 900 seconds).
-It is not part of the command the server runs, however you spell or shorten the option.
-Older controllers did send it as part of the command. When the server proves that it holds
-your request id for another submission, the command is sent once more in that old form, so an
-id from before the update still returns its original job.
+Do not pass `--timeout` to these host commands, except `host exec`. The server accepts the job
+and its command then refuses the option. With `--wait` the failed result has a `hint` that says so.
 
 ## Cancellation, retry, and cleanup
 

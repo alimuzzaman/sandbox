@@ -12,18 +12,21 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
-import shlex
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from sandbox import cli
 from sandbox.application import server_cli as sdk
 from sandbox.commands import preview_server
+from sandbox.config.facade import project_identity
 from sandbox.core import _remote
 from sandbox.hosting import server_cli_dispatch as dispatch
 from sandbox.secrets import remote_metadata
+from sandbox.transports.remote_jobs import RemoteJobTransport
 from tests.subprocess_support import run_test_process
 
 RECORD = {"joined": True, "provisioned": True, "control_transport": "tailscale", "ssh": "u@box",
@@ -33,19 +36,6 @@ OBSERVED = {"schema_version": 1, "ok": True, "target_identity": "c" * 24, "owner
                 sdk.CONTRACT, "job.acceptance-receipt.v1", "job.source-content.v1", dispatch.STACK_REF_CONTRACT],
             "server_cli_apply_capabilities": [dispatch.SOURCE_BRANCH_CONTRACT, dispatch.NESTED_APPLY_CONTRACT]}
 SECRET = "token=sk-live-SECRET123"
-
-
-CONFLICT = "request id was already used for a different submission"
-# How a server that holds the id for another submission answers `job-start --json`:
-# a runtime without the error boundary (677e76a35 and older), then a current one.
-CONFLICT_REPLIES = {
-    "traceback": SimpleNamespace(returncode=1, stdout="", stderr=(
-        "Traceback (most recent call last):\n  File \"registry.py\", line 836, in replay\n"
-        "    raise RequestIdConflict(\n        \"" + CONFLICT + "\")\n"
-        "sandbox.jobs.registry.RequestIdConflict: " + CONFLICT + "\n")),
-    "typed": SimpleNamespace(returncode=1, stderr="", stdout=json.dumps(
-        {"ok": False, "code": "internal_error", "error": {
-            "code": "internal_error", "type": "RequestIdConflict", "message": CONFLICT}}))}
 
 
 def _git(root: Path, *argv: str) -> str:
@@ -204,29 +194,6 @@ class NotSentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "remote_metadata_request_invalid"):
             remote_metadata.dispatch_remote_metadata(secret)
 
-    def test_timeout_is_the_job_deadline_and_not_a_server_argument(self):
-        for extra in (("--timeout", "120"), ("--timeout=120",)):
-            with self.subTest(extra=extra):
-                call = self._up(*extra, timeout=120)
-                self.assertEqual(call.kwargs["timeout_seconds"], 120)
-                self.assertFalse([item for item in call.args[1] if item.startswith("--timeout") or item == "120"])
-
-    def test_joined_timeout_zero_and_abbreviated_option(self):
-        # argparse accepts any unique prefix, and the server would refuse it after acceptance.
-        plain = self._up().args[1]
-        for extra in (("--timeo", "120"), ("--ti=120",), ("--timeout", "60", "--timeou", "120")):
-            with self.subTest(extra=extra):
-                call = self._up(*extra, timeout=120)
-                self.assertEqual(call.kwargs["timeout_seconds"], 120)
-                self.assertEqual(call.args[1], plain)
-        for value in (0, -5):
-            with self.subTest(timeout=value), patch.object(sdk, "dispatch_server_cli") as submit:
-                payload = self._refuse(self._args(extra=("--timeout", str(value)), timeout=value))
-                self.assertEqual((payload["code"], payload["acceptance"], payload["submitted"]),
-                                 ("server_cli_request_invalid", "not_accepted", False))
-                self.assertIn("--timeout", payload["error"])
-                submit.assert_not_called()
-
     def test_stack_up_replays_preupgrade_request(self):
         """The argv is part of the request digest, so it stays what older controllers sent."""
         commit = _git(self.root, "rev-parse", "HEAD")
@@ -238,91 +205,57 @@ class NotSentTests(unittest.TestCase):
         self.assertEqual(self._up("--owner", "Someone", owner="Someone").args[1],
                          [*sent, "--owner", "Someone", reference])
 
-    def test_stack_up_replays_preupgrade_request_with_timeout(self):
-        """An older controller left --timeout in the retained argv: the same id returns that job."""
-        from sandbox.transports.remote_jobs import RemoteJobTransportError
+    def _submission(self, *extra):
+        """What ``sb host stack up`` submits, from its command line to the request digest."""
+        spec = cli.COMMAND_SPECS.get("host")
         template = str(self.root / "sandbox.hosting.yml")
-        reference = self._up().args[1][-1]
-        for option in (("--timeout", "120"), ("--timeout=120",), ("--timeo", "120")):
-            retained = ["host", "stack", "up", "--remote", "box", "--project-dir", ".",
-                        "--template", "sandbox.hosting.yml", *option, reference]
-            receipt = {"ok": True, "job_id": "d" * 32, "request_id": "mine", "idempotent_replay": True}
+        argv = ["sb", "host", "stack", "up", "--remote", "box", "--project-dir", str(self.root),
+                "--template", template, "--plan", "--json", "--request-id", "mine", *extra]
+        reached = RuntimeError("captured")
+        with patch.object(sys, "argv", argv), \
+                patch.object(cli, "load_config", side_effect=AssertionError("laptop config lookup")), \
+                patch.object(RemoteJobTransport, "_deploy", return_value={}), \
+                patch.object(RemoteJobTransport, "_validate_deployment"), \
+                patch.object(RemoteJobTransport, "_submit_deployed", side_effect=reached) as submit, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.assertIsNotNone(spec.preconfiguration_dispatch)
+            cli.main()
+        return submit.call_args.args[2].as_dict()
 
-            def server(_remote_name, argv, **kwargs):
-                self.assertEqual((kwargs["request_id"], kwargs["timeout_seconds"]), ("mine", 120))
-                if list(argv) == retained:
-                    return receipt
-                error = RemoteJobTransportError("remote job acceptance failed: " + CONFLICT, retryable=False)
-                error.request_id_conflict = True
-                raise error
-
-            output = io.StringIO()
-            with self.subTest(option=option), redirect_stderr(io.StringIO()), redirect_stdout(output), \
-                    patch.object(sdk, "dispatch_server_cli", side_effect=server) as submit:
-                dispatch.dispatch_host_if_selected(self._args(
-                    "stack", "up", extra=("--template", template, *option), template=template, plan=True,
-                    timeout=120, request_id="mine"))
-                self.assertEqual(submit.call_count, 2)
-                self.assertEqual(json.loads(output.getvalue().splitlines()[0])["job_id"], "d" * 32)
-
-    def _destroy(self, *option, **values):
-        args = self._args("destroy", project_dir=None, name="demo", request_id="mine", **values)
-        args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo", *option)
-        with patch.object(dispatch, "_head_commit", return_value=None):
-            payload = self._refuse(args)
-        return payload, [shlex.split(job)[shlex.split(job).index("--") + 1:] for job in self.jobs]
-
-    def test_a_second_conflict_is_reported_as_a_conflict(self):
-        for name, self.reply in CONFLICT_REPLIES.items():
-            for option, values, sends in ((("--timeout", "60"), {"timeout": 60}, 2), ((), {}, 1)):
-                with self.subTest(name, option=option):
-                    self.jobs.clear()
-                    payload, commands = self._destroy(*option, **values)
-                    self.assertEqual(["--timeout" in command for command in commands], [False, True][:sends])
-                    self.assertEqual((payload["code"], payload["acceptance"], payload["request_id"]),
-                                     ("server_cli_request_id_conflict", "unknown", "mine"))
-                    self.assertIn("different submission", payload["error"])
-                    self.assertNotIn("Traceback", payload["error"])
-
-    def test_an_unknown_id_never_gets_the_base_form_argv(self):
-        """Only the server's proof that it holds the id allows a second submission."""
-        def refused(message, **fields):
-            return SimpleNamespace(returncode=1, stderr="", stdout=json.dumps(
-                {"ok": False, "code": "refused", "error": message, **fields}))
-        replies = {"lost": SimpleNamespace(returncode=255, stdout="", stderr=""),
-                   "lost with text": SimpleNamespace(returncode=255, stdout="", stderr=CONFLICT),
-                   "quoted": SimpleNamespace(returncode=1, stdout="", stderr="hint: " + CONFLICT + "?"),
-                   "other refusal": refused("workspace belongs to another project"),
-                   "no receipt": SimpleNamespace(returncode=0, stdout="{}", stderr="")}
-        for name, self.reply in replies.items():
-            with self.subTest(name):
-                self.jobs.clear()
-                payload, commands = self._destroy("--timeout", "60", timeout=60)
-                self.assertEqual(len(commands), 1)
-                self.assertNotIn("--timeout", commands[0])
-                self.assertEqual(payload["code"], "server_cli_acceptance_unknown")
-
-    def test_the_registry_conflict_is_the_one_the_transport_knows(self):
-        from sandbox.jobs.models import JobSubmission, SourceIdentity
-        from sandbox.jobs.registry import JobRepository, RequestIdConflict
-        from sandbox.transports.remote_jobs import _request_id_conflict
-        repository = JobRepository(self.root / "jobs.sqlite3")
-        self.addCleanup(repository.close)
-
-        def submission(word):
-            return JobSubmission(
-                kind="exec", project_root=str(self.root), project_identity="fixture", target_kind="local",
-                remote_name=None, workspace_label="default", argv=("echo", word), deadline_seconds=60,
-                source=SourceIdentity("fixture"), request_id="mine")
-        repository.accept(submission("a"))
-        for attempt in (repository.accept, repository.replay):
-            with self.assertRaises(RequestIdConflict) as caught:
-                attempt(submission("b"))
-            kind = type(caught.exception)
-            line = f"{kind.__module__}.{kind.__qualname__}: {caught.exception}"
-            self.assertTrue(_request_id_conflict("Traceback:\n" + line, 1))
-            self.assertTrue(_request_id_conflict(str(caught.exception), 1))
-            self.assertFalse(_request_id_conflict(line, 255))
+    def test_joined_stack_up_submission_matches_base_with_and_without_timeout(self):
+        """Pinned from 677e76a35: any change makes an older request id a different submission."""
+        self.maxDiff = None
+        reference = "--server-cli-stack-ref=" + json.dumps(
+            {"commit": _git(self.root, "rev-parse", "HEAD"), "ref": "HEAD", "ref_branch": "main"},
+            sort_keys=True, separators=(",", ":"))
+        pinned = {
+            "kind": "server-cli", "project_root": str(self.root),
+            "project_identity": project_identity({"root": str(self.root)})["identity"],
+            "target_kind": "remote", "remote_name": "box", "workspace_label": "server-cli",
+            "workspace_mode": "persistent", "cwd_relative": ".", "execution_profile": "exec",
+            "output_profile": "smart", "output_profile_definition": {}, "deadline_source": "explicit",
+            "deadline_reminder": None, "stall_seconds": 300, "cancel_grace_seconds": 20,
+            "cancel_on_stall": False, "cleanup_policy": "retain", "execution_policy_provenance": {
+                "execution_profile": "explicit", "deadline": "explicit", "stall": "profile:explicit",
+                "cancel_grace": "profile:explicit", "cancel_on_stall": "profile:explicit",
+                "cleanup": "profile:explicit", "server_cli.target_identity": "c" * 24,
+                "server_cli.runtime_revision": "b" * 24, "server_cli.ownership_marker": "a" * 24,
+                "server_cli.remote_name": "box", "server_cli.target_metadata": "{}"},
+            "request_id": "mine", "parent_job_id": None, "retry_of_job_id": None, "attempt": 1,
+            "environment_keys": [], "artifact_paths": [], "depends_on": [], "failure_policy": "fail-fast",
+            "compatibility_differences": [], "sync_relationship_id": None, "sync_generation_id": None,
+            "source_access": None, "parallel_safe": False, "materialization_source_root": None,
+            "source": {"identity": "server-cli-request", "commit": None, "dirty_digest": None}}
+        for extra, forwarded, seconds in (
+                ((), [], 900), (("--timeout", "120"), ["--timeout", "120"], 120),
+                (("--timeout=120",), ["--timeout=120"], 120), (("--timeo", "120"), ["--timeo", "120"], 120),
+                (("--timeout", "0"), ["--timeout", "0"], 900)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self._submission(*extra), {
+                    **pinned, "deadline_seconds": seconds, "argv": [
+                        "host", "stack", "up", "--remote", "box", "--project-dir", ".",
+                        "--template", "sandbox.hosting.yml", "--plan", "--json", "--request-id", "mine",
+                        *forwarded, reference]})
 
     def test_stack_ref_timeout_withholds_child_argv(self):
         canary = "customer-canary-branch"
@@ -353,7 +286,7 @@ class NotSentTests(unittest.TestCase):
 
     def test_unsent_retry_preserves_prior_acceptance_uncertainty(self):
         """A local refusal cannot say what an earlier attempt with the same id did."""
-        retries = {"zero": {"timeout": 0}, "negative": {"timeout": -5}, "too long": {"timeout": 10 ** 9},
+        retries = {"negative": {"timeout": -5}, "too long": {"timeout": 10 ** 9},
                    "no folder": {"project_dir": str(self.root / "missing")}}
         for name, change in retries.items():
             for request_id, acceptance in (("mine", "unknown"), (None, "not_accepted")):

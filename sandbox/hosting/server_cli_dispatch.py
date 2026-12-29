@@ -213,7 +213,8 @@ def dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         if names_listed:
             from sandbox.commands.host_tailnet_name import _emit as render
         host_wait.finish(accepted, remote=args.remote, as_json=bool(getattr(args, "json", False)),
-                         render=render, relay=answer_wanted)
+                         render=render, relay=answer_wanted,
+                         timeout_given=getattr(args, "timeout", None) is not None)
     return dispatched
 
 
@@ -267,8 +268,6 @@ def report_dispatch_failure(args, error, *, fresh, deadline=None):
         specific = _is_code(code) and code != RemoteJobTransportError.code
         _not_sent(args, code if specific else "server_cli_execution_unavailable", _cause_text(error) + ".",
                   fresh=fresh)
-    if getattr(error, "request_id_conflict", False):
-        _failure(args, "server_cli_request_id_conflict", unknown=True, error=_REQUEST_ID_CONFLICT)
     if isinstance(error, RemoteJobTransportError):
         # The job was sent. The transport's text is bounded and redacted.
         _failure(args, "server_cli_acceptance_unknown", unknown=True,
@@ -277,10 +276,6 @@ def report_dispatch_failure(args, error, *, fresh, deadline=None):
 
 
 _INSPECT_ORIGINAL = "Inspect the original request/job; execution is not safe to replay."
-_REQUEST_ID_CONFLICT = (
-    "The server already has this request id for a different submission: the command, its source,"
-    " --timeout or the server's Sandbox version differs. This one was not accepted. Repeat the original"
-    " command unchanged to get its job, or use a new --request-id to run this one.")
 
 
 def _is_code(value) -> bool:
@@ -473,7 +468,7 @@ def _shows_cause(error) -> bool:
 
 
 _OWN_REQUEST_ID = (" This attempt sent nothing. The request id was given, so an earlier attempt may already"
-                   " be accepted: retry with the same --request-id, which never runs the command twice.")
+                   " be accepted: repeat the identical command with the same --request-id, which never runs it twice.")
 
 
 def _failure(args, code, *, unknown, receipt=None, busy=None, error=None, detail=None, holder=None,
@@ -703,28 +698,6 @@ def control_source_checkout() -> Path:
     return target
 
 
-def _without_option(argv: list[str], option: str) -> list[str]:
-    """``argv`` without ``option VALUE`` or ``option=VALUE``, up to any ``--``.
-
-    Shortened spellings go too. Only for an ``argv`` the parser accepted with
-    this option set: it refuses a prefix that could mean another option.
-    """
-    def names_it(word):
-        return len(word) > 2 and option.startswith(word)
-
-    kept, index = [], 0
-    while index < len(argv):
-        if argv[index] == "--":
-            return kept + argv[index:]
-        if names_it(argv[index]):
-            index += 2
-            continue
-        if not ("=" in argv[index] and names_it(argv[index].split("=", 1)[0])):
-            kept.append(argv[index])
-        index += 1
-    return kept
-
-
 def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     original = getattr(args, "_server_cli_argv", None)
     remote_name = getattr(args, "remote", None)
@@ -801,11 +774,6 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         from sandbox.commands.host_follow import read_remote_status
         if read_remote_status(args, entry):
             return True
-    if getattr(args, "timeout", None) is not None and args.timeout <= 0:
-        # Zero must not turn into the default deadline below.
-        _not_sent(args, "server_cli_request_invalid",
-                  "--timeout must be a whole number of seconds, 1 or more.",
-                  fresh=not getattr(args, "request_id", None))
     try:
         from sandbox.application.server_cli import dispatch_server_cli
     except ModuleNotFoundError as exc:
@@ -921,10 +889,6 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
                 argv[index + 1] = relocated
                 index += 1
         index += 1
-    forwarded = argv
-    if getattr(args, "timeout", None) is not None:
-        # It is this job's deadline (below); the server's own command refuses it.
-        argv = _without_option(argv, "--timeout")
     request_id = args._server_cli_request_id
     # From here a failure is unknown unless ``dispatch_server_cli`` marks it
     # ``server_cli_not_submitted`` (report_dispatch_failure).
@@ -936,23 +900,13 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         # (decision 0002), so it never waits behind follow builds.
         timeout = (FAST_LANE_MAX_DEADLINE_SECONDS
                    if ("host", action, stack_action) in FAST_LANE_CONTROL_COMMANDS else 900)
-    def submit(command):
-        return dispatch_server_cli(remote_name, command, project_dir=str(root),
-            request_id=request_id, timeout_seconds=timeout,
-            **({'source_ref': source_ref} if source_ref is not None else {}),
-            **({'source_branch_bound': True} if source_branch_bound else {}),
-            **({'nested_apply': True} if source_branch_bound and action == 'apply' else {}),
-            **({'without_source': True} if without_source else {}),
-            **({'deadline': deadline} if deadline is not None else {}))
-    try:
-        receipt = submit(argv)
-    except Exception as exc:
-        if forwarded == argv or not getattr(exc, "request_id_conflict", False):
-            raise
-        # Older controllers left --timeout in the command, and the command is part
-        # of the request's digest. The server proved that it holds this id, so
-        # sending the old form can return that job but never start a new one.
-        receipt = submit(forwarded)
+    receipt = dispatch_server_cli(remote_name, argv, project_dir=str(root),
+        request_id=request_id, timeout_seconds=timeout,
+        **({'source_ref': source_ref} if source_ref is not None else {}),
+        **({'source_branch_bound': True} if source_branch_bound else {}),
+        **({'nested_apply': True} if source_branch_bound and action == 'apply' else {}),
+        **({'without_source': True} if without_source else {}),
+        **({'deadline': deadline} if deadline is not None else {}))
     # The adapter returns the retained original receipt, including unknown
     # acceptance. Never reinterpret it as execution or delivery success.
     if not isinstance(receipt, dict):

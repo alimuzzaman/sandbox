@@ -1336,8 +1336,7 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--local-images", default=None, metavar="DIGEST",
         help="immutable remote local-image receipt for `host apply`")
     host_p.add_argument("--timeout", type=int, default=None, metavar="SECONDS",
-        help="bounded local image build or aggregate transfer timeout; host exec: 1-3600 seconds, default 300; "
-             "other host commands on a joined remote: the server job's deadline, default 900")
+        help="bounded local image build or aggregate transfer timeout; host exec: 1-3600 seconds, default 300")
     host_p.add_argument("--artifact-timeout", type=int, default=None, metavar="SECONDS",
         help="per-artifact local image transfer timeout")
     host_p.add_argument("--upload-streams", type=int, default=None, metavar="N",

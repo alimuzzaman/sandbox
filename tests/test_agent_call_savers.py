@@ -49,7 +49,7 @@ class HostWaitResultTests(unittest.TestCase):
     RECEIPT = {"ok": True, "status": "accepted", "job_id": JOB, "request_id": "req-1",
                "resume_cmd": "old", "deadline": {"seconds": 900}}
 
-    def finish(self, states, outputs, *, as_json=True):
+    def finish(self, states, outputs, *, as_json=True, **options):
         """Run ``finish`` against scripted job states; returns (exit code, stdout, stderr)."""
         now = [0.0]
 
@@ -63,11 +63,13 @@ class HostWaitResultTests(unittest.TestCase):
 
         def observe(remote):
             return JobObserver(read, remote=remote, interval=2.0, clock=lambda: now[0],
-                               sleep=lambda s: now.__setitem__(0, now[0] + s)), Owner()
+                               sleep=lambda s: now.__setitem__(0, now[0] + s),
+                               read_tail=lambda job_id, *_rest, **_query: outputs.get(job_id)), Owner()
         out, err, code = io.StringIO(), io.StringIO(), 0
         with redirect_stdout(out), redirect_stderr(err):
             try:
-                host_wait.finish(dict(self.RECEIPT), remote="box", as_json=as_json, observe=observe)
+                host_wait.finish(dict(self.RECEIPT), remote="box", as_json=as_json, observe=observe,
+                                 **options)
             except SystemExit as exc:
                 code = exc.code
         return code, out.getvalue(), err.getvalue()
@@ -100,6 +102,17 @@ class HostWaitResultTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertIs(payload["ok"], False)
         self.assertEqual((payload["code"], payload["error"]), ("stack_not_owner", "belongs to bob"))
+
+    def test_a_timeout_the_server_command_refused_has_a_hint(self):
+        refusal = "error: --timeout is only available with `host image build-local` or `push-local`\n"
+        for text, given, hinted in ((refusal, True, True), (refusal, False, False), ("error: x\n", True, False)):
+            for as_json in (True, False):
+                with self.subTest(text=text, given=given, as_json=as_json):
+                    code, out, _err = self.finish({JOB: [self.parent("failed")]}, {JOB: text},
+                                                  as_json=as_json, timeout_given=given)
+                    self.assertEqual(code, 1)
+                    self.assertEqual("without --timeout" in out, hinted)
+                    self.assertIn(text.strip(), json.loads(out)["tail_output"] if as_json else out)
 
     def test_a_job_still_running_exits_75_with_the_wait_command(self):
         code, out, _err = self.finish({JOB: [self.parent("running")]}, {})

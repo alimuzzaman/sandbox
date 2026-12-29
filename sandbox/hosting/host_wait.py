@@ -21,6 +21,10 @@ from sandbox.application import job_wait
 
 WAIT_FLAG = "--wait"
 UNSUPPORTED = "--wait is only available with `host stack up`, `host stack down`, `host apply` and `host follow kick`"
+# The server's own command refuses --timeout, in words about image commands.
+_TIMEOUT_REFUSAL = "--timeout is only available with `host image"
+_TIMEOUT_HINT = ("This command does not take --timeout on a joined remote, so nothing was changed. "
+                 "Run it again without --timeout, and with a new --request-id if you gave one.")
 _RESULT_BYTES = 65536
 _ANSWER_PAGES = 32  # of 64 KB each
 _LOG_PAGES = 256
@@ -164,7 +168,7 @@ def _observer(remote: str | None, *, include_tail: bool = True):
 
 
 def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, render=None,
-           relay: bool = False) -> None:
+           relay: bool = False, timeout_given: bool = False) -> None:
     """Watch an accepted job to its end, print one result, exit non-zero unless it succeeded.
 
     With ``render`` the result is the command's own answer, printed by
@@ -208,9 +212,14 @@ def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, re
                     accepted[key] = result[key]
             if relay and "code" in accepted:
                 accepted["error_code"] = accepted["code"]
+    if (timeout_given and accepted.get("status") == "failed"
+            and _TIMEOUT_REFUSAL in str(accepted.get("tail_output") or "")):
+        accepted["hint"] = _TIMEOUT_HINT
     if as_json:
         print(json.dumps(accepted, sort_keys=True))
     else:
         print(job_wait.status_wait_text(accepted))
+        if "hint" in accepted:
+            print(accepted["hint"])
     if not job_wait.wait_succeeded(accepted):
         raise SystemExit(job_wait.wait_failure_exit_code(accepted))

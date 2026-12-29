@@ -164,6 +164,12 @@ def _look_up(view, submission, argv: list[str], source: dict, workspace_path: st
         # The server recorded the job but its command never ran. That answer
         # was an error, and it stays one.
         return "launch_failed", {"recorded_job_id": job_id}
+    # ``job-start`` commits the row as ``accepted`` first and launches after. Only
+    # two things show that it could no longer fail: it queued the job, its last
+    # step before it answers, or the supervisor it started recorded the start. A
+    # job cancelled or interrupted without either may still have been refused.
+    if not (state.get("queued_at") or state.get("started_at")):
+        return "not_launched_yet", {"recorded_job_id": job_id}
     return "found", {**receipt, "receipt_recovered": True}
 
 
@@ -177,7 +183,8 @@ def recover(transport, remote: dict, submission, argv: list[str], source: dict,
     first time, so a job with that id can only come from this submission.
     ``detail.lookup`` says what the ledger showed: ``no_match``, ``ambiguous``,
     ``mismatch``, ``unproven`` (same request, but not provably this submission),
-    ``launch_failed``, or ``failed`` when it could not be read.
+    ``launch_failed``, ``not_launched_yet`` (recorded, but the server may still
+    fail to launch it), or ``failed`` when it could not be read.
     ``no_match`` proves nothing: the server may still be accepting the job.
     """
     # A server CLI job has its own admission deadline and its own recovery text.

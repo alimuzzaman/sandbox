@@ -58,6 +58,7 @@ import tarfile
 import fcntl
 import stat
 import contextvars
+import contextlib
 from contextlib import contextmanager
 from pathlib import PurePosixPath
 from pathlib import Path
@@ -2008,26 +2009,34 @@ def _control_request_by(deadline: float, *args, **kwargs) -> dict:
     """``_remote_control_request`` that gives up at one absolute monotonic time.
 
     A socket timeout restarts with every byte that arrives, so it does not bound
-    a slow answer. The request runs on a daemon thread; one that is given up ends
-    when the server closes the connection or sends nothing for a socket timeout.
+    a slow answer. The request runs on a thread. At the deadline its connection
+    is shut down, so its read fails and the thread ends.
     """
-    outcome: dict = {}
+    watch = _ControlWatch()
+    # One (answer, error) pair, added in one step: whole or not there.
+    outcome: list = []
 
     def run():
+        _CONTROL_WATCH.set(watch)
         try:
-            outcome["answer"] = _remote_control_request(*args, **kwargs)
-        except BaseException as exc:  # noqa: BLE001 - raised again by the caller below
-            outcome["error"] = exc
+            outcome.append((_remote_control_request(*args, **kwargs), None))
+        except BaseException as exc:  # noqa: BLE001 - raised again by the caller, if it still waits
+            outcome.append((None, exc))
 
     worker = threading.Thread(target=contextvars.copy_context().run, args=(run,),
                               name="sb-control-read", daemon=True)
-    worker.start()
-    worker.join(max(0.0, deadline - time.monotonic()))
-    if "error" in outcome:
-        raise outcome["error"]
-    if "answer" not in outcome:
+    try:
+        worker.start()
+        worker.join(max(0.0, deadline - time.monotonic()))
+        finished = list(outcome)
+    finally:
+        watch.end()
+    if not finished:
         raise TimeoutError("the control read budget expired")
-    return outcome["answer"]
+    answer, error = finished[0]
+    if error is not None:
+        raise error
+    return answer
 
 
 def _control_job_read(remote: dict, argv: list[str], timeout: float,
@@ -3902,9 +3911,69 @@ class _ControlNoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _ControlWatch:
+    """Lets the caller of a control request end it from another thread.
+
+    It keeps a duplicate of the socket: a shutdown through that ends a read that
+    is blocked on the original, also in the headers and below TLS.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sockets: list = []
+        self._ended = False
+
+    def connect(self, create, *args, **kwargs):
+        sock = create(*args, **kwargs)
+        with self._lock:
+            if not self._ended:
+                self._sockets.append(sock.dup())
+                return sock
+        sock.close()
+        raise TimeoutError("the control read budget expired")
+
+    def end(self) -> None:
+        with self._lock:
+            self._ended = True
+            sockets, self._sockets = self._sockets, []
+        for sock in sockets:
+            with sock, contextlib.suppress(OSError):  # The request may be over already.
+                sock.shutdown(socket.SHUT_RDWR)
+
+    def connection(self, kind, host, **kwargs):
+        made = kind(host, **kwargs)
+        made._create_connection = functools.partial(self.connect, made._create_connection)
+        return made
+
+
+class _WatchedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, watch: _ControlWatch):
+        super().__init__()
+        self._watch = watch
+
+    def http_open(self, req):
+        return self.do_open(functools.partial(self._watch.connection, http.client.HTTPConnection), req)
+
+
+class _WatchedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, watch: _ControlWatch):
+        super().__init__()
+        self._watch = watch
+
+    def https_open(self, req):
+        return self.do_open(functools.partial(self._watch.connection, http.client.HTTPSConnection),
+                            req, context=self._context)
+
+
+# Set only inside a control request that has an absolute deadline.
+_CONTROL_WATCH: contextvars.ContextVar = contextvars.ContextVar("sb_control_watch", default=None)
+
+
 def _control_primary_open(request, timeout):
     """One selected endpoint, without ambient proxies or redirected evidence."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ControlNoRedirects())
+    watch = _CONTROL_WATCH.get()
+    watched = () if watch is None else (_WatchedHTTPHandler(watch), _WatchedHTTPSHandler(watch))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ControlNoRedirects(), *watched)
     return opener.open(request, timeout=timeout)
 
 

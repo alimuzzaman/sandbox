@@ -225,7 +225,8 @@ two-second intervals and back off to at most 20 seconds while the state is uncha
 State changes and newly followed children start again at two seconds. The parent,
 children and final diagnostic reads share one wait budget. A remote read also spends
 that budget on registration metadata lookup, control transport and SSH setup. On a
-joined remote the budget also ends an HTTP answer that arrives too slowly.
+joined remote the budget also ends an HTTP answer that arrives too slowly, and closes
+its connection.
 
 `sb host stack up`, `sb host stack down` and `sb host apply` also accept `--wait`. It
 has up to 480 seconds to observe the server job and its apply job and read their
@@ -727,8 +728,9 @@ server registration the submission used. It never submits again.
 When exactly one job has the ID and it is this very submission, the command goes on
 with that job's receipt, marked `receipt_recovered: true`. That needs an ID that `sb`
 made for this submission, as `job-start` does when you give none: no earlier submission
-can have used it. An ID you pass with `--request-id` may have been
-used before. The digest also covers the server's definition of the output profile, which
+can have used it. The job's status must also show that the server queued it or that its
+supervisor started. The server records a job before it launches it, and a launch can
+still fail. An ID you pass with `--request-id` may have been used before. The digest also covers the server's definition of the output profile, which
 no read returns, so `sb` cannot rule out that the server refused this submission as a
 conflict. The error then has `lookup: unproven` and names the job.
 
@@ -748,6 +750,7 @@ lists the project's jobs on that remote, and `detail.lookup`:
 | `ambiguous` | more than one job has the ID |
 | `mismatch` | a job has the ID but differs from what was sent |
 | `unproven` | `detail.recorded_job_id` has your `--request-id` and everything that was sent, but may come from an earlier submission; check its `accepted_at` with `job-status` |
+| `not_launched_yet` | the server recorded `detail.recorded_job_id`, but not that it was queued or started, so its launch may still fail or may have been stopped; run `lookup_cmd` again |
 | `launch_failed` | the server recorded `detail.recorded_job_id`, but its command did not run |
 | `failed` | the server could not be read |
 

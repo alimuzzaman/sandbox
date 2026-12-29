@@ -223,6 +223,67 @@ class BadReplyTest(unittest.TestCase):
                 self.assertTrue(ended)
                 self.assertEqual((len(self.requests), self.ssh), (1, []))
 
+    def test_budget_expiry_closes_chunked_control_response(self):
+        """Endless trailer lines are no body bytes, so no size limit ends them."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        self.addCleanup(self.hold.set)
+        closed = threading.Event()
+
+        def peer():
+            connection, _peer = listener.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(self.HEAD + b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n")
+                try:
+                    while not self.hold.wait(0.02):
+                        connection.sendall(b"X: y\r\n")
+                except OSError:
+                    closed.set()
+        threading.Thread(target=peer, daemon=True).start()
+        connect = socket.create_connection
+        workers = []
+        request = _remote._remote_control_request
+
+        def watched(*args, **kwargs):
+            workers.append(threading.current_thread())
+            return request(*args, **kwargs)
+        failed = []
+        with mock.patch("socket.create_connection", side_effect=lambda _address, *args, **kwargs:
+                        connect(listener.getsockname(), *args, **kwargs)), \
+                mock.patch.object(threading, "excepthook", failed.append), \
+                mock.patch.object(_remote, "_remote_control_request", watched):
+            state = self.transport().status("box", JOB, budget_seconds=0.4)
+            self.assertEqual(state["code"], "remote_ssh_timeout")
+            self.assertTrue(closed.wait(10))
+            self.assertEqual(len(workers), 1)
+            workers[0].join(10)
+        self.assertFalse(workers[0].is_alive())
+        self.assertEqual((failed, self.ssh), ([], []))
+
+    def test_a_connection_made_after_expiry_is_closed(self):
+        watch = _remote._ControlWatch()
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        watch.end()
+        with self.assertRaises(TimeoutError):
+            watch.connect(lambda: ours)
+        self.assertEqual(ours.fileno(), -1)
+
+    def test_a_finished_budgeted_read_keeps_its_answer_and_no_socket(self):
+        reply = json.dumps(answer()).encode()
+        self.listen(self.HEAD + b"Content-Length: %d\r\n\r\n" % len(reply) + reply)
+        ended = []
+        end = _remote._ControlWatch.end
+
+        def observe(watch):
+            end(watch)
+            ended.append(watch._sockets)
+        with mock.patch.object(_remote._ControlWatch, "end", observe):
+            self.assertEqual(
+                self.transport().status("box", JOB, budget_seconds=10)["lifecycle"], "running")
+        self.assertEqual((ended, self.ssh), ([[]], []))
+
     def test_a_read_without_a_budget_is_not_cut_short(self):
         self.listen(None)
         with mock.patch.object(_remote, "_control_request_by") as bounded, \

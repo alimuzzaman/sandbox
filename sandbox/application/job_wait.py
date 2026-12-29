@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import shlex
 import sys
@@ -94,23 +95,22 @@ def clamp_wait_seconds(value: object, *, default: int = WAIT_DEFAULT_SECONDS) ->
     return max(1, min(WAIT_MAX_SECONDS, seconds))
 
 
-# Request ids this process made and has not submitted yet.
-_own_request_ids: set[str] = set()
+# Request ids made here and not submitted yet, each with the process that made it.
+_own_request_ids: dict[str, int] = {}
 
 
 def claim_own_request_id(value: str | None) -> bool:
-    """Whether this is the first submission of an id made here. True once per id."""
-    try:
-        _own_request_ids.remove(value)
-    except KeyError:
-        return False
-    return True
+    """Whether this is the first submission of an id made here. True once per id.
+
+    A fork copies the ids, so only the process that made one may claim it.
+    """
+    return _own_request_ids.pop(value, None) == os.getpid()
 
 
 def new_request_id() -> str:
     """One request id, bound before transport so a lost ACK can be looked up."""
     request_id = "req-" + uuid.uuid4().hex
-    _own_request_ids.add(request_id)
+    _own_request_ids[request_id] = os.getpid()
     return request_id
 
 
@@ -549,6 +549,8 @@ def lookup_hint(payload: dict) -> str:
     recorded, command = detail.get("recorded_job_id"), detail.get("lookup_cmd")
     known = (f" The server has job {recorded} with this request id, but it may be from an earlier "
              "submission." if detail.get("lookup") == "unproven"
+             else f" The server recorded job {recorded}, but not yet that it was queued or started."
+             if detail.get("lookup") == "not_launched_yet"
              else f" The server recorded job {recorded}, but its command did not run.")
     return ((known if recorded else "")
             + (f" Look it up with: {command}" if command else ""))

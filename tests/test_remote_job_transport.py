@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -1224,8 +1225,12 @@ class LostJobReplyTests(unittest.TestCase):
         self.enterContext(patch.object(
             self.transport, "_prepare_workspace", return_value="/srv/server"))
 
-    def accept(self, **changes):
-        return self.repository.accept(replace(self.server, **changes))[0]
+    def accept(self, *, reached="running", **changes):
+        """A row as a finished ``job-start`` leaves it; ``reached=None``: only committed."""
+        row = self.repository.accept(replace(self.server, **changes))[0]
+        if reached and row["lifecycle"] == "accepted":
+            row = self.repository.transition(row["job_id"], reached)
+        return row
 
     def ssh(self, record, command, **_kwargs):
         verb = next(name for name in ("job-start", "job-list", "job-status") if name in command)
@@ -1261,7 +1266,7 @@ class LostJobReplyTests(unittest.TestCase):
         from sandbox.application import job_wait
         client = client or self.client
         if own_id:
-            job_wait._own_request_ids.add(client.request_id)
+            job_wait._own_request_ids[client.request_id] = os.getpid()
         return self.transport.submit(client)
 
     def verbs(self):
@@ -1368,6 +1373,11 @@ class LostJobReplyTests(unittest.TestCase):
         recorded = json.loads((Path(__file__).parent / "fixtures" /
                                "job_ledger_replies_protocol_41.json").read_text())
         self.replies = recorded["original"]
+        # The row was recorded between its commit and its launch.
+        self.assert_unknown("not_launched_yet")
+        self.replies["job-status"].update(
+            lifecycle="running", started_at=self.replies["job-status"]["accepted_at"])
+        self.calls.clear()
         receipt = self.submit()
         self.assertEqual(receipt["job_id"], self.replies["job-status"]["job_id"])
         self.assertEqual(receipt["request_digest"], self.replies["job-status"]["request_digest"])
@@ -1424,6 +1434,7 @@ class LostJobReplyTests(unittest.TestCase):
                     jobs_runtime.cmd_job_start(None, parser.parse_args(
                         words[words.index("job-start") + 1:]))
                 self.job_id = rows[-1]["job_id"]
+                self.repository.transition(self.job_id, "queued")
             return ssh(record, command, **kwargs)
         from sandbox.config.runtime import resolve_execution_policy
         policy = resolve_execution_policy({}, workspace="unit", timeout_seconds=90)
@@ -1473,6 +1484,54 @@ class LostJobReplyTests(unittest.TestCase):
         from sandbox.application.job_wait import claim_own_request_id, new_request_id
         made = new_request_id()
         self.assertEqual([claim_own_request_id(made), claim_own_request_id(made)], [True, False])
+
+    def test_fork_cannot_claim_parent_request_id(self):
+        from sandbox.application import job_wait
+        self.job_id = self.accept()["job_id"]
+        made = job_wait.new_request_id()
+        with patch.object(job_wait.os, "getpid", return_value=os.getpid() + 1):
+            self.assertFalse(job_wait.claim_own_request_id(made))
+            job_wait._own_request_ids["once"] = os.getpid() - 1  # As the fork inherits it.
+            self.assert_unknown("unproven", own_id=False)
+            self.assertTrue(job_wait.claim_own_request_id(job_wait.new_request_id()))
+
+    def test_lost_reply_during_supervisor_launch_stays_unknown(self):
+        """The lookup runs inside the real ``submit``, after its commit and before the launch ends."""
+        from sandbox.application import job_service
+        from sandbox.workspaces import content
+        seen = []
+
+        def launch(_descriptor):
+            self.job_id = self.repository.replay(self.server)["job_id"]
+            detail = self.assert_unknown("not_launched_yet")
+            seen.append((detail["recorded_job_id"], self.verbs()))
+            raise OSError("no supervisor")
+        self.service.launcher = launch
+        with patch.object(job_service, "_require_measured_materialization"), \
+                patch.object(content, "verify_content"), \
+                patch.object(content, "checkout_guard", lambda _root: contextlib.nullcontext()), \
+                self.assertRaises(job_service.SupervisorLaunchFailed):
+            self.service.submit(self.server)
+        self.assertEqual(seen, [(self.job_id, ["job-start", "job-list", "job-status"])])
+        self.calls.clear()
+        self.assert_unknown("launch_failed")
+
+    def test_only_a_queued_or_started_job_is_recovered(self):
+        for index, (steps, lookup) in enumerate((
+                ((), "not_launched_yet"), (("cancelled",), "not_launched_yet"),
+                (("interrupted",), "not_launched_yet"), (("queued",), None), (("running",), None),
+                (("queued", "cancelled"), None), (("running", "succeeded"), None),
+                (("running", "failed"), None))):
+            with self.subTest(steps=steps):
+                self.calls.clear()
+                client = replace(self.client, request_id=f"step-{index}")
+                self.job_id = self.accept(reached=None, request_id=client.request_id)["job_id"]
+                for step in steps:
+                    self.repository.transition(self.job_id, step)
+                if lookup is None:
+                    self.assertEqual(self.submit(client)["job_id"], self.job_id)
+                else:
+                    self.assertEqual(self.assert_unknown(lookup, client)["recorded_job_id"], self.job_id)
 
     def test_malformed_refusal_still_checks_the_ledger(self):
         self.job_id = self.accept()["job_id"]

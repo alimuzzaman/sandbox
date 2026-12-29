@@ -99,8 +99,10 @@ does not check the lock.
 
 ## Invariants / Traps
 
-- A reconciler ends a job only when it holds the claim, or when the job
-  directory does not exist. Any other error while taking the claim (no file
+- A reconciler that goes through `ending()` ends a job only when it holds
+  the claim, or when the job directory does not exist. The startup branch for
+  a job with no recorded supervisor identity is outside this record: it ends
+  the job without collecting and without the claim. Any other error while taking the claim (no file
   descriptors left, for example) leaves the job as it is: another collector
   may hold the claim.
 - An `available` row is trusted on resume only while its file is there with
@@ -117,7 +119,8 @@ does not check the lock.
   yields True. Moving the transition out of the block looks harmless, but a
   supervisor could then start to copy just before the workspace is given up.
 - `ending()` yields True when the files cannot be located or the copy fails,
-  because that must not keep the job active. Only a held lock yields False.
+  because that must not keep the job active. A held lock yields False, and so does a claim
+  that could not be checked.
 - The check that the job has not ended comes after `mkdir`. It looks safe to
   move it before, but then another collector could finish, the job could end
   and cleanup could remove `artifacts/` between the check and the `mkdir`, and

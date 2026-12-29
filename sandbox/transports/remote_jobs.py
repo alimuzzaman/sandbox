@@ -703,6 +703,11 @@ def _error_detail(payload: dict | None, result: object) -> str:
             return _safe_remote_detail(message)
     detail = getattr(result, "stderr", "")
     if isinstance(detail, str) and detail.strip():
+        if "Traceback (most recent call last)" in detail:
+            # Checked before the text is cut to its tail: a frame names a
+            # server path, and a cut inside one no longer looks like a frame.
+            # Only the exception's own line is kept.
+            detail = detail.strip().splitlines()[-1]
         safe = _safe_remote_detail(detail)
         if safe:
             return safe

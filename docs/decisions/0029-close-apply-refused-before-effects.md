@@ -65,20 +65,31 @@ argument, which needs a protocol change.
   apply of that target can read it. The error envelope is printed later from
   the same result.
 - **Chosen:** a second retire of the same request returns the stored summary
-  with `already_retired: true` and exit 0. It writes nothing. It also finds
-  the request when a stack has a later checkout, by the request id and the
-  same remote, environment and runtime identity.
-- **Chosen:** if host state still names that request and has a fence, a second
-  retire exits 1 with `host_state_cleanup: pending`, as the first one does
-  when it cannot take the state lock.
+  with `already_retired: true` and exit 0. It never writes the delivery record.
+  It reads the request in the scope of the current checkout. Only when that
+  scope has no such request does it read the attempt that the target's hosting
+  record names, which is how a later checkout of a stack finds it. If neither
+  has it, the answer is `required_evidence_missing`.
+- **Chosen:** a second retire also checks host state. If the first one closed
+  the delivery record but could not take the state lock, the second one takes
+  the lock, clears the unproven revision claims and adds
+  `host_state_cleanup: completed`. It does so only when the hosting record
+  names this exact attempt: request id, scope and operation id.
+- **Chosen:** while another fence for that request remains, or the lock stays
+  busy, it exits 1 with `host_state_cleanup: pending` and `next_command`. A
+  hosting record without a bound attempt counts as such a fence.
 - **Rejected:** treating every failure without a checkpoint as `failed`. The
   shared zone claim is written before the first checkpoint.
 - **Rejected:** moving the first checkpoint before the preflight. Each refusal
   would then look like an effect, which is the reported problem.
 - **Rejected:** closing low-disk refusals as `failed`. The disk check runs
   after the `source_publish` checkpoint, so the record cannot prove it.
-- **Rejected:** a second retire that finishes a pending cleanup. A recovery or
-  an image activation may own the fence by then.
+- **Rejected:** a second retire that clears `active_operation`,
+  `recovery_uncertainty` or an active image activation. A recovery or an
+  activation may own the fence by then.
+- **Rejected:** a search for a retired request in every scope. Another checkout
+  can reuse the request id, and its retired attempt would hide the conflict of
+  this one.
 
 ## Invariants / Traps
 
@@ -96,14 +107,20 @@ argument, which needs a protocol change.
   hosting operation changed at admission. The next apply of the target
   replaces it.
 - `already_retired` depends on the fixed reason that retirement stores. An
-  attempt that its owner closed still refuses `delivery_terminal_conflict`.
+  attempt that its owner closed still refuses `delivery_terminal_conflict`,
+  also when another checkout retired an attempt with the same request id.
+- Known limit, older than this decision: the first retire commits the delivery
+  record before it takes the state lock, and then clears the fences without
+  checking the request again. A new apply admitted in that gap can lose its
+  staged revision or activation fence. The second retire does not widen the
+  gap, because it checks the exact attempt again under the lock.
 
 ## Pointers
 
 - Code: `sandbox/commands/hosting.py:_refused_before_effects`,
-  `_close_failed_delivery`, `retire_delivery`;
+  `_close_failed_delivery`, `retire_delivery`, `_finish_retired_cleanup`;
   `sandbox/delivery/hosting.py:HostingAttempt.recorded_no_effect`,
-  `retire_interrupted_operation`
+  `retire_interrupted_operation`, `names_operation`
 - Tests: `tests/test_hosting_retirement.py` (`PreEffectFailure`,
   `ClosingOrder`, and the second-retire tests in `RetirementOutcomes`),
   `tests/test_delivery_repair.py`
@@ -114,3 +131,6 @@ argument, which needs a protocol change.
 
 - 2026-12-30: Proposed. A refusal in the front-door preflight left the target
   fenced although nothing had changed.
+- 2026-12-30: After an external review, a second retire no longer reports
+  success while the request still fences the target, and no longer reads
+  another checkout's record by request id.

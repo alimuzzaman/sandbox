@@ -122,14 +122,38 @@ def _already_retired(operation, target, request_id):
                     for key in ('remote_name', 'environment', 'runtime_identity')))
 
 
-def _retired_summary(validated, remote_name, original_request_id):
-    """The answer to a repeated retire, or None. Read-only."""
+def names_operation(recorded, operation_id):
+    """Whether a target's hosting record names exactly this retained attempt. Read-only.
+
+    A request id alone is not enough: another checkout can reuse it.
+    """
+    if not isinstance(recorded, dict) or not isinstance(recorded.get('request_id'), str):
+        return False
+    try:
+        found = DeliveryRepository(RUNTIME_DIR.parent).lookup_request(
+            recorded_request_scope(recorded), recorded['request_id'])['operation']
+    except DeliveryError:
+        return False
+    return found is not None and found['operation_id'] == operation_id
+
+
+def _selected_operation(validated, remote_name, original_request_id, recorded_operation):
+    """The one retained attempt this checkout's request selects: its own scope first.
+
+    Another scope is read only when this one has no such request, and only through the
+    hosting record of the target.
+    """
     target = target_for_project(validated.get('manifest_root') or validated['project_root'], remote_name,
                                 environment=validated['environment'])
-    for operation in DeliveryRepository(RUNTIME_DIR.parent).find_request(original_request_id):
-        if _already_retired(operation, target, original_request_id):
-            return {**operation_summary(operation), 'already_retired': True}
-    return None
+    repository = DeliveryRepository(RUNTIME_DIR.parent)
+    operation = repository.lookup_request(request_scope(target), original_request_id)['operation']
+    if operation is None:
+        # A stack's later checkout has another identity; the target's own hosting
+        # record still names the attempt the next apply's predecessor check reads.
+        operation = recorded_operation_lookup(
+            repository, target, recorded_operation() if recorded_operation else None,
+            original_request_id)
+    return repository, target, operation
 
 
 def _retirable_operation(validated, remote_name, original_request_id, *, job_lookup,
@@ -139,17 +163,8 @@ def _retirable_operation(validated, remote_name, original_request_id, *, job_loo
     Read-only. Raises the refusal retirement would give: ``delivery_terminal_conflict``
     when it is already closed, ``authority_pending`` while its job can still report.
     """
-    target = target_for_project(validated.get('manifest_root') or validated['project_root'], remote_name,
-                                environment=validated['environment'])
-    repository = DeliveryRepository(RUNTIME_DIR.parent)
-    scope = request_scope(target)
-    operation = repository.lookup_request(scope, original_request_id)['operation']
-    if operation is None:
-        # A stack's later checkout has another identity; the target's own hosting
-        # record still names the attempt the next apply's predecessor check reads.
-        operation = recorded_operation_lookup(
-            repository, target, recorded_operation() if recorded_operation else None,
-            original_request_id)
+    repository, target, operation = _selected_operation(
+        validated, remote_name, original_request_id, recorded_operation)
     if operation is None:
         raise DeliveryError('required_evidence_missing')
     if operation['target'].get('runtime_identity') != target.get('runtime_identity'):
@@ -201,22 +216,24 @@ def retire_interrupted_operation(validated, remote_name, original_request_id, *,
 
     An attempt that an operator already retired is not written again: its summary
     comes back with ``already_retired: True``. Any other closed attempt still
-    refuses ``delivery_terminal_conflict``.
+    refuses ``delivery_terminal_conflict``, also when another checkout retired an
+    attempt with the same request id.
     """
     try:
         return _retire_open_operation(validated, remote_name, original_request_id,
                                       job_lookup=job_lookup, recorded_operation=recorded_operation)
     except DeliveryError as exc:
         # The second of two concurrent retires also arrives here, from its write.
-        if exc.code not in {'delivery_terminal_conflict', 'required_evidence_missing'}:
+        if exc.code != 'delivery_terminal_conflict':
             raise
         try:
-            retired = _retired_summary(validated, remote_name, original_request_id)
+            _, target, operation = _selected_operation(
+                validated, remote_name, original_request_id, recorded_operation)
         except DeliveryError:
-            retired = None
-        if retired is None:
+            operation = None
+        if operation is None or not _already_retired(operation, target, original_request_id):
             raise
-        return retired
+        return {**operation_summary(operation), 'already_retired': True}
 
 
 def _retire_open_operation(validated, remote_name, original_request_id, *, job_lookup, recorded_operation):

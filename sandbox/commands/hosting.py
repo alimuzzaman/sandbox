@@ -3550,6 +3550,9 @@ def _host_observation_has_stable_contradiction(classified: dict) -> bool:
 
 
 _NOT_READY_SERVICES_NAMED = 8
+# Only Compose's own words reach the message; anything else reads "unknown".
+_COMPOSE_STATES = frozenset({"created", "running", "paused", "restarting", "removing", "exited", "dead"})
+_COMPOSE_HEALTH = frozenset({"starting", "healthy", "unhealthy"})
 
 
 def _not_ready_services(observation: dict, classified: dict) -> str:
@@ -3559,8 +3562,8 @@ def _not_ready_services(observation: dict, classified: dict) -> str:
     rows = {str(row.get("Service")): row for row in observation.get("rows") or []
             if isinstance(row, dict)}
 
-    def word(value) -> str:
-        return re.sub(r"[^A-Za-z0-9_.-]", "?", str(value))[:64]
+    def word(value, known) -> str:
+        return value if isinstance(value, str) and value in known else "unknown"
 
     named = []
     for item in classified.get("services") or []:
@@ -3569,12 +3572,12 @@ def _not_ready_services(observation: dict, classified: dict) -> str:
             continue
         row = rows.get(item["service"])
         if row is None:
-            named.append(f"{word(item['service'])} not running")
+            named.append(f"{item['service'][:64]} not running")
             continue
         # Compose gives an empty Health for a container without a health check. A
         # missing field proves nothing, so it stays "unknown".
-        shown = "no health check" if row.get("Health") == "" else word(health)
-        named.append(f"{word(item['service'])} {word(state)}/{shown}")
+        shown = "no health check" if row.get("Health") == "" else word(health, _COMPOSE_HEALTH)
+        named.append(f"{item['service'][:64]} {word(state, _COMPOSE_STATES)}/{shown}")
     rest = len(named) - _NOT_READY_SERVICES_NAMED
     return "; ".join(named[:_NOT_READY_SERVICES_NAMED]) + (f"; and {rest} more" if rest > 0 else "")
 
@@ -4986,22 +4989,89 @@ def _recovery_observer(validated: dict, entry: dict, remote_name: str,
 
 
 class RetireCleanupPending(Exception):
-    """The attempt was retired, but host state cleanup could not take the state lock."""
+    """The attempt was retired, but host state still fences the target.
 
-    def __init__(self, summary: dict):
+    ``owned`` means that something this command may not clear holds the fence. Otherwise
+    only the state lock was busy, and the same retire finishes the cleanup.
+    """
+
+    def __init__(self, summary: dict, *, owned: bool = False):
         super().__init__("host state cleanup pending")
         self.summary = summary
+        self.owned = owned
 
 
-def _retire_left_fences(record, request_id: str) -> bool:
-    """Whether the target still names this request and has a fence retirement clears."""
-    if not isinstance(record, dict) or (record.get("hosting_operation") or {}).get("request_id") != request_id:
-        return False
+def _retire_owned_fence(record: dict) -> bool:
+    """A fence a recovery or an image activation set; the retired apply never sets one."""
     activation = record.get("image_activation")
     return (record.get("active_operation") is not None or record.get("recovery_uncertainty") is not None
-            or (isinstance(activation, dict) and activation.get("active") is not None)
-            or bool(record.get("staged_revision")
-                    and record.get("staged_revision") != record.get("recorded_revision")))
+            or (isinstance(activation, dict) and activation.get("active") is not None))
+
+
+def _void_unproven_revision(record: dict) -> bool:
+    """Drop the revision claims a retired attempt never proved; whether any changed."""
+    changed = False
+    # A staged revision the retired attempt never proved would fence
+    # every retry with unproven_staged_revision; drop the claim so the
+    # next apply does a full recreate.
+    if record.get("staged_revision") and record.get("staged_revision") != record.get("recorded_revision"):
+        record["staged_revision"] = None
+        changed = True
+    # The same holds when staged equals recorded but nothing observed
+    # that revision running: an environment without a declared source
+    # revision can never prove it, so the same commit refused forever.
+    # Retire is the operator's consent to converge from scratch once.
+    revision = record.get("recorded_revision") or record.get("commit")
+    if revision and record.get("observed_runtime_revision") != revision \
+            and record.get("retired_unproven_runtime") is not True:
+        record["retired_unproven_runtime"] = True
+        changed = True
+    return changed
+
+
+def _names_another_request(record, request_id: str) -> bool:
+    """A newer apply owns this target, so its fences say nothing about ``request_id``."""
+    named = (record.get("hosting_operation") or {}).get("request_id")
+    return isinstance(named, str) and named != request_id
+
+
+def _finish_retired_cleanup(target_key: str, summary: dict, original: str, *, lock_wait: int) -> dict:
+    """What a repeated retire does with the fences the first one may have left.
+
+    It finishes only the revision claims of this exact attempt, under the state lock.
+    A fence of a recovery or an activation, or a record that does not name this exact
+    attempt, is reported and never changed.
+    """
+    import copy
+    from sandbox.core._hosting import HostingRefusal
+    from sandbox.delivery.hosting import names_operation
+    from sandbox.hosting.recovery.repository import RecoveryRepository
+
+    def fenced(record) -> bool:
+        return (isinstance(record, dict) and not _names_another_request(record, original)
+                and (_retire_owned_fence(record) or _void_unproven_revision(copy.deepcopy(record))))
+
+    # Read after the delivery record: a first retire still at work has either
+    # finished its cleanup or left the fence visible here.
+    if not fenced((hosting.load_host_state().get("hosts") or {}).get(target_key)):
+        return summary
+    try:
+        with RecoveryRepository().state_lock(timeout_seconds=lock_wait):
+            state = hosting.load_host_state()
+            record = (state.get("hosts") or {}).get(target_key)
+            if _destroy_owns(state, target_key):
+                raise HostingRefusal("host_destroy_owns_target",
+                                     "host destroy took this target during retirement; its fence was kept")
+            if not fenced(record):
+                return summary
+            if _retire_owned_fence(record) or not names_operation(
+                    record.get("hosting_operation"), summary["operation_id"]):
+                raise RetireCleanupPending(summary, owned=True)
+            _void_unproven_revision(record)
+            hosting.save_host_state(state)
+    except TimeoutError:
+        raise RetireCleanupPending(summary) from None
+    return {**summary, "host_state_cleanup": "completed"}
 
 
 def retire_delivery(validated: dict, remote_name: str, original: str, *, lock_wait: int) -> dict:
@@ -5009,8 +5079,9 @@ def retire_delivery(validated: dict, remote_name: str, original: str, *, lock_wa
 
     Raises ``DeliveryError`` with nothing changed, ``HostingRefusal``
     (``host_destroy_owns_target``) when a destroy holds the target, and
-    ``RetireCleanupPending`` when the attempt was retired but host state was not cleaned.
-    A repeated retire changes nothing and returns ``already_retired: True``.
+    ``RetireCleanupPending`` when the attempt was retired but host state still has a fence.
+    A repeated retire returns ``already_retired: True``. It finishes a cleanup the first
+    one could not do and then adds ``host_state_cleanup: completed``.
     """
     from sandbox.delivery.hosting import retire_interrupted_operation
     from sandbox.core._hosting import HostingRefusal
@@ -5025,11 +5096,7 @@ def retire_delivery(validated: dict, remote_name: str, original: str, *, lock_wa
         recorded_operation=lambda: ((hosting.load_host_state().get("hosts") or {}).get(
             target_key) or {}).get("hosting_operation"))
     if summary.get("already_retired"):
-        # Never clear a fence here: since the first retire, a recovery, an
-        # activation or a newer apply may have set it.
-        if _retire_left_fences((current.get("hosts") or {}).get(target_key), original):
-            raise RetireCleanupPending(summary)
-        return summary
+        return _finish_retired_cleanup(target_key, summary, original, lock_wait=lock_wait)
     try:
         from sandbox.hosting.recovery.repository import RecoveryRepository
         # Under the state lock, so a destroy fence written after this read
@@ -5046,23 +5113,27 @@ def retire_delivery(validated: dict, remote_name: str, original: str, *, lock_wa
                 activation = record.get("image_activation")
                 if isinstance(activation, dict) and activation.get("active") is not None:
                     activation["active"] = None
-                # A staged revision the retired attempt never proved would fence
-                # every retry with unproven_staged_revision; drop the claim so the
-                # next apply does a full recreate.
-                if record.get("staged_revision") and \
-                        record.get("staged_revision") != record.get("recorded_revision"):
-                    record["staged_revision"] = None
-                # The same holds when staged equals recorded but nothing observed
-                # that revision running: an environment without a declared source
-                # revision can never prove it, so the same commit refused forever.
-                # Retire is the operator's consent to converge from scratch once.
-                revision = record.get("recorded_revision") or record.get("commit")
-                if revision and record.get("observed_runtime_revision") != revision:
-                    record["retired_unproven_runtime"] = True
+                _void_unproven_revision(record)
                 hosting.save_host_state(state)
     except TimeoutError:
         raise RetireCleanupPending(summary) from None
     return summary
+
+
+def _retire_next_command(validated: dict, remote_name: str, args, request_id: str, *, owned: bool) -> str:
+    """The command that helps a pending cleanup: look at the fence's owner, or retire again."""
+    if getattr(args, "name", None):
+        selector = ["--name", args.name]
+    elif getattr(args, "target", None):
+        selector = ["--target", args.target]
+    else:
+        selector = ["--project-dir", str(getattr(args, "project_dir", None) or "."),
+                    "--environment", validated["environment"]]
+    if owned:
+        return shlex.join(["sb", "delivery", "inspect", "--remote", remote_name, *selector,
+                           "--request-id", request_id, "--json"])
+    return shlex.join(["sb", "host", "retire-delivery", "--remote", remote_name, *selector,
+                       "--original-request-id", request_id, "--confirm", "--json"])
 
 
 def _differs_text(exc: BaseException) -> str:
@@ -5105,23 +5176,28 @@ def _cmd_host_retire_delivery(validated: dict, remote_name: str, args) -> None:
     except RetireCleanupPending as exc:
         guidance = ("delivery retirement was recorded, but host state cleanup is pending; "
                     "inspect the retained delivery record and host state before any further action")
+        command = _retire_next_command(validated, remote_name, args, original.strip(), owned=exc.owned)
         repeated = exc.summary.pop("already_retired", False)
         payload = {"ok": False, "code": "operation_busy", "operation": "retire-delivery",
                    "original_request_id": original.strip(), "partial": True,
                    "retired": exc.summary, "host_state_cleanup": "pending", "guidance": guidance,
+                   "next_command": command,
                    **({"already_retired": True} if repeated else {})}
         if getattr(args, "json", False):
             print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
             raise SystemExit(1)
-        die("operation_busy; " + guidance)
+        die(f"operation_busy; {guidance}; run: {command}")
     repeated = summary.pop("already_retired", False)
+    cleanup = summary.pop("host_state_cleanup", None)
     payload = {"ok": True, "operation": "retire-delivery", "retired": summary,
-               **({"already_retired": True} if repeated else {})}
+               **({"already_retired": True} if repeated else {}),
+               **({"host_state_cleanup": cleanup} if cleanup else {})}
     if getattr(args, "json", False):
         print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
         return
     if repeated:
-        print(f"{summary['request_id']} was already retired at {summary['finished_at']}; nothing was changed")
+        print(f"{summary['request_id']} was already retired at {summary['finished_at']}; "
+              + ("its pending host state cleanup is now done" if cleanup else "nothing was changed"))
         return
     print(f"retired {summary['request_id']} as {summary['execution_state']} "
           f"(evidence {summary['evidence_completeness']})")
@@ -6457,12 +6533,6 @@ _GATE_HEADER = "X-Sandbox-Gate"
 _GATE_CHECK_PATH = "/__sandbox/gate-check"
 
 
-def _probed_path(path: str) -> str:
-    """`` (path /x)`` for an edge failure. A query can carry a key, so it is left out."""
-    clean = re.split(r"[?#]", str(path), maxsplit=1)[0]
-    return f" (path {re.sub(r'[^!-~]', '?', clean)[:200]})"
-
-
 def _edge_failure_detail(error: BaseException) -> str:
     """Name the edge failure class without stringifying the exception."""
     if isinstance(error, _EdgeAnswerMismatch):
@@ -6640,6 +6710,8 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
                                stop=stop)
         return
     path = healthcheck_path if route.get("mode") == "serve" else "/"
+    # Never the path itself: it is configured text and can hold a key.
+    probe = "healthcheck path" if route.get("mode") == "serve" else "root path"
     endpoint = f"https://{route['hostname']}{path}"
     request_headers = {
         "User-Agent": "Mozilla/5.0 (compatible; Sandbox hosting verification)",
@@ -6655,7 +6727,7 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
         # public error is intentionally bounded and credential-free.
         detail = _edge_failure_detail(last_error)
         raise RuntimeError(
-            f"edge verification failed for {route['hostname']}: {detail}{_probed_path(path)}"
+            f"edge verification failed for {route['hostname']}: {detail} ({probe})"
         )
     if basic_auth_credentials and route.get("mode") == "serve":
         username, password = basic_auth_credentials
@@ -6677,7 +6749,7 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
         if auth_error:
             raise RuntimeError(
                 f"authenticated edge verification failed for {route['hostname']}: "
-                f"{_edge_failure_detail(auth_error)}{_probed_path(path)}"
+                f"{_edge_failure_detail(auth_error)} ({probe})"
             )
 
 
@@ -6744,7 +6816,7 @@ def _verify_private_answer(opener, hostname: str, path: str, *, gate: bool,
         _edge_retry_pause(stop)
     raise RuntimeError(
         f"edge verification failed for {hostname}: {_edge_failure_detail(last_error)}"
-        f"{_probed_path(path)}")
+        f" ({'gate check path' if gate else 'root path'})")
 
 
 def _privacy_verify_kwargs(validated: dict) -> dict:

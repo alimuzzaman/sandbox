@@ -12,6 +12,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Job listings show the operation and time spent waiting and running. Missing metrics return a structured error. Remote readiness distinguishes the scheduler, stack and storage limits. Storage status reports when an older scan accounts for more than current disk usage.
 - Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.
 - Update remotes to control protocol 40 to use the new job responses.
+- A job that fails, times out, is cancelled or is interrupted now keeps its declared artifacts, so `sb job-artifacts` and `sb job-artifact-get` work when they are needed most. Before, only a job that exited 0 kept them. A declared path that was not kept is listed as `missing` or `not_collected` with the reason, and the failure summary names the command that lists the files. The job's own result, the size limits and the cleanup are unchanged. Migrate a remote to get this for its jobs.
 
 ### Added
 - `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input. `--stdin-wait SECONDS` (at most 30) waits longer for the first byte of a slow producer. `sb wp --remote R --stack S` takes both.

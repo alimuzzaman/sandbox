@@ -68,23 +68,28 @@ class ArtifactTests(unittest.TestCase):
             (report / "real.txt").write_text("result")
             (report / "link.txt").symlink_to(report / "real.txt")
             repo = JobRepository(root / "jobs.sqlite")
-            job, _ = repo.accept(JobSubmission("test", str(root), "p", "local", "w", ("echo", "x"), 60, SourceIdentity("s")))
-            storage = JobStorage(root, free_disk_reserve=0); storage.job_dir(job["job_id"], create=True)
-            with self.assertRaisesRegex(ArtifactError, "symlink"):
+            storage = JobStorage(root, free_disk_reserve=0)
+
+            def attempt():  # Artifacts are collected once per job.
+                job, _ = repo.accept(JobSubmission("test", str(root), "p", "local", "w", ("echo", "x"), 60, SourceIdentity("s")))
+                storage.job_dir(job["job_id"], create=True)
                 collect(storage, repo, job["job_id"], project_root=root, declared_paths=("reports",))
+
+            with self.assertRaisesRegex(ArtifactError, "symlink"):
+                attempt()
             (report / "link.txt").unlink()
             fifo = report / "pipe"
             os.mkfifo(fifo)
             with self.assertRaisesRegex(ArtifactError, "regular file or directory"):
-                collect(storage, repo, job["job_id"], project_root=root, declared_paths=("reports",))
+                attempt()
             fifo.unlink()
             (report / "second.txt").write_text("second")
             with patch("sandbox.jobs.artifacts.MAX_ARCHIVE_ENTRIES", 1):
                 with self.assertRaisesRegex(ArtifactError, "entry count limit"):
-                    collect(storage, repo, job["job_id"], project_root=root, declared_paths=("reports",))
+                    attempt()
             with patch("sandbox.jobs.artifacts.MAX_ARTIFACT_BYTES", 3):
                 with self.assertRaisesRegex(ArtifactError, "size limit"):
-                    collect(storage, repo, job["job_id"], project_root=root, declared_paths=("reports",))
+                    attempt()
             repo.close()
 
     def test_service_artifact_query_rejects_negative_zero_boolean_and_oversized_bounds(self):

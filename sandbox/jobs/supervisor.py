@@ -21,7 +21,7 @@ from .output import JobOutputStore, OutputError
 from .process import capture_process_identity
 from .registry import JobRepository
 from .storage import JobStorage
-from .artifacts import collect as collect_artifacts
+from .artifacts import collect as collect_artifacts, keep_after_failure
 from .metrics import append as append_metric, sample as sample_metric
 from sandbox.services.redaction import redact_structure, redact_text
 from . import exec_reaper
@@ -455,6 +455,11 @@ def run_descriptor(path: str | Path) -> int:
                 timed_out = True
                 return_code = 124
 
+        # A failed run's reports are what its reader needs. Keep them while the
+        # workspace is still this job's; nothing here changes the outcome below.
+        if (timed_out or stall_cancelled or return_code != 0
+                or repository.get(job_id)["lifecycle"] == Lifecycle.CANCELLING.value):
+            keep_after_failure(storage, repository, descriptor)
         if timed_out:
             # A timed-out WordPress exec always records 124, whatever signal
             # ended its child, as the job's own result says.
@@ -476,10 +481,9 @@ def run_descriptor(path: str | Path) -> int:
                 termination_reason="cancelled_by_request", output_completeness=output_completeness,
                 integrity_sha256=integrity, result_json=cessation)
             return 130
-        # Artifacts describe successful job output. Do not let a missing
-        # artifact mask the child command's actual failure (for example a
-        # remote CI host missing its execution engine); retained stderr and
-        # the child exit status remain the authoritative diagnosis.
+        # A command that exits 0 without a declared artifact fails the job. A
+        # missing artifact never masks the command's own failure: that case was
+        # handled above, and the child exit status stays the diagnosis.
         if return_code == 0 and descriptor.get("artifact_paths"):
             collect_artifacts(storage, repository, job_id, project_root=descriptor["cwd"],
                               declared_paths=tuple(descriptor["artifact_paths"]))
@@ -503,7 +507,7 @@ def run_descriptor(path: str | Path) -> int:
                     if output_error else "partial",
                 detail={"error": type(exc).__name__, "detail": str(exc)},
                 observed_descendants=observed_descendants, exec_job=exec_job,
-                exec_registry_id=exec_registry_id)
+                exec_registry_id=exec_registry_id, storage=storage)
         except Exception:
             pass
         return 1
@@ -1025,7 +1029,7 @@ def _stop_failed_child(command: subprocess.Popen, grace_seconds: int) -> bool:
 
 def _finalize_failure(command, descriptor, repository, *, reason, completeness, detail,
                       observed_descendants: set[int] | None = None, exec_job: bool = False,
-                      exec_registry_id: str | None = None) -> bool:
+                      exec_registry_id: str | None = None, storage: JobStorage | None = None) -> bool:
     stopped = command is None
     stop_error = None
     if command is not None:
@@ -1050,6 +1054,8 @@ def _finalize_failure(command, descriptor, repository, *, reason, completeness, 
                 termination_reason=reason, output_completeness=completeness,
                 result_json=json.dumps(detail))
         return False
+    if command is not None and storage is not None:
+        keep_after_failure(storage, repository, descriptor)
     try:
         repository.transition(job_id, Lifecycle.FAILED, termination_reason=reason,
             output_completeness=completeness, result_json=json.dumps(detail))

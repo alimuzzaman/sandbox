@@ -1,0 +1,229 @@
+"""Declared artifacts stay retrievable whatever way a job ends."""
+import contextlib
+import hashlib
+import io
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sandbox.application.job_service import JobService
+from sandbox.application.job_wait import JobObserver
+from sandbox.commands import jobs_runtime
+from sandbox.jobs import artifacts
+from sandbox.jobs.models import JobSubmission, SourceIdentity
+from sandbox.jobs.process import ProcessIdentity
+from sandbox.jobs.registry import JobRepository
+from sandbox.jobs.storage import JobStorage
+from sandbox.jobs.supervisor import run_descriptor
+
+BOOT = "11111111-2222-3333-4444-555555555555"
+OTHER_BOOT = "22222222-3333-4444-5555-666666666666"
+TERMINAL = {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}
+
+
+class FailedJobArtifactTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name) / "home"
+        self.project = Path(temp.name) / "project"
+        self.project.mkdir()
+        self.repository = JobRepository(self.home / "registry.sqlite")
+        self.addCleanup(self.repository.close)
+        self.storage = JobStorage(self.home, free_disk_reserve=0)
+        # Each test runs the supervisor itself, or leaves the job unlaunched.
+        self.service = JobService(self.repository, self.storage, components=None, launcher=lambda _path: None)
+
+    def _submit(self, script, *, paths=("report.xml", "absent.png"), service=None, **options):
+        options = {"deadline_seconds": 20, "cancel_grace_seconds": 1, **options}
+        deadline = options.pop("deadline_seconds")
+        return (service or self.service).submit(JobSubmission(
+            "test", str(self.project), "p", "local", "w", ("/bin/sh", "-c", script), deadline,
+            SourceIdentity("source"), artifact_paths=paths, **options))["job_id"]
+
+    def _run(self, script, **options):
+        job_id = self._submit(script, **options)
+        run_descriptor(self.storage.job_dir(job_id) / "descriptor.json")
+        return self.repository.snapshot(job_id)
+
+    def _assert_kept(self, job_id, content=b"report"):
+        rows = {row["declared_path"]: row for row in self.service.list_artifacts(job_id)}
+        self.assertEqual(set(rows), {"report.xml", "absent.png"})
+        kept, absent = rows["report.xml"], rows["absent.png"]
+        self.assertEqual((kept["status"], kept["sha256"]), ("available", hashlib.sha256(content).hexdigest()))
+        self.assertEqual(self.service.get_artifact(job_id, kept["artifact_id"]), content)
+        self.assertEqual((absent["status"], absent["reason"]),
+                         ("missing", "artifact does not exist: absent.png"))
+        with self.assertRaisesRegex(RuntimeError, "artifact_unavailable: absent.png missing: artifact does not exist"):
+            self.service.get_artifact(job_id, absent["artifact_id"])
+
+    def test_a_failed_job_keeps_its_files_and_its_own_result(self):
+        state = self._run("printf report > report.xml; exit 3")
+        self.assertEqual((state["lifecycle"], state["exit_code"], state["termination_reason"]),
+                         ("failed", 3, "exit_nonzero"))
+        self._assert_kept(state["job_id"])
+
+    def test_a_timed_out_job_keeps_its_files(self):
+        state = self._run("printf report > report.xml; sleep 30", deadline_seconds=1)
+        self.assertEqual((state["lifecycle"], state["termination_reason"]), ("timed_out", "deadline_exceeded"))
+        self._assert_kept(state["job_id"])
+
+    def test_a_stalled_job_keeps_its_files(self):
+        state = self._run("printf report > report.xml; sleep 30", stall_seconds=1, cancel_on_stall=True)
+        self.assertEqual((state["lifecycle"], state["termination_reason"]), ("cancelled", "cancelled_on_stall"))
+        self._assert_kept(state["job_id"])
+
+    def test_a_cancelled_job_keeps_its_files(self):
+        service = JobService(self.repository, self.storage, components=None)
+        job_id = self._submit("printf report > report.xml; touch ready; sleep 30", service=service)
+        until = time.monotonic() + 15
+        while not (self.project / "ready").exists() and time.monotonic() < until:
+            time.sleep(.03)
+        # The recorded intent alone: the supervisor then sends the only signal, so
+        # macOS cannot refuse a second one to a group that is already exiting.
+        self.repository.transition(job_id, "cancelling")
+        while (state := service.get(job_id))["lifecycle"] not in TERMINAL and time.monotonic() < until:
+            time.sleep(.03)
+        self.assertEqual((state["lifecycle"], state["termination_reason"]), ("cancelled", "cancelled_by_request"), state["result_json"])
+        self._assert_kept(job_id)
+
+    def test_a_job_ended_by_a_supervisor_error_keeps_its_files(self):
+        def fail_once_written(*_args):
+            until = time.monotonic() + 10
+            while not (self.project / "ready").exists() and time.monotonic() < until:
+                time.sleep(.02)
+            raise RuntimeError("synthetic")
+
+        with patch("sandbox.jobs.supervisor.append_metric", fail_once_written):
+            state = self._run("printf report > report.xml; touch ready; sleep 30")
+        self.assertEqual((state["lifecycle"], state["termination_reason"]), ("failed", "supervisor_error"))
+        self._assert_kept(state["job_id"])
+
+    def _lose_supervisor(self, job_id):
+        self.repository.transition(job_id, "running")
+        self.repository.put_process_identity(
+            job_id, host_boot_id=BOOT, supervisor_pid=101,
+            supervisor_start_identity="start", supervisor_nonce_hash="nonce")
+        observed = ProcessIdentity(OTHER_BOOT, 101, "start", "nonce")
+        with patch("sandbox.application.job_service.capture_process_identity", return_value=observed):
+            self.assertEqual(self.service.reconcile_startup()["interrupted"], [job_id])
+
+    def test_an_interrupted_job_keeps_its_files_before_it_gives_up_its_workspace(self):
+        job_id = self._submit("exit 0")
+        (self.project / "report.xml").write_text("report")
+        lifecycles = []
+        collect = artifacts.collect
+
+        def observed(*args, **kwargs):
+            lifecycles.append(self.repository.get(job_id)["lifecycle"])
+            return collect(*args, **kwargs)
+
+        with patch("sandbox.jobs.artifacts.collect", observed):
+            self._lose_supervisor(job_id)
+        self.assertEqual(lifecycles, ["running"])
+        self.assertEqual(self.repository.get(job_id)["termination_reason"], "supervisor_lost")
+        self._assert_kept(job_id)
+
+    def test_a_collection_the_lost_supervisor_began_is_not_repeated(self):
+        job_id = self._submit("exit 0")
+        (self.project / "report.xml").write_text("report")
+        (self.storage.job_dir(job_id) / "artifacts").mkdir()
+        self._lose_supervisor(job_id)
+        rows = self.service.list_artifacts(job_id)
+        self.assertEqual({row["status"] for row in rows}, {"not_collected"})
+        self.assertEqual(len(rows), 2)
+
+    def test_a_job_that_never_ran_lists_what_it_declared(self):
+        job_id = self._submit("exit 0")
+        self.assertEqual(self.service.list_artifacts(job_id), [])
+        self.repository.transition(job_id, "cancelled")
+        rows = self.service.list_artifacts(job_id)
+        self.assertEqual([(row["declared_path"], row["status"], row["reason"]) for row in rows], [
+            (path, "not_collected", "the job ended before this path was collected")
+            for path in ("report.xml", "absent.png")])
+        # A synthesized row has the recorded rows' columns: no new payload keys.
+        recorded = self._run("exit 3")["artifacts"][0]
+        self.assertEqual(set(rows[0]), set(recorded))
+
+    def test_a_missing_file_still_fails_a_job_that_exited_zero_and_keeps_the_others(self):
+        state = self._run("printf report > report.xml", paths=("absent.png", "report.xml"))
+        self.assertEqual((state["lifecycle"], state["termination_reason"]), ("failed", "supervisor_error"))
+        self.assertIn("artifact does not exist: absent.png", state["result_json"])
+        self._assert_kept(state["job_id"])
+
+    def test_a_successful_job_is_unchanged(self):
+        state = self._run("printf report > report.xml", paths=("report.xml",))
+        self.assertEqual((state["lifecycle"], len(state["artifacts"])), ("succeeded", 1))
+        self.assertEqual(artifacts.fetch_hint(state), "")
+
+    def test_limits_and_a_full_disk_apply_to_a_failed_job_without_changing_its_result(self):
+        script = "printf report > report.xml; ln -s report.xml link; exit 3"
+        with patch("sandbox.jobs.artifacts.MAX_ARTIFACT_BYTES", 3):
+            state = self._run(script, paths=("report.xml", "link"))
+        self.assertEqual((state["lifecycle"], state["exit_code"]), ("failed", 3))
+        reasons = {row["declared_path"]: (row["status"], row["reason"]) for row in state["artifacts"]}
+        self.assertEqual(reasons, {
+            "report.xml": ("not_collected", "artifact exceeds size limit: report.xml"),
+            "link": ("not_collected", "artifact symlink is not allowed: link")})
+        with patch("sandbox.jobs.artifacts._copy_exact", side_effect=OSError(28, "No space", "/private/path")):
+            state = self._run("printf report > report.xml; exit 3", paths=("report.xml",))
+        self.assertEqual((state["lifecycle"], state["exit_code"]), ("failed", 3))
+        self.assertEqual(state["artifacts"][0]["reason"], "artifact could not be copied: ENOSPC")
+        self.assertEqual(list((self.storage.job_dir(state["job_id"]) / "artifacts").iterdir()), [])
+
+    def test_a_registry_error_while_collecting_does_not_change_the_result(self):
+        with patch.object(JobRepository, "add_artifact", side_effect=RuntimeError("synthetic")):
+            state = self._run("printf report > report.xml; exit 3")
+        self.assertEqual((state["lifecycle"], state["exit_code"]), ("failed", 3))
+        self.assertEqual({row["status"] for row in self.service.list_artifacts(state["job_id"])}, {"not_collected"})
+
+    def test_a_reason_never_shows_a_secret_in_the_declared_path(self):
+        secret = "ghp_" + "a1B2c3D4e5" * 4
+        state = self._run("exit 3", paths=(f"out/{secret}.txt",))
+        self.assertNotIn(secret, state["artifacts"][0]["reason"])
+
+    def test_cleanup_expires_the_kept_files_of_a_failed_job(self):
+        job_id = self._run("printf report > report.xml; exit 3")["job_id"]
+        self.assertIn("artifacts", self.service.cleanup(job_id)["removed"])
+        self.assertFalse((self.storage.job_dir(job_id) / "artifacts").exists())
+        self.assertEqual({row["declared_path"]: row["status"] for row in self.service.list_artifacts(job_id)},
+                         {"report.xml": "expired", "absent.png": "missing"})
+
+    def test_the_failure_summary_says_how_to_fetch_them(self):
+        job_id = self._run("printf report > report.xml; exit 3")["job_id"]
+        state = self.service.get(job_id)
+        summary = JobObserver(lambda _id: state).observe(job_id, budget_seconds=5)
+        self.assertIn(f"`sb job-artifacts {job_id}` (1 kept, 1 not available)", summary["next_step"])
+        self.assertIn("`sb job-artifact-get JOB ARTIFACT --output-file FILE`", summary["next_step"])
+        self.assertIn(f"sb job-artifacts {job_id} --remote R", artifacts.fetch_hint(state, "R"))
+        parent = {"job_id": "f" * 32, "lifecycle": "failed", "artifacts": [], "children": [state]}
+        self.assertIn(f"sb job-artifacts {job_id}", artifacts.fetch_hint(parent))
+
+    def _cli(self, command, **args):
+        out = io.StringIO()
+        with patch.object(jobs_runtime, "durable_job_dependencies", return_value={"job_service": self.service}), \
+                contextlib.redirect_stdout(out):
+            command(None, SimpleNamespace(remote=None, **args))
+        return out.getvalue()
+
+    def test_the_commands_list_and_fetch_a_failed_jobs_files(self):
+        job_id = self._run("printf report > report.xml; exit 3")["job_id"]
+        listing = self._cli(jobs_runtime.cmd_job_artifacts, job_id=job_id, json=False)
+        self.assertRegex(listing, r"(?m)^[0-9a-f]{24} report\.xml 6 bytes$")
+        self.assertRegex(listing, r"(?m)^[0-9a-f]{24} absent\.png missing: artifact does not exist: absent\.png$")
+        rows = {row["declared_path"]: row["artifact_id"] for row in json.loads(self._cli(
+            jobs_runtime.cmd_job_artifacts, job_id=job_id, json=True))["artifacts"]}
+        target = self.home / "fetched.xml"
+        options = {"job_id": job_id, "json": False, "offset": 0, "max_bytes": 1024, "output_file": str(target)}
+        self._cli(jobs_runtime.cmd_job_artifact_get, artifact_id=rows["report.xml"], **options)
+        self.assertEqual(target.read_bytes(), b"report")
+        with self.assertRaisesRegex(RuntimeError, "artifact_unavailable: absent.png missing"):
+            self._cli(jobs_runtime.cmd_job_artifact_get, artifact_id=rows["absent.png"], **options)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,7 +18,7 @@ from pathlib import Path
 
 from sandbox.application.context import durable_job_dependencies
 from sandbox.application.target_service import TargetResolutionError, exact_project_target
-from sandbox.jobs import digest
+from sandbox.jobs import artifacts as artifact_store, digest
 from sandbox.jobs.models import (ArtifactQuery, JobSubmission, OutputQuery, SourceIdentity,
                                  TargetRequest, normalize_output_page_bytes,
                                  normalize_output_wait_seconds)
@@ -891,6 +891,8 @@ def cmd_job_status(_cfg, args) -> None:
         print(f"  {timings}")
     if details := digest.status_text(result):
         print(details)
+    if files := artifact_store.fetch_hint(result, args.remote):
+        print(files)
 
 
 @_remote_home_cached
@@ -1193,7 +1195,8 @@ def cmd_job_artifacts(_cfg, args) -> None:
     else:
         result = {"ok": True, "artifacts": durable_job_dependencies()["job_service"].list_artifacts(args.job_id)}
     print(json.dumps(result, sort_keys=True) if args.json else "\n".join(
-        f"{item['artifact_id']} {item['display_name']} {item['size_bytes']} bytes"
+        f"{item['artifact_id']} " + (artifact_store.why_unavailable(item)
+                                     or f"{item['display_name']} {item['size_bytes']} bytes")
         for item in result.get("artifacts", ())))
 
 
@@ -1215,6 +1218,7 @@ def cmd_job_artifact_get(_cfg, args) -> None:
     metadata = next((item for item in artifacts if item.get("artifact_id") == args.artifact_id), None)
     if metadata is None:
         raise RuntimeError("artifact_not_found")
+    artifact_store.require_available(metadata)
 
     def fetch(offset: int) -> dict:
         if transport is not None:

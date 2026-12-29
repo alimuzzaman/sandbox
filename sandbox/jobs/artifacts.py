@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import json
 import os
+import shlex
 import stat
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from sandbox.services.redaction import redact_text
+from .models import Lifecycle, TERMINAL_LIFECYCLES
+from .storage import StoragePressureError
 
 MAX_ARTIFACTS = 50
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
@@ -17,9 +23,17 @@ MAX_ARCHIVE_ENTRIES = 10_000
 PRIVATE_CAPTURE_KIND = 'server-exec-capture-v1'
 PRIVATE_CAPTURE_MAX_BYTES = 1 << 20
 PRIVATE_CAPTURE_RETENTION_SECONDS = 7 * 24 * 3600
+# A declared path that was not kept has a row too, with the cause in ``reason``.
+MISSING = "missing"
+NOT_COLLECTED = "not_collected"
+MAX_REASON_CHARS = 300
 
 
 class ArtifactError(RuntimeError):
+    pass
+
+
+class ArtifactMissing(ArtifactError):
     pass
 
 
@@ -118,17 +132,13 @@ def _same_file_observation(before: os.stat_result, after: os.stat_result) -> boo
 
 
 def _literal_paths(declared_paths: tuple[str, ...]) -> tuple[str, ...]:
+    """Each declared path once, in order; one declaration can hold several lines."""
     values = []
     for raw in declared_paths:
         if not isinstance(raw, str):
             raise ArtifactError("artifact path must be a literal relative string")
-        for value in raw.splitlines() or [raw]:
-            value = value.strip()
-            if value:
-                values.append(value)
-    if len(values) > MAX_ARTIFACTS:
-        raise ArtifactError("artifact count limit exceeded")
-    return tuple(values)
+        values.extend(value for line in raw.splitlines() if (value := line.strip()))
+    return tuple(dict.fromkeys(values))
 
 
 def _contained_source(root: Path, declared: str) -> Path:
@@ -142,8 +152,8 @@ def _contained_source(root: Path, declared: str) -> Path:
             info = current.lstat()
             if stat.S_ISLNK(info.st_mode):
                 raise ArtifactError(f"artifact symlink is not allowed: {declared}")
-    except FileNotFoundError as exc:
-        raise ArtifactError(f"artifact does not exist: {declared}") from exc
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise ArtifactMissing(f"artifact does not exist: {declared}") from exc
     source = current.resolve(strict=True)
     if source != root and root not in source.parents:
         raise ArtifactError(f"artifact path escapes project: {declared}")
@@ -231,60 +241,56 @@ def _write_archive(storage, source: Path, stored: Path, *, excluded: Path | None
     os.chmod(stored, 0o600)
 
 
-def collect(storage, repository, job_id: str, *, project_root: str | Path,
-            declared_paths: tuple[str, ...]) -> list[dict]:
-    root = Path(project_root).resolve()
-    destination = storage.job_dir(job_id) / "artifacts"
-    destination.mkdir(mode=0o700, exist_ok=True)
-    results = []
-    total_size = 0
-    for declared in _literal_paths(declared_paths):
-        source = _contained_source(root, declared)
-        info = source.lstat()
-        artifact_id = hashlib.sha256(f"{job_id}:{declared}".encode()).hexdigest()[:24]
-        stored = destination / artifact_id
-        kind = "file"
-        display_name = source.name
-        if stat.S_ISREG(info.st_mode):
-            fd, current = _open_regular(source)
-            try:
-                if not _same_file_observation(info, current):
-                    raise ArtifactError(f"artifact changed during collection: {declared}")
-                size = current.st_size
-                if size > MAX_ARTIFACT_BYTES:
-                    raise ArtifactError(f"artifact exceeds size limit: {declared}")
-                if total_size + size > MAX_ARTIFACT_TOTAL_BYTES:
-                    raise ArtifactError("artifact total size limit exceeded")
-                storage.require_capacity(size)
-                with os.fdopen(fd, "rb", closefd=False) as input_stream, stored.open("xb") as output_stream:
-                    copied = _copy_exact(input_stream, output_stream, size)
-                    after = os.fstat(fd)
-                    if copied != size or not _same_file_observation(current, after):
-                        raise ArtifactError(f"artifact changed during collection: {declared}")
-                    output_stream.flush()
-                    os.fsync(output_stream.fileno())
-                os.chmod(stored, 0o600)
-            except BaseException:
-                stored.unlink(missing_ok=True)
-                raise
-            finally:
-                if fd >= 0:
-                    os.close(fd)
-        elif stat.S_ISDIR(info.st_mode):
-            kind = "archive"
-            display_name = f"{source.name or 'artifact'}.tar"
-            _write_archive(storage, source, stored, excluded=destination.resolve(),
-                           max_source_bytes=min(MAX_ARTIFACT_BYTES,
-                                                MAX_ARTIFACT_TOTAL_BYTES - total_size))
-            size = stored.stat().st_size
+def _artifact_id(job_id: str, declared: str) -> str:
+    return hashlib.sha256(f"{job_id}:{declared}".encode()).hexdigest()[:24]
+
+
+def _collect_one(storage, repository, job_id: str, *, root: Path, destination: Path,
+                 declared: str, total_size: int) -> dict:
+    source = _contained_source(root, declared)
+    info = source.lstat()
+    artifact_id = _artifact_id(job_id, declared)
+    stored = destination / artifact_id
+    kind = "file"
+    display_name = source.name
+    if stat.S_ISREG(info.st_mode):
+        fd, current = _open_regular(source)
+        try:
+            if not _same_file_observation(info, current):
+                raise ArtifactError(f"artifact changed during collection: {declared}")
+            size = current.st_size
             if size > MAX_ARTIFACT_BYTES:
-                stored.unlink(missing_ok=True)
                 raise ArtifactError(f"artifact exceeds size limit: {declared}")
-        else:
-            raise ArtifactError(f"artifact must be a regular file or directory: {declared}")
-        total_size += size
-        if total_size > MAX_ARTIFACT_TOTAL_BYTES:
+            if total_size + size > MAX_ARTIFACT_TOTAL_BYTES:
+                raise ArtifactError("artifact total size limit exceeded")
+            storage.require_capacity(size)
+            with os.fdopen(fd, "rb", closefd=False) as input_stream, stored.open("xb") as output_stream:
+                copied = _copy_exact(input_stream, output_stream, size)
+                after = os.fstat(fd)
+                if copied != size or not _same_file_observation(current, after):
+                    raise ArtifactError(f"artifact changed during collection: {declared}")
+                output_stream.flush()
+                os.fsync(output_stream.fileno())
+            os.chmod(stored, 0o600)
+        except BaseException:
             stored.unlink(missing_ok=True)
+            raise
+        finally:
+            os.close(fd)
+    elif stat.S_ISDIR(info.st_mode):
+        kind = "archive"
+        display_name = f"{source.name or 'artifact'}.tar"
+        _write_archive(storage, source, stored, excluded=destination.resolve(),
+                       max_source_bytes=min(MAX_ARTIFACT_BYTES,
+                                            MAX_ARTIFACT_TOTAL_BYTES - total_size))
+        size = stored.stat().st_size
+        if size > MAX_ARTIFACT_BYTES:
+            stored.unlink(missing_ok=True)
+            raise ArtifactError(f"artifact exceeds size limit: {declared}")
+    else:
+        raise ArtifactError(f"artifact must be a regular file or directory: {declared}")
+    try:
+        if total_size + size > MAX_ARTIFACT_TOTAL_BYTES:
             raise ArtifactError("artifact total size limit exceeded")
         digest = _digest(stored)
         media_type = "application/x-tar" if kind == "archive" else "application/octet-stream"
@@ -293,8 +299,149 @@ def collect(storage, repository, job_id: str, *, project_root: str | Path,
             stored_relative_path=str(Path("artifacts") / artifact_id), declared_path=declared,
             size_bytes=size, sha256=digest, kind=kind, media_type=media_type,
         )
-        results.append({
-            "artifact_id": artifact_id, "display_name": display_name, "kind": kind,
-            "size_bytes": size, "sha256": digest, "media_type": media_type,
-        })
+    except BaseException:
+        stored.unlink(missing_ok=True)
+        raise
+    return {
+        "artifact_id": artifact_id, "display_name": display_name, "kind": kind,
+        "size_bytes": size, "sha256": digest, "media_type": media_type,
+    }
+
+
+def _reason(exc: Exception) -> str:
+    if isinstance(exc, (ArtifactError, StoragePressureError)):
+        text = str(exc)
+    elif isinstance(exc, OSError):
+        # Its message can hold an absolute path; the error name is enough.
+        text = f"artifact could not be copied: {errno.errorcode.get(exc.errno, type(exc).__name__)}"
+    else:
+        text = f"artifact could not be copied: {type(exc).__name__}"
+    return redact_text(text)[:MAX_REASON_CHARS]
+
+
+def collect(storage, repository, job_id: str, *, project_root: str | Path,
+            declared_paths: tuple[str, ...]) -> list[dict]:
+    """Keep every declared path that can be kept, once per job.
+
+    Each path that cannot is recorded with its reason; the first such error is
+    raised after all paths were tried. Creating the job's artifact directory
+    is the claim: a second caller, such as a reconciler, never collects again.
+    """
+    root = Path(project_root).resolve()
+    destination = storage.job_dir(job_id) / "artifacts"
+    try:
+        destination.mkdir(mode=0o700)
+    except FileExistsError:
+        raise ArtifactError("artifacts of this job were already collected") from None
+    results: list[dict] = []
+    first_error = None
+    for index, declared in enumerate(_literal_paths(declared_paths)):
+        try:
+            if index >= MAX_ARTIFACTS:
+                raise ArtifactError("artifact count limit exceeded")
+            results.append(_collect_one(
+                storage, repository, job_id, root=root, destination=destination, declared=declared,
+                total_size=sum(item["size_bytes"] for item in results)))
+        except Exception as exc:  # noqa: BLE001 - one bad path must not lose the others
+            first_error = first_error or exc
+            repository.add_artifact(
+                job_id, artifact_id=_artifact_id(job_id, declared),
+                display_name=Path(declared).name or declared, stored_relative_path="",
+                declared_path=declared, size_bytes=0, sha256="",
+                status=MISSING if isinstance(exc, ArtifactMissing) else NOT_COLLECTED,
+                reason=_reason(exc))
+    if first_error is not None:
+        raise first_error
     return results
+
+
+def keep_after_failure(storage, repository, descriptor: dict) -> None:
+    """Collect a job that did not succeed; never changes or hides its outcome."""
+    try:
+        if descriptor.get("artifact_paths") and descriptor.get("execution_runtime") != "managed_native":
+            collect(storage, repository, descriptor["job_id"], project_root=descriptor["cwd"],
+                    declared_paths=tuple(descriptor["artifact_paths"]))
+    except Exception:  # noqa: BLE001 - recorded per path; the job's own failure stands
+        pass
+
+
+def keep_after_loss(storage, repository, job_id: str) -> None:
+    """Collect for a job whose supervisor is gone, from its retained descriptor.
+
+    Call it before the job ends: its workspace is still its own until then.
+    """
+    try:
+        if repository.get(job_id)["lifecycle"] not in (Lifecycle.RUNNING.value, Lifecycle.CANCELLING.value):
+            return
+        descriptor = json.loads((storage.job_dir(job_id) / "descriptor.json").read_text())
+    except Exception:  # noqa: BLE001 - without it nothing can be located
+        return
+    if isinstance(descriptor, dict) and descriptor.get("job_id") == job_id:
+        keep_after_failure(storage, repository, descriptor)
+
+
+def listed(snapshot: dict, recorded: list[dict]) -> list[dict]:
+    """The job's artifact rows, plus one for each declared path without a row.
+
+    An ended job lacks a row when it never ran, its files could not be
+    located, or an older runtime ended it.
+    """
+    rows = list(recorded)
+    submission = snapshot.get("submission")
+    if snapshot["lifecycle"] not in TERMINAL_LIFECYCLES or not isinstance(submission, dict):
+        return rows
+    known = {row["artifact_id"] for row in rows}
+    try:
+        declared_paths = _literal_paths(tuple(submission.get("artifact_paths") or ()))
+    except ArtifactError:
+        return rows
+    for declared in declared_paths:
+        artifact_id = _artifact_id(snapshot["job_id"], declared)
+        if artifact_id not in known:
+            rows.append({
+                "artifact_id": artifact_id, "job_id": snapshot["job_id"], "declared_path": declared,
+                "stored_relative_path": "", "display_name": Path(declared).name or declared,
+                "kind": "file", "size_bytes": 0, "sha256": "",
+                "media_type": "application/octet-stream", "created_at": snapshot.get("finished_at"),
+                "expires_at": None, "status": NOT_COLLECTED,
+                "reason": "the job ended before this path was collected",
+            })
+    return rows
+
+
+def kept_count(rows) -> int:
+    """Artifacts that were collected, whether or not cleanup removed them since."""
+    return sum(row.get("status") not in (MISSING, NOT_COLLECTED) for row in rows)
+
+
+def why_unavailable(row: dict) -> str | None:
+    """Why the row's bytes cannot be read, or ``None`` when they can."""
+    status = row.get("status", "available")
+    if status == "available":
+        return None
+    return f"{row.get('declared_path') or row.get('display_name')} {status}: {row.get('reason')}"
+
+
+def require_available(row: dict) -> None:
+    if problem := why_unavailable(row):
+        raise RuntimeError(f"artifact_unavailable: {problem}")
+
+
+def fetch_hint(state: dict, remote: str | None = None) -> str:
+    """How to fetch what an unsuccessful job, or its children, declared; or empty."""
+    if state.get("lifecycle") not in TERMINAL_LIFECYCLES or state["lifecycle"] == Lifecycle.SUCCEEDED.value:
+        return ""
+    where = ["--remote", remote] if remote else []
+    commands = []
+    for job in (state, *(state.get("children") or ())):
+        rows = job.get("artifacts") or ()
+        available = sum(row.get("status") == "available" for row in rows)
+        absent = len(rows) - available
+        if rows and job.get("lifecycle") != Lifecycle.SUCCEEDED.value:
+            commands.append(f"`{shlex.join(['sb', 'job-artifacts', job['job_id'], *where])}` "
+                            f"({available} kept, {absent} not available)")
+    if not commands:
+        return ""
+    more = f" and {len(commands) - 3} more failed jobs" if len(commands) > 3 else ""
+    return (f"Declared files: {', '.join(commands[:3])}{more}. Fetch one with "
+            f"`{shlex.join(['sb', 'job-artifact-get', 'JOB', 'ARTIFACT', *where, '--output-file', 'FILE'])}`.")

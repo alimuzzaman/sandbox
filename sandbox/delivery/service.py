@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import shlex
 import uuid
 
 from .models import (
@@ -319,7 +320,10 @@ def _join(block, target, operation, key):
 
 def _next_action(operation):
     """Offer only an existing owner read, never invent recovery authority."""
-    if operation["execution_state"] not in TERMINAL and operation["job_id"] is not None:
+    # "unknown" on a hosted apply means its owner already ended without proof, so
+    # its job has nothing more to report; next_command names the runtime read.
+    ended = operation["kind"] == "hosted_apply" and operation["execution_state"] == "unknown"
+    if operation["execution_state"] not in TERMINAL and not ended and operation["job_id"] is not None:
         return {"command": "job-status", "selectors": {"job_id": operation["job_id"]}, "reason": _reason("authority_pending")}
     if operation["delivery_succeeded"] or operation["evidence_completeness"] == "complete":
         return None
@@ -353,33 +357,51 @@ def _next_action_reason(operation, action):
     if operation["execution_state"] not in TERMINAL:
         return {"code": "authority_pending", "message":
                 "The original owner has not established completion. No authorized continuation is established."}
-    return {"code": "required_evidence_missing", "message":
-            "Required evidence remains unavailable. No authorized continuation is established."}
+    checks = unverified_checks(operation)
+    message = ("Unverified checks: " + _names(checks) + ". ") if checks else ""
+    if operation["kind"] == "hosted_apply" and operation["execution_state"] == "succeeded":
+        # Terminal records never change, and the next apply only needs a closed one.
+        message += "This record is final: a new apply is allowed, retire-delivery is not needed."
+    else:
+        message += "No authorized continuation is established."
+    return {"code": "required_evidence_missing", "message": message}
 
 
-def evaluate_operation(operation):
-    """Compute diagnostic fields for writers; does not alter a terminal snapshot."""
-    operation = validate_operation(operation)
+CHECK_BLOCKS = {"workload": "authority", "initializer": "runtime", "runtime_identity": "runtime", "runtime_health": "runtime", "exposure": "routes", "public_release_identity": "routes", "edge_proof": "edge"}
+INCOMPLETE_STATES = ("conflicting", "missing", "unsupported", "expired", "partial")
+STOPPED = {"failed", "cancelled", "timed_out", "interrupted"}
+
+
+def _assess(operation):
+    """Join each required check to its evidence: ``(blocks, rows, required)``.
+
+    A row is ``{check, block, states, failures}``. Rows feed both the verdict and
+    the named list, so the two cannot disagree.
+    """
     blocks = {key: None if operation[key] is None else _join(operation[key], operation["target"], operation, key) for key in EVIDENCE_KEYS}
     required = [item["kind"] for item in operation["requested_outcome"]["requirements"] if item["applicability"] == "required"]
-    states = []
-    failures = []
+    rows = []
+
+    def row(check, block, states=(), failures=()):
+        rows.append({"check": check, "block": block, "states": list(states), "failures": list(failures)})
+        return rows[-1]
+
     prerequisite = "admission" if operation["kind"] == "hosted_apply" else "creation" if operation["kind"] in {"deploy_exposure", "preview_creation"} else None
     if prerequisite is not None:
         block = blocks[prerequisite]
-        states.append(block["state"] if block is not None else "missing")
+        item = row(prerequisite, block, [block["state"] if block is not None else "missing"])
         if block is None or block["result"] not in {"passed", "failed"}:
-            states.append("partial")
+            item["states"].append("partial")
         elif block["result"] == "failed":
-            failures.append(prerequisite)
-    mapping = {"workload": "authority", "initializer": "runtime", "runtime_identity": "runtime", "runtime_health": "runtime", "exposure": "routes", "public_release_identity": "routes", "edge_proof": "edge"}
+            item["failures"].append(prerequisite)
     for requirement in required:
-        key = mapping[requirement]
+        key = CHECK_BLOCKS[requirement]
         block = blocks[key]
         if block is None:
-            states.append("missing")
+            row(requirement, None, ["missing"])
             continue
-        states.append(block["state"])
+        item = row(requirement, block, [block["state"]])
+        states, failures = item["states"], item["failures"]
         if block["result"] == "failed":
             failures.append(key)
         if requirement == "initializer":
@@ -405,24 +427,192 @@ def evaluate_operation(operation):
             states.append("partial")
     # A failed authoritative initializer/runtime decision cannot be erased by
     # successful optional route observations or a narrower requirement list.
-    for key in ("authority", "runtime"):
+    for key, check in (("authority", "workload"), ("runtime", "runtime_health")):
         block = blocks[key]
         if block is not None and (block["result"] == "failed" or block.get("initializer_result") == "failed"):
-            failures.append("initializer" if block.get("initializer_result") == "failed" else key)
+            initializer = block.get("initializer_result") == "failed"
+            row("initializer" if initializer else check, block, (), ["initializer" if initializer else key])
     generations = {block["generation"] for key, block in blocks.items() if key in {"runtime", "routes", "edge", "authority"} and block is not None and block.get("generation") is not None}
     if len(generations) > 1:
-        states.append("conflicting")
-    completeness = next((state for state in ("conflicting", "missing", "unsupported", "expired", "partial") if state in states), "complete")
+        row("generation", None, ["conflicting"])
+    return blocks, rows, required
+
+
+def _completeness(rows):
+    states = {state for item in rows for state in item["states"]}
+    return next((state for state in INCOMPLETE_STATES if state in states), "complete")
+
+
+def _observed(item):
+    """The recorded state and result of one check, such as ``partial/unknown``."""
+    block = item["block"]
+    if block is None:
+        return "conflicting" if "conflicting" in item["states"] else "missing"
+    observed = block["state"] + "/" + block["result"]
+    if item["check"] == "initializer":
+        observed += ", initializer " + (block.get("initializer_result") or "not recorded")
+    route = block.get("route_observation") or {}
+    if item["check"] == "public_release_identity":
+        observed += ", release identity " + (route.get("release_identity_state") or "not recorded")
+    elif item["check"] == "exposure":
+        observed += ", routes " + (route.get("result") or "not recorded")
+    return observed
+
+
+def _detail(item, operation, state):
+    """Why one check is open, and the change that closes it when there is one."""
+    block, check = item["block"], item["check"]
+    if state == "failed":
+        return "The owner recorded a failure for this check."
+    if state == "conflicting":
+        return ("The evidence names more than one runtime generation." if check == "generation" else
+                "The evidence belongs to another target, revision, configuration or attempt.")
+    if state == "pending":
+        return "The delivery is still running."
+    if block is None:
+        return ("Execution stopped before this check was recorded."
+                if operation["execution_state"] != "succeeded" else "No evidence was recorded for this check.")
+    if (operation["kind"] == "hosted_apply" and CHECK_BLOCKS.get(check) in {"runtime", "authority"}
+            and operation["requested_outcome"]["application"]["commit"] is not None
+            and block.get("application_revision") is None):
+        if check == "runtime_identity":
+            return ("The running services reported no source revision. In the manifest set deploy.derived_environment "
+                    "NAME: pushed_commit_sha, pass NAME to every service, commit, then apply again.")
+        return "Waits for runtime_identity: the running source revision is unknown."
+    if check == "edge_proof":
+        return "The apply did not see the public address answer from outside."
+    if check == "runtime_identity" and block["state"] == "known":
+        return "The requested image digest was not among the running images."
+    return "The recorded evidence is incomplete."
+
+
+def _open_checks(operation, rows, required):
+    """Every check that keeps this delivery from being complete, one entry per name."""
     execution = operation["execution_state"]
-    failed = bool(failures) or execution in {"failed", "cancelled", "timed_out", "interrupted"}
+    running = execution in {"accepted", "running"}
+    found = {}
+    for item in rows:
+        if not item["failures"] and not set(item["states"]) & set(INCOMPLETE_STATES):
+            continue
+        state = ("failed" if item["failures"] else "conflicting" if "conflicting" in item["states"] else
+                 "pending" if running else "unverified")
+        if item["check"] in found and state != "failed":
+            continue
+        found[item["check"]] = {"check": item["check"], "state": state, "observed": _observed(item),
+                                "detail": _detail(item, operation, state)}
+    checks = list(found.values())
+    if execution != "succeeded" and not (running and checks):
+        stage = operation["failure_stage"]
+        state = "failed" if execution in STOPPED else "pending" if running else "unverified"
+        checks.insert(0, {"check": "execution", "state": state,
+                          "observed": execution + (" at " + stage if stage else ""),
+                          "detail": ("The operation did not finish." if execution in STOPPED else
+                                     "The delivery is still running." if running else
+                                     "The owner ended without proving whether its changes took effect.")})
+    if not checks and not required:
+        checks.append({"check": "requirements", "state": "unverified", "observed": "missing",
+                       "detail": "This delivery declared no required check."})
+    return checks
+
+
+def unverified_checks(operation):
+    """Name each failing, conflicting, pending or unverified check of a delivery."""
+    operation = validate_operation(operation)
+    if operation["delivery_succeeded"]:
+        return []
+    _blocks, rows, required = _assess(operation)
+    return _open_checks(operation, rows, required)
+
+
+def _names(checks, limit=90):
+    """Comma-separated check names within a reason's byte limit."""
+    names = [item["check"] for item in checks]
+    kept = []
+    for index, name in enumerate(names):
+        if len(", ".join(kept + [name])) > limit:
+            return ", ".join(kept) + " and " + str(len(names) - index) + " more"
+        kept.append(name)
+    return ", ".join(kept)
+
+
+def evaluate_operation(operation):
+    """Compute diagnostic fields for writers; does not alter a terminal snapshot."""
+    operation = validate_operation(operation)
+    _blocks, rows, required = _assess(operation)
+    failures = [failure for item in rows for failure in item["failures"]]
+    completeness = _completeness(rows)
+    execution = operation["execution_state"]
+    failed = bool(failures) or execution in STOPPED
     succeeded = execution == "succeeded" and not failed and completeness == "complete" and bool(required)
     state = "succeeded" if succeeded else "failed" if failed else "incomplete"
     code = "none" if succeeded else "initializer_refused" if "initializer" in failures else "conflicting" if completeness == "conflicting" else "failed" if failed else "required_evidence_missing"
     projected = dict(operation, delivery_state=state, delivery_succeeded=succeeded,
                      evidence_completeness=completeness)
+    reason = _reason(code)
+    if code in {"required_evidence_missing", "conflicting"}:
+        checks = [item for item in _open_checks(operation, rows, required)
+                  if code != "conflicting" or item["state"] == "conflicting"]
+        if checks:
+            reason["message"] = ("Unverified checks: " if code != "conflicting" else
+                                 "The retained identities disagree for: ") + _names(checks) + "."
     return {"delivery_state": state, "delivery_succeeded": succeeded, "evidence_completeness": completeness,
             "failure_stage": "initializer" if "initializer" in failures else failures[0] if failures else operation["failure_stage"],
-            "reason": _reason(code), "next_action": _next_action(projected)}
+            "reason": reason, "next_action": _next_action(projected)}
+
+
+def next_command(operation, *, project_dir=None, stack=None, observed=False):
+    """The one read-only command that helps an unfinished delivery, or None.
+
+    It never retries, retires or recovers. ``stack`` is a recorded stack's slug,
+    which resolves from any directory; otherwise ``project_dir`` is used.
+    """
+    if operation["delivery_succeeded"]:
+        return None
+    target, action = operation["target"], _next_action(operation)
+    if action is not None and action["command"] == "job-status":
+        return shlex.join(["sb", "job-status", operation["job_id"], "--json"])
+    project = ["--project-dir", project_dir or "."]
+    remote = ["--remote", target["remote_name"]]
+    if action is not None:
+        return shlex.join(["sb", "host", "image", "status", *project, *remote,
+                           "--environment", target["environment"], "--request-id", operation["request_id"]])
+    if target["target_kind"] == "hosted":
+        selector = [*remote, "--name", stack] if stack else [*project, *remote, "--environment", target["environment"]]
+        execution = operation["execution_state"]
+        if execution in STOPPED - {"interrupted"}:
+            return shlex.join(["sb", "host", "logs", *selector, "--apply-log", "--lines", "200"])
+        return shlex.join(["sb", "host", "diagnose" if execution == "unknown" else "status", *selector, "--json"])
+    if observed:
+        return None
+    attempt = (["--request-id", operation["request_id"]] if operation["request_id"] is not None
+               else ["--operation-id", operation["operation_id"]])
+    return shlex.join(["sb", "delivery", "inspect", *project, *remote, "--label", target["label"],
+                       *attempt, "--observe", "--json"])
+
+
+def outcome_summary(operation, *, project_dir=None, stack=None):
+    """``operation_summary`` for a command's result: an unfinished one names its checks.
+
+    The stored and listed summary keeps its closed fields; these two are added
+    only to what the command prints.
+    """
+    summary = operation_summary(operation)
+    if not summary["delivery_succeeded"]:
+        summary.update(unverified_checks=unverified_checks(operation),
+                       next_command=next_command(operation, project_dir=project_dir, stack=stack))
+    return summary
+
+
+def outcome_lines(summary):
+    """Plain text for the checks and command of an unfinished delivery."""
+    if not isinstance(summary, dict) or not summary.get("unverified_checks"):
+        return []
+    lines = ["Delivery " + summary["delivery_state"] + ". Open checks:"] if "delivery_state" in summary else ["Open checks:"]
+    lines.extend("  " + item["check"] + ": " + item["state"] + " (" + item["observed"] + "). " + item["detail"]
+                 for item in summary["unverified_checks"])
+    if summary.get("next_command"):
+        lines.append("Next command: " + summary["next_command"])
+    return lines
 
 
 def _empty_history(completeness="missing"):
@@ -457,7 +647,9 @@ class DeliveryService:
 
     def inspect(self, *, project_dir, remote, environment=None, label=None,
                 operation_id=None, request_id=None, observe=False, limit=10, cursor=None,
-                recorded_scope=None):
+                recorded_scope=None, stack=None):
+        if stack is not None:
+            identifier(stack)
         if type(project_dir) is not str or not project_dir or "\x00" in project_dir or len(project_dir.encode("utf-8")) > 4096:
             raise DeliveryError("delivery_contract_invalid")
         identifier(remote)
@@ -567,6 +759,10 @@ class DeliveryService:
         if selected is not None:
             result["next_action"] = _next_action(selected)
             result["next_action_reason"] = _next_action_reason(selected, result["next_action"])
+            if not selected["delivery_succeeded"]:
+                result["unverified_checks"] = unverified_checks(selected)
+                result["next_command"] = next_command(selected, project_dir=project_dir, stack=stack,
+                                                      observed=observe)
             original_id = selected['operation_id']
         if original_id is not None:
             try:

@@ -261,8 +261,10 @@ before reporting, within 15 seconds: `job-list --kind server-cli`, then
 `job-status` of the matching job. If exactly one server-cli job carries this
 request ID and its retained provenance and source equal what this client sent,
 the client reads the job's result as usual; if that read fails, it reports
-`acceptance: accepted` with the `job_id` and a `sb job-status` hint. No match, more than one match, a different request or
-a failed lookup stays `server_cli_exec_acceptance_unknown`. The lookup never
+`acceptance: accepted` with the `job_id` and the commands that read it. No match, more than one match, a different request or
+a failed lookup stays `server_cli_exec_acceptance_unknown`. The message says which of
+these it was, and `cause` says how the receipt was lost (`submit_timeout`,
+`connection_lost`, `receiver_failed`, `reply_unreadable` or `reply_mismatch`). The lookup never
 submits again and never falls back to the controller.
 
 On an installed revision containing exact-job recovery, plan only this original

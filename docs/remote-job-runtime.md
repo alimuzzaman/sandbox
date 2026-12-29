@@ -269,7 +269,19 @@ credentials out of both argv and every transferred project file.
 Two typed values pass even under a name such as `SANDBOX_SECRET_CANARY_*`,
 because neither can hold a credential: a digest-pinned image reference
 (`NAME=registry/path@sha256:<64 hex>`) and a numeric `NAME_UID=`/`NAME_GID=`.
-A tag reference, or any other value under a secret-like name, is still refused.
+A tag reference, or any other value under a secret-like name, is still refused,
+except the status values listed in
+[secret-inspection.md](secret-inspection.md#what-pattern-redaction-leaves-alone).
+A child command `sb secrets run --secret KEY=DEST -- ...` also passes when both
+sides read as environment names (`CF_API_TOKEN=CLOUDFLARE_API_TOKEN`). For a
+one-word DEST use `--key KEY --destination DEST`.
+
+A refused `job-start` command returns `credential_like_argv` with
+`status: refused`, `acceptance: not_accepted` and `retryable: false`: nothing
+was submitted. The error names each matched rule and its place, for example
+`rule: assignment in argv[2] line 14`, and never the text. `argv[0]` is the
+command. A disposable database password is refused like any other; generate it
+inside a script in the project tree and pass the script's path.
 
 ```sh
 ./sb job-start --remote NAME --project-dir . --workspace pg-reopen-canary \
@@ -699,10 +711,11 @@ bounded human error) and exits non-zero. The envelope marks acceptance as
 retry is safe. A malformed or truncated control response is never echoed from
 stdout as an error detail, so retained job pages cannot become traceback text.
 A command longer than 65536 bytes is refused on the controller, before the source
-is uploaded: `job_submission_too_large` with `status: refused`, so nothing was
-submitted. A server whose free disk is below the reserve of job storage refuses
-with `job_storage_low` before it writes a job. The controller shows that message
-but still reports the acceptance as `unknown`.
+is uploaded: `job_submission_too_large` with `status: refused` and
+`acceptance: not_accepted`, so nothing was submitted. A server whose free disk
+is below the reserve of job storage refuses with `job_storage_low` before it writes
+a job. The controller shows that message but still reports the acceptance as
+`unknown`.
 Inspect remote job state before replaying the request.
 
 Queued jobs expose advisory scheduler evidence in `job-status --json` and the
@@ -758,7 +771,7 @@ become durable child dependencies. Sandbox never discovers package scripts or
 test commands automatically.
 
 A step's `artifacts` are project-relative paths that Sandbox keeps byte for byte
-when the step exits 0. Use them to fetch an image, archive or other file from a
+however the step ends. Use them to fetch an image, archive or other file from a
 job, because `job-output` can remove parts of base64 text. For example, in
 `sandbox.config.json`:
 
@@ -784,6 +797,18 @@ The verified file download keeps encoded pages inside the transfer path and
 writes artifact bytes only to the destination file. Artifact metadata and
 inline remote reads continue through the usual response redaction, and
 `job-output` continues to redact retained logs.
+
+A job that fails, times out, is cancelled or is interrupted keeps its declared files
+too, under the same limits and cleanup. Its exit code, lifecycle and reason do not
+change. `job-artifacts` lists every declared path once the job has ended. `status` is
+`available`, `expired` (cleanup removed it), `missing` (the job did not make it) or
+`not_collected` (a limit, a full disk or a lost supervisor), and `reason` says why.
+`job-artifact-get` refuses the last three with `artifact_unavailable` and the reason.
+Plain `job-status`, and `next_step` of a wait on a failed job, print the command that
+lists the files. A command that exits 0 without making a declared file still fails its job.
+
+Artifact bytes are not redacted, so do not declare a file that holds secrets. A file
+left in the same directory by an earlier run is kept as if this run had made it.
 
 ## Health and recovery
 
@@ -861,8 +886,8 @@ from this controller does the same, including `host stack` and `host apply`. Eac
 for its SSH round trip (it was 10, and a slow tailnet hop lost the release of a finished
 sync). A server-CLI command refused by a busy lock reports `server_cli_source_busy`
 (`acceptance: not_accepted`, `source_busy: true`) when Sandbox generated its request id;
-with your own `--request-id` it stays `server_cli_acceptance_unknown` (an earlier
-attempt with that id may have been accepted) and adds `source_busy: true`. Any other failure while publishing the source (the working directory is not a git checkout, the remote's Docker network capacity or storage floor refuses it) also happens before submission: with a generated request id it reports `acceptance: not_accepted` with its own code (an admission refusal's redacted envelope under `detail`, otherwise `server_cli_source_unavailable`); with your own `--request-id` it stays unknown. Two
+with your own `--request-id` the code is the same and `acceptance` is `unknown`, see
+[below](#a-server-cli-command-that-was-not-sent). Any other failure while publishing the source (the working directory is not a git checkout, the remote's Docker network capacity or storage floor refuses it) also happens before submission: with a generated request id it reports `acceptance: not_accepted` with its own code (an admission refusal's redacted envelope under `detail`, otherwise `server_cli_source_unavailable`). Two
 checkouts with the same deployment name share one `deploy-src/<name>` tree and
 lock. Compose linked worktrees default to the primary checkout's name. Set
 `"deploySlug"` in `sandbox.config.json` to pin a legacy worktree binding or
@@ -884,6 +909,30 @@ removes the lock otherwise. A `complete` receipt means no process of that step s
 runs, not that the whole sync finished, so the tree may be half written: run the next
 sync (any job-start or apply re-materializes first). Once a sync takes the lock, a
 stale record for that path is dropped.
+
+### A server CLI command that was not sent
+
+`sb host ...`, `sb preview ...` and `sb secrets source-info|inspect --remote` on a joined
+remote send one job. When a step before the send fails, the reply names that step's cause,
+has `submitted: false`, and never uses `server_cli_acceptance_unknown`:
+
+| `code` | Cause |
+|---|---|
+| `server_cli_request_id_invalid` | `--request-id` is not 1 to 64 letters, digits, `.`, `_`, `:` or `-`. Nothing was read from the remote. `sb secrets` says `remote_metadata_request_invalid`. |
+| `server_cli_request_invalid` | the command cannot run as a server job, such as a `--timeout` out of range |
+| the error's own code, such as `remote_budget_exhausted` | the server's identity or contract could not be read |
+| `server_cli_execution_unavailable` | the same without an own code, a remote without the needed contract, or a local step that failed; `error` says which |
+| `server_cli_source_unavailable`, `server_cli_source_busy`, `remote_branch_diverged` | the source could not be published |
+
+`acceptance` is `not_accepted` when Sandbox made the request id: run the command again. With
+your own id a failure to read the server or publish the source keeps `acceptance: unknown`,
+because an earlier attempt with that id may have been accepted. Run it again with the same id:
+the server returns the first job and never runs the command twice.
+
+`server_cli_acceptance_unknown` means the job was sent and no valid receipt came back. Its
+`error` includes what the server or SSH answered. Inspect the request before you use a new id.
+
+`--timeout` on these host commands is the server job's deadline (default 900 seconds).
 
 ## Cancellation, retry, and cleanup
 
@@ -1045,7 +1094,7 @@ remain protected. Output writes fail explicitly as `storage_pressure` if the
 reserve is crossed, never as a false successful test.
 Artifact collection rejects symlinks, devices, sockets, FIFOs, path escapes, and
 per-job count/size limits. Files that grow, shrink, change identity, or cross a live byte
-limit during collection fail rather than producing a misleading hash. Literal directories
+limit during collection are listed as `not_collected` rather than kept with a misleading hash. Literal directories
 become sorted deterministic tar archives with normalized metadata. Retrieve artifacts by immutable ID with
 `./sb job-artifacts JOB --json` and `./sb job-artifact-get JOB ARTIFACT --output-file PATH`.
 CLI file retrieval downloads every bounded chunk to a same-directory temporary file,

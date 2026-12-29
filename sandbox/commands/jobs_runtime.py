@@ -17,7 +17,7 @@ from pathlib import Path
 
 from sandbox.application.context import durable_job_dependencies
 from sandbox.application.target_service import TargetResolutionError, exact_project_target
-from sandbox.jobs import digest
+from sandbox.jobs import artifacts as artifact_store, digest
 from sandbox.jobs.models import (ArtifactQuery, JobSubmission, OutputQuery, SourceIdentity,
                                  TargetRequest, normalize_output_page_bytes,
                                  normalize_output_wait_seconds)
@@ -467,6 +467,23 @@ def configure_matrix_parser(parser) -> None:
     parser.add_argument("command", nargs="...")
 
 
+def _require_safe_local_argv(command, *, as_json: bool) -> None:
+    """Refuse a credential-shaped command with a typed answer, not a traceback."""
+    from sandbox.services.redaction import require_safe_argv
+    try:
+        require_safe_argv(command)
+    except ValueError as exc:
+        payload = {"ok": False, "code": "credential_like_argv", "error": str(exc),
+                   "operation": "job-start", "status": "refused", "retryable": False,
+                   "acceptance": "not_accepted"}
+    else:
+        return
+    if as_json:
+        _emit_json_line(payload)
+        raise SystemExit(1)
+    _die(f"{payload['code']}: {payload['error']}")
+
+
 def _require_local_executable(command, project_root: str, cwd_relative: str,
                               *, as_json: bool) -> None:
     """Refuse a local job whose program cannot be found before accepting it.
@@ -689,6 +706,7 @@ def cmd_job_start(_cfg, args) -> None:
         owner = transport
         interval = 2.0
     else:
+        _require_safe_local_argv(command, as_json=bool(getattr(args, "json", False)))
         _require_local_executable(command, target.project_root,
                                   getattr(args, "cwd_relative", ".") or ".",
                                   as_json=bool(getattr(args, "json", False)))
@@ -851,6 +869,8 @@ def cmd_job_status(_cfg, args) -> None:
         print(f"  {timings}")
     if details := digest.status_text(result):
         print(details)
+    if files := artifact_store.fetch_hint(result, args.remote):
+        print(files)
 
 
 @_remote_home_cached
@@ -1153,7 +1173,8 @@ def cmd_job_artifacts(_cfg, args) -> None:
     else:
         result = {"ok": True, "artifacts": durable_job_dependencies()["job_service"].list_artifacts(args.job_id)}
     print(json.dumps(result, sort_keys=True) if args.json else "\n".join(
-        f"{item['artifact_id']} {item['display_name']} {item['size_bytes']} bytes"
+        f"{item['artifact_id']} " + (artifact_store.why_unavailable(item)
+                                     or f"{item['display_name']} {item['size_bytes']} bytes")
         for item in result.get("artifacts", ())))
 
 
@@ -1177,6 +1198,7 @@ def cmd_job_artifact_get(_cfg, args) -> None:
     metadata = next((item for item in artifacts if item.get("artifact_id") == args.artifact_id), None)
     if metadata is None:
         raise ArtifactNotFound(args.job_id, args.artifact_id)
+    artifact_store.require_available(metadata)
 
     if args.output_file:
         from sandbox.transports.artifact_transfer import ArtifactTransferError, download_artifact_file

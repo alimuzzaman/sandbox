@@ -67,7 +67,9 @@ def _prepare(args) -> tuple[ExecRequest, dict, str]:
         raise ExecRefusal(host_exec.USAGE, "host exec requires --remote", host_exec.EXIT_USAGE)
     entry = host_target(args.remote)
     if not entry:
-        raise ExecRefusal(host_exec.REMOTE_UNKNOWN, f"no remote named '{args.remote}'")
+        known = ", ".join(sorted(remote.list_remotes())) or "none"
+        raise ExecRefusal(host_exec.REMOTE_UNKNOWN, f"no remote named '{args.remote}'; registered remotes: "
+                          f"{known}. Register one with sb remote add or sb remote join")
     if not can_operate_host(entry):
         raise ExecRefusal(host_exec.REMOTE_NOT_PROVISIONED,
                           f"remote '{args.remote}' is not provisioned")
@@ -173,6 +175,22 @@ def _known_failure(exc):
         return (host_exec.TIMED_OUT, "the original server CLI deadline expired; "
                 "inspect the original job before any replay", host_exec.EXIT_TIMEOUT)
     return None
+
+
+def _stopped_failure(outcome, seconds):
+    """(code, message, exit code) of a server command that was stopped, not finished.
+
+    Its processes may outlive it, so the target's lease stays and no output is
+    kept. The caller still learns which limit ended it.
+    """
+    cause = {
+        host_exec.TIMED_OUT: f"the command was stopped at its {seconds}s limit (--timeout)",
+        host_exec.WATCHDOG_EXPIRED: f"the command did not stop at its {seconds}s limit (--timeout)",
+        host_exec.INTERRUPTED: "the command was interrupted",
+    }[outcome.code]
+    return (outcome.code, f"{cause} and its output was not kept; it ran in part and may still run in the "
+            "container, so check its effects before running it again",
+            outcome.exit_code or host_exec.EXIT_TRANSPORT)
 
 
 def _take_over_ended_exec_lease(request, path, owner, job_id):
@@ -305,6 +323,8 @@ def cmd_host_exec(args) -> None:
             custody.close()
     audit_failed = False
     failure = None
+    finished = None
+    unkept = "the command was interrupted and its output was not kept"
     started = time.monotonic()
     with audit, _capture_lifetime(custody):
         try:
@@ -319,7 +339,9 @@ def cmd_host_exec(args) -> None:
                         host_exec.WATCHDOG_EXPIRED, host_exec.INTERRUPTED, host_exec.TIMED_OUT}:
                     # Preserve the physical fence when descendant completion
                     # cannot be established. Never replay the command here.
+                    failure = _stopped_failure(outcome, request.timeout_seconds)
                     raise RuntimeError("host_exec_effects_unknown")
+                finished = outcome.exit_code
             if custody is not None:
                 # Historical byte custody follows all writer/context cleanup.
                 # Cleanup failure must never create a positive capture receipt.
@@ -331,7 +353,10 @@ def cmd_host_exec(args) -> None:
                 exit_code=130, code=host_exec.INTERRUPTED,
                 duration_ms=int((time.monotonic() - started) * 1000))
         except Exception as exc:  # never leave a run unaudited or exit 0
-            failure = _known_failure(exc)
+            failure = failure or _known_failure(exc)
+            unkept = (f"the command ended with exit {finished}, but its output could not be kept"
+                      if finished is not None else "the command may not have run to its end"
+                      ) + f" ({type(exc).__name__})"
             if failure is not None:
                 outcome = host_exec.ExecOutcome(exit_code=failure[2], code=failure[0],
                     duration_ms=int((time.monotonic() - started) * 1000))
@@ -353,7 +378,7 @@ def cmd_host_exec(args) -> None:
     if artifact_capture:
         if capture_metadata is None:
             _refuse("host_exec_capture_unavailable",
-                    "original capture could not be retained; inspect the original job before replay",
+                    f"{unkept}; check its effects before running it again",
                     as_json=as_json, exit_code=host_exec.EXIT_TRANSPORT)
         # No raw or reversibly encoded output enters the ordinary job log.
         print(json.dumps(capture_metadata, sort_keys=True))

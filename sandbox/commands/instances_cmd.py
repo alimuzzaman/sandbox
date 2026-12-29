@@ -614,11 +614,10 @@ def cmd_ensure(cfg, args) -> None:
     except (sc.ConfigError, ValueError) as e:
         message = str(e)
         if getattr(args, "json", False):
-            _print_ensure_json({
-                "ok": False,
-                "error": {"code": getattr(e, "code", "config_error"),
-                           "message": message},
-            }, compact=True)
+            error = {"code": getattr(e, "code", "config_error"), "message": message}
+            if getattr(e, "plugin_failures", None):
+                error["plugins"] = e.plugin_failures
+            _print_ensure_json({"ok": False, "error": error}, compact=True)
             raise SystemExit(1)
         die(redact_text(message))
     if isinstance(result, OperationError):

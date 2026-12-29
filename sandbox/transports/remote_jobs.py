@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from sandbox.jobs.models import (normalize_output_page_bytes,
                                  normalize_output_wait_seconds, validate_ack_job_id)
-from sandbox.services.redaction import redact_structure, redact_text, require_safe_argv
+from sandbox.services.redaction import redact_structure, redact_text, argv_credential_locations, require_safe_argv
 from sandbox.transports.job_deploy import job_deploy_options, own_start_ref, run_with_input
 from sandbox.workspaces import staged_source
 from sandbox.workspaces.checkout import BUSY_CAUSES, TRANSIENT_BUSY_CAUSES
@@ -82,6 +82,21 @@ class RemoteJobTransportError(RuntimeError):
         }
 
 
+class RemoteJobArgvRefused(RemoteJobTransportError):
+    """The command looks like it holds a credential; refused before any remote call."""
+
+    code = "credential_like_argv"
+    retryable = False
+
+    def __init__(self, argv) -> None:
+        super().__init__(f"{_CREDENTIAL_ARGV_REFUSAL} ({argv_credential_locations(argv)})")
+
+    def to_payload(self, *, remote: str | None = None,
+                   operation: str | None = None) -> dict:
+        payload = super().to_payload(remote=remote, operation=operation)
+        return {**payload, "status": "refused", "acceptance": "not_accepted"}
+
+
 class RemoteSshTimeout(RemoteJobTransportError):
     """An SSH control call outlived its bound; the remote may still have acted."""
 
@@ -103,7 +118,7 @@ class RemoteJobRefused(RemoteJobTransportError):
     retryable = False
     # Read by the server CLI dispatch: this request was never submitted.
     server_cli_not_submitted = True
-    server_cli_failed_step = "refused"
+    server_cli_failed_step = "request"
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message, retryable=False)
@@ -112,7 +127,7 @@ class RemoteJobRefused(RemoteJobTransportError):
     def to_payload(self, *, remote: str | None = None,
                    operation: str | None = None) -> dict:
         payload = super().to_payload(remote=remote, operation=operation)
-        payload.update(status="refused", acceptance=None)
+        payload.update(status="refused", acceptance="not_accepted")
         return payload
 
 
@@ -1159,7 +1174,7 @@ class RemoteJobTransport:
         try:
             require_safe_argv(submission.argv)
         except ValueError:
-            raise RemoteJobTransportError(_CREDENTIAL_ARGV_REFUSAL) from None
+            raise RemoteJobArgvRefused(submission.argv) from None
         _require_argv_size(submission.argv)
         if submission.sync_relationship_id is not None and self.sync_submit is None:
             raise RemoteJobTransportError(
@@ -1286,7 +1301,7 @@ class RemoteJobTransport:
             try:
                 require_safe_argv(item.argv)
             except ValueError:
-                raise RemoteJobTransportError(_CREDENTIAL_ARGV_REFUSAL) from None
+                raise RemoteJobArgvRefused(item.argv) from None
             _require_argv_size(item.argv)
         first = submissions[0]
         if (first.target_kind != "remote" or not first.remote_name or

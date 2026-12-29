@@ -9,7 +9,7 @@ from .models import (DeliveryError, canonical_digest, new_operation, now,
                      operation_summary, TERMINAL, append_event, require_same)
 from .repository import DeliveryRepository
 from .server_binding import current_binding
-from .service import evaluate_operation, normalize_recovery_projection
+from .service import evaluate_operation, normalize_recovery_projection, outcome_summary
 
 
 def _observed_event(operation, value):
@@ -193,7 +193,8 @@ def retire_interrupted_operation(validated, remote_name, original_request_id, *,
 
 
 class RetainedDelivery(DeliveryError):
-    def __init__(self, status, operation_id, operation=None):
+    def __init__(self, status, operation_id, operation=None, selector=None):
+        self.selector = selector or {}
         self.status, self.operation_id, self.operation = status, operation_id, operation
         super().__init__('request_conflict' if status == 'request_conflict' else
                          'delivery_request_expired' if status == 'delivery_request_expired' else 'authority_pending')
@@ -204,6 +205,8 @@ class HostingAttempt:
                  application, configuration_digest, machine_identity,
                  registered_host_digest, requirements):
         require_delivery_capabilities()
+        self.selector = {'project_dir': str(validated.get('manifest_root') or validated['project_root']),
+                         'stack': (validated.get('stack') or {}).get('slug')}
         self.repository = DeliveryRepository(RUNTIME_DIR.parent)
         target = target_for_project(validated.get('manifest_root') or validated['project_root'], remote_name,
                                     environment=validated['environment'])
@@ -218,7 +221,8 @@ class HostingAttempt:
         preflight = self.repository.preflight_request(self.scope, request_id,
             self.operation['operation_id'], self.operation['intent_digest'])
         if preflight['status'] != 'available':
-            raise RetainedDelivery(preflight['status'], preflight['operation_id'], preflight['operation'])
+            raise RetainedDelivery(preflight['status'], preflight['operation_id'], preflight['operation'],
+                                   self.selector)
         self.reserved = False
 
     def reserve(self, admission=None):
@@ -235,7 +239,8 @@ class HostingAttempt:
             self.operation['operation_id'], self.operation['intent_digest'], operation=self.operation,
             server_binding=current_binding(self.operation))
         if result['status'] != 'reserved':
-            raise RetainedDelivery(result['status'], result['operation_id'], result['operation'])
+            raise RetainedDelivery(result['status'], result['operation_id'], result['operation'],
+                                   self.selector)
         self.operation, self.reserved = result['operation'], True
 
     def checkpoint(self, phase, effect=None, *, state='unknown'):
@@ -297,7 +302,7 @@ class HostingAttempt:
             candidate['pinned_reason'] = {'code': 'effect_unknown', 'message': 'Original effects remain uncertain.'}
         candidate.update(evaluate_operation(candidate))
         self.operation = self.repository.write_operation(candidate)
-        return operation_summary(self.operation)
+        return outcome_summary(self.operation, **getattr(self, 'selector', {}))
 
     def require_previous_snapshot(self, previous):
         """Require the exact retained terminal predecessor from its original scope."""

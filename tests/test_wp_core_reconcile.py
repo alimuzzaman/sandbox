@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import sandbox.core._instances as instances  # noqa: E402
+import sandbox.core._provision as _provision  # noqa: E402
 
 
 class FakeWpCli:
@@ -109,6 +110,20 @@ class TestReconcileWpCore(unittest.TestCase):
         self.assertEqual(wp.ran(["core", "update-db"]), [])
 
     def test_apply_must_not_publish_ready_when_core_reconcile_reports_error(self):
+        self._assert_apply_rolls_back(
+            "WordPress core reconcile failed: PHP Fatal error.*rollback=succeeded")
+
+    def test_plugin_failure_keeps_its_fix_and_causes_through_the_rollback_error(self):
+        failures = [{"plugin": "demo", "code": "vendor_missing",
+                     "reason": "r" * 600, "fix": "run composer"}]
+        error = _provision._plugin_configuration_error(
+            ["activate"], ["demo"], ValueError, failures)
+        caught = self._assert_apply_rolls_back(
+            "managed plugin activate failed.*Fix: run composer; rollback=succeeded",
+            wiring=error)
+        self.assertEqual(caught.plugin_failures, failures)
+
+    def _assert_apply_rolls_back(self, message, wiring=None):
         import sandbox.core._instances as module
 
         root = Path(tempfile.mkdtemp(prefix="sb-apply-core-error-"))
@@ -170,7 +185,8 @@ class TestReconcileWpCore(unittest.TestCase):
                 module, "compose", return_value=SimpleNamespace(
                     returncode=0, stdout="", stderr="")))
             stack.enter_context(patch.object(module, "_wait_reachable", return_value=True))
-            stack.enter_context(patch.object(module, "_wire_project_plugins"))
+            stack.enter_context(patch.object(
+                module, "_wire_project_plugins", side_effect=wiring))
             stack.enter_context(patch.object(module, "_wire_project_themes"))
             stack.enter_context(patch.object(
                 module, "_reconcile_wp_core", return_value={
@@ -186,13 +202,12 @@ class TestReconcileWpCore(unittest.TestCase):
                 "_remove_obsolete_builder_authoring_assets",
             ):
                 stack.enter_context(patch.object(module, helper))
-            with self.assertRaisesRegex(
-                    ValueError,
-                    "WordPress core reconcile failed: PHP Fatal error.*rollback=succeeded"):
+            with self.assertRaisesRegex(ValueError, message) as caught:
                 module.apply_config({}, str(root))
 
         rollback.assert_called_once()
         registry_put.assert_not_called()
+        return caught.exception
 
     def test_an_uninstalled_instance_is_skipped(self):
         wp = FakeWpCli(version=None)

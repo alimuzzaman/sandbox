@@ -378,8 +378,16 @@ class OversizedSubmissionTests(unittest.TestCase):
     def assert_definite(self, exc, code):
         payload = exc.to_payload(remote="vps", operation="exec")
         self.assertEqual((payload["code"], payload["status"], payload["acceptance"], payload["retryable"]),
-                         (code, "refused", None, False))
+                         (code, "refused", "not_accepted", False))
         self.assertTrue(exc.server_cli_not_submitted)
+        from sandbox.hosting.server_cli_dispatch import report_dispatch_failure
+        out = StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            # The caller's own request id: an oversized command is never accepted under any id.
+            report_dispatch_failure(SimpleNamespace(json=True, request_id="own-1"), exc, fresh=False)
+        sent = json.loads(out.getvalue())
+        self.assertEqual((sent["code"], sent["acceptance"], sent["submitted"]), (code, "not_accepted", False))
+        self.assertIn("Cause: ", sent["error"])
 
     def test_oversized_command_is_refused_before_the_upload(self):
         from sandbox.transports.remote_jobs import RemoteJobRefused
@@ -388,6 +396,11 @@ class OversizedSubmissionTests(unittest.TestCase):
             with self.assertRaises(RemoteJobRefused) as caught:
                 call()
             self.assert_definite(caught.exception, "job_submission_too_large")
+
+    def test_a_declared_file_that_was_not_kept_is_typed(self):
+        from sandbox.jobs.artifacts import require_available
+        row = {"declared_path": "a.png", "status": "missing", "reason": "artifact does not exist"}
+        self.assertEqual(_refused(self, RuntimeError, require_available, row)["code"], "artifact_unavailable")
 
     def test_ledger_limits_are_typed(self):
         from sandbox.jobs.registry import _bounded_argv

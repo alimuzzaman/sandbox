@@ -387,7 +387,11 @@ def read_server_cli_capture(envelope, *, receipt, state, control):
         if expiry.utcoffset() is None or expiry <= datetime.now(timezone.utc):
             raise ValueError()
         return {**envelope, **decoded, 'output_encoding': 'artifact-bytes'}
-    except Exception:
+    except Exception as error:
         # Public failure never includes file bytes, a provider-shaped canary,
         # host paths or a raw transport exception. Known job custody is retained.
-        raise CaptureUnavailable('retained byte custody is missing, changed, expired or unavailable; do not replay execution') from None
+        # A read that failed on the way says nothing about the capture itself.
+        from sandbox.application.server_cli_exec_cause import failure_cause, tagged
+        unusable = isinstance(error, (ValueError, TypeError, KeyError, AttributeError))
+        raise tagged(CaptureUnavailable('retained byte custody is missing, changed, expired or unavailable; '
+            'do not replay execution'), 'capture_unusable' if unusable else failure_cause(error)) from None

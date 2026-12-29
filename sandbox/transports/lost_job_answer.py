@@ -27,6 +27,20 @@ def pinned(transport, remote: dict):
     return view
 
 
+def is_refusal(payload: dict | None, exit_code: int) -> bool:
+    """Whether the server answered with a refusal, so that no answer was lost.
+
+    A refusal says why. After ssh's own 255 the answer may be cut short.
+    """
+    if exit_code == 255 or not payload or payload.get("ok") is not False:
+        return False
+    error = payload.get("error")
+    reasons = [payload.get("code"), error]
+    if isinstance(error, dict):
+        reasons += [error.get("code"), error.get("message")]
+    return any(isinstance(reason, str) and reason.strip() for reason in reasons)
+
+
 def lookup_command(submission) -> str:
     """The command that lists this project's jobs on the submission's remote."""
     identity = submission.project_identity
@@ -43,7 +57,8 @@ def retained_submission(submission, argv: list[str], source: dict, workspace_pat
 
     Its canonical digest is the retained ``request_digest``. It covers every
     field, so also the retry lineage and the project root.
-    ``output_profile_definition`` is the server's own: only the name is sent.
+    ``output_profile_definition`` is the server's own: only the name is sent, and
+    no read of a protocol 41 runtime returns it.
     """
     from sandbox.jobs.models import JobSubmission, SourceIdentity
     return JobSubmission(
@@ -81,7 +96,11 @@ def _listed(row: dict, submission, source: dict) -> bool:
 
 def _receipt(state: dict, submission, argv: list[str], source: dict, workspace_path: str,
              source_root: str) -> dict | None:
-    """The receipt of a retained job, or None unless it is this exact submission."""
+    """The receipt of a retained job, or None unless it has all that was sent.
+
+    The output profile definition is taken from the job itself, so this alone does
+    not tell this submission from an earlier one with the same request id.
+    """
     from sandbox.application.job_service import JobService
     from sandbox.jobs.acceptance import require_retained_acceptance
     from sandbox.transports.remote_jobs import _require_submission_ack
@@ -115,8 +134,8 @@ def _receipt(state: dict, submission, argv: list[str], source: dict, workspace_p
 
 
 def _look_up(view, submission, argv: list[str], source: dict, workspace_path: str,
-             source_root: str) -> tuple[str, dict | None]:
-    """``(what the ledger showed, receipt or failed job)`` from one bounded lookup."""
+             source_root: str, own_id: bool) -> tuple[str, dict | None]:
+    """``(what the ledger showed, receipt or recorded job)`` from one bounded lookup."""
     from sandbox.jobs.models import validate_ack_job_id
     from sandbox.transports.remote_jobs import _decode_job_page
     deadline = time.monotonic() + LOOKUP_SECONDS
@@ -137,6 +156,10 @@ def _look_up(view, submission, argv: list[str], source: dict, workspace_path: st
                if state.get("job_id") == job_id else None)
     if receipt is None:
         return "mismatch", None
+    if not own_id:
+        # An earlier submission may have used this id under another definition of
+        # the output profile. The server then refused this one, and that was lost.
+        return "unproven", {"recorded_job_id": job_id}
     if state.get("termination_reason") == "supervisor_launch_failed":
         # The server recorded the job but its command never ran. That answer
         # was an error, and it stays one.
@@ -146,12 +169,15 @@ def _look_up(view, submission, argv: list[str], source: dict, workspace_path: st
 
 def recover(transport, remote: dict, submission, argv: list[str], source: dict,
             error: Exception, *, workspace_path: str, deployed: dict | None,
-            refused: bool = False) -> dict:
+            refused: bool = False, own_id: bool = False) -> dict:
     """The original job's receipt, else raise ``error`` with how to look it up.
 
     ``refused``: the server gave a typed refusal, so no answer was lost.
+    ``own_id``: this process made the random request id and submits it for the
+    first time, so a job with that id can only come from this submission.
     ``detail.lookup`` says what the ledger showed: ``no_match``, ``ambiguous``,
-    ``mismatch``, ``launch_failed``, or ``failed`` when it could not be read.
+    ``mismatch``, ``unproven`` (same request, but not provably this submission),
+    ``launch_failed``, or ``failed`` when it could not be read.
     ``no_match`` proves nothing: the server may still be accepting the job.
     """
     # A server CLI job has its own admission deadline and its own recovery text.
@@ -161,7 +187,7 @@ def recover(transport, remote: dict, submission, argv: list[str], source: dict,
             try:
                 outcome, found = _look_up(
                     pinned(transport, remote), submission, argv, source, workspace_path,
-                    deployed["target_path"])
+                    deployed["target_path"], own_id)
             except Exception:  # noqa: BLE001 - the lost answer is reported either way
                 outcome, found = "failed", None
             if outcome == "found":

@@ -2004,12 +2004,41 @@ def _remote_sb_word(remote: dict) -> str | None:
 remote_sb_path.shell_word = _remote_sb_word
 
 
-def _control_job_read(remote: dict, argv: list[str], timeout: float):
+def _control_request_by(deadline: float, *args, **kwargs) -> dict:
+    """``_remote_control_request`` that gives up at one absolute monotonic time.
+
+    A socket timeout restarts with every byte that arrives, so it does not bound
+    a slow answer. The request runs on a daemon thread; one that is given up ends
+    when the server closes the connection or sends nothing for a socket timeout.
+    """
+    outcome: dict = {}
+
+    def run():
+        try:
+            outcome["answer"] = _remote_control_request(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - raised again by the caller below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=contextvars.copy_context().run, args=(run,),
+                              name="sb-control-read", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if "error" in outcome:
+        raise outcome["error"]
+    if "answer" not in outcome:
+        raise TimeoutError("the control read budget expired")
+    return outcome["answer"]
+
+
+def _control_job_read(remote: dict, argv: list[str], timeout: float,
+                      deadline: float | None = None):
     """A job read answered by the control service, or None: ask over SSH."""
     if type(remote) is not dict or remote.get("joined") is not True:
         return None
     from sandbox.remote_runtime import job_read
-    return job_read.read(remote, argv, timeout=timeout, request=_remote_control_request)
+    request = (_remote_control_request if deadline is None
+               else functools.partial(_control_request_by, deadline))
+    return job_read.read(remote, argv, timeout=timeout, request=request)
 
 
 remote_sb_path.control_read = _control_job_read

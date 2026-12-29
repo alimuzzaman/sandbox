@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import base64
+import functools
 import hashlib
 import os
 import random
@@ -1007,6 +1008,8 @@ class RemoteJobTransport:
         """
         control_read = getattr(self.remote_sb_path, "control_read", None)
         if callable(control_read):
+            if deadline is not None and self._accepts_keyword(control_read, "deadline"):
+                control_read = functools.partial(control_read, deadline=deadline)
             result = control_read(remote, argv, self._read_timeout(timeout, deadline))
             if isinstance(result, subprocess.CompletedProcess):
                 return result
@@ -1704,11 +1707,13 @@ class RemoteJobTransport:
             admission_time_left(deadline, 30)
         budget = {} if deadline is None else {"deadline": deadline}
         from sandbox.transports import lost_job_answer
+        from sandbox.application.job_wait import claim_own_request_id
+        own_id = claim_own_request_id(submission.request_id)
 
         def recover(error, *, refused=False):
             """The accepted job's receipt after one read-only lookup, else raise ``error``."""
             return lost_job_answer.recover(
-                self, remote, submission, argv, expected_source, error, refused=refused,
+                self, remote, submission, argv, expected_source, error, refused=refused, own_id=own_id,
                 workspace_path=workspace_path, deployed=deployed)
 
         result = lost = None
@@ -1734,8 +1739,7 @@ class RemoteJobTransport:
                 payload = recover(RemoteJobTransportError(
                     f"remote job acceptance failed: {_error_detail(payload, result)}",
                     retryable=False, detail=unknown),
-                    # A whole refusal is an answer. After 255 it may be cut short.
-                    refused=code != 255 and bool(payload) and payload.get("ok") is False)
+                    refused=lost_job_answer.is_refusal(payload, code))
         try:
             _require_submission_ack(payload, expected_policy={
                 "profile": submission.execution_profile,

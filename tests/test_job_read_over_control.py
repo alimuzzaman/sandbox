@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import io
+import itertools
 import json
 import os
 import pwd
@@ -132,8 +133,11 @@ class BadReplyTest(unittest.TestCase):
         self.addCleanup(job_read._retry_at.clear)
         self.ssh, self.requests, self.hold = [], [], threading.Event()
 
-    def listen(self, reply):
-        """Send every control connection to a socket that sends ``reply`` (None: stays silent)."""
+    def listen(self, reply, *, drip=False):
+        """Send every control connection to a socket that sends ``reply`` (None: stays silent).
+
+        ``drip``: the last part never ends; a byte arrives well inside every socket timeout.
+        """
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)
         self.addCleanup(self.hold.set)
@@ -150,6 +154,9 @@ class BadReplyTest(unittest.TestCase):
                     self.hold.wait(10)
                 else:
                     connection.sendall(reply)
+                    with contextlib.suppress(OSError):
+                        while drip and not self.hold.wait(0.02):
+                            connection.sendall(b" ")
         threading.Thread(target=answer_one, daemon=True).start()
         patcher = mock.patch("socket.create_connection", side_effect=lambda _address, *args, **kwargs:
                              connect(listener.getsockname(), *args, **kwargs))
@@ -181,6 +188,47 @@ class BadReplyTest(unittest.TestCase):
             self.assertEqual(self.transport().status("box", JOB)["lifecycle"], "succeeded")
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual((len(self.requests), len(self.ssh)), (1, 1))
+
+    def test_joined_http_status_and_lookup_share_absolute_deadlines(self):
+        """An answer that keeps coming, in its body or its headers, ends with the budget."""
+        from sandbox.transports import lost_job_answer
+        submission = SimpleNamespace(remote_name="box", project_identity="project:" + "c" * 64,
+                                     request_id="once")
+        reads = {
+            "status": lambda: self.assertEqual(
+                self.transport().status("box", JOB, budget_seconds=0.4)["code"], "remote_ssh_timeout"),
+            "lookup": lambda: self.assertRaises(
+                RemoteJobTransportError, lost_job_answer._look_up, self.transport(), submission,
+                [], {}, "/srv/w", "/srv/s", True),
+        }
+        parts = {"body": self.HEAD + b"Content-Length: 100000\r\n\r\n{",
+                 "headers": b"HTTP/1.1 200 OK\r\nX: "}
+        for (read, call), (part, reply) in itertools.product(reads.items(), parts.items()):
+            with self.subTest(read=read, part=part), \
+                    mock.patch.object(lost_job_answer, "LOOKUP_SECONDS", 0.4):
+                self.setUp()
+                self.listen(reply, drip=True)
+                finished = threading.Event()
+
+                def attempt():
+                    call()
+                    finished.set()
+                # Without the deadline the read would go on until the drip stops.
+                worker = threading.Thread(target=attempt, daemon=True)
+                worker.start()
+                ended = finished.wait(10)
+                self.hold.set()
+                worker.join(10)
+                mock.patch.stopall()
+                self.assertTrue(ended)
+                self.assertEqual((len(self.requests), self.ssh), (1, []))
+
+    def test_a_read_without_a_budget_is_not_cut_short(self):
+        self.listen(None)
+        with mock.patch.object(_remote, "_control_request_by") as bounded, \
+                mock.patch.object(job_read, "REPLY_SECONDS", 0.1):
+            self.transport().status("box", JOB)
+        bounded.assert_not_called()
 
     def test_a_start_with_a_wait_still_names_the_accepted_job(self):
         from sandbox.commands import jobs_runtime

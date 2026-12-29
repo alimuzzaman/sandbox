@@ -1256,12 +1256,20 @@ class LostJobReplyTests(unittest.TestCase):
                     json=True, remote=None, job_id=self.job_id))
         return output.getvalue()
 
+    def submit(self, client=None, *, own_id=True):
+        """``own_id``: the request id was made by this process, as ``job-start`` does."""
+        from sandbox.application import job_wait
+        client = client or self.client
+        if own_id:
+            job_wait._own_request_ids.add(client.request_id)
+        return self.transport.submit(client)
+
     def verbs(self):
         return [verb for verb, _host in self.calls]
 
-    def assert_unknown(self, lookup, client=None):
+    def assert_unknown(self, lookup, client=None, *, own_id=True):
         with self.assertRaises(RemoteJobTransportError) as caught:
-            self.transport.submit(client or self.client)
+            self.submit(client, own_id=own_id)
         self.assertFalse(caught.exception.retryable)
         detail = caught.exception.detail
         self.assertEqual(detail["acceptance"], "unknown")
@@ -1288,7 +1296,7 @@ class LostJobReplyTests(unittest.TestCase):
             with self.subTest(reply=name):
                 self.calls.clear()
                 self.reply = reply
-                receipt = self.transport.submit(self.client)
+                receipt = self.submit()
                 self.assertEqual(self.verbs(), ["job-start", "job-list", "job-status"])
                 self.assertTrue(receipt["receipt_recovered"])
                 self.assertEqual(receipt["target"]["remote"], "box")
@@ -1299,7 +1307,7 @@ class LostJobReplyTests(unittest.TestCase):
         row = self.accept()
         self.reply = SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
             self.service._accepted(row, replay=False)))
-        self.assertNotIn("receipt_recovered", self.transport.submit(self.client))
+        self.assertNotIn("receipt_recovered", self.submit())
         self.assertEqual(self.verbs(), ["job-start"])
 
     def test_no_job_with_that_request_id_stays_unknown(self):
@@ -1352,7 +1360,7 @@ class LostJobReplyTests(unittest.TestCase):
         def repoint():
             self.registered = {**self.record, "ssh_host": "second"}
         self.on_start = repoint
-        self.assertEqual(self.transport.submit(self.client)["job_id"], self.job_id)
+        self.assertEqual(self.submit()["job_id"], self.job_id)
         self.assertEqual(self.calls, [("job-start", "first"), ("job-list", "first"),
                                       ("job-status", "first")])
 
@@ -1360,7 +1368,7 @@ class LostJobReplyTests(unittest.TestCase):
         recorded = json.loads((Path(__file__).parent / "fixtures" /
                                "job_ledger_replies_protocol_41.json").read_text())
         self.replies = recorded["original"]
-        receipt = self.transport.submit(self.client)
+        receipt = self.submit()
         self.assertEqual(receipt["job_id"], self.replies["job-status"]["job_id"])
         self.assertEqual(receipt["request_digest"], self.replies["job-status"]["request_digest"])
 
@@ -1435,14 +1443,46 @@ class LostJobReplyTests(unittest.TestCase):
                 client = replace(self.client, request_id=f"wire-{index}", **resolved, **change)
                 with patch.object(self.transport, "ssh_run", server), \
                         patch.object(self.transport, "_prepare_workspace", return_value=str(workspace)):
-                    receipt = self.transport.submit(client)
+                    receipt = self.submit(client)
                 self.assertTrue(receipt["receipt_recovered"])
                 self.assertEqual(receipt["request_digest"], rows[0]["request_digest"])
                 self.assertEqual(self.verbs(), ["job-start", "job-list", "job-status"])
 
-    def test_the_servers_own_output_profile_does_not_prevent_recovery(self):
+    def test_lost_conflict_after_server_output_profile_change_stays_unknown(self):
+        from sandbox.jobs.registry import RequestIdConflict
         self.job_id = self.accept(output_profile_definition={"mode": "errors"})["job_id"]
-        self.assertEqual(self.transport.submit(self.client)["job_id"], self.job_id)
+        refused = []
+
+        def conflict():
+            with self.assertRaises(RequestIdConflict):
+                self.accept(output_profile_definition={"mode": "full"})
+            refused.append(True)
+        self.on_start = conflict
+        detail = self.assert_unknown("unproven", own_id=False)
+        self.assertEqual(detail["recorded_job_id"], self.job_id)
+        self.assertEqual(refused, [True])
+        self.assertEqual(self.verbs(), ["job-start", "job-list", "job-status"])
+
+    def test_an_id_made_here_proves_only_its_first_submission(self):
+        # The server's profile definition is its own; the id alone names this job.
+        self.on_start = lambda: setattr(self, "job_id", self.accept(
+            output_profile_definition={"mode": "errors"})["job_id"])
+        self.assertEqual(self.submit()["job_id"], self.job_id)
+        self.calls.clear()
+        self.assert_unknown("unproven", own_id=False)
+        from sandbox.application.job_wait import claim_own_request_id, new_request_id
+        made = new_request_id()
+        self.assertEqual([claim_own_request_id(made), claim_own_request_id(made)], [True, False])
+
+    def test_malformed_refusal_still_checks_the_ledger(self):
+        self.job_id = self.accept()["job_id"]
+        for code, reply in ((0, {"ok": False}), (1, {"ok": False}),
+                            (0, {"ok": False, "code": "", "error": {}})):
+            with self.subTest(exit_code=code, reply=reply):
+                self.calls.clear()
+                self.reply = SimpleNamespace(returncode=code, stderr="", stdout=json.dumps(reply))
+                self.assertEqual(self.submit()["job_id"], self.job_id)
+                self.assertEqual(self.verbs(), ["job-start", "job-list", "job-status"])
 
     def test_a_failed_lookup_keeps_the_first_error(self):
         self.replies["job-list"] = subprocess.TimeoutExpired("fixture", 1)
@@ -1473,7 +1513,7 @@ class LostJobReplyTests(unittest.TestCase):
     def test_the_human_error_names_the_lookup_command(self):
         from sandbox.commands.jobs_runtime import _remote_job_transport_failure
         with self.assertRaises(RemoteJobTransportError) as caught:
-            self.transport.submit(self.client)
+            self.submit()
         error = io.StringIO()
         with contextlib.redirect_stderr(error), self.assertRaises(SystemExit) as ended:
             _remote_job_transport_failure(

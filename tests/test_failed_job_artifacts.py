@@ -1,5 +1,6 @@
 """Declared artifacts stay retrievable whatever way a job ends."""
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -378,6 +379,36 @@ class FailedJobArtifactTests(unittest.TestCase):
         self.assertEqual((state["lifecycle"], state["termination_reason"]),
                          ("interrupted", "child_process_identity_mismatch"))
         self.assertEqual([row["status"] for row in self.service.list_artifacts(job_id)], ["available"])
+
+    def test_a_claim_that_cannot_be_checked_leaves_the_job_alone(self):
+        job_id = self._submit("exit 0")
+        (self.project / "report.xml").write_text("report")
+
+        def no_descriptors(_directory, *, wait):
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        with self._running_without_supervisor(job_id), patch.object(artifacts, "_claim", no_descriptors):
+            self.assertEqual(self.service.reconcile_startup()["interrupted"], [])
+        self.assertEqual(self.repository.get(job_id)["lifecycle"], "running")
+        # A job directory that is gone has nothing to copy into: it may end.
+        observed = ProcessIdentity(OTHER_BOOT, 101, "start", "nonce")
+        with patch("sandbox.application.job_service.capture_process_identity", return_value=observed), \
+                patch.object(artifacts, "_claim", side_effect=FileNotFoundError(errno.ENOENT, "gone")):
+            self.assertEqual(self.service.reconcile_startup()["interrupted"], [job_id])
+
+    def test_a_row_whose_bytes_are_gone_is_collected_again(self):
+        job_id = self._submit(UNTIL_GO, paths=("report.xml",))
+        (self.project / "report.xml").write_text("report")
+        with self._supervised(job_id) as finish:
+            self.assertTrue(artifacts.keep_after_loss(self.storage, self.repository, job_id))
+            row, = self.repository.snapshot(job_id)["artifacts"]
+            self.assertEqual(row["status"], "available")
+            (self.storage.job_dir(job_id) / "artifacts" / row["artifact_id"]).unlink()
+            finish()
+        state = self.repository.get(job_id)
+        self.assertEqual(state["lifecycle"], "succeeded", state["result_json"])
+        kept, = self.service.list_artifacts(job_id)
+        self.assertEqual(self.service.get_artifact(job_id, kept["artifact_id"]), b"report")
 
     def test_a_supervisor_finishes_a_collection_that_died_halfway(self):
         for paths, expected in ((("first", "second"), ("succeeded", None)),

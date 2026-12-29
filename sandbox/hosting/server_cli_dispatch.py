@@ -270,11 +270,16 @@ def report_dispatch_failure(args, error, *, fresh, deadline=None):
                   fresh=fresh)
     if isinstance(error, RemoteJobTransportError):
         # The job was sent. The transport's text is bounded and redacted.
-        _failure(args, "server_cli_acceptance_unknown", unknown=True,
-                 error=_cause_text(error) + ". " + _INSPECT_ORIGINAL)
+        text = _cause_text(error)
+        if not _TRACEBACK_FRAME.search(text):
+            _failure(args, "server_cli_acceptance_unknown", unknown=True,
+                     error=text + ". " + _INSPECT_ORIGINAL)
+        # An older server answers some refusals with a Python traceback. Its
+        # frames name server paths, so only the general warning is shown.
     _failure(args, "server_cli_acceptance_unknown", unknown=True)
 
 
+_TRACEBACK_FRAME = re.compile(r'Traceback \(most recent call last\)|File "[^"]*", line \d+')
 _INSPECT_ORIGINAL = "Inspect the original request/job; execution is not safe to replay."
 
 

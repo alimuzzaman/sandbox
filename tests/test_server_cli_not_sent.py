@@ -172,6 +172,19 @@ class NotSentTests(unittest.TestCase):
         self.assertEqual(payload["acceptance"], "unknown")
         self.assertIn("workspace belongs to another project", payload["error"])
 
+    def test_a_traceback_from_an_older_server_is_not_shown(self):
+        self.reply = SimpleNamespace(returncode=1, stdout="", stderr=(
+            'Traceback (most recent call last):\n  File "/srv/private/sandbox/jobs/registry.py", line 893, in submit\n'
+            "    raise RequestIdConflict()\n"
+            "sandbox.jobs.registry.RequestIdConflict: request id was already used for a different submission\n"))
+        with patch.object(dispatch, "_head_commit", return_value=None):
+            args = self._args("destroy", project_dir=None, request_id="mine", name="demo")
+            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo")
+            payload = self._refuse(args)
+        self.assertEqual((payload["code"], payload["acceptance"]), ("server_cli_acceptance_unknown", "unknown"))
+        self.assertNotIn("/srv/private", json.dumps(payload))
+        self.assertNotIn("Traceback", json.dumps(payload))
+
     def test_a_local_step_names_its_reason(self):
         args = self._args(project_dir=str(self.root / "missing"))
         payload = self._refuse(args)

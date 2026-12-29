@@ -23,7 +23,7 @@ WAIT_FLAG = "--wait"
 UNSUPPORTED = "--wait is only available with `host stack up`, `host stack down`, `host apply` and `host follow kick`"
 # The server's own command refuses --timeout, in words about image commands.
 _TIMEOUT_REFUSAL = "--timeout is only available with `host image"
-_TIMEOUT_HINT = ("This command does not take --timeout on a joined remote, so nothing was changed. "
+_TIMEOUT_HINT = ("This command does not take --timeout on a joined remote. "
                  "Run it again without --timeout, and with a new --request-id if you gave one.")
 _RESULT_BYTES = 65536
 _ANSWER_PAGES = 32  # of 64 KB each

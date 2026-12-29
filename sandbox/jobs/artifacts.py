@@ -414,6 +414,10 @@ def _collect_all(storage, repository, job_id: str, *, root: Path, destination: P
                  declared_paths: tuple[str, ...], kept: dict[str, dict]) -> list[dict]:
     results: list[dict] = []
     first_error = None
+    # A row can outlive its bytes: an interrupt right after the row was
+    # committed removes the file. Only a row whose bytes are there is kept.
+    kept = {artifact_id: row for artifact_id, row in kept.items()
+            if _bytes_present(destination / artifact_id, row["size_bytes"])}
     total_size = sum(row["size_bytes"] for row in kept.values())
     for index, declared in enumerate(_literal_paths(declared_paths)):
         artifact_id = _artifact_id(job_id, declared)
@@ -442,6 +446,14 @@ def _collect_all(storage, repository, job_id: str, *, root: Path, destination: P
     if first_error is not None:
         raise first_error
     return results
+
+
+def _bytes_present(stored: Path, size: int) -> bool:
+    try:
+        info = stored.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == size
 
 
 def keep_after_failure(storage, repository, descriptor: dict, *, by_supervisor: bool = True) -> bool:
@@ -494,8 +506,12 @@ def ending(storage, repository, job_id: str) -> Iterator[bool]:
                 held.enter_context(_claim(storage.job_dir(job_id), wait=False))
             except ArtifactCollectionBusy:
                 free = False
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 pass  # no job directory to lock, so nothing can be copied into it
+            except OSError:
+                # The claim could not be checked (no descriptors left, say).
+                # Another collector may hold it, so the job is left alone.
+                free = False
         yield free
 
 

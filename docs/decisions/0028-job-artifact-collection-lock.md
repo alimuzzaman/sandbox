@@ -99,6 +99,13 @@ does not check the lock.
 
 ## Invariants / Traps
 
+- A reconciler ends a job only when it holds the claim, or when the job
+  directory does not exist. Any other error while taking the claim (no file
+  descriptors left, for example) leaves the job as it is: another collector
+  may hold the claim.
+- An `available` row is trusted on resume only while its file is there with
+  the recorded size. An interrupt right after the row is committed can remove
+  the file; that path is then collected again.
 - Lock order: job directory, then registry. No caller enters `collect()` or
   `ending()` with a registry write transaction open. Each artifact row is its
   own short write, so no transaction stays open during a copy.

@@ -205,9 +205,25 @@ def remote_timeout_error(exc: BaseException) -> RemoteJobTransportError | None:
         return RemoteHomeTimeout(str(exc))
     if isinstance(exc, subprocess.TimeoutExpired):
         return RemoteSshTimeout(
-            f"a remote SSH call timed out after {int(exc.timeout or 0)} seconds; "
+            f"a remote SSH call timed out after {float(exc.timeout or 0):g} seconds; "
             "inspect remote state before retrying")
     return None
+
+
+_SSH_CONNECT_TIMEOUT = re.compile(
+    r"^(?:ssh: connect to host \S+ port \d+: (?:operation|connection) timed out"
+    r"|connection timed out during banner exchange"
+    r"|connection to \S+ port \d+ timed out)\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def ssh_connect_timed_out(result: object) -> bool:
+    """Recognize OpenSSH's own connection timeout, including its exit-255 form."""
+    if getattr(result, "returncode", None) != 255 or getattr(result, "stdout", None):
+        return False
+    stderr = getattr(result, "stderr", "")
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    return isinstance(stderr, str) and _SSH_CONNECT_TIMEOUT.search(stderr) is not None
 
 
 class TailnetSshDenied(RemoteJobTransportError):
@@ -811,6 +827,7 @@ READ_ONLY_CONTROLS = frozenset({
 })
 # resolve_sandbox_home's default budget, which a one-trip read no longer spends apart.
 HOME_LOOKUP_TIMEOUT = 15
+ADOPTION_LOOKUP_TIMEOUT = 15
 
 
 class RemoteJobTransport:
@@ -865,13 +882,15 @@ class RemoteJobTransport:
             raise mapped from None
         return shlex.join([sb_path, *argv])
 
-    def _run(self, remote: dict, command: str, *, timeout: int, input_data: bytes | None = None):
+    def _run(self, remote: dict, command: str, *, timeout: float, input_data: bytes | None = None,
+             deadline: float | None = None):
         """Sever arbitrary runner failures from the public transport error."""
         from sandbox.remote_runtime import tailnet_ssh
+        options = self._read_ssh_options(timeout, deadline)
         failed = False
         refusal = None
         try:
-            result = (self.ssh_run(remote, command, timeout=timeout) if input_data is None
+            result = (self.ssh_run(remote, command, **options) if input_data is None
                       else run_with_input(self.ssh_run, remote, command, timeout, input_data))
         except Exception as exc:
             # Raise after leaving the handler so the raw exception is neither
@@ -889,14 +908,45 @@ class RemoteJobTransport:
             error.connection_failed = True
             raise error from None
         if getattr(result, "returncode", 0) != 0:
+            def probe():
+                return self.ssh_run(remote, tailnet_ssh.PROBE_COMMAND,
+                                    **self._read_ssh_options(tailnet_ssh.PROBE_TIMEOUT, deadline))
+
             refusal = tailnet_ssh.refusal_error(remote, tailnet_ssh.classify(
-                remote, result, lambda: self.ssh_run(
-                    remote, tailnet_ssh.PROBE_COMMAND, timeout=tailnet_ssh.PROBE_TIMEOUT)))
+                remote, result, probe))
             if refusal is not None:
                 raise refusal
+            if ssh_connect_timed_out(result):
+                error = RemoteSshTimeout(
+                    "SSH connection timed out; check remote reachability before trying again")
+                error.connection_failed = True
+                raise error
         return result
 
-    def _read(self, remote: dict, argv: list[str], *, timeout: int):
+    @staticmethod
+    def _read_timeout(timeout: float, deadline: float | None) -> float:
+        if deadline is None:
+            return timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RemoteSshTimeout("the remote job read budget expired")
+        return min(timeout, remaining)
+
+    def _read_ssh_options(self, timeout: float, deadline: float | None) -> dict:
+        options = {"timeout": self._read_timeout(timeout, deadline)}
+        if deadline is not None and self._accepts_keyword(self.ssh_run, "deadline"):
+            options["deadline"] = deadline
+        return options
+
+    def _read_remote(self, name: str, deadline: float | None):
+        if deadline is not None:
+            remaining = self._read_timeout(ADOPTION_LOOKUP_TIMEOUT, deadline)
+            if self._accepts_keyword(self.remote_lookup, "budget_seconds"):
+                return self.remote_lookup(name, budget_seconds=remaining)
+        return self.remote_lookup(name)
+
+    def _read(self, remote: dict, argv: list[str], *, timeout: int,
+              deadline: float | None = None):
         """Run one read-only ``sb`` command, in one round trip when possible.
 
         The path policy may offer a ``shell_word`` for the staged CLI. A lost
@@ -905,10 +955,12 @@ class RemoteJobTransport:
         command a second time, so only commands that change nothing use this.
 
         The policy may also offer ``control_read``, which needs no SSH login.
+        A wait gives the read a shared deadline. It leaves further SSH retries
+        to the observer, which can stop or resume without touching the job.
         """
         control_read = getattr(self.remote_sb_path, "control_read", None)
         if callable(control_read):
-            result = control_read(remote, argv, timeout)
+            result = control_read(remote, argv, self._read_timeout(timeout, deadline))
             if isinstance(result, subprocess.CompletedProcess):
                 return result
         from sandbox.core._remote import _transient_ssh_failure
@@ -916,17 +968,22 @@ class RemoteJobTransport:
         word = offer(remote) if callable(offer) else None
         if isinstance(word, str):
             # The budgets of the lookup and of the command, now one trip.
-            result = self._run(remote, f"{word} {shlex.join(argv)}",
-                               timeout=timeout + HOME_LOOKUP_TIMEOUT)
-            if _transient_ssh_failure(result) is None:
+            result = self._run(remote, f"{word} {shlex.join(argv)}", timeout=timeout + HOME_LOOKUP_TIMEOUT,
+                               deadline=deadline)
+            if deadline is not None or _transient_ssh_failure(result) is None:
                 return result
-        return self._run(remote, self._remote_command(remote, argv), timeout=timeout)
+        self._read_timeout(timeout, deadline)
+        command = self._remote_command(remote, argv)
+        return self._run(remote, command, timeout=timeout, deadline=deadline)
 
-    def _execution_remote(self, name: str) -> dict:
+    def _execution_remote(self, name: str, *, installed_revision: str | None = None) -> dict:
         """Resolve a provisioned execution target before any deployment side effect."""
         remote = self.remote_lookup(name)
         if not isinstance(remote, dict) or not remote.get("provisioned"):
             raise RemoteJobTransportError("remote is not provisioned")
+        if installed_revision is not None and remote.get("joined") is True:
+            raise RemoteJobTransportError("legacy job readiness requires an unjoined registration",
+                                          retryable=False)
         capabilities = remote.get("capabilities")
         required = {"job.exec", "job.execution-policy.v1", ACCEPTANCE_CONTRACT}
         if remote.get('joined') is True:
@@ -936,7 +993,8 @@ class RemoteJobTransport:
             capabilities = remote.get('capabilities')
         recorded = (isinstance(capabilities, (list, tuple, set))
                     and all(isinstance(value, str) for value in capabilities))
-        if not recorded or not (required | {'job.source-content.v1'}).issubset(capabilities):
+        if (installed_revision is not None or not recorded
+                or not (required | {'job.source-content.v1'}).issubset(capabilities)):
             # The recorded list is written only by provision: a remote provisioned
             # before a contract existed, then migrated, serves it without listing
             # it. Ask the installed runtime, bound to the recorded marker and
@@ -947,6 +1005,9 @@ class RemoteJobTransport:
                     or type(observed.get('schema_version')) is not int or observed['schema_version'] != 1
                     or not isinstance(observed.get('capabilities'), list)
                     or any(not isinstance(value, str) for value in observed.get('capabilities', ()))
+                    or not isinstance(service, dict)
+                    or (installed_revision is not None
+                        and service.get('runtime_revision') != installed_revision)
                     or any(not isinstance(service.get(field), str)
                            or re.fullmatch(r'[0-9a-f]{24}', service[field]) is None
                            or observed.get(field) != service[field]
@@ -960,9 +1021,9 @@ class RemoteJobTransport:
                 raise RemoteJobTransportError('installed measured-source capability is unavailable; no job submitted', retryable=False)
         return remote
 
-    def check_execution(self, name: str) -> None:
+    def check_execution(self, name: str, *, installed_revision: str | None = None) -> None:
         """Raise what a job submission to ``name`` would raise before its deploy."""
-        self._execution_remote(name)
+        self._execution_remote(name, installed_revision=installed_revision)
 
     def _lap(self, phase: str) -> None:
         if self.phase is not None:
@@ -1131,7 +1192,7 @@ class RemoteJobTransport:
         return self._submit_deployed(remote, deployed, submission, pinned_commit=pinned_commit)
 
     def submit_server_cli(self, submission, remote: dict, capability: dict, *,
-                          without_source: bool = False) -> dict:
+                          without_source: bool = False, deadline: float | None = None) -> dict:
         """Use the installed fixed CLI contract, without project instance ensure.
 
         ``without_source``: the command reads no checkout, so nothing is uploaded
@@ -1163,7 +1224,8 @@ class RemoteJobTransport:
         provenance['server_cli.target_metadata'] = json.dumps(routing, sort_keys=True, separators=(',', ':'))
         submission = replace(submission, execution_policy_provenance=provenance)
         if without_source:
-            return self._submit_deployed(remote, None, submission)
+            budget = {} if deadline is None else {"deadline": deadline}
+            return self._submit_deployed(remote, None, submission, **budget)
         self._lap('source_upload')
         try:
             deployed = self._deploy(remote, submission.project_root,
@@ -1433,17 +1495,32 @@ class RemoteJobTransport:
             raise RemoteJobTransportError('remote deployment lacks an exact source commit', retryable=False)
 
     def _submit_deployed(self, remote: dict, deployed: dict | None, submission, *,
-                         pinned_commit: str | None = None) -> dict:
+                         pinned_commit: str | None = None, deadline: float | None = None) -> dict:
         # Stable request ID lets the remote durable repository replay an uncertain
         # SSH submission safely after a control-plane timeout.
         if deployed is None:
             # The folder `sb host ... --here` jobs run in. Nothing is written to
             # it, so any number of jobs may share it.
-            from sandbox.application.server_cli import NO_SOURCE_DIR, NO_SOURCE_DIR_EXIT, NO_SOURCE_JOB_ARGS
-            workspace_path = str(PurePosixPath(self.remote_sb_path(remote)).parent.parent / NO_SOURCE_DIR)
+            from sandbox.application.server_cli import (
+                NO_SOURCE_DIR, NO_SOURCE_DIR_EXIT, NO_SOURCE_JOB_ARGS, admission_time_left)
+            admission_time_left(deadline, 30)
+            budget = ({"deadline": deadline} if deadline is not None
+                      and self._accepts_keyword(self.remote_sb_path, "deadline") else {})
+            try:
+                sb_path = self.remote_sb_path(remote, **budget)
+            except Exception as exc:
+                exc.server_cli_not_submitted = True
+                exc.server_cli_failed_step = "here_folder"
+                raise
+            workspace_path = str(PurePosixPath(sb_path).parent.parent / NO_SOURCE_DIR)
             expected_source = deployed_source(dict(
                 identity="sha256:" + hashlib.sha256(workspace_path.encode()).hexdigest()))
             source_args = list(NO_SOURCE_JOB_ARGS)
+            if submission.argv[:3] == ("host", "follow", "kick"):
+                # Share the request namespace with clients that stage the tiny
+                # control checkout. A legacy request can conflict but cannot
+                # admit a second kick under the same identity.
+                source_args += ["--project-identity", submission.project_identity]
         else:
             expected_source = deployed_source(deployed)
             if pinned_commit is not None and (expected_source['commit'] != pinned_commit
@@ -1570,8 +1647,15 @@ class RemoteJobTransport:
         self._lap('job_submit')
         make_folder = (f"mkdir -p -m 700 {shlex.quote(workspace_path)} || exit {NO_SOURCE_DIR_EXIT}; "
                        if deployed is None else "")
+        command = (shlex.join([sb_path, *args]) if deployed is None else
+                   self._remote_command(remote, args))
+        if deployed is None:
+            admission_time_left(deadline, 30)
+        budget = {} if deadline is None else {"deadline": deadline}
         try:
-            result = self._run(remote, make_folder + self._remote_command(remote, args), timeout=30)
+            result = self._run(remote, make_folder + command, timeout=30, **budget)
+        except RemoteSshTimeout as exc:
+            raise RemoteSshTimeout(str(exc), retryable=False, detail=unknown) from None
         except RemoteJobTransportError:
             raise RemoteJobTransportError('remote job acceptance response is unavailable',
                 retryable=False, detail=unknown) from None
@@ -1613,10 +1697,12 @@ class RemoteJobTransport:
                     tail_bytes: int | None = None, lines: int | None = None,
                     since: str | None = None,
                     max_bytes: int = 65536, wait_seconds: int = 0,
-                    encoding: str = "utf8", profile: str = "full") -> dict:
+                    encoding: str = "utf8", profile: str = "full",
+                    budget_seconds: float | None = None) -> dict:
+        deadline = None if budget_seconds is None else time.monotonic() + budget_seconds
         max_bytes = normalize_output_page_bytes(max_bytes)
         wait_seconds = normalize_output_wait_seconds(wait_seconds)
-        remote = self.remote_lookup(remote_name)
+        remote = self._read_remote(remote_name, deadline)
         if not isinstance(remote, dict):
             raise RemoteJobTransportError("unknown remote")
         args = ["job-output", job_id, "--stream", stream,
@@ -1642,23 +1728,30 @@ class RemoteJobTransport:
         # retained output. SSH carries only the resulting page, never child IO.
         if wait_seconds:
             args += ["--wait-seconds", str(wait_seconds)]
-        result = self._read(remote, args, timeout=25)
+        result = self._read(remote, args, timeout=25, deadline=deadline)
         payload = _last_json(getattr(result, "stdout", ""))
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
             raise RemoteJobTransportError(
                 f"remote output read failed: {_error_detail(payload, result)}")
+        if payload.get("job_id") != job_id or payload.get("stream") != stream:
+            raise RemoteJobTransportError("remote output response does not match the requested job and stream")
         return payload
 
-    def control(self, remote_name: str, argv: list[str], *, timeout: int = 25) -> dict:
+    def control(self, remote_name: str, argv: list[str], *, timeout: int = 25,
+                deadline: float | None = None) -> dict:
         """Invoke a bounded JSON-only remote job control operation."""
-        remote = self.remote_lookup(remote_name)
+        remote = self._read_remote(remote_name, deadline)
         if not isinstance(remote, dict) or not remote.get("provisioned"):
             raise RemoteJobTransportError("unknown or unprovisioned remote")
         command = [*argv, "--json"]
         if argv and argv[0] in READ_ONLY_CONTROLS:
-            result = self._read(remote, command, timeout=timeout)
+            result = self._read(remote, command, timeout=timeout, deadline=deadline)
         else:
-            result = self._run(remote, self._remote_command(remote, command), timeout=timeout)
+            try:
+                result = self._run(remote, self._remote_command(remote, command), timeout=timeout)
+            except RemoteSshTimeout as exc:
+                exc.retryable = False
+                raise
         payload = _last_json(getattr(result, "stdout", ""))
         if (len(argv) >= 2 and argv[0] == "job-metrics" and getattr(result, "returncode", 1) == 1
                 and payload is not None and payload.get("ok") is False
@@ -1708,9 +1801,12 @@ class RemoteJobTransport:
             raise RemoteJobTransportError("ssh to the remote failed (exit 255)")
         raise RemoteJobTransportError(f"remote contract probe failed (exit {code})")
 
-    def status(self, remote_name: str, job_id: str, *, timeout: int = 25) -> dict:
+    def status(self, remote_name: str, job_id: str, *, timeout: int = 25,
+               budget_seconds: float | None = None) -> dict:
         try:
-            result = self.control(remote_name, ["job-status", job_id], timeout=timeout)
+            budget = ({} if budget_seconds is None else
+                      {"deadline": time.monotonic() + min(timeout, budget_seconds)})
+            result = self.control(remote_name, ["job-status", job_id], timeout=timeout, **budget)
             result["target"] = {"kind": "remote", "remote": remote_name,
                                 "workspace": result.get("workspace_label")}
             return result
@@ -1796,6 +1892,28 @@ class RemoteJobTransport:
                      offset: int = 0, max_bytes: int = 1_048_576) -> dict:
         return self.control(remote_name, ["job-artifact-get", job_id, artifact_id,
                                           "--offset", str(offset), "--max-bytes", str(max_bytes)])
+
+    def artifact_file_chunk(self, remote_name: str, job_id: str, artifact_id: str, *,
+                            offset: int, max_bytes: int, size_bytes: int, sha256: str) -> bytes:
+        """Read opaque bytes for the verified file download, without exposing the reply."""
+        from sandbox.transports.artifact_transfer import (
+            ArtifactTransferError, REMOTE_ARTIFACT_PAGE_BYTES, decode_artifact_page,
+        )
+
+        remote = self.remote_lookup(remote_name)
+        if not isinstance(remote, dict) or not remote.get("provisioned"):
+            raise RemoteJobTransportError("unknown or unprovisioned remote")
+        page_bytes = min(max_bytes, REMOTE_ARTIFACT_PAGE_BYTES)
+        result = self._read(remote, ["job-artifact-get", job_id, artifact_id, "--offset", str(offset),
+                                     "--max-bytes", str(page_bytes), "--json"], timeout=25)
+        if getattr(result, "returncode", 1) != 0:
+            raise RemoteJobTransportError("remote artifact chunk read failed")
+        try:
+            return decode_artifact_page(getattr(result, "stdout", ""), job_id=job_id,
+                                        artifact_id=artifact_id, offset=offset, max_bytes=page_bytes,
+                                        size_bytes=size_bytes, sha256=sha256)
+        except ArtifactTransferError as exc:
+            raise RemoteJobTransportError(str(exc)) from None
 
     def retry(self, remote_name: str, job_id: str, *, request_id: str | None = None) -> dict:
         args = ["job-retry", job_id]

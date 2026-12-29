@@ -1,31 +1,34 @@
-// Entry point: wire modules together, expose window.sb for inline handlers,
-// initialise the router, and start the single-flight refresh scheduler.
+// Entry point: wire dashboard controls, initialise the router, and start
+// the single-flight refresh scheduler.
 
 import { $ } from "./dom";
 import { store, thisServer } from "./state";
 import { fetchData, fetchRemotes, fetchUsage, fetchRemote, fetchHosting } from "./api";
-import { navigate, initRouter, onRoute, currentRoute, isHostingRoute, hostContext, instancePath, remotePath } from "./router";
+import { navigate, initRouter, onRoute, currentRoute, isHostingRoute, hostContext, instancePath } from "./router";
 import { render, renderSidebar, renderDetail, activeInstanceName } from "./render";
 import { initModal, modal } from "./ui/modal";
 import { initNavigation } from "./ui/navigation";
-import { cselToggle, cselPick, cselFilter, initCselOutsideClose } from "./ui/csel";
-import { rowMenuToggle, rowMenuClose, initRowMenuClose } from "./ui/rowmenu";
+import { initCsel } from "./ui/csel";
+import { initRowMenu } from "./ui/rowmenu";
 import {
   initConsole, setConsoleRefresh, setConsoleRepaint, consoleClose, openTerminal,
 } from "./ui/console";
 import { toast } from "./ui/toast";
 import {
-  act, op, doFocus, doServer, doDelete, doSnapshot, doRestore, doSeed, doWp, doInstall,
-  plugFilter, copyText, loadUsageThenRender, setActionDeps,
+  act, op, copyText, loadUsageThenRender, runInstanceAction, setActionDeps,
 } from "./actions";
-import { doCreate, submitCreate } from "./pages/create";
-import { hostingStillChecking } from "./pages/hosting";
-import { shareLinks, shareStack } from "./pages/share";
+import { doCreate, initCreateForm } from "./pages/create";
+import { initInstanceUI } from "./pages/instance";
+import { hostingStillChecking, initHostingUI } from "./pages/hosting";
+import { recordHostInventory } from "./pages/remote";
+import { initHostsUI } from "./pages/hosts";
+import { initRunsUI, enterRuns } from "./pages/runs";
+import { initWorkspace } from "./ui/workspace";
+import { initShareUI } from "./pages/share";
 import { openCleanup } from "./pages/cleanup";
-import { preconnectSignIn, signInStack } from "./pages/stack";
+import { initStackSignIn } from "./ui/stack-signin";
 import { remoteBusyVisible, routeLoads } from "./ui/refresh-policy";
 import type { Route } from "./router";
-import type { SbApi } from "./types";
 
 // ---- data refresh scheduler ----
 // Network inventory can take tens of seconds. A recursive scheduler plus one
@@ -58,7 +61,7 @@ function loadRemote(name: string, mode: "fast" | "deep" = "fast", foreground = f
       renderDetail(false);
     }
     try {
-      store.remote[name] = await fetchRemote(name, mode);
+      store.remote[name] = recordHostInventory(name, await fetchRemote(name, mode));
     } finally {
       if (showBusy) delete store.remoteBusy[name];
       renderSidebar(false);
@@ -151,7 +154,7 @@ async function performRefresh(): Promise<void> {
       error = failure instanceof Error ? failure.message : "Refresh incomplete";
     }
     const route = currentRoute();
-    if (route.page === "remote" || route.page === "remote-instance") {
+    if (route.page === "remote" || route.page === "storage" || route.page === "remote-instance") {
       await loadRemote(route.name);
     } else if (thisServer()) {
       // On a Sandbox server, /host/local lists the server's hosted apps and the
@@ -205,9 +208,6 @@ function loadUsage(): Promise<void> {
 
 function showUsage(): void { navigate("/usage"); }
 
-function goHome(): void { navigate("/"); }
-function selectInstance(name: string): void { navigate(instancePath(name)); }
-function selectRemote(name: string): void { navigate(remotePath(name)); }
 function requireLocal(action: string): boolean {
   if (hostContext().kind === "local") return true;
   toast(`${action} is available only for the local host`, "err");
@@ -248,30 +248,34 @@ function showHelp(): void {
   });
 }
 
-// ---- expose the inline-handler surface ----
-const sb: SbApi & { copyText: (t: string, b: HTMLElement) => void } = {
-  navigate, goHome, selectInstance, selectRemote, refreshRemote,
-  openCleanup: (name: string) => { openCleanup(name, (remote) => { void refreshRemote(remote); }); },
-  refreshHosts, refreshHosting, showUsage, showHelp, openTerminal,
-  submitCreate,
-  doCreate, doDelete, doFocus, doServer, doSnapshot, doRestore, doSeed, doWp, doInstall,
-  plugFilter: () => plugFilter(activeInstanceName()),
-  loadUsageThenRender,
-  act, op,
-  cselToggle, cselPick, cselFilter,
-  rowMenuToggle, rowMenuClose,
-  consoleClose,
-  copyText,
-  shareStack: (button: HTMLElement) => { void shareStack(button); },
-  shareLinks,
-  preconnectSignIn: (button: HTMLButtonElement) => { preconnectSignIn(button); },
-  signInStack: (button: HTMLButtonElement) => { void signInStack(button); },
-};
-window.sb = sb;
+function initPageActions(detail: HTMLElement): void {
+  detail.addEventListener("click", event => {
+    if (!(event.target instanceof Element)) return;
+    const button = event.target.closest<HTMLButtonElement>("button[data-page-action], button[data-copy-text]");
+    if (!button || button.matches(":disabled")) return;
+    const { pageAction, copyText: text, remote, scanMode } = button.dataset;
+    if (text !== undefined) copyText(text, button);
+    switch (pageAction) {
+      case "new-instance": doCreate(); break;
+      case "show-help": showHelp(); break;
+      case "show-usage": showUsage(); break;
+      case "load-usage": void loadUsageThenRender(); break;
+      case "refresh-hosts": void refreshHosts(); break;
+      case "refresh-hosting": refreshHosting(); break;
+      case "refresh-remote":
+        if (remote !== undefined) void refreshRemote(remote, scanMode === "deep");
+        break;
+      case "open-cleanup":
+        if (remote !== undefined) openCleanup(remote, name => { void refreshRemote(name); });
+        break;
+    }
+  });
+}
 
 // The same loads for every way of reaching a page. The first paint leaves the
 // inventory to the poller, which starts right after it.
 function startRouteLoads(route: Route, navigation: boolean): void {
+  if (route.page === "runs") enterRuns();
   const loads = routeLoads(route);
   if (loads.hosting) refreshHosting();
   if (loads.usage) void loadUsage();
@@ -287,24 +291,34 @@ function boot(): void {
   // Passive, like the refresh tick: must not wipe a form someone is typing in.
   setConsoleRepaint(() => { renderSidebar(false); renderDetail(false); });
   initModal();
-  initConsole();
-  initCselOutsideClose();
-  initRowMenuClose();
+  initConsole((instance, cmd) => { void op(instance, "term", { cmd }); });
+  const detail = $("detail");
+  initCsel(detail, $("mFields"));
+  initRowMenu($("list"), runInstanceAction);
+  initPageActions(detail);
+  initInstanceUI(detail, activeInstanceName);
+  initCreateForm(detail);
+  initShareUI(detail);
+  initStackSignIn(detail);
   const closeNavigation = initNavigation();
+  initWorkspace(loadHosting, render, closeNavigation);
+  initHostingUI();
+  initHostsUI();
+  initRunsUI();
   initRouter();
 
   // Static sidebar buttons (not data-link).
-  ($("newBtn") as HTMLButtonElement).onclick = doCreate;
-  ($("startAll") as HTMLButtonElement).onclick = () => { if (requireLocal("Start all")) act("*", "start-all"); };
-  ($("stopAll") as HTMLButtonElement).onclick = () => { if (requireLocal("Stop all")) act("*", "stop-all"); };
-  ($("helpBtn") as HTMLButtonElement).onclick = showHelp;
-  ($("termBtn") as HTMLButtonElement).onclick = () => {
+  $("newBtn").addEventListener("click", doCreate);
+  $("startAll").addEventListener("click", () => { if (requireLocal("Start all")) void act("*", "start-all"); });
+  $("stopAll").addEventListener("click", () => { if (requireLocal("Stop all")) void act("*", "stop-all"); });
+  $("helpBtn").addEventListener("click", showHelp);
+  $("termBtn").addEventListener("click", () => {
     if (!requireLocal("Terminal")) return;
     const inst = activeInstanceName() || (store.data.instances[0] && store.data.instances[0].name);
     if (!inst) { toast("create an instance first", "err"); return; }
     // The route callback opens the terminal once and retains its real opener.
     navigate(instancePath(inst, true));
-  };
+  });
 
   // Re-render whenever the route changes (link clicks, back/forward, navigate()).
   onRoute((route) => {

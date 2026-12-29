@@ -10,7 +10,7 @@ export function routeLoads(route: Route): RouteLoads {
   return {
     usage: route.page === "usage",
     hosting: route.page === "hosting" || route.page === "stack",
-    inventory: route.page === "remote" || route.page === "remote-instance" ||
+    inventory: route.page === "remote" || route.page === "storage" || route.page === "remote-instance" ||
       route.page === "home" || route.page === "local-host",
   };
 }

@@ -38,6 +38,8 @@ QUEUE_SECONDS = 2 * 3600
 QUEUE_STEP = 10  # As ~/bin/testq, so neither gets a free slot first more often.
 INSTALL_SECONDS = 1800
 IDLE_SECONDS = 120  # An upload that stops this long is given up.
+TREE_WAIT_SECONDS = 600
+PROGRESS_SECONDS = 10
 MIN_FREE_BYTES = 3 * 1024 ** 3
 LOG_HEAD, LOG_TAIL = 40 * 1024 ** 2, 1024 ** 2
 FILES_BYTES = 500 * 1024 ** 2
@@ -45,6 +47,7 @@ RUN_ID = re.compile(r"[0-9]{4}-[0-9]{6}-[0-9a-f]{6}")
 STEP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 COMPOSER_IMAGE = "composer:2"
 NODE_IMAGE = "node:22-bookworm"
+CONTAINER_HOME = "/sb-run-home"
 # The same way of starting a command in every image, with bash where it exists.
 SHELL = 'if command -v bash >/dev/null 2>&1; then exec bash -c "$1"; fi; exec sh -c "$1"'
 
@@ -152,9 +155,9 @@ def wipe(path):
         pass
 
 
-def docker(*args, **options):
+def docker(*args, stderr=subprocess.DEVNULL, **options):
     return subprocess.run(["docker"] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, universal_newlines=True, **options)
+                          stderr=stderr, universal_newlines=True, **options)
 
 
 def containers_gone(run_id, tries=None):
@@ -168,7 +171,7 @@ def containers_gone(run_id, tries=None):
             if found.returncode == 0:
                 if not found.stdout.split():
                     return True
-                docker("rm", "--force", *found.stdout.split(), timeout=60)
+                docker("rm", "--force", "--volumes", *found.stdout.split(), timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             pass
         attempt += 1
@@ -267,24 +270,34 @@ def tree_dir(tree):
     return os.path.join(ROOT, "trees", tree["key"])
 
 
-def receive(trees, incoming):
+def receive(trees, incoming, wanted):
     """Read the wanted files into ``incoming``; a file that is gone by now leaves the list."""
     os.makedirs(incoming)
+    pending = [set(paths) for paths in wanted]
     with gzip.GzipFile(fileobj=Upload(), mode="rb") as stream:
         while True:
             head = json.loads(stream.readline() or b"null")
             if head is None:
                 raise EOFError("the connection ended during the upload")
             if head.get("end"):
+                # Force gzip to validate the trailer, and wait for the client's write-side EOF.
+                if any(pending) or stream.read(1):
+                    raise Refused("the upload did not match the requested files")
                 return
-            files = trees[head["tree"]]["files"]
-            entry = files[head["path"]]
+            number, path = head["tree"], head["path"]
+            if type(number) is not int or not 0 <= number < len(trees) or path not in pending[number]:
+                raise Refused("the upload did not match the requested files")
+            pending[number].remove(path)
+            files = trees[number]["files"]
+            entry = files[path]
             if head.get("gone"):
-                del files[head["path"]]
+                del files[path]
                 continue
+            if type(head["size"]) is not int or head["size"] < 0:
+                raise Refused("the upload gave an invalid file size")
             entry[1], entry[2], entry[3] = head["executable"], head["size"], head["mtime"]
             entry[5], entry[6] = head["ctime"], head["inode"]
-            name = os.path.join(incoming, "%d-%s" % (head["tree"], digest(head["path"])))
+            name = os.path.join(incoming, "%d-%s" % (number, digest(path)))
             with open(name, "wb") as target:
                 read_exact(stream, head["size"], target)
             os.chmod(name, 0o755 if entry[1] else 0o644)
@@ -346,28 +359,64 @@ def link_copy(directory, files, target):
 
 # -- start, wait, stop, list --------------------------------------------------
 
+def take_tree_lock(tree, deadline):
+    path = os.path.join(ROOT, "locks", tree["key"])
+    next_report = 0
+    while True:
+        turn = lock(path, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if turn is not None:
+            return turn
+        now = time.monotonic()
+        if now >= deadline:
+            raise Refused("timed out waiting for the source lock for %s" % tree["name"])
+        if now >= next_report:
+            emit("tree_lock", tree=tree["name"])
+            next_report = now + PROGRESS_SECONDS
+        if select.select([0], [], [], min(.2, deadline - now))[0]:
+            raise EOFError("the connection ended while waiting for the source lock")
+
+
+def submission_failed(state, message):
+    return dict(state, status="done", result="not_submitted", exit_code=125, ended=time.time(),
+                notes=state["notes"] + [message], waiting_for=None)
+
+
 def start(request):
     prepare_root()
     if shutil.disk_usage(ROOT).free < MIN_FREE_BYTES:
         raise Refused("the remote has less than 3 GB of free disk space")
     check_request(request)
     trees, run = request["trees"], run_dir(request["id"])
-    os.mkdir(run, 0o700)
+    try:
+        os.mkdir(run, 0o700)
+    except FileExistsError:
+        raise Refused("run %s already has a submission record; use --wait %s" % (request["id"], request["id"]))
     lease = lock(os.path.join(run, "alive.lock"), fcntl.LOCK_EX)
-    open(os.path.join(run, MARKER), "w").close()
     incoming = os.path.join(run, "incoming")
     held = []
+    asked_for_files = False
+    launched = False
+    state_path = os.path.join(run, "state.json")
+    state = {
+        "id": request["id"], "status": "submitting", "owner": trees[0]["key"], "project": trees[0]["name"],
+        "created": time.time(), "steps": [{"name": step["name"], "image": step["image"], "status": "waiting"}
+                                          for step in request["steps"]], "notes": []}
     try:
+        open(os.path.join(run, MARKER), "w").close()
+        write_json(state_path, state)
         old = {}
+        deadline = time.monotonic() + TREE_WAIT_SECONDS
         for tree in sorted(trees, key=lambda item: item["key"]):  # One order, so two runs cannot block each other.
             directory = tree_dir(tree)
-            held.append(lock(os.path.join(ROOT, "locks", tree["key"]), fcntl.LOCK_EX))
+            held.append(take_tree_lock(tree, deadline))
             os.makedirs(directory, exist_ok=True)
             open(os.path.join(directory, MARKER), "w").close()  # Its time says when the folder was last used.
             old[tree["key"]] = read_json(os.path.join(directory, "files.json"), {})
-        emit("want", files=[[path for path, entry in checked(tree["files"]).items()
-                             if entry[0] == "file" and old[tree["key"]].get(path) != entry] for tree in trees])
-        receive(trees, incoming)
+        wanted = [[path for path, entry in checked(tree["files"]).items()
+                   if entry[0] == "file" and old[tree["key"]].get(path) != entry] for tree in trees]
+        emit("want", files=wanted)
+        asked_for_files = True
+        receive(trees, incoming, wanted)
         for number, tree in enumerate(trees):
             update(tree_dir(tree), number, tree, old[tree["key"]], incoming)
             link_copy(tree_dir(tree), tree["files"], os.path.join(run, "src", tree["name"]))
@@ -378,22 +427,34 @@ def start(request):
         write_json(os.path.join(run, "request.json"), request)
         with open(os.path.join(run, "runner.py"), "w") as stream:
             stream.write(SOURCE)  # noqa: F821 - given by the bootstrap in client.py
-        write_json(os.path.join(run, "state.json"), {
-            "id": request["id"], "status": "queued", "owner": trees[0]["key"], "project": trees[0]["name"],
-            "created": time.time(), "steps": [{"name": step["name"], "image": step["image"], "status": "waiting"}
-                                              for step in request["steps"]], "notes": []})
         with open(os.path.join(run, "runner.log"), "wb") as log:
             subprocess.Popen([sys.executable, "-I", os.path.join(run, "runner.py"), "supervise", request["id"],
                               str(lease)], cwd=run, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                              pass_fds=[lease], start_new_session=True)
-    except BaseException:
-        wipe(run)
-        raise
+            launched = True
+    except Exception as error:  # Keep the outcome and the ID even if the client has disconnected.
+        if launched:
+            raise
+        wipe(incoming)
+        wipe(os.path.join(run, "src"))
+        message = str(error) if isinstance(error, (Refused, EOFError)) else "%s: %s" % (type(error).__name__, error)
+        write_json(state_path, submission_failed(state, "submission failed before running: " + message))
+        if not asked_for_files:
+            if isinstance(error, BrokenPipeError):
+                raise
+            raise Refused(message) from None
     finally:
         for handle in held:
             os.close(handle)
-    os.close(lease)
+        os.close(lease)
     watch(request)
+
+
+def observed_state(run, living):
+    state = read_json(os.path.join(run, "state.json"))
+    if state is not None and state["status"] == "submitting" and not living:
+        return submission_failed(state, "the upload ended before the supervisor accepted it")
+    return state
 
 
 def watch(request, seconds=None):
@@ -403,8 +464,8 @@ def watch(request, seconds=None):
     holders, next_check = None, 0
     while True:
         living = alive(run)
-        state = read_json(os.path.join(run, "state.json"))
-        if state is None and living:  # The files have arrived and are being put in place.
+        state = observed_state(run, living)
+        if state is None and living:  # The submission is registering its ID.
             time.sleep(.1)
             if time.time() - said > 10:
                 emit("tick")
@@ -465,7 +526,7 @@ def send_output(run, state):
 
 def show_log(request):
     run = run_dir(request["id"])
-    state = read_json(os.path.join(run, "state.json"))
+    state = observed_state(run, alive(run))
     if state is None:
         emit("unknown")
     else:
@@ -474,12 +535,14 @@ def show_log(request):
 
 def stop(request):
     run = run_dir(request["id"])
-    state = read_json(os.path.join(run, "state.json"))
+    state = observed_state(run, alive(run))
     if state is None:
         emit("unknown")
         return
     if state["owner"] != request["owner"]:
         raise Refused("run %s belongs to another folder (%s); stop it from there" % (request["id"], state["project"]))
+    if state["status"] == "submitting":
+        raise Refused("run %s is still receiving files; wait for acceptance before stopping it" % request["id"])
     if alive(run) and state["status"] != "done":
         for _ in range(20):  # The process writes its number a moment after the start.
             state = read_json(os.path.join(run, "state.json"))
@@ -494,10 +557,12 @@ def show_list(request):
     rows, holders = [], None
     parent = os.path.join(ROOT, "runs")
     for name in sorted(os.listdir(parent)) if os.path.isdir(parent) else ():
-        state = read_json(os.path.join(parent, name, "state.json"))
+        run = os.path.join(parent, name)
+        living = alive(run)
+        state = observed_state(run, living)
         if state is None:
             continue
-        if state["status"] != "done" and not alive(os.path.join(parent, name)):
+        if state["status"] != "done" and not living:
             state.update(status="done", result="lost", exit_code=125, waiting_for=None)
         if state["status"] == "queued" and state.get("waiting_for"):
             if holders is None:
@@ -509,6 +574,36 @@ def show_list(request):
 
 
 # -- the run itself, in a process of its own ----------------------------------
+
+def add_passwd_entry(path, uid, gid):
+    """Keep the image's accounts and add a login for the assigned UID if it is absent."""
+    present = os.path.lexists(path)
+    if present:
+        if not is_file(path) or os.stat(path).st_size > 1024 ** 2:
+            raise Refused("the image's /etc/passwd is not a small regular file")
+        with open(path, "rb") as stream:
+            original = stream.read()
+    else:
+        original = b""
+    rows = [line.split(b":") for line in original.splitlines()]
+    uid_bytes = str(uid).encode()
+    if any(len(row) == 7 and row[2] == uid_bytes for row in rows):
+        return False
+    used = {row[0] for row in rows}
+    name = b"sb-run"
+    while name in used:
+        name += b"-"
+    entry = b"%s:x:%d:%d:Sandbox run:%s:/bin/sh\n" % (name, uid, gid, CONTAINER_HOME.encode())
+    if present:
+        os.chmod(path, 0o600)  # The Docker copy can retain a read-only mode.
+    with open(path, "wb") as stream:
+        stream.write(original)
+        if original and not original.endswith(b"\n"):
+            stream.write(b"\n")
+        stream.write(entry)
+    os.chmod(path, 0o644)
+    return True
+
 
 def oldest_waiter():
     """Choose from runs whose queued state is published and whose lease is still held."""
@@ -537,6 +632,7 @@ class Run:
         self.state = read_json(os.path.join(self.dir, "state.json"))
         self.guard = threading.Lock()
         self.containers, self.stopping, self.serial, self.slot = {}, False, 0, None
+        self.identity_processes = set()
         self.used = []  # Locks on the packages this run uses, held to its end.
         self.got = set()  # The --get paths where a step made something.
         self.workers = []
@@ -622,6 +718,50 @@ class Run:
         os.makedirs(os.path.join(own, "work"))
         return own
 
+    def identity_docker(self, *args, timeout):
+        command = ["docker", *args]
+        with self.guard:
+            if self.stopping:
+                raise Refused("stopped")
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, universal_newlines=True)
+            self.identity_processes.add(process)
+        try:
+            with process:
+                try:
+                    stdout, stderr = process.communicate(timeout=timeout)
+                except BaseException:
+                    process.kill()
+                    raise
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        finally:
+            with self.guard:
+                self.identity_processes.remove(process)
+
+    def container_identity(self, title, image, own, remaining):
+        """Read the image's passwd from a container that is never started."""
+        uid, gid = os.getuid(), os.getgid()
+        probe = title + "-identity"
+        passwd = os.path.join(own, "passwd")
+        try:
+            created = self.identity_docker(
+                "create", "--name", probe, "--label", "sb-run.id=" + self.id,
+                "--user", "%d:%d" % (uid, gid), "--network", "none", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--entrypoint", "", image, "/unused",
+                timeout=remaining())
+            if created.returncode:
+                raise Refused("Docker could not prepare the image: " + created.stderr.strip()[-500:])
+            copied = self.identity_docker("cp", "-L", probe + ":/etc/passwd", passwd, timeout=remaining())
+            if copied.returncode and "could not find the file /etc/passwd" not in copied.stderr.lower():
+                raise Refused("Docker could not read the image's /etc/passwd: " + copied.stderr.strip()[-500:])
+        finally:
+            try:
+                docker("rm", "--volumes", probe, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # The run's label-based cleanup still owns the probe.
+        return ["--mount", "type=bind,src=%s,dst=/etc/passwd,readonly" % passwd] \
+            if add_passwd_entry(passwd, uid, gid) else []
+
     def container(self, name, step, image, argv, folder, own, lower, seconds, extra=()):
         """Run one container to its end; returns (exit code, note)."""
         title = "sb-run-%s-%s" % (self.id, os.path.basename(own))
@@ -629,6 +769,27 @@ class Run:
                  '"volume-opt=o=lowerdir=%s,upperdir=%s,workdir=%s"'
                  % (":".join(lower), os.path.join(own, "upper"), os.path.join(own, "work")))
         limits = self.request["limits"]
+        os.makedirs(os.path.join(self.dir, "logs"), exist_ok=True)
+        began, ended = time.time(), {}
+        deadline = time.monotonic() + seconds
+        self.save(step, status="running", started=began)
+
+        def remaining():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(image, seconds)
+            return left
+
+        timed_out = "stopped after %d s (--timeout)" % seconds
+        home = os.path.join(own, "home")
+        os.mkdir(home, 0o700)
+        try:
+            identity = self.container_identity(title, image, own, remaining)
+            time_left = remaining()
+        except subprocess.TimeoutExpired:
+            return (143, "stopped") if self.stopping else (124, timed_out)
+        except (Refused, OSError) as error:
+            return (143, "stopped") if self.stopping else (125, str(error))
         command = ["docker", "run", "--rm", "--init", "--name", title, "--label", "sb-run.id=" + self.id,
                    "--user", "%d:%d" % (os.getuid(), os.getgid()), "--cap-drop", "ALL",
                    "--security-opt", "no-new-privileges",
@@ -636,11 +797,9 @@ class Run:
                    "--memory", limits["memory"], "--memory-swap", limits["memory"], "--pids-limit", "4096",
                    "--shm-size", "1g",
                    "--cpu-shares", "256", "--oom-score-adj", "500", "--log-driver", "none", "--mount", mount,
-                   "--workdir", os.path.join("/work", folder), "--env", "HOME=/tmp", "--env", "NO_COLOR=1",
-                   *extra, "--entrypoint", "", image, *argv]
-        os.makedirs(os.path.join(self.dir, "logs"), exist_ok=True)
-        began, ended = time.time(), {}
-        self.save(step, status="running", started=began)
+                   "--mount", "type=bind,src=%s,dst=%s" % (home, CONTAINER_HOME),
+                   "--workdir", os.path.join("/work", folder), "--env", "HOME=" + CONTAINER_HOME,
+                   "--env", "NO_COLOR=1", *identity, *extra, "--entrypoint", "", image, *argv]
         with self.guard:
             if self.stopping:
                 return 143, "stopped"
@@ -649,9 +808,9 @@ class Run:
             self.containers[title] = process
 
         def expire():
-            ended["note"] = "stopped after %d s (--timeout)" % seconds
+            ended["note"] = timed_out
             self.kill(title, process)
-        timer = threading.Timer(seconds, expire)
+        timer = threading.Timer(time_left, expire)
         timer.daemon = True
         timer.start()
         try:
@@ -710,8 +869,15 @@ class Run:
     def stop(self):
         with self.guard:
             self.stopping, found = True, list(self.containers.items())
+            probes = tuple(self.identity_processes)
+        # A create can still be pulling an image with no container to remove.
+        # Cancel and reap these clients before the label sweep in finish().
+        for process in probes:
+            process.kill()
         for title, process in found:
             threading.Thread(target=self.kill, args=(title, process), daemon=True).start()
+        for process in probes:
+            process.wait()
 
     def side_by_side(self, tasks, parallel):
         waiting, failed = list(tasks), []
@@ -719,7 +885,7 @@ class Run:
         def work():
             while True:
                 with self.guard:
-                    if not waiting:
+                    if self.stopping or not waiting:
                         return
                     task = waiting.pop(0)
                 try:
@@ -910,7 +1076,7 @@ class Run:
     def work(self):
         result, code, message = "finished", 125, None
         try:
-            self.save(pid=os.getpid())
+            self.save(status="queued", created=time.time(), pid=os.getpid())
             self.take_slot()
             layers = self.packages()
             self.save(status="running")
@@ -1066,6 +1232,7 @@ def _clean_up(own_id):
                 or not os.path.isfile(os.path.join(run, MARKER)) or alive(run):
             continue
         age = now - os.stat(run).st_mtime
+        wipe(os.path.join(run, "incoming"))
         left = [part for part in ("layers", "src") if os.path.isdir(os.path.join(run, part))]
         if not left and age <= KEEP_SECONDS:
             continue
@@ -1143,6 +1310,9 @@ def main():
         return
     size = int(sys.stdin.buffer.readline())
     request = json.loads(gzip.decompress(read_exact(sys.stdin.buffer, size)))
+    # SSH can hang up after the complete upload but before the supervisor is launched.
+    if request["op"] == "start":
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     emit("hello")
     try:
         {"start": start, "wait": watch, "log": show_log, "stop": stop, "list": show_list}[request["op"]](request)

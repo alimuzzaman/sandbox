@@ -114,6 +114,11 @@ fixed profile:
 ./sb secrets use-profile --profile PROFILE_NAME --project-dir PROJECT_DIR
 ```
 
+Hosted Compose can register a separate `useProfiles` entry with
+`consumer: hosting` and an exact source, key, project, hosting environment,
+and Compose destination. This grants that one [hosting binding](remote-hosting.md#infisical-backed-compose-inputs).
+The CLI and MCP `use-profile` action cannot run a hosting profile.
+
 Credential placement is also the operator's approval receipt. Its version-2
 locator binds the canonical project root and endpoint, complete exact selector, `mcpModes`, and
 all fixed profiles that consume the source. Any change to that authority makes

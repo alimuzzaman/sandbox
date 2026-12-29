@@ -352,14 +352,14 @@ class HostDispatchAcceptanceTest(unittest.TestCase):
     def dispatch(self, ssh, *, request_id=None, prior=None):
         args = SimpleNamespace(json=True, request_id=request_id)
 
-        def selected(selected_args):
+        def selected(selected_args, *, deadline=None):
             selected_args._server_cli_request_id = request_id or 'host-cli-' + '0' * 24
             selected_args._server_cli_submission_started = True
             if prior is not None:
                 raise prior
             return server_cli._dispatch_server_cli_selected('box', dict(JOINED), None,
                 clock=SimpleNamespace(lap=lambda *_: None), source_ref=None,
-                required_capabilities=(), source_branch_bound=False, nested_apply=False)
+                required_capabilities=(), source_branch_bound=False, nested_apply=False, deadline=deadline)
 
         out = io.StringIO()
         with mock.patch.object(server_cli_dispatch, '_dispatch_host_if_selected', side_effect=selected), \

@@ -255,6 +255,8 @@ class ServerTest(unittest.TestCase):
             ["job-artifact-get", JOB, "x", "--output-file", "/tmp/x", "--json"],
             ["job-list", "--project-dir", "/", "--json"], ["job-status", "", "--json"],
             ["job-status", "a\0b", "--json"], ["--json", "job-status"],
+            ["job-panel-runs", "2", "-", "30"], ["job-panel-runs", "1", "../ledger", "30"],
+            ["job-panel-runs", "1", "-", "101"], ["job-panel-runs", "1", "-", "30", "--json"],
         ]
         for argv in refused:
             with self.subTest(argv), self.assertRaises(job_read.ReadRefused) as caught:
@@ -274,6 +276,8 @@ class ServerTest(unittest.TestCase):
             sent.append(job_read.checked_argv(payload))
             if sent[-1][0] == "job-metrics":
                 return answer(stdout=json.dumps({"ok": True, "job_id": JOB, "samples": [{"timestamp": 1}]}))
+            if sent[-1][0] == "job-output":
+                return answer(stdout=json.dumps({"ok": True, "job_id": JOB, "stream": "combined", "data": ""}))
             return answer(stdout='{"ok": true, "jobs": [], "artifacts": []}\n')
         with mock.patch.object(_remote, "_remote_control_request", side_effect=request):
             transport.status("box", JOB)

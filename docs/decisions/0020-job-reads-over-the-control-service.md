@@ -2,13 +2,15 @@
 id: 0020
 title: Job reads on a joined remote go over the control service, not SSH
 status: proposed
-updated: 2026-12-27
+updated: 2026-12-29
 paths:
   - sandbox/remote_runtime/job_read.py
+  - sandbox/transports/artifact_transfer.py
   - sandbox/transports/remote_jobs.py
   - mcp/wp-server/server.py
   - mcp/wp-server/tailnet_access.py
   - tests/test_job_read_over_control.py
+  - tests/test_job_artifact_transfer.py
   - tests/test_tailnet_member_access.py
 ---
 
@@ -60,11 +62,18 @@ commands on a joined remote. Every other command keeps using SSH.
 
 ## Invariants / Traps
 
-- Only commands in `JOB_READ_COMMANDS` may use the route. A lost reply is asked
-  again over SSH, so a command that changes something could run twice.
+- The route accepts commands in `JOB_READ_COMMANDS` and the fixed private
+  `job-panel-runs` request described in [0025](0025-web-runs-observation.md).
+  A lost reply is asked again over SSH, so a command that changes something
+  could run twice.
 - `OPTIONS` is a list of what is allowed. `--remote`, `--output-file`,
   `--project-dir` and `--wait` stay out: they reach another machine, write a
   file, read a caller-chosen path or hold a slot.
+- An artifact file download requests the same read-only pages and writes the
+  file on the client. It validates each bounded page against the requested
+  job, artifact and retained metadata before decoding it. The client publishes
+  the file only after it verifies the complete size and SHA-256. Inline reads
+  and diagnostics continue through the existing redaction paths.
 - The command gets a login's environment. The service's own environment holds
   the control token.
 - The request, with the job ID in it, leaves before the answer proves who
@@ -101,3 +110,8 @@ commands on a joined remote. Every other command keeps using SSH.
   45 s). The access log names the command. Added what the three names do not
   prove, and what a failed try costs.
 - 2026-12-27: Protocol 40 preserves typed job metrics errors, including a retryable pending result before the first sample. Job list and one-shot status expose durations and fixed operation names without command arguments.
+- 2026-12-29: File downloads consume artifact pages directly through the existing
+  read transport and cap each request at 512 KiB. The wire command and response
+  fields are unchanged.
+- 2026-12-29. The dashboard Runs projection uses the authenticated route with
+  its own fixed request and fallback. It does not start the job CLI.

@@ -70,7 +70,7 @@ def text(state: dict, rows: list[dict], folder: Path, files: int) -> str:
     """At most ``MAX_LINES`` lines; the failed steps get the room."""
     code, result = exit_code(state), state.get("result")
     verdict = "passed" if code == 0 else {"stopped": "stopped", "lost": "lost", "refused": "nothing ran",
-                                          "error": "broken off"}.get(result, "FAILED")
+                                          "not_submitted": "nothing ran", "error": "broken off"}.get(result, "FAILED")
     out = [f"{verdict}: exit {code}, run {state['id']}"]
     notes = [*state.get("notes", ()), *(state.get("hints", ()) if code else ())]
     rows = [row for row in rows if not (row.get("install") and not row.get("exit_code"))]

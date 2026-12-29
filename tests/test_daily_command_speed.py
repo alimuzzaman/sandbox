@@ -87,7 +87,8 @@ class OneTripReadTests(unittest.TestCase):
                                   remote_sb_path=sr.remote_sb_path)
 
     def test_a_job_read_is_one_command(self):
-        self.answers = {WORD: [_answer(json.dumps({"ok": True, "job_id": JOB, "data": ""}) + "\n")]}
+        page = {"ok": True, "job_id": JOB, "stream": "combined", "data": ""}
+        self.answers = {WORD: [_answer(json.dumps(page) + "\n")]}
         self.transport().status("r", JOB)
         self.transport().read_output("r", JOB)
         commands = [command for command, _timeout in self.calls]

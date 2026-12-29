@@ -1,12 +1,14 @@
 """The Mac side of `sb run`: one SSH connection to ``runner.py``, and again when that breaks."""
 from __future__ import annotations
 
+import errno
 import gzip
 import json
 import os
 import select
 import shlex
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -28,6 +30,7 @@ SILENT_SECONDS = 45  # The runner says something every 10 seconds.
 STUCK_SECONDS = 120  # As long as the runner waits for the next bytes of an upload.
 RETRY_SECONDS = 600
 _RETRY_DELAYS = (0, 2, 5, 10, 20, 30)
+PROGRESS_SECONDS = 10
 
 
 class RunError(RuntimeError):
@@ -36,6 +39,14 @@ class RunError(RuntimeError):
 
 class ConnectionLost(RunError):
     pass
+
+
+class SubmissionFailed(RunError):
+    """The upload could not have started a run."""
+
+
+class AcceptanceUnknown(ConnectionLost):
+    """The last bytes may have reached the server, which has not confirmed the run."""
 
 
 class WaitOver(Exception):
@@ -47,22 +58,37 @@ class WaitOver(Exception):
 class Interrupted(BaseException):
     """Ctrl-C or a SIGTERM from the caller's shell."""
 
+    may_start = False
+
+
+def remaining(until: float | None, seconds: float) -> float:
+    if until is None:
+        return seconds
+    left = until - time.monotonic()
+    if left <= 0:
+        raise WaitOver()
+    return min(seconds, left)
+
 
 class Channel:
     """One call of the runner."""
 
     def __init__(self, target: dict, request: dict, until: float | None = None) -> None:
         self.buffer, self.until = b"", until  # ``until`` is when the caller stops waiting.
-        self.sent = False  # All files are there: the run starts, whatever happens to this connection.
-        self.errors = tempfile.TemporaryFile()
+        self.sent = False  # The upload's final frame may have reached the server.
         with remote_core._ssh_session(target, may_open=False) as connection:
             argv = remote_core.ssh_command_args(target, "python3 -I -c " + shlex.quote(BOOTSTRAP), **connection)
-        # In a session of its own, so that Ctrl-C reaches this process only.
-        self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors,
-                                        start_new_session=True)
-        os.set_blocking(self.process.stdin.fileno(), False)
-        source = zlib.compress(RUNNER.read_bytes())
+        self.errors = tempfile.TemporaryFile()
         try:
+            # In a session of its own, so that Ctrl-C reaches this process only.
+            self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors,
+                                            start_new_session=True)
+        except BaseException:
+            self.errors.close()
+            raise
+        try:
+            os.set_blocking(self.process.stdin.fileno(), False)
+            source = zlib.compress(RUNNER.read_bytes())
             self.write(b"%d\n" % len(source) + source)
             if request:
                 self.ask(request)
@@ -76,11 +102,7 @@ class Channel:
 
     def _limit(self, seconds: float) -> float:
         """How long to wait now: ``seconds``, or less when the caller stops before."""
-        if self.until is None:
-            return seconds
-        if time.monotonic() >= self.until:
-            raise WaitOver()
-        return min(seconds, self.until - time.monotonic())
+        return remaining(self.until, seconds)
 
     def write(self, data: bytes) -> int:
         rest, stuck = memoryview(data), time.monotonic() + STUCK_SECONDS
@@ -116,8 +138,10 @@ class Channel:
         try:
             message = json.loads(line)
         except ValueError:
-            raise RunError("the remote sent something that is not from sb run: "
-                           + redact_text(line[:200].decode("utf-8", "replace"))) from None
+            raise ConnectionLost("the remote sent an invalid sb run reply: "
+                                 + redact_text(line[:200].decode("utf-8", "replace"))) from None
+        if not isinstance(message, dict) or not isinstance(message.get("event"), str):
+            raise ConnectionLost("the remote sent an invalid sb run reply")
         if message["event"] == "refused":
             raise RunError(redact_text(message["message"]))
         return message
@@ -132,11 +156,11 @@ class Channel:
     def reason(self) -> str:
         """The last lines of ssh or the runner."""
         try:
-            self.process.wait(5)
+            self.process.wait(self._limit(1))
         except subprocess.TimeoutExpired:
             return "the connection closed"
-        self.errors.seek(0)
-        lines = self.errors.read()[-4000:].decode("utf-8", "replace").strip().splitlines()
+        self.errors.seek(max(0, self.errors.seek(0, os.SEEK_END) - 4000))
+        lines = self.errors.read(4000).decode("utf-8", "replace").strip().splitlines()
         text = remote_core.redact_ssh_connection(" | ".join(lines[-3:]))
         return redact_text(text) or f"the connection closed (exit {self.process.returncode})"
 
@@ -156,76 +180,103 @@ class Channel:
         self.close()
 
 
-class _Sink:
-    """Counts what goes to the wire."""
-
-    def __init__(self, channel: Channel) -> None:
-        self.channel, self.size = channel, 0
-
-    def write(self, data: bytes) -> int:
-        self.size += len(data)
-        return self.channel.write(bytes(data))
-
-    def flush(self) -> None:
-        pass
-
-
-def upload(channel: Channel, trees: list[Tree], wanted: list[list[str]]) -> tuple[int, int]:
+def upload(channel: Channel, trees: list[Tree], wanted: list[list[str]],
+           progress: Callable[[str], None] = lambda _text: None) -> tuple[int, int]:
     """Send the files the remote asked for, as they are now; (how many, bytes on the wire)."""
-    sink = _Sink(channel)
-    with gzip.GzipFile(fileobj=sink, mode="wb", compresslevel=1) as stream:
-        def head(**fields) -> None:
-            stream.write(json.dumps(fields).encode() + b"\n")
-        for number, (tree, paths) in enumerate(zip(trees, wanted)):
-            for path in paths:
-                if tree.files.get(path, ("",))[0] != "file":
-                    raise RunError("the remote asked for a file that is not in the list")
-                try:
-                    handle = open_inside(tree.root, path)
-                except OSError:
-                    head(tree=number, path=path, gone=True)
-                    continue
+    compressor = zlib.compressobj(level=1, wbits=31)  # gzip, with no writes during unwinding
+    total, count, size = sum(map(len, wanted)), 0, 0
+    next_report = time.monotonic() + PROGRESS_SECONDS
+    progress(f"uploading {total} changed files")
+
+    def send(data: bytes) -> None:
+        nonlocal size, next_report
+        channel._limit(STUCK_SECONDS)
+        size += channel.write(compressor.compress(data))
+        if time.monotonic() >= next_report:
+            progress(f"uploading changed files: {count}/{total} ({size // 1024} KB sent)")
+            next_report = time.monotonic() + PROGRESS_SECONDS
+
+    def head(**fields) -> None:
+        send(json.dumps(fields).encode() + b"\n")
+
+    if len(trees) != len(wanted):
+        raise RunError("the remote asked for the wrong number of folders")
+    for number, (tree, paths) in enumerate(zip(trees, wanted)):
+        for path in paths:
+            if tree.files.get(path, ("",))[0] != "file":
+                raise RunError("the remote asked for a file that is not in the list")
+            channel._limit(STUCK_SECONDS)
+            try:
+                handle = open_inside(tree.root, path)
+            except (FileNotFoundError, NotADirectoryError):
+                head(tree=number, path=path, gone=True)
+            except OSError as error:
+                if error.errno != errno.ELOOP:
+                    raise
+                head(tree=number, path=path, gone=True)
+            else:
                 with open(handle, "rb") as source:
                     info = os.fstat(handle)
-                    data = source.read()
-                head(tree=number, path=path, size=len(data), mtime=info.st_mtime_ns,
-                     ctime=info.st_ctime_ns, inode=info.st_ino, executable=bool(info.st_mode & 0o100))
-                stream.write(data)
-        stream.flush()
-        channel.sent, channel.until = True, None  # From here the run may start, so these last bytes always go.
-        head(end=True)
-    return sum(map(len, wanted)), sink.size
+                    if not stat.S_ISREG(info.st_mode):
+                        head(tree=number, path=path, gone=True)
+                    else:
+                        head(tree=number, path=path, size=info.st_size, mtime=info.st_mtime_ns,
+                             ctime=info.st_ctime_ns, inode=info.st_ino, executable=bool(info.st_mode & 0o100))
+                        for chunk in _chunks(source, info.st_size):
+                            send(chunk)
+                        after = os.fstat(handle)
+                        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                                info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+                            raise RunError(f"{path!r} changed while it was being sent")
+            count += 1
+    # Only the final write includes the end marker and gzip trailer. Silence after it is ambiguous.
+    final = compressor.compress(b'{"end": true}\n') + compressor.flush()
+    channel._limit(STUCK_SECONDS)
+    channel.sent = True
+    size += channel.write(final)
+    channel.process.stdin.close()
+    return count, size
 
 
 def start(target: dict, request: dict, read_trees: Callable[[], list[tuple[Tree, dict]]],
-          told: Callable[[int, int, list[Tree]], None], until: float | None = None) -> Channel | None:
+          told: Callable[[int, int, list[Tree]], None], until: float | None = None,
+          progress: Callable[[str], None] = lambda _text: None) -> Channel | None:
     """Send the files and the request. The connection opens while the file list is read.
 
-    None when the connection broke after the last file: the run is there, on a new connection."""
+    None when the last bytes may have arrived: look up the same ID on a new connection."""
     channel = None
+    phase = "connecting and listing files"
     try:
+        progress(phase)
         channel = Channel(target, {}, until)
         trees = read_trees()
+        phase = "sending the file list"
+        progress(phase)
         channel.ask({**request, "op": "start",
                      "trees": [{**about, "name": tree.name, "files": tree.files} for tree, about in trees]})
         message = channel.event(silent=CONNECT_SECONDS)
-        while message["event"] != "want":  # Another run of the same folder may be sending its files.
-            message = channel.event(silent=RETRY_SECONDS)
-        try:
-            told(*upload(channel, [tree for tree, _ in trees], message["files"]), [tree for tree, _ in trees])
-        except ConnectionLost:
-            if channel.sent:
-                channel.close()
-                return None
-            channel.event(silent=2)  # The remote's own reason, when it gave one.
-            raise
-        channel.until = until
+        while message["event"] != "want":
+            if message["event"] == "tree_lock":
+                phase = "waiting for the source lock for " + message["tree"]
+                progress(phase)
+            message = channel.event()
+        phase = "uploading changed files"
+        sent = [tree for tree, _ in trees]
+        told(*upload(channel, sent, message["files"], progress), sent)
         return channel
     except BaseException as error:
         if channel is not None:
             channel.close()
+        if channel is not None and channel.sent:
+            if isinstance(error, Interrupted):
+                error.may_start = True
+            if isinstance(error, (ConnectionLost, WaitOver, OSError)):
+                return None
+            raise
         if isinstance(error, WaitOver):
-            raise RunError("the files were not sent within --max-wait; nothing ran") from None
+            raise SubmissionFailed(f"reached --max-wait while {phase}; nothing ran") from None
+        if isinstance(error, (RunError, OSError, EOFError)):
+            raise SubmissionFailed(f"{phase}: {error}; nothing ran") from None
         raise
 
 
@@ -235,21 +286,30 @@ def follow(target: dict, run_id: str, channel: Channel | None = None, *, started
     broken_since, attempt, last = None, 0, None
     reached = started  # A remote that never answered is an error, not a break.
     while True:
+        reconnect_by = None if broken_since is None else broken_since + RETRY_SECONDS
         try:
             if channel is None:
                 delay = _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)]
                 if until is not None and time.monotonic() + delay >= until:
                     raise WaitOver()
+                if reconnect_by is not None and time.monotonic() + delay >= reconnect_by:
+                    raise ConnectionLost("could not reconnect to the remote")
                 time.sleep(delay)
                 attempt += 1
-                channel = Channel(target, {"op": "wait", "id": run_id}, until)
+                deadline = min(until, reconnect_by) if until is not None and reconnect_by is not None else (
+                    reconnect_by if until is None else until)
+                channel = Channel(target, {"op": "wait", "id": run_id}, deadline)
             while True:
                 message = channel.event()
                 reached = True
                 if message["event"] == "unknown":
-                    raise RunError(f"there is no run {run_id} on the remote; nothing ran, or it is older than 3 days")
+                    if started:
+                        raise AcceptanceUnknown("the remote has no submission record yet")
+                    raise RunError(f"there is no submission record for run {run_id} on the remote")
                 if message["event"] == "tick" or message["event"] == "state" and message["state"] != last:
                     broken_since, attempt = None, 0  # News, or a connection that held; a greeting is neither.
+                    reconnect_by = None
+                    channel.until = until
                 if message["event"] == "state":
                     last = message["state"]
                     on_state(last)
@@ -265,11 +325,18 @@ def follow(target: dict, run_id: str, channel: Channel | None = None, *, started
                         raise RunError(f"run {run_id} has ended, but its output could not be written here: {error}. "
                                        "Fetch it again with --wait") from None
                     return message["state"]
+        except AcceptanceUnknown:
+            raise
+        except WaitOver:
+            if reconnect_by is not None and (until is None or reconnect_by < until) \
+                    and time.monotonic() >= reconnect_by:
+                raise ConnectionLost(f"no connection to the remote for {RETRY_SECONDS // 60} minutes") from None
+            raise
         except (ConnectionLost, EOFError, OSError, zlib.error) as error:
             if not reached:
                 raise RunError(f"could not reach the remote: {error}") from None
-            broken_since = broken_since or time.monotonic()
-            if time.monotonic() - broken_since > RETRY_SECONDS:
+            broken_since = time.monotonic() if broken_since is None else broken_since
+            if time.monotonic() - broken_since + _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)] >= RETRY_SECONDS:
                 raise ConnectionLost(
                     f"no connection to the remote for {RETRY_SECONDS // 60} minutes: {error}") from None
         finally:

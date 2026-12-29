@@ -174,8 +174,8 @@ class GateRecheckTests(unittest.TestCase):
     @staticmethod
     def admitted(action):
         request = object.__new__(gate.PanelRequest)
-        for key, value in zip(("action", "remote", "stack", "link_id", "_seal"),
-                              (action, "fixture", SLUG, None, gate._SEAL)):
+        for key, value in zip(("action", "remote", "stack", "link_id", "entry", "_seal"),
+                              (action, "fixture", SLUG, None, None, gate._SEAL)):
             object.__setattr__(request, key, value)
         return request
 

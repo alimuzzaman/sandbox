@@ -74,18 +74,31 @@ deleted after 3 days.
 
 ## Waiting
 
-A run goes on when the connection drops, and `sb run` connects again by itself.
+A run goes on when the connection drops after submission. The CLI prints its run
+ID before transferring files and reports when it is waiting for a source lock,
+uploading files, or waiting for the remote to accept the upload. A complete local
+upload can still be awaiting acceptance. The remote verifies the transfer and keeps
+the submission record under the same ID. When the last bytes may have reached the
+remote, the CLI reconnects to that ID without resending the command.
 
 | | |
 |---|---|
-| `--max-wait 480` | stop after 480 s, sending and fetching files included; exit 75 and the command to wait again |
+| `--max-wait 480` | limit the time spent sending, waiting, and fetching; exit 125 before submission or 75 once the run may have been submitted |
 | `sb run --wait ID` | wait again and print the result |
 | `sb run --log ID` | fetch the logs so far and print the end |
 | `sb run --stop ID` | stop a run of this folder |
 | `sb run --list` | the runs of the last 3 days |
 | `--timeout 1800` | stop a step after this long (1800 s if not given) |
 
-Ctrl-C ends the waiting, not the run.
+Ctrl-C ends the local call. A submitted run continues. An incomplete upload
+cannot start the command. A refusal before acceptance includes the failed phase
+or reason and can be retried as a new run. If acceptance is unconfirmed, the CLI
+prints `--wait ID` and reports `result: acceptance_unknown` with `--json`.
+Use that command to check the original ID before starting another run.
+
+`sb run --stop ID` also cancels Docker's image identity probe if a cold image
+is still being pulled. The supervisor reaps that Docker process before it
+sweeps containers by run label.
 
 A server takes two runs at a time. `sb run` uses the two slots of `~/bin/testq`
 (`~/testq/slot1.lock` and `slot2.lock`), so runs by hand count too. A run waits
@@ -100,7 +113,7 @@ While waiting, the terminal prints the holders again when they change.
 |---|---|
 | 0–255 | the highest exit code of the steps |
 | 2 | wrong use of `sb run` |
-| 75 | still running: run the printed command, do not start it again |
+| 75 | submission or result pending: use the printed command to check the original ID |
 | 124 | a step reached its time limit |
 | 125 | nothing ran, the server lost the run, or a step has no known result |
 | 130 | you stopped waiting |
@@ -108,10 +121,12 @@ While waiting, the terminal prints the holders again when they change.
 
 ## Containers
 
-A step runs as your server user, not root, with all capabilities dropped, a CPU
-and memory limit and a low share of a busy host. It has the network but no Docker
-socket and no access to the server's files. What it writes never reaches the sent
-copy or another run. Commands on the server itself are not offered.
+A step runs with your server user's numeric UID and GID, with all capabilities
+dropped, a CPU and memory limit and a low share of a busy host. Each step and
+package installer has its own writable home at `/sb-run-home`. When the image has
+no passwd entry for that UID, the runner adds one to a read-only copy of the image's
+passwd file. Programs such as `initdb` can resolve the UID and find its home.
+The step has the network and can write within its isolated copy of the project.
 
 ## Not a durable job
 

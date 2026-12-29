@@ -25,7 +25,7 @@ export function welcome(): string {
         debug, and fix it end-to-end. Every environment also exposes its own tools
         (<code class="px-1 rounded bg-neutral-200 dark:bg-neutral-800">mcp__sandbox-&lt;name&gt;__*</code>)
         so multiple Codex or Claude sessions can work in parallel without colliding.</p>
-      <button onclick="sb.showHelp()" class="mt-2 text-[13px] text-accent dark:text-blue-400 hover:underline">How it works →</button>
+      <button data-page-action="show-help" class="mt-2 text-[13px] text-accent dark:text-blue-400 hover:underline">How it works →</button>
     </div>
 
     <p class="mt-5 text-[12.5px] text-neutral-400">
@@ -34,6 +34,6 @@ export function welcome(): string {
 
     ${n
       ? `<p class="mt-6 text-[13px] text-neutral-400">${n} environment${n === 1 ? "" : "s"} ready — pick one on the left, or hand one to your agent.</p>`
-      : `<button onclick="sb.doCreate()" class="mt-6 px-4 py-2 rounded-full bg-accent text-white text-[13px] font-medium hover:bg-blue-700">Create your first environment</button>`}
+      : `<button data-page-action="new-instance" class="mt-6 px-4 py-2 rounded-full bg-accent text-white text-[13px] font-medium hover:bg-blue-700">Create your first environment</button>`}
   </div>`;
 }

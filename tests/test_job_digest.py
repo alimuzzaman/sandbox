@@ -453,7 +453,7 @@ class JobTests(unittest.TestCase):
         run, bad = {"lifecycle": "running"}, {"lifecycle": "failed"}
         done = {**bad, digest.FIELD: "text"}
         for name, states, reads, slept in (
-                ("it arrives", [run, bad, bad, done], 4, 2.5), ("never arrives", [run] + [bad] * 99, 10, 4),
+                ("it arrives", [run, bad, bad, done], 4, 2.5), ("never arrives", [run] + [bad] * 99, 9, 4),
                 ("nothing to quote", [run, {**bad, digest.FIELD: ""}], 2, 2), ("already ended", [bad], 1, 0),
                 ("succeeded", [run, {"lifecycle": "succeeded"}], 2, 2),
                 ("matrix parent", [run, {**bad, "children": []}], 2, 2)):

@@ -116,11 +116,20 @@ class OverlappingCommandTests(unittest.TestCase):
         self.enterContext(patch(remote + "deploy_exact_working_tree", side_effect=self.server.upload))
         self.enterContext(patch(remote + "ssh_run", side_effect=self.server.ssh))
         self.enterContext(patch("sandbox.core._paths.RUNTIME_DIR", str(self.folder / "runtime")))
+        # Status now waits for an answer. These jobs deliberately stay live,
+        # so simulate the end of the observation budget after admission.
+        def pending(job_id, **_options):
+            self.assertEqual(self.server.repository.get(job_id)["lifecycle"], "running")
+            return {"ok": False, "status": "pending", "resume_cmd": f"sb job-status {job_id} --remote box"}
+        observer = SimpleNamespace(remote="box", observe=pending, last_state=None)
+        self.enterContext(patch("sandbox.hosting.host_wait._observer", return_value=(observer, None)))
 
     def checkout(self):
+        from tests.subprocess_support import run_test_process
         for argv in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q",
                                       "--allow-empty", "--no-gpg-sign", "-m", "x"]):
-            subprocess.run(["git", *argv], check=True, capture_output=True)
+            run_test_process(["git", *argv], check=True, capture_output=True,
+                             env={"HOME": str(self.folder)})
 
     def run_host(self, *words, **fields):
         """``sb host WORDS``: the JSON it prints and its exit status."""
@@ -149,7 +158,7 @@ class OverlappingCommandTests(unittest.TestCase):
                 ("a second change", ("stack", "down"), {"name": "two", "confirm": True})):
             with self.subTest(label):
                 receipt, code = self.run_host(*words, **fields)
-                self.assertEqual(code, 0, receipt)
+                self.assertEqual(code, 75 if words == ("status",) else 0, receipt)
                 self.assertEqual(self.lifecycle(receipt), "running")
         self.assertEqual(self.lifecycle(long), "running")
         self.assertEqual(self.server.uploads, 0)
@@ -157,10 +166,11 @@ class OverlappingCommandTests(unittest.TestCase):
     def test_a_repeated_request_id_is_the_same_job(self):
         first, _ = self.run_host("status", target="p/one", request_id="mine")
         again, code = self.run_host("status", target="p/one", request_id="mine")
-        self.assertEqual((code, again["job_id"], again["idempotent_replay"]), (0, first["job_id"], True))
+        self.assertEqual((code, again["job_id"], again["idempotent_replay"]), (75, first["job_id"], True))
 
     def test_a_busy_checkout_copy_is_not_submitted_and_names_the_job(self):
         self.checkout()
+        (self.folder / "sandbox.hosting.yml").write_text("project: p\nenvironments: {one: {}, two: {}}\n")
         first, _ = self.run_host("status", target="p/one")
         refused, code = self.run_host("status", target="p/two")
         self.assertEqual((code, refused["code"], refused["acceptance"], refused["holder_job_id"]),
@@ -173,7 +183,7 @@ class OverlappingCommandTests(unittest.TestCase):
         self.assertEqual(reused["acceptance"], "unknown")
         self.server.finish(first["job_id"])
         retried, code = self.run_host("status", target="p/two")
-        self.assertEqual((code, self.lifecycle(retried)), (0, "running"))
+        self.assertEqual((code, self.lifecycle(retried)), (75, "running"))
 
     def test_a_server_that_cannot_create_the_folder_ran_nothing(self):
         real = self.server.ssh

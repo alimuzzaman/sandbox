@@ -37,25 +37,85 @@ for last; do :; done
 if [ -e "$FAKE/cut" ]; then rm "$FAKE/cut"; ( sleep 2; kill -9 $$ ) >/dev/null 2>&1 & fi
 if [ -e "$FAKE/slow" ]; then exec sleep 30; fi
 if [ -e "$FAKE/down" ]; then echo "ssh: connect to host box.test: refused" >&2; exit 255; fi
+if [ -e "$FAKE/upload-mode" ]; then exec "$FAKE/bin/upload-proxy" "$last"; fi
 HOME="$FAKE/server" exec sh -c "$last"
 """
 
+UPLOAD_PROXY = """#!/usr/bin/env python3
+import json, shutil, subprocess, sys, time
+from pathlib import Path
+from tests.subprocess_support import synthetic_environment
+
+fake = Path(__file__).resolve().parents[1]
+flag = fake / "upload-mode"
+mode = flag.read_text()
+flag.unlink()
+runner = subprocess.Popen(["sh", "-c", sys.argv[-1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=synthetic_environment({
+                              "HOME": str(fake / "server"), "FAKE": str(fake),
+                              "PATH": f"{fake}/bin:{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin",
+                          }))
+for _ in range(2):
+    length = sys.stdin.buffer.readline()
+    runner.stdin.write(length + sys.stdin.buffer.read(int(length)))
+    runner.stdin.flush()
+while line := runner.stdout.readline():
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+    if json.loads(line)["event"] == "want":
+        break
+else:
+    sys.exit(runner.wait())
+if mode == "block":
+    time.sleep(10)
+    sys.exit(0)
+upload = sys.stdin.buffer.read()
+if mode == "stall-reply":
+    time.sleep(10)
+    sys.exit(0)
+runner.stdin.write(upload[:-4] if mode == "truncate" else upload)
+runner.stdin.close()
+if mode == "truncate":
+    shutil.copyfileobj(runner.stdout, sys.stdout.buffer)
+    sys.exit(runner.wait())
+"""
+
 DOCKER = r"""#!/usr/bin/env python3
-import os, re, shutil, signal, subprocess, sys
+import os, re, shutil, signal, subprocess, sys, time
 fake, args = os.environ["FAKE"], sys.argv[1:]
 box = lambda name: os.path.join(fake, "containers", name)
+cold = os.path.join(fake, "cold-create")
+cold_pid = os.path.join(fake, "cold-create-pid")
+cold_release = os.path.join(fake, "cold-create-release")
 if os.path.exists(os.path.join(fake, "docker-broken")):
     if args[0] != "run" and open(os.path.join(fake, "docker-broken")).read() in " ".join(args):
         sys.exit(1)  # It does not answer for this run.
+if args[0] == "create" and os.path.exists(cold):
+    with open(cold_pid + ".tmp", "w") as marker:
+        marker.write(str(os.getpid()))
+    os.replace(cold_pid + ".tmp", cold_pid)
+    while not os.path.exists(cold_release):
+        time.sleep(.02)
+    open(box(args[args.index("--name") + 1]), "w").close()
+    sys.exit(0)
 if args[0] in ("kill", "rm"):
     for name in args[1:]:
         try:
-            os.killpg(int(open(box(name)).read()), signal.SIGKILL)
+            if not name.endswith("-identity"):
+                os.killpg(int(open(box(name)).read()), signal.SIGKILL)
             os.unlink(box(name))
         except (OSError, ValueError):
             pass
     sys.exit(0)
 if args[0] == "ps":
+    if os.path.exists(cold_pid):
+        try:
+            os.kill(int(open(cold_pid).read()), 0)
+        except ProcessLookupError:
+            pass
+        else:
+            open(os.path.join(fake, "swept-while-creating"), "w").close()
+            open(cold_release, "w").close()
     run = args[-1].split("=")[-1]
     print("\n".join(name for name in os.listdir(box("")) if name.startswith("sb-run-" + run)))
     sys.exit(0)
@@ -338,6 +398,40 @@ class Server(unittest.TestCase):
                 self.assertIsNone(runner.own_path(folder, path), path)
             self.assertEqual(runner.read_own(os.path.join(folder, "linked.json")), {})
 
+    def test_a_submission_id_can_only_be_reserved_once(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(runner, "ROOT", folder), \
+                mock.patch.object(runner, "prepare_root"), mock.patch.object(runner, "MIN_FREE_BYTES", 0), \
+                mock.patch.object(runner, "watch"), mock.patch.object(runner, "emit"), \
+                mock.patch.object(runner, "receive", side_effect=EOFError("cut")):
+            for name in ("runs", "locks", "trees"):
+                Path(folder, name).mkdir()
+            run_id = "1229-000001-abcdef"
+            request = self.request(id=run_id)
+            for tree in request["trees"]:
+                tree["files"] = {}
+            request["steps"][0]["image"] = "node:22-bookworm"
+            runner.start(request)
+            run = runner.run_dir(run_id)
+            state = runner.observed_state(run, runner.alive(run))
+            self.assertEqual(state["result"], "not_submitted")
+            with self.assertRaisesRegex(runner.Refused, "already has a submission record"):
+                runner.start(request)
+            self.assertEqual(runner.observed_state(run, runner.alive(run)), state)
+
+    def test_passwd_keeps_image_accounts_and_maps_only_a_missing_uid(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "passwd")
+            original = b"root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1000:node:/home/node:/bin/sh"
+            path.write_bytes(original)
+            path.chmod(0o444)
+            self.assertFalse(runner.add_passwd_entry(path, 1000, 1000))
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o444)
+            self.assertTrue(runner.add_passwd_entry(path, 1001, 2001))
+            self.assertEqual(path.read_bytes(),
+                             original + b"\nsb-run:x:1001:2001:Sandbox run:/sb-run-home:/bin/sh\n")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+
     def test_the_slot_is_freed_last_and_the_clean_up_container_is_shut_in(self):
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "layers/1").mkdir(parents=True)
@@ -463,7 +557,7 @@ class EndToEnd(unittest.TestCase):
         self.fake = Path(holder.name).resolve()
         for name in ("bin", "server/testq", "containers", "home"):
             (self.fake / name).mkdir(parents=True)
-        for name, text in (("ssh", SSH), ("docker", DOCKER), ("composer", COMPOSER)):
+        for name, text in (("ssh", SSH), ("docker", DOCKER), ("composer", COMPOSER), ("upload-proxy", UPLOAD_PROXY)):
             (self.fake / "bin" / name).write_text(text)
             (self.fake / "bin" / name).chmod(0o755)
         self.server = self.fake / "server/.sandbox-run"
@@ -549,6 +643,9 @@ class EndToEnd(unittest.TestCase):
             self.assertIn(option, joined)
         self.assertNotIn("docker.sock", joined)
         self.assertNotIn("--volume", joined)
+        self.assertIn("HOME=/sb-run-home", joined)
+        self.assertIn("dst=/sb-run-home", joined)
+        self.assertIn("dst=/etc/passwd,readonly", joined)
 
     def test_steps_fail_on_their_own_and_files_come_back(self):
         beside = self.fake / "core"
@@ -571,6 +668,50 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((self.fake / "count").read_text(), "begin\n")
         self.assertFalse((self.fake / "cut").exists())
 
+    def test_a_missing_acceptance_reply_reconnects_to_the_same_id(self):
+        (self.fake / "upload-mode").write_text("cut")
+        code, answer, _ = self.json("--node", "22", "--", 'echo once >> "$FAKE/count"')
+        self.assertEqual((code, answer["result"]), (0, "finished"))
+        self.assertEqual(self.json("--wait", answer["id"])[0], 0)
+        self.assertEqual((self.fake / "count").read_text(), "once\n")
+
+    def test_an_upload_with_a_missing_gzip_trailer_is_never_accepted(self):
+        (self.fake / "upload-mode").write_text("truncate")
+        code, answer, said = self.json("--node", "22", "--", "true")
+        self.assertEqual((code, answer["result"]), (125, "not_submitted"))
+        self.assertIn("submission failed before running", answer["notes"][0])
+        self.assertNotIn("run accepted", said)
+        self.assertFalse((self.fake / "docker.log").exists())
+        self.assertEqual(self.json("--wait", answer["id"])[1]["result"], "not_submitted")
+
+    def test_a_source_lock_timeout_identifies_the_pre_submission_phase(self):
+        self.json("--node", "22", "--", "true")
+        tree = next(path for path in (self.server / "locks").iterdir() if re.fullmatch(r"[0-9a-f]{32}", path.name))
+        with tree.open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            code, answer, said = self.json("--node", "22", "--max-wait", "3", "--", "true")
+        self.assertEqual((code, answer["result"]), (125, "not_submitted"))
+        self.assertIn("waiting for the source lock for shop", said)
+        self.assertIn("waiting for the source lock for shop", answer["error"])
+        self.assertEqual(self.json("--wait", answer["id"])[1]["result"], "not_submitted")
+
+    def test_an_upload_timeout_does_not_try_to_finalize_gzip(self):
+        (self.fake / "upload-mode").write_text("block")
+        (self.project / "large").write_bytes(os.urandom(2 << 20))
+        code, answer, said = self.json("--node", "22", "--max-wait", "3", "--", "true")
+        self.assertEqual((code, answer["result"]), (125, "not_submitted"))
+        self.assertIn("uploading changed files", answer["error"])
+        self.assertNotIn("Traceback", said)
+        self.assertFalse((self.fake / "docker.log").exists())
+
+    def test_a_timeout_after_the_final_write_keeps_the_resume_id(self):
+        (self.fake / "upload-mode").write_text("stall-reply")
+        code, answer, said = self.json("--node", "22", "--max-wait", "3", "--", "true")
+        self.assertEqual((code, answer["result"]), (75, "acceptance_unknown"))
+        self.assertEqual(answer["wait_cmd"], f"sb run --remote box --wait {answer['id']}")
+        self.assertIn("waiting for the remote to confirm acceptance", said)
+        self.assertEqual(self.json("--wait", answer["id"])[1]["result"], "not_submitted")
+
     def test_a_remote_that_does_not_answer_is_an_error_with_its_reason(self):
         (self.fake / "down").touch()
         code, answer, _ = self.json("--php", "8.3", "--", "true")
@@ -590,6 +731,26 @@ class EndToEnd(unittest.TestCase):
         done = self.sb("--wait", answer["id"])
         self.assertEqual(done.returncode, 143)
         self.assertIn("here", done.stdout)
+
+    def test_stop_reaps_a_cold_image_identity_probe_before_sweeping_containers(self):
+        (self.fake / "cold-create").touch()
+        process = self.begin("--php", "8.3", "--timeout", "150", "--", "false")
+        try:
+            self.until(self.fake / "cold-create-pid")
+            run = next((self.server / "runs").iterdir())
+            code, answer, _ = self.json("--stop", run.name)
+            self.assertEqual((code, answer["result"]), (0, "stopped"))
+            reported = json.loads(process.communicate(timeout=10)[0])
+            self.assertEqual((process.returncode, reported["steps"][0]["exit_code"]), (143, 143))
+            self.settle()
+            self.assertFalse((self.fake / "swept-while-creating").exists())
+            self.assertEqual(list((self.fake / "containers").iterdir()), [])
+            self.assertFalse((self.fake / "docker.log").exists())
+        finally:
+            (self.fake / "cold-create-release").touch()
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=10)
 
     def test_ctrl_c_asks_nothing_and_leaves_the_run_going(self):
         process = subprocess.Popen([sys.executable, "-c", DRIVER, "run", "--remote", "box", "--php", "8.3", "--",

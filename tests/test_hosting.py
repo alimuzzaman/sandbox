@@ -5972,7 +5972,7 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                     "platform": "linux/amd64", "layers_digest": "sha256:" + "4" * 64,
                     "repo_digests": []}}, "remote_receipt": None}
 
-    def test_remote_compose_model_uses_actual_apply_env_files_and_override(self):
+    def test_remote_compose_model_probes_candidate_inputs_over_stdin(self):
         from tests.test_hosting_local_images import _receipt
         validated = self._validated()
         runtime = {"environment": "SYNTHETIC=value", "compose_override": "services: {}"}
@@ -5981,17 +5981,20 @@ class TestLocalImageReviewFixes(unittest.TestCase):
              patch.object(hosting_cmd, "_remote_checked",
                           return_value=json.dumps(self._observation())) as checked:
             hosting_cmd._verify_remote_local_image_model(
-                validated, entry, _receipt(), "/remote/source", "/remote/runtime", runtime)
-        self.assertEqual(write.call_args_list, [
-            unittest.mock.call(entry, "/remote/runtime/compose.override.yml", "services: {}", "0600"),
-            unittest.mock.call(entry, "/remote/runtime/environment.env", "SYNTHETIC=value", "0600")])
-        command = shlex.split(checked.call_args.args[1])
+                validated, entry, _receipt(), "/remote/source", runtime)
+        write.assert_not_called()
+        command_text = checked.call_args.args[1]
+        self.assertNotIn(runtime["environment"], command_text)
+        self.assertNotIn(runtime["compose_override"], command_text)
+        self.assertEqual(json.loads(checked.call_args.kwargs["input_data"]), {
+            "environment": runtime["environment"], "override": runtime["compose_override"]})
+        command = shlex.split(command_text)
         payload = json.loads(base64.b64decode(command[-1]))
         config = payload["config_command"]
-        for fragment in ("SANDBOX_HOST_ENV_FILE=/remote/runtime/environment.env",
-                         "--env-file /remote/runtime/environment.env",
+        for fragment in ('--env-file "$SANDBOX_HOST_ENV_FILE"',
                          "-f /remote/source/compose.yml", "-f /remote/source/compose.jobs.yml",
-                         "-f /remote/runtime/compose.override.yml", "--profile '*' config --format json"):
+                         '-f "${SANDBOX_HOST_ENV_FILE%/*}/compose.override.yml"',
+                         "--profile '*' config --format json"):
             self.assertIn(fragment, config)
         self.assertEqual(payload["refs"], ["app:test"])
         self.assertEqual(payload["services"], ["web"])
@@ -6017,11 +6020,10 @@ class TestLocalImageReviewFixes(unittest.TestCase):
             else:
                 observation["services"]["web"]["pull_policy"] = "build"
             with self.subTest(reason=reason), \
-                 patch.object(hosting_cmd, "_write_remote_text"), \
                  patch.object(hosting_cmd, "_remote_checked", return_value=json.dumps(observation)):
                 with self.assertRaisesRegex(hosting.HostingError, "remote Compose verification refused"):
                     hosting_cmd._verify_remote_local_image_model(
-                        self._validated(), {}, _receipt(), "/remote/source", "/remote/runtime",
+                        self._validated(), {}, _receipt(), "/remote/source",
                         {"environment": "", "compose_override": ""})
 
     def test_receipt_verifier_rejects_remote_render_after_local_render_matches(self):
@@ -6044,14 +6046,13 @@ class TestLocalImageReviewFixes(unittest.TestCase):
             stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
             stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
             stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
-            stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
             checked = stack.enter_context(patch.object(hosting_cmd, "_remote_checked",
                 side_effect=["daemon", json.dumps(remote_model)]))
             with self.assertRaisesRegex(hosting.HostingError, "remote Compose verification refused"):
                 hosting_cmd._verify_receipt_bound_local_images(
                     self._validated(), {}, "target", "sha256:" + "a" * 64,
                     receipt["commit"], receipt["source_revision"], "machine", {},
-                    source_dir="/remote/source", runtime_dir="/remote/runtime",
+                    source_dir="/remote/source",
                     runtime={"environment": "", "compose_override": ""})
             self.assertEqual(checked.call_count, 2)
 
@@ -6110,14 +6111,13 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                 stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
                 stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
                 stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
-                stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
                 stack.enter_context(patch.object(
                     hosting_cmd, "_remote_checked", side_effect=["daemon", json.dumps(remote_model)]))
                 if case == "valid_containerd":
                     verified = hosting_cmd._verify_receipt_bound_local_images(
                         self._validated(), {}, "target", "sha256:" + "a" * 64,
                         receipt["commit"], receipt["source_revision"], "machine", {},
-                        source_dir="/remote/source", runtime_dir="/remote/runtime",
+                        source_dir="/remote/source",
                         runtime={"environment": "", "compose_override": ""})
                     self.assertEqual(verified["local_receipt_digest"], receipt["receipt_digest"])
                 else:
@@ -6125,7 +6125,7 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                         hosting_cmd._verify_receipt_bound_local_images(
                             self._validated(), {}, "target", "sha256:" + "a" * 64,
                             receipt["commit"], receipt["source_revision"], "machine", {},
-                            source_dir="/remote/source", runtime_dir="/remote/runtime",
+                            source_dir="/remote/source",
                             runtime={"environment": "", "compose_override": ""})
 
     def test_receipt_verifier_returns_delivered_images_excluding_pinned_refs(self):
@@ -6179,13 +6179,12 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                     stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
                     stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
                     stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
-                    stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
                     stack.enter_context(patch.object(
                         hosting_cmd, "_remote_checked", side_effect=["daemon", json.dumps(remote_model)]))
                     verified = hosting_cmd._verify_receipt_bound_local_images(
                         validated, {}, "target", "sha256:" + "a" * 64,
                         receipt["commit"], receipt["source_revision"], "machine", {},
-                        source_dir="/remote/source", runtime_dir="/remote/runtime",
+                        source_dir="/remote/source",
                         runtime={"environment": "", "compose_override": ""})
                 self.assertEqual(verified["delivered_images"], {"app:test": expected_id})
 

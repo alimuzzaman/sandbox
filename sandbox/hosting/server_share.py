@@ -41,10 +41,17 @@ from sandbox.hosting.share import ShareRefusal
 
 CONTRACT = "host.share-here.v1"
 STACK_CONTRACT = "host.share-stack-here.v1"
+MAIL_CONTRACT = "host.share-mail-here.v1"
 CAPABILITY_KEY = "host_share_capabilities"
 TIMEOUT_SECONDS = 120
 JOB_ENV = slu.JOB_ENV
 VERBS = ("create", "list", "revoke")
+
+
+def _contract(verb, *, stack, inbox):
+    if inbox:
+        return MAIL_CONTRACT
+    return STACK_CONTRACT if verb == "create" and stack else CONTRACT
 
 
 # ------------------------------------------------------------------ controller
@@ -83,7 +90,8 @@ def check_selectors(*, remote_name, target, name, project_dir, email=None, stack
 
 
 def command(verb: str, remote_name: str, *, target=None, name=None, stack=None, environment=None, entry=None,
-            link_id=None, path=None, ttl=None, uses=None, email=None, token_sha256=None, agent_link=False) -> str:
+            link_id=None, path=None, ttl=None, uses=None, email=None, token_sha256=None, agent_link=False,
+            inbox=False) -> str:
     """The fixed server command; selectors, options and at most the token's hash, never a link."""
     if stack and verb == "create":
         selector = ["--stack", stack]
@@ -98,6 +106,8 @@ def command(verb: str, remote_name: str, *, target=None, name=None, stack=None, 
             argv += [flag, str(value)]
     if agent_link:
         argv.append("--agent-link")
+    if inbox:
+        argv.append("--inbox")
     return slu._SB + shlex.join([*argv, "--json"])
 
 
@@ -112,8 +122,9 @@ def call(remote_name: str, registration: dict, verb: str, *, ssh_run=None, **opt
         raise ShareRefusal(slu.UNAVAILABLE, f"the registration for {remote_name} records no owner identity or "
                            "ownership marker to check the reply against; re-join or refresh it "
                            f"(sb remote service status {remote_name}); nothing was changed")
-    contract = STACK_CONTRACT if verb == "create" and options.get("stack") else CONTRACT
-    purpose = "create whole-stack share links" if contract == STACK_CONTRACT else "manage share links"
+    contract = _contract(verb, stack=options.get("stack"), inbox=options.get("inbox"))
+    purpose = {MAIL_CONTRACT: "manage read-only Mailpit inbox links",
+               STACK_CONTRACT: "create whole-stack share links"}.get(contract, "manage share links")
     try:
         slu._require_capability(SimpleNamespace(remote=remote_name), registration, ssh_run, identity, marker,
                                 key=CAPABILITY_KEY, contract=contract, purpose=purpose)
@@ -260,7 +271,7 @@ def _resolve_here(args):
     """The owner, the recorded stack's share target and its site_gate entry name."""
     from sandbox.application.server_cli import read_current_server_owner, ServerCLIUnavailable
     from sandbox.commands.host_share import ShareTarget, _declaration, _entry_name
-    from sandbox.hosting import stack_registry, target_resolution
+    from sandbox.hosting import share, stack_registry, target_resolution
     check_selectors(remote_name=getattr(args, "remote", None), target=getattr(args, "target", None),
                     name=getattr(args, "name", None), project_dir=getattr(args, "project_dir", None),
                     email=getattr(args, "email", None), stack=getattr(args, "stack", None))
@@ -287,7 +298,8 @@ def _resolve_here(args):
     found = ShareTarget(remote=args.remote, validated=validated, entry=None, label=resolved.label,
                         project_dir=resolved.project_dir, stack=stack_record)
     declaration = _declaration(found)
-    return owner, found, declaration, _entry_name(declaration, getattr(args, "entry", None))
+    entry = share.SHARE_ENTRY if getattr(args, "inbox", False) else getattr(args, "entry", None)
+    return owner, found, declaration, _entry_name(declaration, entry)
 
 
 def _locked(found, callback):
@@ -363,13 +375,19 @@ def _create_stack_here(args, owner, found, declaration, entry_name) -> dict:
 
 
 def _create_here(args, owner, found, declaration, entry_name) -> dict:
-    if getattr(args, "stack", None):
+    inbox = getattr(args, "inbox", False)
+    if getattr(args, "stack", None) and not inbox:
         return _create_stack_here(args, owner, found, declaration, entry_name)
     from sandbox.hosting import login_service as login
     from sandbox.hosting import share
     login.assert_applicable(declaration, now=time.time())
-    request = share.LinkRequest(entry=entry_name, kind="site", scope=share.validate_scope(args.share_path),
-                                ttl_seconds=share.parse_ttl(args.ttl), uses=share.parse_uses(args.uses))
+    if inbox:
+        if not login.mail_upstream(declaration):
+            raise ShareRefusal("mail_share_unavailable", "this share gate does not serve Mailpit")
+        request = share.mail_request(ttl=args.ttl, uses=args.uses)
+    else:
+        request = share.LinkRequest(entry=entry_name, kind="site", scope=share.validate_scope(args.share_path),
+                                    ttl_seconds=share.parse_ttl(args.ttl), uses=share.parse_uses(args.uses))
     agent_mint = bool((login.share_declaration(declaration) or {}).get("agent_mint"))
     if getattr(args, "agent_link", False) and not agent_mint:
         raise ShareRefusal(
@@ -381,21 +399,25 @@ def _create_here(args, owner, found, declaration, entry_name) -> dict:
         record, clamped = share.hashed_link_record(
             request, args.token_sha256, now=time.time(),
             ends_at=login.enabled_until_epoch(found.validated["login_service"]))
+        payload = {"link": record, "stack": None}
+        if inbox:
+            payload["config_digest"] = login.applied_config_digest(found.validated)
         reply = _site_here(found.validated, owner, "mint", entry_name,
-                           input_data=json.dumps({"link": record, "stack": None}, sort_keys=True))
+                           input_data=json.dumps(payload, sort_keys=True))
         if reply.get("id") != record["id"]:
             raise ShareRefusal("share_failed", "the gate did not confirm the link")
         return record, clamped
 
     record, clamped = _locked(found, mint)
-    return {"entry": entry_name, "kind": "site", "scope": request.scope, "uses": request.uses,
+    return {"entry": entry_name, "kind": request.kind, "scope": request.scope, "uses": request.uses,
             "link_id": record["id"], "expires_at": record["expires_at"], "expires_clamped": clamped,
             "hostname": found.validated["login_service"]["entries"][entry_name]["hostname"],
             "agent_mint": agent_mint, "token_sha256": args.token_sha256}
 
 
 def _list_here(args, owner, found, _declaration, entry_name) -> dict:
-    reply = _site_here(found.validated, owner, "list", entry_name)
+    extra = ("mail",) if getattr(args, "inbox", False) else ()
+    reply = _site_here(found.validated, owner, "list", entry_name, *extra)
     if reply.get("ok") is not True or not isinstance(reply.get("links"), list) \
             or not isinstance(reply.get("sessions"), list):
         raise ShareRefusal("share_list_unavailable", "current gate grants could not be confirmed")
@@ -408,6 +430,15 @@ def _revoke_here(args, owner, found, _declaration, entry_name) -> dict:
     link_id = getattr(args, "share_id", None)
     if not isinstance(link_id, str) or not share.REVOKE_TARGET_RE.fullmatch(link_id):
         raise ShareRefusal("site_link_unknown", "pass a link id (l-...), a session id (s-...), or all")
+    if getattr(args, "inbox", False):
+        try:
+            reply = _site_here(found.validated, owner, "revoke", entry_name, link_id, share.MAIL_ENTRY)
+        except login.LoginServiceError as exc:
+            if link_id != "all" or exc.code != "site_link_unknown":
+                raise
+            reply = {}
+        return {"entry": entry_name, "revoked_links": reply.get("revoked_links", 0),
+                "revoked_sessions": reply.get("revoked_sessions", 0), "revoked_keys": 0}
 
     def revoke():
         try:
@@ -416,7 +447,7 @@ def _revoke_here(args, owner, found, _declaration, entry_name) -> dict:
             if exc.code != "site_link_unknown" or link_id.startswith("s-"):
                 raise
             reply = None
-        keys = _remove_wordpress_keys_here(found.validated, owner, link_id)
+        keys = 0 if (reply or {}).get("kind") == "mail" else _remove_wordpress_keys_here(found.validated, owner, link_id)
         if reply is None:
             if not keys:
                 raise login.LoginServiceError("site_link_unknown", "no live share link or session has that id")
@@ -439,10 +470,14 @@ def run_here(args) -> None:
     from sandbox.hosting.login_service import LoginServiceError
     verb = getattr(args, "image_action", None)
     found, entry_name, payload = None, None, None
-    contract = STACK_CONTRACT if verb == "create" and getattr(args, "stack", None) else CONTRACT
+    inbox = getattr(args, "inbox", False)
+    contract = _contract(verb, stack=getattr(args, "stack", None), inbox=inbox)
     try:
         if verb not in _HANDLERS:
             raise ShareRefusal("share_options_conflict", "usage: sb host share create|list|revoke ID|all --here")
+        if inbox:
+            share.check_inbox_options(entry=getattr(args, "entry", None), path=getattr(args, "share_path", None),
+                                      email=getattr(args, "email", None))
         if verb == "create" and not getattr(args, "token_sha256", None):
             raise ShareRefusal("share_options_conflict", "--here create needs --token-sha256 with the controller's hash")
         if verb != "create" and (getattr(args, "token_sha256", None) or getattr(args, "agent_link", False)):

@@ -1111,7 +1111,7 @@ class TestDeepAttributionCollector(unittest.TestCase):
 
     def test_directory_refresh_persists_and_cache_only_replays_without_walk(self):
         with tempfile.TemporaryDirectory() as root:
-            home = Path(root)
+            home = Path(root).resolve()
             mount = str(home)
             managed = {
                 "path": str((home / "managed-worktree").resolve()),
@@ -1148,6 +1148,10 @@ class TestDeepAttributionCollector(unittest.TestCase):
             )
             self.assertEqual(first.directory_index["source"], "scan")
             self.assertTrue(first.directory_index["complete"])
+            stored = json.loads((home / "runtime/resources/directory-index.json").read_text())
+            entry = stored["mounts"][mount]
+            self.assertNotIn(managed["path"], [row[1] for row in entry["rows"]])
+            self.assertEqual(entry["managed_rows"], [[120 * 1024, managed["path"]]])
 
             second_runner = runner_for(include_du=False)
             second = DeepAttributionCollector(
@@ -1163,13 +1167,28 @@ class TestDeepAttributionCollector(unittest.TestCase):
             self.assertEqual(second.directory_index["source"], "cache")
             self.assertTrue(second.directory_index["complete"])
             self.assertFalse(any(
-                command[:2] == ('du', '-x')
+                command[0] in {"du", "docker", "lsof"}
                 for command, _timeout in second_runner.calls
             ))
             self.assertEqual(
                 second.managed_root_measurements[0]["size_bytes"],
                 120 * 1024,
             )
+
+    def test_truncated_walk_keeps_root_bytes_with_partial_coverage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            runner = FakeRunner([
+                (("df", "-Pk"), (0, f"/dev/root 100 80 20 80% {home}\n", "")),
+                (("du", "-x"), (0, f"60\t{home}\n", "", True)),
+            ])
+            report = DeepAttributionCollector(
+                runner, host_root=home, sandbox_home=home, which=lambda _name: None,
+            ).collect(capacity={"total_bytes": 100 * 1024, "used_bytes": 80 * 1024,
+                                "available_bytes": 20 * 1024}, budget_seconds=10)
+            self.assertEqual(report.reconciliation.directory_allocated_bytes, 60 * 1024)
+            self.assertFalse(report.directory_index["complete"])
+            self.assertIn("directory_measurement_output_truncated", [item.reason for item in report.coverage])
 
     def test_nonzero_du_with_rows_is_retained_as_partial_directory_evidence(self):
         runner = FakeRunner([

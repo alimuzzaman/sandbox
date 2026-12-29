@@ -60,16 +60,19 @@ class WebPollerTests(unittest.TestCase):
 
     def test_vendored_bundle_patches_redraws_in_place(self):
         bundle = (ROOT / "config" / "sandbox-web.js").read_text(encoding="utf-8")
-        for text in ("route-enter", "data-morph-preserve", "data-rowmenu-pop", "Live on this server",
-                     "Ready to clean up", "Page not found", "Loading agent usage"):
+        for text in ("route-enter", "data-morph-preserve", "data-rowmenu-pop", "Panel host",
+                     "Review cleanup plan", "Page not found", "Loading agent usage"):
             self.assertIn(text, bundle)
         self.assertNotIn("This server · resources", bundle)
 
-    def test_vendored_bundle_escapes_remote_refresh_and_cleanup_onclick(self):
+    def test_vendored_bundle_keeps_remote_names_out_of_executable_handlers(self):
         bundle = (ROOT / "config" / "sandbox-web.js").read_text(encoding="utf-8")
-        self.assertRegex(bundle, r'sb\.openCleanup\(\$\{[A-Za-z0-9_$]+\}\)')
-        self.assertRegex(bundle, r'sb\.refreshRemote\(\$\{[A-Za-z0-9_$]+\},true\)')
-        self.assertNotIn('JSON.stringify(name)', (ROOT / "src" / "web" / "src" / "pages" / "remote.ts").read_text(encoding="utf-8").replace('esc(JSON.stringify(name))', ''))
+        for action in ("open-cleanup", "refresh-remote"):
+            self.assertIn(f'data-page-action="{action}"', bundle)
+        self.assertIn('data-scan-mode="deep"', bundle)
+        self.assertNotRegex(bundle, r'onclick="sb\.(openCleanup|refreshRemote)\(')
+        source = (ROOT / "src/web/src/pages/remote.ts").read_text(encoding="utf-8")
+        self.assertIn('data-remote="${esc(name)}"', source)
 
     def test_vendored_bundle_contains_sign_in_pending_tab_page(self):
         bundle = (ROOT / "config" / "sandbox-web.js").read_text(encoding="utf-8")

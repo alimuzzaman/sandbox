@@ -8,6 +8,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Operations
+- WordPress deploys preserve configured plugin paths. Refreshed remote checkouts keep nested WordPress sources visible through stable read-only mounts. Apply once to an existing instance to replace its old nested mounts.
+- The dashboard offers Workspace, Infrastructure and Native layouts, keyboard search and durable run history.
+- Named remote status and diagnosis can read the server record from an unrelated checkout. Follow failures show the failed phase and the read-only recovery lookup.
+- Compose worktrees share a deploy name. Pin an existing worktree deployment with `deploySlug`. New hosted Compose networks use assigned development ranges and refuse conflicting subnets while retaining the recorded grants.
+- Control protocol 41 records the updated job and workspace contracts. Remote inbox sharing requires a server advertising `host.share-mail-here.v1`.
 - Remote instance deletion accepts the full Compose workspace name printed by `ensure`. A dry run validates the name too.
 - Job listings show the operation and time spent waiting and running. Missing metrics return a structured error. Remote readiness distinguishes the scheduler, stack and storage limits. Storage status reports when an older scan accounts for more than current disk usage.
 - Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.
@@ -70,6 +75,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host stack up` and `sb host apply` report timed phases: `[Sandbox] dispatch phase=…` on the controller, `[Sandbox] stack-up phase=…` and `[Sandbox] apply phase=…` in the server jobs, each with `elapsed=`. A joined dispatch resolves the remote's Sandbox home once instead of five times (41–51 s down to 32 s on xspeed-dev). The apply asks each Cloudflare zone once, skips records that already match, verifies routes in parallel, and counts certificate work toward the 20 s new-record DNS wait. See docs/research/stack-up-timing.md.
 
 ### Fixed
+- Mailpit inbox shares require the running gate to verify that its configured Mailpit service serves the inbox list under `/mail/` before issuing a link. If the check fails, the CLI and panel show the required webroot.
 - `sb plugin-check` names the reason when its instance could not start, checks the instance given with `--instance` or `--label`, and removes the containers, networks and volumes of an earlier archive run that was killed.
 - A full disk on a remote server is named (`remote_disk_full`) instead of being reported as a lock problem.
 - `sb remote readiness` has a `jobs` row: it no longer looks ready when the server would refuse a job.

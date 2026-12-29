@@ -1,5 +1,8 @@
 """Bounded job waits, nested child follow-through and the --source-commit tree check."""
 
+import base64
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -107,7 +110,7 @@ class BudgetTests(unittest.TestCase):
         self.assertLessEqual(clock.now, 5)
 
 
-    def test_a_long_remote_wait_reads_less_often(self):
+    def test_unchanged_remote_status_backs_off_to_twenty_seconds(self):
         clock, reads = FakeClock(), []
 
         def read(_job_id):
@@ -117,10 +120,36 @@ class BudgetTests(unittest.TestCase):
         JobObserver(read, remote="vps", interval=2.0, clock=clock, sleep=clock.sleep).observe(
             PARENT, budget_seconds=7200)
         gaps = [(at - start, round(later - at, 3)) for at, later in zip(reads, reads[1:])]
-        self.assertTrue(all(gap <= 2 for at, gap in gaps if at < 118))
-        self.assertTrue(all(10 <= gap <= 20 for at, gap in gaps if 125 < at < 7100))
-        self.assertLess(len(reads), 460)
+        self.assertEqual([gap for _, gap in gaps[:5]], [2, 4, 8, 16, 20])
+        self.assertTrue(all(gap == 20 for at, gap in gaps if 30 < at < 7100))
+        self.assertLess(len(reads), 365)
         self.assertGreaterEqual(clock.now - start, 7200)
+
+    def test_progress_and_a_child_reset_backoff(self):
+        clock = FakeClock()
+        reads = {PARENT: [parent_state("queued")] * 3
+                 + [parent_state("running"), parent_state(children=CHILD_ENTRY)],
+                 CHILD: [child_state("running"), child_state()]}
+        summary = observer(reads, clock).observe(PARENT, budget_seconds=20,
+                                                 follow_children=True)
+        self.assertEqual(summary["status"], "succeeded")
+        self.assertEqual(clock.sleeps, [1, 2, 4, 1, 1])
+
+    def test_child_does_not_start_a_read_after_parent_uses_the_budget(self):
+        clock = FakeClock()
+        reads = []
+
+        def read(job_id, *, budget_seconds):
+            reads.append((job_id, budget_seconds))
+            clock.sleep(budget_seconds)
+            return parent_state(children=CHILD_ENTRY)
+
+        summary = JobObserver(read, remote="vps", bounded_reads=True, clock=clock,
+                              sleep=clock.sleep).observe(PARENT, budget_seconds=1,
+                                                         follow_children=True)
+        self.assertEqual(reads, [(PARENT, 1)])
+        self.assertEqual((summary["status"], summary["child_job_id"]), ("pending", CHILD))
+        self.assertEqual(summary["wait_exit_code"], 75)
 
     def test_receipts_name_a_foreground_and_a_background_wait(self):
         receipt = {"ok": True, "job_id": PARENT, "deadline": {"seconds": 1800}}
@@ -576,6 +605,38 @@ class WaitExitCodeTests(unittest.TestCase):
                 self.assertEqual(exited.exception.code, expected)
                 payload = json.loads(printed.call_args[0][0])
                 self.assertEqual(payload["wait_exit_code"], expected)
+
+
+class HostedWaitBudgetTests(unittest.TestCase):
+    def test_relay_pages_share_the_status_deadline_and_never_print_partial_output(self):
+        from sandbox.hosting import host_wait
+
+        clock, pages = FakeClock(), []
+
+        def status(job_id, *, budget_seconds):
+            self.assertEqual(budget_seconds, SHELL_WAIT_SECONDS)
+            clock.sleep(budget_seconds - 1.5)
+            return parent_state(job_id=job_id)
+
+        def output(_remote, _job_id, *, budget_seconds, **_options):
+            pages.append(budget_seconds)
+            clock.sleep(min(budget_seconds, 1))
+            return {"data": base64.b64encode(b"partial answer").decode(),
+                    "has_more": True, "cursor": str(len(pages))}
+
+        watcher = JobObserver(status, remote="box", clock=clock, sleep=clock.sleep, bounded_reads=True)
+        owner = SimpleNamespace(read_output=output)
+        out = io.StringIO()
+        with patch.object(host_wait.time, "monotonic", clock), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ended:
+            host_wait.finish({"job_id": PARENT}, remote="box", as_json=True, relay=True,
+                             observe=lambda _remote: (watcher, owner))
+        self.assertEqual(pages, [1.5, .5])
+        self.assertEqual(clock.now, SHELL_WAIT_SECONDS)
+        self.assertEqual(ended.exception.code, 1)
+        result = json.loads(out.getvalue())
+        self.assertEqual((result["job_id"], result["error_code"]), (PARENT, "host_result_unavailable"))
+        self.assertNotIn("partial answer", out.getvalue())
 
 
 class CliSurfaceTests(unittest.TestCase):

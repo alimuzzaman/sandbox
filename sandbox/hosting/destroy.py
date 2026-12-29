@@ -836,6 +836,8 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
     tags, own = _image_tag_filter(name)
     runtime = shlex.quote(paths["runtime"])
     home = paths["home"]
+    from sandbox.hosting.network_ranges import release_command
+    release_networks = release_command(home, name)
     proj_rt = shlex.quote(paths["project_runtime"])
     # A blue-green side project a failed apply left serving (sandbox/hosting/blue_green.py):
     # its containers and its Sandbox-labelled network; it owns no volumes.
@@ -900,14 +902,15 @@ def _remote_teardown_command(name: str, paths: dict, *, remove_source: bool = Fa
         f"printf '%s\\n' \"$t\" | grep -E {own} | xargs -r docker rmi >/dev/null || exit 5; "
         f"{_recorded_images_shell(paths)}"
         f"{_named_images_shell(own)}"
-        f"{_runtime_dir_removal_shell(paths)}"
-        f"{source_cleanup}"
         f"c=$(docker ps -aq --filter {label}; docker ps -aq --filter {side}) || exit 3; "
         f"v=$(docker volume ls -q --filter {label}) || exit 3; "
         f"n=$(docker network ls -q --filter {label} && docker network ls -q --filter {side_net}) || exit 3; "
         f"t=$({tags}) || exit 3; "
         f"i=$(printf '%s\\n' \"$t\" | grep -E {own} || true); "
-        "[ -z \"$c$v$n$i\" ] || exit 7; echo removed"
+        "[ -z \"$c$v$n$i\" ] || exit 7; "
+        f"{{ {release_networks}; }} || exit 7; "
+        f"{_runtime_dir_removal_shell(paths)}"
+        f"{source_cleanup}echo removed"
     )
 
 

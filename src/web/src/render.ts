@@ -6,9 +6,11 @@ import { localHostName, store, thisServer } from "./state";
 import { currentRoute, hostContext, instancePath, localHostPath, remoteInstancePath, type Route } from "./router";
 import { instanceView } from "./pages/instance";
 import { usageView } from "./pages/usage";
+import { settingsView } from "./ui/workspace";
+import { runsView } from "./pages/runs";
 import { hostsView, localHostView, sidebarHostSelector } from "./pages/hosts";
 import { createView, captureCreateDraft, initCreateView } from "./pages/create";
-import { remoteView } from "./pages/remote";
+import { remoteView, storageView } from "./pages/remote";
 import { hostingView } from "./pages/hosting";
 import { stackView } from "./pages/stack";
 import { notFoundView } from "./pages/notfound";
@@ -40,21 +42,18 @@ const I = {
 
 // The action menu for one instance row, gated by running state.
 function rowMenuItems(r: Instance): RowMenuItem[] {
-  const n = JSON.stringify(r.name);
   const items: RowMenuItem[] = [
     r.running
-      ? { label: "Stop", icon: I.stop, js: `sb.act(${n},'stop')` }
-      : { label: "Start", icon: I.play, js: `sb.act(${n},'start')` },
-    { label: "Restart", icon: I.restart, js: `sb.act(${n},'restart')`, disabled: !r.running },
-    { label: "Open admin", icon: I.admin,
-      js: `window.open(${JSON.stringify(r.url + "/wp-admin")},'_blank')`, disabled: !r.running },
-    { label: "Console", icon: I.term,
-      js: `sb.navigate(${JSON.stringify(instancePath(r.name, true))})`, disabled: !r.running },
-    { label: "Snapshot", icon: I.snapshot, js: `sb.doSnapshot(${n})` },
-    { label: "Restore…", icon: I.restore, js: `sb.doRestore(${n})` },
+      ? { label: "Stop", icon: I.stop, action: "stop" }
+      : { label: "Start", icon: I.play, action: "start" },
+    { label: "Restart", icon: I.restart, action: "restart", disabled: !r.running },
+    { label: "Open admin", icon: I.admin, action: "admin", disabled: !r.running },
+    { label: "Console", icon: I.term, action: "console", disabled: !r.running },
+    { label: "Snapshot", icon: I.snapshot, action: "snapshot" },
+    { label: "Restore…", icon: I.restore, action: "restore" },
   ];
   // Every instance is a per-project instance and can be deleted.
-  items.push({ label: "Delete", icon: I.trash, js: `sb.doDelete(${n})`, danger: true });
+  items.push({ label: "Delete", icon: I.trash, action: "delete", danger: true });
   return items;
 }
 
@@ -68,7 +67,7 @@ function listItem(r: Instance): string {
     ? `<svg class="spin ml-auto w-3.5 h-3.5 text-neutral-400 shrink-0" viewBox="0 0 24 24" fill="none">
         <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="3" stroke-dasharray="42" stroke-linecap="round"/></svg>`
     : `<span class="ml-auto transition-opacity ${sel ? "opacity-100" : "opacity-0 group-hover:opacity-100"}">
-        ${rowMenu("rm-" + r.name, rowMenuItems(r))}</span>`;
+        ${rowMenu(r.name, rowMenuItems(r))}</span>`;
 
   return `<a href="${instancePath(r.name)}" data-link class="group w-full text-left px-3 py-2 rounded
      flex items-center gap-2.5 text-[13.5px] ${sel ? "bg-white dark:bg-neutral-800 shadow-sm" : "hover:bg-neutral-100 dark:hover:bg-neutral-800/60"}">
@@ -98,13 +97,15 @@ function remoteItems(host: string): string {
 }
 
 const NAV_ICON: Record<NavKey, string> = {
+  settings: '<path d="M4 7h7m4 0h5M4 17h3m4 0h9"/><circle cx="13" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  runs: '<path d="M6 4v16l13-8z"/>',
   overview: `<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/>`,
   hosting: `<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>`,
   instances: `<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>`,
   usage: `<path d="M12 3a9 9 0 1 0 9 9h-9z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15z"/>`,
 };
 
-// The four primary sections, in one consistent place under the host picker.
+// Primary sections under the host picker.
 function primaryNav(route: Route): string {
   const server = thisServer();
   const hosted = server ? store.remote[server.name]?.hosted_targets : undefined;
@@ -113,12 +114,14 @@ function primaryNav(route: Route): string {
   const hostedText = hostedCountText(hosted?.total, hosted?.running);
   const items: Record<NavKey, { href: string; label: string; active: boolean; badge: string; title: string; live?: boolean }> = {
     overview: { href: "/", label: "Overview", active: route.page === "home", badge: "", title: "All hosts at a glance" },
+    runs: { href: "/runs", label: "Runs", active: route.page === "runs", badge: "", title: "Durable jobs and output" },
     hosting: { href: "/hosting", label: "Stacks & sites", active: route.page === "hosting" || route.page === "stack",
       badge: hosted?.total ? String(hosted.total) : "", title: hostedText || "Stacks and hosted sites", live: !!hosted?.total },
     instances: { href: localHostPath(), label: "Dev instances",
       active: route.page === "local-host" || route.page === "instance" || route.page === "create",
       badge: dev.length ? `${devRunning}/${dev.length}` : "", title: dev.length ? `${devRunning} of ${dev.length} running` : "Sandbox dev instances" },
-    usage: { href: "/usage", label: "Usage", active: route.page === "usage", badge: "", title: "Agent token usage on this machine" },
+    usage: { href: "/usage", label: "Usage & feedback", active: route.page === "usage", badge: "", title: "Local agent usage and feedback counts" },
+    settings: { href: "/settings", label: "Settings", active: route.page === "settings", badge: "", title: "Appearance and connections" },
   };
   return navOrder(!!server).map(key => {
     const item = items[key];
@@ -223,6 +226,7 @@ function detailSignature(route: Route): string {
       store.busy[r.name] || "", store.data.plugins.length, !!store.usage]);
   }
   if (route.page === "usage") return "usage:" + store.usageLoading + ":" + JSON.stringify(store.usage);
+  if (route.page === "settings") return "settings:" + JSON.stringify(store.data.remotes) + store.localLoaded + store.sync.error;
   if (route.page === "stack") return `stack:${route.remote}/${route.slug}:` + store.hostingError + ":" + JSON.stringify(store.hosting);
   if (route.page === "hosting") return "hosting:" + store.hostingError + ":" + JSON.stringify(store.hosting);
   if (route.page === "local-host") {
@@ -232,7 +236,7 @@ function detailSignature(route: Route): string {
     return "local-host:" + JSON.stringify(store.data.instances) + ":" + (server ? server.name : "-") + ":" +
       !!(server && store.remoteBusy[server.name]) + ":" + JSON.stringify(server ? store.remote[server.name] || null : null);
   }
-  if (route.page === "remote" || route.page === "remote-instance") return route.page + ":" + route.name + ":" + (route.page === "remote-instance" ? route.instance : "") + ":" + !!store.remoteBusy[route.name] + ":" + JSON.stringify(store.remote[route.name] || null);
+  if (route.page === "remote" || route.page === "storage" || route.page === "remote-instance") return route.page + ":" + route.name + ":" + (route.page === "remote-instance" ? route.instance : "") + ":" + !!store.remoteBusy[route.name] + ":" + JSON.stringify(store.remote[route.name] || null);
   // A background poll's start and end are not page changes: only its result is.
   if (route.page === "home") return "home:" + store.sync.lastCompleted + ":" + JSON.stringify(store.data) + ":" + JSON.stringify(store.remote) + ":" + JSON.stringify(store.remoteBusy);
   if (route.page === "notfound") return "notfound:" + location.pathname;
@@ -258,9 +262,12 @@ function viewForRoute(route: Route): string {
   switch (route.page) {
     case "create": return createView();
     case "usage": return usageView();
+    case "settings": return settingsView();
+    case "runs": return runsView();
     case "hosting": return hostingView();
     case "stack": return stackView(route.remote, route.slug);
     case "local-host": return localHostView();
+    case "storage": return storageView(route.name, store.remote[route.name]);
     case "remote": return remoteView(route.name, store.remote[route.name]);
     case "remote-instance": return remoteView(route.name, store.remote[route.name], route.instance);
     case "instance": {

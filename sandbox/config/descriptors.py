@@ -135,6 +135,24 @@ def _git_output(root: Path, *args: str) -> str | None:
     return value if result.returncode == 0 and value else None
 
 
+def compose_deploy_basename(root: Path) -> str:
+    """Use the primary checkout's name for a linked Compose worktree."""
+    # A nested project has its own stable relative basename. A normal primary
+    # checkout also keeps its historical name, including if it was renamed.
+    if not (root / ".git").is_file():
+        return root.name
+    listing = _git_output(root, "worktree", "list", "--porcelain", "-z")
+    if not listing:
+        return root.name
+    first, _, rest = listing.partition("\0")
+    if not first.startswith("worktree "):
+        return root.name
+    basename = Path(first.removeprefix("worktree ")).name
+    if rest.startswith("bare\0"):
+        basename = basename.removesuffix(".git")
+    return basename or root.name
+
+
 def project_config_key(root: str | Path) -> str | None:
     """Return the stable key shared by worktrees of one Git repository.
 

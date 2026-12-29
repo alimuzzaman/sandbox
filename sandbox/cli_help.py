@@ -392,7 +392,7 @@ LEAVES: dict[str, dict[tuple[str, ...], Leaf]] = {
             "sb run --remote my-remote --php 8.3 --install -- vendor/bin/phpunit",
             args="-- COMMAND [ARG ...]",
             json="{ok, id, result, exit_code, steps[], notes[], folder, files[], wait_cmd?}; "
-                 "exit 75: still running, run wait_cmd",
+                 "exit 75: acceptance pending or still running, run wait_cmd",
         ),
     },
     "ci": {

@@ -2,7 +2,7 @@
 id: 0018
 title: "`sb run` runs the current files in throwaway containers, outside the job registry"
 status: proposed
-updated: 2026-12-27
+updated: 2026-12-29
 paths:
   - sandbox/quick_run/
   - sandbox/commands/run.py
@@ -45,6 +45,16 @@ It does not run a site, a database, or a command on the host.
   hard links alone would let a test change the shared copy.
 - **Chosen: a supervisor process per run**, in its own session. It holds the queue
   slot, starts the containers and writes the state. Observers read the state and refresh the displayed slot holders from the queue log.
+- **Chosen: a submission record per run ID.** A directory created exclusively
+  reserves the ID through retention. The supervisor publishes acceptance before
+  entering the queue. The client can reconnect by ID as soon as the final upload
+  frame may have reached the runner. A closed or damaged upload cannot reach
+  the queue. The runner verifies the gzip trailer and checks that each requested
+  file was accounted for before handing off to the supervisor.
+- **Chosen: per-step user identity from the image.** A Docker container that
+  never starts supplies the image's passwd file. When the server UID is absent,
+  the runner binds an amended copy read-only. The numeric UID, GID and capability
+  restrictions remain in force for both steps and installers.
 - **Chosen: refuse a command that looks like it holds a secret**, as `job-start`
   does. `.env*` files are never sent.
 

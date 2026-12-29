@@ -1042,6 +1042,30 @@ class TestDeployTargetPath(unittest.TestCase):
         with self.assertRaises(RemoteMaterializationBusy):
             RemoteMaterializationLease({}, paths["/a/hub"], transport).acquire()
 
+    def test_compose_linked_worktree_shares_primary_deploy_binding(self):
+        from sandbox.config import descriptors
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = Path(directory) / "primary.example"
+            worktree = Path(directory) / "generated-worktree"
+            primary.mkdir()
+            worktree.mkdir()
+            (primary / ".git").mkdir()
+            (worktree / ".git").write_text("gitdir: /isolated/metadata\n")
+            worktrees = f"worktree {primary}\0HEAD abc\0\0worktree {worktree}\0HEAD def\0\0"
+            core = sr._core()
+            with patch.object(descriptors, "_git_output", return_value=worktrees), \
+                 patch.object(core, "load_project_config", return_value={"kind": "compose"}):
+                self.assertEqual(sr.deploy_target_slug(primary), "primary.example")
+                self.assertEqual(sr.deploy_target_slug(worktree), "primary.example")
+            bare = f"worktree {primary}.git\0bare\0\0worktree {worktree}\0HEAD def\0\0"
+            with patch.object(descriptors, "_git_output", return_value=bare), \
+                 patch.object(core, "load_project_config", return_value={"kind": "compose"}):
+                self.assertEqual(sr.deploy_target_slug(worktree), "primary.example")
+            with patch.object(core, "load_project_config", return_value={
+                    "kind": "compose", "slug": "primary.example", "deploySlug": "legacy.example"}):
+                self.assertEqual(sr.deploy_target_slug(worktree), "legacy.example")
+
     def test_wordpress_slug_does_not_move_the_deploy_path(self):
         core = sr._core()
         with patch.object(core, "load_project_config",
@@ -4754,8 +4778,29 @@ class TestDeployEnsureExpose(unittest.TestCase):
             "/usr/local/bin/sb --instance demo-default wp plugin activate demo",
             command,
         )
-        self.assertIn("rm -f", command)
-        self.assertNotIn("rm -rf", command)
+        self.assertIn("ln -sT --", command)
+        self.assertNotIn("rm -", command)
+
+    def test_remote_root_fallback_keeps_an_existing_nested_plugin_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / "demo"
+            nested = root / "plugins/demo"
+            nested.mkdir(parents=True)
+            link = home / "runtime/wp-demo-default/wp-content/plugins/demo"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(nested)
+
+            def run_fixture(_remote, command, **_kwargs):
+                return run_test_process(["/bin/sh", "-c", command], capture_output=True, text=True)
+
+            with patch.object(sr, "resolve_sandbox_home", return_value=str(home)), \
+                 patch.object(sr, "remote_sb_path", return_value="/usr/bin/false"), \
+                 patch.object(sr, "ssh_run", side_effect=run_fixture) as run:
+                sr.activate_remote_plugin({}, str(root), "demo-default", "demo")
+
+            self.assertEqual(link.readlink(), nested)
+            run.assert_called_once()
 
     def test_remote_plugin_activation_refuses_an_unmounted_source(self):
         remote = {"ssh": "ubuntu@example.test"}
@@ -4792,12 +4837,23 @@ class TestDeployEnsureExpose(unittest.TestCase):
         )
 
     def test_deploy_can_ensure_activate_and_expose_remote_instance(self):
+        self._assert_deploy_ensure_and_expose()
+
+    def test_deploy_preserves_a_declared_nested_plugin_binding(self):
+        self._assert_deploy_ensure_and_expose(plugin_path="./plugins/demo")
+
+    def _assert_deploy_ensure_and_expose(self, plugin_path=None):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             (root / ".git").mkdir()
-            (root / "sandbox.config.json").write_text(
-                '{"slug":"demo","plugins":{"demo":"."}}'
-            )
+            descriptor = {"slug": "demo"}
+            pconf = {"root": str(root), "slug": "demo"}
+            if plugin_path:
+                descriptor["plugins"] = {"demo": plugin_path}
+                pconf["plugins_resolved"] = {
+                    "demo": {"source": {"kind": "path", "value": plugin_path}, "active": True},
+                }
+            (root / "sandbox.config.json").write_text(json.dumps(descriptor))
             with _patched_config_local(root / "sandbox.local.yml"):
                 sr.put_remote("myvps", ssh="ubuntu@1.2.3.4", provisioned=True)
                 args = self._exposure_args(root)
@@ -4810,8 +4866,7 @@ class TestDeployEnsureExpose(unittest.TestCase):
                 }
                 sc = deploy_cmd._core()
                 with self._exposure_owners(root) as owners, \
-                     patch.object(sc, "load_project_config",
-                                  return_value={"root": str(root), "slug": "demo"}), \
+                     patch.object(sc, "load_project_config", return_value=pconf), \
                      patch.object(sr, "ensure_deploy_repo", return_value="/remote/demo"), \
                      patch.object(sr, "current_branch", return_value="main"), \
                      patch.object(sr, "push_commits", return_value="a" * 40), \
@@ -4850,9 +4905,12 @@ class TestDeployEnsureExpose(unittest.TestCase):
                     creation_context=owners.context,
                     expected_incarnation=owners.receipt["instance_incarnation_id"],
                 )
-                mock_activate.assert_called_once_with(
-                    sr.get_remote("myvps"), "/remote/demo", "demo", "demo"
-                )
+                if plugin_path:
+                    mock_activate.assert_not_called()
+                else:
+                    mock_activate.assert_called_once_with(
+                        sr.get_remote("myvps"), "/remote/demo", "demo", "demo"
+                    )
                 mock_route.assert_called_once_with(
                     sr.get_remote("myvps"), "default-demo.sandbox.asb.bd", 8188
                 )

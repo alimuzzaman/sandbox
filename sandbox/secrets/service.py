@@ -113,7 +113,7 @@ def load_secret_project_descriptor(root):
 class SecretService:
     def __init__(self, registry: SourceRegistry, audit: SecretAudit, *, revision_key_path,
                  use_profiles=None, provider_adapter=None, credential_store=None,
-                 hosting_profiles=None):
+                 hosting_profiles=None, hosting_use_profiles=None):
         self.registry = registry
         self.audit = audit
         self.revision_key_path = revision_key_path
@@ -122,6 +122,7 @@ class SecretService:
         self.credential_store = credential_store
         from types import MappingProxyType
         self.hosting_profiles = MappingProxyType(dict(hosting_profiles or {}))
+        self.hosting_use_profiles = MappingProxyType(dict(hosting_use_profiles or {}))
 
     @staticmethod
     def _field(value, *names, default=None):
@@ -713,7 +714,48 @@ class SecretService:
             raise SecretBrokerError(code, "hosting source is unavailable")
         return result
 
+    def resolve_hosting_items(self, selections, *, project: str, environment: str) -> dict[str, str]:
+        """Return exact items to the trusted hosting resolver through this internal port."""
+        from .models import SecretOutcomeCode
+
+        approved = []
+        for reference, profile_name, destination in selections:
+            profile = self.hosting_use_profiles.get(profile_name)
+            if (profile is None or (profile.project, profile.environment, profile.destination)
+                    != (project, environment, destination)):
+                raise SecretBrokerError("hosting_profile_denied", "hosting use profile does not match the target")
+            policy = self.registry.policy(profile.source)
+            self._require_infisical(policy)
+            if profile.key != self._provider_key(policy):
+                raise SecretBrokerError("hosting_profile_denied", "hosting use profile does not match its source")
+            approved.append((reference, profile_name, profile, policy))
+
+        safe_codes = {code.value for code in SecretOutcomeCode}
+
+        def read(policy):
+            value, failure = _bounded_call(lambda: self._provider_read(policy))
+            if failure is not None:
+                code = failure.code if failure.code in safe_codes else "operation_failed"
+                raise SecretBrokerError(code, "registered hosting item could not be read")
+            if not value:
+                raise SecretBrokerError("item_unavailable", "registered hosting item is empty")
+            # The private hosting env-file is consumed by Compose and the
+            # existing shell-compatible parser. Use their common literal subset.
+            if any(ord(char) < 32 or ord(char) == 127 or char in "'\\" for char in value):
+                raise SecretBrokerError("response_invalid", "registered hosting item is not supported text")
+            return value
+
+        values = {}
+        for reference, profile_name, profile, policy in approved:
+            values[reference] = self._operate(
+                "hosting_item_use", profile.source, (profile.key,), "hosting",
+                lambda _correlation: read(policy), profile=profile_name,
+            )
+        return values
+
     def use_profile(self, profile_name: str, *, surface: str = "mcp") -> dict:
+        if profile_name in self.hosting_use_profiles:
+            raise SecretBrokerError("profile_denied", "this use profile is restricted to its hosting target")
         profile = self.use_profiles.get(profile_name)
         if profile is None:
             raise SecretBrokerError("profile_unknown", "secret use profile is not registered")

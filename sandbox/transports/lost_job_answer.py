@@ -1,0 +1,117 @@
+"""Find the job of a remote submission whose answer was lost or did not match.
+
+This runs on the controller only. It sends the ``job-list`` and ``job-status``
+reads every supported runtime already serves, so nothing sent to or returned by
+the runtime changes. It never submits. A request without an id cannot be found
+again: the id is part of what was submitted, so none can be added afterwards.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import shlex
+import time
+
+LOOKUP_SECONDS = 20
+LOOKUP_ROWS = 200
+
+
+def pinned(transport, remote: dict):
+    """The same transport, bound to the registration the submission used.
+
+    The alias may name another server by now, so it is not resolved again.
+    """
+    view = copy.copy(transport)
+    view.remote_lookup = lambda _name: remote
+    return view
+
+
+def lookup_command(submission) -> str:
+    """The command that lists this project's jobs on the submission's remote."""
+    identity = submission.project_identity
+    known = isinstance(identity, str) and re.fullmatch(r"(?:project:)?[a-f0-9]{64}", identity)
+    command = shlex.join(["sb", "job-list", "--remote", submission.remote_name,
+                          *(["--project-identity", identity] if known else []),
+                          "--limit", str(LOOKUP_ROWS), "--json"])
+    return command + (f"  # find request_id={submission.request_id}" if submission.request_id else "")
+
+
+def _receipt(state: dict, submission, argv: list[str], source: dict) -> dict | None:
+    """The receipt of a retained job, or None unless it is this exact submission."""
+    from sandbox.application.job_service import JobService
+    from sandbox.jobs.acceptance import require_retained_acceptance
+    from sandbox.transports.remote_jobs import _require_submission_ack
+    try:
+        sent = (("kind", submission.kind), ("target_kind", "local"),
+                ("project_identity", submission.project_identity),
+                ("workspace_label", submission.workspace_label),
+                ("cwd_relative", submission.cwd_relative),
+                ("output_profile", submission.output_profile))
+        if any(state.get(key) != value for key, value in sent) or json.loads(state["command_json"]) != argv:
+            return None
+        receipt = JobService._accepted(state, replay=True)
+        # The checks a direct answer has to pass.
+        _require_submission_ack(receipt, expected_policy={
+            "profile": submission.execution_profile,
+            "deadline_seconds": submission.deadline_seconds,
+            "deadline_source": submission.deadline_source,
+            "deadline_reminder": submission.deadline_reminder,
+            "stall_seconds": submission.stall_seconds,
+            "cancel_grace_seconds": submission.cancel_grace_seconds,
+            "cancel_on_stall": submission.cancel_on_stall,
+            "cleanup_policy": submission.cleanup_policy,
+            "provenance": dict(submission.execution_policy_provenance or {}),
+        })
+        require_retained_acceptance(receipt, request_id=submission.request_id, source=source)
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        return None
+    return receipt
+
+
+def _look_up(view, submission, argv: list[str], source: dict) -> tuple[str, dict | None]:
+    """``(what the ledger showed, receipt or failed job)`` from one bounded lookup."""
+    from sandbox.jobs.models import validate_ack_job_id
+    from sandbox.transports.remote_jobs import _decode_job_page
+    deadline = time.monotonic() + LOOKUP_SECONDS
+    page = _decode_job_page(view.control(
+        submission.remote_name,
+        ["job-list", "--limit", str(LOOKUP_ROWS), "--project-identity", submission.project_identity],
+        deadline=deadline))
+    rows = [row for row in page["jobs"] if row.get("request_id") == submission.request_id]
+    if len(rows) != 1:
+        return ("ambiguous" if rows else "no_match"), None
+    job_id = validate_ack_job_id(rows[0].get("job_id"))
+    state = view.control(submission.remote_name, ["job-status", job_id], deadline=deadline)
+    receipt = _receipt(state, submission, argv, source) if state.get("job_id") == job_id else None
+    if receipt is None:
+        return "mismatch", None
+    if state.get("termination_reason") == "supervisor_launch_failed":
+        # The server recorded the job but its command never ran. That answer
+        # was an error, and it stays one.
+        return "launch_failed", {"recorded_job_id": job_id}
+    return "found", {**receipt, "receipt_recovered": True}
+
+
+def recover(transport, remote: dict, submission, argv: list[str], source: dict,
+            error: Exception, *, refused: bool = False) -> dict:
+    """The original job's receipt, else raise ``error`` with how to look it up.
+
+    ``refused``: the server gave a typed refusal, so no answer was lost.
+    ``detail.lookup`` says what the ledger showed: ``no_match``, ``ambiguous``,
+    ``mismatch``, ``launch_failed``, or ``failed`` when it could not be read.
+    ``no_match`` proves nothing: the server may still be accepting the job.
+    """
+    # A server CLI job has its own admission deadline and its own recovery text.
+    if submission.kind != "server-cli":
+        extra = {"lookup_cmd": lookup_command(submission)}
+        if submission.request_id and not refused:
+            try:
+                outcome, found = _look_up(pinned(transport, remote), submission, argv, source)
+            except Exception:  # noqa: BLE001 - the lost answer is reported either way
+                outcome, found = "failed", None
+            if outcome == "found":
+                return found
+            extra.update(found or {}, lookup=outcome)
+        error.detail = {**(error.detail or {}), **extra}
+    raise error from error.__cause__

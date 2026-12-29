@@ -482,6 +482,8 @@ class SubmitTests(_Base):
             def accept():
                 return SimpleNamespace(returncode=1, stdout='{"ok":false,"error":"stop here"}', stderr="")
             return self.answer(words, accept)
+        if "job-list" in words:  # The read-only lookup after a lost answer.
+            return SimpleNamespace(returncode=255, stdout="", stderr="")
 
         def run():
             return subprocess.run([sys.executable if word == "python3" else word for word in words],
@@ -509,8 +511,8 @@ class SubmitTests(_Base):
             SourceIdentity("sha256:" + "0" * 64), remote_name="box", request_id="req-1"))
 
     def kinds(self):
-        return ["job-start" if "job-start" in words else words[words.index("-m") + 1].rpartition(".")[2]
-                for words in self.commands]
+        return [next((verb for verb in ("job-start", "job-list") if verb in words), None)
+                or words[words.index("-m") + 1].rpartition(".")[2] for words in self.commands]
 
     def staged(self):
         return next(path for path in self.repository.parent.iterdir() if path.name.startswith("app-workspace-"))
@@ -593,7 +595,8 @@ class SubmitTests(_Base):
         with self.assertRaises(RemoteJobTransportError) as caught:
             self.submit()
         self.assertEqual(caught.exception.detail["acceptance"], "unknown")
-        self.assertEqual((self.kinds(), self.pushes), (["staged_source", "job-start"], 1))
+        self.assertEqual(self.kinds()[:2], ["staged_source", "job-start"])
+        self.assertEqual((set(self.kinds()[2:]), self.pushes), ({"job-list"}, 1))
 
     def test_a_workspace_busy_for_a_moment_is_asked_again_without_a_second_push(self):
         busy = [{"busy_cause": "checkout_guard_held"}]

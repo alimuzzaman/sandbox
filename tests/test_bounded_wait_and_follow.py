@@ -125,6 +125,46 @@ class BudgetTests(unittest.TestCase):
         self.assertLess(len(reads), 365)
         self.assertGreaterEqual(clock.now - start, 7200)
 
+    def test_failed_status_reads_do_not_end_the_wait(self):
+        clock = FakeClock()
+        lost = ObservationReadError("reset")
+        unknown = {"ok": False, "job_id": PARENT, "lifecycle": "unknown"}
+        summary = observer({PARENT: [parent_state("running"), *[lost] * 5, *[unknown] * 5,
+                                     parent_state()]}, clock).observe(PARENT, budget_seconds=900)
+        self.assertEqual((summary["ok"], summary["status"]), (True, "succeeded"))
+
+    def test_status_that_stays_unreadable_ends_at_the_limit_with_the_resume_command(self):
+        clock = FakeClock()
+        summary = observer({PARENT: [ObservationReadError("reset")]}, clock).observe(
+            PARENT, budget_seconds=900)
+        self.assertEqual(summary["status"], "observation_unavailable")
+        self.assertEqual(wait_failure_exit_code(summary), PENDING_EXIT_CODE)
+        self.assertEqual(summary["resume_cmd"],
+                         f"sb job-status {PARENT} --remote vps --wait --follow-children")
+        self.assertGreaterEqual(clock.now, 890)
+
+    def test_a_settled_read_failure_ends_the_wait_early(self):
+        for answer in (ObservationReadError("job not found", settled=True),
+                       {"ok": False, "lifecycle": "unknown", "observation_settled": True}):
+            with self.subTest(answer=type(answer).__name__):
+                clock = FakeClock()
+                summary = observer({PARENT: [answer]}, clock).observe(PARENT, budget_seconds=900)
+                self.assertEqual(wait_failure_exit_code(summary), PENDING_EXIT_CODE)
+                self.assertLess(clock.now, 60)
+
+    def test_remote_status_marks_only_settled_failures(self):
+        def status(record, result=None):
+            return RemoteJobTransport(
+                deploy=lambda *_a, **_k: None, ssh_run=lambda *_a, **_k: result,
+                remote_lookup=lambda _name: record).status("vps", PARENT)
+        ready = {"provisioned": True}
+        missing = SimpleNamespace(returncode=1, stderr="", stdout=json.dumps(
+            {"ok": False, "code": "job_not_found", "error": "no such job"}))
+        lost = SimpleNamespace(returncode=255, stderr="reset", stdout="")
+        self.assertTrue(status(None)["observation_settled"])
+        self.assertTrue(status(ready, missing)["observation_settled"])
+        self.assertNotIn("observation_settled", status(ready, lost))
+
     def test_progress_and_a_child_reset_backoff(self):
         clock = FakeClock()
         reads = {PARENT: [parent_state("queued")] * 3
@@ -198,7 +238,9 @@ class AcceptanceUnknownTests(unittest.TestCase):
         with patch.object(transport, "_prepare_workspace", return_value="/srv/p-unit"):
             with self.assertRaises(RemoteJobTransportError) as caught:
                 transport._submit_deployed({"provisioned": True}, deployed, submission)
-        self.assertEqual(caught.exception.detail, {"acceptance": "unknown", "request_id": "req-lost"})
+        detail = caught.exception.detail
+        self.assertEqual((detail["acceptance"], detail["request_id"], detail["lookup"]),
+                         ("unknown", "req-lost", "failed"))
 
         from sandbox.application.job_wait import acceptance_unknown_from_error, is_acceptance_unknown
         self.assertTrue(is_acceptance_unknown(caught.exception))
@@ -211,6 +253,7 @@ class AcceptanceUnknownTests(unittest.TestCase):
         self.assertEqual(payload["request_id"], "req-lost")
         self.assertIn("--request-id req-lost", payload["next_step"])
         self.assertIn("req-lost", payload["lookup_cmd"])
+        self.assertIn(payload["lookup_cmd"], message)
 
     def test_acceptance_unknown_without_request_id_still_refuses_to_claim(self):
         payload = acceptance_unknown(request_id=None, remote="vps")

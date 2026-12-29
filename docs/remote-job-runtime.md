@@ -192,8 +192,11 @@ limited by the resolved job deadline plus a five-second status-observation
 allowance. Retrieving the final output page can add at most one bounded
 25-second transport call, so the total caller wait is at most the resolved job
 deadline plus 30 seconds after acceptance. Live status and output requests also
-have finite transport timeouts. If the caller cannot observe a terminal result,
-it exits nonzero and prints the accepted job ID for later inspection. `--detach`
+have finite transport timeouts. A failed status read, or a failed page of live
+output, does not end the wait. If the status is still unreadable at the limit, the
+command exits 75 and prints the `resume_cmd`. A job that is readable but not finished
+by then, or a final output page that cannot be read, exits 1 with the accepted job
+ID. `--detach`
 returns the accepted job ID immediately; wait for it with the receipt's `resume_cmd`.
 
 ### Wait for a job with one command
@@ -209,6 +212,11 @@ Plain output prints them on stderr, so stdout keeps the bare job ID.
 
 Both exit 0 when the job and its children succeeded, 1 when one failed, and 75 when the
 job is still running or status reads are unavailable. After 75, run `resume_cmd` again.
+A failed status read means "not known yet", so the wait goes on to its limit. Only an
+answer that will not change ends it after four reads: no such job, no such remote, or a
+refused or unapproved Tailscale SSH login.
+`sb test --remote NAME --wait` also exits 75 when a read failed and no later read showed
+the end of the job.
 `job-start --wait` prints the accepted job ID and resume command on stderr before it
 starts waiting, including with `--json`, so an interrupted wait can be resumed.
 `--wait-timeout` is another name for `--max-seconds`. Remote status reads start at
@@ -705,6 +713,32 @@ is below the reserve of job storage refuses with `job_storage_low` before it wri
 a job. The controller shows that message but still reports the acceptance as
 `unknown`.
 Inspect remote job state before replaying the request.
+
+### When the answer to a submission is lost
+
+The connection can drop after the server accepted a job, or the answer can fail its
+checks. If the submission had a `--request-id`, `sb` then looks for that ID once: one
+`job-list` for the project and one `job-status`, at most 20 seconds together, on the
+server registration the submission used. It never submits again.
+
+When exactly one job has the ID and its kind, project, workspace, folder, command,
+output profile, execution policy and source match what was sent, the command goes on
+with that job's receipt, marked `receipt_recovered: true`. Otherwise the acceptance
+stays `unknown`. The error then has `detail.lookup_cmd`, the `sb job-list` command that
+lists the project's jobs on that remote, and `detail.lookup`:
+
+| `lookup` | Meaning |
+|---|---|
+| `no_match` | none of the project's latest 200 jobs has the ID; the server may still be accepting it, so look again before you replay |
+| `ambiguous` | more than one job has the ID |
+| `mismatch` | a job has the ID but differs from what was sent |
+| `launch_failed` | the server recorded `detail.recorded_job_id`, but its command did not run |
+| `failed` | the server could not be read |
+
+Without a request ID there is nothing to search for, so only `lookup_cmd` is given.
+`job-start` makes an ID when you give none; `exec --remote` uses only the one you pass,
+and `test --remote` sends none. After a typed refusal no lookup runs, because the answer
+was not lost. `host` commands on a joined remote have [their own recovery](#a-server-cli-command-that-was-not-sent).
 
 Queued jobs expose advisory scheduler evidence in `job-status --json` and the
 acceptance envelope. `queue.position` follows durable acceptance order, while

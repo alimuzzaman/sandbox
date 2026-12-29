@@ -1,8 +1,12 @@
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import subprocess
+import tempfile
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 from types import SimpleNamespace
 from pathlib import Path
@@ -1176,3 +1180,216 @@ class RemoteJobTransportTests(unittest.TestCase):
         self.assertIsNone(public.__cause__)
         self.assertIsNone(public.__context__)
         self.assertFalse(fixture in repr(public))
+
+
+class LostJobReplyTests(unittest.TestCase):
+    """A lost ``job-start`` answer: one read-only lookup, never a second submission.
+
+    The server side is a real SQLite ledger read through the real ``job-list``
+    and ``job-status`` commands.
+    """
+
+    PROJECT = "project:" + "c" * 64
+
+    def setUp(self):
+        from sandbox.application.job_service import JobService
+        from sandbox.jobs.registry import JobRepository
+        from sandbox.jobs.storage import JobStorage
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repository = JobRepository(root / "jobs.sqlite")
+        self.addCleanup(self.repository.close)
+        self.service = JobService(self.repository, JobStorage(root, free_disk_reserve=0), None,
+                                  launcher=lambda _descriptor: None)
+        self.source = SourceIdentity("sha256:deployed", "a" * 40, "b" * 64, "sha256:" + "e" * 64)
+        self.server = JobSubmission("test", "/srv/server", self.PROJECT, "local", "unit",
+                                    ("echo", "ok"), 60, self.source, request_id="once")
+        self.client = replace(self.server, target_kind="remote", remote_name="box",
+                              project_root="/project", source=SourceIdentity("caller"))
+        self.deployed = {"target_path": "/srv/server", "identity": self.source.identity,
+                         "commit": self.source.commit, "dirty_digest": self.source.dirty_digest,
+                         "dirty": True, "content_digest": self.source.content_digest}
+        self.record = {"provisioned": True, "ssh_host": "first",
+                       "capabilities": ["job.exec", "job.execution-policy.v1",
+                                        "job.acceptance-receipt.v1", "job.source-content.v1"]}
+        self.registered = self.record
+        self.calls = []
+        self.reply = subprocess.TimeoutExpired("fixture", 1)
+        self.on_start = lambda: None
+        self.replies = {}  # Recorded answers of an older runtime, by command.
+        self.transport = RemoteJobTransport(
+            deploy=lambda *_args, **_kwargs: self.deployed, ssh_run=self.ssh,
+            remote_lookup=lambda _name: self.registered)
+        self.enterContext(patch.object(
+            self.transport, "_prepare_workspace", return_value="/srv/server"))
+
+    def accept(self, **changes):
+        return self.repository.accept(replace(self.server, **changes))[0]
+
+    def ssh(self, record, command, **_kwargs):
+        verb = next(name for name in ("job-start", "job-list", "job-status") if name in command)
+        self.calls.append((verb, record["ssh_host"]))
+        if verb == "job-start":
+            self.on_start()
+            if isinstance(self.reply, BaseException):
+                raise self.reply
+            return self.reply
+        if verb in self.replies:
+            answer = self.replies[verb]
+            if isinstance(answer, BaseException):
+                raise answer
+            return SimpleNamespace(returncode=0, stdout=json.dumps(answer), stderr="")
+        return SimpleNamespace(returncode=0, stdout=self.ledger(verb), stderr="")
+
+    def ledger(self, verb):
+        from sandbox.commands import jobs_runtime
+        output = io.StringIO()
+        with patch.object(jobs_runtime, "durable_job_dependencies",
+                          return_value={"job_service": self.service}), \
+                contextlib.redirect_stdout(output):
+            if verb == "job-list":
+                jobs_runtime.cmd_job_list(None, SimpleNamespace(
+                    json=True, remote=None, limit=200, project_identity=self.PROJECT))
+            else:
+                jobs_runtime.cmd_job_status(None, SimpleNamespace(
+                    json=True, remote=None, job_id=self.job_id))
+        return output.getvalue()
+
+    def verbs(self):
+        return [verb for verb, _host in self.calls]
+
+    def assert_unknown(self, lookup, client=None):
+        with self.assertRaises(RemoteJobTransportError) as caught:
+            self.transport.submit(client or self.client)
+        self.assertFalse(caught.exception.retryable)
+        detail = caught.exception.detail
+        self.assertEqual(detail["acceptance"], "unknown")
+        self.assertEqual(detail.get("lookup"), lookup)
+        self.assertTrue(detail["lookup_cmd"].startswith(
+            f"sb job-list --remote box --project-identity {self.PROJECT} --limit 200 --json"))
+        self.assertEqual(self.verbs().count("job-start"), 1)
+        return detail
+
+    def test_a_lost_answer_returns_the_accepted_jobs_receipt(self):
+        row = self.accept()
+        self.job_id = row["job_id"]
+        direct = self.service._accepted(row, replay=False)
+        bad_policy = {**direct, "execution_policy": {**direct["execution_policy"], "deadline_seconds": 9}}
+        for name, reply in {
+            "timeout": subprocess.TimeoutExpired("fixture", 1),
+            "connection": SimpleNamespace(returncode=255, stdout="", stderr="reset"),
+            "empty": SimpleNamespace(returncode=0, stdout="", stderr=""),
+            "cut short": SimpleNamespace(returncode=0, stdout='{"ok": true, "job', stderr=""),
+            "other request": SimpleNamespace(
+                returncode=0, stdout=json.dumps({**direct, "request_id": "other"}), stderr=""),
+            "other policy": SimpleNamespace(returncode=0, stdout=json.dumps(bad_policy), stderr=""),
+        }.items():
+            with self.subTest(reply=name):
+                self.calls.clear()
+                self.reply = reply
+                receipt = self.transport.submit(self.client)
+                self.assertEqual(self.verbs(), ["job-start", "job-list", "job-status"])
+                self.assertTrue(receipt["receipt_recovered"])
+                self.assertEqual(receipt["target"]["remote"], "box")
+                for key in ("job_id", "request_id", "request_digest", "source", "execution_policy"):
+                    self.assertEqual(receipt[key], direct[key], key)
+
+    def test_a_direct_answer_is_not_looked_up(self):
+        row = self.accept()
+        self.reply = SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+            self.service._accepted(row, replay=False)))
+        self.assertNotIn("receipt_recovered", self.transport.submit(self.client))
+        self.assertEqual(self.verbs(), ["job-start"])
+
+    def test_no_job_with_that_request_id_stays_unknown(self):
+        self.accept(request_id="another")
+        detail = self.assert_unknown("no_match")
+        self.assertTrue(detail["lookup_cmd"].endswith("# find request_id=once"))
+        self.assertEqual(self.verbs(), ["job-start", "job-list"])
+
+    def test_two_jobs_with_that_request_id_stay_unknown(self):
+        self.job_id = self.accept()["job_id"]
+        page = json.loads(self.ledger("job-list"))
+        page["jobs"].append({**page["jobs"][0], "job_id": "f" * 32})
+        self.replies["job-list"] = page
+        self.assert_unknown("ambiguous")
+        self.assertEqual(self.verbs(), ["job-start", "job-list"])
+
+    def test_a_job_that_differs_in_any_sent_field_stays_unknown(self):
+        source = self.source
+        for index, (name, change) in enumerate({
+            "kind": {"kind": "exec"}, "workspace": {"workspace_label": "other"},
+            "command": {"argv": ("echo", "other")}, "folder": {"cwd_relative": "sub"},
+            "deadline": {"deadline_seconds": 61}, "output profile": {"output_profile": "full"},
+            "commit": {"source": replace(source, commit="9" * 40)},
+            "changes": {"source": replace(source, dirty_digest="9" * 64)},
+            "content": {"source": replace(source, content_digest="sha256:" + "9" * 64)},
+        }.items()):
+            with self.subTest(field=name):
+                self.calls.clear()
+                client = replace(self.client, request_id=f"req-{index}")
+                self.job_id = self.accept(**{"request_id": client.request_id, **change})["job_id"]
+                self.assert_unknown("mismatch", client)
+        self.calls.clear()
+        self.job_id = self.accept()["job_id"]
+        page = json.loads(self.ledger("job-status"))
+        for key, value in (("project_identity", "project:" + "d" * 64), ("job_id", "f" * 32),
+                           ("request_digest", None), ("command_json", "not JSON")):
+            with self.subTest(status_field=key):
+                self.calls.clear()
+                self.replies["job-status"] = {**page, key: value}
+                self.assert_unknown("mismatch")
+
+    def test_the_lookup_stays_on_the_registration_that_got_the_submission(self):
+        self.job_id = self.accept()["job_id"]
+
+        def repoint():
+            self.registered = {**self.record, "ssh_host": "second"}
+        self.on_start = repoint
+        self.assertEqual(self.transport.submit(self.client)["job_id"], self.job_id)
+        self.assertEqual(self.calls, [("job-start", "first"), ("job-list", "first"),
+                                      ("job-status", "first")])
+
+    def test_the_replies_of_a_protocol_41_runtime_are_understood(self):
+        recorded = json.loads((Path(__file__).parent / "fixtures" /
+                               "job_ledger_replies_protocol_41.json").read_text())
+        self.replies = {verb: recorded[verb] for verb in ("job-list", "job-status")}
+        receipt = self.transport.submit(self.client)
+        self.assertEqual(receipt["job_id"], recorded["job-status"]["job_id"])
+        self.assertEqual(receipt["request_digest"], recorded["job-status"]["request_digest"])
+
+    def test_a_failed_lookup_keeps_the_first_error(self):
+        self.replies["job-list"] = subprocess.TimeoutExpired("fixture", 1)
+        self.assert_unknown("failed")
+        self.replies["job-list"] = {"ok": True, "unexpected": []}
+        self.calls.clear()
+        self.assert_unknown("failed")
+
+    def test_a_typed_refusal_is_an_answer_and_is_not_looked_up(self):
+        self.accept()
+        self.reply = SimpleNamespace(returncode=1, stderr="", stdout=json.dumps(
+            {"ok": False, "code": "job_storage_low", "error": "disk is full"}))
+        self.assert_unknown(None)
+        self.assertEqual(self.verbs(), ["job-start"])
+
+    def test_without_a_request_id_nothing_is_read_and_the_command_is_named(self):
+        detail = self.assert_unknown(None, replace(self.client, request_id=None))
+        self.assertNotIn("request_id=", detail["lookup_cmd"])
+        self.assertEqual(self.verbs(), ["job-start"])
+
+    def test_a_job_whose_supervisor_did_not_start_stays_an_error(self):
+        from sandbox.jobs.models import Lifecycle
+        self.job_id = self.accept()["job_id"]
+        self.repository.transition(self.job_id, Lifecycle.FAILED,
+                                   termination_reason="supervisor_launch_failed")
+        self.assertEqual(self.assert_unknown("launch_failed")["recorded_job_id"], self.job_id)
+
+    def test_the_human_error_names_the_lookup_command(self):
+        from sandbox.commands.jobs_runtime import _remote_job_transport_failure
+        with self.assertRaises(RemoteJobTransportError) as caught:
+            self.transport.submit(self.client)
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error), self.assertRaises(SystemExit) as ended:
+            _remote_job_transport_failure(
+                caught.exception, SimpleNamespace(remote="box", json=False), "job-start")
+        self.assertEqual(ended.exception.code, 1)
+        self.assertIn(caught.exception.detail["lookup_cmd"], error.getvalue())

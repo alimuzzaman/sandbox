@@ -8,8 +8,10 @@ Three non-terminal outcomes stay distinct:
 
 * ``pending``: the receipt is proven and the job is still running when the
   budget ends. ``resume_cmd`` continues the wait.
-* ``observation_unavailable``: the receipt is proven but status reads kept
-  failing. ``resume_cmd`` is still safe; the submission is never replayed.
+* ``observation_unavailable``: the receipt is proven but the last status reads
+  failed. A failed read means "not known yet", so the wait goes on to its limit;
+  only a settled failure (no such job, an unknown remote, a refused login)
+  ends it earlier. ``resume_cmd`` is still safe; the submission is never replayed.
 * ``acceptance_unknown``: admission itself was not proven. Nothing is claimed
   accepted; the caller looks the request up by its ``request_id``.
 
@@ -54,7 +56,7 @@ MAX_READ_INTERVAL = 20.0
 PENDING_EXIT_CODE = 75
 RESUMABLE = frozenset({"pending", "observation_unavailable"})
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "interrupted"})
-# Consecutive failed status reads tolerated before the observer stops early.
+# Consecutive settled read failures before the observer stops early.
 MAX_READ_FAILURES = 4
 TAIL_BYTES = 2000
 
@@ -64,7 +66,21 @@ ReadTail = Callable[..., object]
 
 
 class ObservationReadError(RuntimeError):
-    """A status read failed; the job may still be fine."""
+    """A status read failed; the job may still be fine.
+
+    ``settled``: asking again cannot give another answer.
+    """
+
+    def __init__(self, message: str = "", *, settled: bool = False) -> None:
+        super().__init__(message)
+        self.settled = settled
+
+
+def mark_settled(payload: dict, exc: BaseException) -> dict:
+    """Say in a failed status read that asking again cannot change the answer."""
+    if getattr(exc, "settled", False):
+        payload["observation_settled"] = True
+    return payload
 
 
 def clamp_wait_seconds(value: object, *, default: int = WAIT_DEFAULT_SECONDS) -> int:
@@ -178,6 +194,12 @@ def _read_failed(state: object) -> bool:
     return state.get("lifecycle") in (None, "unknown")
 
 
+def status_unread(state: object) -> bool:
+    """Whether a remote status read failed in a way that another read may not."""
+    return state is None or (isinstance(state, dict) and state.get("ok") is False
+                             and state.get("observation_settled") is not True)
+
+
 def _decoded_result(state: dict) -> dict:
     value = state.get("result")
     if value is None:
@@ -223,18 +245,27 @@ class JobObserver:
         # The parent's last good status read, kept for callers that also
         # report the raw retained snapshot.
         self.last_state: dict | None = None
+        self._settled = False  # whether the last failed read was a settled one
 
     # -- reads -----------------------------------------------------------
     def _read(self, job_id: str, deadline: float) -> dict | None:
         remaining = deadline - self.clock()
+        self._settled = False
         if remaining <= 0:
             return None
         try:
             options = {"budget_seconds": remaining} if self.bounded_reads else {}
             state = self.read_status(job_id, **options)
-        except ObservationReadError:
+        except ObservationReadError as exc:
+            self._settled = exc.settled
             return None
-        return None if _read_failed(state) else state
+        return self._checked(state)
+
+    def _checked(self, state: object) -> dict | None:
+        if not _read_failed(state):
+            return state
+        self._settled = isinstance(state, dict) and state.get("observation_settled") is True
+        return None
 
     def _tail(self, job_id: str, deadline: float) -> str | None:
         remaining = deadline - self.clock()
@@ -250,28 +281,29 @@ class JobObserver:
                         first: dict | None = None) -> tuple[str, dict | None]:
         """Return ("terminal"|"pending"|"unavailable", last good state)."""
         last_good = None
-        failures = 0
+        failures = settled = 0
         progress = None
         interval = self.interval
         offered = first
         while offered is not None or self.clock() < deadline:
             if offered is not None:
-                state = None if _read_failed(offered) else offered
+                state = self._checked(offered)
                 offered = None
             else:
                 state = self._read(job_id, deadline)
             if state is None:
                 failures += 1
-                if failures >= self.max_read_failures:
+                settled = settled + 1 if self._settled else 0
+                if settled >= self.max_read_failures:
                     break
-                delay = self.interval * 2 ** (failures - 1)
+                delay = min(MAX_READ_INTERVAL, self.interval * 2 ** min(failures - 1, 10))
                 interval = self.interval
                 progress = None
             elif state.get("lifecycle") in TERMINAL:
                 return "terminal", self._with_digest(job_id, state, deadline) if last_good else state
             else:
                 last_good = state
-                failures = 0
+                failures = settled = 0
                 observed = (state.get("lifecycle"), state.get("health"), state.get("phase"))
                 interval = (min(MAX_READ_INTERVAL, interval * 2)
                             if self.remote and observed == progress else self.interval)
@@ -464,7 +496,22 @@ def acceptance_unknown_from_error(exc: BaseException, *, request_id: str | None,
     """The JSON payload and the human line for a lost acknowledgement."""
     payload = acceptance_unknown(request_id=request_id, remote=remote,
                                  error_code=getattr(exc, "code", None), error=str(exc)[:500])
-    return payload, f"{payload['status']}: {payload['error']}. {payload['next_step']}"
+    detail = getattr(exc, "detail", None) or {}
+    for key in ("lookup", "lookup_cmd", "recorded_job_id"):
+        if detail.get(key):
+            payload[key] = detail[key]
+    return payload, (f"{payload['status']}: {payload['error']}. {payload['next_step']}"
+                     + lookup_hint({"detail": detail}))
+
+
+def lookup_hint(payload: dict) -> str:
+    """The sentence naming the lookup command of a lost job answer, or nothing."""
+    detail = payload.get("detail")
+    if not isinstance(detail, dict):
+        return ""
+    recorded, command = detail.get("recorded_job_id"), detail.get("lookup_cmd")
+    return ((f" The server recorded job {recorded}, but its command did not run." if recorded else "")
+            + (f" Look it up with: {command}" if command else ""))
 
 
 def wait_for_receipt(accepted: dict, observer: JobObserver, *, budget_seconds: object,

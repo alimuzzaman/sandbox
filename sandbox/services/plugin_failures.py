@@ -61,11 +61,17 @@ def required_plugins(plugin: Path) -> list[str]:
     return []
 
 
-def _blocked_directory(source: Path) -> tuple[Path, str] | None:
-    """First directory on the way to ``source`` the web user cannot pass."""
+def _blocked_directory(source: Path, mounts: list[Path]) -> tuple[Path, str] | None:
+    """First mounted directory on the way to ``source`` the web user cannot pass.
+
+    Docker creates the folders above a bind mount itself, so the host modes of
+    those (often a private home directory) say nothing about the container.
+    """
     try:
         resolved = source.resolve(strict=True)
         for directory in [*reversed(resolved.parents), resolved]:
+            if not any(directory.is_relative_to(mount) for mount in mounts):
+                continue
             mode = directory.stat().st_mode
             if directory == resolved and stat.S_ISDIR(mode):
                 if mode & 0o005 != 0o005:
@@ -130,7 +136,8 @@ def _fatal_reason(output: str, slug: str, plugin: Path) -> str:
 def describe(slug: str, *, wanted: str, status: str | None, states_known: bool,
              plugin: Path, kind: str, declared: Path | None, output: str,
              installed: bool, inactive_requirements: list[str],
-             declared_active: set[str], instance: str, project_dir: str) -> dict[str, str]:
+             declared_active: set[str], mounts: list[Path], instance: str,
+             project_dir: str) -> dict[str, str]:
     """Return ``{plugin, code, reason, fix}`` for one unresolved plugin.
 
     ``output`` is the output of the last command run for this plugin alone and
@@ -172,7 +179,7 @@ def describe(slug: str, *, wanted: str, status: str | None, states_known: bool,
                           f"no PHP file directly in {shown} has a `Plugin Name:` header",
                           f"point {key} in the project config at the folder that holds "
                           "the main plugin file")
-        blocked = _blocked_directory(plugin)
+        blocked = _blocked_directory(plugin, mounts)
         if blocked:
             return result(
                 "source_not_readable",

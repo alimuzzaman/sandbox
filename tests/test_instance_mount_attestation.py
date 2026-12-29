@@ -343,6 +343,51 @@ class TestSourceMountAttestation(unittest.TestCase):
             self.assertEqual(policy, expected)
             self.assertEqual(block["extra_mounts"], expected[1:])
 
+    def test_remote_nested_plugin_bind_sees_new_files_after_workspace_refresh(self):
+        from sandbox.workspaces.checkout import materialize, plan_materialization
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            deploy = base / "deploy-src"
+            source = deploy / "fixture"
+            root = deploy / "fixture-workspace-0123456789abcd"
+            plugin = source / "release/bundle"
+            plugin.mkdir(parents=True)
+            entrypoint = plugin / "bundle.php"
+            entrypoint.write_text("old")
+            plugins_home = base / "plugins-home"
+            plugins_home.mkdir()
+            external = base / "external/vendor"
+            external.mkdir(parents=True)
+            (plugin / "vendor").symlink_to(external, target_is_directory=True)
+            materialize(plan_materialization(source, root))
+
+            pconf = {"plugins_resolved": {
+                "bundle": {"source": {"kind": "path", "value": "./release/bundle"}},
+            }}
+            cfg = {"defaults": {"plugins_home": str(plugins_home)}}
+            ports = {"wordpress_port": 8181, "db_port": 3307, "mailpit_port": 8026}
+            with mock.patch.object(_instances, "BASE", base), \
+                    mock.patch.object(_instances, "_local_yaml", return_value={}):
+                policy = _instances._desired_source_mounts(cfg, str(root), pconf)
+                block = _instances._build_instance_block(cfg, "fixture", str(root), pconf, ports, "nginx")
+
+            bind = root / "release"
+            self.assertEqual(block["extra_mounts"], [str(bind), str(external)])
+            self.assertEqual(policy, [str(plugins_home), *block["extra_mounts"]])
+            old_nested_inode = (bind / "bundle").stat().st_ino
+            pinned = os.open(bind, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                entrypoint.write_text("new")
+                materialize(plan_materialization(source, root))
+                self.assertNotEqual((bind / "bundle").stat().st_ino, old_nested_inode)
+                self.assertEqual(bind.stat().st_ino, os.fstat(pinned).st_ino)
+                descriptor = os.open("bundle/bundle.php", os.O_RDONLY, dir_fd=pinned)
+                with os.fdopen(descriptor) as refreshed:
+                    self.assertEqual(refreshed.read(), "new")
+            finally:
+                os.close(pinned)
+
     def test_vendor_symlink_target_covered_by_another_source_is_not_repeated(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "project"

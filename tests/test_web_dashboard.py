@@ -54,7 +54,7 @@ class TestWebDashboardRemoteSummaries(unittest.TestCase):
 OVERLAP_WINDOW = 0.5
 
 
-class JobCaptureIsolation(unittest.TestCase):
+class _DashboardJobFixture(unittest.TestCase):
     def tearDown(self):
         if _web_lock.locked():
             try:
@@ -71,6 +71,8 @@ class JobCaptureIsolation(unittest.TestCase):
             time.sleep(0.01)
         self.fail(f"job {job_id} did not finish within {timeout}s deadline")
 
+
+class JobCaptureIsolation(_DashboardJobFixture):
     def _wait_for_output(self, job_id: str, substring: str, timeout: float = 10.0) -> dict:
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -330,7 +332,7 @@ class JobCaptureIsolation(unittest.TestCase):
                     self.assertEqual(len(called), 1)
 
 
-class InstanceClaims(JobCaptureIsolation):
+class InstanceClaims(_DashboardJobFixture):
     def setUp(self):
         super().setUp()
         _web_claims.clear()

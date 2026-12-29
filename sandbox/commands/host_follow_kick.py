@@ -19,6 +19,7 @@ import sys
 import time
 
 from sandbox.application import job_wait
+from sandbox.hosting.follow import diagnostics
 
 # Without --wait only the kick itself is waited for: its 120 s limit and a start.
 KICK_SECONDS = 150
@@ -62,80 +63,100 @@ class _Server:
     @functools.cached_property
     def _jobs(self):
         from sandbox.hosting.host_wait import _observer
-        return _observer(self.remote)
+        return _observer(self.remote, include_tail=False)
 
     def kick(self, seconds: float) -> dict | None:
         """What the server's poll found; None when this is no joined remote."""
+        deadline = time.monotonic() + seconds
         if self.args.here:
             from sandbox.hosting import server_cli_here
             from sandbox.jobs.scheduler import FAST_LANE_MAX_DEADLINE_SECONDS
             self.args.timeout = self.args.timeout or FAST_LANE_MAX_DEADLINE_SECONDS
-            self.args._here_wait_seconds = max(1, seconds)
+            self.args._here_submitted, self.args._here_job_id, self.args._here_request_id = False, None, None
+            self.args._here_wait_seconds = deadline - time.monotonic()
             answer = server_cli_here.outcome(self.args)
         else:
-            answer = self._kick_remote(seconds)
+            answer = self._kick_remote(deadline)
         # A repeated kick is a new request; only the first may carry the caller's id.
         self.args.request_id = self.args._server_cli_request_id = None
         return answer
 
-    def _kick_remote(self, seconds: float) -> dict | None:
+    def _kick_remote(self, deadline: float) -> dict | None:
         from sandbox.hosting.host_wait import _last_json
         from sandbox.hosting.server_cli_dispatch import dispatch_host_if_selected
         self.args._server_cli_receipt, self.args._server_cli_submission_started = None, False
         printed = io.StringIO()
         try:
             with contextlib.redirect_stdout(printed):
-                if not dispatch_host_if_selected(self.args):
+                if not dispatch_host_if_selected(self.args, deadline=deadline):
                     return None
         except SystemExit:
             refusal = _last_json(printed.getvalue()) or {
                 "code": "follow_kick_failed",
+                "request_id": getattr(self.args, "_server_cli_request_id", None),
                 "acceptance": "unknown" if self.args._server_cli_submission_started else "not_accepted"}
-            if refusal.get("code") in _NO_ANSWER and self._too_old():
+            if refusal.get("code") in _NO_ANSWER and self._too_old(deadline):
                 refusal = {"code": "follow_kick_unsupported",
                            "error": f"the Sandbox on {self.remote} is too old for this command. Its timer still "
                                     f"looks every 5 minutes; update it with `sb remote service migrate`"}
             return {**refusal, "ok": False}
-        job_id = self.args._server_cli_receipt["job_id"]
-        ended = self.wait(job_id, seconds)
+        receipt = job_wait.with_wait_command(self.args._server_cli_receipt, self.remote)
+        job_id = receipt["job_id"]
+        accepted = {"ok": False, "acceptance": "accepted", "job_id": job_id,
+                    "request_id": receipt.get("request_id") or self.args._server_cli_request_id,
+                    "resume_cmd": receipt["resume_cmd"]}
+        try:
+            ended = self.wait(job_id, deadline - time.monotonic())
+        except Exception:  # noqa: BLE001 -- no observation can undo a confirmed receipt
+            return {**accepted, "code": "kick_observation_unavailable",
+                    "error": "the kick job's status could not be read"}
         if ended.get("status") in job_wait.RESUMABLE:
-            return {"ok": False, "acceptance": "unknown", "code": "kick_not_finished",
-                    "error": "the server has not run this kick yet"}
-        return self.result(job_id) or {
-            "ok": False, "acceptance": "unknown", "code": "kick_answer_unreadable",
+            return {**accepted, "code": "kick_not_finished",
+                    "error": "the server has not returned the kick's answer yet"}
+        return self.result(job_id, deadline - time.monotonic()) or {
+            **accepted, "code": "kick_answer_unreadable",
             "error": ended.get("error") or "the kick ran, but its answer could not be read"}
 
-    def _too_old(self) -> bool:
+    def _too_old(self, deadline: float) -> bool:
         """Asked only after a failure: without --remote the command refuses, or is not known at all."""
         from sandbox.core import _remote
         from sandbox.hosting.server_login_url import _SB
         try:
-            reply = _remote.ssh_run(_remote.get_remote(self.remote), _SB + "host follow kick --json", timeout=60)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            remote = _remote.get_remote(self.remote, budget_seconds=min(15, remaining))
+            reply = _remote.ssh_run(remote, _SB + "host follow kick --json", timeout=60, deadline=deadline)
             return reply.returncode == 2 and "invalid choice: 'kick'" in (reply.stderr or "")
         except Exception:  # noqa: BLE001 -- the first failure is the answer then
             return False
 
     def wait(self, job_id: str, seconds: float) -> dict:
-        return self._jobs[0].observe(job_id, budget_seconds=max(1, math.ceil(seconds)))
+        if seconds <= 0:
+            return {"ok": False, "status": "pending"}
+        deadline = time.monotonic() + seconds
+        return self._jobs[0].observe(job_id, budget_seconds=math.ceil(seconds), deadline=deadline)
 
-    def result(self, job_id: str) -> dict | None:
+    def result(self, job_id: str, seconds: float) -> dict | None:
         from sandbox.hosting.host_wait import _command_result
-        return _command_result(self._jobs[1], self.remote, job_id)
+        if seconds <= 0:
+            return None
+        deadline = time.monotonic() + seconds
+        return _command_result(self._jobs[1], self.remote, job_id, deadline=deadline)
 
-    def log(self, job_id: str) -> list[str]:
-        try:
-            text = job_wait.page_text(self._jobs[0].read_tail(job_id)) or ""
-        except Exception:  # noqa: BLE001 -- the lines are a help, never the outcome
-            return []
-        return [line for line in text.splitlines()
-                if line.strip() and not line.startswith('{"action": "follow-apply"')][-LOG_LINES:]
+    def log(self, job_id: str, seconds: float) -> str:
+        from sandbox.hosting.host_wait import _log_tail
+        if seconds <= 0:
+            return ""
+        deadline = time.monotonic() + seconds
+        return _log_tail(self._jobs[1], self.remote, job_id, size=diagnostics.TAIL_BYTES, deadline=deadline)
 
     def command(self, *words: str) -> str:
         return shlex.join(["sb", "host", *words, *self.target])
 
     def log_command(self, job_id: str) -> str:
         where = ["--remote", self.remote] if self.remote else ["--local"]
-        return shlex.join(["sb", "job-output", job_id, *where, "--tail-bytes", "8192"])
+        return shlex.join(["sb", "job-output", job_id, *where, "--tail-bytes", str(diagnostics.TAIL_BYTES)])
 
 
 def _found(answer: dict) -> tuple[str, str | None, str | None]:
@@ -164,6 +185,7 @@ def _found(answer: dict) -> tuple[str, str | None, str | None]:
 def _kick(server: _Server, name: str, *, wait: bool, limit: int, clock=time.monotonic,
           sleep=time.sleep) -> tuple[dict, int] | None:
     started = clock()
+    limit = limit if wait else KICK_SECONDS
     built = False
 
     def left() -> float:
@@ -174,31 +196,41 @@ def _kick(server: _Server, name: str, *, wait: bool, limit: int, clock=time.mono
                    "seconds": round(clock() - started, 1), **fields}
         if job_id:
             payload["log_cmd"] = server.log_command(job_id)
+            if code == STILL_RUNNING:
+                payload["job_id"] = job_id
         if code == STILL_RUNNING or result == "started":
-            payload["wait_cmd"] = server.command("follow", "kick", "--name", name, "--wait")
+            payload.setdefault("wait_cmd", server.command("follow", "kick", "--name", name, "--wait"))
         return {key: value for key, value in payload.items() if value is not None}, code
 
     def failed(attempt: dict, reason: str | None, **fields) -> tuple[dict, int]:
-        in_apply = str(reason or "").startswith("stack_apply_")
-        job_id = (attempt.get("apply_job_id") if in_apply else None) or attempt.get("job_id")
-        return done("failed", 1, job_id=job_id, reason=reason, log_tail=server.log(job_id) if job_id else None,
-                    **fields)
+        apply_job = attempt.get("apply_job_id")
+        job_id = apply_job or attempt.get("job_id")
+        log = server.log(job_id, left()) if job_id else ""
+        diagnostic = diagnostics.explain(reason, apply_job_id=apply_job, log=log)
+        tail = [line for line in log.splitlines()
+                if line.strip() and not line.startswith('{"action": "follow-apply"')][-LOG_LINES:]
+        next_cmd = fields.pop("next_cmd", None)
+        if not next_cmd and apply_job:
+            next_cmd = server.command("follow", "status", "--name", name, "--json")
+        return done("failed", 1, job_id=job_id, reason=reason, log_tail=tail if job_id else None,
+                    failure_code=diagnostic["code"], phase=diagnostic["phase"], next_step=diagnostic["next_step"],
+                    next_cmd=next_cmd, **fields)
 
     def end_of_apply(job_id: str, heads: dict | None) -> tuple[dict, int]:
         """The build gave up on its apply job; that job's own end is the answer."""
-        ended = server.wait(job_id, left() if wait else 1)
+        ended = server.wait(job_id, left() if wait else min(1, left()))
         if ended.get("status") == "pending":
             return done("still_running", STILL_RUNNING, job_id=job_id, heads=heads, reason=APPLY_WENT_ON)
-        run_now = server.command("follow", "run-now", "--name", name)
         if ended.get("status") in job_wait.RESUMABLE:
             return done("unknown", STILL_RUNNING, job_id=job_id, heads=heads, reason=APPLY_WENT_ON,
-                        error="the state of the stack apply job could not be read", next_cmd=run_now)
+                        error="the state of the stack apply job could not be read",
+                        next_cmd=server.command("follow", "status", "--name", name, "--json"))
         if ended.get("ok") is True:
             return done("applied", 0, job_id=job_id, heads=heads)
-        return failed({"job_id": job_id}, f"stack_apply_{ended.get('status')}", heads=heads, next_cmd=run_now)
+        return failed({"apply_job_id": job_id}, f"stack_apply_{ended.get('status')}", heads=heads)
 
     while True:
-        answer = server.kick(left() if wait else KICK_SECONDS)
+        answer = server.kick(left())
         if answer is None:
             return None
         kind, reason, error = _found(answer)
@@ -206,19 +238,32 @@ def _kick(server: _Server, name: str, *, wait: bool, limit: int, clock=time.mono
         job_id = poll.get("job_id") or attempt.get("job_id")
         heads = (attempt.get("heads") if kind in ("started", "joined") else None) or poll.get("heads")
         if kind == "unknown":
+            acceptance, request_id = answer.get("acceptance"), answer.get("request_id")
+            kick_job = answer.get("job_id")
+            if kick_job and acceptance == "accepted":
+                resume_cmd = answer.get("resume_cmd") or job_wait.resume_command(kick_job, server.remote)
+                result = "still_running" if reason in {"kick_not_finished", "host_here_job_unfinished"} else "unknown"
+                return done(result, STILL_RUNNING, job_id=kick_job, reason=reason, error=error,
+                            acceptance=acceptance, request_id=request_id, resume_cmd=resume_cmd, wait_cmd=resume_cmd)
+            if acceptance == "unknown":
+                return done("unknown", STILL_RUNNING, reason=reason, error=error, acceptance=acceptance,
+                            request_id=request_id, wait_cmd=None,
+                            lookup_cmd=job_wait.request_lookup_command(request_id, server.remote))
             return done("unknown", STILL_RUNNING, reason=reason, error=error)
         if kind == "unchanged":
             return done("applied" if built else "unchanged", 0, heads=heads, reason=None if built else reason)
         if kind == "failed":
             if attempt.get("reason") == APPLY_WENT_ON and attempt.get("apply_job_id"):
                 return end_of_apply(attempt["apply_job_id"], heads)
-            if reason == "waiting_after_failure" or poll.get("next_command"):
+            if reason in ("waiting_after_failure", "submission_refused") or poll.get("next_command"):
                 # These commits were built before and failed: that build says why.
-                return failed(attempt, attempt.get("reason"), heads=heads,
-                              error=("these commits failed. Check next_cmd before retrying" if poll.get("next_command")
-                                     else "these commits already failed; push a fix, or build them again with next_cmd"),
-                              next_cmd=poll.get("next_command")
-                              or server.command("follow", "run-now", "--name", name))
+                next_cmd = poll.get("next_command")
+                if not next_cmd and attempt.get("status") == "unknown":
+                    next_cmd = server.command("follow", "status", "--name", name, "--json")
+                if not next_cmd and not attempt.get("apply_job_id") and attempt.get("job_id"):
+                    next_cmd = server.command("follow", "run-now", "--name", name)
+                return failed(attempt, attempt.get("reason") or reason, heads=heads, next_cmd=next_cmd,
+                              error=error or attempt.get("error"))
             next_cmd = server.command("stack", "ttl", "--name", name, "--ttl", "7d", "--confirm") \
                 if reason == "stack_expired" else None
             return done("failed", 1, heads=heads, reason=reason, error=error, next_cmd=next_cmd)
@@ -235,7 +280,7 @@ def _kick(server: _Server, name: str, *, wait: bool, limit: int, clock=time.mono
                 if left() <= 0:
                     return done("still_running", STILL_RUNNING, reason="newer_commits_not_checked", heads=heads)
                 continue
-            outcome = server.result(job_id)
+            outcome = server.result(job_id, left())
             if outcome is None:
                 return done("unknown", STILL_RUNNING, job_id=job_id, heads=heads, reason="build_answer_unreadable",
                             error=ended.get("error") or "the build ended, but its answer could not be read")
@@ -262,14 +307,19 @@ def _kick(server: _Server, name: str, *, wait: bool, limit: int, clock=time.mono
 
 def _text(payload: dict) -> str:
     words = {"started": "a build is running", "still_running": "not finished; the server goes on",
-             "unchanged": "nothing new to build", "unknown": "no clear answer; it is safe to run this again"}
+             "unchanged": "nothing new to build", "unknown": "no clear answer"}
     result = payload["result"]
     lines = [f"{payload['stack']}: {words.get(result, result)} ({payload['seconds']} s)"]
     lines += [f"  {repo} {str(commit)[:12]}" for repo, commit in (payload.get("heads") or {}).items()]
     lines += [f"{key}: {payload[key]}" for key in ("reason", "error") if payload.get(key)]
+    if payload.get("job_id"):
+        lines.append(f"job: {payload['job_id']}")
     lines += ["  " + line for line in payload.get("log_tail") or ()]
+    if payload.get("next_step"):
+        lines.append(payload["next_step"])
     lines += [f"{label}: {payload[key]}" for label, key in (
-        ("wait for it", "wait_cmd"), ("log", "log_cmd"), ("next", "next_cmd")) if payload.get(key)]
+        ("wait for it", "wait_cmd"), ("find the request", "lookup_cmd"),
+        ("log", "log_cmd"), ("next", "next_cmd")) if payload.get(key)]
     return "\n".join(lines)
 
 

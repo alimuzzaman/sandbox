@@ -57,7 +57,7 @@ module.exports = {
     './src/web/src/**/*.ts',
     './src/web/index.html',
   ],
-  darkMode: 'media',
+  darkMode: 'selector',
   // Safelist classes the regex scanner can miss inside minified JS template
   // literals (arbitrary values + state variants).
   safelist: [
@@ -79,6 +79,7 @@ module.exports = {
 };
 EOF
 printf '@tailwind base;\n@tailwind components;\n@tailwind utilities;\n' > "$CACHE/in.css"
+cat "$ROOT/src/web/src/workspace.css" "$ROOT"/src/web/src/pages/*.css >> "$CACHE/in.css"
 
 # 4. Build minified, only the classes the page uses.
 (cd "$ROOT" && "$BIN" -c "$CACHE/tailwind.config.js" -i "$CACHE/in.css" -o "$OUT" --minify)

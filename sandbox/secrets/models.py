@@ -126,6 +126,15 @@ class UseProfile:
 
 
 @dataclass(frozen=True)
+class HostingUseProfile:
+    source: str
+    key: str
+    project: str
+    environment: str
+    destination: str
+
+
+@dataclass(frozen=True)
 class BrokerConfig:
     sources: dict[str, dict[str, Any]] = field(default_factory=dict)
     use_profiles: dict[str, UseProfile] = field(default_factory=dict)

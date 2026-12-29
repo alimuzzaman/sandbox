@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sandbox.core import _provision as provision
+from sandbox.services import plugin_failures
 
 
 class ForceSymlinkTests(unittest.TestCase):
@@ -502,27 +503,24 @@ class UnresolvedPluginCauseTests(unittest.TestCase):
             self.assertEqual(self._failure(self._path())["demo"]["code"],
                              "not_visible_in_container")
 
-    def test_private_workspace_root_names_the_chmod(self):
-        from sandbox.services import plugin_failures
+    def test_private_mounted_workspace_names_the_chmod(self):
         workspace = self.root / "workspace"
         self.source = self._plugin(workspace / "checkout")
         self.source.chmod(0o755)
         workspace.chmod(0o700)
-        real_stat = Path.stat
-
-        def stat(path, **kwargs):
-            # The temporary directory itself is private on some hosts.
-            if path == self.root or path in self.root.parents:
-                return SimpleNamespace(st_mode=0o40755)
-            return real_stat(path, **kwargs)
-
-        with patch.object(plugin_failures.Path, "stat", stat):
-            blocked = plugin_failures._blocked_directory(self.source)
+        for mount, code in ((workspace, "source_not_readable"),
+                            # Above the mount, host modes do not reach the container.
+                            (self.source, "not_visible_in_container")):
+            with self.subTest(mount=mount.name), \
+                    patch.object(provision, "load_config", return_value={}), \
+                    patch.object(provision, "_plugins_home", return_value="/nonexistent"), \
+                    patch.object(provision, "resolve_instances", return_value={
+                        "fixture": {"extra_mounts": [str(mount)]}}):
+                failure = self._failure(self._path(active=False))
+                self.assertEqual(failure["demo"]["code"], code)
+        self.assertNotIn("chmod", self.message)
+        blocked = plugin_failures._blocked_directory(self.source, [workspace])
         self.assertEqual(blocked, (workspace, "o+x"))
-        with patch.object(plugin_failures, "_blocked_directory", return_value=blocked):
-            failure = self._failure(self._path(active=False))
-        self.assertEqual(failure["demo"]["code"], "source_not_readable")
-        self.assertIn(f"chmod o+x {workspace}", failure["demo"]["fix"])
 
     def test_install_failures(self):
         zipped = {"demo": {"source": {"kind": "zip", "value": "https://h.test/d.zip?key=abc"},

@@ -7,6 +7,7 @@ import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from sandbox.core._remote import git_environment
 from sandbox.sync.policy import SyncPolicy
@@ -33,27 +34,35 @@ class Tree:
     left_out: list[str] = field(default_factory=list)
 
 
-def _git(root: Path, *args: str) -> bytes | None:
+def _no_deadline(seconds: float) -> float:
+    return seconds
+
+
+def _git(root: Path, *args: str, limit: Callable[[float], float] = _no_deadline) -> bytes | None:
     try:
         done = subprocess.run(["git", "-C", str(root), "-c", "core.fsmonitor=false", *args], check=False,
-                              env=git_environment(), stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+                              env=git_environment(), stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=limit(120))
     except FileNotFoundError:
         return None
+    except subprocess.TimeoutExpired:
+        limit(120)
+        raise SourceError(f"Git did not answer for {root}") from None
     return done.stdout if done.returncode == 0 else None
 
 
-def top(folder: Path) -> Path:
+def top(folder: Path, limit: Callable[[float], float] = _no_deadline) -> Path:
     """The Git worktree that holds ``folder``, or the folder itself."""
     if not folder.is_dir():
         raise SourceError(f"no such folder: {folder}")
     folder = folder.resolve()
-    found = _git(folder, "rev-parse", "--show-toplevel")
+    found = _git(folder, "rev-parse", "--show-toplevel", limit=limit)
     return Path(os.fsdecode(found.rstrip(b"\n"))) if found else folder
 
 
-def project_name(root: Path) -> str:
+def project_name(root: Path, limit: Callable[[float], float] = _no_deadline) -> str:
     """The repository's own folder name, so that a worktree is ``xspeed`` too and ``../xspeed`` works."""
-    common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", limit=limit)
     name = root.name
     if common:
         directory = Path(os.fsdecode(common.rstrip(b"\n")))
@@ -62,12 +71,15 @@ def project_name(root: Path) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", name).lstrip("._-")[:64] or "project"
 
 
-def collect(folder: Path, name: str | None = None) -> Tree:
-    root = top(folder)
+def collect(folder: Path, name: str | None = None, *, limit: Callable[[float], float] = _no_deadline) -> Tree:
+    root = top(folder, limit)
     if name is not None and not _NAME.fullmatch(name):
         raise SourceError(f"{name!r} is not a usable folder name")
-    tree = Tree(root, name or project_name(root))
-    _add_repository(tree, "") if _git(root, "rev-parse", "--git-dir") else _add_folder(tree)
+    tree = Tree(root, name or project_name(root, limit))
+    if _git(root, "rev-parse", "--git-dir", limit=limit):
+        _add_repository(tree, "", limit)
+    else:
+        _add_folder(tree, limit)
     size = sum(entry[2] for entry in tree.files.values())
     if size > MAX_BYTES or len(tree.files) > MAX_FILES:
         raise SourceError(f"{root} has {len(tree.files)} files with {size // 1024 ** 2} MB to send, which is more "
@@ -97,20 +109,21 @@ def open_inside(root: Path, path: str) -> int:
             inner = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=place)
             os.close(place)
             place = inner
-        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=place)
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=place)
     finally:
         os.close(place)
 
 
-def _add_repository(tree: Tree, prefix: str) -> None:
+def _add_repository(tree: Tree, prefix: str, limit: Callable[[float], float]) -> None:
     root = tree.root / prefix
-    tracked = _git(root, "ls-files", "-z", "--cached")
-    others = _git(root, "ls-files", "-z", "--others", "--exclude-standard")
+    tracked = _git(root, "ls-files", "-z", "--cached", limit=limit)
+    others = _git(root, "ls-files", "-z", "--others", "--exclude-standard", limit=limit)
     if tracked is None or others is None:
         raise SourceError(f"git could not list the files of {root}")
     known: dict[str, bool] = {}
     for listing, committed in ((tracked, True), (others, False)):
         for raw in dict.fromkeys(listing.split(b"\0")):
+            limit(120)
             if not raw:
                 continue
             path = prefix + os.fsdecode(raw)
@@ -120,17 +133,19 @@ def _add_repository(tree: Tree, prefix: str) -> None:
                 tree.left_out.append(path)
             elif committed and (tree.root / path).is_dir() and not (tree.root / path).is_symlink():
                 if (tree.root / path / ".git").exists():  # A submodule.
-                    _add_repository(tree, path + "/")
+                    _add_repository(tree, path + "/", limit)
             else:
                 _add(tree, path, committed)
 
 
-def _add_folder(tree: Tree) -> None:
+def _add_folder(tree: Tree, limit: Callable[[float], float]) -> None:
     for parent, folders, names in os.walk(tree.root):
+        limit(120)
         folders[:] = [name for name in folders if name not in (".git", "node_modules")]
         base = os.path.relpath(parent, tree.root)
         links = [name for name in folders if os.path.islink(os.path.join(parent, name))]
         for name in names + links:
+            limit(120)
             _add(tree, os.path.normpath(os.path.join(base, name)), False)
 
 

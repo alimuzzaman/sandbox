@@ -1195,7 +1195,7 @@ def _build_instance_block(cfg: dict, name: str, root: str, pconf: dict,
     _extra.extend(_external_vendor_mount_targets(
         _plugin_sources, [str(plugins_home_p), *_extra],
     ))
-    extra_mounts = list(dict.fromkeys(_extra))  # deduplicate, preserve order
+    extra_mounts = _workspace_source_mounts(root_p, _extra)
     compose_mount_roots = [plugins_home_p, *(Path(path).resolve() for path in extra_mounts)]
     for _plugin_src in dict.fromkeys(_vendor_sources):
         _vendor_link = _plugin_src / "vendor"
@@ -1247,6 +1247,26 @@ def _remote_package_source(value: object) -> bool:
     )
 
 
+def _workspace_source_mounts(root: Path, sources: list[str]) -> list[str]:
+    """Anchor nested WordPress binds at the top-level directories refresh preserves."""
+    root = root.resolve()
+    if root.parent != (BASE / "deploy-src").resolve():
+        return list(dict.fromkeys(sources))
+
+    mounts = []
+    for value in sources:
+        source = Path(value)
+        if source.is_relative_to(root):
+            parts = source.relative_to(root).parts
+            # Publication preserves shared top-level directories. Mounting the
+            # checkout itself would expose the entire tree and may be unreadable
+            # to the web user when the workspace root was created owner-only.
+            if len(parts) > 1 and parts[0] != ".git":
+                value = str(root / parts[0])
+        mounts.append(value)
+    return list(dict.fromkeys(mounts))
+
+
 def _desired_source_mounts(cfg: dict, root: str, pconf: dict) -> list[str] | None:
     """Derive the current project-config source policy without creating paths."""
     defaults = cfg.get("defaults", {}) or {}
@@ -1259,7 +1279,7 @@ def _desired_source_mounts(cfg: dict, root: str, pconf: dict) -> list[str] | Non
         if not plugins_home.is_dir() or not os.access(plugins_home, os.R_OK | os.X_OK):
             raise OSError("plugins home is unavailable")
         root_path = Path(root)
-        sources = [str(plugins_home)]
+        sources: list[str] = []
         plugin_sources: list[str] = []
 
         def add_if_external(value: object) -> None:
@@ -1292,10 +1312,10 @@ def _desired_source_mounts(cfg: dict, root: str, pconf: dict) -> list[str] | Non
             source = entry.get("source") or {}
             if source.get("kind") == "path" and source.get("value"):
                 add_if_external(source["value"])
-        sources.extend(_external_vendor_mount_targets(plugin_sources, sources))
+        sources.extend(_external_vendor_mount_targets(plugin_sources, [str(plugins_home), *sources]))
+        return [str(plugins_home), *_workspace_source_mounts(root_path, sources)]
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return None
-    return list(dict.fromkeys(sources))
 
 
 def _assert_apply_runtime_dependencies(name: str, server: str,

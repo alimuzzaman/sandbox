@@ -1,4 +1,4 @@
-"""Bounded private reads of named rows for the local job evidence projections.
+"""Bounded private reads for local job evidence and the Runs projection.
 
 SQLite never opens the owner path: even a read-only WAL connection can write
 shared-memory read marks. Unsupported or changing owner state is unavailable,
@@ -14,6 +14,7 @@ I/O follow the rows read, not the size of the job history.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from itertools import islice
 import os
 from pathlib import Path
 import sqlite3
@@ -304,7 +305,12 @@ def _owner_pages(path, budget):
         _require(database_size >= 512 and 0 <= wal_size <= WAL_BYTES)
         head = _index_header(descriptors['-shm'], budget) if '-shm' in descriptors else None
         _require(wal_size == 0 or head is not None)
-        _require(wal_size != 0 or head is None or head['frames'] == 0)
+        # SQLite can truncate a fully checkpointed WAL on last close while
+        # retaining the published index. Never infer this from size alone.
+        checkpointed = not wal_size and head is not None and head['frames'] > 0
+        if checkpointed:
+            _require('-wal' in descriptors and header[18:20] == b'\x02\x02')
+            _require(head['pages'] * head['page_size'] == database_size)
         before_wal_header = _read(descriptors['-wal'], min(32, wal_size), budget) if wal_size else bytearray()
 
         def stable():
@@ -320,6 +326,10 @@ def _owner_pages(path, budget):
                     _require(_identity(os.fstat(descriptors[suffix])) == _identity(info))
             if head is not None:
                 _require(_index_header(descriptors['-shm'], budget)['raw'] == head['raw'])
+                if checkpointed:
+                    # nBackfill follows the two 48-byte index headers.
+                    backfill, = struct.unpack('=I', _read(descriptors['-shm'], 4, budget, offset=96))
+                    _require(backfill == head['frames'])
             if wal_size:
                 _require(_read(descriptors['-wal'], min(32, wal_size), budget) == before_wal_header)
             budget.check()
@@ -329,7 +339,8 @@ def _owner_pages(path, budget):
         prefix = 0 if head is None else 32 + head['frames'] * (24 + head['page_size'])
         if wal_size:
             _require(prefix <= wal_size)
-        pages = _Pages(descriptors[''], header, database_size, wal, head, budget)
+        active = dict(head, frames=0) if checkpointed else head
+        pages = _Pages(descriptors[''], header, database_size, wal, active, budget)
         yield pages
         stable()
         # Page 1 may have come from the WAL; the base header still chose the
@@ -342,6 +353,11 @@ def _owner_pages(path, budget):
         if wal_size:
             _compare(descriptors['-wal'], memoryview(wal)[:prefix], budget)
         stable()
+    except SnapshotMissing:
+        raise
+    except FileNotFoundError:
+        # A file that disappears during capture invalidates the snapshot.
+        raise SnapshotUnavailable() from None
     finally:
         for descriptor in descriptors.values():
             os.close(descriptor)
@@ -518,9 +534,7 @@ def _index_find(pages, root, key):
             if kind == 2:
                 child = int.from_bytes(data[offset:offset + 4], 'big')
                 offset += 4
-            size, offset = _varint(data, offset)
-            values = _record(_payload(pages, data, offset, size, True))
-            _require(len(values) >= 2 and type(values[-1]) is int)
+            values = _index_entry(pages, data, offset)
             here = _order(values[0])
             if here == target:
                 return values[-1]
@@ -533,15 +547,37 @@ def _index_find(pages, root, key):
     raise SnapshotUnavailable()
 
 
+def _index_entry(pages, data, offset):
+    size, offset = _varint(data, offset)
+    values = _record(_payload(pages, data, offset, size, True))
+    _require(len(values) >= 2 and type(values[-1]) is int)
+    return values
+
+
+def _descending_index(pages, root, depth=TREE_DEPTH):
+    """Visit the rightmost index entries first, including interior entries."""
+    _require(depth > 0)
+    data, kind, cells, right = _node(pages, root)
+    if kind == 10:
+        for cell in reversed(cells):
+            yield _index_entry(pages, data, cell)
+        return
+    _require(kind == 2)
+    yield from _descending_index(pages, right, depth - 1)
+    for cell in reversed(cells):
+        yield _index_entry(pages, data, cell + 4)
+        child = int.from_bytes(data[cell:cell + 4], 'big')
+        yield from _descending_index(pages, child, depth - 1)
+
+
 def _quote(name):
     return '"' + name.replace('"', '""') + '"'
 
 
-def _copy_row(pages, connection, schema, table, column, key):
-    """Copy the row whose unique column equals key, if the owner has that table."""
+def _table_layout(connection, schema, table):
     entry = schema.get(('table', table))
     if entry is None:
-        return
+        return None
     root, sql = entry
     _require(type(root) is int and root > 0 and isinstance(sql, str) and
              sql[:13].upper() == 'CREATE TABLE ')
@@ -552,6 +588,14 @@ def _copy_row(pages, connection, schema, table, column, key):
     primary = [item for item in columns if item[5]]
     alias = (names.index(primary[0][1]) if len(primary) == 1 and
              str(primary[0][2]).upper() == 'INTEGER' else None)
+    return root, names, alias
+
+
+def _copy_row(pages, connection, schema, table, column, key):
+    """Copy the row whose unique column equals key, if the owner has that table."""
+    layout = _table_layout(connection, schema, table)
+    if layout is None:
+        return
     index_name = None
     for item in connection.execute(f'PRAGMA index_list({_quote(table)})').fetchall():
         if item[2] != 1 or item[4]:
@@ -565,15 +609,20 @@ def _copy_row(pages, connection, schema, table, column, key):
     index = schema.get(('index', index_name))
     _require(index is not None and type(index[0]) is int and index[0] > 0)
     rowid = _index_find(pages, index[0], key)
-    if rowid is None:
-        return
+    if rowid is not None:
+        _copy_entry(pages, connection, table, layout, rowid, ((column, key),))
+
+
+def _copy_entry(pages, connection, table, layout, rowid, keys):
+    root, names, alias = layout
     values = _table_find(pages, root, rowid)
     _require(values is not None and 0 < len(values) <= len(names))
     if alias is not None and alias < len(values):
         _require(values[alias] is None)
         values[alias] = rowid
-    position = names.index(column)
-    _require(position < len(values) and values[position] == key)
+    for column, key in keys:
+        position = names.index(column)
+        _require(position < len(values) and values[position] == key)
     # Columns added later by ALTER TABLE are absent from older records; the
     # private table applies the same declared defaults SQLite would read.
     selected = names[:len(values)]
@@ -584,12 +633,26 @@ def _copy_row(pages, connection, schema, table, column, key):
         f'VALUES ({",".join("?" * len(selected))})', values)
 
 
-def read_connection(path, *, budget, rows):
+def _copy_newest_jobs(pages, connection, schema, limit):
+    _require(type(limit) is int and 1 <= limit <= 100)
+    layout = _table_layout(connection, schema, 'jobs')
+    index = schema.get(('index', 'jobs_accepted'))
+    _require(layout is not None and index is not None and type(index[0]) is int and index[0] > 0
+             and index[1] == 'CREATE INDEX jobs_accepted ON jobs(accepted_at, job_id)')
+    for entry in islice(_descending_index(pages, index[0]), limit):
+        _require(len(entry) == 3 and isinstance(entry[0], str) and isinstance(entry[1], str))
+        accepted_at, job_id, rowid = entry
+        _copy_entry(pages, connection, 'jobs', layout, rowid,
+                    (('accepted_at', accepted_at), ('job_id', job_id)))
+
+
+def read_connection(path, *, budget, rows, newest_jobs: int | None = None):
     """Return a private query-only connection holding only the requested rows.
 
     rows holds (table, unique column, value) lookups, one per table. A table
     the owner lacks is left out, so queries against it fail like they would
-    on the owner.
+    on the owner. newest_jobs requests a bounded jobs page in place of a job
+    lookup.
     """
     connection = None
     try:
@@ -606,6 +669,8 @@ def read_connection(path, *, budget, rows):
             connection.execute('PRAGMA temp_store=MEMORY')
             for table, column, key in rows:
                 _copy_row(pages, connection, schema, table, column, key)
+            if newest_jobs is not None:
+                _copy_newest_jobs(pages, connection, schema, newest_jobs)
             connection.commit()
         budget.check()
         connection.execute('PRAGMA query_only=ON')

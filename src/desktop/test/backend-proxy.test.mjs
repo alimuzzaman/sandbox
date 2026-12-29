@@ -10,15 +10,15 @@ async function listen(handler) {
   return { server, origin: new URL(`http://127.0.0.1:${address.port}/`) };
 }
 
-function fetchRaw(url, cookie) {
+function fetchRaw(url, cookie, { method = "GET", headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
-    const req = request(url, { headers: cookie ? { Cookie: cookie } : {} }, (response) => {
+    const req = request(url, { method, headers: cookie ? { ...headers, Cookie: cookie } : headers }, (response) => {
       const chunks = [];
       response.on("data", (chunk) => chunks.push(chunk));
       response.on("end", () => resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks).toString() }));
     });
     req.on("error", reject);
-    req.end();
+    req.end(body);
   });
 }
 
@@ -68,4 +68,45 @@ test("authenticated proxy rejects anonymous clients and hashes inline CSP", asyn
   assert.match(response.headers["content-security-policy"], /sha256-/);
   assert.match(response.headers["content-security-policy"], /script-src-attr 'unsafe-hashes' 'sha256-/);
   assert.doesNotMatch(response.headers["content-security-policy"], /script-src(?:-elem)?[^;]*unsafe-inline/);
+});
+
+test("authenticated proxy verifies renderer Origin before forwarding dashboard actions", async (t) => {
+  const upstream = [];
+  const backend = await listen((request, response) => {
+    upstream.push({ method: request.method, host: request.headers.host, origin: request.headers.origin });
+    response.writeHead(204).end();
+  });
+  t.after(() => backend.server.close());
+  const proxy = await createAuthenticatedProxy(backend.origin);
+  t.after(() => proxy.close());
+  const cookie = `${proxy.cookieName}=${proxy.cookieValue}`;
+  const shareUrl = new URL("/api/hosting/share", proxy.origin);
+  const post = { method: "POST", body: '{"action":"create","entry":"mail"}' };
+
+  const accepted = await fetchRaw(shareUrl, cookie, { ...post, headers: { Origin: proxy.origin.origin } });
+  assert.equal(accepted.status, 204);
+
+  const rejectedHeaders = [
+    {},
+    { Origin: backend.origin.origin, Host: backend.origin.host },
+    { Origin: `${proxy.origin.origin}/` },
+    { Origin: "null" },
+    { Origin: [proxy.origin.origin, proxy.origin.origin] },
+  ];
+  for (const headers of rejectedHeaders) {
+    const refused = await fetchRaw(shareUrl, cookie, { ...post, headers });
+    assert.equal(refused.status, 403, JSON.stringify(headers));
+    assert.deepEqual(JSON.parse(refused.body), { error: "forbidden_origin" });
+  }
+
+  const foreignRead = await fetchRaw(proxy.origin, cookie, { headers: { Origin: backend.origin.origin } });
+  assert.equal(foreignRead.status, 403);
+  for (const method of ["GET", "HEAD"]) {
+    assert.equal((await fetchRaw(proxy.origin, cookie, { method })).status, 204);
+  }
+  assert.deepEqual(upstream, [
+    { method: "POST", host: backend.origin.host, origin: backend.origin.origin },
+    { method: "GET", host: backend.origin.host, origin: undefined },
+    { method: "HEAD", host: backend.origin.host, origin: undefined },
+  ]);
 });

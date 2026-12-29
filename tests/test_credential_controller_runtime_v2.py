@@ -30,9 +30,7 @@ from sandbox.isolation.credential_service_runtime_v2 import (
     pin_process_identity_v2,
     runtime_config_path_v2,
 )
-from tests.test_credential_controller_lifecycle_v2 import (
-    TestCredentialControllerLifecycleV2,
-)
+from tests import test_credential_controller_lifecycle_v2 as lifecycle_fixtures
 
 
 def controller_script():
@@ -45,7 +43,7 @@ def controller_script():
 
 
 def prepared():
-    fixture = TestCredentialControllerLifecycleV2(
+    fixture = lifecycle_fixtures.TestCredentialControllerLifecycleV2(
         methodName="test_exact_fixed_verbs_and_controller_first_start_broker_first_stop")
     lifecycle, _executor = fixture.plans()
     return MappingProxyType({

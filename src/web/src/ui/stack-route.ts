@@ -10,7 +10,7 @@ import type { HostingStack } from "../types";
 
 type Routable = Pick<HostingStack, "slug" | "source" | "remote">;
 
-export function stackSegment(stack: Routable): string {
+export function stackSegment(stack: Pick<Routable, "source" | "remote">): string {
   return stack.source === "this-server" ? "this-server" : stack.remote;
 }
 

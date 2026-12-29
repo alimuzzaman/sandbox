@@ -1,0 +1,119 @@
+name: Tauri desktop evidence
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [latest, "feat/**"]
+    paths:
+      - "src/desktop-rust/**"
+      - "config/sandbox-web.*"
+      - ".github/workflows/desktop-rust.yml"
+  pull_request:
+    paths:
+      - "src/desktop-rust/**"
+      - "config/sandbox-web.*"
+      - "docs/desktop-rust.md"
+      - "docs/decisions/0022-tauri-desktop-shell.md"
+      - ".github/workflows/desktop-rust.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            bundle: app,dmg
+            artifact: sandbox-tauri-macos-universal
+            path: |
+              src/desktop-rust/target/universal-apple-darwin/release/bundle/macos/*.zip
+              src/desktop-rust/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          - os: ubuntu-24.04
+            bundle: deb,appimage
+            artifact: sandbox-tauri-linux-amd64
+            path: |
+              src/desktop-rust/target/release/bundle/deb/*.deb
+              src/desktop-rust/target/release/bundle/appimage/*.AppImage
+          - os: windows-2025
+            bundle: nsis
+            artifact: sandbox-tauri-windows-x64
+            path: src/desktop-rust/target/release/bundle/nsis/*.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: src/desktop-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt
+      - name: Install both macOS targets
+        if: runner.os == 'macOS'
+        run: rustup target add --toolchain 1.101.0 aarch64-apple-darwin x86_64-apple-darwin
+      - name: Install WebKitGTK build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth
+      - name: Verify formatting and desktop contracts
+        run: |
+          cargo +1.101.0 fmt --check
+          cargo +1.101.0 test --locked
+      - name: Build unsigned bundle
+        env:
+          RUSTUP_TOOLCHAIN: 1.101.0
+        run: npx --yes @tauri-apps/cli@2.13.1 build --ci --no-sign ${{ runner.os == 'macOS' && '--target universal-apple-darwin' || '' }} --bundles "${{ matrix.bundle }}" -- --locked
+      - name: Check and launch the packaged macOS application
+        if: runner.os == 'macOS'
+        run: |
+          cd target/universal-apple-darwin/release/bundle/macos
+          app="Sandbox Desktop.app"
+          exe="$app/Contents/MacOS/sandbox-desktop-rust"
+          lipo -verify_arch arm64 x86_64 "$exe"
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          SANDBOX_DESKTOP_URL=http://127.0.0.1:1 "$exe" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          sleep 6
+          kill -0 "$pid"
+          ditto -c -k --keepParent "$app" Sandbox-Desktop.zip
+      - name: Launch the packaged Linux application on a virtual display
+        if: runner.os == 'Linux'
+        run: |
+          cd target/release/bundle/appimage
+          ./*.AppImage --appimage-extract > /dev/null
+          export SANDBOX_DESKTOP_URL=http://127.0.0.1:1
+          xvfb-run -a dbus-run-session -- sh -ec '
+            ./squashfs-root/AppRun &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            sleep 6
+            kill -0 "$pid"
+          '
+      - name: Install and launch the Windows package in the CI runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem 'target/release/bundle/nsis/*.exe' | Select-Object -First 1
+          $dest = Join-Path $env:RUNNER_TEMP 'sandbox-desktop'
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList '/S', "/D=$dest" -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw 'Desktop installation failed' }
+          $env:SANDBOX_DESKTOP_URL = 'http://127.0.0.1:1'
+          $app = Start-Process -FilePath (Join-Path $dest 'sandbox-desktop-rust.exe') -PassThru
+          try {
+            if ($app.WaitForExit(6000)) { throw 'Desktop exited during startup' }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -InputObject $app }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}
+          if-no-files-found: error

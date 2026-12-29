@@ -1,184 +1,193 @@
 import { esc } from "../dom";
 import { localHostName, localHostStatus, otherRemotes, remoteLabel, store, thisServer } from "../state";
 import { hostedTargetsSection } from "./hosting";
+import { hostMetricValues, hostResourcePanel } from "./remote";
 import { hostingPath, hostingTargetPath, instancePath, localHostPath, remotePath } from "../router";
 import { theme } from "../theme";
-import { hostedCountText, snapshotLabel } from "../ui/hostlabels";
+import { snapshotLabel } from "../ui/hostlabels";
 import type { RemoteInventory } from "../types";
 
 type HostKind = "all" | "local" | "remote";
+type Tone = "good" | "warn" | "quiet";
+type Fact = [label: string, value: string | number];
 
-function hostIcon(kind: HostKind, ready = true): string {
-  const dot = kind === "all" ? "bg-blue-500" : ready ? "bg-emerald-500" : "bg-amber-400";
-  const color = kind === "all" ? "text-blue-600 dark:text-blue-400"
-    : kind === "local" ? "text-emerald-600 dark:text-emerald-400"
-    : "text-blue-700 dark:text-blue-300";
+function hostIcon(kind: HostKind): string {
   const shape = kind === "all"
-    ? `<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/>`
+    ? `<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>`
     : kind === "local"
       ? `<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>`
-      : `<rect x="4" y="3" width="16" height="8" rx="2"/><rect x="4" y="13" width="16" height="8" rx="2"/><path d="M8 7h.01M8 17h.01"/>`;
-  return `<span class="host-icon relative flex shrink-0 items-center justify-center rounded-lg bg-white dark:bg-neutral-800 ${color}">
-    <svg aria-hidden="true" class="h-4 w-4" viewBox="0 0 24 24" fill="${kind === "all" ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>
-    <span aria-hidden="true" class="host-dot absolute rounded-full border-neutral-100 dark:border-neutral-950 ${dot}"></span>
-  </span>`;
+      : `<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 12h18M7 8h.01M7 16h.01M12 8h5M12 16h5"/>`;
+  return `<span class="ops-host-icon"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${shape}</svg></span>`;
 }
 
 export function sidebarHostSelector(active = "all"): string {
   const activeRemote = store.data.remotes.find(remote => remote.name === active);
-  // The server's resource view is the same machine as the local host: one entry.
   const sameMachine = !!activeRemote?.local;
   const currentKind: HostKind = active === "local" || sameMachine ? "local" : activeRemote ? "remote" : "all";
-  const currentName = currentKind === "local" ? localHostName()
-    : activeRemote ? remoteLabel(activeRemote.name) : "All hosts";
-  const currentReady = currentKind !== "remote" || !!activeRemote?.control_ready;
+  const currentName = currentKind === "local" ? localHostName() : activeRemote ? remoteLabel(activeRemote.name) : "All hosts";
   const currentStatus = currentKind === "all" ? "Host overview"
-    : sameMachine ? "Memory, disk and containers"
+    : sameMachine ? "Host resources"
     : currentKind === "local" ? localHostStatus()
-    : currentReady ? "Remote available" : "Remote unavailable";
-  const optionClass = "flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left text-[13px] hover:bg-neutral-100 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:hover:bg-neutral-800";
-  const option = (href: string, name: string, kind: HostKind, ready: boolean, status: string, selected: boolean): string =>
-    `<a href="${href}" data-link ${selected ? 'aria-current="page"' : ""} class="${optionClass} ${selected ? "bg-blue-50 text-blue-800 dark:bg-blue-950 dark:text-blue-100" : "text-neutral-700 dark:text-neutral-200"}">
-      ${hostIcon(kind, ready)}<span class="min-w-0 flex-1"><span class="block truncate font-medium">${esc(name)}</span><span class="block truncate text-[10px] text-neutral-400">${esc(status)}</span></span>
+    : activeRemote?.control_ready ? "Remote available" : "Remote unavailable";
+  const option = (href: string, name: string, kind: HostKind, status: string, selected: boolean): string =>
+    `<a href="${href}" data-link ${selected ? 'aria-current="page"' : ""} class="ops-host-option">
+      ${hostIcon(kind)}<span class="ops-host-option-label"><strong>${esc(name)}</strong><small>${esc(status)}</small></span>
     </a>`;
   const remotes = otherRemotes().map(remote => option(
-    remotePath(remote.name), remoteLabel(remote.name), "remote", remote.control_ready,
+    remotePath(remote.name), remoteLabel(remote.name), "remote",
     remote.control_ready ? "Remote available" : "Remote unavailable", active === remote.name,
   )).join("");
-  return `<details class="group relative" id="hostSelector">
-    <summary aria-label="Choose host. Current host: ${esc(currentName)}" class="flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left hover:bg-neutral-200/60 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:hover:bg-neutral-900">
-      ${hostIcon(currentKind, currentReady)}
-      <span class="min-w-0 flex-1"><span class="block truncate text-[13px] font-semibold text-neutral-900 dark:text-neutral-50">${esc(currentName)}</span><span class="block truncate text-[10px] text-neutral-400">${esc(currentStatus)}</span></span>
-      <svg aria-hidden="true" class="h-4 w-4 shrink-0 text-neutral-400" viewBox="0 0 24 24" fill="none"><path d="m7 10 5 5 5-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  return `<details id="hostSelector" class="ops-host-selector">
+    <summary aria-label="Choose host. Current host: ${esc(currentName)}">
+      ${hostIcon(currentKind)}<span class="ops-host-option-label"><strong>${esc(currentName)}</strong><small>${esc(currentStatus)}</small></span>
+      <span class="ops-chevron" aria-hidden="true"></span>
     </summary>
-    <nav aria-label="Hosts" class="absolute left-0 right-0 z-50 mt-1 max-h-64 space-y-0.5 overflow-auto rounded-lg border border-neutral-200 bg-white p-2 shadow-xl dark:border-neutral-700 dark:bg-neutral-900">
-      ${option("/", "All hosts", "all", true, "Host overview", active === "all")}
-      ${option(localHostPath(), localHostName(), "local", true, localHostStatus(), currentKind === "local")}${remotes}
+    <nav aria-label="Hosts">
+      ${option("/", "All hosts", "all", "Host overview", currentKind === "all")}
+      ${option(localHostPath(), localHostName(), "local", localHostStatus(), currentKind === "local")}${remotes}
     </nav>
   </details>`;
 }
 
-function hostCard(name: string, href: string, kind: string, ready: boolean,
-                  total: string, running: string, memory: string, note: string): string {
-  return `<a href="${href}" data-link class="${theme.panel} group block p-5 hover:border-blue-300 dark:hover:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500">
-    <div class="flex items-start gap-3">
-      <span class="mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${ready ? "bg-emerald-500" : "bg-amber-400"}"></span>
-      <div class="min-w-0 flex-1"><div class="${theme.label}">${esc(kind)}</div>
-        <h2 class="mt-1 truncate text-[16px] font-semibold text-neutral-900 dark:text-white">${esc(name)}</h2></div>
-      <span aria-hidden="true" class="text-neutral-400 group-hover:text-blue-600">→</span>
-    </div>
-    <div class="mt-5 grid grid-cols-3 gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800">
-      <div><div class="${theme.label}">Instances</div><div class="mt-1 text-[18px] font-semibold tabular-nums">${esc(total)}</div></div>
-      <div><div class="${theme.label}">Running</div><div class="mt-1 text-[18px] font-semibold tabular-nums">${esc(running)}</div></div>
-      <div><div class="${theme.label}">RAM</div><div class="mt-1 text-[14px] font-semibold tabular-nums">${esc(memory)}</div></div>
-    </div>
-    <p class="mt-4 text-[12px] ${theme.quiet}">${esc(note)}</p>
-  </a>`;
+let hostSelectorInitialized = false;
+
+export function initHostsUI(): void {
+  if (hostSelectorInitialized) return;
+  hostSelectorInitialized = true;
+  document.addEventListener("click", event => {
+    const selector = document.querySelector<HTMLDetailsElement>("#hostSelector[open]");
+    if (selector && event.target instanceof Node && !selector.contains(event.target)) selector.open = false;
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    const selector = document.querySelector<HTMLDetailsElement>("#hostSelector[open]");
+    if (!selector || !selector.contains(document.activeElement)) return;
+    event.preventDefault();
+    // Let the surrounding navigation drawer handle a subsequent Escape.
+    event.stopPropagation();
+    selector.open = false;
+    selector.querySelector("summary")?.focus();
+  }, true);
 }
 
-// Kept as a compatibility shim for the remote page while host navigation lives
-// in the persistent sidebar. Returning no markup prevents duplicate selectors.
-export function hostRail(_active = "all"): string { return ""; }
-
-const percent = (used?: number | null, total?: number | null): string =>
-  used == null || !total ? "—" : `${Math.round(used * 100 / total)}%`;
-
-function cardStat(label: string, value: string): string {
-  return `<div><div class="${theme.label}">${esc(label)}</div><div class="mt-1 text-[18px] font-semibold tabular-nums">${esc(value)}</div></div>`;
+function badge(label: string, tone: Tone): string {
+  return `<span class="ops-badge" data-tone="${tone}">${esc(label)}</span>`;
 }
 
-// One card for the machine serving this panel: its dev instances, hosted apps
-// and live resources together, with a link to each view.
-function thisServerCard(name: string, data: RemoteInventory | undefined, busy: boolean, ready: boolean): string {
-  const dev = store.data.instances;
-  const devRunning = dev.filter(instance => instance.running).length;
-  const hosted = data?.hosted_targets;
-  const pending = busy ? "…" : "—";
-  const ram = data?.host?.memory_used_percent == null ? pending : `${data.host.memory_used_percent}%`;
-  const disk = data?.host ? percent(data.host.disk_used_bytes, data.host.disk_total_bytes) : pending;
-  const note = busy && !data ? "Reading this server…" : data ? snapshotLabel(data.evidence_status, data.scan_mode)
-    : ready ? "Waiting for the first snapshot" : "Resource view unavailable";
-  const link = (href: string, text: string): string =>
-    `<a href="${href}" data-link class="text-[12px] font-medium text-blue-700 hover:underline dark:text-blue-300">${esc(text)}</a>`;
-  return `<section class="${theme.panel} p-5" aria-labelledby="this-server-card">
-    <div class="flex items-start gap-3">
-      <span class="mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${ready ? "bg-emerald-500" : "bg-amber-400"}"></span>
-      <div class="min-w-0 flex-1"><div class="${theme.label}">Sandbox server</div>
-        <h2 id="this-server-card" class="mt-1 truncate text-[16px] font-semibold text-neutral-900 dark:text-white"><a href="${localHostPath()}" data-link class="hover:underline">This server</a></h2></div>
-    </div>
-    <div class="mt-5 grid grid-cols-2 gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800 sm:grid-cols-4">
-      ${cardStat("Hosted apps", hosted ? String(hosted.total) : pending)}
-      ${cardStat("Dev instances", `${devRunning}/${dev.length}`)}
-      ${cardStat("RAM", ram)}
-      ${cardStat("Disk", disk)}
-    </div>
-    <div class="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2">
-      ${link(hostingPath(), "Stacks & sites")}${link(remotePath(name), "Resources")}${link(localHostPath(), "Dev instances")}
-      <span class="ml-auto text-[11px] ${theme.quiet}">${esc(note)}</span>
-    </div>
-  </section>`;
+function facts(values: Fact[]): string {
+  return `<dl class="ops-stats">${values.map(([label, value]) => `<div class="ops-stat">
+    <dt class="ops-stat-label">${esc(label)}</dt><dd class="ops-stat-value">${esc(value)}</dd></div>`).join("")}</dl>`;
 }
 
-// Hosted apps lead the overview on a server that runs them.
+function hostCard(
+  name: string, href: string, kind: Exclude<HostKind, "all">, state: [label: string, tone: Tone],
+  values: Fact[], note: string, actions: Array<[href: string, label: string]> = [],
+): string {
+  return `<article class="ops-panel ops-host-card">
+    <div class="ops-host-card-header">
+      ${hostIcon(kind)}<h3><a class="ops-link" data-link href="${href}">${esc(name)}</a></h3>${badge(...state)}
+    </div>
+    ${facts(values)}
+    <div class="ops-host-card-footer"><span class="ops-muted">${esc(note)}</span>
+      <div class="ops-actions">${actions.map(([path, label]) => `<a class="ops-link" data-link href="${path}">${esc(label)}</a>`).join("")}</div>
+    </div>
+  </article>`;
+}
+
+function inventoryNote(data: RemoteInventory | undefined, busy: boolean, available: boolean): string {
+  if (busy) return "Reading host inventory…";
+  if (data) return snapshotLabel(data.evidence_status, data.scan_mode);
+  return available ? "Waiting for a snapshot" : "Host inventory unavailable";
+}
+
+function hostFacts(data?: RemoteInventory): Fact[] {
+  const { memory, disk } = hostMetricValues(data);
+  return [
+    ["Memory", memory === null ? "Unknown" : `${Number(memory.toFixed(1))}%`],
+    ["Disk", disk === null ? "Unknown" : `${Number(disk.toFixed(1))}%`],
+  ];
+}
+
 function liveHostedSection(name: string, data: RemoteInventory | undefined): string {
   const hosted = data?.hosted_targets;
   if (!hosted?.total) return "";
   const rows = [...hosted.rows].sort((a, b) => Number(!!b.running) - Number(!!a.running) || a.key.localeCompare(b.key));
-  const shown = rows.slice(0, 8);
-  const items = shown.map(row => {
-    const state = row.running ? ["running", "bg-emerald-500"] : row.running === null ? ["checking…", "bg-neutral-300 dark:bg-neutral-600"] : ["stopped", "bg-neutral-300 dark:bg-neutral-600"];
-    return `<a href="${esc(hostingTargetPath(name, row.project, row.environment))}" data-link class="flex items-center gap-3 border-t border-neutral-200 px-4 py-3 first:border-t-0 hover:bg-neutral-50 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500 dark:border-neutral-800 dark:hover:bg-neutral-800/50">
-      <span class="h-2 w-2 shrink-0 rounded-full ${state[1]}"></span>
-      <span class="min-w-0 flex-1"><span class="block truncate text-[13px] font-medium text-neutral-900 dark:text-white">${esc(row.project)} <span class="font-normal ${theme.quiet}">· ${esc(row.environment)}</span></span>${row.stack_slug ? `<span class="block truncate text-[11px] ${theme.quiet}">stack ${esc(row.stack_slug)}</span>` : ""}</span>
-      <span class="text-[11px] ${theme.quiet}">${state[0]}</span><span aria-hidden="true" class="text-neutral-400">→</span></a>`;
+  const visible = rows.slice(0, 8);
+  const items = visible.map(row => {
+    const state = row.running ? badge("Running", "good") : row.running === null ? badge("Checking", "quiet") : badge("Stopped", "quiet");
+    const href = esc(hostingTargetPath(name, row.project, row.environment));
+    return `<tr>
+      <th scope="row"><a class="ops-link" href="${href}" data-link>${esc(row.project)}</a></th>
+      <td>${esc(row.environment)}</td><td>${state}</td><td>${esc(row.stack_slug || "—")}</td>
+    </tr>`;
   }).join("");
-  const more = rows.length > shown.length ? `<div class="border-t border-neutral-200 px-4 py-2.5 text-[12px] dark:border-neutral-800"><a href="${hostingPath()}" data-link class="text-blue-700 hover:underline dark:text-blue-300">${rows.length - shown.length} more on Stacks &amp; sites</a></div>` : "";
-  return `<section><div class="mb-3 flex flex-wrap items-center justify-between gap-2"><h2 class="text-[14px] font-semibold">Live on this server</h2><a href="${hostingPath()}" data-link class="${theme.button}">Open Stacks &amp; sites</a></div>
-    <div class="${theme.panel} overflow-hidden">${items}${more}</div></section>`;
+  const more = rows.length - visible.length;
+  return `<section class="ops-live-stacks"><div class="ops-section-heading"><div><h2>Stacks &amp; sites</h2>
+    <p>${esc(hosted.total)} hosted on ${esc(remoteLabel(name))}</p></div>
+    <a href="${hostingPath()}" data-link class="ops-button">Open Stacks &amp; sites</a></div>
+    <div class="ops-panel"><div class="ops-table-scroll" tabindex="0" role="region" aria-label="Stacks and sites"><table class="ops-table">
+      <thead><tr><th scope="col">Project</th><th scope="col">Environment</th><th scope="col">State</th><th scope="col">Stack</th></tr></thead>
+      <tbody>${items || '<tr><td colspan="4" class="ops-muted">No detail rows reported.</td></tr>'}</tbody></table></div>
+      ${more > 0 ? `<a href="${hostingPath()}" data-link class="ops-link ops-more-link">View ${more} more</a>` : ""}
+    </div></section>`;
 }
 
 export function hostsView(): string {
-  const localTotal = store.data.instances.length;
-  const localRunning = store.data.instances.filter(instance => instance.running).length;
+  const instances = store.data.instances;
+  const localTotal = store.localLoaded ? instances.length : "Unknown";
+  const localRunning = store.localLoaded ? instances.filter(instance => instance.running).length : "Unknown";
   const server = thisServer();
   const serverData = server ? store.remote[server.name] : undefined;
-  const remoteCards = otherRemotes().map(remote => {
+  const remotes = otherRemotes();
+  // Prefer the panel server, then a registered remote with an inventory already
+  // loaded. This overview never starts extra per-host requests.
+  const resourceHost = server || remotes.find(remote => store.remote[remote.name]?.host) || remotes.find(remote => remote.control_ready);
+  const resourceName = resourceHost?.name;
+  const resourceData = resourceName ? store.remote[resourceName] : undefined;
+  const remoteCard = remotes.map(remote => {
     const data = store.remote[remote.name];
-    const busy = store.remoteBusy[remote.name];
-    const total = data?.instances ? String(data.instances.total) : busy ? "…" : "—";
-    const running = data?.instances ? String(data.instances.running) : busy ? "…" : "—";
-    const memory = data?.host?.memory_used_percent == null ? "—" : `${data.host.memory_used_percent}%`;
-    const hosted = data?.hosted_targets ? `${data.hosted_targets.total} hosted app${data.hosted_targets.total === 1 ? "" : "s"} · ` : "";
-    const note = busy && !data ? "Reading host…" : data
-      ? `${hosted}${snapshotLabel(data.evidence_status, data.scan_mode)}`
-      : remote.control_ready ? "Waiting for the first snapshot" : "Host not reachable";
-    return hostCard(remoteLabel(remote.name), remotePath(remote.name), "Remote host", remote.control_ready,
-      total, running, memory, note);
+    return hostCard(remoteLabel(remote.name), remotePath(remote.name), "remote",
+      remote.control_ready ? ["Control available", "good"] : ["Control unavailable", "warn"],
+      [["Dev instances", data?.instances?.total ?? "Unknown"], ["Running", data?.instances?.running ?? "Unknown"], ...hostFacts(data)],
+      inventoryNote(data, !!store.remoteBusy[remote.name], remote.control_ready),
+      [[remotePath(remote.name), "Resources"]]);
   }).join("");
-  const localCard = server
-    ? thisServerCard(server.name, serverData, !!store.remoteBusy[server.name], server.control_ready)
-    : hostCard(localHostName(), localHostPath(), localHostStatus(), true, String(localTotal), String(localRunning), "—", "Open local instances and lifecycle controls");
-  const remoteInstances = otherRemotes().reduce((sum, remote) =>
-    sum + (store.remote[remote.name]?.instances?.total || 0), 0);
-  const knownHosts = 1 + otherRemotes().length;
-  const status = store.sync.lastCompleted
-    ? `Updated ${new Date(store.sync.lastCompleted).toLocaleTimeString()}` : "Loading inventories…";
-  const stats: Array<[string, number | string]> = [["Hosts", knownHosts], ["Known instances", localTotal + remoteInstances], ["Local running", localRunning]];
-  stats.push(server ? ["Hosted apps", serverData?.hosted_targets ? serverData.hosted_targets.total : "—"] : ["Remote hosts", otherRemotes().length]);
-  const refreshButton = otherRemotes().length || server ? `<button class="${theme.button}" onclick="sb.refreshHosts()">Refresh hosts</button>` : "";
+  const localCard = server ? hostCard("This server", localHostPath(), "local", ["Panel host", "good"],
+    [["Hosted apps", serverData?.hosted_targets?.total ?? "Unknown"], ["Dev instances", localTotal], ...hostFacts(serverData)],
+    inventoryNote(serverData, !!store.remoteBusy[server.name], server.control_ready),
+    [[hostingPath(), "Stacks & sites"], [remotePath(server.name), "Resources"], [localHostPath(), "Dev instances"]])
+    : hostCard(localHostName(), localHostPath(), "local", ["This machine", "quiet"],
+      [["Dev instances", localTotal], ["Running", localRunning]],
+      "Local instance lifecycle controls", [[localHostPath(), "Dev instances"]]);
+  const knownInstances = remotes.reduce((sum, remote) => sum + (store.remote[remote.name]?.instances?.total ?? 0), instances.length);
+  const knowsInstanceCount = store.localLoaded || remotes.some(remote => !!store.remote[remote.name]?.instances);
+  const stats: Fact[] = [
+    ["Hosts", 1 + remotes.length],
+    ["Known dev instances", knowsInstanceCount ? knownInstances : "Unknown"],
+    ["Local running", localRunning],
+    server ? ["Hosted on this server", serverData?.hosted_targets?.total ?? "Unknown"] : ["Remote hosts", remotes.length],
+  ];
+  const status = store.sync.error || (store.sync.lastCompleted
+    ? `Inventory updated ${new Date(store.sync.lastCompleted).toLocaleTimeString()}`
+    : "Waiting for inventory");
+  const refresh = remotes.length || server
+    ? `<button type="button" class="ops-button"${Object.values(store.remoteBusy).some(Boolean) ? " disabled" : ""} data-page-action="refresh-hosts">Refresh hosts</button>`
+    : "";
 
-  return `<div class="${theme.page}"><div class="${theme.shell} space-y-6">
-    <header class="space-y-4"><div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-      <div><div class="${theme.label}">Overview</div><h1 class="mt-1 text-[26px] font-semibold tracking-tight">All Sandbox hosts</h1>
-      <p class="mt-1 text-[13px] ${theme.muted}">${server ? "Hosted apps, dev instances and capacity on this server and any remote hosts." : "One view of local and remote WordPress capacity."}</p></div>
-      <div class="flex flex-wrap items-center justify-end gap-3"><div role="status" class="text-[12px] ${store.sync.error ? "text-red-700 dark:text-red-300" : theme.quiet}">${esc(store.sync.error || status)}</div>${refreshButton}</div>
-    </div></header>
+  return `<div class="${theme.page} ops-page"><div class="${theme.shell} ops-shell ops-overview">
+    <header class="ops-header">
+      <div><h1><span class="ops-overview-title">Overview</span><span class="ops-infra-title">Infrastructure dashboard</span></h1>
+      <p>${server ? "Hosted apps, dev instances and capacity across your Sandbox hosts." : "Local and remote Sandbox hosts, dev instances and capacity."}</p></div>
+      <div class="ops-actions">${refresh}</div>
+    </header>
+    <div class="ops-overview-summary">
+      <div class="ops-panel">${facts(stats)}</div>
+      <p class="ops-inventory-status ops-muted" role="status">${esc(status)}</p>
+    </div>
+    ${hostResourcePanel(resourceName, resourceData, resourceName ? remotePath(resourceName) : "")}
     ${server ? liveHostedSection(server.name, serverData) : ""}
-    <section class="${theme.panel} grid grid-cols-2 gap-px overflow-hidden bg-neutral-200 p-0 dark:bg-neutral-800 sm:grid-cols-4">
-      ${stats.map(([label, value]) => `<div class="bg-white p-4 dark:bg-neutral-900"><div class="${theme.label}">${esc(label)}</div><div class="mt-1 text-[24px] font-semibold tabular-nums">${esc(String(value))}</div></div>`).join("")}
-    </section>
-    <section><div class="mb-3 flex items-center justify-between"><h2 class="text-[14px] font-semibold">Hosts</h2><span class="text-[11px] ${theme.quiet}">Select a host to inspect it</span></div>
-      <div class="grid gap-4 lg:grid-cols-2">${localCard}${remoteCards}</div>
+    <section class="ops-overview-hosts"><div class="ops-section-heading"><h2>Hosts</h2></div>
+      <div class="ops-host-grid">${localCard}${remoteCard}</div>
     </section>
   </div></div>`;
 }
@@ -186,47 +195,36 @@ export function hostsView(): string {
 export function localHostView(): string {
   const instances = store.data.instances;
   const running = instances.filter(instance => instance.running).length;
-  const pending = instances.filter(instance => instance.pending).length;
+  const pending = instances.filter(instance => instance.pending && !instance.running).length;
   const stopped = Math.max(0, instances.length - running - pending);
-  // On a Sandbox server this page is the server itself: its `sb host apply`
-  // targets come from the server's own inventory, counted apart from dev
-  // instances. When it hosts apps, they lead; nothing here acts on them.
   const server = thisServer();
   const inventory = server ? store.remote[server.name] : undefined;
   const hosted = inventory?.hosted_targets;
-  const hostsApps = !!hosted && hosted.total > 0;
+  const hostsApps = !!hosted?.total;
   const devEmpty = instances.length === 0;
-  const stats: Array<[string, string | number]> = [];
-  if (server) stats.push(["Hosted apps", hosted ? hosted.total : inventory ? "unknown" : "…"],
-    ["Hosted running", hosted ? (hosted.running ?? "checking…") : inventory ? "unknown" : "…"]);
-  stats.push(["Dev instances", instances.length], ["Dev running", running]);
-  if (!server || !devEmpty) stats.push(["Stopped", stopped], ["Pending", pending]);
-  const rows = instances.length ? instances.map(instance => `<a href="${instancePath(instance.name)}" data-link class="flex items-center gap-3 border-t border-neutral-200 px-4 py-3 first:border-t-0 hover:bg-neutral-50 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500 dark:border-neutral-800 dark:hover:bg-neutral-800/50">
-    <span class="h-2 w-2 shrink-0 rounded-full ${instance.running ? "bg-emerald-500" : instance.pending ? "bg-amber-400" : "bg-neutral-300 dark:bg-neutral-600"}"></span>
-    <span class="min-w-0 flex-1"><span class="block truncate text-[13px] font-medium text-neutral-900 dark:text-white">${esc(instance.name)}</span><span class="block truncate text-[11px] ${theme.quiet}">${esc(instance.project || "Local project")} · ${esc(instance.server || "server unknown")}</span></span>
-    <span class="text-[11px] ${theme.quiet}">${instance.pending ? "pending" : instance.running ? "running" : "stopped"}</span><span aria-hidden="true" class="text-neutral-400">→</span>
-  </a>`).join("")
-    : server
-      ? `<div class="p-6 text-center text-[13px] ${theme.quiet}">No Sandbox dev instances on this server.${hostsApps ? " Its hosted apps are listed above." : ""}</div>`
-      : `<div class="p-6 text-center text-[13px] ${theme.quiet}">No local instances yet. Use New instance to create one from a local project.</div>`;
-  // The create prompt belongs to a dev machine; on a server with no dev
-  // instances it would only suggest the server is empty.
-  const newButton = server && devEmpty ? "" : `<a href="/create" data-link class="${theme.primary}">New instance</a>`;
-  const devSection = `<section><div class="mb-3 flex items-center justify-between gap-3"><h2 class="text-[14px] font-semibold">Sandbox dev instances</h2>${newButton}</div><div class="${theme.panel} overflow-hidden">${rows}</div></section>`;
+  const known = store.localLoaded;
+  const stats: Fact[] = [];
+  if (server) stats.push(["Hosted apps", hosted?.total ?? "Unknown"], ["Hosted running", hosted?.running ?? "Unknown"]);
+  stats.push(["Dev instances", known ? instances.length : "Unknown"], ["Dev running", known ? running : "Unknown"]);
+  if (!server || !devEmpty) stats.push(["Stopped", known ? stopped : "Unknown"], ["Pending", known ? pending : "Unknown"]);
+  const rows = instances.length ? instances.map(instance => `<li><a href="${instancePath(instance.name)}" data-link class="ops-instance-item">
+    <span><strong>${esc(instance.name)}</strong><small>${esc(instance.project || "Local project")} · ${esc(instance.server || "Server unknown")}</small></span>
+    ${instance.pending ? badge("Pending", "warn") : instance.running ? badge("Running", "good") : badge("Stopped", "quiet")}
+  </a></li>`).join("") : "";
+  const newButton = server && devEmpty ? "" : '<a href="/create" data-link class="ops-button ops-button--primary">New instance</a>';
+  const empty = !known ? "Loading dev instances…"
+    : store.sync.error ? "Dev instance inventory could not be refreshed."
+    : server ? "No Sandbox dev instances on this server." : "No local instances yet.";
+  const devSection = `<section><div class="ops-section-heading"><h2>Sandbox dev instances</h2>${newButton}</div>
+    <div class="ops-panel">${rows ? `<ul class="ops-instance-list">${rows}</ul>` : `<p class="ops-card ops-muted">${empty}</p>`}</div></section>`;
   const hostedSection = server ? hostedTargetsSection(server.name, hosted, !inventory) : "";
-  const title = server ? "This server" : "This machine";
-  const subtitle = server
-    ? hostsApps ? `${hostedCountText(hosted!.total, hosted!.running)}; ${devEmpty ? "no Sandbox dev instances" : `${instances.length} Sandbox dev instance${instances.length === 1 ? "" : "s"}`}. Hosted apps are read-only here.`
-      : "Sandbox dev instances and any hosted apps on this server."
-    : "Local Sandbox instances and lifecycle controls.";
-  const lead = hostsApps ? `<div class="flex items-center justify-between gap-3"><span class="text-[12px] ${theme.muted}">Every hosted app links to its row on <a data-link href="${hostingPath()}" class="text-blue-700 hover:underline dark:text-blue-300">Stacks and hosted sites</a>.</span></div>` : "";
-  const links = server ? `<div class="mt-3 flex flex-wrap gap-2"><a href="${hostingPath()}" data-link class="${theme.button}">Stacks &amp; sites</a><a href="${remotePath(server.name)}" data-link class="${theme.button}">Resources</a></div>` : "";
-
-  return `<div class="${theme.page}"><div class="${theme.shell} space-y-6">
-    <header><div class="${theme.label}">${server ? "Sandbox server" : "Local host"}</div><h1 class="mt-1 text-[26px] font-semibold tracking-tight">${title}</h1><p class="mt-1 text-[13px] ${theme.muted}">${esc(subtitle)}</p>${links}</header>
-    <section class="${theme.panel} grid grid-cols-2 gap-px overflow-hidden bg-neutral-200 p-0 dark:bg-neutral-800 ${stats.length > 4 ? "sm:grid-cols-3 lg:grid-cols-6" : "sm:grid-cols-4"}">
-      ${stats.map(([label, value]) => `<div class="bg-white p-4 dark:bg-neutral-900"><div class="${theme.label}">${esc(label)}</div><div class="mt-1 text-[24px] font-semibold tabular-nums">${esc(String(value))}</div></div>`).join("")}
-    </section>
-    ${hostsApps ? `${lead}${hostedSection}${devSection}` : `${devSection}${hostedSection}`}
+  return `<div class="${theme.page} ops-page"><div class="${theme.shell} ops-shell">
+    <header class="ops-header"><div><h1>${server ? "This server" : "This machine"}</h1>
+      <p>${server ? "Sandbox dev instances and hosted apps on this server." : "Local Sandbox instances and lifecycle controls."}</p></div>
+      ${server ? `<div class="ops-actions"><a href="${hostingPath()}" data-link class="ops-button">Stacks &amp; sites</a><a href="${remotePath(server.name)}" data-link class="ops-button">Resources</a></div>` : ""}
+    </header>
+    <div class="ops-panel">${facts(stats)}</div>
+    ${server ? hostResourcePanel(server.name, inventory, remotePath(server.name)) : ""}
+    ${hostsApps ? hostedSection + devSection : devSection + hostedSection}
   </div></div>`;
 }

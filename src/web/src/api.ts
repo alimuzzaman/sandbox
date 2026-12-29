@@ -145,10 +145,10 @@ export async function postSignIn(body: ShareTarget): Promise<SignInResult> {
     return signInUnavailable();
   }
 }
-export function postShare(body: ShareTarget & { action: "create" }): Promise<ShareCreated | ShareRefused | SharePartial>;
+export function postShare(body: ShareTarget & { action: "create"; entry?: "mail" }): Promise<ShareCreated | ShareRefused | SharePartial>;
 export function postShare(body: ShareTarget & { action: "list" }): Promise<ShareList | ShareRefused>;
 export function postShare(body: ShareTarget & { action: "revoke"; id: string }): Promise<ShareRevoked | ShareRefused | SharePartial>;
-export async function postShare(body: ShareTarget & { action: string; id?: string }): Promise<unknown> {
+export async function postShare(body: ShareTarget & { action: string; id?: string; entry?: "mail" }): Promise<unknown> {
   let r: Response;
   try {
     r = await fetch("/api/hosting/share", {

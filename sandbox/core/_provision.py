@@ -1387,6 +1387,12 @@ def _settle_plugins_one_by_one(
     if not unresolved:
         return []
     known = states or {}
+    try:
+        cfg = load_config()
+        mounts = [Path(path).expanduser().resolve() for path in (
+            _plugins_home(cfg), *(resolve_instances(cfg)[name].get("extra_mounts") or ()))]
+    except Exception:
+        mounts = []  # only the host-permission cause needs these
     failures = []
     for slug in sorted(set(unresolved)):
         entry = source(slug)
@@ -1400,7 +1406,7 @@ def _settle_plugins_one_by_one(
                 if known.get(dep) not in {"active", "active-network"}],
             declared_active={*missing_sources, *(
                 dep for dep, wanted in desired.items() if wanted == "active")},
-            instance=name, project_dir=root,
+            mounts=mounts, instance=name, project_dir=root,
         ))
     # Skipped earlier with a progress line only; name them here because another
     # plugin may be failing on their absence.

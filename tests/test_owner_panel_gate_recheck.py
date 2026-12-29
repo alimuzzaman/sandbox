@@ -115,7 +115,7 @@ class _Docker:
         return child
 
 
-class GateRecheckTests(unittest.TestCase):
+class _GateRecheckFixture(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -174,8 +174,8 @@ class GateRecheckTests(unittest.TestCase):
     @staticmethod
     def admitted(action):
         request = object.__new__(gate.PanelRequest)
-        for key, value in zip(("action", "remote", "stack", "link_id", "_seal"),
-                              (action, "fixture", SLUG, None, gate._SEAL)):
+        for key, value in zip(("action", "remote", "stack", "link_id", "entry", "_seal"),
+                              (action, "fixture", SLUG, None, None, gate._SEAL)):
             object.__setattr__(request, key, value)
         return request
 
@@ -197,6 +197,8 @@ class GateRecheckTests(unittest.TestCase):
         scope.start()
         self.addCleanup(scope.stop)
 
+
+class GateRecheckTests(_GateRecheckFixture):
     def test_bind_takes_one_full_snapshot_and_rechecks_are_one_inspect(self):
         grant = self.bind()
         self.assertEqual(self.full, 1)
@@ -326,9 +328,7 @@ class _Store:
 BOOT = "0" * 8 + "-0000-0000-0000-" + "0" * 12
 
 
-class SettleTests(GateRecheckTests):
-    """Fable pass 2 [2]: a completed failure, or a restart mid-share, must settle."""
-
+class _SettlementFixture(_GateRecheckFixture):
     def setUp(self):
         super().setUp()
         self.addCleanup(gate._LIVE.clear)
@@ -336,6 +336,10 @@ class SettleTests(GateRecheckTests):
         clock = patch.object(gate.time, "time", side_effect=lambda: self.clock[0])
         clock.start()
         self.addCleanup(clock.stop)
+
+
+class SettleTests(_SettlementFixture):
+    """Fable pass 2 [2]: a completed failure, or a restart mid-share, must settle."""
 
     def failing(self, *, exited):
         def popen(argv, **_):
@@ -482,7 +486,7 @@ class EffectDeadlineTests(unittest.TestCase):
         self.assertNotIn(b"landed", done.stdout)
 
 
-class WordpressAdminSettlementTests(SettleTests):
+class WordpressAdminSettlementTests(_SettlementFixture):
     """Feedback ee9aed3e: ceased/expired wordpress-admin rows must settle and release leases."""
 
     def setUp(self):

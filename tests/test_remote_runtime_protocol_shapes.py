@@ -384,6 +384,22 @@ class ShapeGuardTests(unittest.TestCase):
                                                               "receipt:job_x": ["k"]})
             self.assertEqual(shapes.read_manifest(manifest)["verbs"]["job.exec"]["since"], 6)
 
+    def test_controller_only_changes_do_not_raise_the_execution_minimum(self):
+        path = "sandbox/transports/remote_jobs.py"
+        local = ["RemoteJobTransport.status:budget={deadline}"]
+        before = ["RemoteJobTransport._submit_deployed:payload={job_id}"]
+        digest = lambda keys: shapes.verb_digest({path: keys}, "job.exec")
+        self.assertEqual(digest(before), digest(before + local))
+        labels = ["RemoteJobTransport.read_output:read[job_id]",
+                  "RemoteJobTransport.read_output:read[stream]", "stream"]
+        self.assertEqual(digest(before), digest(before + labels))
+        self.assertNotEqual(digest(before), digest(before + labels + [
+            "RemoteJobTransport._submit_deployed:read[stream]"]))
+        self.assertNotEqual(digest(before), digest(before + ["RemoteJobTransport.status:read[new]"]))
+        manifest = shapes.read_manifest()
+        if manifest["spoken"] == 41:
+            self.assertEqual(manifest["verbs"]["job.exec"]["since"], 40)
+
     def test_a_new_cli_flag_in_a_verb_source_moves_its_minimum(self):
         """Argv is not a payload key, but a newer flag sent to an older
         runtime's ``sb`` fails the same way."""

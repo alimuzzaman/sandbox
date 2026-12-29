@@ -3,7 +3,10 @@ import contextlib
 import hashlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,9 +17,10 @@ from sandbox.application.job_service import JobService
 from sandbox.application.job_wait import JobObserver
 from sandbox.commands import jobs_runtime
 from sandbox.jobs import artifacts
-from sandbox.jobs.models import JobSubmission, SourceIdentity
+from sandbox.jobs.models import Health, JobSubmission, SourceIdentity
 from sandbox.jobs.process import ProcessIdentity
 from sandbox.jobs.registry import JobRepository
+from sandbox.jobs.scheduler import JobScheduler
 from sandbox.jobs.storage import JobStorage
 from sandbox.jobs.supervisor import run_descriptor
 
@@ -101,13 +105,16 @@ class FailedJobArtifactTests(unittest.TestCase):
         self.assertEqual((state["lifecycle"], state["termination_reason"]), ("failed", "supervisor_error"))
         self._assert_kept(state["job_id"])
 
-    def _lose_supervisor(self, job_id):
+    def _running_without_supervisor(self, job_id):
         self.repository.transition(job_id, "running")
         self.repository.put_process_identity(
             job_id, host_boot_id=BOOT, supervisor_pid=101,
             supervisor_start_identity="start", supervisor_nonce_hash="nonce")
         observed = ProcessIdentity(OTHER_BOOT, 101, "start", "nonce")
-        with patch("sandbox.application.job_service.capture_process_identity", return_value=observed):
+        return patch("sandbox.application.job_service.capture_process_identity", return_value=observed)
+
+    def _lose_supervisor(self, job_id):
+        with self._running_without_supervisor(job_id):
             self.assertEqual(self.service.reconcile_startup()["interrupted"], [job_id])
 
     def test_an_interrupted_job_keeps_its_files_before_it_gives_up_its_workspace(self):
@@ -134,6 +141,98 @@ class FailedJobArtifactTests(unittest.TestCase):
         rows = self.service.list_artifacts(job_id)
         self.assertEqual({row["status"] for row in rows}, {"not_collected"})
         self.assertEqual(len(rows), 2)
+
+    def test_concurrent_reconcilers_hold_workspace_during_artifact_copy(self):
+        for uncertain_stop in (False, True):
+            with self.subTest(uncertain_stop=uncertain_stop):
+                self._reconcile_during_a_copy(uncertain_stop)
+
+    def _reconcile_during_a_copy(self, uncertain_stop):
+        scheduler = JobScheduler(self.repository, min_free_memory_mb=0, min_free_disk_mb=0)
+        service = JobService(self.repository, self.storage, components=None,
+                             launcher=lambda _path: None, scheduler=scheduler)
+        job_id = self._submit("exit 0", service=service)
+        self.assertEqual([lease["job_id"] for lease in scheduler.active()], [job_id])
+        (self.project / "report.xml").write_text("report")
+        copying, finish, copy, results = threading.Event(), threading.Event(), artifacts._copy_exact, []
+
+        def held_copy(*args):
+            copying.set()
+            if not finish.wait(30):
+                raise RuntimeError("the test did not release the copy")
+            return copy(*args)
+
+        def first():
+            repository = JobRepository(self.repository.path)
+            try:
+                scheduler = JobScheduler(repository, min_free_memory_mb=0, min_free_disk_mb=0)
+                results.append(JobService(
+                    repository, self.storage, components=None, launcher=lambda _path: None,
+                    scheduler=scheduler).reconcile_startup()["interrupted"])
+            finally:
+                repository.close()
+
+        with self._running_without_supervisor(job_id), patch("sandbox.jobs.artifacts._copy_exact", held_copy):
+            if uncertain_stop:
+                self.repository.append_event(job_id, "supervisor_stop_uncertain", {"owned_descendants": []})
+            thread = threading.Thread(target=first, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(copying.wait(30))
+                with patch.object(service, "_finalize_terminal_workspace") as finalize:
+                    self.assertEqual(service.reconcile_startup()["interrupted"], [])
+                    with patch("sandbox.application.job_service.classify", return_value=(Health.ORPHANED, {})), \
+                            patch.object(service, "_supervisor_is_owned", return_value=False):
+                        self.assertEqual(service.get(job_id)["lifecycle"], "running")
+                finalize.assert_not_called()
+                self.assertEqual([lease["job_id"] for lease in scheduler.active()], [job_id])
+                self.assertEqual(self.repository.snapshot(job_id)["artifacts"], [])
+            finally:
+                finish.set()
+                thread.join(30)
+        self.assertEqual(results, [[job_id]])
+        self.assertEqual(self.repository.get(job_id)["lifecycle"], "interrupted")
+        self.assertEqual(scheduler.active(), [])
+        self._assert_kept(job_id)
+
+    def test_a_collector_that_died_does_not_hold_the_job(self):
+        job_id = self._submit("exit 0")
+        (self.project / "report.xml").write_text("report")
+        holder = subprocess.Popen([sys.executable, "-c", (
+            "import sys; from pathlib import Path; from sandbox.jobs.artifacts import _claim\n"
+            "with _claim(Path(sys.argv[1]), wait=False):\n"
+            "    (Path(sys.argv[1]) / 'artifacts').mkdir(); print('held', flush=True); sys.stdin.read()"),
+            str(self.storage.job_dir(job_id))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            cwd=Path(__file__).resolve().parents[1])
+        try:
+            self.assertEqual(holder.stdout.readline(), "held\n")
+            with self._running_without_supervisor(job_id):
+                self.assertEqual(self.service.reconcile_startup()["interrupted"], [])
+                holder.kill()
+                holder.wait(30)
+                self.assertEqual(self.service.reconcile_startup()["interrupted"], [job_id])
+        finally:
+            holder.kill()
+            holder.communicate()
+        self.assertEqual({row["status"] for row in self.service.list_artifacts(job_id)}, {"not_collected"})
+
+    def test_a_late_collector_adds_nothing_once_the_job_ended(self):
+        job_id = self._submit("exit 0")
+        (self.project / "report.xml").write_text("report")
+        self.repository.transition(job_id, "cancelled")
+        with self.assertRaisesRegex(artifacts.ArtifactError, "already ended"):
+            artifacts.collect(self.storage, self.repository, job_id, project_root=self.project,
+                              declared_paths=("report.xml",))
+        self.assertEqual(self.repository.snapshot(job_id)["artifacts"], [])
+        self.assertFalse((self.storage.job_dir(job_id) / "artifacts").exists())
+
+    def test_the_total_limit_applies_to_a_failed_job(self):
+        with patch("sandbox.jobs.artifacts.MAX_ARTIFACT_TOTAL_BYTES", 8), \
+                patch("sandbox.jobs.artifacts.MAX_ARTIFACTS", 2):
+            state = self._run("printf report > a; printf report > b; printf r > c; exit 3", paths=("a", "b", "c"))
+        self.assertEqual({row["declared_path"]: (row["status"], row["reason"]) for row in state["artifacts"]}, {
+            "a": ("available", None), "b": ("not_collected", "artifact total size limit exceeded"),
+            "c": ("not_collected", "artifact count limit exceeded")})
 
     def test_a_job_that_never_ran_lists_what_it_declared(self):
         job_id = self._submit("exit 0")
@@ -183,6 +282,41 @@ class FailedJobArtifactTests(unittest.TestCase):
         secret = "ghp_" + "a1B2c3D4e5" * 4
         state = self._run("exit 3", paths=(f"out/{secret}.txt",))
         self.assertNotIn(secret, state["artifacts"][0]["reason"])
+
+    def test_artifact_list_redacts_unavailable_paths(self):
+        secret = "ghp_" + "a1B2c3D4e5" * 4
+        recorded = self._run("exit 3", paths=(f"out/{secret}.txt", f"{secret}/token=ab/tail.txt"))["job_id"]
+        never_ran = self._submit("exit 0", paths=(f"out/{secret}.txt",))
+        self.repository.transition(never_ran, "cancelled")
+        for job_id in (recorded, never_ran):
+            for as_json in (False, True):
+                with self.subTest(job_id=job_id, json=as_json):
+                    listing = self._cli(jobs_runtime.cmd_job_artifacts, job_id=job_id, json=as_json)
+                    self.assertNotIn(secret, listing)
+                    self.assertNotIn("tail.txt", listing)
+                    self.assertIn("out/[REDACTED].txt", listing)
+        self.assertNotIn(secret, json.dumps(self.repository.snapshot(recorded)["artifacts"]))
+        rows = self.service.list_artifacts(recorded)
+        self.assertEqual({(row["declared_path"], row["display_name"], row["status"]) for row in rows}, {
+            ("out/[REDACTED].txt", "[REDACTED].txt", "missing"),
+            ("[REDACTED]/token=[REDACTED]", "token=[REDACTED]", "missing")})
+        with self.assertRaisesRegex(RuntimeError, "artifact_unavailable") as raised:
+            self.service.get_artifact(recorded, rows[0]["artifact_id"])
+        self.assertNotIn(secret, str(raised.exception))
+
+    def test_a_kept_file_hides_a_secret_in_its_name_and_can_still_be_read(self):
+        secret = "ghp_" + "a1B2c3D4e5" * 4
+        for code in (0, 3):
+            with self.subTest(exit_code=code):
+                (self.project / f"{secret}.txt").write_text("report")
+                job_id = self._run(f"exit {code}", paths=(f"{secret}.txt",))["job_id"]
+                # A row an older runtime recorded holds the raw name.
+                self.repository.connection.execute(
+                    "UPDATE artifacts SET declared_path=?, display_name=? WHERE job_id=?",
+                    (f"{secret}.txt", f"{secret}.txt", job_id))
+                row, = self.service.list_artifacts(job_id)
+                self.assertEqual((row["declared_path"], row["display_name"]), ("[REDACTED].txt",) * 2)
+                self.assertEqual(self.service.get_artifact(job_id, row["artifact_id"]), b"report")
 
     def test_cleanup_expires_the_kept_files_of_a_failed_job(self):
         job_id = self._run("printf report > report.xml; exit 3")["job_id"]

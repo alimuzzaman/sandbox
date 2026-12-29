@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import json
 import os
 import shlex
 import stat
 import tarfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterator
 
 from sandbox.services.redaction import redact_text
 from .models import Lifecycle, TERMINAL_LIFECYCLES
@@ -35,6 +38,10 @@ class ArtifactError(RuntimeError):
 
 class ArtifactMissing(ArtifactError):
     pass
+
+
+class ArtifactCollectionBusy(ArtifactError):
+    """Another process is still copying this job's artifacts."""
 
 
 class ArtifactNotFound(RuntimeError):
@@ -263,6 +270,17 @@ def _artifact_id(job_id: str, declared: str) -> str:
     return hashlib.sha256(f"{job_id}:{declared}".encode()).hexdigest()[:24]
 
 
+def _shown_names(declared: str | None, display_name: str, kind: str = "file") -> tuple[str | None, str]:
+    """The row's ``declared_path`` and ``display_name`` without credentials.
+
+    A credential can span a slash, so a redacted path also gives the name.
+    """
+    shown = redact_text(declared) if declared else declared
+    if shown == declared:
+        return declared, redact_text(display_name)
+    return shown, (Path(shown).name or shown) + (".tar" if kind == "archive" else "")
+
+
 def _collect_one(storage, repository, job_id: str, *, root: Path, destination: Path,
                  declared: str, total_size: int) -> dict:
     source = _contained_source(root, declared)
@@ -312,9 +330,10 @@ def _collect_one(storage, repository, job_id: str, *, root: Path, destination: P
             raise ArtifactError("artifact total size limit exceeded")
         digest = _digest(stored)
         media_type = "application/x-tar" if kind == "archive" else "application/octet-stream"
+        shown, display_name = _shown_names(declared, display_name, kind)
         repository.add_artifact(
             job_id, artifact_id=artifact_id, display_name=display_name,
-            stored_relative_path=str(Path("artifacts") / artifact_id), declared_path=declared,
+            stored_relative_path=str(Path("artifacts") / artifact_id), declared_path=shown,
             size_bytes=size, sha256=digest, kind=kind, media_type=media_type,
         )
     except BaseException:
@@ -337,20 +356,54 @@ def _reason(exc: Exception) -> str:
     return redact_text(text)[:MAX_REASON_CHARS]
 
 
+@contextmanager
+def _claim(directory: Path, *, wait: bool) -> Iterator[None]:
+    """Hold the job's collection claim: a lock on its own directory.
+
+    Held means a collector is copying. The kernel drops the lock when that
+    process dies, so a crashed collector never holds the job.
+    """
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise ArtifactCollectionBusy("artifacts of this job are still being collected") from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def collect(storage, repository, job_id: str, *, project_root: str | Path,
-            declared_paths: tuple[str, ...]) -> list[dict]:
+            declared_paths: tuple[str, ...], wait: bool = True) -> list[dict]:
     """Keep every declared path that can be kept, once per job.
 
     Each path that cannot is recorded with its reason; the first such error is
-    raised after all paths were tried. Creating the job's artifact directory
-    is the claim: a second caller, such as a reconciler, never collects again.
+    raised after all paths were tried. The claim is held for the whole copy.
+    The job's artifact directory records that a collection began: once it
+    exists no caller collects again, even when the collector died. While
+    another collector holds the claim, ``wait`` waits for it to finish;
+    otherwise ``ArtifactCollectionBusy`` is raised.
     """
     root = Path(project_root).resolve()
-    destination = storage.job_dir(job_id) / "artifacts"
-    try:
-        destination.mkdir(mode=0o700)
-    except FileExistsError:
-        raise ArtifactError("artifacts of this job were already collected") from None
+    directory = storage.job_dir(job_id)
+    with _claim(directory, wait=wait):
+        destination = directory / "artifacts"
+        try:
+            destination.mkdir(mode=0o700)
+        except FileExistsError:
+            raise ArtifactError("artifacts of this job were already collected") from None
+        # Checked after mkdir: another collector may have finished, the job
+        # ended and cleanup removed the directory since the caller looked.
+        if repository.get(job_id)["lifecycle"] in TERMINAL_LIFECYCLES:
+            destination.rmdir()
+            raise ArtifactError("the job already ended; its workspace is no longer its own")
+        return _collect_all(storage, repository, job_id, root=root, destination=destination,
+                            declared_paths=declared_paths)
+
+
+def _collect_all(storage, repository, job_id: str, *, root: Path, destination: Path,
+                 declared_paths: tuple[str, ...]) -> list[dict]:
     results: list[dict] = []
     first_error = None
     for index, declared in enumerate(_literal_paths(declared_paths)):
@@ -362,10 +415,11 @@ def collect(storage, repository, job_id: str, *, project_root: str | Path,
                 total_size=sum(item["size_bytes"] for item in results)))
         except Exception as exc:  # noqa: BLE001 - one bad path must not lose the others
             first_error = first_error or exc
+            shown, display_name = _shown_names(declared, Path(declared).name or declared)
             repository.add_artifact(
                 job_id, artifact_id=_artifact_id(job_id, declared),
-                display_name=Path(declared).name or declared, stored_relative_path="",
-                declared_path=declared, size_bytes=0, sha256="",
+                display_name=display_name, stored_relative_path="",
+                declared_path=shown, size_bytes=0, sha256="",
                 status=MISSING if isinstance(exc, ArtifactMissing) else NOT_COLLECTED,
                 reason=_reason(exc))
     if first_error is not None:
@@ -373,38 +427,52 @@ def collect(storage, repository, job_id: str, *, project_root: str | Path,
     return results
 
 
-def keep_after_failure(storage, repository, descriptor: dict) -> None:
-    """Collect a job that did not succeed; never changes or hides its outcome."""
+def keep_after_failure(storage, repository, descriptor: dict, *, wait: bool = True) -> bool:
+    """Collect a job that did not succeed; never changes or hides its outcome.
+
+    False only without ``wait``: another collector is still copying, so the
+    caller must not end the job or give up its workspace.
+    """
     try:
         if descriptor.get("artifact_paths") and descriptor.get("execution_runtime") != "managed_native":
             collect(storage, repository, descriptor["job_id"], project_root=descriptor["cwd"],
-                    declared_paths=tuple(descriptor["artifact_paths"]))
+                    declared_paths=tuple(descriptor["artifact_paths"]), wait=wait)
+    except ArtifactCollectionBusy:
+        return False
     except Exception:  # noqa: BLE001 - recorded per path; the job's own failure stands
         pass
+    return True
 
 
-def keep_after_loss(storage, repository, job_id: str) -> None:
+def keep_after_loss(storage, repository, job_id: str) -> bool:
     """Collect for a job whose supervisor is gone, from its retained descriptor.
 
     Call it before the job ends: its workspace is still its own until then.
+    On False another collector is still copying: leave the job as it is, and a
+    later reconcile ends it.
     """
     try:
         if repository.get(job_id)["lifecycle"] not in (Lifecycle.RUNNING.value, Lifecycle.CANCELLING.value):
-            return
+            return True
         descriptor = json.loads((storage.job_dir(job_id) / "descriptor.json").read_text())
     except Exception:  # noqa: BLE001 - without it nothing can be located
-        return
+        return True
     if isinstance(descriptor, dict) and descriptor.get("job_id") == job_id:
-        keep_after_failure(storage, repository, descriptor)
+        return keep_after_failure(storage, repository, descriptor, wait=False)
+    return True
 
 
 def listed(snapshot: dict, recorded: list[dict]) -> list[dict]:
     """The job's artifact rows, plus one for each declared path without a row.
 
     An ended job lacks a row when it never ran, its files could not be
-    located, or an older runtime ended it.
+    located, or an older runtime ended it. No row shows a credential that a
+    declared path holds; a row an older runtime recorded can still have one.
     """
-    rows = list(recorded)
+    rows = []
+    for row in recorded:
+        shown, display_name = _shown_names(row.get("declared_path"), row["display_name"], row.get("kind"))
+        rows.append({**row, "declared_path": shown, "display_name": display_name})
     submission = snapshot.get("submission")
     if snapshot["lifecycle"] not in TERMINAL_LIFECYCLES or not isinstance(submission, dict):
         return rows
@@ -416,9 +484,10 @@ def listed(snapshot: dict, recorded: list[dict]) -> list[dict]:
     for declared in declared_paths:
         artifact_id = _artifact_id(snapshot["job_id"], declared)
         if artifact_id not in known:
+            shown, display_name = _shown_names(declared, Path(declared).name or declared)
             rows.append({
-                "artifact_id": artifact_id, "job_id": snapshot["job_id"], "declared_path": declared,
-                "stored_relative_path": "", "display_name": Path(declared).name or declared,
+                "artifact_id": artifact_id, "job_id": snapshot["job_id"], "declared_path": shown,
+                "stored_relative_path": "", "display_name": display_name,
                 "kind": "file", "size_bytes": 0, "sha256": "",
                 "media_type": "application/octet-stream", "created_at": snapshot.get("finished_at"),
                 "expires_at": None, "status": NOT_COLLECTED,

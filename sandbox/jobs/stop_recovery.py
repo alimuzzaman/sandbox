@@ -45,7 +45,7 @@ def settle_uncertain_stop(repository, job_id: str, process: dict, *, before_end=
     result never claims ``owned_work_stopped``: this proves that the recorded
     processes ended, not the supervisor's fuller check that a target lease
     takeover relies on. ``before_end`` runs once the proof holds, while the
-    job still owns its workspace.
+    job still owns its workspace; when it returns False the job stays fenced.
     """
     stops = uncertain_stops(repository.connection, job_id)
     if not stops:
@@ -63,8 +63,8 @@ def settle_uncertain_stop(repository, job_id: str, process: dict, *, before_end=
         # Its container can outlive every process recorded here, and ending the
         # job frees the instance that container may still be writing to.
         return False
-    if before_end is not None:
-        before_end()
+    if before_end is not None and before_end() is False:
+        return False
     repository.append_event(job_id, RESOLVED, proof)
     try:
         repository.transition(

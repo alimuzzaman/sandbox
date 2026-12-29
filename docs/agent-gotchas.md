@@ -157,6 +157,10 @@ Agent Notes (`sb notes`, `sb mockups`, `docs/agent-notes.md`): the bearer token 
 
 Published ports are loopback-only: `_port_lines` in `sandbox/core/_docker.py` binds every instance port to `127.0.0.1` (plus the Docker bridge gateway on Linux, for `host.docker.internal`). Render new ports through it, never as a bare `"<host>:<container>"` string. `exposeToNetwork: true` is the only way to publish on every interface; it is resolved in `resolve_expose_to_network` (`sandbox/config/wordpress.py`) from the project's own layers only, never from user-global config or a `deploy-src` copy. `sb status` compares it with the running containers' publishers.
 
+## 39. Collecting job artifacts
+
+`sandbox/jobs/artifacts.py` copies a job's declared files while it holds a `flock` on the job's own directory. Lock held: a collector is copying. Lock free and `artifacts/` exists: collection began earlier and is never repeated, even when that collector crashed (the kernel drops its lock, so it cannot hold the job). A path that ends a job whose supervisor is lost must call `keep_after_loss` first and leave the job, its leases and its workspace alone when it returns False. Supervisor paths wait for the lock instead.
+
 ## Clean URLs
 
 **Clean URLs default to Docker/Caddy.** The Sandbox Caddy proxy plus Sandbox-owned DNS is

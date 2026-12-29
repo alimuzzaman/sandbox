@@ -794,6 +794,11 @@ change. `job-artifacts` lists every declared path once the job has ended. `statu
 `job-artifact-get` refuses the last three with `artifact_unavailable` and the reason.
 Plain `job-status`, and `next_step` of a wait on a failed job, print the command that
 lists the files. A command that exits 0 without making a declared file still fails its job.
+When the supervisor is lost, the job stays active, with its workspace, until its files are
+copied; a second status read or reconcile meanwhile leaves it as it is.
+
+A credential in a declared path shows as `[REDACTED]` in `declared_path`, `display_name` and
+`reason`, for every job. Fetch such a file by its artifact ID.
 
 Artifact bytes are not redacted, so do not declare a file that holds secrets. A file
 left in the same directory by an earlier run is kept as if this run had made it.

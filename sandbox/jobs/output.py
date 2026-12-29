@@ -15,8 +15,9 @@ import re
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from sandbox.services.redaction import RedactionError, StreamingRedactor
 
@@ -159,6 +160,116 @@ class OutputEvent:
                 "size": self.size, "timestamp": self.timestamp}
 
 
+def _parse_event(line: bytes) -> OutputEvent:
+    return OutputEvent(**json.loads(line))
+
+
+class _EventIndex:
+    """Read-only view of a job's event index, fixed at its size when opened.
+
+    The index is append-only and its sequences only rise, so a position is found
+    by bisecting byte offsets and a tail is read from the end. No operation
+    parses more events than its caller consumes, apart from the bisection.
+    """
+
+    block_bytes = 8_192
+
+    def __init__(self, path: Path) -> None:
+        try:
+            self._handle = path.open("rb")
+        except FileNotFoundError:
+            self._handle, self.end = None, 0
+        else:
+            self.end = os.fstat(self._handle.fileno()).st_size
+
+    def __enter__(self) -> _EventIndex:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self._handle.close()
+
+    def _line(self, position: int) -> tuple[int, bytes]:
+        """The first non-blank line from a line start, and the offset after it."""
+        while position < self.end:
+            self._handle.seek(position)
+            line = self._handle.readline(self.end - position)
+            if not line:
+                break
+            position += len(line)
+            if line.strip():
+                return position, line
+        return self.end, b""
+
+    def forward(self, position: int = 0) -> Iterator[OutputEvent]:
+        while True:
+            position, line = self._line(position)
+            if not line:
+                return
+            yield _parse_event(line)
+
+    def backward(self) -> Iterator[OutputEvent]:
+        position, partial = self.end, b""
+        while position:
+            size = min(self.block_bytes, position)
+            position -= size
+            self._handle.seek(position)
+            partial, *lines = (self._handle.read(size) + partial).split(b"\n")
+            for line in reversed(lines):
+                if line.strip():
+                    yield _parse_event(line)
+        if partial.strip():
+            yield _parse_event(partial)
+
+    def locate(self, sequence: int) -> int:
+        """Offset of the first event at or after ``sequence``; the end if none."""
+        low, high = 0, self.end
+        while low < high:
+            middle = (low + high) // 2
+            start = middle
+            if middle > low:
+                # Align to the next line start; ``low`` already is one.
+                self._handle.seek(middle - 1)
+                start = middle - 1 + len(self._handle.readline(self.end - middle + 1))
+            if start >= high:
+                high = middle
+                continue
+            after, line = self._line(start)
+            if not line or _parse_event(line).sequence >= sequence:
+                high = middle
+            else:
+                low = after
+        return low
+
+
+class _WriterState:
+    """What the writer knows of the retained files, so appends never reread them."""
+
+    def __init__(self, segments: dict[str, list[tuple[Path, int]]]) -> None:
+        self.segments = segments
+        self.stream_digests = {stream: hashlib.sha256() for stream in segments}
+        self.stream_events = dict.fromkeys(segments, 0)
+        self.index_exists = False
+        self.index_bytes = 0
+        self.index_digest = hashlib.sha256()
+        self.next_sequence = 0
+        self.event_bytes = 0
+
+    def stream_size(self, stream: str) -> int:
+        return sum(size for _path, size in self.segments[stream])
+
+    def add_index_line(self, line: bytes, event: OutputEvent | None) -> None:
+        self.index_exists = True
+        self.index_bytes += len(line)
+        self.index_digest.update(line)
+        if event is not None:
+            self.stream_events[event.stream] += 1
+            self.event_bytes += event.size
+
+
 class JobOutputStore:
     """Append-only segmented byte streams plus a combined order index for one job."""
 
@@ -171,6 +282,7 @@ class JobOutputStore:
         self.directory = storage.job_dir(job_id) / "output"
         self.directory.mkdir(mode=0o700, exist_ok=True)
         self._redactors = {"stdout": StreamingRedactor(secrets), "stderr": StreamingRedactor(secrets)}
+        self._state: _WriterState | None = None
 
     def _legacy_path(self, stream: str) -> Path:
         if stream not in {"stdout", "stderr"}:
@@ -189,45 +301,67 @@ class JobOutputStore:
         legacy = self._legacy_path(stream)
         return [legacy] if legacy.exists() else []
 
-    def _stream_size(self, stream: str) -> int:
-        return sum(path.stat().st_size for path in self._segment_paths(stream))
+    def _load_state(self) -> _WriterState:
+        """Read the retained files once: on the first write, and to seal them."""
+        state = _WriterState({stream: [(path, path.stat().st_size) for path in self._segment_paths(stream)]
+                              for stream in self._redactors})
+        for stream, segments in state.segments.items():
+            for path, _size in segments:
+                with path.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(65_536), b""):
+                        state.stream_digests[stream].update(chunk)
+        if self._events_path.exists():
+            state.index_exists = True
+            last = b""
+            with self._events_path.open("rb") as handle:
+                for line in handle:
+                    state.add_index_line(line, _parse_event(line) if line.strip() else None)
+                    last = line
+            state.next_sequence = self._next_sequence(last)
+        return state
 
-    def _stream_digest(self, stream: str) -> str | None:
-        paths = self._segment_paths(stream)
-        if not paths:
-            return None
-        digest = hashlib.sha256()
-        for path in paths:
-            with path.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(65_536), b""):
-                    digest.update(chunk)
-        return digest.hexdigest()
+    @staticmethod
+    def _next_sequence(last: bytes) -> int:
+        return int(json.loads(last)["sequence"]) + 1 if last else 0
 
-    def _append_stream(self, stream: str, content: bytes) -> int:
+    def _writer_state(self, stream: str) -> _WriterState:
+        """The writer state, reloaded when the files are not as this store left them."""
+        state = self._state
+        if state is not None:
+            expected = [(self._events_path, state.index_bytes)] if state.index_exists else []
+            expected += state.segments[stream][-1:]
+            try:
+                current = all(path.stat().st_size == size for path, size in expected)
+            except FileNotFoundError:
+                current = False
+            if not current or (not state.index_exists and self._events_path.exists()):
+                state = None
+        if state is None:
+            state = self._state = self._load_state()
+        return state
+
+    def _append_stream(self, state: _WriterState, stream: str, content: bytes) -> int:
         """Append bytes to numbered segments and return the logical stream offset."""
-        offset = self._stream_size(stream)
-        legacy = self._legacy_path(stream)
+        offset = state.stream_size(stream)
+        segments = state.segments[stream]
         # Old persisted jobs predate segmentation. Keep their one-file layout
         # readable and appendable instead of relocating logs during a read/write.
-        if legacy.exists() and not self._segments_dir(stream).exists():
-            with legacy.open("ab", buffering=0) as handle:
-                os.chmod(legacy, 0o600); handle.write(content); os.fsync(handle.fileno())
-            return offset
+        legacy = bool(segments) and segments[-1][0] == self._legacy_path(stream)
         directory = self._segments_dir(stream)
-        directory.mkdir(mode=0o700, exist_ok=True)
+        if not legacy:
+            directory.mkdir(mode=0o700, exist_ok=True)
         remaining = memoryview(content)
-        paths = self._segment_paths(stream)
         while remaining:
-            path = paths[-1] if paths else directory / "00000000.bin"
-            current = path.stat().st_size if path.exists() else 0
-            if current >= self.segment_bytes:
-                path = directory / f"{len(paths):08d}.bin"
-                current = 0
-            amount = min(len(remaining), self.segment_bytes - current)
+            if not segments or (not legacy and segments[-1][1] >= self.segment_bytes):
+                segments.append((directory / f"{len(segments):08d}.bin", 0))
+            path, current = segments[-1]
+            amount = len(remaining) if legacy else min(len(remaining), self.segment_bytes - current)
             with path.open("ab", buffering=0) as handle:
-                os.chmod(path, 0o600); handle.write(remaining[:amount]); os.fsync(handle.fileno())
-            if not paths or path != paths[-1]:
-                paths.append(path)
+                os.chmod(path, 0o600); written = handle.write(remaining[:amount]); os.fsync(handle.fileno())
+            if written != amount:
+                raise OSError("durable output write was incomplete")
+            state.stream_digests[stream].update(remaining[:amount])
+            segments[-1] = (path, current + amount)
             remaining = remaining[amount:]
         return offset
 
@@ -273,11 +407,16 @@ class JobOutputStore:
         return event
 
     def complete(self) -> str:
-        """Seal all retained stream indexes and return combined integrity hash."""
+        """Seal all retained stream indexes and return combined integrity hash.
+
+        The sealed counts and hashes come from the files as they are on disk now,
+        not from what the writer remembers.
+        """
+        self._state = None
         self._index("stdout", complete=True)
         self._index("stderr", complete=True)
         self._index("combined", complete=True)
-        return hashlib.sha256(self._events_path.read_bytes()).hexdigest() if self._events_path.exists() else hashlib.sha256(b"").hexdigest()
+        return self._state.index_digest.hexdigest()
 
     def _append_ready(self, stream: str, content: bytes, *, timestamp: float | None) -> OutputEvent | None:
         if not content:
@@ -287,13 +426,22 @@ class JobOutputStore:
                 self.storage.require_capacity(len(content) + 512)
             except StoragePressureError as exc:
                 raise OutputError("durable output storage pressure") from exc
-            offset = self._append_stream(stream, content)
-            sequence = self._next_sequence()
-            event = OutputEvent(sequence, stream, offset, len(content), timestamp or _utc())
+            state = self._writer_state(stream)
+            # A write that fails part way leaves the files unknown: forget them
+            # first, so the next append reads what was really retained.
+            self._state = None
+            offset = self._append_stream(state, stream, content)
+            event = OutputEvent(state.next_sequence, stream, offset, len(content), timestamp or _utc())
+            line = (json.dumps(event.as_dict(), separators=(",", ":")) + "\n").encode()
             with self._events_path.open("ab", buffering=0) as handle:
                 os.chmod(self._events_path, 0o600)
-                handle.write((json.dumps(event.as_dict(), separators=(",", ":")) + "\n").encode())
+                written = handle.write(line)
                 os.fsync(handle.fileno())
+            if written != len(line):
+                raise OSError("durable output index write was incomplete")
+            state.add_index_line(line, event)
+            state.next_sequence += 1
+            self._state = state
             self.repository.append_event(self.job_id, "output", event.as_dict())
             self._index(stream)
             self._index("combined")
@@ -301,21 +449,8 @@ class JobOutputStore:
         except OSError as exc:
             raise OutputError("durable output storage failed") from exc
 
-    def _next_sequence(self) -> int:
-        if not self._events_path.exists():
-            return 0
-        with self._events_path.open("rb") as handle:
-            last = handle.readlines()[-1:]
-        return int(json.loads(last[0])["sequence"]) + 1 if last else 0
-
-    def _events(self) -> list[OutputEvent]:
-        if not self._events_path.exists():
-            return []
-        with self._events_path.open("rb") as handle:
-            return [OutputEvent(**json.loads(line)) for line in handle if line.strip()]
-
     @staticmethod
-    def _has_unread(events: list[OutputEvent], sequence: int, offset: int) -> bool:
+    def _has_unread(events: Iterable[OutputEvent], sequence: int, offset: int) -> bool:
         """Whether a cursor position has any retained bytes after it."""
         for event in events:
             if event.sequence < sequence:
@@ -326,126 +461,152 @@ class JobOutputStore:
         return False
 
     @staticmethod
-    def _validate_cursor_position(all_events: list[OutputEvent], stream: str,
-                                  sequence: int, offset: int) -> None:
-        """Reject positions outside the currently retained event range."""
-        if not all_events:
+    def _cursor_position(index: _EventIndex, stream: str, sequence: int, offset: int) -> int:
+        """Locate a cursor, rejecting it outside the currently retained range."""
+        first = next(index.forward(), None)
+        if first is None:
             if (sequence, offset) != (0, 0):
                 raise OutputCursorError("output cursor is outside the retained range")
-            return
-        first = all_events[0].sequence
-        next_sequence = all_events[-1].sequence + 1
-        if sequence < first or sequence > next_sequence:
+            return 0
+        next_sequence = next(index.backward()).sequence + 1
+        if sequence < first.sequence or sequence > next_sequence:
             raise OutputCursorError("output cursor is outside the retained range")
         if sequence == next_sequence:
             if offset:
                 raise OutputCursorError("output cursor is outside the retained range")
-            return
-        event = next((item for item in all_events if item.sequence == sequence), None)
+            return index.end
+        position = index.locate(sequence)
+        if not offset:
+            return position
+        event = next(index.forward(position), None)
         # A stream-specific cursor may legitimately point between two events in
         # the combined ordering.  An offset is meaningful only for the exact
         # event that belongs to the selected stream.
-        if event is None or (stream != "combined" and event.stream != stream):
-            if offset:
-                raise OutputCursorError("output cursor is outside the retained range")
-            return
-        if offset >= event.size:
+        if (event is None or event.sequence != sequence or
+                (stream != "combined" and event.stream != stream) or offset >= event.size):
             raise OutputCursorError("output cursor is outside the retained range")
+        return position
 
     def _index(self, stream: str, *, complete: bool = False) -> None:
         if stream == "combined":
-            events = self._events()
-            size = sum(event.size for event in events)
-            digest = hashlib.sha256(self._events_path.read_bytes()).hexdigest() if self._events_path.exists() else None
-            self.repository.upsert_output_stream(self.job_id, stream, bytes_stored=size,
-                events_stored=len(events), next_sequence=len(events), complete=complete, sha256=digest)
+            state = self._writer_state("stdout")
+            count = sum(state.stream_events.values())
+            self.repository.upsert_output_stream(self.job_id, stream, bytes_stored=state.event_bytes,
+                events_stored=count, next_sequence=count, complete=complete,
+                sha256=state.index_digest.hexdigest() if state.index_exists else None)
             return
-        paths = self._segment_paths(stream)
-        size = self._stream_size(stream)
-        event_count = sum(1 for event in self._events() if event.stream == stream)
-        digest = self._stream_digest(stream)
-        self.repository.upsert_output_stream(self.job_id, stream, bytes_stored=size,
-            events_stored=event_count, next_sequence=event_count, complete=complete, sha256=digest,
-            segments=len(paths), last_segment_bytes=paths[-1].stat().st_size if paths else 0)
+        state = self._writer_state(stream)
+        segments, count = state.segments[stream], state.stream_events[stream]
+        self.repository.upsert_output_stream(self.job_id, stream, bytes_stored=state.stream_size(stream),
+            events_stored=count, next_sequence=count, complete=complete,
+            sha256=state.stream_digests[stream].hexdigest() if segments else None,
+            segments=len(segments), last_segment_bytes=segments[-1][1] if segments else 0)
 
-    def read(self, query: OutputQuery) -> dict[str, Any]:
+    @staticmethod
+    def _selected(events: Iterable[OutputEvent], stream: str) -> Iterator[OutputEvent]:
+        return (event for event in events if stream == "combined" or event.stream == stream)
+
+    def _wait_unread(self, end: int, stream: str, sequence: int, offset: int,
+                     seconds: float) -> int | None:
+        """Wait for unread bytes past ``end``; return where to look for them."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            time.sleep(max(0, min(.1, deadline - time.monotonic())))
+            with _EventIndex(self._events_path) as index:
+                if index.end == end:
+                    continue
+                # Everything before ``end`` was already seen to hold nothing unread.
+                position = end if index.end > end else index.locate(sequence)
+                if self._has_unread(self._selected(index.forward(position), stream), sequence, offset):
+                    return position
+                end = index.end
+        return None
+
+    def _open_query(self, query: OutputQuery) -> tuple[_EventIndex, int, int, int]:
+        """The open index, where to read from in it, and the cursor's sequence and offset."""
         stream = query.stream
-        all_events = self._events()
-        if query.cursor:
-            start_sequence, start_offset = _parse_cursor(query.cursor, self.job_id, stream)
-            self._validate_cursor_position(all_events, stream, start_sequence, start_offset)
-            stream_events = ([event for event in all_events if event.stream == stream]
-                             if stream != "combined" else list(all_events))
+        index = _EventIndex(self._events_path)
+        try:
+            if not query.cursor:
+                first = next(index.forward(), None)
+                return index, 0, first.sequence if first else 0, 0
+            sequence, offset = _parse_cursor(query.cursor, self.job_id, stream)
+            position = self._cursor_position(index, stream, sequence, offset)
             # A partial cursor already has a retained suffix.  Return it without
             # waiting; only a cursor at the retained end needs long-polling.
-            if query.wait_seconds and not self._has_unread(stream_events, start_sequence, start_offset):
-                deadline = time.monotonic() + query.wait_seconds
-                while time.monotonic() < deadline:
-                    time.sleep(min(.1, deadline - time.monotonic()))
-                    candidate_all = self._events()
-                    candidate_stream = ([event for event in candidate_all if event.stream == stream]
-                                        if stream != "combined" else list(candidate_all))
-                    if self._has_unread(candidate_stream, start_sequence, start_offset):
-                        all_events = candidate_all
+            if query.wait_seconds and not self._has_unread(
+                    self._selected(index.forward(position), stream), sequence, offset):
+                arrived = self._wait_unread(index.end, stream, sequence, offset, query.wait_seconds)
+                if arrived is not None:
+                    index.close()
+                    index, position = _EventIndex(self._events_path), arrived
+            return index, position, sequence, offset
+        except BaseException:
+            index.close()
+            raise
+
+    def read(self, query: OutputQuery) -> dict[str, Any]:
+        """Return one bounded page, parsing the index no further than the page needs."""
+        stream = query.stream
+        index, position, start_sequence, start_offset = self._open_query(query)
+        with index:
+            source = index.backward() if query.tail_bytes is not None else index.forward(position)
+            events = self._selected(source, stream)
+            if query.since is not None:
+                threshold = _parse_since(query.since)
+                events = (event for event in events if event.timestamp >= threshold)
+            if query.tail_bytes is not None:
+                consumed = 0
+                selected = []
+                for event in events:
+                    selected.append(event); consumed += event.size
+                    if consumed >= query.tail_bytes:
                         break
-            events = ([event for event in all_events if event.stream == stream]
-                      if stream != "combined" else list(all_events))
-            events = [event for event in events if event.sequence >= start_sequence]
-        else:
-            start_sequence = all_events[0].sequence if all_events else 0
-            start_offset = 0
-            events = ([event for event in all_events if event.stream == stream]
-                      if stream != "combined" else list(all_events))
-        if query.since is not None:
-            threshold = _parse_since(query.since)
-            events = [event for event in events if event.timestamp >= threshold]
-        if query.tail_bytes is not None:
-            consumed = 0
-            selected = []
-            for event in reversed(events):
-                if consumed >= query.tail_bytes:
-                    break
-                selected.append(event); consumed += event.size
-            events = list(reversed(selected))
-        line_filter = query.lines
-        remaining_offset = query.offset or 0
-        metadata, chunks, total = [], [], 0
-        consumed_events = 0
-        next_sequence, next_offset = start_sequence, start_offset
-        for event in events:
-            event_offset = start_offset if event.sequence == start_sequence else 0
-            if remaining_offset:
+                events = reversed(selected)
+            line_filter = query.lines
+            remaining_offset = query.offset or 0
+            metadata, chunks, total = [], [], 0
+            consumed_events = 0
+            next_sequence, next_offset = start_sequence, start_offset
+            current: tuple[OutputEvent, ...] = ()
+            for event in events:
+                current = (event,)
+                event_offset = start_offset if event.sequence == start_sequence else 0
+                if remaining_offset:
+                    available = max(0, event.size - event_offset)
+                    if available <= remaining_offset:
+                        remaining_offset -= available
+                        next_sequence, next_offset = event.sequence + 1, 0
+                        continue
+                    event_offset += remaining_offset
+                    remaining_offset = 0
                 available = max(0, event.size - event_offset)
-                if available <= remaining_offset:
-                    remaining_offset -= available
+                if not available:
                     next_sequence, next_offset = event.sequence + 1, 0
                     continue
-                event_offset += remaining_offset
-                remaining_offset = 0
-            available = max(0, event.size - event_offset)
-            if not available:
+                read_limit = min(available, query.max_bytes - total)
+                if read_limit <= 0:
+                    break
+                # Read only the bounded suffix needed by this page.  In particular,
+                # profile caps applied by the service cannot cause an entire large
+                # retained event to be loaded before it is truncated.
+                raw = self._read_event(event, stream, event_offset, read_limit)
+                if not raw:
+                    next_sequence, next_offset = event.sequence + 1, 0
+                    continue
+                consumed_events += 1
+                chunks.append(raw); total += len(raw)
+                if not (query.cursor and event.sequence == start_sequence and start_offset):
+                    metadata.append(event)
+                if len(raw) < available:
+                    next_sequence, next_offset = event.sequence, event_offset + len(raw)
+                    break
                 next_sequence, next_offset = event.sequence + 1, 0
-                continue
-            read_limit = min(available, query.max_bytes - total)
-            if read_limit <= 0:
-                break
-            # Read only the bounded suffix needed by this page.  In particular,
-            # profile caps applied by the service cannot cause an entire large
-            # retained event to be loaded before it is truncated.
-            raw = self._read_event(event, stream, event_offset, read_limit)
-            if not raw:
-                next_sequence, next_offset = event.sequence + 1, 0
-                continue
-            consumed_events += 1
-            chunks.append(raw); total += len(raw)
-            if not (query.cursor and event.sequence == start_sequence and start_offset):
-                metadata.append(event)
-            if len(raw) < available:
-                next_sequence, next_offset = event.sequence, event_offset + len(raw)
-                break
-            next_sequence, next_offset = event.sequence + 1, 0
-            if consumed_events >= query.max_events or total >= query.max_bytes:
-                break
+                if consumed_events >= query.max_events or total >= query.max_bytes:
+                    break
+            # The rest of the selection is read only up to its first unread event.
+            has_more = self._has_unread(chain(current, events), next_sequence, next_offset)
+            first, last = next(index.forward(), None), next(index.backward(), None)
         data = b"".join(chunks)
         if line_filter is not None and query.encoding == "utf8":
             data = b"".join(data.splitlines(keepends=True)[-line_filter:])
@@ -458,9 +619,9 @@ class JobOutputStore:
                 "events": [event.as_dict() for event in metadata], "bytes_read": len(data),
                 "rendered_bytes": _rendered_bytes(rendered),
                 "events_read": len(metadata), "cursor": _cursor(self.job_id, stream, next_sequence, next_offset),
-                "has_more": self._has_unread(events, next_sequence, next_offset), "bounded": True,
-                "retained": {"first_sequence": all_events[0].sequence if all_events else 0,
-                             "next_sequence": all_events[-1].sequence + 1 if all_events else 0}}
+                "has_more": has_more, "bounded": True,
+                "retained": {"first_sequence": first.sequence if first else 0,
+                             "next_sequence": last.sequence + 1 if last else 0}}
 
     def _read_event(self, event: OutputEvent, stream: str, offset: int = 0,
                     size: int | None = None) -> bytes:

@@ -103,8 +103,8 @@ class HostWaitResultTests(unittest.TestCase):
         self.assertIs(payload["ok"], False)
         self.assertEqual((payload["code"], payload["error"]), ("stack_not_owner", "belongs to bob"))
 
-    def joined_plan(self, printed, *, as_json, failed=True):
-        """`host plan --name` through the joined dispatch, for a server job that printed this."""
+    def joined_plan(self, printed, *, as_json, failed=True, action="plan"):
+        """`host ACTION --name` through the joined dispatch, for a server job that printed this."""
         state = {"job_id": JOB, "lifecycle": "failed" if failed else "succeeded", "exit_code": int(failed),
                  "log_digest": "last lines\n" + printed.strip().splitlines()[-1][:200]}
         page = {"data": base64.b64encode(printed.encode()).decode(), "has_more": False}
@@ -113,10 +113,10 @@ class HostWaitResultTests(unittest.TestCase):
                                read_tail=lambda *_args, **_query: {"data": printed[-2000:]})
         owner = SimpleNamespace(read_output=lambda *_args, **_query: page)
         args = SimpleNamespace(
-            action="plan", image_action=None, remote="box", name="pr-7", target=None, project_dir=None,
+            action=action, image_action=None, remote="box", name="pr-7", target=None, project_dir=None,
             template=None, environment=None, confirm=False, plan=False, request_id="req-1",
             timeout=None, json=as_json,
-            _server_cli_argv=["host", "plan", "--remote", "box", "--name", "pr-7",
+            _server_cli_argv=["host", action, "--remote", "box", "--name", "pr-7",
                               *(["--json"] if as_json else [])])
         out, code = io.StringIO(), 0
         with patch("sandbox.application.server_cli.server_cli_context_if_selected", return_value=None), \
@@ -149,9 +149,58 @@ class HostWaitResultTests(unittest.TestCase):
                     if as_json:
                         self.assertEqual(json.loads(out), {**plan, "job_id": JOB})
                     else:
-                        self.assertEqual(out, server.getvalue())
-                        self.assertIn(f"  blocker: wildcard_certificate_unavailable ({cause}): {message}\n",
-                                      out)
+                        self.assertEqual(
+                            out, f"  blocker: wildcard_certificate_unavailable ({cause}): {message}\n")
+
+    def plan_text(self, *blockers, target=None):
+        server = io.StringIO()
+        with redirect_stdout(server):
+            hosting_cmd._emit({"project": "site", "environment": "sandbox", "blockers": list(blockers),
+                               "routes": [{"mode": "serve", "hostname": "h.example.test", "target": target}]
+                               + [{"mode": "serve", "hostname": f"h{index}.example.test"}
+                                  for index in range(80)]}, False)
+        return server.getvalue()
+
+    def test_joined_blocked_plan_omits_configured_alias_target(self):
+        from tests.test_host_share import _environment, _validate
+        marker = "synthetic-Q7vX2mN9pL4kT8wR"
+        environment = _environment()
+        environment["host"]["aliases"].append(
+            {"hostname": "extra.dev.example.test", "mode": "serve", "target": marker})
+        self.assertIn(marker, [route.get("target") for route in _validate(environment)["routes"]])
+        for blocker in (hosting_cmd._wildcard_blocker("acme_client_missing"),
+                        hosting_cmd._origin_blocker("box")):
+            with self.subTest(code=blocker["code"]):
+                printed = self.plan_text(blocker, target=marker)
+                self.assertIn(marker, printed)
+                code, out = self.joined_plan(printed, as_json=False)
+                self.assertEqual((code, out), (1, hosting_cmd._blocker_line(blocker) + "\n"))
+
+    def test_joined_blocked_plan_prints_no_blocker_it_does_not_know(self):
+        known = hosting_cmd._wildcard_blocker("refused")
+        marker = "synthetic-Q7vX2mN9pL4kT8wR"
+        for unknown in ({**known, "message": marker}, {**known, "cause": marker},
+                        {**known, "code": marker}, {**known, "message": known["message"] + marker},
+                        hosting_cmd._origin_blocker("other")):
+            for blockers in ((unknown,), (unknown, known), (known, unknown)):
+                with self.subTest(blockers=blockers):
+                    text = self.plan_text(*blockers)
+                    self.assertEqual(hosting_cmd.known_blocker_lines(text, "box"), [])
+                    code, out = self.joined_plan(text, as_json=False)
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"{JOB} status=failed", out)
+        # A remote name that is not a valid one never becomes a known text.
+        bad = f"Box {marker}"
+        self.assertEqual(hosting_cmd.known_blocker_lines(
+            self.plan_text(hosting_cmd._origin_blocker(bad)), bad), [])
+
+    def test_joined_non_plan_read_ending_in_blocker_like_line_keeps_job_outcome(self):
+        printed = self.plan_text(hosting_cmd._wildcard_blocker("refused"))
+        for action in ("status", "diagnose"):
+            with self.subTest(action=action):
+                code, out = self.joined_plan(printed, as_json=False, action=action)
+                self.assertEqual(code, 1)
+                self.assertTrue(out.startswith(f"{JOB} status=failed"), out)
 
     def test_a_joined_plan_that_failed_for_another_reason_keeps_the_job_outcome(self):
         code, out = self.joined_plan("site / sandbox\n  serve: h.example.test\n", as_json=False)

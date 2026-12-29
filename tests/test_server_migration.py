@@ -842,6 +842,44 @@ class RetireTests(MigrationScriptTestCase):
                 self.assertNotIn("run this script again", result.stderr)
         self.assertEqual(len(self.calls("sb")), 2)
 
+    def joined_retire(self, payload, *, waited):
+        """A joined remote: retire answers with a receipt, the job's own stdout with ``payload``."""
+        self.log.write_text("")
+        receipt = json.dumps({"job_id": "c" * 32, "ok": True, "status": "accepted",
+                              "resume_cmd": "sb job-status"}, sort_keys=True)
+        line = json.dumps(payload, sort_keys=True, separators=(",", ":")) if payload else "no answer"
+        (self.bin / "sb").write_text(RECORDER.format(name="sb", body=(
+            f"case $1 in host) echo '{receipt}' ;; job-status) echo '{{}}'; exit {waited} ;; "
+            f"job-output) echo building; echo '{line}' ;; esac")))
+        result = self.run_script("retire-failed.sh", "--confirm", *self.BASE, "--original-request-id", "req-1")
+        self.assertEqual(result.stdout.splitlines()[0], receipt)
+        return result, line
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_joined_retire_receipt_then_partial_result(self):
+        pending = {"operation": "retire-delivery", "ok": False, "code": "operation_busy",
+                   "host_state_cleanup": "pending", "next_command": "sb host retire-delivery"}
+        result, line = self.joined_retire(pending, waited=1)
+        self.assertEqual((result.returncode, result.stdout.splitlines()[1:]), (1, [line]))
+        self.assertIn("still fences the target; run the next_command above", result.stderr)
+        job = ["c" * 32, "--remote", "new-remote"]
+        self.assertEqual([call[1:] for call in self.calls("sb")][1:],
+                         [["job-status", *job, "--wait", "--json"], ["job-output", *job, "--stream", "stdout"]])
+        retired = {"operation": "retire-delivery", "ok": True, "retired": {"request_id": "req-1"}}
+        result, line = self.joined_retire(retired, waited=0)
+        self.assertEqual((result.returncode, result.stdout.splitlines()[1:]), (0, [line]))
+        # An answer from a job that did not succeed is not a retirement.
+        self.assertEqual(self.joined_retire(retired, waited=1)[0].returncode, 1)
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_joined_retire_without_a_result_is_not_confirmed(self):
+        for payload, waited in ((None, 0), (None, 1), ({"operation": "retire-delivery", "ok": True}, 75)):
+            with self.subTest(waited=waited):
+                result, _line = self.joined_retire(payload, waited=waited)
+                self.assertEqual((result.returncode, len(result.stdout.splitlines())), (75, 1))
+                self.assertIn("submitted as job " + "c" * 32 + " but is not confirmed", result.stderr)
+                self.assertIn(f"job-output {'c' * 32} --remote new-remote", result.stderr)
+
 
 class PrepareHostTests(MigrationScriptTestCase):
     ARGS = ("--root-ssh", "root@new.example.invalid", "--user", "deployer", "--remote-name", "new-remote",

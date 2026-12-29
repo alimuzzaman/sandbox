@@ -239,6 +239,11 @@ prove its runtime, and before this fix it refused the same commit forever (the o
 out was a new commit). If retire itself refuses, the target stays fenced; for a
 throwaway probe, use a new project name rather than fighting the fence.
 
+On a joined remote `sb` answers with the receipt of a server job. The script waits up to
+300 seconds for that job and judges its own answer. It exits 0 only when the attempt is
+retired. If the job is still running or its answer cannot be read, it exits 75, says that
+the retirement is submitted but not confirmed, and prints the commands that show the result.
+
 **Clearing the fence when the request was already retired.** Retiring a request a
 second time answers `already_retired: true` (before decision 0029 it returned
 **`delivery_terminal_conflict`**). It finishes only a cleanup of that same request

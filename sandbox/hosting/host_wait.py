@@ -63,12 +63,6 @@ def prints_answer(args) -> bool:
             or action == "status" and bool(getattr(args, "target", None)))
 
 
-def _ends_with_blockers(text: str) -> bool:
-    """A complete ``host plan`` text answer that exits 1: its blockers are its last lines."""
-    lines = text.splitlines()
-    return bool(lines) and lines[-1].startswith("  blocker: ")
-
-
 def print_json(answer: dict, _as_json: bool) -> None:
     print(json.dumps(answer, sort_keys=True))
 
@@ -174,12 +168,14 @@ def _observer(remote: str | None, *, include_tail: bool = True):
 
 
 def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, render=None,
-           relay: bool = False, timeout_given: bool = False) -> None:
+           relay: bool = False, plan: bool = False, timeout_given: bool = False) -> None:
     """Watch an accepted job to its end, print one result, exit non-zero unless it succeeded.
 
     With ``render`` the result is the command's own answer, printed by
     ``render(answer, as_json)`` in place of the job's outcome. ``relay`` prints
     what the command printed instead: its text as it is, its JSON with ``job_id``.
+    The text of a failed job is not relayed, because it can hold configured values.
+    For a ``plan`` that failed on its blockers, only those known blockers are printed.
     """
     deadline = time.monotonic() + job_wait.SHELL_WAIT_SECONDS
     accepted = {key: value for key, value in receipt.items() if key != "resume_cmd"}
@@ -193,11 +189,12 @@ def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, re
         if text and not as_json and job_wait.wait_succeeded(accepted):
             print(text, end="" if text.endswith("\n") else "\n")
             return
-        if text and not as_json and accepted.get("status") == "failed" and _ends_with_blockers(text):
-            # The job failed because the plan has blockers. The job's own outcome would
-            # show only the cut end of the log.
-            print(text, end="" if text.endswith("\n") else "\n")
-            raise SystemExit(job_wait.wait_failure_exit_code(accepted))
+        if plan and text and not as_json and accepted.get("status") == "failed":
+            from sandbox.commands.hosting import known_blocker_lines
+            blockers = known_blocker_lines(text, remote or "")
+            if blockers:
+                print("\n".join(blockers))
+                raise SystemExit(job_wait.wait_failure_exit_code(accepted))
         result = _last_json(text)
         if as_json or result is None:
             render = print_json

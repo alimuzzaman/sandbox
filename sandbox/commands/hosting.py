@@ -306,6 +306,14 @@ def _cmd_host_sync(validated: dict, entry: dict, remote_name: str, args) -> None
         raise SystemExit(1)
 
 
+_BLOCKER_PREFIX = "  blocker: "
+
+
+def _blocker_line(blocker: dict) -> str:
+    cause = f" ({blocker['cause']})" if blocker.get("cause") else ""
+    return f"{_BLOCKER_PREFIX}{blocker['code']}{cause}: {blocker['message']}"
+
+
 def _emit(data: dict, as_json: bool) -> None:
     if as_json:
         print(json.dumps(data))
@@ -320,8 +328,7 @@ def _emit(data: dict, as_json: bool) -> None:
     if external:
         print("  DNS managed outside Sandbox (never written): " + ", ".join(external))
     for blocker in data.get("blockers", []):
-        cause = f" ({blocker['cause']})" if blocker.get("cause") else ""
-        print(f"  blocker: {blocker['code']}{cause}: {blocker['message']}")
+        print(_blocker_line(blocker))
 
 
 def _validate_all_environments(project_dir: str | Path) -> list[dict]:
@@ -3770,6 +3777,37 @@ _WILDCARD_BLOCKERS = {
 }
 
 
+def _origin_blocker(remote_name: str) -> dict:
+    return {"code": "origin_address_missing", "message": _no_origin_address(remote_name)}
+
+
+def _wildcard_blocker(cause: str) -> dict:
+    return {"code": "wildcard_certificate_unavailable", "cause": cause,
+            "message": _WILDCARD_BLOCKERS[cause]}
+
+
+def known_blocker_lines(text: str, remote_name: str) -> list[str]:
+    """The blocker lines at the end of a ``host plan`` text answer from a server.
+
+    Each is compared whole with the lines this controller itself would print for
+    ``remote_name`` (validated here) and its own list is what comes back, so no
+    other text of the answer can pass. Empty when any blocker there is unknown.
+    """
+    known = [_blocker_line(_wildcard_blocker(cause)) for cause in _WILDCARD_BLOCKERS]
+    try:
+        known.append(_blocker_line(_origin_blocker(remote.validate_remote_name(remote_name))))
+    except ValueError:
+        pass
+    found = []
+    for line in reversed(text.rstrip("\n").split("\n")):
+        if not line.startswith(_BLOCKER_PREFIX):
+            break
+        if line not in known:
+            return []
+        found.append(known[known.index(line)])
+    return found[::-1]
+
+
 def _wildcard_front_door_cause(exc: BaseException) -> str:
     """The ``_WILDCARD_BLOCKERS`` key of a front-door refusal, from its codes only."""
     from sandbox.hosting.front_door import wildcard_cert
@@ -3800,8 +3838,7 @@ def _host_plan_blockers(validated: dict, entry: dict, remote_name: str,
     """
     blockers = []
     if not entry.get("origin_ipv4"):
-        blockers.append({"code": "origin_address_missing",
-                         "message": _no_origin_address(remote_name)})
+        blockers.append(_origin_blocker(remote_name))
     elif hosting.wildcard_zone(validated):
         try:
             # The front door needs no provider, so it is checked before the client.
@@ -3809,8 +3846,7 @@ def _host_plan_blockers(validated: dict, entry: dict, remote_name: str,
             _wildcard_preflight(entry, validated, target_record, cloudflare.Client())
         except hosting.HostingError as exc:
             cause = getattr(exc, "wildcard_cause", "refused")
-            blockers.append({"code": "wildcard_certificate_unavailable", "cause": cause,
-                             "message": _WILDCARD_BLOCKERS[cause]})
+            blockers.append(_wildcard_blocker(cause))
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             pass  # The provider or the server did not answer: nothing is proven.
     return blockers

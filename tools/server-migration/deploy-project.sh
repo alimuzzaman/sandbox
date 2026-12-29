@@ -283,48 +283,16 @@ sys.stdout.write("\0".join(head + argv[sep:]) + "\0")
   return 1
 }
 
-# On a joined remote `host status --project-dir` answers with the receipt of a server job;
-# `host status --target`, run in the checkout, waits for that job and prints the status.
-STATUS_TARGET="" STATUS_READ=0
 # shellcheck disable=SC2329 # invoked through wait_until
-host_status_json() {
-  if [ -z "$STATUS_TARGET" ]; then
-    "$SB" host status --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" --remote "$REMOTE" --json 2>/dev/null
-    return
-  fi
-  local sb=$SB
-  case $sb in /*) ;; */*) sb=$PWD/$sb ;; esac
-  (cd "$PROJECT_DIR" && "$sb" host status --target "$STATUS_TARGET" --remote "$REMOTE" --json 2>/dev/null)
-}
-
-# "null" or "set" from a status object, "receipt" from a job receipt, else nothing.
-# shellcheck disable=SC2329 # invoked through wait_until
-staged_state() {
-  host_status_json | "$PYTHON" -c '
+staged_revision_cleared() {
+  "$SB" host status --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" \
+    --remote "$REMOTE" --json 2>/dev/null | "$PYTHON" -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
 except ValueError:
-    d = None
-if isinstance(d, dict):
-    if "staged_revision" in d:
-        print("null" if d["staged_revision"] is None else "set")
-    elif d.get("job_id") and d.get("ok") is not False:
-        print("receipt")' || true
-}
-
-# shellcheck disable=SC2329 # invoked through wait_until
-staged_revision_cleared() {
-  local state project
-  state=$(staged_state)
-  if [ "$state" = receipt ] && [ -z "$STATUS_TARGET" ]; then
-    project=$("$SB" host validate --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" --json 2>/dev/null | json_field project) || project=""
-    [ -n "$project" ] || return 1
-    STATUS_TARGET=$project/$ENVIRONMENT
-    state=$(staged_state)
-  fi
-  case $state in null | set) STATUS_READ=1 ;; esac
-  [ "$state" = null ]
+    sys.exit(1)
+sys.exit(0 if isinstance(d, dict) and "staged_revision" in d and d["staged_revision"] is None else 1)'
 }
 
 status=0
@@ -343,10 +311,8 @@ if [ "$status" = 1 ] && printf '%s' "$JOB_OUTPUT" | grep -q unproven_staged_revi
     exit 75
   fi
   [ "$retired" = 0 ] || die "retiring $JOB_REQUEST failed; the fence is still in place"
-  if ! wait_until "$FENCE_TIMEOUT" 10 "staged_revision cleared" staged_revision_cleared; then
-    [ "$STATUS_READ" = 0 ] || die "sb host status still shows a staged_revision after retiring $JOB_REQUEST"
-    die "$JOB_REQUEST is retired, but sb host status could not be read, so the fence may already be cleared. Check that staged_revision is null, then run this script again: cd $(shq "$PROJECT_DIR") && $(quote_argv "$SB" host status --target "${STATUS_TARGET:-PROJECT/$ENVIRONMENT}" --remote "$REMOTE" --json)"
-  fi
+  wait_until "$FENCE_TIMEOUT" 10 "staged_revision cleared" staged_revision_cleared \
+    || die "$JOB_REQUEST is retired, but sb host status did not show staged_revision null, so nothing was applied again. On a joined remote that read returns a job receipt, so this script cannot confirm the fence there and it may already be cleared. Check with: $(quote_argv "$SB" host status --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" --remote "$REMOTE" --json) (for a receipt, then: $(quote_argv "$SB" job-output) JOB_ID --remote $(shq "$REMOTE") --stream stdout). When staged_revision is null, run this script again."
   log "fence cleared; applying again"
   status=0
   attempt || status=$?

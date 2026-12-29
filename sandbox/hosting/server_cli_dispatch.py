@@ -313,8 +313,7 @@ _NOT_SUBMITTED_STEPS = {
                     " Check the free space and the owner of `runtime/hosting/here` in the server's"
                     " Sandbox home, then retry."),
     "refused": ("the job was refused",
-                " job_storage_low: free disk space on the server (`sb resources plan --remote <remote>`)."
-                " job_submission_too_large: shorten the command."),
+                " The command is too long for a job: shorten it, or put it in a file of the project."),
 }
 # Exact messages (or prefixes ending in a space) raised by the local deploy
 # steps in sandbox/core/_remote.py and the transport. Only the fixed hint is

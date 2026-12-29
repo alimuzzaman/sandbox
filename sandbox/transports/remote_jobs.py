@@ -116,11 +116,6 @@ class RemoteJobRefused(RemoteJobTransportError):
         return payload
 
 
-# Refusals the server's job service makes before it writes a job row. Only these
-# prove that nothing was accepted; any other failed answer leaves it unknown.
-_PRE_ACCEPTANCE_REFUSALS = frozenset({"job_storage_low", "job_submission_too_large"})
-
-
 def _require_argv_size(argv) -> None:
     """Refuse an oversized command here instead of on the server, after an upload."""
     from sandbox.jobs.registry import JobSubmissionTooLarge, require_submission_argv_size
@@ -1703,10 +1698,6 @@ class RemoteJobTransport:
             refused.server_cli_not_submitted = True
             refused.server_cli_failed_step = "here_folder"
             raise refused
-        if (getattr(result, "returncode", 1) == 1 and payload and payload.get("ok") is False
-                and payload.get("code") in _PRE_ACCEPTANCE_REFUSALS):
-            raise RemoteJobRefused(payload["code"],
-                                   f"the server refused the job: {_error_detail(payload, result)}")
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
             raise RemoteJobTransportError(
                 f"remote job acceptance failed: {_error_detail(payload, result)}",

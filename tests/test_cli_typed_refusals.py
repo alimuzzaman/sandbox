@@ -403,21 +403,15 @@ class OversizedSubmissionTests(unittest.TestCase):
             transport._submit_deployed({"ssh": "u@h"}, None, self.submission(["true"]))
         return caught.exception
 
-    def test_server_refusal_before_the_job_row_is_definite(self):
-        for code in ("job_storage_low", "job_submission_too_large"):
-            with self.subTest(code):
-                exc = self.answer(1, {"ok": False, "code": code, "error": {"code": code, "message": "why"}})
-                self.assert_definite(exc, code)
-                self.assertIn("why", str(exc))
-
-    def test_any_other_failed_answer_leaves_acceptance_unknown(self):
-        refusal = {"ok": False, "code": "job_storage_low", "error": {"message": "why"}}
-        launch = {"ok": False, "code": "supervisor_launch_failed", "error": {"message": "why"}}
-        internal = {"ok": False, "code": "internal_error", "error": {"message": "why"}}
-        for returncode, payload in ((255, refusal), (1, launch), (1, internal)):
-            exc = self.answer(returncode, payload)
-            self.assertEqual(exc.detail["acceptance"], "unknown")
-            self.assertEqual(exc.to_payload(remote="vps", operation="exec")["status"], "unknown")
+    def test_a_refusal_by_the_server_keeps_its_message_and_an_unknown_acceptance(self):
+        for returncode, code in ((255, "job_storage_low"), (1, "job_storage_low"),
+                                 (1, "supervisor_launch_failed"), (1, "internal_error")):
+            with self.subTest(code=code, returncode=returncode):
+                exc = self.answer(returncode, {"ok": False, "code": code,
+                                               "error": {"code": code, "message": "free some disk"}})
+                self.assertIn("free some disk", str(exc))
+                self.assertEqual(exc.detail["acceptance"], "unknown")
+                self.assertEqual(exc.to_payload(remote="vps", operation="exec")["status"], "unknown")
 
 
 if __name__ == "__main__":

@@ -74,6 +74,7 @@ class ReadyVenvTests(unittest.TestCase):
             repo = Path(folder).resolve() / "repo"
             (repo / "sandbox" / "controller_update").mkdir(parents=True)
             shutil.copyfile(REPO / "sb", repo / "sb")
+            shutil.copyfile(REPO / "sandbox" / "cli_errors.py", repo / "sandbox" / "cli_errors.py")
             (repo / "requirements-cli.txt").write_text("PyYAML\n")
             for package in ("sandbox", "sandbox/controller_update"):
                 (repo / package / "__init__.py").write_text("")

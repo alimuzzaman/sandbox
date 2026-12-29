@@ -868,7 +868,8 @@ def cmd_job_output(_cfg, args) -> None:
             raise SystemExit(1)
         _die(str(exc))
     effective_wait_seconds = max(wait_seconds, 1) if getattr(args, "follow", False) else wait_seconds
-    from sandbox.application.job_wait import marked_page, print_page_notes, transport_read
+    from sandbox.application.job_wait import (marked_page, print_page_notes, stop_on_settled,
+                                              transport_read)
     if args.remote:
         from sandbox.core import _remote
         from sandbox.transports.remote_jobs import RemoteJobTransport, RemoteJobTransportError
@@ -913,6 +914,7 @@ def cmd_job_output(_cfg, args) -> None:
                     )
                 return
             if state.get("lifecycle") in {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}: return
+            stop_on_settled(state, args)
             cursor = result.get("cursor"); time.sleep(.2)
     service = durable_job_dependencies()["job_service"]
     cursor = args.cursor

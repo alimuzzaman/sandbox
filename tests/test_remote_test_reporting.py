@@ -124,6 +124,40 @@ class RemoteTestReportingTests(unittest.TestCase):
                 self.assertNotIn("has no result yet", err.getvalue())
                 self.assertEqual(err.getvalue().count("error:"), 1)
 
+    def test_remote_test_wait_stops_when_status_settles_after_first_output_page(self):
+        import json
+        from sandbox.core import _remote
+        from sandbox.transports.remote_jobs import RemoteJobTransport
+        job = "d" * 32
+        page = {"ok": True, "job_id": job, "stream": "combined", "encoding": "utf8",
+                "data": "first page\n", "cursor": "c1", "eof": False}
+        calls = []
+
+        def ssh(_remote_record, command, **_kwargs):
+            calls.append(next(verb for verb in ("job-output", "job-status") if verb in command))
+            if len(calls) > 4:
+                self.fail(f"still reading: {calls}")
+            if calls[-1] == "job-output":
+                return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(page))
+            return SimpleNamespace(returncode=1, stderr="", stdout=json.dumps(
+                {"ok": False, "code": "job_not_found", "error": "no such job"}))
+        record = {"provisioned": True}
+        transport = RemoteJobTransport(deploy=None, ssh_run=ssh, remote_lookup=lambda _n: record)
+        out, err = StringIO(), StringIO()
+        with patch.object(_remote, "get_remote", return_value=record), \
+                patch.object(_remote, "ssh_run", ssh), \
+                patch.object(_remote, "remote_sb_path", lambda _remote: "sb"), \
+                patch("sandbox.commands.debug.time.sleep") as sleep, \
+                redirect_stdout(out), redirect_stderr(err), \
+                self.assertRaises(SystemExit) as ended:
+            debug._report_remote_test(job, "vps", cli_json=False, wait=True, transport=transport)
+        self.assertEqual(ended.exception.code, 1)
+        self.assertEqual(calls, ["job-output", "job-status"])
+        sleep.assert_not_called()
+        self.assertEqual(out.getvalue(), "first page\n")
+        self.assertEqual(err.getvalue().count("error:"), 1)
+        self.assertIn("no such job", err.getvalue())
+
     def test_wait_exit_code_of_a_readable_running_job_is_unchanged(self):
         self.assertEqual(self._wait([{"lifecycle": "running"}])[0], 1)
 

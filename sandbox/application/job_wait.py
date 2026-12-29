@@ -94,9 +94,24 @@ def clamp_wait_seconds(value: object, *, default: int = WAIT_DEFAULT_SECONDS) ->
     return max(1, min(WAIT_MAX_SECONDS, seconds))
 
 
+# Request ids this process made and has not submitted yet.
+_own_request_ids: set[str] = set()
+
+
+def claim_own_request_id(value: str | None) -> bool:
+    """Whether this is the first submission of an id made here. True once per id."""
+    try:
+        _own_request_ids.remove(value)
+    except KeyError:
+        return False
+    return True
+
+
 def new_request_id() -> str:
     """One request id, bound before transport so a lost ACK can be looked up."""
-    return "req-" + uuid.uuid4().hex
+    request_id = "req-" + uuid.uuid4().hex
+    _own_request_ids.add(request_id)
+    return request_id
 
 
 def resume_command(job_id: str, remote: str | None, seconds: int | None = None) -> str:
@@ -192,6 +207,28 @@ def _read_failed(state: object) -> bool:
     if state.get("ok") is False:
         return True
     return state.get("lifecycle") in (None, "unknown")
+
+
+class SettledStatus(Exception):
+    """A status read that asking again cannot change."""
+
+    settled = True
+
+
+def stop_on_settled(state: dict, args) -> None:
+    """End an output follow when the job's status can never be read."""
+    if state.get("observation_settled") is not True:
+        return
+    try:
+        raise SettledStatus(state.get("code"))
+    except SettledStatus:
+        # A caller finds ``settled`` in the exit's context, as after a failed output read.
+        if args.json:
+            print(json.dumps(state, sort_keys=True))
+        else:
+            print(f"error: {state.get('error')} ({state.get('code')}). The status of job "
+                  f"{args.job_id} cannot be read, so the follow stopped.", file=sys.stderr)
+        raise SystemExit(1)
 
 
 def status_unread(state: object) -> bool:
@@ -510,7 +547,10 @@ def lookup_hint(payload: dict) -> str:
     if not isinstance(detail, dict):
         return ""
     recorded, command = detail.get("recorded_job_id"), detail.get("lookup_cmd")
-    return ((f" The server recorded job {recorded}, but its command did not run." if recorded else "")
+    known = (f" The server has job {recorded} with this request id, but it may be from an earlier "
+             "submission." if detail.get("lookup") == "unproven"
+             else f" The server recorded job {recorded}, but its command did not run.")
+    return ((known if recorded else "")
             + (f" Look it up with: {command}" if command else ""))
 
 

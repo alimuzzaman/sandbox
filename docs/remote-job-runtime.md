@@ -216,14 +216,16 @@ A failed status read means "not known yet", so the wait goes on to its limit. On
 answer that will not change ends it after four reads: no such job, no such remote, or a
 refused or unapproved Tailscale SSH login.
 `sb test --remote NAME --wait` also exits 75 when a read failed and no later read showed
-the end of the job.
+the end of the job. It exits 1 as soon as a status read gives an answer that will not
+change, also after output was shown; so does `job-output --remote NAME --follow`.
 `job-start --wait` prints the accepted job ID and resume command on stderr before it
 starts waiting, including with `--json`, so an interrupted wait can be resumed.
 `--wait-timeout` is another name for `--max-seconds`. Remote status reads start at
 two-second intervals and back off to at most 20 seconds while the state is unchanged.
 State changes and newly followed children start again at two seconds. The parent,
 children and final diagnostic reads share one wait budget. A remote read also spends
-that budget on registration metadata lookup, control transport and SSH setup.
+that budget on registration metadata lookup, control transport and SSH setup. On a
+joined remote the budget also ends an HTTP answer that arrives too slowly.
 
 `sb host stack up`, `sb host stack down` and `sb host apply` also accept `--wait`. It
 has up to 480 seconds to observe the server job and its apply job and read their
@@ -717,12 +719,19 @@ Inspect remote job state before replaying the request.
 ### When the answer to a submission is lost
 
 The connection can drop after the server accepted a job, or the answer can fail its
-checks. If the submission had a `--request-id`, `sb` then looks for that ID once: one
+checks. If the submission had a request ID, `sb` then looks for that ID once: one
 `job-list` for the project and one `job-status`, at most 20 seconds together, on the
 server registration the submission used. It never submits again.
 
 When exactly one job has the ID and it is this very submission, the command goes on
-with that job's receipt, marked `receipt_recovered: true`. `sb` compares the project,
+with that job's receipt, marked `receipt_recovered: true`. That needs an ID that `sb`
+made for this submission, as `job-start` does when you give none: no earlier submission
+can have used it. An ID you pass with `--request-id` may have been
+used before. The digest also covers the server's definition of the output profile, which
+no read returns, so `sb` cannot rule out that the server refused this submission as a
+conflict. The error then has `lookup: unproven` and names the job.
+
+`sb` compares the project,
 workspace, policy and source shown by the list. Only if they agree does it read the
 job's status and compare the request digest, which covers everything that was sent,
 the project folder on the server and the retry lineage. A `job-retry` that used the
@@ -737,13 +746,14 @@ lists the project's jobs on that remote, and `detail.lookup`:
 | `no_match` | none of the project's latest 200 jobs has the ID; the server may still be accepting it, so look again before you replay |
 | `ambiguous` | more than one job has the ID |
 | `mismatch` | a job has the ID but differs from what was sent |
+| `unproven` | `detail.recorded_job_id` has your `--request-id` and everything that was sent, but may come from an earlier submission; check its `accepted_at` with `job-status` |
 | `launch_failed` | the server recorded `detail.recorded_job_id`, but its command did not run |
 | `failed` | the server could not be read |
 
 Without a request ID there is nothing to search for, so only `lookup_cmd` is given.
 `job-start` makes an ID when you give none; `exec --remote` uses only the one you pass,
-and `test --remote` sends none. After a typed refusal no lookup runs, because the answer
-was not lost. `host` commands on a joined remote have [their own recovery](#a-server-cli-command-that-was-not-sent).
+and `test --remote` sends none. After a refusal with a code or an error message no lookup
+runs, because the answer was not lost. A refusal with neither counts as a lost answer. `host` commands on a joined remote have [their own recovery](#a-server-cli-command-that-was-not-sent).
 
 Queued jobs expose advisory scheduler evidence in `job-status --json` and the
 acceptance envelope. `queue.position` follows durable acceptance order, while

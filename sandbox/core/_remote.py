@@ -4816,7 +4816,8 @@ def run(argv, timeout=60, check=True):
     return result
 
 def running_ids():
-    return set(filter(None, run(["docker", "ps", "-q"], timeout=30).stdout.splitlines()))
+    # Full IDs, as ``docker inspect`` reports them: recovery compares the two.
+    return set(filter(None, run(["docker", "ps", "-q", "--no-trunc"], timeout=30).stdout.splitlines()))
 
 def recover(expected, budget_seconds=180):
     deadline = time.monotonic() + budget_seconds
@@ -5027,6 +5028,12 @@ if RECOVER_INTERRUPTED:
                           "status": "failed", "message": "Recent recovery evidence is unavailable"}}))
         raise SystemExit(2)
     since = max(0, int(evidence_start) - 5)
+    # Container State timestamps persist across daemon restarts. The bounded
+    # twenty-minute interval covers restart plus the interrupted recovery.
+    # It ends before the listing: no member list was recorded, so an unrelated
+    # start during a slow inspection must not fill a missing member's place. A
+    # member that starts late still counts, because Docker keeps FinishedAt.
+    until = min(int(time.time()) + 1, since + 1200)
     try:
         configured = json.loads(CONFIG.read_text()) if CONFIG.exists() else {{}}
     except Exception:
@@ -5037,11 +5044,6 @@ if RECOVER_INTERRUPTED:
         raise SystemExit(2)
     all_ids = list(filter(None, run(["docker", "ps", "-aq"], timeout=30).stdout.splitlines()))
     rows = json.loads(run(["docker", "inspect", *all_ids], timeout=90).stdout) if all_ids else []
-    # Container State timestamps persist across daemon restarts. The bounded
-    # twenty-minute interval covers restart plus the interrupted recovery.
-    # It ends after the inspection: a container that a restarting daemon starts
-    # while a busy host answers these two calls is evidence too.
-    until = min(int(time.time()) + 1, since + 1200)
     evidence_ids = set()
     for row in rows:
         state = row.get("State") if isinstance(row, dict) else None

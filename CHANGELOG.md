@@ -23,8 +23,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.
 - Update remotes to control protocol 40 to use the new job responses.
 - `sb job-cancel --force`, a deadline or a stall stop on macOS no longer ends a job as `failed` with `supervisor_error` when its processes exit just before the stop signal. The job ends as `cancelled` or `timed_out`.
-- `sb remote docker-pool --recover-interrupted` counts containers that start while it inspects a busy host. Before, it could refuse with `docker_pool_recovery_evidence_mismatch`.
-- Storing and reading job output no longer slows down with the square of the number of output chunks. The job writer keeps its counts and hashes between writes, and `job-output` seeks to its cursor or tail instead of reading the whole index. Files, cursors and pages are unchanged, so logs of older jobs stay readable.
+- `sb remote docker-pool --recover-interrupted` recognises running containers. Before, it compared short with full container IDs, started containers that already ran and reported them as missing.
+- Storing and reading job output no longer slows down with the square of the number of output chunks. The job writer keeps its counts and hashes between writes, and `job-output` seeks to its cursor or tail instead of reading the whole index. Files, cursors and pages are unchanged, so logs of older jobs stay readable. Each page still lists the stream's 1 MiB segment files once, so paging through a very large log grows with pages times segments.
 
 ### Added
 - `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input. `--stdin-wait SECONDS` (at most 30) waits longer for the first byte of a slow producer. `sb wp --remote R --stack S` takes both.

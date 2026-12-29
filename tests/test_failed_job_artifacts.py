@@ -3,12 +3,14 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,7 +20,7 @@ from sandbox.application.job_wait import JobObserver
 from sandbox.commands import jobs_runtime
 from sandbox.jobs import artifacts
 from sandbox.jobs.models import Health, JobSubmission, SourceIdentity
-from sandbox.jobs.process import ProcessIdentity
+from sandbox.jobs.process import ProcessIdentity, capture_process_identity
 from sandbox.jobs.registry import JobRepository
 from sandbox.jobs.scheduler import JobScheduler
 from sandbox.jobs.storage import JobStorage
@@ -29,6 +31,7 @@ from tests.subprocess_support import synthetic_environment
 BOOT = "11111111-2222-3333-4444-555555555555"
 OTHER_BOOT = "22222222-3333-4444-5555-666666666666"
 TERMINAL = {"succeeded", "failed", "timed_out", "cancelled", "interrupted"}
+UNTIL_GO = "while [ ! -e go ]; do sleep .02; done"
 
 
 class FailedJobArtifactTests(unittest.TestCase):
@@ -51,9 +54,53 @@ class FailedJobArtifactTests(unittest.TestCase):
             "test", str(self.project), "p", "local", "w", ("/bin/sh", "-c", script), deadline,
             SourceIdentity("source"), artifact_paths=paths, **options))["job_id"]
 
+    def _launchable(self, job_id):
+        """The job's descriptor, whose command gets a synthetic environment, not this process's."""
+        path = self.storage.job_dir(job_id) / "descriptor.json"
+        descriptor = json.loads(path.read_text())
+        path.write_text(json.dumps({**descriptor, "environment": dict(synthetic_environment())}))
+        return path
+
+    @contextlib.contextmanager
+    def _supervised(self, job_id):
+        """A live supervisor in a thread; its command ends once the project holds ``go``.
+
+        Yields a function that lets it end and waits for its result.
+        """
+        codes = []
+        thread = threading.Thread(
+            target=lambda path: codes.append(run_descriptor(path)), args=(self._launchable(job_id),), daemon=True)
+
+        def finish():
+            (self.project / "go").touch()
+            thread.join(30)
+            self.assertFalse(thread.is_alive())
+            return codes[0]
+
+        thread.start()
+        try:
+            until = time.monotonic() + 15
+            while not (self.repository.snapshot(job_id)["process"] or {}).get("child_pid") \
+                    and time.monotonic() < until:
+                time.sleep(.02)
+            yield finish
+        finally:
+            finish()
+            (self.project / "go").unlink()
+
+    def _child_pid_reused(self, job_id):
+        """What a reconciler sees once the reaped child's PID belongs to another process."""
+        child_pid = self.repository.snapshot(job_id)["process"]["child_pid"]
+
+        def capture(pid):
+            identity = capture_process_identity(os.getpid() if pid == child_pid else pid)
+            return replace(identity, pid=pid, start_identity="another process") if pid == child_pid else identity
+
+        return patch("sandbox.application.job_service.capture_process_identity", side_effect=capture)
+
     def _run(self, script, **options):
         job_id = self._submit(script, **options)
-        run_descriptor(self.storage.job_dir(job_id) / "descriptor.json")
+        run_descriptor(self._launchable(job_id))
         return self.repository.snapshot(job_id)
 
     def _assert_kept(self, job_id, content=b"report"):
@@ -84,7 +131,10 @@ class FailedJobArtifactTests(unittest.TestCase):
         self._assert_kept(state["job_id"])
 
     def test_a_cancelled_job_keeps_its_files(self):
-        service = JobService(self.repository, self.storage, components=None)
+        def launch(_path):
+            JobService(self.repository, self.storage, components=None)._launch(self._launchable(_path.parent.name))
+
+        service = JobService(self.repository, self.storage, components=None, launcher=launch)
         job_id = self._submit("printf report > report.xml; touch ready; sleep 30", service=service)
         until = time.monotonic() + 15
         while not (self.project / "ready").exists() and time.monotonic() < until:
@@ -245,7 +295,7 @@ class FailedJobArtifactTests(unittest.TestCase):
         with patch("sandbox.jobs.artifacts._copy_exact", held_copy), \
                 patch("sandbox.jobs.artifacts._claim", observed_claim), \
                 patch.object(JobRepository, "transition", observed_transition):
-            threads = [thread(lambda: run_descriptor(self.storage.job_dir(job_id) / "descriptor.json"))]
+            threads = [thread(lambda: run_descriptor(self._launchable(job_id)))]
             try:
                 until = time.monotonic() + 15
                 while self.repository.get(job_id)["lifecycle"] != "running" and time.monotonic() < until:
@@ -266,6 +316,119 @@ class FailedJobArtifactTests(unittest.TestCase):
         self.assertEqual((state["lifecycle"], state["exit_code"]), ("failed", 3))
         self.assertEqual(scheduler.active(), [])
         self._assert_kept(job_id)
+
+    def test_exit_zero_job_stays_succeeded_when_another_collector_finished(self):
+        job_id = self._submit(UNTIL_GO, paths=("report.xml",))
+        (self.project / "report.xml").write_text("report")
+        collected, finalized, results = threading.Event(), threading.Event(), []
+        keep = artifacts.keep_after_loss
+
+        def held_keep(*args):
+            kept = keep(*args)
+            collected.set()
+            finalized.wait(30)
+            return kept
+
+        def reconcile():
+            repository = JobRepository(self.repository.path)
+            try:
+                results.append(JobService(repository, self.storage, components=None,
+                                          launcher=lambda _path: None).reconcile_startup()["interrupted"])
+            finally:
+                repository.close()
+
+        with self._supervised(job_id) as finish, self._child_pid_reused(job_id), \
+                patch("sandbox.jobs.artifacts.keep_after_loss", held_keep):
+            reconciler = threading.Thread(target=reconcile, daemon=True)
+            reconciler.start()
+            try:
+                self.assertTrue(collected.wait(30))
+                self.assertEqual([row["status"] for row in self.repository.snapshot(job_id)["artifacts"]], ["available"])
+                code = finish()
+            finally:
+                finalized.set()
+                reconciler.join(30)
+        state = self.repository.snapshot(job_id)
+        self.assertEqual((code, state["lifecycle"], state["exit_code"], state["termination_reason"]),
+                         (0, "succeeded", 0, None), state["result_json"])
+        self.assertEqual(results, [[]])
+        row, = self.service.list_artifacts(job_id)
+        self.assertEqual(self.service.get_artifact(job_id, row["artifact_id"]), b"report")
+
+    def test_a_reconciler_that_ends_the_job_first_keeps_its_result_and_the_files(self):
+        job_id = self._submit(UNTIL_GO, paths=("report.xml",))
+        (self.project / "report.xml").write_text("report")
+        transition, claim, held = JobRepository.transition, artifacts._claim, []
+
+        def observed(repository, job, target, **fields):
+            if str(getattr(target, "value", target)) == "interrupted":
+                try:
+                    with claim(self.storage.job_dir(job), wait=False):
+                        held.append(False)
+                except artifacts.ArtifactCollectionBusy:
+                    held.append(True)
+            return transition(repository, job, target, **fields)
+
+        with self._supervised(job_id) as finish, self._child_pid_reused(job_id):
+            with patch.object(JobRepository, "transition", observed):
+                self.assertEqual(self.service.reconcile_startup()["interrupted"], [job_id])
+            finish()
+        self.assertEqual(held, [True])
+        state = self.repository.get(job_id)
+        self.assertEqual((state["lifecycle"], state["termination_reason"]),
+                         ("interrupted", "child_process_identity_mismatch"))
+        self.assertEqual([row["status"] for row in self.service.list_artifacts(job_id)], ["available"])
+
+    def test_a_supervisor_finishes_a_collection_that_died_halfway(self):
+        for paths, expected in ((("first", "second"), ("succeeded", None)),
+                                (("first", "second", "absent"), ("failed", "supervisor_error"))):
+            with self.subTest(paths=paths):
+                job_id = self._submit(UNTIL_GO, paths=paths)
+                (self.project / "first").write_text("one")
+                (self.project / "second").write_text("two")
+                with self._supervised(job_id) as finish:
+                    self._collect_half_and_die(job_id)
+                    rows = self.repository.snapshot(job_id)["artifacts"]
+                    self.assertEqual([row["declared_path"] for row in rows], ["first"])
+                    self.assertEqual(sorted(path.read_bytes() for path in (
+                        self.storage.job_dir(job_id) / "artifacts").iterdir()), [b"one", b"tw"])
+                    finish()
+                state = self.repository.get(job_id)
+                self.assertEqual((state["lifecycle"], state["termination_reason"]), expected, state["result_json"])
+                kept = {row["declared_path"]: self.service.get_artifact(job_id, row["artifact_id"])
+                        for row in self.service.list_artifacts(job_id) if row["status"] == "available"}
+                self.assertEqual(kept, {"first": b"one", "second": b"two"})
+                if "absent" in paths:
+                    self.assertIn("artifact does not exist: absent", state["result_json"])
+
+    def _collect_half_and_die(self, job_id):
+        collector = subprocess.Popen([sys.executable, "-c", (
+            "import sys\nfrom sandbox.jobs import artifacts\nfrom sandbox.jobs.registry import JobRepository\n"
+            "from sandbox.jobs.storage import JobStorage\ncopy, calls = artifacts._copy_exact, []\n"
+            "def half(source, target, size):\n"
+            "    calls.append(size)\n"
+            "    if len(calls) == 1: return copy(source, target, size)\n"
+            "    target.write(source.read(size - 1)); target.flush(); print('half', flush=True); sys.stdin.read()\n"
+            "artifacts._copy_exact = half\n"
+            "artifacts.keep_after_loss(JobStorage(sys.argv[1], free_disk_reserve=0), JobRepository(sys.argv[2]), sys.argv[3])"),
+            str(self.home), str(self.repository.path), job_id], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, cwd=Path(__file__).resolve().parents[1], env=synthetic_environment())
+        try:
+            self.assertEqual(collector.stdout.readline(), "half\n")
+        finally:
+            collector.kill()
+            collector.communicate()
+
+    def test_a_supervisor_collects_a_file_that_an_early_collector_did_not_find(self):
+        job_id = self._submit(UNTIL_GO + "; printf report > report.xml", paths=("report.xml",))
+        with self._supervised(job_id) as finish:
+            self.assertTrue(artifacts.keep_after_loss(self.storage, self.repository, job_id))
+            self.assertEqual([row["status"] for row in self.repository.snapshot(job_id)["artifacts"]], ["missing"])
+            self.assertEqual(finish(), 0)
+        row, = self.service.list_artifacts(job_id)
+        self.assertEqual((self.repository.get(job_id)["lifecycle"], row["status"], row["reason"]),
+                         ("succeeded", "available", None))
+        self.assertEqual(self.service.get_artifact(job_id, row["artifact_id"]), b"report")
 
     def test_a_collector_that_died_does_not_hold_the_job(self):
         job_id = self._submit("exit 0")
@@ -427,10 +590,19 @@ class FailedJobArtifactTests(unittest.TestCase):
         self.repository.transition(nothing_declared, "cancelled")
         self.assertEqual(artifacts.fetch_hint(self.service.get(nothing_declared)), "")
 
-    def test_the_hint_counts_a_redacted_remote_state_once(self):
-        secret = "ghp_" + "a1B2c3D4e5" * 4
-        state = redact_structure(self._run("exit 3", paths=(f"out/{secret}.txt",)))
-        self.assertIn("(0 kept, 1 not available)", artifacts.fetch_hint(state, "R"))
+    def test_a_remote_hint_names_only_what_an_older_server_lists(self):
+        job_id = self._submit("exit 0")
+        self.repository.transition(job_id, "cancelled")
+        # A protocol 41 status reply: the declared paths, and recorded rows only.
+        reply = redact_structure(json.loads(json.dumps(self.service.get(job_id))))
+        self.assertEqual((reply["artifacts"], len(reply["submission"]["artifact_paths"])), ([], 2))
+        summary = JobObserver(lambda _id: reply, remote="R").observe(job_id, budget_seconds=5)
+        self.assertEqual(summary["status"], "cancelled")
+        self.assertNotIn("job-artifacts", summary["next_step"])
+        self.assertEqual(artifacts.fetch_hint(reply, "R"), "")
+        reply["artifacts"] = [{"artifact_id": artifacts._artifact_id(job_id, "report.xml"), "status": "available"}]
+        self.assertIn(f"`sb job-artifacts {job_id} --remote R` (1 kept, 0 not available)",
+                      artifacts.fetch_hint(reply, "R"))
 
     def _cli(self, command, **args):
         out = io.StringIO()

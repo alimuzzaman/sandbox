@@ -43,9 +43,9 @@ class DurableRuntimeAcceptanceFixtures(unittest.TestCase):
             time.sleep(0.03)
         self.fail(f"job {job_id} did not become terminal")
 
-    def _submit(self, service, root, argv, *, workspace="acceptance", deadline=30):
+    def _submit(self, service, root, argv, *, workspace="acceptance", deadline=30, artifact_paths=()):
         return service.submit(JobSubmission("test", root, "acceptance", "local", workspace,
-            tuple(argv), deadline, SourceIdentity("acceptance")))
+            tuple(argv), deadline, SourceIdentity("acceptance"), artifact_paths=tuple(artifact_paths)))
 
     def test_disconnect_resume_retains_complete_output(self):
         root, service = self._service()
@@ -91,11 +91,15 @@ class DurableRuntimeAcceptanceFixtures(unittest.TestCase):
     def test_artifact_and_deadline_fixtures(self):
         root, service = self._service()
         report = Path(root) / "report.txt"; report.write_text("artifact")
-        accepted = self._submit(service, root, [sys.executable, "-c", "print('artifact')"])
+        accepted = self._submit(service, root, [sys.executable, "-c", "print('artifact')"],
+                                artifact_paths=("report.txt",))
         self.assertEqual(self._wait(service, accepted["job_id"])["lifecycle"], "succeeded")
-        items = collect(service.storage, service.repository, accepted["job_id"],
-                        project_root=Path(root), declared_paths=("report.txt",))
-        self.assertEqual(items[0]["display_name"], "report.txt")
+        # The job's own supervisor collects; a collection after it ended is refused.
+        items = service.list_artifacts(accepted["job_id"])
+        self.assertEqual([(item["display_name"], item["status"]) for item in items], [("report.txt", "available")])
+        with self.assertRaisesRegex(Exception, "already ended"):
+            collect(service.storage, service.repository, accepted["job_id"],
+                    project_root=Path(root), declared_paths=("report.txt",))
         delayed = self._submit(service, root, [sys.executable, "-c", "import time; time.sleep(2)"],
                                workspace="deadline", deadline=1)
         self.assertEqual(self._wait(service, delayed["job_id"], timeout=5)["lifecycle"], "timed_out")

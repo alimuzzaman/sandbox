@@ -93,14 +93,12 @@ sb host stack ttl --remote <R> --name <slug> --ttl 14d --confirm
 ```
 
 - On a joined remote, mutating `sb host ...` actions print a job receipt (`not_accepted` is
-  safe to rerun). `--wait` on `stack up|down` and `apply` prints the final result instead.
+  safe to rerun; `submitted: false` with your own `--request-id` is safe with the same id). `--wait` on `stack up|down` and `apply` prints the final result instead.
   `host status --name` and `host plan --name` always wait and print the answer (exit 75:
   still running). `host stack list` and `host status --all` read the server directly: no
   job, no receipt. Default TTL 3 days.
-- Front door, zones, lifetimes, sharing: [remote hosting](../../docs/remote-hosting.md),
-  [login service](../../docs/login-service.md).
-- Apply succeeded but delivery is `incomplete`: read `unverified_checks` and run `next_command` from the
-  same result; a new apply is allowed and retire is not needed.
+- Front door, zones, lifetimes, sharing: [remote hosting](../../docs/remote-hosting.md), [login service](../../docs/login-service.md).
+- Delivery `incomplete` after a good apply: read `unverified_checks`, run its `next_command`; no retire needed.
 - Failed apply recovery: `sb delivery inspect --project-dir DIR --remote <R> --environment ENV
   --request-id ORIGINAL --json`, then `sb host retire-delivery ... --confirm` only when inspect
   says so. Never repeat `effect_unknown` ([delivery outcomes](../../docs/delivery-outcomes.md)).

@@ -365,6 +365,221 @@ class PluginActivationOrderTests(unittest.TestCase):
             write_sources.assert_not_called()
 
 
+class UnresolvedPluginCauseTests(unittest.TestCase):
+    """Feedback cluster PLUGIN: the error must carry the cause and the fix."""
+
+    HEADER = "<?php\n/* Plugin Name: Fixture\n{extra}*/\n"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.pdir = self.root / "wp-content" / "plugins"
+        self.pdir.mkdir(parents=True)
+        self.source = self.root / "checkout"
+
+    def _plugin(self, directory, extra="", body=""):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "main.php").write_text(self.HEADER.format(extra=extra) + body)
+        return directory
+
+    def _wire(self, plugins, *, states=None, alone=None, settles=(), listing=0):
+        """Fail every batch, then answer each single-plugin command."""
+        live = dict(states or {})
+        self.calls = []
+
+        def wpcli(args, **_kwargs):
+            self.calls.append(args)
+            if args[1] == "list":
+                return SimpleNamespace(returncode=listing, stderr="", stdout=json.dumps(
+                    [{"name": k, "status": v} for k, v in live.items()]))
+            single = len([a for a in args[2:] if not a.startswith("--")]) == 1
+            if single and args[1] == "activate" and args[2] in settles:
+                live[args[2]] = "active"
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr=alone or "")
+
+        with patch.object(provision, "_managed_execution_gate", return_value=None), \
+                patch.object(provision, "plugins_dir", return_value=self.pdir), \
+                patch.object(provision, "wp_dir", return_value=self.root), \
+                patch.object(provision, "_write_local_sources"), \
+                patch.object(provision, "wpcli", side_effect=wpcli):
+            provision._wire_project_plugins(
+                "fixture", str(self.root), {"plugins_resolved": plugins})
+
+    def _failure(self, plugins, **kwargs):
+        with self.assertRaises(RuntimeError) as caught:
+            self._wire(plugins, **kwargs)
+        self.message = str(caught.exception)
+        self.assertTrue(self.message.startswith("managed plugin "))
+        self.failures = {f["plugin"]: f for f in caught.exception.plugin_failures}
+        for failure in self.failures.values():
+            for field in ("code", "reason", "fix"):
+                self.assertIn(failure[field], self.message)
+        return self.failures
+
+    def _path(self, active=True):
+        return {"demo": {"source": {"kind": "path", "value": str(self.source)},
+                         "active": active}}
+
+    def _org(self, *slugs):
+        return {slug: {"source": {"kind": "org", "value": None}, "active": True}
+                for slug in slugs}
+
+    def test_plugin_stopped_by_the_batch_settles_on_its_own_attempt(self):
+        for slug in ("one", "two"):
+            self._plugin(self.pdir / slug)
+        self._wire(self._org("one", "two"), states={"one": "active", "two": "inactive"},
+                   settles=("two",))
+        self.assertIn(["plugin", "activate", "two", "--skip-plugins"], self.calls)
+        self.assertNotIn(["plugin", "activate", "one", "--skip-plugins"], self.calls)
+
+    def test_missing_vendor_names_the_checkout_and_composer_command(self):
+        self._plugin(self.source, body="require __DIR__ . '/vendor/autoload.php';")
+        (self.source / "composer.json").write_text("{}")
+        failure = self._failure(self._path(), states={"demo": "inactive"},
+                                alone="PHP Fatal error: Uncaught RuntimeException: secret-text")
+        self.assertEqual(failure["demo"]["code"], "vendor_missing")
+        self.assertIn(f"composer install -d {self.source}", self.message)
+        self.assertNotIn("secret-text", self.message)
+
+    def test_fatal_names_symbol_and_plugin_file_but_no_other_output(self):
+        self._plugin(self.source)
+        failure = self._failure(
+            self._path(), states={"demo": "inactive"},
+            alone='PHP Fatal error: Uncaught Error: Class "Acme\\Boot" not found in '
+                  f"{self.source}/includes/boot.php:17 /home/private/x https://h.test/?token=abc")
+        self.assertEqual(failure["demo"]["code"], "fatal_on_load")
+        self.assertIn("class Acme\\Boot not found", self.message)
+        self.assertIn("includes/boot.php:17", self.message)
+        self.assertNotIn("/home/private", self.message)
+        self.assertNotIn("h.test", self.message)
+
+    def test_version_requirements(self):
+        self._plugin(self.source)
+        prefix = "Error: Current version does not meet minimum requirements for Demo. "
+        for text, code, fact in (
+                ("The plugin requires PHP 8.3.", "requires_php", "PHP 8.3 "),
+                ("The plugin requires WordPress 6.9.", "requires_wp", "WordPress 6.9 "),
+                ("The plugin requires WordPress 6.9 and PHP 8.3.", "requires_php",
+                 "PHP 8.3 and WordPress 6.9 ")):
+            with self.subTest(text):
+                failure = self._failure(self._path(), states={"demo": "inactive"},
+                                        alone=prefix + text)
+                self.assertEqual(failure["demo"]["code"], code)
+                self.assertIn(fact, failure["demo"]["reason"])
+
+    def test_missing_dependency_names_the_config_line(self):
+        self._plugin(self.source, extra="Requires Plugins: elementor\n")
+        failure = self._failure(self._path(), states={"demo": "inactive"},
+                                alone="Error: Demo requires 1 plugin to be installed")
+        self.assertEqual(failure["demo"]["code"], "missing_dependency")
+        self.assertIn('"elementor": true', failure["demo"]["fix"])
+
+    def test_active_undeclared_dependency_is_not_reported_missing(self):
+        self._plugin(self.source, extra="Requires Plugins: elementor\n")
+        failure = self._failure(self._path(),
+                                states={"demo": "inactive", "elementor": "active"})
+        self.assertEqual(failure["demo"]["code"], "unknown")
+        self.assertIn("plugin activate demo --skip-plugins", failure["demo"]["fix"])
+
+    def test_missing_source_is_listed_when_its_dependent_fails(self):
+        self._plugin(self.pdir / "addon", extra="Requires Plugins: demo\n")
+        failure = self._failure({**self._path(), **self._org("addon")},
+                                states={"addon": "inactive"})
+        self.assertEqual(failure["demo"]["code"], "source_missing")
+        self.assertIn(str(self.source), failure["demo"]["reason"])
+        self.assertEqual(failure["addon"]["code"], "missing_dependency")
+        self.assertIn("repair demo first", failure["addon"]["fix"])
+
+    def test_unlisted_local_source(self):
+        self.source.mkdir()
+        (self.source / "readme.php").write_text("<?php")
+        self.assertEqual(self._failure(self._path())["demo"]["code"], "no_plugin_file")
+
+        self._plugin(self.source)
+        with patch("sandbox.services.plugin_failures._blocked_directory", return_value=None):
+            self.assertEqual(self._failure(self._path())["demo"]["code"],
+                             "not_visible_in_container")
+
+    def test_private_workspace_root_names_the_chmod(self):
+        from sandbox.services import plugin_failures
+        workspace = self.root / "workspace"
+        self.source = self._plugin(workspace / "checkout")
+        self.source.chmod(0o755)
+        workspace.chmod(0o700)
+        real_stat = Path.stat
+
+        def stat(path, **kwargs):
+            # The temporary directory itself is private on some hosts.
+            if path == self.root or path in self.root.parents:
+                return SimpleNamespace(st_mode=0o40755)
+            return real_stat(path, **kwargs)
+
+        with patch.object(plugin_failures.Path, "stat", stat):
+            blocked = plugin_failures._blocked_directory(self.source)
+        self.assertEqual(blocked, (workspace, "o+x"))
+        with patch.object(plugin_failures, "_blocked_directory", return_value=blocked):
+            failure = self._failure(self._path(active=False))
+        self.assertEqual(failure["demo"]["code"], "source_not_readable")
+        self.assertIn(f"chmod o+x {workspace}", failure["demo"]["fix"])
+
+    def test_install_failures(self):
+        zipped = {"demo": {"source": {"kind": "zip", "value": "https://h.test/d.zip?key=abc"},
+                           "active": True}}
+        for plugins, output, code in (
+                (self._org("demo"),
+                 "Warning: Couldn't find 'demo' in the WordPress.org plugin directory.",
+                 "not_on_wordpress_org"),
+                (self._org("demo"), "Error: cURL error 28", "download_failed"),
+                (zipped, "Download failed: https://h.test/d.zip?key=abc", "download_failed"),
+                (zipped, "Destination folder already exists.", "folder_name_mismatch")):
+            with self.subTest(code=code, output=output):
+                failure = self._failure(plugins, alone=output)
+                self.assertEqual(failure["demo"]["code"], code)
+                self.assertNotIn("h.test", self.message)
+
+    def test_unreadable_plugin_list_does_not_retry(self):
+        self._plugin(self.source)
+        failure = self._failure(self._path(), listing=1)
+        self.assertEqual(failure["demo"]["code"], "wordpress_unavailable")
+        self.assertEqual([call[1] for call in self.calls], ["activate", "list"])
+
+    def test_plugin_that_stays_active(self):
+        self._plugin(self.source)
+        failure = self._failure(self._path(active=False), states={"demo": "active"})
+        self.assertEqual(failure["demo"]["code"], "still_active")
+
+    def test_ensure_and_apply_json_carry_the_causes(self):
+        import contextlib
+        import io
+        import sandbox_core
+        from sandbox.commands import config_setup, instances_cmd
+        failures = [{"plugin": "demo", "code": "vendor_missing", "reason": "r", "fix": "f"}]
+        error = provision._plugin_configuration_error(
+            ["activate"], ["demo"], sandbox_core.ConfigError, failures)
+
+        def invoke(_request):
+            raise error
+
+        service = SimpleNamespace(invoke=invoke)
+        for module, command in ((instances_cmd, instances_cmd.cmd_ensure),
+                                (config_setup, config_setup.cmd_apply_config)):
+            args = SimpleNamespace(local=True, json=True, label="default",
+                                   project_dir=str(self.root))
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(command.__name__), \
+                    patch.object(module, "wordpress_runtime_service", return_value=service), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                    self.assertRaises(SystemExit):
+                command({}, args)
+            document = json.loads(out.getvalue())
+            self.assertFalse(document["ok"])
+            self.assertEqual(document["error"]["code"], "config_error")
+            self.assertEqual(document["error"]["plugins"], failures)
+            self.assertIn("demo: vendor_missing: r. Fix: f", document["error"]["message"])
+
+
 class ThemeProvisioningTests(unittest.TestCase):
     @patch("sandbox.core._provision._managed_execution_gate", return_value=None)
     @patch("sandbox.core._provision.wpcli")

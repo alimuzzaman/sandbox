@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Operations
+- `sb ensure`, `sb apply` and `sb test` say why a declared plugin is unresolved. Each plugin gets a fixed code such as `vendor_missing`, `missing_dependency`, `requires_php` or `source_not_readable`, the reason and the fix. `--json` lists them under `error.plugins`. A plugin that failed only because another one stopped the batch is now retried alone, so a second `sb apply` is no longer needed for it. See [docs/sandbox-config-reference.md](docs/sandbox-config-reference.md#unresolved-declared-plugins).
 - Remote instance deletion accepts the full Compose workspace name printed by `ensure`. A dry run validates the name too.
 - Job listings show the operation and time spent waiting and running. Missing metrics return a structured error. Remote readiness distinguishes the scheduler, stack and storage limits. Storage status reports when an older scan accounts for more than current disk usage.
 - Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.

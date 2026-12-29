@@ -1280,14 +1280,14 @@ def _plugin_state_unresolved(
 
 def _plugin_configuration_error(
         actions: list[str], unresolved: list[str],
-        error_factory=RuntimeError,
+        error_factory=RuntimeError, failures: list[dict] | None = None,
     ) -> Exception:
     """Build a bounded, source-safe configuration error for plugin drift.
 
-    Command output is deliberately excluded: WP-CLI errors can contain local
-    paths, URLs, or other environment details.  The slugs have already passed
-    the canonical config slug validator, and the bounded list is enough to
-    identify the repair target without leaking command output.
+    Command output is deliberately excluded: WP-CLI errors can contain URLs,
+    tokens or unrelated paths.  ``failures`` holds one fixed code, reason and
+    fix per plugin (`sandbox.services.plugin_failures`); it is also attached
+    to the error as ``plugin_failures`` for the JSON output.
     """
     names = sorted(set(unresolved))
     rendered = ", ".join(names)
@@ -1296,9 +1296,16 @@ def _plugin_configuration_error(
     action_text = ", ".join(sorted(set(actions))) or "state reconciliation"
     message = (
         f"managed plugin {action_text} failed; unresolved declared plugin(s): "
-        f"{rendered or 'unknown'}; retry after repairing the configured plugin state"
+        f"{rendered or 'unknown'}"
     )
-    return error_factory(message)
+    if failures:
+        from sandbox.services.plugin_failures import render
+        message += f". {render(failures)}"
+    else:
+        message += "; retry after repairing the configured plugin state"
+    error = error_factory(message)
+    error.plugin_failures = list(failures or [])
+    return error
 
 
 def _relax_perms_for_uid_switch(inst: str) -> None:
@@ -1331,6 +1338,74 @@ def _relax_perms_for_uid_switch(inst: str) -> None:
                 p.chmod(p.stat().st_mode | (0o022 if p.is_dir() else 0o022))
             except OSError:
                 pass
+
+
+def _settle_plugins_one_by_one(
+        name: str, root: str, pdir: Path, resolved: dict, desired: dict[str, str],
+        unresolved: list[str], states: dict[str, str] | None,
+        missing_sources: dict[str, Path], resolve_path,
+    ) -> list[dict]:
+    """Retry each unresolved plugin alone; return a cause for those still wrong."""
+    from sandbox.services import plugin_failures as pf
+
+    outputs: dict[str, str] = {}
+    installed: dict[str, bool] = {}
+
+    def attempt(slug: str, args: list[str]) -> bool:
+        try:
+            result = wpcli(args, instance=name, check=False, capture=True)
+        except Exception:
+            outputs[slug] = ""
+            return False
+        outputs[slug] = pf.output_text(result)
+        return getattr(result, "returncode", None) in (None, 0)
+
+    def source(slug: str) -> dict:
+        return resolved[slug].get("source") or {"kind": "org", "value": None}
+
+    # An unreadable plugin list means WP-CLI itself fails; more commands would
+    # only repeat that.
+    if states is not None:
+        for slug in unresolved:
+            if source(slug)["kind"] != "path" and not (pdir / slug).exists():
+                installed[slug] = attempt(
+                    slug, ["plugin", "install", source(slug).get("value") or slug])
+        for slug in _plugin_activation_order(pdir, unresolved):
+            if (pdir / slug).exists():
+                verb = "activate" if desired[slug] == "active" else "deactivate"
+                attempt(slug, ["plugin", verb, slug, "--skip-plugins"])
+        # Include requirements that the project does not declare, so an active
+        # one is never reported as missing.
+        requirements = {slug: pf.required_plugins(pdir / slug) for slug in unresolved}
+        states = _plugin_state_snapshot(name, sorted(
+            {*desired, *(dep for deps in requirements.values() for dep in deps)}))
+        settled = set(unresolved)
+        unresolved = _plugin_state_unresolved(desired, states, unresolved)
+        settled -= set(unresolved)
+        if settled:
+            info(f"plugin(s) settled on a separate attempt: {', '.join(sorted(settled))}")
+    if not unresolved:
+        return []
+    known = states or {}
+    failures = []
+    for slug in sorted(set(unresolved)):
+        entry = source(slug)
+        failures.append(pf.describe(
+            slug, wanted=desired[slug], status=known.get(slug),
+            states_known=states is not None, plugin=pdir / slug, kind=entry["kind"],
+            declared=resolve_path(entry["value"]) if entry["kind"] == "path" else None,
+            output=outputs.get(slug, ""), installed=installed.get(slug, False),
+            inactive_requirements=[
+                dep for dep in pf.required_plugins(pdir / slug)
+                if known.get(dep) not in {"active", "active-network"}],
+            declared_active={*missing_sources, *(
+                dep for dep, wanted in desired.items() if wanted == "active")},
+            instance=name, project_dir=root,
+        ))
+    # Skipped earlier with a progress line only; name them here because another
+    # plugin may be failing on their absence.
+    return [*failures, *(pf.source_missing(slug, path)
+                         for slug, path in sorted(missing_sources.items()))]
 
 
 def _wire_project_plugins(
@@ -1389,6 +1464,7 @@ def _wire_project_plugins(
     deactivate: list[str] = []            # configured slugs that must no longer run
     desired_state: dict[str, str] = {}
     failed_commands: list[tuple[str, list[str]]] = []
+    missing_sources: dict[str, Path] = {}  # active, but its declared path is absent
 
     def _run_plugin_command(args: list[str], slugs: list[str], action: str) -> None:
         """Run one aggregate managed command and retain only its safe outcome."""
@@ -1436,6 +1512,8 @@ def _wire_project_plugins(
             if not p.exists():
                 info(f"plugin '{slug}': local source not found at {p} — skipping "
                      f"(not falling back to org).")
+                if e.get("active"):
+                    missing_sources[slug] = p
                 continue
             _force_symlink(pdir / slug, p)         # slug = map KEY (worktree-safe)
             local_sources[slug] = {"path": str(p)}  # also serve local on re-install
@@ -1556,10 +1634,17 @@ def _wire_project_plugins(
             slug for _action, slugs in failed_commands for slug in slugs
         ])
         if unresolved:
-            raise _plugin_configuration_error(
-                [action for action, _slugs in failed_commands], unresolved,
-                error_factory,
-            )
+            # One plugin that exits or redirects in its activation hook stops
+            # the batch for every plugin after it. Give each one its own run,
+            # which either settles it or isolates its cause.
+            failures = _settle_plugins_one_by_one(
+                name, root, pdir, resolved, desired_state, unresolved, states,
+                missing_sources, _abs)
+            if failures:
+                raise _plugin_configuration_error(
+                    [action for action, _slugs in failed_commands],
+                    [item["plugin"] for item in failures], error_factory, failures,
+                )
 
     _write_local_sources(name, local_sources)
 

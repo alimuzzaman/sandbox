@@ -425,6 +425,32 @@ subsequent theme provisioning commands. This keeps dependency activation
 deterministic and prevents onboarding redirects from interfering with
 non-interactive startup.
 
+#### Unresolved declared plugins
+
+When a batch fails and a declared plugin is not in its configured state, Sandbox
+retries that plugin alone. If it still fails, `sb ensure` and `sb apply` stop with
+`managed plugin <action> failed; unresolved declared plugin(s): ...`, then a code,
+reason and fix for each plugin (the first three in the text). With `--json`, all of
+them are in `error.plugins` as `{plugin, code, reason, fix}`; `error.code` stays
+`config_error`. WP-CLI output is never quoted, because it can hold URLs or tokens.
+
+| Code | Meaning |
+|---|---|
+| `source_missing` | The configured local folder does not exist. On its own this only skips the plugin; it is listed when another plugin fails. |
+| `source_not_readable` | A folder on the way to the source is closed to the web user in the container. |
+| `no_plugin_file` | No PHP file directly in the folder has a `Plugin Name:` header. |
+| `not_visible_in_container` | The source is on the host, but WordPress does not list it. |
+| `not_on_wordpress_org` | WordPress.org has no plugin with that slug. |
+| `download_failed` | The package could not be downloaded or unpacked. |
+| `folder_name_mismatch` | The package installs under a folder name other than the declared slug. |
+| `vendor_missing` | The plugin needs `vendor/autoload.php`, which is absent. |
+| `missing_dependency` | A plugin named in its `Requires Plugins` header is not active. |
+| `requires_php`, `requires_wp` | It needs a newer PHP or WordPress. |
+| `fatal_on_load` | It stops with a PHP fatal error. The class, function or file is named when known. |
+| `still_active` | It stayed active after deactivation. |
+| `wordpress_unavailable` | WP-CLI could not list plugins at all. |
+| `unknown` | No recognised cause. The fix is the command that shows the full error. |
+
 Explicit generic initialization is configuration-only. The accepted aliases
 are `compose`, `generic`, `astro`, `laravel`, `php`, `node`, and `javascript`:
 

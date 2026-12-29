@@ -443,6 +443,11 @@ def cmd_apply_config(cfg, args) -> None:
         else:
             result = wordpress_runtime_service(cfg).invoke(request)
     except sc.ConfigError as e:
+        if json_output and getattr(e, "plugin_failures", None):
+            from sandbox.services.redaction import redact_structure
+
+            print(json.dumps(redact_structure({"ok": False, "error": {
+                "code": "config_error", "message": str(e), "plugins": e.plugin_failures}})))
         die(str(e))
     if isinstance(result, OperationError):
         die(result.message)

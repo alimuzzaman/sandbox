@@ -87,7 +87,8 @@ def _remote_job_transport_failure(exc, args, operation: str) -> None:
         if bool(getattr(exc, "retryable", False))
         else "No remote job receipt was established; inspect remote state before retrying."
     )
-    _die(f"{payload['error']} ({payload['code']}). {suffix}")
+    from sandbox.application.job_wait import lookup_hint
+    _die(f"{payload['error']} ({payload['code']}). {suffix}{lookup_hint(payload)}")
 
 
 def _typed_refusals(default_code: str):
@@ -528,7 +529,7 @@ def _job_observer(read_state, owner, *, remote: str | None, interval: float):
             try:
                 return digest.attach(read_local(job_id), owner)
             except JobNotFound:
-                raise ObservationReadError("job not found") from None
+                raise ObservationReadError("job not found", settled=True) from None
 
     return JobObserver(read_state, remote=remote, read_tail=read_tail, interval=interval,
                        bounded_reads=bool(remote))

@@ -318,8 +318,12 @@ _REMOTE_EXEC_OBSERVATION_GRACE_SECONDS = 5
 
 
 def _remote_exec_failure(remote_name: str, message: str, *, job_id: str | None = None,
-                         accepted: bool = False, as_json: bool = False) -> None:
-    """Report a bounded follow failure without converting acceptance into success."""
+                         accepted: bool = False, as_json: bool = False,
+                         resume: str | None = None) -> None:
+    """Report a bounded follow failure without converting acceptance into success.
+
+    With ``resume`` the job may still be fine: name that command and exit 75.
+    """
     if as_json:
         payload = {
             "ok": False,
@@ -334,6 +338,8 @@ def _remote_exec_failure(remote_name: str, message: str, *, job_id: str | None =
             payload["recovery"] = shlex.join([
                 "./sb", "job-status", job_id, "--remote", remote_name, "--json",
             ])
+        if resume:
+            payload["resume_cmd"] = resume
         print(json.dumps(payload, sort_keys=True))
     else:
         if job_id:
@@ -341,8 +347,11 @@ def _remote_exec_failure(remote_name: str, message: str, *, job_id: str | None =
             recovery = f" Accepted job {job_id}; inspect it with `{command}`."
         else:
             recovery = ""
+        if resume:
+            recovery += f" Keep waiting with `{resume}`; do not submit it again."
         print(f"error: {message}.{recovery}", file=sys.stderr)
-    raise SystemExit(1)
+    from sandbox.application.job_wait import PENDING_EXIT_CODE
+    raise SystemExit(PENDING_EXIT_CODE if resume else 1)
 
 
 def _validate_remote_exec_acceptance(accepted: object, remote_name: str,
@@ -406,16 +415,25 @@ def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str
     """Wait for one remote exec within its resolved deadline and read bounded output pages."""
     from sandbox.transports.remote_jobs import RemoteJobTransportError
 
+    from sandbox.application.job_wait import MAX_READ_INTERVAL, resume_command, status_unread
+
     started = time.monotonic()
     wait_deadline = started + policy.deadline_seconds + _REMOTE_EXEC_OBSERVATION_GRACE_SECONDS
     attached_human = bool(sys.stdout.isatty() and not as_json)
     cursor = None
     page = None
     terminal_state = None
+    # A failed status read means "not known yet": wait on, to the same limit.
+    unread = 0
 
     while terminal_state is None:
         remaining = wait_deadline - time.monotonic()
         if remaining < 1:
+            if unread:
+                _remote_exec_failure(
+                    remote_name, "remote job status could not be read before the wait limit",
+                    job_id=job_id, accepted=True, as_json=as_json,
+                    resume=resume_command(job_id, remote_name))
             _remote_exec_failure(
                 remote_name,
                 "remote exec did not reach a terminal status within its resolved deadline",
@@ -426,12 +444,14 @@ def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str
                 remote_name, job_id,
                 timeout=min(_REMOTE_EXEC_STATUS_TIMEOUT_SECONDS, int(remaining)),
             )
-        except RemoteJobTransportError as exc:
-            _remote_exec_failure(remote_name, str(exc), job_id=job_id,
-                                 accepted=True, as_json=as_json)
-        except Exception:
-            _remote_exec_failure(remote_name, "remote job status observation failed",
-                                 job_id=job_id, accepted=True, as_json=as_json)
+        except Exception:  # noqa: BLE001 - the job is accepted; only this read failed
+            state = None
+        if status_unread(state):
+            unread += 1
+            pause = min(MAX_READ_INTERVAL, 2.0 ** min(unread, 5))
+            time.sleep(min(pause, max(0.0, wait_deadline - time.monotonic())))
+            continue
+        unread = 0
         try:
             lifecycle, state = _validate_remote_exec_status(state, job_id)
         except ValueError as exc:
@@ -451,9 +471,10 @@ def _follow_remote_exec(transport, remote_name: str, accepted: dict, job_id: str
                     max_bytes=_REMOTE_EXEC_OUTPUT_PAGE_BYTES,
                     wait_seconds=2, profile=output_profile,
                 ), job_id)
-            except RemoteJobTransportError as exc:
-                _remote_exec_failure(remote_name, str(exc), job_id=job_id,
-                                     accepted=True, as_json=as_json)
+            except RemoteJobTransportError:
+                # The next page starts at the same cursor, so nothing is skipped.
+                time.sleep(min(2.0, max(0.0, wait_deadline - time.monotonic())))
+                continue
             except Exception:
                 _remote_exec_failure(remote_name, "remote job output observation failed",
                                      job_id=job_id, accepted=True, as_json=as_json)

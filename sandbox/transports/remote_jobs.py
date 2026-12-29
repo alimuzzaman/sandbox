@@ -53,6 +53,9 @@ class RemoteJobTransportError(RuntimeError):
     # True when the call got no answer from the remote CLI at all (the runner
     # raised, or ssh itself exited 255): a read-only probe may retry it.
     connection_failed: bool = False
+    # True when asking again cannot give another answer, so a wait need not
+    # spend its whole limit on it.
+    settled: bool = False
 
     def __init__(self, message: str = "", *, retryable: bool | None = None,
                  detail: dict | None = None) -> None:
@@ -94,6 +97,12 @@ class RemoteHomeTimeout(RemoteJobTransportError):
 
     code = "remote_home_resolution_timeout"
     retryable = True
+
+
+class RemoteNotRegistered(RemoteJobTransportError):
+    """No provisioned registration has this name; nothing was asked."""
+
+    settled = True
 
 
 class RemoteJobRefused(RemoteJobTransportError):
@@ -265,6 +274,7 @@ class TailnetSshDenied(RemoteJobTransportError):
 
     code = "tailnet_ssh_denied"
     retryable = False
+    settled = True
 
 
 class TailnetSshCheckRequired(RemoteJobTransportError):
@@ -272,6 +282,7 @@ class TailnetSshCheckRequired(RemoteJobTransportError):
 
     code = "tailnet_ssh_check_required"
     retryable = False
+    settled = True
 
 
 _NETWORK_CAPACITY_CODES = frozenset({
@@ -1350,19 +1361,20 @@ class RemoteJobTransport:
         unknown = {'acceptance': 'unknown', 'request_count': len(submissions),
             'requests': [{'request_id': item.request_id, 'workspace': item.workspace_label}
                          for item in submissions[:32]], 'truncated': len(submissions) > 32}
-        from sandbox.transports import lost_matrix_answer
+        from sandbox.transports import lost_job_answer, lost_matrix_answer
+        ledger = lost_job_answer.pinned(self, remote)
         try:
             result = self._run(remote, self._remote_command(remote, args),
                                timeout=30 + 10 * len(submissions))
         except RemoteJobTransportError:
-            message, detail = lost_matrix_answer.describe(self, submissions, unknown)
+            message, detail = lost_matrix_answer.describe(ledger, submissions, unknown)
             raise RemoteJobTransportError(message, retryable=False, detail=detail) from None
         payload = _last_json(getattr(result, "stdout", ""))
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
             message, detail = f"remote matrix acceptance failed: {_error_detail(payload, result)}", unknown
             if getattr(result, "returncode", 1) == 255 or not payload:
                 # Not a refusal: the connection or the answer was lost, maybe after acceptance.
-                message, detail = lost_matrix_answer.describe(self, submissions, unknown, message)
+                message, detail = lost_matrix_answer.describe(ledger, submissions, unknown, message)
             raise RemoteJobTransportError(message, retryable=False, detail=detail)
         try:
             require_retained_acceptance(payload, request_id=None, source=expected_source)
@@ -1689,24 +1701,38 @@ class RemoteJobTransport:
         if deployed is None:
             admission_time_left(deadline, 30)
         budget = {} if deadline is None else {"deadline": deadline}
+        from sandbox.transports import lost_job_answer
+
+        def recover(error, *, refused=False):
+            """The accepted job's receipt after one read-only lookup, else raise ``error``."""
+            return lost_job_answer.recover(self, remote, submission, argv, expected_source,
+                                           error, refused=refused)
+
+        result = lost = None
         try:
             result = self._run(remote, make_folder + command, timeout=30, **budget)
         except RemoteSshTimeout as exc:
-            raise RemoteSshTimeout(str(exc), retryable=False, detail=unknown) from None
+            lost = RemoteSshTimeout(str(exc), retryable=False, detail=unknown)
         except RemoteJobTransportError:
-            raise RemoteJobTransportError('remote job acceptance response is unavailable',
-                retryable=False, detail=unknown) from None
-        payload = _last_json(getattr(result, "stdout", ""))
-        if deployed is None and not payload and getattr(result, "returncode", 1) == NO_SOURCE_DIR_EXIT:
-            refused = RemoteJobTransportError(
-                "the server could not create its folder for commands without a source")
-            refused.server_cli_not_submitted = True
-            refused.server_cli_failed_step = "here_folder"
-            raise refused
-        if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
-            raise RemoteJobTransportError(
-                f"remote job acceptance failed: {_error_detail(payload, result)}",
+            lost = RemoteJobTransportError('remote job acceptance response is unavailable',
                 retryable=False, detail=unknown)
+        if lost is not None:
+            payload = recover(lost)
+        else:
+            payload = _last_json(getattr(result, "stdout", ""))
+            code = getattr(result, "returncode", 1)
+            if deployed is None and not payload and code == NO_SOURCE_DIR_EXIT:
+                refused = RemoteJobTransportError(
+                    "the server could not create its folder for commands without a source")
+                refused.server_cli_not_submitted = True
+                refused.server_cli_failed_step = "here_folder"
+                raise refused
+            if code != 0 or not payload or payload.get("ok") is not True:
+                payload = recover(RemoteJobTransportError(
+                    f"remote job acceptance failed: {_error_detail(payload, result)}",
+                    retryable=False, detail=unknown),
+                    # A whole refusal is an answer. After 255 it may be cut short.
+                    refused=code != 255 and bool(payload) and payload.get("ok") is False)
         try:
             _require_submission_ack(payload, expected_policy={
                 "profile": submission.execution_profile,
@@ -1721,8 +1747,10 @@ class RemoteJobTransport:
             })
             require_retained_acceptance(payload, request_id=submission.request_id, source=expected_source)
         except ValueError as exc:
-            raise RemoteJobTransportError(f"remote job acceptance failed: {exc}", retryable=False,
-                detail={'acceptance': 'unknown', 'request_id': submission.request_id}) from exc
+            lost = RemoteJobTransportError(f"remote job acceptance failed: {exc}", retryable=False,
+                detail={'acceptance': 'unknown', 'request_id': submission.request_id})
+            lost.__cause__ = exc
+            payload = recover(lost)
         return {**payload, "target": {"kind": "remote", "remote": submission.remote_name,
                                         "workspace": submission.workspace_label},
                 "deadline": payload.get("deadline", {"seconds": submission.deadline_seconds,
@@ -1779,7 +1807,7 @@ class RemoteJobTransport:
         """Invoke a bounded JSON-only remote job control operation."""
         remote = self._read_remote(remote_name, deadline)
         if not isinstance(remote, dict) or not remote.get("provisioned"):
-            raise RemoteJobTransportError("unknown or unprovisioned remote")
+            raise RemoteNotRegistered("unknown or unprovisioned remote")
         command = [*argv, "--json"]
         if argv and argv[0] in READ_ONLY_CONTROLS:
             result = self._read(remote, command, timeout=timeout, deadline=deadline)
@@ -1805,6 +1833,7 @@ class RemoteJobTransport:
             code = (payload or {}).get("code")
             if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
                 error.remote_code = code
+                error.settled = code == "job_not_found"
                 reason = (payload or {}).get("reason")
                 if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
                     error.remote_reason = reason
@@ -1858,7 +1887,8 @@ class RemoteJobTransport:
                 "lifecycle": "unknown",
                 "health": "unreachable",
             })
-            return payload
+            from sandbox.application.job_wait import mark_settled
+            return mark_settled(payload, exc)
 
     def list(self, remote_name: str, *, limit: int = 50, project_dir: str | None = None,
              project_identity: str | None = None, workspace: str | None = None,

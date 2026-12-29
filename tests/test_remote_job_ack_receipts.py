@@ -51,6 +51,11 @@ class RetainedAckTests(unittest.TestCase):
                                              remote_lookup=lambda _name: self.record)
         self.enterContext(patch.object(self.transport, '_prepare_workspace', return_value=str(self.server)))
 
+    def assert_submitted_once(self):
+        """One job-start; anything after it is the read-only lookup."""
+        self.assertIn('job-start', self.calls[0])
+        self.assertTrue(all('job-list' in command for command in self.calls[1:]), self.calls)
+
     def test_exact_retained_receipt_and_replay_preserve_original_digest(self):
         accepted = self.transport.submit(self.client)
         self.assertEqual(accepted['request_id'], 'once')
@@ -84,8 +89,9 @@ class RetainedAckTests(unittest.TestCase):
                 with self.assertRaises(RemoteJobTransportError) as error:
                     self.transport.submit(self.client)
                 self.assertFalse(error.exception.retryable)
-                self.assertEqual(error.exception.detail, {'acceptance': 'unknown', 'request_id': 'once'})
-                self.assertEqual(len(self.calls), 1)
+                detail = error.exception.detail
+                self.assertEqual((detail['acceptance'], detail['request_id']), ('unknown', 'once'))
+                self.assert_submitted_once()
 
     def test_lost_or_malformed_ack_does_not_submit_a_second_request(self):
         for wire in ('', 'not JSON', subprocess.TimeoutExpired('fixture', 1)):
@@ -95,7 +101,7 @@ class RetainedAckTests(unittest.TestCase):
                 with self.assertRaises(RemoteJobTransportError) as error:
                     self.transport.submit(self.client)
                 self.assertEqual(error.exception.detail['request_id'], 'once')
-                self.assertEqual(len(self.calls), 1)
+                self.assert_submitted_once()
 
     def test_missing_installed_receipt_contract_refuses_before_deployment(self):
         self.record['capabilities'].remove(CONTRACT)

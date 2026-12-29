@@ -113,19 +113,35 @@ def _report_remote_test(job_id: str, remote_name: str | None, cli_json: bool,
                   "test result.", file=sys.stderr)
             print_wait_command(receipt or {"job_id": job_id}, remote_name)
         return
+    from sandbox.application.job_wait import PENDING_EXIT_CODE, resume_command, status_unread
     from sandbox.commands.jobs_runtime import cmd_job_output
-    cmd_job_output(None, _types.SimpleNamespace(
-        job_id=job_id, remote=remote_name, cursor=None, stream="combined", offset=None,
-        tail_bytes=None, lines=None, since=None, max_bytes=65536, wait_seconds=5,
-        encoding="utf8", profile="full", json=False, follow=True, job_id_option=None))
+    try:
+        cmd_job_output(None, _types.SimpleNamespace(
+            job_id=job_id, remote=remote_name, cursor=None, stream="combined", offset=None,
+            tail_bytes=None, lines=None, since=None, max_bytes=65536, wait_seconds=5,
+            encoding="utf8", profile="full", json=False, follow=True, job_id_option=None))
+        unread = False
+    except SystemExit:
+        # Reading the output failed; the job's own status still decides.
+        unread = True
     state = {}
     for _ in range(30):
-        state = transport.status(remote_name, job_id)
+        try:
+            state = transport.status(remote_name, job_id)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            state = {}
+        unread = unread or status_unread(state or None)  # Not known yet.
         if state.get("lifecycle") in _TERMINAL_JOB_LIFECYCLES:
             break
         time.sleep(2)
     lifecycle = state.get("lifecycle", "unknown")
     exit_code = state.get("exit_code")
+    if (unread and lifecycle not in _TERMINAL_JOB_LIFECYCLES
+            and state.get("observation_settled") is not True):
+        # A read failed and no later one showed the end: that is not a failed job.
+        print(f"error: remote job {job_id} has no result yet (status {lifecycle}). Keep waiting "
+              f"with: {resume_command(job_id, remote_name)}", file=sys.stderr)
+        raise SystemExit(PENDING_EXIT_CODE)
     if lifecycle == "succeeded" and exit_code in (0, None):
         ok(f"remote job {job_id} succeeded")
         return

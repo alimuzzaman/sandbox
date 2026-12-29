@@ -51,6 +51,44 @@ class RemoteTestReportingTests(unittest.TestCase):
             debug._report_remote_test("c" * 32, "vps", cli_json=False, wait=True,
                                       transport=transport)
 
+    def _wait(self, states, follow=None):
+        states = list(states)
+
+        def status(_remote, _job_id):
+            state = states.pop(0) if len(states) > 1 else states[0]
+            if isinstance(state, BaseException):
+                raise state
+            return state
+        err, code = StringIO(), 0
+        with patch("sandbox.commands.jobs_runtime.cmd_job_output", side_effect=follow), \
+                patch("sandbox.commands.debug.time.sleep"), \
+                redirect_stdout(StringIO()), redirect_stderr(err):
+            try:
+                debug._report_remote_test("d" * 32, "vps", cli_json=False, wait=True,
+                                          transport=SimpleNamespace(status=status))
+            except SystemExit as ended:
+                code = ended.code
+        return code, err.getvalue()
+
+    def test_wait_outlives_failed_reads(self):
+        unread = {"ok": False, "lifecycle": "unknown"}
+        done = {"lifecycle": "succeeded", "exit_code": 0}
+        self.assertEqual(self._wait([unread, RuntimeError("reset"), done], SystemExit(1))[0], 0)
+        self.assertEqual(self._wait(
+            [unread, {"lifecycle": "failed", "exit_code": 1}], SystemExit(1))[0], 1)
+
+    def test_wait_that_never_reads_a_result_exits_75_with_the_resume_command(self):
+        for states, follow in (([{"ok": False, "lifecycle": "unknown"}], None),
+                               ([{"lifecycle": "running"}], SystemExit(1))):
+            with self.subTest(states=states):
+                code, err = self._wait(states, follow)
+                self.assertEqual(code, 75)
+                self.assertIn("sb job-status " + "d" * 32
+                              + " --remote vps --wait --follow-children", err)
+
+    def test_wait_exit_code_of_a_readable_running_job_is_unchanged(self):
+        self.assertEqual(self._wait([{"lifecycle": "running"}])[0], 1)
+
     def test_transport_failure_is_rendered_without_traceback(self):
         from sandbox.transports.remote_jobs import RemoteJobTransportError
 

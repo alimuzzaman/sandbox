@@ -208,8 +208,9 @@ def _dispatch_remote_transport_error(exc: RemoteJobTransportError, args) -> None
             if payload.get("retryable")
             else "No remote job receipt was established; inspect remote state before retrying."
         )
+        from sandbox.application.job_wait import lookup_hint
         print(
-            f"error: {payload['error']} ({payload['code']}). {suffix}",
+            f"error: {payload['error']} ({payload['code']}). {suffix}{lookup_hint(payload)}",
             file=sys.stderr,
         )
     raise SystemExit(1)

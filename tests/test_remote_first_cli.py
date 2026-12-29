@@ -166,35 +166,91 @@ class RemoteFirstCliTests(unittest.TestCase):
         self.assertEqual(requests[0].workspace, "qa")
         self.assertEqual(requests[0].required_capability, "job.exec")
 
-    def test_remote_exec_reports_unknown_status_nonzero_after_acceptance(self):
+    def _follow_states(self, states, *, isatty=False, read_output=None, timeout=60):
+        """Run ``exec --remote`` on a fake clock; ``states`` repeats its last entry."""
+        job_id = "e" * 32
         target = SimpleNamespace(kind="remote", project_root="/project", remote_name="vps",
                                  sources={"identity": "project:remote"},
                                  workspace_label="default", runtime_policy={})
-        accepted = {"ok": True, "status": "accepted", "job_id": "e" * 32}
+        now, submitted = [0.0], []
+
+        def status(_remote, _job_id, *, timeout):
+            state = states.pop(0) if len(states) > 1 else states[0]
+            if isinstance(state, BaseException):
+                raise state
+            return {"ok": True, "job_id": job_id, **state}
         transport = SimpleNamespace(
-            submit=lambda _submission: accepted,
-            status=lambda _remote, job_id, *, timeout: {
-                "ok": False, "status": "unknown", "job_id": job_id,
-                "lifecycle": "unknown", "error": "status unavailable",
-            },
-            read_output=lambda *_args, **_kwargs: self.fail("unknown status must not read output"),
-        )
+            submit=lambda submission: submitted.append(submission) or {
+                "ok": True, "status": "accepted", "job_id": job_id},
+            status=status,
+            read_output=read_output or (lambda *_args, **_kwargs: {
+                "ok": True, "job_id": job_id, "data": "done\n", "cursor": "c", "has_more": False}))
         dependencies = {"target_service": SimpleNamespace(resolve=lambda _request: target)}
-        output = StringIO()
+        output, errors, code = StringIO(), StringIO(), 0
+        output.isatty = lambda: isatty
         with patch("sandbox.application.context.durable_job_dependencies", return_value=dependencies), \
              patch("sandbox.transports.remote_jobs.RemoteJobTransport", return_value=transport), \
              patch("sandbox.core._remote.deploy_exact_working_tree"), \
              patch("sandbox.core._remote.ssh_run"), \
              patch("sandbox.core._remote.get_remote"), \
              patch("sandbox.core._remote.remote_sb_path"), \
-             patch("sys.stdout", output), \
-             self.assertRaises(SystemExit) as raised:
-            cmd_exec(None, self._args(remote="vps", json=True))
-        self.assertEqual(raised.exception.code, 1)
-        result = json.loads(output.getvalue())
+             patch("sandbox.commands.runtime.time.monotonic", side_effect=lambda: now[0]), \
+             patch("sandbox.commands.runtime.time.sleep",
+                   side_effect=lambda seconds: now.__setitem__(0, now[0] + max(seconds, .01))), \
+             patch("sys.stdout", output), patch("sys.stderr", errors):
+            try:
+                cmd_exec(None, self._args(remote="vps", timeout=timeout, json=not isatty))
+            except SystemExit as ended:
+                code = ended.code
+        self.assertEqual(len(submitted), 1)
+        return code, output.getvalue(), errors.getvalue(), now[0]
+
+    UNREADABLE = {"ok": False, "status": "unknown", "lifecycle": "unknown",
+                  "error": "status unavailable"}
+
+    def test_remote_exec_waits_to_its_limit_when_status_stays_unreadable(self):
+        code, output, _errors, waited = self._follow_states([self.UNREADABLE])
+        self.assertEqual(code, 75)
+        self.assertGreater(waited, 60)
+        result = json.loads(output)
         self.assertFalse(result["ok"])
         self.assertEqual(result["acceptance"], "accepted")
         self.assertEqual(result["job_id"], "e" * 32)
+        self.assertEqual(result["resume_cmd"], "sb job-status " + "e" * 32
+                         + " --remote vps --wait --follow-children")
+
+    def test_remote_exec_survives_failed_status_reads(self):
+        code, output, _errors, _waited = self._follow_states(
+            [self.UNREADABLE, RuntimeError("reset"), {"lifecycle": "running"}, self.UNREADABLE,
+             {"lifecycle": "succeeded", "exit_code": 0}])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["output"]["data"], "done\n")
+        code, _output, _errors, _waited = self._follow_states(
+            [self.UNREADABLE, {"lifecycle": "failed", "exit_code": 23}])
+        self.assertEqual(code, 23)
+
+    def test_remote_exec_stops_at_once_on_a_settled_status_failure(self):
+        code, output, _errors, waited = self._follow_states(
+            [{**self.UNREADABLE, "observation_settled": True}])
+        self.assertEqual((code, waited), (1, 0.0))
+        self.assertNotIn("resume_cmd", json.loads(output))
+
+    def test_attached_remote_exec_rereads_a_page_after_a_failed_output_read(self):
+        from sandbox.transports.remote_jobs import RemoteJobTransportError
+        cursors = []
+        pages = [("one\n", "c1"), None, ("two\n", "c2"), ("", "c2")]
+
+        def read_output(_remote, job_id, *, cursor=None, **_kwargs):
+            cursors.append(cursor)
+            page = pages.pop(0)
+            if page is None:
+                raise RemoteJobTransportError("reset")
+            return {"ok": True, "job_id": job_id, "data": page[0], "cursor": page[1], "has_more": False}
+        code, output, _errors, _waited = self._follow_states(
+            [{"lifecycle": "running"}] * 3 + [{"lifecycle": "succeeded", "exit_code": 0}],
+            isatty=True, read_output=read_output)
+        self.assertEqual((code, output), (0, "one\ntwo\n"))
+        self.assertEqual(cursors, [None, "c1", "c1", "c2"])
 
     def test_remote_exec_rejects_malformed_acceptance_without_claiming_success(self):
         target = SimpleNamespace(kind="remote", project_root="/project", remote_name="vps",

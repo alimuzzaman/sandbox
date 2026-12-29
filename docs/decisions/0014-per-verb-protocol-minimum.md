@@ -161,6 +161,3 @@ mode, no change to checks that bind a remote-written artifact to its writer
   labels on protocol 40 output pages, controller transport options, and the CLI
   parser flags for managed desktop and negotiated inbox sharing. Retain
   every field of the inline artifact response and all remote argv flags.
-- 2026-12-29: protocol 42 records the `credential_like_argv` refusal. The
-  controller raises it before any transfer, so its keys are excluded from the
-  job execution minimum, which stays at 40.

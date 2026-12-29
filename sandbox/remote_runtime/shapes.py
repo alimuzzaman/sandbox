@@ -413,9 +413,6 @@ def _job_wire_keys(path: str, entries: list[str]) -> list[str]:
             # identities locally adds no new requirement to job submission.
             "RemoteJobTransport.read_output:read[job_id]",
             "RemoteJobTransport.read_output:read[stream]",
-            # The controller refuses a credential-like argv before it sends
-            # anything. An older runtime never sees the refusal.
-            "RemoteJobArgvRefused.to_payload:return={acceptance,status}",
         }
         if "RemoteJobTransport.read_output:read[stream]" in entries:
             local.add("stream")  # flat index, other sites stay fingerprinted
@@ -426,9 +423,7 @@ def _job_wire_keys(path: str, entries: list[str]) -> list[str]:
         return sorted(key.replace("cmd_job_artifact_get.fetch:return=",
                                   "cmd_job_artifact_get:result=")
                       for key in entries if key != "output_file"
-                      and not key.startswith("_download_artifact_file:")
-                      # A local refusal of a credential-like argv.
-                      and not key.startswith("_require_safe_local_argv:"))
+                      and not key.startswith("_download_artifact_file:"))
     return entries
 
 

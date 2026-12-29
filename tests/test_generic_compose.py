@@ -18,7 +18,7 @@ class _Process:
     def __init__(self):
         self.calls = []
 
-    def run(self, argv, *, cwd=None, env=None, timeout=None, json_output=False):
+    def run(self, argv, *, cwd=None, env=None, timeout=None):
         self.calls.append((tuple(argv), cwd, timeout))
         if "config" in argv:
             return ProcessResult(tuple(argv), 0, "web\n", "")
@@ -226,7 +226,7 @@ class TestGenericComposeAdapter(unittest.TestCase):
         self.assertTrue(adapter.invoke(OperationRequest(str(root), "ensure")).ok)
         calls = []
 
-        def run(argv, *, cwd=None, env=None, timeout=None, json_output=False):
+        def run(argv, *, cwd=None, env=None, timeout=None):
             calls.append((tuple(argv), timeout))
             if "--format" in argv and "config" in argv:
                 return ProcessResult(tuple(argv), config_rc, json.dumps(

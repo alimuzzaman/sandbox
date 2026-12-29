@@ -269,19 +269,7 @@ credentials out of both argv and every transferred project file.
 Two typed values pass even under a name such as `SANDBOX_SECRET_CANARY_*`,
 because neither can hold a credential: a digest-pinned image reference
 (`NAME=registry/path@sha256:<64 hex>`) and a numeric `NAME_UID=`/`NAME_GID=`.
-A tag reference, or any other value under a secret-like name, is still refused,
-except the status values listed in
-[secret-inspection.md](secret-inspection.md#what-pattern-redaction-leaves-alone).
-A child command `sb secrets run --secret KEY=DEST -- ...` also passes when both
-sides read as environment names (`CF_API_TOKEN=CLOUDFLARE_API_TOKEN`). For a
-one-word DEST use `--key KEY --destination DEST`.
-
-A refused `job-start` command returns `credential_like_argv` with
-`status: refused`, `acceptance: not_accepted` and `retryable: false`: nothing
-was submitted. The error names each matched rule and its place, for example
-`rule: assignment in argv[2] line 14`, and never the text. `argv[0]` is the
-command. A disposable database password is refused like any other; generate it
-inside a script in the project tree and pass the script's path.
+A tag reference, or any other value under a secret-like name, is still refused.
 
 ```sh
 ./sb job-start --remote NAME --project-dir . --workspace pg-reopen-canary \

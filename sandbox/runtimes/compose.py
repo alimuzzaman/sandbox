@@ -297,7 +297,7 @@ class ComposeAdapter:
         def compose_config(_instance: str) -> dict:
             result = self.dependencies.process.run(
                 ["docker", "compose", *base, "config", "--format", "json"],
-                cwd=descriptor["root"], timeout=30, json_output=True)
+                cwd=descriptor["root"], timeout=30)
             if result.returncode != 0:
                 raise RuntimeError("Compose config failed before range allocation")
             return json.loads(result.stdout)
@@ -335,7 +335,7 @@ class ComposeAdapter:
                 "adapter": self.adapter_id, "service": service, "uid": uid, "gid": gid}
         config = self.dependencies.process.run(
             ["docker", "compose", *project_args, "config", "--format", "json"],
-            cwd=descriptor["root"], timeout=30, json_output=True,
+            cwd=descriptor["root"], timeout=30,
         )
         try:
             volumes = json.loads(config.stdout or "{}")["services"][service].get("volumes") or []

@@ -467,23 +467,6 @@ def configure_matrix_parser(parser) -> None:
     parser.add_argument("command", nargs="...")
 
 
-def _require_safe_local_argv(command, *, as_json: bool) -> None:
-    """Refuse a credential-shaped command with a typed answer, not a traceback."""
-    from sandbox.services.redaction import require_safe_argv
-    try:
-        require_safe_argv(command)
-    except ValueError as exc:
-        payload = {"ok": False, "code": "credential_like_argv", "error": str(exc),
-                   "operation": "job-start", "status": "refused", "retryable": False,
-                   "acceptance": "not_accepted"}
-    else:
-        return
-    if as_json:
-        _emit_json_line(payload)
-        raise SystemExit(1)
-    _die(f"{payload['code']}: {payload['error']}")
-
-
 def _require_local_executable(command, project_root: str, cwd_relative: str,
                               *, as_json: bool) -> None:
     """Refuse a local job whose program cannot be found before accepting it.
@@ -706,7 +689,6 @@ def cmd_job_start(_cfg, args) -> None:
         owner = transport
         interval = 2.0
     else:
-        _require_safe_local_argv(command, as_json=bool(getattr(args, "json", False)))
         _require_local_executable(command, target.project_root,
                                   getattr(args, "cwd_relative", ".") or ".",
                                   as_json=bool(getattr(args, "json", False)))

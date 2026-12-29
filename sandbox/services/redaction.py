@@ -37,89 +37,31 @@ _KEYWORDS = (
 # long run without a separator costs one linear scan instead of a retry at
 # every position and every split. The name is always the whole run because
 # the separator that must follow is not a name character.
-_NAME_START = r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?:" + _KEYWORDS + r"))"
-_NAME_RUN = r"(?=(?P<name>[A-Za-z0-9_-]+))(?P=name)"
-_NAME = _NAME_START + _NAME_RUN
-
-
-def _assignment(line_end: str) -> "re.Pattern[str]":
-    """The assignment rule, minus shapes that cannot hold a credential.
-
-    Both exemptions are lookaheads, so a skipped name consumes nothing and
-    everything after it is still scanned. ``line_end`` decides what proves
-    that the value ends there: streamed text that may continue needs a real
-    line break, because ``token: 200`` could still become a longer value.
-
-    1. A status: up to three digits, up to two letters, or one fixed word,
-       alone at the end of its line. Not for a name that suggests a value a
-       person chose (password, PIN, cookie, login header): those can be short.
-    2. A ruler (``=====``) or banner (``===END file===``, ``=== title ===``)
-       on a line after the name, where ``=`` starts no assignment.
-    """
-    status = (
-        r"(?![A-Za-z0-9_-]*?(?:pass|pwd|cookie|credential|authorization|basic[_-]?auth|"
-        r"(?<![A-Za-z0-9])(?:pin|otp|cvv|cvc)(?![A-Za-z0-9])))"
-        r"[A-Za-z0-9_-]+[ \t]*[=:][ \t]*"
-        r"(?:[0-9]{1,3}|[A-Za-z]{1,2}|missing|present|set|unset|true|false|none|failed)"
-        r"[ \t]*" + line_end
-    )
-    banner = (
-        r"[A-Za-z0-9_-]+(?:[ \t]*\r?\n)+={3,}"
-        r"(?:|(?-i:[A-Z]{1,16})?[ \t][^\r\n]*(?<====))[ \t]*" + line_end
-    )
-    return re.compile(
-        r"(?i)" + _NAME_START + r"(?!" + status + r")(?!" + banner + r")" + _NAME_RUN +
-        r"(?P<separator>\s*[=:]\s*)(?:bearer\s+|basic\s+)?"
-        r"(?:(?P<quote>[\"'])(?P<quoted_value>(?:[^\"'\r\n\\]|\\.)*)(?P=quote)|(?P<value>[^\s,;&\]\[\}\{\"\']+))"
-    )
-
-
+_NAME = (
+    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?:" + _KEYWORDS + r"))"
+    r"(?=(?P<name>[A-Za-z0-9_-]+))(?P=name)"
+)
 _SENSITIVE_NAME = re.compile(
     r"(?i)(?:authorization|cookie|credential|password|passphrase|secret|token|"
     r"api[_-]?key|private[_-]?key|basic[_-]?auth|access[_-]?key(?:[_-]?id)?)s?$"
 )
-_ASSIGNMENT = _assignment(r"(?:[\r\n]|\Z)")
-# For a piece of a stream: its end does not prove that a value is complete.
-_ASSIGNMENT_IN_STREAM = _assignment(r"[\r\n]")
+_ASSIGNMENT = re.compile(
+    r"(?i)" + _NAME +
+    r"(?P<separator>\s*[=:]\s*)(?:bearer\s+|basic\s+)?"
+    r"(?:(?P<quote>[\"'])(?P<quoted_value>(?:[^\"'\r\n\\]|\\.)*)(?P=quote)|(?P<value>[^\s,;&\]\[\}\{\"\']+))"
+)
 _AUTH_HEADER = re.compile(
     r"(?i)\b(?P<name>authorization)\s*:\s*(?:bearer|basic)\s+[^\s,;]+"
 )
 _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}")
-def _not_after_base64(length: int, last: str) -> str:
-    """No unbroken standard base64 run of ``length`` characters ends here.
-
-    The run must hold lower case, upper case and digits, which a filler or a
-    hex digest does not, and end in one of ``last``.
-    """
-    rest = "{0,%d}" % (length - 1)
-    return (r"(?<!(?-i:(?=[A-Z0-9+/]" + rest + r"[a-z])(?=[a-z0-9+/]" + rest + r"[A-Z])"
-            r"(?=[A-Za-z+/]" + rest + r"[0-9]))[A-Za-z0-9+/]{" + str(length - 1) + "}" + last + ")")
-
-
-# AWS and Google key prefixes occur by chance in base64 of images and archives.
-# 64 is longer than an AWS secret key, and any separator (``=``, a quote, a
-# backslash escape, ``-``, ``_``) breaks the run, so a key written next to a
-# name or another key is still found. After a ``/`` the prefix may be the last
-# part of a path, so the run must be longer than such a path would be.
-_NOT_IN_BASE64 = _not_after_base64(64, "[A-Za-z0-9+]") + _not_after_base64(256, "/")
-# ``sk-`` that ends one of these whole English words starts no key when the rest
-# is a plain slug: three or more short lower-case words or numbers
-# (``task-fix-the-login-page``). A backslash or ``%`` before the word may be an
-# escape, so it never exempts.
-_NOT_IN_SLUG = (
-    r"(?!(?<=(?<![A-Za-z0-9\\%])(?:ta|di|ri|de|ma))"
-    r"(?-i:sk(?:[-_](?:[a-z]{1,15}|[0-9]{1,4})(?![A-Za-z0-9])){3,}(?![_-])))"
-)
 _PROVIDER_SECRET = re.compile(
     r"(?i)(?:"
     r"github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|"
     r"sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|"
-    r"pk_(?:live|test)_[A-Za-z0-9]{12,}|(?=sk-)" + _NOT_IN_SLUG + r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}|"
-    r"(?:xoxe\.)?xox[baprs]-[A-Za-z0-9-]{12,}|"
-    r"(?=AKIA|ASIA|AIza|1//)" + _NOT_IN_BASE64 +
-    r"(?:(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|1//[0-9A-Za-z._-]{12,})|"
+    r"pk_(?:live|test)_[A-Za-z0-9]{12,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,}|"
+    r"(?:xoxe\.)?xox[baprs]-[A-Za-z0-9-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
     r"FwoGZXIvYXdz[A-Za-z0-9+/=]{20,}|"
-    r"ya29\.[0-9A-Za-z._-]{12,}|"
+    r"AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z._-]{12,}|1//[0-9A-Za-z._-]{12,}|"
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"
     r"(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|[\s\S]*)|"
     r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|"
@@ -194,7 +136,7 @@ _PRIVATE_KEY_END = re.compile(rb"(?i)-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"
 # no full credential match in the withheld data crosses it (``_CutSafety``).
 _CUT_WHITESPACE = (b" ", b"\t", b"\n", b"\r")
 _FLUSH_DELIMITER = re.compile(rb"[,;{}\[\]]")
-_CUT_SPAN_PATTERNS = (_URL, _AUTH_HEADER, _ASSIGNMENT_IN_STREAM, _BEARER, _PROVIDER_SECRET)
+_CUT_SPAN_PATTERNS = (_URL, _AUTH_HEADER, _ASSIGNMENT, _BEARER, _PROVIDER_SECRET)
 _MAX_FLUSH_CANDIDATES = 64
 _LOG_SOURCE = rb"(?P<source>[A-Za-z0-9][A-Za-z0-9._-]{0,192})[ \t]*\|[ \t]*"
 _WP_PROMPT = re.compile(
@@ -292,8 +234,7 @@ def redact_url(value: object) -> str:
 
 
 def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
-                      redact_urls: bool = True, complete: bool = True) -> str:
-    """Redact one text. ``complete=False``: more of the same text may follow."""
+                      redact_urls: bool = True) -> str:
     text = _redact_wordpress_prompts(_CONTROL.sub("", value))
     normalized: list[str] = []
     for item in exact_values:
@@ -306,11 +247,9 @@ def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
     for item in sorted(set(normalized), key=len, reverse=True):
         text = text.replace(item, REDACTED)
     if redact_urls:
-        # A URL that cannot be parsed (``https://[host]/``) is replaced alone;
-        # the text around it goes through every other rule as usual.
-        text = _URL.sub(lambda match: redact_url(match.group(0)), text)
+        text = _URL.sub(lambda match: _redact_url_impl(match.group(0)), text)
     text = _AUTH_HEADER.sub(lambda match: f"{match.group('name')}: {REDACTED}", text)
-    text = (_ASSIGNMENT if complete else _ASSIGNMENT_IN_STREAM).sub(
+    text = _ASSIGNMENT.sub(
         lambda match: f"{match.group('name')}{match.group('separator')}{match.group('quote') or ''}{REDACTED}{match.group('quote') or ''}",
         text,
     )
@@ -326,15 +265,6 @@ def redact_text(value: object, *, exact_values: Iterable[str | bytes] = ()) -> s
         return _redact_text_impl(value, exact_values=exact_values)
     except Exception:
         return REDACTION_FAILED
-
-
-def _redact_stream_piece(data: bytes, exact_values: Iterable[str]) -> bytes:
-    """``redact_text`` for output whose next bytes have not arrived yet."""
-    try:
-        return _redact_text_impl(data.decode("utf-8", errors="replace"),
-                                 exact_values=exact_values, complete=False).encode()
-    except Exception:
-        return REDACTION_FAILED.encode()
 
 
 def _redact_structure_impl(value: Any, *, exact_values: Iterable[str | bytes],
@@ -408,34 +338,6 @@ _PUBLIC_TYPED_ASSIGNMENT = re.compile(
     r"|[A-Z][A-Z0-9_]{0,123}_(?:UID|GID)=[0-9]{1,10}")
 
 
-# ``sb secrets run --secret KEY=DEST`` names a stored key and a child environment
-# variable. DEST must read as a name: words of capital letters joined by ``_``,
-# each with at most four digits after it, or a repeat of KEY.
-_SECRET_BINDING = re.compile(
-    r"(?P<key>[A-Z_][A-Z0-9_]{0,127})="
-    r"(?:(?P=key)|(?=[^_]*_)(?=[A-Z0-9_]{1,64}\Z)[A-Z]{1,24}[0-9]{0,4}"
-    r"(?:_(?:[A-Z]{1,24}[0-9]{0,4}|[0-9]{1,4}))+)")
-
-
-def _secret_binding_flags(items: Sequence[str]) -> frozenset[int]:
-    """Indexes of ``--secret`` flags whose next item is a name-to-name binding.
-
-    Only options of ``sb secrets run`` itself count, so the search stops at the
-    ``--`` before its child command.
-    """
-    flags: set[int] = set()
-    for start in range(len(items) - 2):
-        if (items[start].rsplit("/", 1)[-1] not in ("sb", "sandbox")
-                or items[start + 1:start + 3] != ["secrets", "run"]):
-            continue
-        for index in range(start + 3, len(items) - 1):
-            if items[index] == "--":
-                break
-            if items[index] == "--secret" and _SECRET_BINDING.fullmatch(items[index + 1]):
-                flags.add(index)
-    return frozenset(flags)
-
-
 def argv_contains_credentials(argv: object) -> bool:
     """Return true when argv would persist recognizable credential material."""
     try:
@@ -444,26 +346,22 @@ def argv_contains_credentials(argv: object) -> bool:
         items = list(argv)
         if any(not isinstance(item, str) for item in items):
             return True
-        bindings = _secret_binding_flags(items)
         for index, item in enumerate(items):
             if _PUBLIC_TYPED_ASSIGNMENT.fullmatch(item):
                 continue
-            if _text_contains_credentials(item, binding=index - 1 in bindings):
+            if _text_contains_credentials(item):
                 return True
-            if _SENSITIVE_FLAG.fullmatch(item) and index + 1 < len(items) and index not in bindings:
+            if _SENSITIVE_FLAG.fullmatch(item) and index + 1 < len(items):
                 return True
         return False
     except Exception:
         return True
 
 
-def _text_contains_credentials(value: str, *, binding: bool = False) -> bool:
-    """Classify credential syntax without treating URL normalization as removal.
-
-    ``binding`` skips only the assignment rule, for a ``--secret`` name pair.
-    """
+def _text_contains_credentials(value: str) -> bool:
+    """Classify credential syntax without treating URL normalization as removal."""
     if any(pattern.search(value) for pattern in (
-        _AUTH_HEADER, *(() if binding else (_ASSIGNMENT,)), _BEARER, _PROVIDER_SECRET,
+        _AUTH_HEADER, _ASSIGNMENT, _BEARER, _PROVIDER_SECRET,
     )):
         return True
     for match in _URL.finditer(value):
@@ -484,59 +382,25 @@ ARGV_CREDENTIAL_ALTERNATIVE = (
 )
 
 
-def _text_credential_findings(value: str, *, binding: bool = False) -> list[tuple[str, int]]:
-    """Every matched rule class with the offset of its match."""
-    found = []
-    rules = (("auth_header", _AUTH_HEADER), ("assignment", _ASSIGNMENT), ("bearer", _BEARER))
-    for name, pattern in rules:
-        if name == "assignment" and binding:
-            continue
-        match = pattern.search(value)
-        if match:
-            found.append((name, match.start()))
+def _text_credential_classes(value: str) -> list[str]:
+    classes = []
+    if _AUTH_HEADER.search(value):
+        classes.append("auth_header")
+    if _ASSIGNMENT.search(value):
+        classes.append("assignment")
+    if _BEARER.search(value):
+        classes.append("bearer")
     for match in _PROVIDER_SECRET.finditer(value):
-        found.append(("private_key" if _PRIVATE_KEY_MARKER.search(match.group(0))
-                      else "token_prefix", match.start()))
+        classes.append("private_key" if _PRIVATE_KEY_MARKER.search(match.group(0))
+                       else "token_prefix")
     for match in _URL.finditer(value):
-        try:
-            parsed = urlsplit(match.group(0))
-        except ValueError:
-            found.append(("url_unreadable", match.start()))
-            continue
+        parsed = urlsplit(match.group(0))
         if parsed.username is not None or parsed.password is not None:
-            found.append(("url_userinfo", match.start()))
+            classes.append("url_userinfo")
         if any(_SENSITIVE_QUERY_NAME.search(name) for name, _item in parse_qsl(
                 parsed.query, keep_blank_values=True, strict_parsing=False)):
-            found.append(("url_query", match.start()))
-    return found
-
-
-def _argv_credential_findings(argv: object) -> list[tuple[str, str]]:
-    """Matched rule classes and where each matched, never what it matched."""
-    if not argv_contains_credentials(argv):
-        return []
-    found: list[tuple[str, str]] = []
-    try:
-        if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence):
-            return [("invalid_argv", "")]
-        items = list(argv)
-        if any(not isinstance(item, str) for item in items):
-            return [("invalid_argv", "")]
-        bindings = _secret_binding_flags(items)
-        for index, item in enumerate(items):
-            if _PUBLIC_TYPED_ASSIGNMENT.fullmatch(item):
-                continue
-            for name, offset in _text_credential_findings(item, binding=index - 1 in bindings):
-                place = f"argv[{index}]"
-                if "\n" in item:
-                    place += f" line {item.count(chr(10), 0, offset) + 1}"
-                found.append((name, place))
-            if (_SENSITIVE_FLAG.fullmatch(item) and index + 1 < len(items)
-                    and index not in bindings):
-                found.append(("sensitive_flag", f"argv[{index}]"))
-    except Exception:
-        found.append(("unclassified", ""))
-    return list(dict.fromkeys(found)) or [("unclassified", "")]
+            classes.append("url_query")
+    return classes
 
 
 def argv_credential_classes(argv: object) -> tuple[str, ...]:
@@ -546,28 +410,36 @@ def argv_credential_classes(argv: object) -> tuple[str, ...]:
     exactly when ``argv_contains_credentials`` is false; when that check
     refuses for a reason no class explains, ``unclassified`` is returned.
     """
-    return tuple(dict.fromkeys(name for name, _place in _argv_credential_findings(argv)))
-
-
-_MAX_HINT_FINDINGS = 5
-
-
-def argv_credential_locations(argv: object) -> str:
-    """``rule: assignment in argv[2] line 3``: rules and positions, never argv text."""
-    found = _argv_credential_findings(argv) or [("unclassified", "")]
-    shown = [f"{name} in {place}" if place else name
-             for name, place in found[:_MAX_HINT_FINDINGS]]
-    if len(found) > _MAX_HINT_FINDINGS:
-        shown.append(f"{len(found) - _MAX_HINT_FINDINGS} more")
-    start = "; argv[0] is the command" if any(place for _name, place in found) else ""
-    return f"rule: {', '.join(shown)}{start}"
+    refused = argv_contains_credentials(argv)
+    if not refused:
+        return ()
+    classes: list[str] = []
+    try:
+        if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence):
+            classes.append("invalid_argv")
+        else:
+            items = list(argv)
+            if any(not isinstance(item, str) for item in items):
+                classes.append("invalid_argv")
+            else:
+                for index, item in enumerate(items):
+                    if _PUBLIC_TYPED_ASSIGNMENT.fullmatch(item):
+                        continue
+                    classes.extend(_text_credential_classes(item))
+                    if _SENSITIVE_FLAG.fullmatch(item) and index + 1 < len(items):
+                        classes.append("sensitive_flag")
+    except Exception:
+        classes.append("unclassified")
+    ordered = tuple(dict.fromkeys(classes))
+    return ordered or ("unclassified",)
 
 
 def argv_credential_hint(argv: object) -> str:
-    """Refusal text naming the matched rules, their arguments and the safe alternative."""
+    """Refusal text naming the matched rule classes and the safe alternative."""
+    classes = argv_credential_classes(argv) or ("unclassified",)
     return (
         "command arguments contain credential-like material and cannot be persisted "
-        f"({argv_credential_locations(argv)}); {ARGV_CREDENTIAL_ALTERNATIVE}"
+        f"(rule: {', '.join(classes)}); {ARGV_CREDENTIAL_ALTERNATIVE}"
     )
 
 
@@ -833,9 +705,13 @@ class StreamingRedactor:
                     if scheme_match is not None:
                         self._discard_awaiting_value = True
                         self._discard_scheme_buf = bytearray(scheme_match.group("scheme").lower())
-            return _redact_stream_piece(complete, self._exact_values) + REDACTION_FAILED.encode()
+            return redact_text(
+                complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
+            ).encode() + REDACTION_FAILED.encode()
         self._pending.extend(pending)
-        return _redact_stream_piece(complete, self._exact_values)
+        return redact_text(
+            complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
+        ).encode()
 
     def _reset_discard(self) -> None:
         self._discard_quote, self._discard_escaped = None, False
@@ -955,6 +831,6 @@ class StreamingRedactor:
 __all__ = [
     "REDACTED", "REDACTION_FAILED", "RedactionError", "StreamingRedactor",
     "ARGV_CREDENTIAL_ALTERNATIVE", "argv_contains_credentials",
-    "argv_credential_classes", "argv_credential_hint", "argv_credential_locations", "redact_structure", "redact_text", "redact_url",
+    "argv_credential_classes", "argv_credential_hint", "redact_structure", "redact_text", "redact_url",
     "require_safe_argv",
 ]

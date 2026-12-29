@@ -387,30 +387,6 @@ exact-match output redaction before launch, but transformed, encoded, fragmented
 or remotely logged forms may escape redaction. Redaction is defense in depth,
 not permission to run an untrusted child.
 
-### What pattern redaction leaves alone
-
-Besides exact values, output is searched for credential shapes: a value after a
-name such as `token`, `secret` or `password`, known key prefixes, private keys,
-login headers and URLs. These stay readable because they cannot hold a
-credential. Exact registered values are hidden even here.
-
-- After a name with `token`, `secret` or a key word: a number of up to three
-  digits, up to two letters, or `missing`, `present`, `set`, `unset`, `true`,
-  `false`, `none` or `failed`, alone at the end of its line. This does not
-  apply to names with `pass`, `pwd`, `cookie`, `credential`, `authorization`,
-  `basic_auth`, `pin`, `otp`, `cvv` or `cvc`: people choose short values there.
-- A line of `=` signs, or a marker such as `===END file===`, on the line after
-  such a name.
-- An AWS or Google key prefix inside an unbroken base64 run, at least 64
-  characters in. Base64 wrapped into short lines can still be changed by
-  chance: write it on one line (`base64 -w0`) and check a digest.
-- `task-`, `disk-`, `risk-`, `desk-` or `mask-` followed by three or more short
-  lower-case words or numbers.
-
-A URL that cannot be parsed becomes `[REDACTION_FAILED]`; the text around it is
-kept. Digests and commit ids after a secret-like name stay hidden, because a
-digest can identify a weak value. Put another word before the value.
-
 For MCP, arbitrary commands are prohibited. `secret_source_info` performs only
 the metadata-only file probe above. `secret_use_profile` accepts only a
 registered reviewed profile whose source, key, direct argv, destination, output

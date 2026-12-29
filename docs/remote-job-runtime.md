@@ -730,7 +730,8 @@ with that job's receipt, marked `receipt_recovered: true`. That needs an ID that
 made for this submission, as `job-start` does when you give none: no earlier submission
 can have used it. The job's status must also show that the server queued it or that its
 supervisor started. The server records a job before it launches it, and a launch can
-still fail. An ID you pass with `--request-id` may have been used before. The digest also covers the server's definition of the output profile, which
+still fail. A job that was queued is recovered even if its later launch failed: the receipt
+then has `lifecycle: failed`, and `--wait` exits 1. An ID you pass with `--request-id` may have been used before. The digest also covers the server's definition of the output profile, which
 no read returns, so `sb` cannot rule out that the server refused this submission as a
 conflict. The error then has `lookup: unproven` and names the job.
 
@@ -751,7 +752,7 @@ lists the project's jobs on that remote, and `detail.lookup`:
 | `mismatch` | a job has the ID but differs from what was sent |
 | `unproven` | `detail.recorded_job_id` has your `--request-id` and everything that was sent, but may come from an earlier submission; check its `accepted_at` with `job-status` |
 | `not_launched_yet` | the server recorded `detail.recorded_job_id`, but not that it was queued or started, so its launch may still fail or may have been stopped; run `lookup_cmd` again |
-| `launch_failed` | the server recorded `detail.recorded_job_id`, but its command did not run |
+| `launch_failed` | the server recorded `detail.recorded_job_id`, but could not launch it at once, so its command did not run |
 | `failed` | the server could not be read |
 
 Without a request ID there is nothing to search for, so only `lookup_cmd` is given.

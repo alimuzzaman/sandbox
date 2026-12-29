@@ -312,7 +312,7 @@ if [ "$status" = 1 ] && printf '%s' "$JOB_OUTPUT" | grep -q unproven_staged_revi
   fi
   [ "$retired" = 0 ] || die "retiring $JOB_REQUEST failed; the fence is still in place"
   wait_until "$FENCE_TIMEOUT" 10 "staged_revision cleared" staged_revision_cleared \
-    || die "$JOB_REQUEST is retired, but sb host status did not show staged_revision null, so nothing was applied again. On a joined remote that read returns a job receipt, so this script cannot confirm the fence there and it may already be cleared. Check with: $(quote_argv "$SB" host status --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" --remote "$REMOTE" --json) (for a receipt, then: $(quote_argv "$SB" job-output) JOB_ID --remote $(shq "$REMOTE") --stream stdout). When staged_revision is null, run this script again."
+    || die "$JOB_REQUEST is retired, but sb host status did not show staged_revision null, so nothing was applied again. On a joined remote that read returns a job receipt, so this script cannot confirm the fence there and it may already be cleared. Check with: $(quote_argv "$SB" host status --project-dir "$PROJECT_DIR" --environment "$ENVIRONMENT" --remote "$REMOTE" --json) (for a receipt, first: $(quote_argv "$SB" job-status) JOB_ID --remote $(shq "$REMOTE") --wait; only if that job succeeded: $(quote_argv "$SB" job-output) JOB_ID --remote $(shq "$REMOTE") --stream stdout). When that job succeeded and staged_revision is null, run this script again."
   log "fence cleared; applying again"
   status=0
   attempt || status=$?

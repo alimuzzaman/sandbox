@@ -767,6 +767,7 @@ class DeployProjectTests(MigrationScriptTestCase):
         self.assertEqual(result.returncode, 1)
         for text in ("req-for-job-1 is retired", "returns a job receipt", "may already be cleared",
                      f"host status --project-dir {self.project} --environment dev --remote new-remote --json",
+                     "job-status JOB_ID --remote new-remote --wait; only if that job succeeded",
                      "job-output JOB_ID --remote new-remote --stream stdout"):
             self.assertIn(text, result.stderr)
         self.assertEqual(sum(1 for c in self.sb_calls() if c[0] == "job-start"), 1)

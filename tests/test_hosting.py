@@ -2520,6 +2520,53 @@ class TestHostingManifest(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(receipt))
         self.assertNotIn("UNRELATED_SECRET", json.dumps(receipt))
 
+    def test_observer_inspect_uses_remaining_total_budget(self):
+        ident = "1" * 64
+        # The program runs with a clock that only the fake phases advance: each
+        # costs some seconds, and the inspect never answers.
+        phases = [(3, "epoch"), (1, "web"), (0.5, "head\nbranch\n"),
+                  (2, json.dumps([{"Service": "web", "ID": ident}])), (0.5, "[]"), (None, "")]
+        prelude = f"""
+import json, os, selectors, signal, subprocess, sys, time
+clock, budgets, phases = [1000.0], [], {phases!r}
+time.monotonic = lambda: clock[0]
+os.killpg = lambda *_: None
+class Process:
+    pid, returncode = 0, 0
+    def __init__(self, command, **_):
+        self.cost, answer = phases[len(budgets)]
+        reader, writer = os.pipe()
+        os.write(writer, answer.encode()); os.close(writer)
+        self.stdout = os.fdopen(reader, "rb")
+        budgets.append(None)
+        Process.current = self
+    def wait(self, timeout=None): return 0
+class Selector:
+    def register(self, *_): pass
+    def close(self): pass
+    def select(self, timeout):
+        if budgets[-1] is None:
+            budgets[-1] = timeout
+            clock[0] += timeout if Process.current.cost is None else Process.current.cost
+        return Process.current.cost is not None
+subprocess.Popen, selectors.DefaultSelector = Process, Selector
+"""
+        interpreter, flag, program, payload = shlex.split(hosting_cmd._host_observation_command(
+            "compose", ["web"], ["LENZORA_SOURCE_REVISION"], 10, source_dir="/source"))
+        result = run_test_process(
+            [sys.executable, flag, prelude + program
+             + "\nprint(json.dumps([budgets, clock[0] - 1000]))", payload],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt, (budgets, elapsed) = map(json.loads, result.stdout.splitlines())
+        self.assertEqual([phase["phase"] for phase in receipt["phases"]],
+                         ["epoch_start", "compose_config", "source_git", "compose_runtime",
+                          "compose_images", "source_revisions"])
+        self.assertEqual(budgets, [10, 7, 6, 5.5, 3.5, 3])
+        self.assertEqual(elapsed, 10)
+        self.assertEqual(receipt["phases"][-1]["state"], "timeout")
+        self.assertFalse(receipt["complete"])
+
     def test_observer_revision_batch_obeys_the_single_total_deadline(self):
         service = "web"
         ident = "1" * 64

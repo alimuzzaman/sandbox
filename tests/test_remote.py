@@ -15,7 +15,7 @@ import io
 import os
 import shlex
 import subprocess
-from tests.subprocess_support import run_test_process, synthetic_environment
+from tests.subprocess_support import python_script, run_test_process, synthetic_environment
 import sys
 import tarfile
 import tempfile
@@ -3731,10 +3731,8 @@ class TestRemoteDockerPool(unittest.TestCase):
     def _run_transaction(self, root: Path, *, systemctl_ok: bool = True):
         binary = root / "bin"
         binary.mkdir()
-        # Not ``env python3``: a version-manager shim makes each start slow.
-        python = f"#!{sys.executable}\n"
         scripts = {
-            "docker": python + '''import json, sys
+            "docker": '''import json, sys
 args = sys.argv[1:]
 if args[:2] == ["ps", "-q"]: print("container-one")
 elif args[:2] == ["network", "ls"]: print("network-one")
@@ -3743,18 +3741,18 @@ elif args[:2] == ["network", "inspect"]:
 elif args and args[0] == "inspect": print("no")
 raise SystemExit(0)
 ''',
-            "ip": python + '''print("[]")
+            "ip": '''print("[]")
 ''',
-            "dockerd": python + '''import json, sys
+            "dockerd": '''import json, sys
 path = sys.argv[sys.argv.index("--config-file") + 1]
 json.load(open(path))
 ''',
-            "systemctl": python + "raise SystemExit(%d)\n" % (
+            "systemctl": "raise SystemExit(%d)\n" % (
                 0 if systemctl_ok else 1),
         }
         for name, source in scripts.items():
             target = binary / name
-            target.write_text(source)
+            target.write_text(python_script(source))
             target.chmod(0o755)
         config = root / "daemon.json"
         config.write_text('{"log-driver":"json-file"}\n')

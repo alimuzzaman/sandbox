@@ -780,7 +780,10 @@ class UnansweredProcessListTests(unittest.TestCase):
         def signal(pgid, number):
             signals.append(number)
             os.killpg(pgid, 9)
+            end = time.monotonic() + 30
             while supervisor._group_running(pgid) is not False:
+                if time.monotonic() >= end:
+                    raise AssertionError("the killed group never showed as ended")
                 time.sleep(0.02)
             return signal_group(pgid, number)
 

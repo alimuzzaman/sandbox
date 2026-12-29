@@ -264,10 +264,17 @@ joined remote, the server's) and retire once more, or use the loop below. The lo
 `deploy-project.sh` detects step 1. Without `--clear-fence` it prints steps 2-4 with the
 request id filled in. With `--clear-fence --confirm` it runs them once: retire,
 wait for `staged_revision: null` (bounded by `--fence-timeout`, default 120 s), and
-apply again. It never loops more than once. On a joined remote `sb host status
---project-dir` answers with a job receipt, so the script reads the status with
-`sb host status --target PROJECT/ENVIRONMENT`, run in the checkout, which waits for the
-server's answer. If that cannot be read either, it says so and prints the command.
+apply again. It never loops more than once.
+
+Known limits of `deploy-project.sh` on a joined remote:
+
+- `sb host status --project-dir` answers with a job receipt, so the script cannot confirm
+  that the fence is cleared. It stops when `--fence-timeout` ends, says that the fence may
+  already be cleared, and prints the commands to check. It does not apply again.
+- The first `sb host apply --confirm` answers with an acceptance receipt, so the script
+  reports the apply as finished. It does not see a later `unproven_staged_revision`
+  refusal of that job, so `--clear-fence` does not start. Check the job with
+  `sb job-status JOB --remote NAME --wait`.
 
 **A failed apply removes the runtime secrets.** Its rollback deletes the files under
 `/run/secrets/`, so the database container crash-loops with

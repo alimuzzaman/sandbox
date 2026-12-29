@@ -531,7 +531,6 @@ class OutsideACheckoutTests(unittest.TestCase):
         self.assertEqual(self.ask("status", [b"p/e is ready\n"], target="p/e"), (0, "p/e is ready\n"))
 
     def test_targeted_status_in_the_targets_own_checkout_prints_the_status(self):
-        # tools/server-migration/deploy-project.sh reads staged_revision this way.
         (self.folder / "sandbox.hosting.yml").write_text("project: p\nenvironments: {e: {}}\n")
         answer = {"ok": True, "project": "p", "environment": "e", "staged_revision": None}
         code, out = self.ask("status", [json.dumps(answer).encode()], target="p/e", as_json=True)

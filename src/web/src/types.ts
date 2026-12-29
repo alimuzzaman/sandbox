@@ -278,12 +278,13 @@ export interface HostingView {
 
 // POST /api/hosting/share (spec 081 follow-up). A `ShareCreated.link` is a
 // login-bypass secret: it lives only in the dialog that shows it, never in `store`.
+export type ShareKind = "stack" | "site" | "mail";
 export interface ShareCreated {
-  ok: true; link: string; link_id: string; target: string; entry: string; kind: string;
+  ok: true; link: string; link_id: string; target: string; entry: string; kind: ShareKind;
   scope: string; expires_at: number; expires_clamped: boolean; uses: number | null;
   hostname: string; notes?: string[]; attempt_id?: string; phase?: SharePhase;
 }
-export interface ShareLinkRow { id: string; kind: string; scope: string; issued_at: number; expires_at: number; uses: number | null; used: number }
+export interface ShareLinkRow { id: string; kind: ShareKind; scope: string; issued_at: number; expires_at: number; uses: number | null; used: number }
 export interface ShareSessionRow { id: string; link: string; created_at: number; expires_at: number }
 export type SharePhase = "prepared" | "minting" | "active" | "revoking" | "cleanup_pending" | "revoked" | "expired";
 export interface ShareGap { stack: string; target: string; hostname?: string; piece: string; code: string; fix: string }
@@ -314,6 +315,7 @@ export interface TokenBucket { in?: number; out?: number; cw?: number; cr?: numb
 export interface UsageSession { id: string; model: string; instances?: string[]; tokens: number; cost: number }
 export interface Usage {
   available: boolean;
+  feedback?: Record<"unreviewed" | "open" | "in_progress" | "blocked" | "resolved" | "verified", number>;
   tokens?: number;
   cost?: number;
   total?: TokenBucket;
@@ -332,7 +334,6 @@ export interface ModalField {
   placeholder?: string;
   value?: string | boolean;
   options?: string[] | ChecklistOption[];
-  oninput?: string;
 }
 export interface ModalOpts {
   title?: string;
@@ -343,46 +344,6 @@ export interface ModalOpts {
 }
 export type ModalResult = Record<string, string | boolean | string[]> | null;
 
-// The global handler surface exposed on window.sb for inline on* attributes.
-export interface SbApi {
-  navigate(path: string): void;
-  goHome(): void;
-  selectInstance(name: string): void;
-  selectRemote(name: string): void;
-  refreshRemote(name: string, deep?: boolean): void;
-  openCleanup(name: string): void;
-  refreshHosts(): void;
-  refreshHosting(): void;
-  submitCreate(): void;
-  showUsage(): void;
-  showHelp(): void;
-  openTerminal(name: string): void;
-  doCreate(): void;
-  doDelete(name: string): void;
-  doFocus(name: string, slug: string): void;
-  doServer(name: string, server: string): void;
-  doSnapshot(name: string): void;
-  doRestore(name: string): void;
-  doSeed(name: string): void;
-  doWp(name: string): void;
-  doInstall(name: string): void;
-  plugFilter(): void;
-  loadUsageThenRender(): void;
-  act(instance: string, action: string, extra?: Record<string, unknown>): void;
-  op(name: string, action: string, extra?: Record<string, unknown>): void;
-  cselToggle(id: string): void;
-  cselPick(id: string, v: string): void;
-  cselFilter(id: string): void;
-  rowMenuToggle(id: string): void;
-  rowMenuClose(): void;
-  consoleClose(): void;
-  copyText(t: string, btn: HTMLElement): void;
-  shareStack(button: HTMLElement): void;
-  shareLinks(button: HTMLElement): void;
-  preconnectSignIn(button: HTMLButtonElement): void;
-  signInStack(button: HTMLButtonElement): void;
-}
-
 export interface SandboxDesktopApi {
   readonly platform: "darwin";
   chooseProjectDirectory(): Promise<string | null>;
@@ -390,7 +351,6 @@ export interface SandboxDesktopApi {
 
 declare global {
   interface Window {
-    sb: SbApi;
     sandboxDesktop?: SandboxDesktopApi;
   }
 }

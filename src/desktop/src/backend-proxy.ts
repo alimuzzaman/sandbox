@@ -5,6 +5,7 @@ import { MAX_BACKEND_REQUEST_BYTES, MAX_BACKEND_RESPONSE_BYTES } from "./securit
 
 const HOP_HEADERS = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "cookie", "set-cookie"]);
 const PROXY_COOKIE = "sandbox_desktop";
+const PROXY_HOST = "127.0.0.1";
 export const BACKEND_HANDSHAKE_TIMEOUT_MS = 15_000;
 
 export interface BackendHandshake {
@@ -97,6 +98,14 @@ export async function createAuthenticatedProxy(target: URL): Promise<Authenticat
   const server: Server = createServer(async (request, response) => {
     if (!authorized(request, secret)) return sendError(response, 401, "unauthorized");
     if (!request.url?.startsWith("/")) return sendError(response, 400, "invalid_request");
+    const method = request.method ?? "GET";
+    const origins = request.headersDistinct.origin;
+    const rendererOrigin = `http://${PROXY_HOST}:${request.socket.localPort}`;
+    const originMatches = origins?.length === 1 && origins[0] === rendererOrigin;
+    const requiresOrigin = method !== "GET" && method !== "HEAD";
+    if (!originMatches && (origins !== undefined || requiresOrigin)) {
+      return sendError(response, 403, "forbidden_origin");
+    }
     try {
       const body = await boundedBody(request, MAX_BACKEND_REQUEST_BYTES);
       const headers: Record<string, string> = {};
@@ -104,7 +113,9 @@ export async function createAuthenticatedProxy(target: URL): Promise<Authenticat
         if (!HOP_HEADERS.has(name) && value !== undefined) headers[name] = Array.isArray(value) ? value.join(", ") : value;
       }
       headers.host = target.host;
-      const upstream = await requestBackend(target, request.url, request.method ?? "GET", headers, body, 30_000);
+      // Dashboard action routes require Origin to match the pinned backend Host.
+      if (originMatches) headers.origin = target.origin;
+      const upstream = await requestBackend(target, request.url, method, headers, body, 30_000);
       const outbound: Record<string, string | string[]> = {};
       for (const [name, value] of Object.entries(upstream.headers)) {
         if (!HOP_HEADERS.has(name) && value !== undefined && name !== "content-length" && name !== "content-security-policy") outbound[name] = value;
@@ -121,11 +132,11 @@ export async function createAuthenticatedProxy(target: URL): Promise<Authenticat
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
+    server.listen(0, PROXY_HOST, () => resolve());
   });
   const address = server.address() as AddressInfo;
   return {
-    origin: new URL(`http://127.0.0.1:${address.port}/`), cookieName: PROXY_COOKIE,
+    origin: new URL(`http://${PROXY_HOST}:${address.port}/`), cookieName: PROXY_COOKIE,
     cookieValue: secret.toString("base64url"),
     close: () => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
   };

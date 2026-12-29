@@ -1205,7 +1205,7 @@ def _ssh_transport_options(tailnet, multiplex, control=None):
 
 
 @contextmanager
-def _ssh_session(remote_or_target, *, may_open=True):
+def _ssh_session(remote_or_target, *, may_open=True, deadline: float | None = None):
     """The connection arguments of one short command, for the builders below.
 
     Long streams do not come here: they pass ``multiplex=False`` and connect
@@ -1220,7 +1220,7 @@ def _ssh_session(remote_or_target, *, may_open=True):
         yield {'multiplex': True}
         return
     target = _ssh_transport_parts(remote_or_target)[0]['target']
-    with _ssh_connection.lease(_ssh_control_dir(), target, may_open=may_open) as control:
+    with _ssh_connection.lease(_ssh_control_dir(), target, may_open=may_open, deadline=deadline) as control:
         yield {'multiplex': True, **({} if control is None else {'control': control})}
 
 
@@ -1272,14 +1272,15 @@ def ssh_host(ssh_value: str) -> str:
     return remote_ssh_parts(ssh_value)["host"]
 
 
-def ssh_run(remote: dict, command: str, timeout: int = 30,
-            input_data=None) -> subprocess.CompletedProcess:
+def ssh_run(remote: dict, command: str, timeout: float = 30,
+            input_data=None, *, deadline: float | None = None) -> subprocess.CompletedProcess:
     """Run `command` on the remote over SSH. Shells to the system `ssh` binary
     using the remote's stored connection string -- no new pip dependency, same
     pattern as shelling to `docker`/`wp` elsewhere in this codebase. check=False:
     callers interpret returncode/stdout/stderr themselves, never a bare
     exception on a nonzero remote exit."""
-    return ssh_process(remote, command, input_data=input_data, timeout=timeout)
+    budget = {} if deadline is None else {"deadline": deadline}
+    return ssh_process(remote, command, input_data=input_data, timeout=timeout, **budget)
 
 
 def _owner_host_target(target):
@@ -1441,12 +1442,13 @@ def ssh_run_batch(remote: dict, commands: list[str], timeout: int = 30) -> subpr
 
 
 def ssh_process(remote_or_target, command: str, *, input_data=None,
-                timeout: int = 30) -> subprocess.CompletedProcess:
+                timeout: float = 30, deadline: float | None = None) -> subprocess.CompletedProcess:
     """Run one SSH session through the shared multiplexing policy.
 
     ``input_data`` supports streamed tar/script uploads without bypassing the
     control socket. It is intentionally a single command/session API; callers
-    still get an isolated remote shell and normal SSH exit status.
+    still get an isolated remote shell and normal SSH exit status. The timeout
+    includes setup of the shared SSH connection.
     """
     owner = _owner_host_target(remote_or_target)
     if owner is not None:
@@ -1458,14 +1460,22 @@ def ssh_process(remote_or_target, command: str, *, input_data=None,
     # With no input, the child must not read the caller's stdin: ssh would swallow
     # the rest of a `while read` loop around this command.
     stdin = {} if input_data is not None else {"stdin": subprocess.DEVNULL}
-    with _ssh_session(remote_or_target) as session:
+    end = time.monotonic() + timeout
+    end = end if deadline is None else min(end, deadline)
+    if end <= time.monotonic():
+        raise subprocess.TimeoutExpired("ssh", timeout)
+    with _ssh_session(remote_or_target, deadline=end) as session:
+        args = ssh_command_args(remote_or_target, command, **session)
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("ssh", timeout)
         # A command may print bytes that are not UTF-8 (a log, a binary): keep the
         # rest of its output instead of losing all of it to a decoding error.
         return subprocess.run(
-            ssh_command_args(remote_or_target, command, **session),
+            args,
             input=input_data, capture_output=True, text=is_text,
             errors="replace" if is_text else None,
-            timeout=timeout, check=False, **stdin,
+            timeout=remaining, check=False, **stdin,
         )
 
 
@@ -1698,34 +1708,27 @@ def front_door_doctor_checks(remote: dict) -> list[dict]:
 
 
 def deploy_target_slug(project_root) -> str:
-    """The canonical slug used to derive a project's VPS-side deploy path.
-    Uses the EXACT SAME _project_slug resolution sandbox_core already uses
-    for legacy plugins:["."] self-entries, so both sides would derive the
-    identical path with no extra client<->server path-mapping bookkeeping
-    (research.md)."""
+    """The canonical slug used to derive a project's VPS-side deploy path."""
     sc = _core()
     root = Path(project_root)
-    # Compose projects use their directory name as deployment identity, not
-    # as a WordPress plugin slug. Keep valid dotted site names intact.
     try:
         project = sc.load_project_config(str(root))
     except Exception:
         project = None
     runtime_type = project.get("kind") if isinstance(project, dict) else None
-    # Opt-in for every kind: two checkouts whose directories share a name
-    # (both `hub`) would otherwise share one deploy tree and its source lock.
-    # Not `slug`: for WordPress that is the plugin install slug, shared by
-    # every worktree of the plugin, and existing deploy paths must not move.
     chosen = project.get("deploySlug") if isinstance(project, dict) else None
     if chosen is not None:
-        if not isinstance(chosen, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", chosen):
+        allowed = r"[a-z0-9][a-z0-9._-]{0,62}" if runtime_type == "compose" else r"[a-z0-9][a-z0-9_-]{0,62}"
+        if not isinstance(chosen, str) or not re.fullmatch(allowed, chosen):
+            dots = "dots, " if runtime_type == "compose" else ""
             raise ValueError(
                 f"invalid deploySlug {chosen!r}; use lowercase letters, numbers, "
-                "hyphens or underscores (at most 63)"
+                f"{dots}hyphens or underscores (at most 63)"
             )
         return chosen
     if runtime_type == "compose":
-        candidate = str(project.get("slug") or root.name).strip().lower()
+        from sandbox.config.descriptors import compose_deploy_basename
+        candidate = str(project.get("slug") or compose_deploy_basename(root.resolve())).strip().lower()
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", candidate):
             raise ValueError(
                 f"invalid Compose deployment name {candidate!r}; use lowercase "
@@ -1785,7 +1788,7 @@ def _home_cache_key(remote) -> tuple | None:
         return None
 
 
-def resolve_sandbox_home(remote: dict, *, timeout: int = 15) -> str:
+def resolve_sandbox_home(remote: dict, *, timeout: int = 15, deadline: float | None = None) -> str:
     """The REAL, expanded absolute path of $SANDBOX_HOME on the remote --
     resolved once via SSH rather than left as a literal shell variable,
     since a git push URL needs a real path, not something only a remote
@@ -1797,7 +1800,8 @@ def resolve_sandbox_home(remote: dict, *, timeout: int = 15) -> str:
     key = _home_cache_key(remote) if cache is not None else None
     if key is not None and key in cache:
         return cache[key]
-    home = _resolve_sandbox_home_over_ssh(remote, timeout=timeout)
+    budget = {} if deadline is None else {"deadline": deadline}
+    home = _resolve_sandbox_home_over_ssh(remote, timeout=timeout, **budget)
     if key is not None:
         cache[key] = home
     return home
@@ -1845,7 +1849,8 @@ def _host_key_rejected(res) -> bool:
             and "host key verification failed" in text.lower())
 
 
-def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) -> str:
+def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None,
+                                   deadline: float | None = None) -> str:
     """One validated home path; transient ssh failures get two more tries.
 
     Only ssh's own connect/transport failures (exit 255 with a known message,
@@ -1858,11 +1863,12 @@ def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) ->
     timeout = normalize_remote_push_timeout(timeout)
     pause = time.sleep if sleep is None else sleep
     attempts = len(_HOME_RETRY_DELAYS) + 1
+    budget = {} if deadline is None else {"deadline": deadline}
     for attempt in range(1, attempts + 1):
         refusal = None
         try:
             res = ssh_run(
-                remote, "echo ${SANDBOX_HOME:-$HOME/sandbox}", timeout=timeout
+                remote, "echo ${SANDBOX_HOME:-$HOME/sandbox}", timeout=timeout, **budget
             )
         except subprocess.TimeoutExpired as exc:
             if tailnet_ssh.joined(remote) and tailnet_ssh.symptom(exc) == tailnet_ssh.CHECK_REQUIRED:
@@ -1876,7 +1882,7 @@ def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) ->
             # remote's tailnet SSH refusal is classified here, once.
             refusal = tailnet_ssh.refusal_error(remote, tailnet_ssh.classify(
                 remote, res, lambda: ssh_run(remote, tailnet_ssh.PROBE_COMMAND,
-                                             timeout=tailnet_ssh.PROBE_TIMEOUT)))
+                                             timeout=tailnet_ssh.PROBE_TIMEOUT, **budget)))
             if refusal is not None:
                 raise refusal
             if _host_key_rejected(res):
@@ -1885,7 +1891,10 @@ def _resolve_sandbox_home_over_ssh(remote: dict, *, timeout: int, sleep=None) ->
             if cause is not None:
                 if attempt >= attempts:
                     raise RemoteHomeResolutionTimeout(timeout, attempts=attempt, cause=cause)
-                pause(_HOME_RETRY_DELAYS[attempt - 1])
+                delay = _HOME_RETRY_DELAYS[attempt - 1]
+                if deadline is not None and deadline - time.monotonic() <= delay:
+                    raise RemoteHomeResolutionTimeout(timeout, attempts=attempt, cause=cause)
+                pause(delay)
                 continue
         break
     if res.returncode != 0 or type(res.stdout) is not str or not res.stdout:
@@ -1965,9 +1974,10 @@ def prepare_remote_workspace(remote: dict, project_root, workspace_label: str,
     return target
 
 
-def remote_sb_path(remote: dict) -> str:
+def remote_sb_path(remote: dict, *, deadline: float | None = None) -> str:
     """Path to the staged sandbox runtime's `sb` on the VPS."""
-    return f"{resolve_sandbox_home(remote)}/sb-src/sb"
+    budget = {} if deadline is None else {"deadline": deadline}
+    return f"{resolve_sandbox_home(remote, **budget)}/sb-src/sb"
 
 
 # The same path, expanded by the remote's own shell (one shell word).
@@ -2204,22 +2214,25 @@ def reconcile_remote_instance(remote: dict, target_path: str,
 
 def activate_remote_plugin(remote: dict, target_path: str, instance: str,
                            plugin_slug: str) -> None:
-    """Make the deployed project the active plugin inside the remote instance.
-
-    Projects with a sandbox.config.json may eventually wire this automatically,
-    but ad-hoc plugin repos still need a reliable fallback. We symlink the
-    deploy target into the instance's plugin directory and activate the slug."""
+    """Activate an ad-hoc root plugin without replacing a reconciled source link."""
     home = resolve_sandbox_home(remote)
     wp_plugins = f"{home}/runtime/wp-{instance}/wp-content/plugins"
     plugin_path = f"{wp_plugins}/{plugin_slug}"
     sb = remote_sb_path(remote)
+    link = shlex.quote(plugin_path)
+    target = shlex.quote(target_path)
+    different_binding = f'[ -L {link} ] && [ "$(readlink {link})" != {target} ]'
+    already_bound = 43
     target_php = json.dumps(str(target_path))
     probe = (
+        f"if {different_binding}; then exit {already_bound}; fi; "
         f"{shlex.quote(sb)} --instance {shlex.quote(instance)} wp eval "
         f"{shlex.quote(f'exit( is_dir( {target_php} ) ? 0 : 42 );')} "
         "--skip-plugins --skip-themes"
     )
     probe_res = ssh_run(remote, probe, timeout=60)
+    if probe_res.returncode == already_bound:
+        return
     if probe_res.returncode != 0:
         raise RuntimeError(
             "remote plugin source mount is unavailable: "
@@ -2230,12 +2243,12 @@ def activate_remote_plugin(remote: dict, target_path: str, instance: str,
     cmd = (
         "set -e; "
         f"mkdir -p {shlex.quote(wp_plugins)}; "
-        f"if [ -e {shlex.quote(plugin_path)} ] && "
-        f"[ ! -L {shlex.quote(plugin_path)} ]; then "
-        f"echo 'refusing to replace a materialized plugin directory' >&2; exit 65; fi; "
-        f"rm -f {shlex.quote(plugin_path)}; "
-        f"ln -s {shlex.quote(target_path)} {shlex.quote(plugin_path)}; "
-        f"cd {shlex.quote(target_path)}; "
+        f"if {different_binding}; then exit 0; fi; "
+        f"if [ ! -L {link} ]; then "
+        f"if [ -e {link} ]; then "
+        "echo 'refusing to replace a materialized plugin directory' >&2; exit 65; fi; "
+        f"ln -sT -- {target} {link}; fi; "
+        f"cd {target}; "
         f"{shlex.quote(sb)} --instance {shlex.quote(instance)} "
         f"wp plugin activate {shlex.quote(plugin_slug)}"
     )
@@ -5065,9 +5078,6 @@ if RECOVER_INTERRUPTED:
                           "status": "failed", "message": "Recent recovery evidence is unavailable"}}))
         raise SystemExit(2)
     since = max(0, int(evidence_start) - 5)
-    # Container State timestamps persist across daemon restarts. The bounded
-    # twenty-minute interval covers restart plus the interrupted recovery.
-    until = min(int(time.time()) + 1, since + 1200)
     try:
         configured = json.loads(CONFIG.read_text()) if CONFIG.exists() else {{}}
     except Exception:
@@ -5078,6 +5088,11 @@ if RECOVER_INTERRUPTED:
         raise SystemExit(2)
     all_ids = list(filter(None, run(["docker", "ps", "-aq"], timeout=30).stdout.splitlines()))
     rows = json.loads(run(["docker", "inspect", *all_ids], timeout=90).stdout) if all_ids else []
+    # Container State timestamps persist across daemon restarts. The bounded
+    # twenty-minute interval covers restart plus the interrupted recovery.
+    # It ends after the inspection: a container that a restarting daemon starts
+    # while a busy host answers these two calls is evidence too.
+    until = min(int(time.time()) + 1, since + 1200)
     evidence_ids = set()
     for row in rows:
         state = row.get("State") if isinstance(row, dict) else None

@@ -25,7 +25,7 @@ _SAFE_REASON = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
 # Spec 063: development-range evidence from the admission program.
 _ALLOCATION_ID = re.compile(r"^a-[0-9a-f]{16}$")
 _OWNER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-_OWNER_KINDS = frozenset({"workspace", "job", "instance"})
+_OWNER_KINDS = frozenset({"workspace", "job", "instance", "hosted"})
 MAX_ALLOCATION_TABLE = 32
 MISSING_POOL_GUIDANCE = (
     "no Docker address-pool evidence and no Sandbox development range "
@@ -118,7 +118,7 @@ def _release_commands(rows: list[dict], remote_name: str | None) -> list[str]:
     seen: list[str] = []
     for row in rows:
         # An instance whose workspace was not resolved has no release command.
-        if row["workspace_id"].startswith("instance:"):
+        if row["owner_kind"] == "hosted" or row["workspace_id"].startswith("instance:"):
             continue
         if row["workspace_id"] not in seen:
             seen.append(row["workspace_id"])
@@ -310,8 +310,9 @@ def evaluate_network_capacity(
         remote_name=remote_name,
         capacity=capacity,
         evidence={"status": "complete", "reason": "range_exhausted"},
-        guidance=("Pool and development-range capacity are exhausted. Release a workspace "
-                  "you no longer need with one of release_commands; nothing was deleted."),
+        guidance=("Pool and development-range capacity are exhausted. Release an unused "
+                  "workspace with one of release_commands, remove an unused hosted stack, "
+                  "or assign another range."),
         extra={"allocation_table": ranged["table"],
                "release_commands": _release_commands(ranged["table"], remote_name)},
     )

@@ -59,26 +59,22 @@ const decodeHtmlAttr = (value: string): string =>
     .replaceAll("&gt;", ">")
     .replaceAll("&amp;", "&");
 
-test("remoteView escapes JSON-quoted host names inside double-quoted onclick attributes", () => {
+test("remoteView identifies refresh, deep scan and cleanup with data attributes", () => {
   const html = renderRemoteView("xspeed-dev", minimalInventory);
 
-  assert.match(html, /onclick="sb\.openCleanup\(&quot;xspeed-dev&quot;\)"/);
-  assert.match(html, /onclick="sb\.refreshRemote\(&quot;xspeed-dev&quot;\)"/);
-  assert.match(html, /onclick="sb\.refreshRemote\(&quot;xspeed-dev&quot;,true\)"/);
+  assert.match(html, /data-page-action="open-cleanup" data-remote="xspeed-dev"/);
+  assert.match(html, /data-page-action="refresh-remote" data-remote="xspeed-dev">Refresh/);
+  assert.match(html, /data-page-action="refresh-remote" data-remote="xspeed-dev" data-scan-mode="deep"/);
 });
 
-test("remoteView prevents quote breakout and emits valid JS handlers for adversarial names", () => {
+test("remoteView round-trips quotes and HTML metacharacters in action targets", () => {
   const adversarial = 'evil"x<\'&>';
   const html = renderRemoteView(adversarial, minimalInventory);
-  const onclicks = [...html.matchAll(/onclick="([^"]*)"/g)].map((m) => m[1]);
+  const targets = [...html.matchAll(/data-page-action="[^"]+" data-remote="([^"]*)"/g)].map((m) => m[1]);
 
-  assert.equal(onclicks.length, 3);
-  for (const attr of onclicks) {
-    assert.ok(!attr.includes('"'), `unescaped quote remained in attribute: ${attr}`);
-    const js = decodeHtmlAttr(attr);
-    // Compiles without SyntaxError when browser parses the decoded attribute.
-    assert.doesNotThrow(() => new Function(js));
-  }
+  assert.equal(targets.length, 3);
+  assert.ok(targets.every(value => value === "evil&quot;x&lt;&#39;&amp;&gt;"));
+  assert.deepEqual(targets.map(decodeHtmlAttr), [adversarial, adversarial, adversarial]);
 });
 
 test("the storage breakdown hides sums from an old or unfinished folder scan", () => {

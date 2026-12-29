@@ -96,6 +96,11 @@ After re-approval, ask the operator to rotate the provider client secret and
 remove obsolete items through the native credential-store UI. Do not list,
 export, or delete keyring entries yourself.
 
+For a registered Infisical item used by hosted Compose, follow the
+[hosting profile contract](../../docs/remote-hosting.md#infisical-backed-compose-inputs).
+`sb host secrets --json` checks the binding with names and status. A provider
+refusal ends the check before generated or personal values can replace it.
+
 ## 2. Inspect one key without characters
 
 ```bash

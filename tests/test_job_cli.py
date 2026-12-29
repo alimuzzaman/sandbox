@@ -12,11 +12,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sandbox.commands.jobs_runtime import (_download_artifact_file, cmd_job_list,
+from sandbox.commands.jobs_runtime import (cmd_job_list,
                                           cmd_job_start, cmd_job_status, _emit_json_line,
                                           configure_list_parser, configure_output_parser,
                                           configure_start_parser, configure_status_parser)
 from sandbox.jobs.registry import JobNotFound
+from sandbox.transports.artifact_transfer import download_artifact_file
 
 
 ROOT = Path(__file__).parent.parent
@@ -700,15 +701,12 @@ class JobCliTests(unittest.TestCase):
 
         def fetch(offset):
             offsets.append(offset)
-            chunk = payload[offset:offset + 5]
-            return {"ok": True, "offset": offset, "data": __import__("base64").b64encode(chunk).decode(),
-                    "bytes_read": len(chunk), "encoding": "base64"}
+            return payload[offset:offset + 5]
 
         with tempfile.TemporaryDirectory() as temp:
             destination = Path(temp) / "report.tar"
-            result = _download_artifact_file(destination, metadata, fetch)
+            download_artifact_file(destination, metadata, fetch)
             self.assertEqual(destination.read_bytes(), payload)
-            self.assertEqual(result["sha256"], metadata["sha256"])
             self.assertGreater(len(offsets), 1)
 
     def test_output_file_failure_removes_temp_and_preserves_existing_destination(self):
@@ -717,17 +715,15 @@ class JobCliTests(unittest.TestCase):
                     "sha256": hashlib.sha256(payload).hexdigest(), "status": "available"}
 
         def fetch(offset):
-            chunk = payload[offset:offset + 4]
             if offset >= 4:
-                chunk = b"corrupt"
-            return {"ok": True, "offset": offset, "data": __import__("base64").b64encode(chunk).decode(),
-                    "bytes_read": len(chunk), "encoding": "base64"}
+                return b"corrupt"
+            return payload[offset:offset + 4]
 
         with tempfile.TemporaryDirectory() as temp:
             destination = Path(temp) / "report.tar"
             destination.write_bytes(b"old")
             with self.assertRaisesRegex(RuntimeError, "size|sha256"):
-                _download_artifact_file(destination, metadata, fetch)
+                download_artifact_file(destination, metadata, fetch)
             self.assertEqual(destination.read_bytes(), b"old")
             self.assertEqual(list(destination.parent.glob(".report.tar.*")), [])
 

@@ -4,6 +4,7 @@
 import { $, esc, cap } from "./dom";
 import { store } from "./state";
 import { postAction, fetchSnapshots, fetchUsage } from "./api";
+import { instancePath, navigate } from "./router";
 import { toast } from "./ui/toast";
 import { modal } from "./ui/modal";
 import { pollJob, showActionResult } from "./ui/console";
@@ -141,6 +142,41 @@ export function doInstall(name: string): void {
   op(name, "install", { slug });
 }
 
+const instanceActions = {
+  start: (name: string) => act(name, "start"),
+  stop: (name: string) => act(name, "stop"),
+  restart: (name: string) => act(name, "restart"),
+  logs: (name: string) => op(name, "logs"),
+  status: (name: string) => op(name, "status"),
+  doctor: (name: string) => op(name, "doctor"),
+  update: (name: string) => op(name, "update"),
+  xdebug: (name: string) => op(name, "xdebug", { state: "status" }),
+  snapshot: doSnapshot,
+  restore: doRestore,
+  seed: doSeed,
+  delete: doDelete,
+  wp: doWp,
+  install: doInstall,
+  focus: (name: string, slug?: string) => { if (slug !== undefined) void doFocus(name, slug); },
+  admin: (name: string) => {
+    const instance = store.data.instances.find(row => row.name === name);
+    if (instance?.running) window.open(instance.url + "/wp-admin", "_blank");
+  },
+  console: (name: string) => navigate(instancePath(name, true)),
+};
+
+export type InstanceAction = keyof typeof instanceActions;
+
+export function instanceActionAttrs(name: string, action: InstanceAction): string {
+  return `data-instance-action="${action}" data-instance="${esc(name)}"`;
+}
+
+export function runInstanceAction(name: string, action: string, slug?: string): void {
+  if (Object.prototype.hasOwnProperty.call(instanceActions, action)) {
+    void instanceActions[action as InstanceAction](name, slug);
+  }
+}
+
 // Plugin search: filter curated local plugins live.
 export function plugFilter(selected: string | null): void {
   const q = (($("plugQ") as HTMLInputElement).value || "").toLowerCase().trim();
@@ -154,7 +190,7 @@ export function plugFilter(selected: string | null): void {
       <span class="flex-1 text-neutral-700 dark:text-neutral-300">${esc(s)}</span>
       ${cur && cur.focus === s ? '<span class="text-[11px] text-emerald-500">focused</span>'
         : `<button class="text-[12px] text-accent dark:text-blue-400 hover:underline"
-            onclick="sb.doFocus('${cur ? cur.name : ""}','${esc(s)}')">Symlink + focus</button>`}
+            ${instanceActionAttrs(cur?.name ?? "", "focus")} data-slug="${esc(s)}">Symlink + focus</button>`}
     </div>`).join("")
     || `<div class="text-[12px] text-neutral-400 px-1">No local source matches “${esc(q)}”.
         Press Install to fetch it from WordPress.org.</div>`;

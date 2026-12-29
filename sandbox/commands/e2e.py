@@ -3,14 +3,20 @@ import json
 import hashlib
 import os
 import shlex
+import shutil
 import subprocess
+import tempfile
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 
 
+from sandbox.application.clean_url_provider import DEFAULT_PROVIDER
 from sandbox.core import *  # noqa: F401,F403
+from sandbox.core._domains import clean_url_mode
 from sandbox.core._instances import _wait_reachable
+from sandbox.e2e_toolchain import ManagedPlaywright
 
 from sandbox.registry import register
 
@@ -92,29 +98,16 @@ def _playwright_browser_preflight(
     return None
 
 
-def _remote_node_preflight(remote_name: str) -> dict | None:
-    """Refuse a remote that has no Node before anything is uploaded or accepted.
-
-    Its jobs are matrix jobs: the server starts their argv directly, with the
-    PATH of the plain ssh shell that submits them, never through ``sh -lc``. So
-    Node that only a login shell finds does not help them. Only a clear "no"
-    refuses; without an answer the submission reports its own failure.
-    """
-    from sandbox.core import _remote
+def _durable_e2e_job(args) -> str | None:
+    """Managed tools may write only into a durable E2E shard's own checkout."""
+    from sandbox.jobs.models import validate_job_id
+    if (os.environ.get("SANDBOX_DURABLE_EXECUTION_KIND") != "e2e"
+            or getattr(args, "shard_index", None) is None):
+        return None
     try:
-        answer = _remote.ssh_run(_remote.get_remote(remote_name),
-            "if command -v node >/dev/null 2>&1; then echo node=yes; else echo node=no; fi", timeout=20)
-    except Exception:  # noqa: BLE001 - the submission right after names the real problem
+        return validate_job_id(os.environ.get("SANDBOX_DURABLE_JOB_ID"))
+    except ValueError:
         return None
-    if (answer.stdout or "").strip() != "node=no":
-        return None
-    return {
-        "code": "playwright_node_missing",
-        "message": (
-            f"{remote_name} has no Node.js, which Playwright needs. No job was started. "
-            "Install Node there, or run sb e2e --local on a machine that has it."
-        ),
-    }
 
 
 def _find_playwright_config(root: Path, explicit: str | None = None) -> Path | None:
@@ -159,7 +152,7 @@ def _write_wp_env_port(root: Path, entry: dict) -> None:
 
 def _run_shard(entry: dict, spec: dict, root: Path, config_path: Path | None,
               grep: str | None, extra_args: list[str], timeout: int,
-              write_wp_env_port: bool) -> dict:
+              write_wp_env_port: bool, managed: ManagedPlaywright | None = None) -> dict:
     """Run one Playwright shard against ITS OWN fresh instance.
 
     Sets the conventional baseURL env vars a project's playwright.config MAY
@@ -186,22 +179,29 @@ def _run_shard(entry: dict, spec: dict, root: Path, config_path: Path | None,
         }
     if write_wp_env_port:
         _write_wp_env_port(root, entry)
-    env = dict(os.environ)
-    env.update({
+    urls = {
         "SANDBOX_E2E_BASE_URL": url,
         "WP_BASE_URL": url,
         "BASE_URL": url,
         "PLAYWRIGHT_TEST_BASE_URL": url,
-    })
+    }
     cmd = ["npx", "playwright", "test", f"--shard={idx + 1}/{total}"]
     if config_path is not None:
+        if managed is not None:
+            config_path = config_path.resolve().relative_to(root.resolve())
         cmd.append(f"--config={config_path}")
     if grep:
         cmd += ["--grep", grep]
     cmd += extra_args
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True,
-                             cwd=str(root), env=env, timeout=timeout)
+        if managed is None:
+            res = subprocess.run(cmd, capture_output=True, text=True,
+                                 cwd=str(root), env={**os.environ, **urls}, timeout=timeout)
+        else:
+            res = managed.run(cmd, urls, instance=entry)
+            if res is None or res.termination_reason:
+                reason = res.termination_reason if res is not None else "runner or time budget unavailable"
+                return {"status": "failed", "error": f"managed Playwright runner: {reason}", "url": url}
     except subprocess.TimeoutExpired:
         return {"status": "failed", "error": f"timed out after {timeout}s",
                 "url": url, "cmd": " ".join(cmd)}
@@ -256,7 +256,7 @@ def _aggregate_result(result: dict, workers: int) -> dict:
             "label": unit["label"],
             "url": (unit.get("provision") or {}).get("url"),
             "status": status,
-            "error": unit.get("error"),
+            "error": unit.get("error") or worker_result.get("error"),
             "exit_code": worker_result.get("exit_code"),
             "output": worker_result.get("output"),
         })
@@ -281,7 +281,7 @@ def _remote_shard_submissions(*, target, config_path: Path, root_path: Path,
     from sandbox.commands.jobs_runtime import (_resolved_execution_policy,
                                                _resolved_project_identity, _source_identity)
 
-    relative_config = os.path.relpath(config_path.resolve(), root_path.resolve())
+    relative_config = config_path.resolve().relative_to(root_path.resolve())
     identity = _resolved_project_identity(target)
     source = _source_identity(target.project_root)
     # These labels become remote workspace paths. A unique run key prevents
@@ -298,8 +298,7 @@ def _remote_shard_submissions(*, target, config_path: Path, root_path: Path,
         command = ["sb", "e2e", "--local", "--project-dir", ".", "--workers", "1",
                    "--shard-index", str(shard["index"]), "--shard-total", str(shard["total"]),
                    "--timeout", str(policy.deadline_seconds), "--json"]
-        if relative_config != ".":
-            command += ["--playwright-config", relative_config]
+        command += ["--playwright-config", str(relative_config)]
         if getattr(args, "concurrency", None):
             command += ["--concurrency", str(args.concurrency)]
         if getattr(args, "grep", None):
@@ -368,7 +367,7 @@ def cmd_e2e(cfg, args) -> None:
 
     from sandbox.application.context import durable_job_dependencies
     from sandbox.application.target_service import TargetResolutionError
-    from sandbox.jobs.models import JobSubmission, TargetRequest
+    from sandbox.jobs.models import TargetRequest
     try:
         target = durable_job_dependencies()["target_service"].resolve(TargetRequest(
             project_dir=root, local=bool(getattr(args, "local", False)),
@@ -381,7 +380,9 @@ def cmd_e2e(cfg, args) -> None:
         raise_registration_refusal(exc)
         die(f"{exc.code}: {exc}")
     if target.kind == "remote":
-        _refuse(_remote_node_preflight(target.remote_name), as_json)
+        if not config_path.resolve().is_relative_to(root_path.resolve()):
+            _refuse({"code": "playwright_config_outside_project",
+                     "message": "Remote E2E requires a Playwright config inside --project-dir."}, as_json)
         timeout = getattr(args, "timeout", None)
         workers = max(1, int(getattr(args, "workers", None) or 2))
         submissions = _remote_shard_submissions(
@@ -409,7 +410,16 @@ def cmd_e2e(cfg, args) -> None:
             print_wait_command(accepted, target.remote_name)
         return
 
-    _refuse(_playwright_browser_preflight(root_path), as_json)
+    preflight = _playwright_browser_preflight(root_path)
+    managed_job = _durable_e2e_job(args)
+    if managed_job is not None:
+        missing_tool = (shutil.which("npx") is None if preflight is None else preflight["code"] in {
+            "playwright_node_missing", "playwright_dependency_missing", "playwright_browser_missing",
+        })
+        if not missing_tool:
+            managed_job = None
+    if managed_job is None:
+        _refuse(preflight, as_json)
 
     workers = max(1, int(getattr(args, "workers", None) or 2))
     write_wp_env_port = _detect_wp_env_port_convention(config_path)
@@ -483,13 +493,20 @@ def cmd_e2e(cfg, args) -> None:
         elif phase == "done":
             ok(f"  [{label}] {event.get('status')}")
 
-    result = run_across_instances(
-        cfg, root, specs,
-        worker_fn=lambda entry, spec: _run_shard(entry, spec, root_path,
-                                                 config_path, grep, extra_args,
-                                                 timeout, write_wp_env_port),
-        concurrency=concurrency, keep_on_fail=keep_on_fail,
-        strict_provision=strict_provision, on_progress=_progress)
+    with ExitStack() as stack:
+        managed = None
+        if managed_job is not None:
+            scratch = stack.enter_context(tempfile.TemporaryDirectory(prefix=".sandbox-e2e-", dir=root))
+            managed = ManagedPlaywright(root_path, Path(scratch), managed_job, timeout,
+                                        sandbox_caddy=clean_url_mode(cfg) == DEFAULT_PROVIDER)
+            _refuse(managed.prepare(), as_json)
+        result = run_across_instances(
+            cfg, root, specs,
+            worker_fn=lambda entry, spec: _run_shard(entry, spec, root_path,
+                                                     config_path, grep, extra_args,
+                                                     timeout, write_wp_env_port, managed),
+            concurrency=concurrency, keep_on_fail=keep_on_fail,
+            strict_provision=strict_provision, on_progress=_progress)
 
     report = _aggregate_result(result, workers)
     by_worker = report["by_worker"]

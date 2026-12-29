@@ -1062,13 +1062,36 @@ class RemoteJobTransportTests(unittest.TestCase):
             "cleanup_policy": "ephemeral", "provenance": policy["provenance"],
         })
         calls.clear()
-        transport.read_output("r", "abc", stream="stderr", cursor="cursor", tail_bytes=10,
-                              offset=None, lines=None, since=None, max_bytes=12, wait_seconds=2, encoding="base64")
+        page = {"ok": True, "job_id": "abc", "stream": "stderr", "data": ""}
+
+        def output_reply(remote, command, timeout):
+            calls.append(("ssh", command))
+            return subprocess.CompletedProcess([], 0, json.dumps(page), "")
+
+        with patch.object(transport, "ssh_run", side_effect=output_reply):
+            transport.read_output("r", "abc", stream="stderr", cursor="cursor", tail_bytes=10,
+                                  offset=None, lines=None, since=None, max_bytes=12, wait_seconds=2, encoding="base64")
         command = calls[-1][1]
         self.assertIn("--stream stderr", command)
         self.assertIn("--tail-bytes 10", command)
         self.assertIn("--wait-seconds 2", command)
         self.assertIn("--encoding base64", command)
+
+    def test_output_refuses_pages_for_a_different_job_or_stream(self):
+        job_id = "b" * 32
+        expected = {"ok": True, "job_id": job_id, "stream": "stdout", "data": ""}
+        with patch.object(RemoteJobTransport, "_read") as read:
+            transport = RemoteJobTransport(deploy=None, ssh_run=None,
+                                           remote_lookup=lambda _: {"provisioned": True})
+            read.return_value = subprocess.CompletedProcess([], 0, json.dumps(expected), "")
+            self.assertEqual(transport.read_output("r", job_id, stream="stdout"), expected)
+            for wrong in ({"job_id": "a" * 32}, {"stream": "stderr"}, {"job_id": None}):
+                with self.subTest(wrong=wrong):
+                    stale = {**expected, "data": "RUNMARK-prior", **wrong}
+                    read.return_value = subprocess.CompletedProcess([], 0, json.dumps(stale), "")
+                    with self.assertRaisesRegex(RemoteJobTransportError, "does not match") as caught:
+                        transport.read_output("r", job_id, stream="stdout")
+                    self.assertNotIn(stale["data"], str(caught.exception))
 
     def test_output_wait_rejects_invalid_value_before_remote_lookup(self):
         calls = []

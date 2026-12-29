@@ -1,5 +1,6 @@
 """``--wait`` for ``host stack up``, ``host stack down`` and ``host apply``;
-``host status|plan --name`` and ``host tailnet-name list --server-held`` always wait.
+Targeted ``host status``, named ``host plan``, server-recorded ``host diagnose`` and
+``host tailnet-name list --server-held`` always wait.
 
 On a joined remote these commands submit a server job and return its receipt.
 With ``--wait`` the controller then watches that job, and the apply job it
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 
 from sandbox.application import job_wait
 
@@ -21,6 +23,7 @@ WAIT_FLAG = "--wait"
 UNSUPPORTED = "--wait is only available with `host stack up`, `host stack down`, `host apply` and `host follow kick`"
 _RESULT_BYTES = 65536
 _ANSWER_PAGES = 32  # of 64 KB each
+_LOG_PAGES = 256
 
 
 def supported(args) -> bool:
@@ -47,9 +50,13 @@ def take(args) -> bool:
 
 
 def prints_answer(args) -> bool:
-    """``host status|plan --name STACK``: reads whose answer is the point, so
-    they wait for their server job without ``--wait``, and print what it printed."""
-    return getattr(args, "action", None) in {"status", "plan"} and bool(getattr(args, "name", None))
+    """Read commands that relay the server job's answer without ``--wait``."""
+    action = getattr(args, "action", None)
+    if action == "diagnose":
+        from sandbox.hosting.server_cli_dispatch import recorded_host_read
+        return recorded_host_read(args)
+    return (action in {"status", "plan"} and bool(getattr(args, "name", None))
+            or action == "status" and bool(getattr(args, "target", None)))
 
 
 def print_json(answer: dict, _as_json: bool) -> None:
@@ -68,13 +75,15 @@ def _last_json(text: str | None) -> dict | None:
     return None
 
 
-def _command_result(owner, remote: str | None, job_id: str | None) -> dict | None:
+def _command_result(owner, remote: str | None, job_id: str | None, *, deadline: float) -> dict | None:
     """The JSON result the command itself printed in its job, when it is readable."""
-    if not job_id:
+    remaining = deadline - time.monotonic()
+    if not job_id or remaining <= 0:
         return None
     try:
         if remote:
-            page = owner.read_output(remote, job_id, stream="stdout", tail_bytes=_RESULT_BYTES)
+            page = owner.read_output(remote, job_id, stream="stdout", tail_bytes=_RESULT_BYTES,
+                                     budget_seconds=remaining)
         else:
             from sandbox.jobs.models import OutputQuery
             page = owner.read_output(job_id, OutputQuery(stream="stdout", tail_bytes=_RESULT_BYTES))
@@ -83,7 +92,7 @@ def _command_result(owner, remote: str | None, job_id: str | None) -> dict | Non
     return _last_json(job_wait.page_text(page))
 
 
-def _whole_answer(owner, remote: str, job_id: str) -> str | None:
+def _whole_answer(owner, remote: str, job_id: str, *, deadline: float) -> str | None:
     """All the job printed on stdout, or None: a part of an answer is never shown.
 
     ``host plan --json`` of one stack is 55 KB, close to one page.
@@ -91,7 +100,11 @@ def _whole_answer(owner, remote: str, job_id: str) -> str | None:
     position, data = {"offset": 0}, b""
     try:
         for _ in range(_ANSWER_PAGES):
-            page = owner.read_output(remote, job_id, stream="stdout", encoding="base64", **position)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            page = owner.read_output(remote, job_id, stream="stdout", encoding="base64",
+                                     budget_seconds=remaining, **position)
             data += base64.b64decode(page.get("data") or "", validate=True)
             if not page.get("has_more"):
                 return data.decode("utf-8", errors="replace") or None
@@ -101,7 +114,37 @@ def _whole_answer(owner, remote: str, job_id: str) -> str | None:
     return None
 
 
-def _observer(remote: str | None):
+def _log_tail(owner, remote: str | None, job_id: str, *, size: int, deadline: float) -> str:
+    """Read through the final event and retain only the newest ``size`` bytes."""
+    from sandbox.jobs.models import OutputQuery
+    from sandbox.services.redaction import redact_text
+
+    position = {"tail_bytes": size}
+    window, seen = b"", set()
+    try:
+        for _ in range(_LOG_PAGES):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            query = {"encoding": "base64", **position}
+            if remote:
+                page = owner.read_output(remote, job_id, budget_seconds=remaining, **query)
+            else:
+                page = owner.read_output(job_id, OutputQuery(**query))
+            window = (window + base64.b64decode(page["data"], validate=True))[-size:]
+            if page.get("has_more") is False:
+                return redact_text(window.decode("utf-8", errors="replace"))
+            cursor = page.get("cursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+            position = {"cursor": cursor}
+    except Exception:  # noqa: BLE001 -- retained output is optional diagnostic evidence
+        pass
+    return ""
+
+
+def _observer(remote: str | None, *, include_tail: bool = True):
     """(observer, output owner) for a remote's jobs, or this machine's own."""
     from sandbox.commands.jobs_runtime import _job_observer, _remote_status_reader
     if remote:
@@ -110,10 +153,14 @@ def _observer(remote: str | None):
         owner = RemoteJobTransport(deploy=_remote.deploy_exact_working_tree, ssh_run=_remote.ssh_run,
                                    remote_lookup=_remote.get_remote,
                                    remote_sb_path=_remote.remote_sb_path)
-        return _job_observer(_remote_status_reader(owner, remote), owner, remote=remote, interval=2.0), owner
-    from sandbox.application.context import durable_job_dependencies
-    owner = durable_job_dependencies()["job_service"]
-    return _job_observer(owner.get, owner, remote=None, interval=1.0), owner
+        observer = _job_observer(_remote_status_reader(owner, remote), owner, remote=remote, interval=2.0)
+    else:
+        from sandbox.application.context import durable_job_dependencies
+        owner = durable_job_dependencies()["job_service"]
+        observer = _job_observer(owner.get, owner, remote=None, interval=1.0)
+    if not include_tail:
+        observer.read_tail = None
+    return observer, owner
 
 
 def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, render=None,
@@ -124,22 +171,24 @@ def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, re
     ``render(answer, as_json)`` in place of the job's outcome. ``relay`` prints
     what the command printed instead: its text as it is, its JSON with ``job_id``.
     """
+    deadline = time.monotonic() + job_wait.SHELL_WAIT_SECONDS
     accepted = {key: value for key, value in receipt.items() if key != "resume_cmd"}
     observer, owner = (observe or _observer)(remote)
     # announce: the job id goes to stderr first, so an interrupted wait keeps it.
     job_wait.wait_for_receipt(accepted, observer, budget_seconds=job_wait.SHELL_WAIT_SECONDS,
-                              request_id=accepted.get("request_id"), announce=True)
+                              request_id=accepted.get("request_id"), announce=True, deadline=deadline)
     finished = accepted.get("status") not in job_wait.RESUMABLE
     if relay and finished:
-        # A failed command wrote its reason to stderr: the job's outcome has it.
-        text = _whole_answer(owner, remote, accepted["job_id"]) \
-            if as_json or job_wait.wait_succeeded(accepted) else None
-        if text and not as_json:
+        text = _whole_answer(owner, remote, accepted["job_id"], deadline=deadline)
+        if text and not as_json and job_wait.wait_succeeded(accepted):
             print(text, end="" if text.endswith("\n") else "\n")
             return
-        result, render = _last_json(text) if as_json else None, print_json
+        result = _last_json(text)
+        if as_json or result is None:
+            render = print_json
     else:
-        result = _command_result(owner, remote, accepted.get("child_job_id") or accepted["job_id"]) \
+        result = _command_result(owner, remote, accepted.get("child_job_id") or accepted["job_id"],
+                                 deadline=deadline) \
             if finished else None
     if render is not None and finished:
         if result is not None:
@@ -157,6 +206,8 @@ def finish(receipt: dict, *, remote: str | None, as_json: bool, observe=None, re
             for key in ("code", "error"):
                 if isinstance(result.get(key), str):
                     accepted[key] = result[key]
+            if relay and "code" in accepted:
+                accepted["error_code"] = accepted["code"]
     if as_json:
         print(json.dumps(accepted, sort_keys=True))
     else:

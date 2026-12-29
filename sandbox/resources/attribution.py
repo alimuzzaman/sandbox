@@ -1018,7 +1018,7 @@ def parse_gdu_output(
         "/var/cache": "host package cache",
     }
     safe_roots.update(safe_labels or {})
-    rows = []
+    by_path: dict[str, int] = {}
     root_total = None
     for line in str(output or "").splitlines():
         parts = line.strip().split(None, 1)
@@ -1034,7 +1034,8 @@ def parse_gdu_output(
         if path.rstrip("/") == str(root).rstrip("/"):
             root_total = size
             continue
-        rows.append((size, path))
+        by_path[os.path.normpath(path)] = size
+    rows = [(size, path) for path, size in by_path.items()]
     rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
     findings = tuple(
         AttributionFinding(
@@ -1054,18 +1055,17 @@ def parse_gdu_output(
         )
         for index, (size, path) in enumerate(rows[:max(int(limit), 0)])
     )
-    paths = {os.path.normpath(path) for _size, path in rows}
-    frontier = (
-        (size, path) for size, path in rows
-        if not any(
-            parent != os.path.normpath(path)
-            and os.path.normpath(path).startswith(parent.rstrip("/") + os.sep)
-            for parent in paths
-        )
-    )
+    def has_measured_ancestor(path: str) -> bool:
+        parent = os.path.dirname(path)
+        while parent and parent != path:
+            if parent in by_path:
+                return True
+            path, parent = parent, os.path.dirname(parent)
+        return False
+
     total = (
         root_total if root_total is not None
-        else sum(size for size, _path in frontier)
+        else sum(size for size, path in rows if not has_measured_ancestor(path))
     )
     return findings, total
 
@@ -1413,6 +1413,7 @@ def _directory_cache_rows(
     *,
     multiplier: int,
     keep_prefixes: Iterable[str] = (),
+    scan_root: str | None = None,
 ) -> list[list[object]]:
     """Keep a bounded, path-ranked directory index from du/gdu output.
 
@@ -1421,9 +1422,7 @@ def _directory_cache_rows(
     small while preserving enough evidence to answer the next status request
     without another full inode walk.
     """
-    prefixes = tuple(
-        str(item).rstrip(os.sep) for item in keep_prefixes if str(item)
-    )
+    prefixes = {os.path.normpath(item) for item in keep_prefixes if item}
     rows: list[list[object]] = []
     for line in str(output or "").splitlines():
         parts = line.strip().split(None, 1)
@@ -1433,17 +1432,20 @@ def _directory_cache_rows(
             measured = int(parts[0]) * int(multiplier)
         except (TypeError, ValueError):
             continue
-        path = parts[1].strip()
-        if measured < _DIRECTORY_CACHE_MIN_BYTES and not any(
-            path == prefix or path.startswith(prefix + os.sep)
-            for prefix in prefixes
-        ):
-            continue
-        rows.append([max(measured, 0), path])
-        if len(rows) >= _DIRECTORY_CACHE_MAX_ROWS:
-            break
+        path = os.path.normpath(parts[1].strip())
+        if path != scan_root and measured < _DIRECTORY_CACHE_MIN_BYTES:
+            ancestor = path
+            while ancestor not in prefixes:
+                parent = os.path.dirname(ancestor)
+                if ancestor == parent:
+                    break
+                ancestor = parent
+            if ancestor not in prefixes:
+                continue
+        if measured >= 0:
+            rows.append([measured, path])
     rows.sort(key=lambda item: (int(item[0]), str(item[1])), reverse=True)
-    return rows
+    return rows[:_DIRECTORY_CACHE_MAX_ROWS]
 
 
 def _managed_root_sizes(
@@ -1571,6 +1573,8 @@ class DeepAttributionCollector:
             created = float(entry.get("created_at") or 0)
         except (TypeError, ValueError):
             created = 0
+        if not 0 < created <= now:
+            created = 0
         age = max(now - created, 0)
         fresh = age <= _DIRECTORY_CACHE_TTL
         if mode == "cache_only" or (fresh and entry.get("complete")):
@@ -1584,12 +1588,13 @@ class DeepAttributionCollector:
             return {
                 "source": "cache", "complete": bool(entry.get("complete")),
                 "stale": not fresh, "age_seconds": int(age), "rows": rows,
+                "managed_rows": entry["managed_rows"] if isinstance(entry.get("managed_rows"), list) else (),
             }
         return None
 
     def _directory_cache_store(
         self, mount: str, *, rows: list[list[object]], complete: bool,
-        now: float,
+        now: float, managed_rows=(), docker_root: Path | None = None,
     ) -> bool:
         path = self._directory_cache_path()
         payload = self._directory_cache_read() or {
@@ -1605,6 +1610,10 @@ class DeepAttributionCollector:
         mounts[mount] = {
             "created_at": now, "complete": bool(complete), "rows": rows,
         }
+        if managed_rows:
+            mounts[mount]["managed_rows"] = managed_rows
+        if docker_root is not None:
+            payload["docker_root"] = str(docker_root)
         payload["schema_version"] = 1
         return _write_directory_cache(path, payload)
 
@@ -1614,9 +1623,10 @@ class DeepAttributionCollector:
         # parser's unit. This keeps cache and fresh-scan reconciliation paths
         # identical without exposing paths outside the existing finding model.
         return "\n".join(
-            f"{int(item[0])} {item[1]}"
+            f"{item[0]} {item[1]}"
             for item in rows
             if isinstance(item, (list, tuple)) and len(item) == 2
+            and type(item[0]) is int and item[0] >= 0 and isinstance(item[1], str)
         )
 
     def _inventory(self, deadline: float, capacity: dict) -> tuple[list[dict], str]:
@@ -1657,6 +1667,8 @@ class DeepAttributionCollector:
         ).cancellation
         started = self.monotonic()
         deadline = started + max(float(budget_seconds), 0.0)
+        cache_mode = str(directory_cache or "auto")
+        cache_only = cache_mode == "cache_only"
         managed_roots = tuple(
             item for item in managed_roots
             if isinstance(item, dict) and _managed_path(item) is not None
@@ -1667,7 +1679,8 @@ class DeepAttributionCollector:
         # supervisor was still healthy. Reserve ten percent for deleted-open,
         # engine, and reconciliation phases while allowing the directory walk
         # to consume the rest of the caller's finite budget.
-        directory_max = max(float(budget_seconds) * 0.9, 120.0)
+        directory_deadline = started + float(budget_seconds) * 0.9
+        directory_max = float(budget_seconds) * 0.9
         if progress:
             progress("deep_mounts")
         rows, mount_state = self._inventory(deadline, capacity)
@@ -1675,18 +1688,19 @@ class DeepAttributionCollector:
             self.host_root, rows, system_name=self.system(),
         ) or rows[0]["mount_point"]
 
-        docker_root = None
-        docker_info = self._run(
-            ("docker", "info", "--format", "{{json .DockerRootDir}}"),
-            deadline,
-            4,
-        )
-        if docker_info.returncode == 0:
+        docker_path = None
+        if cache_only:
+            docker_path = (self._directory_cache_read() or {}).get("docker_root")
+        else:
+            docker_info = self._run(
+                ("docker", "info", "--format", "{{json .DockerRootDir}}"), deadline, 4,
+            )
             try:
-                value = json.loads(docker_info.stdout.strip())
-                docker_root = Path(value) if isinstance(value, str) and Path(value).is_absolute() and value != "/" else None
+                if docker_info.returncode == 0:
+                    docker_path = json.loads(docker_info.stdout.strip())
             except (TypeError, ValueError, json.JSONDecodeError):
-                docker_root = None
+                pass
+        docker_root = Path(docker_path) if isinstance(docker_path, str) and Path(docker_path).is_absolute() and docker_path != "/" else None
         selected_reasons = select_filesystem_mounts(
             rows,
             host_root=self.host_root,
@@ -1696,7 +1710,7 @@ class DeepAttributionCollector:
             system_name=self.system(),
         )
 
-        gdu_path = self.which("gdu")
+        gdu_path = self.which("gdu") if not cache_only else None
         scanner_name = "gdu" if gdu_path else "du"
         scanner_version = None
         preferred_scanner_failed = False
@@ -1705,7 +1719,7 @@ class DeepAttributionCollector:
             if version.returncode == 0:
                 scanner_version = (version.stdout or version.stderr).splitlines()[0][:120]
         elevated = False
-        if self.which("sudo"):
+        if not cache_only and self.which("sudo"):
             sudo_check = self._run(("sudo", "-n", "true"), deadline, 2)
             elevated = sudo_check.returncode == 0
         prefix = ("sudo", "-n") if elevated else ()
@@ -1735,7 +1749,6 @@ class DeepAttributionCollector:
         attribution_rechecks: list[tuple[str, Any, int, tuple[str, ...]]] = []
         directory_indexes: dict[str, dict] = {}
         managed_root_measurements: list[dict] = []
-        cache_mode = str(directory_cache or "auto")
         cache_now = time.time()
 
         def terminal_state() -> str | None:
@@ -1835,7 +1848,7 @@ class DeepAttributionCollector:
                         )
                     except Exception:
                         parsed, observed = (), None
-                    if observed is None:
+                    if observed is None or not cache_entry["rows"]:
                         status, reason = "unavailable", "directory_index_parse_failed"
                     else:
                         findings.extend(parsed)
@@ -1852,7 +1865,7 @@ class DeepAttributionCollector:
                         if filesystem_scope_id not in accounted_filesystems:
                             directory_allocated += observed
                             accounted_filesystems.add(filesystem_scope_id)
-            elif selected and self.monotonic() < deadline:
+            elif selected and self.monotonic() < directory_deadline:
                 scanned_filesystems.add(filesystem_scope_id)
                 if progress:
                     progress("deep_directory")
@@ -1892,13 +1905,13 @@ class DeepAttributionCollector:
                         "--depth", "4", "-x", "--no-delete", "--no-spawn-shell",
                         "--no-view-file", *gdu_exclusions, scan_root,
                     )
-                    result = self._run(argv, deadline, directory_max)
+                    result = self._run(argv, directory_deadline, directory_max)
                     parser = parse_gdu_output
                     hardlinks = "confirmed"
                     if (
                         result.returncode != 0
-                        and not (result.returncode == 124 and result.stdout.strip())
-                        and self.monotonic() < deadline
+                        and not result.stdout.strip()
+                        and self.monotonic() < directory_deadline
                     ):
                         preferred_scanner_failed = True
                         scanner_name = "du"
@@ -1906,14 +1919,14 @@ class DeepAttributionCollector:
                             *prefix, "du", "-x", "-k", "-d", "4",
                             *du_exclusions, scan_root,
                         )
-                        result = self._run(argv, deadline, directory_max)
+                        result = self._run(argv, directory_deadline, directory_max)
                         parser = parse_du_output
                 else:
                     argv = (
                         *prefix, "du", "-x", "-k", "-d", "4",
                         *du_exclusions, scan_root,
                     )
-                    result = self._run(argv, deadline, directory_max)
+                    result = self._run(argv, directory_deadline, directory_max)
                     parser = parse_du_output
                     hardlinks = "confirmed"
                 parsed, observed = parser(
@@ -1953,52 +1966,47 @@ class DeepAttributionCollector:
                 # host appeared wholly UNKNOWN.  Preserve parseable output as
                 # partial evidence; only an empty/unparseable stream remains
                 # unavailable.
-                usable_output = bool(result.stdout.strip()) and (
-                    observed > 0 or bool(parsed)
+                cache_rows = _directory_cache_rows(
+                    result.stdout,
+                    multiplier=1 if parser is parse_gdu_output else 1024,
+                    keep_prefixes=(
+                        str(self.sandbox_home),
+                        str(self.sandbox_home.parent),
+                        *(str(path) for item in managed_roots
+                          if (path := _managed_path(item)) is not None),
+                    ),
+                    scan_root=scan_root,
                 )
-                if result.returncode == 0 or usable_output:
+                has_root = any(path == scan_root for _size, path in cache_rows)
+                if has_root or parsed:
                     findings.extend(parsed)
                     status = (
-                        "complete" if result.returncode == 0 else "partial"
+                        "complete" if result.returncode == 0 and has_root
+                        and not result.stdout_truncated else "partial"
                     )
                     if status == "partial":
                         reason = (
                             "directory_measurement_timed_out_with_partial"
                             if result.returncode == 124
+                            else "directory_measurement_output_truncated"
+                            if result.stdout_truncated
                             else "directory_measurement_failed_with_partial"
                         )
                         hardlinks = "partial"
                     if filesystem_scope_id not in accounted_filesystems:
                         directory_allocated += observed
                         accounted_filesystems.add(filesystem_scope_id)
-                        if status == "complete":
+                        if status == "complete" and self.monotonic() - category_started <= 3:
                             attribution_rechecks.append((
                                 scan_root, parser, observed, nested_mounts,
                             ))
-                    cache_rows = _directory_cache_rows(
-                        result.stdout,
-                        multiplier=1 if parser is parse_gdu_output else 1024,
-                        keep_prefixes=(
-                            str(self.sandbox_home),
-                            str(self.sandbox_home.parent),
-                            str(self.sandbox_home / "runtime"),
-                            str(self.sandbox_home / "deploy-src"),
-                            str(self.sandbox_home / "sb-src"),
-                            str(self.sandbox_home / "releases"),
-                            *tuple(
-                                str(_managed_path(item))
-                                for item in managed_roots
-                                if _managed_path(item) is not None
-                            ),
-                        ),
-                    )
                     directory_indexes[mount] = {
                         "source": "scan", "complete": status == "complete",
                         "stale": False, "age_seconds": 0, "rows": cache_rows,
                     }
                     self._directory_cache_store(
                         mount, rows=cache_rows, complete=status == "complete",
-                        now=cache_now,
+                        now=cache_now, docker_root=docker_root,
                     )
                 else:
                     status = self._state(result.returncode)
@@ -2098,24 +2106,31 @@ class DeepAttributionCollector:
             if str(item.get("kind") or "") in measurement_kinds
         )
         managed_sizes: dict[str, int] = {}
-        managed_source = "cache"
-        managed_stale = False
+        supplemental_sizes: dict[str, int] = {}
+        managed_provenance: dict[str, tuple[str, bool]] = {}
         for entry in directory_indexes.values():
-            cached_rows = entry.get("rows") or ()
+            cached_rows = [*(entry.get("rows") or ()), *(entry.get("managed_rows") or ())]
             cached_sizes = _managed_root_sizes(
                 self._cached_directory_output(cached_rows),
                 multiplier=1,
                 managed_roots=measurement_roots,
             )
             managed_sizes.update(cached_sizes)
-            managed_stale = managed_stale or bool(entry.get("stale"))
-        managed_state = "complete" if managed_sizes else "not_measured"
+            managed_provenance.update({
+                owner_id: (entry["source"], entry["stale"]) for owner_id in cached_sizes
+            })
+        missing_roots = tuple(item for item in measurement_roots if item.get("owner_id") not in managed_sizes)
+        managed_state = (
+            "partial" if missing_roots and managed_sizes
+            else "complete" if managed_sizes else "not_measured"
+        )
         batch_results: list[int] = []
-        if measurement_roots and cache_mode != "cache_only" and self.monotonic() < deadline:
+        managed_deadline = min(deadline, self.monotonic() + max((deadline - self.monotonic()) / 2, 0))
+        if missing_roots and not cache_only and self.monotonic() < managed_deadline:
             batches: dict[tuple[str, int], list[dict]] = {}
             deploy_root = self.sandbox_home / "deploy-src"
             runtime_root = self.sandbox_home / "runtime"
-            for item in measurement_roots:
+            for item in missing_roots:
                 path = _managed_path(item)
                 if path is None:
                     continue
@@ -2132,35 +2147,37 @@ class DeepAttributionCollector:
                     group = (str(path), 0)
                 batches.setdefault(group, []).append(item)
             for (root, depth), batch in batches.items():
-                if self.monotonic() >= deadline:
+                if self.monotonic() >= managed_deadline:
                     break
-                remaining = deadline - self.monotonic()
                 argv = (
                     (*prefix, "du", "-k", "-s", root)
                     if depth == 0 else
                     (*prefix, "du", "-x", "-k", "-d", str(depth), root)
                 )
-                result = self._run(argv, deadline, min(90.0, max(1.0, remaining)))
+                result = self._run(argv, managed_deadline, 90)
                 measured = _managed_root_sizes(
                     result.stdout,
                     multiplier=1024,
                     managed_roots=batch,
                 )
-                managed_sizes.update(measured)
-                batch_results.append(result.returncode)
-            managed_source = "scan"
+                supplemental_sizes.update(measured)
+                batch_results.append(result.returncode or int(result.stdout_truncated))
+            managed_sizes.update(supplemental_sizes)
+            managed_provenance.update({owner_id: ("scan", False) for owner_id in supplemental_sizes})
             managed_state = (
                 "complete"
-                if batch_results and all(code == 0 for code in batch_results)
+                if len(batch_results) == len(batches) and all(code == 0 for code in batch_results)
+                and all(item.get("owner_id") in managed_sizes for item in measurement_roots)
                 else "partial" if managed_sizes
                 else "timed_out" if any(code == 124 for code in batch_results)
                 else "unavailable"
             )
-        if managed_source == "scan" and managed_sizes:
+        if supplemental_sizes:
+            supplemental_rows: dict[str, list[list[object]]] = {}
             for item in measurement_roots:
                 owner_id = item.get("owner_id")
                 path = _managed_path(item)
-                size = managed_sizes.get(owner_id)
+                size = supplemental_sizes.get(owner_id)
                 if not isinstance(owner_id, str) or path is None or size is None:
                     continue
                 mount = _mount_for(path, rows)
@@ -2176,29 +2193,20 @@ class DeepAttributionCollector:
                     ]
                     mount = max(matches, key=len, default=None)
                 entry = directory_indexes.get(mount)
-                if entry is None or not entry.get("complete"):
+                if entry is None or entry.get("source") != "scan" or not entry.get("complete"):
                     continue
-                cached_rows = [
-                    [int(row[0]), str(row[1])]
-                    for row in entry.get("rows") or ()
-                    if isinstance(row, (list, tuple)) and len(row) == 2
-                ]
-                normalized = os.path.normpath(str(path))
-                cached_rows = [
-                    row for row in cached_rows
-                    if os.path.normpath(str(row[1])) != normalized
-                ]
-                cached_rows.append([int(size), str(path)])
-                cached_rows.sort(key=lambda row: (int(row[0]), str(row[1])), reverse=True)
-                entry["rows"] = cached_rows[:_DIRECTORY_CACHE_MAX_ROWS]
+                supplemental_rows.setdefault(mount, []).append([size, str(path)])
+            for mount, measurements in supplemental_rows.items():
                 self._directory_cache_store(
-                    mount, rows=entry["rows"], complete=True, now=cache_now,
+                    mount, rows=directory_indexes[mount]["rows"], complete=True,
+                    now=cache_now, managed_rows=measurements, docker_root=docker_root,
                 )
         for item in measurement_roots:
             owner_id = item.get("owner_id")
             if not isinstance(owner_id, str) or not owner_id:
                 continue
             size = managed_sizes.get(owner_id)
+            source, stale = managed_provenance.get(owner_id, ("not_measured", False))
             managed_root_measurements.append({
                 "owner_id": owner_id,
                 "kind": str(item.get("kind") or "managed_root"),
@@ -2207,8 +2215,8 @@ class DeepAttributionCollector:
                     "unavailable"
                 ),
                 "size_bytes": size,
-                "source": managed_source,
-                "stale": managed_stale,
+                "source": source,
+                "stale": stale,
                 "status": managed_state,
             })
 
@@ -2239,6 +2247,8 @@ class DeepAttributionCollector:
                 "request_disconnected" if deleted_status == "disconnected"
                 else "request_cancelled"
             )
+        elif cache_only:
+            deleted_status, deleted_reason = "not_selected", "fast_mode_skipped"
         elif lsof_path and self.monotonic() < deadline:
             result = self._run((
                 *prefix, lsof_path, "-nP", "-FpcfDitsn", "+L1",
@@ -2289,7 +2299,7 @@ class DeepAttributionCollector:
             ),
             status=(
                 "partial" if deleted_status in {"cancelled", "disconnected"}
-                else deleted_status
+                else "unavailable" if deleted_status == "not_selected" else deleted_status
             ),
             limitations=(
                 ("darwin_link_count_requires_deleted_marker",)
@@ -2318,11 +2328,14 @@ class DeepAttributionCollector:
             max(30.0, float(budget_seconds) * 0.2),
             300.0,
         )
-        docker_result = None if is_cancelled() else self._run(
+        docker_result = None if is_cancelled() or cache_only else self._run(
             ("docker", "system", "df", "-v", "--format", "json"),
             deadline, docker_max,
         )
-        if docker_result is None:
+        if cache_only and not is_cancelled():
+            logical_bytes = 0
+            docker_status, docker_reason = "not_selected", "fast_mode_skipped"
+        elif docker_result is None:
             logical_bytes = 0
             docker_status = terminal_state() or "cancelled"
             docker_reason = (
@@ -2351,7 +2364,7 @@ class DeepAttributionCollector:
             privilege="unprivileged",
             status=(
                 "partial" if docker_status in {"cancelled", "disconnected"}
-                else docker_status
+                else "unavailable" if docker_status == "not_selected" else docker_status
             ),
             limitations=("logical_engine_accounting",),
         ))
@@ -2422,9 +2435,9 @@ class DeepAttributionCollector:
             except OSError:
                 continue
         capacity_drift = (
-            abs(current_used - selected_used) if measured_current_scopes else 0
+            abs(current_used - selected_used) if measured_current_scopes == used_scopes else 0
         )
-        if recheck_count:
+        if recheck_count and recheck_count == len(scanned_filesystems):
             attributed_drift = abs(recheck_after - recheck_before)
         elif has_attributed_baseline:
             attributed_drift = abs(directory_allocated - attributed_baseline)

@@ -115,7 +115,8 @@ function copyLink(input: HTMLInputElement, button: HTMLButtonElement, note: HTML
 
 function showLink(body: HTMLElement, result: ShareCreated): void {
   const notes = (result.notes || []).map(note => `<li>${esc(note)}</li>`).join("");
-  body.innerHTML = `<p>Anyone with this link can open the stack page and its sign-in links. It is shown
+  const access = result.kind === "mail" ? "view the Mailpit inbox with read-only access" : "open the stack page and its sign-in links";
+  body.innerHTML = `<p>Anyone with this link can ${access}. It is shown
       <strong>once</strong> and saved nowhere: give it to the person directly.</p>
     <div class="flex gap-2"><input data-share-link readonly aria-label="Share link" spellcheck="false" autocomplete="off"
       class="min-w-0 flex-1 rounded border border-brdin bg-app px-3 py-1.5 font-mono text-[12px] dark:border-neutral-700 dark:bg-neutral-900">
@@ -138,7 +139,7 @@ function showLink(body: HTMLElement, result: ShareCreated): void {
   input.addEventListener("focus", () => input.select());
 }
 
-export async function shareStack(button: HTMLElement): Promise<void> {
+export async function shareStack(button: HTMLElement, entry?: "mail"): Promise<void> {
   const target = stackOf(button);
   if (!target) return;
   const key = targetKey(target);
@@ -146,7 +147,7 @@ export async function shareStack(button: HTMLElement): Promise<void> {
   pendingShares.add(key);
   updateShareButtons(target);
   try {
-    await createShare(target);
+    await createShare(target, entry);
   } finally {
     pendingShares.delete(key);
     updateShareButtons(target);
@@ -161,12 +162,14 @@ function updateShareButtons(target: { remote: string; stack: string }): void {
     if (button.dataset.shareRemote !== target.remote || button.dataset.shareStack !== target.stack) return;
     button.disabled = pending;
     if (button.hasAttribute("data-share-create"))
-      button.textContent = revoking ? "Revocation pending…" : pending ? "Sharing pending…" : "Share this stack";
+      button.textContent = revoking ? "Revocation pending…" : pending ? "Sharing pending…"
+        : button.dataset.shareCreate === "mail" ? "Share Mailpit inbox" : "Share this stack";
   });
 }
 
-async function createShare(target: { remote: string; stack: string }): Promise<void> {
-  const checking = dialog(`Share ${target.stack} · ${target.remote}`);
+async function createShare(target: { remote: string; stack: string }, entry?: "mail"): Promise<void> {
+  const subject = entry === "mail" ? `${target.stack} Mailpit inbox` : target.stack;
+  const checking = dialog(`Share ${subject} · ${target.remote}`);
   checking.innerHTML = `<p role="status">Checking live links before sharing…</p>`;
   const inventory = await postShare({ action: "list", ...target });
   // Closing the preflight cancels this UI flow, before any create request.
@@ -181,17 +184,18 @@ async function createShare(target: { remote: string; stack: string }): Promise<v
   }
   closeDialog(checking.closest("[role=dialog]") as HTMLElement);
   const ok = await modal({
-    title: `Share ${target.stack} on ${target.remote}?`, okText: "Make link",
-    desc: "This makes a link to the stack's page and its sign-in links, usable without the tailnet " +
-      "for 7 days with no use limit, unless you revoke it. The link is shown once.",
+    title: `Share ${subject} on ${target.remote}?`, okText: "Make link",
+    desc: (entry === "mail" ? "This grants read-only access to all captured messages in this stack's Mailpit inbox."
+      : "This grants access to the stack page and its sign-in links.") +
+      " The link works without the tailnet for up to 7 days with no use limit. You can revoke it at any time.",
   });
   if (!ok) return;
-  let body = dialog(`Share ${target.stack} · ${target.remote}`);
+  let body = dialog(`Share ${subject} · ${target.remote}`);
   body.innerHTML = `<p class="${theme.quiet}" role="status">Making the link…</p>`;
-  const result = await postShare({ action: "create", ...target });
+  const result = await postShare({ action: "create", ...target, entry });
   // This dialog was closed or replaced while minting: show the result in a new one,
   // so a minted link is never lost unseen. Another dialog holding a link stays open.
-  if (!body.isConnected) body = dialog(`Share ${target.stack} · ${target.remote}`);
+  if (!body.isConnected) body = dialog(`Share ${subject} · ${target.remote}`);
   if (result.ok) showLink(body, result);
   else refusal(body, result, target.remote, target.stack);
 }
@@ -200,7 +204,7 @@ function linksTable(result: ShareList): string {
   const revoke = (id: string) => revocableId(id)
     ? `<button type="button" data-revoke="${esc(id)}" class="text-[12px] text-rose-700 hover:underline dark:text-rose-300">Revoke</button>` : "";
   const links = result.links.map(row => `<tr class="border-t border-neutral-200 dark:border-neutral-800">
-      <td class="py-2 pr-2"><code class="text-[11px]">${esc(row.id)}</code><div class="text-[11px] ${theme.quiet}">${esc(row.kind)} · ${esc(row.scope)}</div></td>
+      <td class="py-2 pr-2"><code class="text-[11px]">${esc(row.id)}</code><div class="text-[11px] ${theme.quiet}">${row.kind === "mail" ? "Read-only Mailpit inbox" : esc(row.kind)} · ${esc(row.scope)}</div></td>
       <td class="py-2 pr-2 text-[12px]">${esc(when(row.expires_at))}</td>
       <td class="py-2 pr-2 text-[12px] tabular-nums">${esc(String(row.used))} / ${row.uses == null ? "∞" : esc(String(row.uses))}</td>
       <td class="py-2 text-right">${revoke(row.id)}</td></tr>`).join("");
@@ -281,7 +285,18 @@ export function shareLinks(button: HTMLElement): void {
   void loadLinks(dialog(`Live links · ${target.stack} · ${target.remote}`), target);
 }
 
-/** The two buttons for a stack card; a server's own record gets the CLI hint instead. */
+export function initShareUI(detail: HTMLElement): void {
+  detail.addEventListener("click", event => {
+    if (!(event.target instanceof Element)) return;
+    const button = event.target.closest<HTMLButtonElement>("button[data-share-create], button[data-share-live]");
+    if (!button || button.matches(":disabled")) return;
+    if (button.hasAttribute("data-share-live")) shareLinks(button);
+    else if (button.dataset.shareCreate === "mail") void shareStack(button, "mail");
+    else if (button.dataset.shareCreate === "") void shareStack(button);
+  });
+}
+
+/** Sharing actions for a stack card. */
 export function shareButtons(remote: string, stack: string): string {
   if (!canShare(remote) || !SLUG.test(stack))
     return `<p class="mt-1.5 text-[11px] ${theme.quiet}">Share links are made on the controller: <code>sb host share create --stack ${esc(stack)} --remote &lt;R&gt;</code></p>`;
@@ -290,6 +305,7 @@ export function shareButtons(remote: string, stack: string): string {
   const revoking = pendingRevokes.has(key);
   const pending = revoking || pendingShares.has(key);
   return `<div class="mt-2 flex flex-wrap gap-2 sm:justify-end">
-    <button type="button" data-share-create class="${theme.button}" ${data} ${pending ? "disabled" : ""} onclick="sb.shareStack(this)">${revoking ? "Revocation pending…" : pending ? "Sharing pending…" : "Share this stack"}</button>
-    <button type="button" data-share-live class="${theme.button}" ${data} ${pending ? "disabled" : ""} onclick="sb.shareLinks(this)">Live links</button></div>`;
+    <button type="button" data-share-create class="${theme.button}" ${data} ${pending ? "disabled" : ""}>${revoking ? "Revocation pending…" : pending ? "Sharing pending…" : "Share this stack"}</button>
+    <button type="button" data-share-create="mail" class="${theme.button}" ${data} ${pending ? "disabled" : ""}>${revoking ? "Revocation pending…" : pending ? "Sharing pending…" : "Share Mailpit inbox"}</button>
+    <button type="button" data-share-live class="${theme.button}" ${data} ${pending ? "disabled" : ""}>Live links</button></div>`;
 }

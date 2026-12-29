@@ -379,7 +379,9 @@ print(json.dumps(res))
                                                             "file": "/x", "owner": "panel"}]},
             "front_door_caddy_present": {"listeners": [{"port": "443", "processes": ["caddy"]}]},
             "front_door_include_missing": {"includes_conf_d": False},
-            "front_door_nginx_invalid": {"config_valid": False},
+            "front_door_nginx_invalid": {"config_valid": False, "includes_conf_d": False,
+                                         "config_dump_ok": False},
+            "front_door_nginx_dump_failed": {"config_dump_ok": False, "includes_conf_d": False},
             "front_door_nginx_inactive": {"active": False},
             "front_door_nginx_missing": {"nginx_installed": False},
         }
@@ -388,6 +390,11 @@ print(json.dumps(res))
                 with self.assertRaises(front_door.FrontDoorError) as ctx:
                     nginx.preflight({}, declared=["a.com"], own_file=None)
                 self.assertEqual(ctx.exception.code, code)
+
+    def test_unavailable_config_dump_cannot_confirm_the_include(self):
+        report = nginx.summarize({"config_valid": True, "config_dump_ok": False, "includes_conf_d": True})
+        self.assertIsNone(report["includes_conf_d"])
+        self.assertFalse(report["config_dump_ok"])
 
     def test_foreign_listeners_exclude_sandbox_caddy(self):
         facts = {"listeners": [{"port": "80", "processes": ["nginx"]},

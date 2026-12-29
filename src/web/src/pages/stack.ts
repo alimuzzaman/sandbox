@@ -1,13 +1,12 @@
 // One stack and its direct shared stacks, using the existing hosting poller.
 import { esc } from "../dom";
 import { store } from "../state";
-import { theme } from "../theme";
 import { hostingPath, stackPath } from "../router";
-import { stackCard } from "./hosting";
+import { hostingEvidence, hostingView, stackCard, stackStatusBadge } from "./hosting";
+import { hostingStatus } from "./hosting-records";
 import type { HostingStack } from "../types";
 import { resolveStack, stackSegment } from "../ui/stack-route";
 import { factRows } from "../ui/stackfacts";
-export { preconnectSignIn, signInStack } from "../ui/stack-signin";
 
 // A shared stack is looked up by its exact segment only: the remote-name alias
 // is for addresses built from /api/hosting, never for mixing record sources.
@@ -23,34 +22,37 @@ export function stackView(remote: string, slug: string): string {
     remote = match.remote;
   }
   const stack = match?.stack;
-  const back = `<a data-link href="${hostingPath()}" class="text-[13px] text-blue-700 hover:underline dark:text-blue-300">All stacks and hosted sites</a>`;
-  const head = `<header>${back}<h1 class="mt-3 break-words text-[26px] font-semibold tracking-tight">Stack ${esc(slug)}</h1><div class="mt-2 flex flex-wrap items-center justify-between gap-3"><p class="text-[13px] ${theme.quiet}">${esc(remote === "this-server" ? "This server" : remote)}</p><button type="button" class="${theme.button}" onclick="sb.refreshHosting()">Refresh stack</button></div></header>`;
-  const warning = store.hostingError && store.hosting
-    ? `<p role="alert" class="text-[13px] text-red-700 dark:text-red-300">Refresh failed. Showing the last loaded records. ${esc(store.hostingError)}</p>` : "";
-  const partial = store.hosting?.partial_reasons.length
-    ? `<p role="status" class="text-[13px] ${theme.muted}">Some records could not be read: ${esc(store.hosting.partial_reasons.join(", "))}. Stack details may be incomplete.</p>` : "";
+  const back = `<a data-link data-hosting-close href="${hostingPath()}" class="hosting-link">← All stacks and sites</a>`;
+  const head = `<header class="hosting-inspector-header">${back}
+    <div class="hosting-heading">
+      <h1 id="hosting-inspector-heading" tabindex="-1">${esc(slug)}</h1>
+      ${stack ? stackStatusBadge(hostingStatus(stack)) : ""}
+    </div>
+    <div class="hosting-heading">
+      <p class="hosting-meta">${esc(stack ? `${stack.project} · ${stack.environment}` : remote === "this-server" ? "This server" : remote)}</p>
+      <button type="button" class="hosting-button" data-page-action="refresh-hosting">Refresh stack</button>
+    </div></header>`;
   let content: string;
-  if (!store.hosting) content = `<p role="status">${esc(store.hostingError || "Loading stack…")}</p>`;
-  else if (!stack) content = `<p role="status">Stack ${esc(slug)} is not in the loaded records for this host. Refresh or return to all stacks to check its current location.</p>`;
+  if (!store.hosting) content = store.hostingError ? "" : '<p class="hosting-muted" role="status">Loading stack…</p>';
+  else if (!stack) content = `<p class="hosting-muted" role="status">The loaded records for this host do not include stack ${esc(slug)}. Refresh or return to all stacks to check its current location.</p>`;
   else {
     const shared = (stack.page_access?.uses || []).map(name => {
       const used = findShared(remote, name);
-      const title = `<h2 class="text-[16px] font-semibold">Shared · ${esc(name)}</h2>`;
-      return `<section class="space-y-3">${title}${used ?
-        `<a data-link href="${esc(stackPath(stackSegment(used), name))}" class="text-[13px] text-blue-700 hover:underline dark:text-blue-300">Open shared stack</a>${stackCard(used)}` :
-        `<p class="text-[13px] ${theme.quiet}">Shared stack ${esc(name)} is missing from this controller's records.</p>`}</section>`;
+      return `<details class="hosting-disclosure"><summary>Shared stack · ${esc(name)}</summary>${used ?
+        `<a data-link href="${esc(stackPath(stackSegment(used), name))}" class="hosting-link">Open shared stack</a>${stackCard(used, "h3")}` :
+        `<p class="hosting-muted">Shared stack ${esc(name)} is missing from this controller's records.</p>`}</details>`;
     }).join("");
     const facts = factRows(stack.page_access?.facts).map(row => {
       const value = row.href
-        ? `<a href="${esc(row.href)}" target="_blank" rel="noopener noreferrer" class="break-words text-blue-700 hover:underline dark:text-blue-300">${esc(row.text)}</a>`
-        : `<span class="break-words">${esc(row.text)}</span>`;
+        ? `<a href="${esc(row.href)}" target="_blank" rel="noopener noreferrer" class="hosting-link">${esc(row.text)}</a>`
+        : esc(row.text);
       const open = row.stackPath
-        ? ` <a data-link href="${esc(row.stackPath)}" class="ml-2 text-blue-700 hover:underline dark:text-blue-300">Open stack</a>` : "";
-      return `<div class="min-w-0"><dt class="${theme.label}">${esc(row.label)}</dt><dd class="mt-1 text-[13px]">${value}${open}</dd></div>`;
+        ? ` <a data-link href="${esc(row.stackPath)}" class="hosting-link">Open stack</a>` : "";
+      return `<div><dt>${esc(row.label)}</dt><dd>${value}${open}</dd></div>`;
     }).join("");
     const connected = facts
-      ? `<section class="space-y-3"><h2 class="text-[16px] font-semibold">Connected to</h2><dl class="${theme.panel} grid gap-4 px-5 py-4 sm:grid-cols-2">${facts}</dl></section>` : "";
+      ? `<section class="hosting-inspector-section"><h2>Connected to</h2><dl class="hosting-fields">${facts}</dl></section>` : "";
     content = `${stackCard(stack)}${connected}${shared}`;
   }
-  return `<div class="${theme.page}"><div class="${theme.shell} space-y-6">${head}${warning}${partial}${content}</div></div>`;
+  return hostingView({ path: stackPath(remote, slug), inspector: head + hostingEvidence() + content });
 }

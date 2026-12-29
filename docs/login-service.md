@@ -449,6 +449,8 @@ naming a listed `inbox_gate`. When `share.vouch_secret` is declared, a live whol
 session also unlocks the gate's upstream site at `/` with `X-Sandbox-Share-Session`
 (whole-site scope `/`) and an **Open shared site** link on `/__sandbox/stack`, matching
 tailnet stack access until the link expires or is revoked.
+Use [read-only Mailpit inbox links](mailpit-inbox-sharing.md) when a recipient
+only needs access to captured mail from the stack.
 `stack_sign_in` parses unique names; v2 page limits actions to 16. The pending pool
 limit of eight is a separate rule. Overflow/gaps refuse, never silently truncate.
 

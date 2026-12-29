@@ -2294,17 +2294,22 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
             rollback = _restore_apply_rollback_state(
                 rollback_snapshot, name,
             )
-            detail = str(exc)[:500]
+            # A plugin error is already bounded, and its fix is at the end.
+            plugin_failures = getattr(exc, "plugin_failures", None)
+            detail = str(exc) if plugin_failures else str(exc)[:500]
             if rollback["ok"]:
-                raise sc.ConfigError(
+                error = sc.ConfigError(
                     f"apply failed after web reconcile: {detail}; "
                     "rollback=succeeded (prior state and web runtime restored)"
-                ) from exc
-            rollback_detail = "; ".join(rollback.get("errors") or ())
-            raise sc.ConfigError(
-                f"apply failed after web reconcile: {detail}; "
-                f"rollback=failed ({rollback_detail}); manual recovery required"
-            ) from exc
+                )
+            else:
+                rollback_detail = "; ".join(rollback.get("errors") or ())
+                error = sc.ConfigError(
+                    f"apply failed after web reconcile: {detail}; "
+                    f"rollback=failed ({rollback_detail}); manual recovery required"
+                )
+            error.plugin_failures = plugin_failures
+            raise error from exc
 
         # Re-derive from live state instead of reusing the recorded URL: a
         # clean URL assigned AFTER this instance was registered (e.g. by a later

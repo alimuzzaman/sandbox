@@ -826,8 +826,8 @@ from this controller does the same, including `host stack` and `host apply`. Eac
 for its SSH round trip (it was 10, and a slow tailnet hop lost the release of a finished
 sync). A server-CLI command refused by a busy lock reports `server_cli_source_busy`
 (`acceptance: not_accepted`, `source_busy: true`) when Sandbox generated its request id;
-with your own `--request-id` it stays `server_cli_acceptance_unknown` (an earlier
-attempt with that id may have been accepted) and adds `source_busy: true`. Any other failure while publishing the source (the working directory is not a git checkout, the remote's Docker network capacity or storage floor refuses it) also happens before submission: with a generated request id it reports `acceptance: not_accepted` with its own code (an admission refusal's redacted envelope under `detail`, otherwise `server_cli_source_unavailable`); with your own `--request-id` it stays unknown. Two
+with your own `--request-id` the code is the same and `acceptance` is `unknown`, see
+[below](#a-server-cli-command-that-was-not-sent). Any other failure while publishing the source (the working directory is not a git checkout, the remote's Docker network capacity or storage floor refuses it) also happens before submission: with a generated request id it reports `acceptance: not_accepted` with its own code (an admission refusal's redacted envelope under `detail`, otherwise `server_cli_source_unavailable`). Two
 checkouts with the same directory name share one `deploy-src/<name>` tree and so one
 lock; give one of them `"deploySlug"` in its `sandbox.config.json`
 (docs/sandbox-config-reference.md) to publish it to its own tree. To do the same by hand:
@@ -846,6 +846,30 @@ removes the lock otherwise. A `complete` receipt means no process of that step s
 runs, not that the whole sync finished, so the tree may be half written: run the next
 sync (any job-start or apply re-materializes first). Once a sync takes the lock, a
 stale record for that path is dropped.
+
+### A server CLI command that was not sent
+
+`sb host ...`, `sb preview ...` and `sb secrets source-info|inspect --remote` on a joined
+remote send one job. When a step before the send fails, the reply names that step's cause,
+has `submitted: false`, and never uses `server_cli_acceptance_unknown`:
+
+| `code` | Cause |
+|---|---|
+| `server_cli_request_id_invalid` | `--request-id` is not 1 to 64 letters, digits, `.`, `_`, `:` or `-`. Nothing was read from the remote. `sb secrets` says `remote_metadata_request_invalid`. |
+| `server_cli_request_invalid` | the command cannot run as a server job, such as a `--timeout` out of range |
+| the error's own code, such as `remote_budget_exhausted` | the server's identity or contract could not be read |
+| `server_cli_execution_unavailable` | the same without an own code, a remote without the needed contract, or a local step that failed; `error` says which |
+| `server_cli_source_unavailable`, `server_cli_source_busy`, `remote_branch_diverged` | the source could not be published |
+
+`acceptance` is `not_accepted` when Sandbox made the request id: run the command again. With
+your own id a failure to read the server or publish the source keeps `acceptance: unknown`,
+because an earlier attempt with that id may have been accepted. Run it again with the same id:
+the server returns the first job and never runs the command twice.
+
+`server_cli_acceptance_unknown` means the job was sent and no valid receipt came back. Its
+`error` includes what the server or SSH answered. Inspect the request before you use a new id.
+
+`--timeout` on these host commands is the server job's deadline (default 900 seconds).
 
 ## Cancellation, retry, and cleanup
 

@@ -197,8 +197,8 @@ class DispatchTests(unittest.TestCase):
         self.lookup.assert_not_called()
         self.submit.assert_not_called()
 
-    def test_old_capability_and_unknown_effect_have_bounded_json_without_error_body(self):
-        marker = "untrusted-provider-or-transport-body"
+    def test_old_capability_and_unknown_effect_have_bounded_json_without_a_secret(self):
+        marker = "token=sk-live-SECRET123"
         for error, acceptance in ((sdk.ServerCLIUnavailable(marker), "not_accepted"),
                                   (sdk.ServerCLIEffectUnknown(marker), "unknown")):
             with self.subTest(acceptance=acceptance), patch.object(sdk, "dispatch_server_cli", side_effect=error) as submit:
@@ -223,7 +223,7 @@ class DispatchTests(unittest.TestCase):
         except RuntimeError as wrapped:
             error = wrapped
         for request_id, code, acceptance in ((None, "server_cli_source_busy", "not_accepted"),
-                                             ("original", "server_cli_acceptance_unknown", "unknown")):
+                                             ("original", "server_cli_source_busy", "unknown")):
             with self.subTest(request_id=request_id):
                 args = Namespace(**{**vars(self.args), "request_id": request_id})
                 def started(*_args, **_kwargs):
@@ -237,6 +237,7 @@ class DispatchTests(unittest.TestCase):
                 self.assertEqual((payload["code"], payload["acceptance"]), (code, acceptance))
                 self.assertTrue(payload["source_busy"])
                 self.assertIn("sb remote materialization inspect box", payload["error"])
+                self.assertIs(payload["submitted"], False)
 
     def test_a_failed_source_deployment_is_not_accepted_for_a_fresh_request(self):
         from sandbox.transports.remote_jobs import RemoteJobAdmissionError
@@ -246,7 +247,7 @@ class DispatchTests(unittest.TestCase):
                             (capacity, capacity.to_payload()["code"])):
             error.server_cli_not_submitted = True
             for request_id, expected in ((None, (code, "not_accepted")),
-                                         ("original", ("server_cli_acceptance_unknown", "unknown"))):
+                                         ("original", (code, "unknown"))):
                 with self.subTest(error=type(error).__name__, request_id=request_id):
                     args = Namespace(**{**vars(self.args), "request_id": request_id})
                     with patch.object(sdk, "dispatch_server_cli", side_effect=error):

@@ -7,8 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
-
-_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+from sandbox.jobs.models import validate_request_id
 
 
 def _source_commit(root: Path) -> str:
@@ -46,8 +45,11 @@ def dispatch_remote_metadata(args) -> bool:
             raise ValueError("remote_metadata_requires_remote")
         return False
 
-    if (not isinstance(request_id, str) or _REQUEST_ID.fullmatch(request_id) is None
-            or type(timeout) is not int or not 1 <= timeout <= 1800):
+    try:
+        validate_request_id(request_id)
+    except ValueError:
+        raise ValueError("remote_metadata_request_invalid") from None
+    if (type(timeout) is not int or not 1 <= timeout <= 1800):
         raise ValueError("remote_metadata_request_invalid")
     if not isinstance(args.source, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", args.source) is None:
         raise ValueError("remote_metadata_source_invalid")
@@ -83,23 +85,19 @@ def dispatch_remote_metadata(args) -> bool:
     source_commit = _source_commit(root)
 
     from sandbox.application.server_cli import dispatch_server_cli
-    from sandbox.hosting.server_cli_dispatch import _failure
+    from sandbox.hosting.server_cli_dispatch import _failure, report_dispatch_failure
 
     args._server_cli_request_id = request_id
     args._server_cli_submission_started = True
+    args._server_cli_source_root = str(root)
     try:
         receipt = dispatch_server_cli(
             remote, argv, project_dir=str(root), request_id=request_id,
             timeout_seconds=timeout, source_ref=source_commit,
         )
     except Exception as error:
-        args._server_cli_request_id = request_id
-        from sandbox.hosting.server_cli_dispatch import _tailnet_ssh_failure
         # The request id is always the caller's, so never provably fresh.
-        _tailnet_ssh_failure(args, error, fresh=False)
-        unknown = getattr(error, "code", None) != "server_cli_capability_unavailable"
-        _failure(args, "server_cli_acceptance_unknown" if unknown else
-                 "server_cli_execution_unavailable", unknown=unknown)
+        report_dispatch_failure(args, error, fresh=False)
     if (not isinstance(receipt, dict) or receipt.get("ok") is False
             or receipt.get("status") == "acceptance_unknown"):
         args._server_cli_request_id = request_id

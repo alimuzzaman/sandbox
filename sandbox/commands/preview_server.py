@@ -31,13 +31,8 @@ def dispatch_preview_if_selected(args):
     try:
         return _dispatch_preview_if_selected(args)
     except Exception as error:
-        from sandbox.hosting.server_cli_dispatch import _failure, _tailnet_ssh_failure
-        _tailnet_ssh_failure(args, error, fresh=not getattr(args, 'request_id', None))
-        unknown = bool(getattr(error, 'completion_unknown', False)) or (
-            bool(getattr(args, '_server_cli_submission_started', False))
-            and getattr(error, 'code', None) != 'server_cli_capability_unavailable')
-        _failure(args, 'server_cli_acceptance_unknown' if unknown else
-                 'server_cli_execution_unavailable', unknown=unknown)
+        from sandbox.hosting.server_cli_dispatch import report_dispatch_failure
+        report_dispatch_failure(args, error, fresh=not getattr(args, 'request_id', None))
 
 
 def _dispatch_preview_if_selected(args):
@@ -96,14 +91,9 @@ def _dispatch_preview_if_selected(args):
     from sandbox.hosting.server_cli_dispatch import _failure
     args._server_cli_request_id = request_id
     args._server_cli_submission_started = True
-    try:
-        receipt = dispatch_server_cli(args.remote, argv, project_dir=str(root),
-            request_id=request_id, timeout_seconds=900, required_capabilities=(CONTRACT,))
-    except Exception as error:
-        args._server_cli_request_id = request_id
-        unknown = getattr(error, 'code', None) != 'server_cli_capability_unavailable'
-        _failure(args, 'server_cli_acceptance_unknown' if unknown else
-                 'server_cli_execution_unavailable', unknown=unknown)
+    args._server_cli_source_root = str(root)
+    receipt = dispatch_server_cli(args.remote, argv, project_dir=str(root),
+        request_id=request_id, timeout_seconds=900, required_capabilities=(CONTRACT,))
     if not isinstance(receipt, dict) or receipt.get('ok') is False or receipt.get('status') == 'acceptance_unknown':
         args._server_cli_request_id = request_id
         unknown = not isinstance(receipt, dict) or receipt.get('acceptance') != 'not_accepted'

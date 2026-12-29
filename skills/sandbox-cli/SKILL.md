@@ -93,7 +93,7 @@ sb host stack ttl --remote <R> --name <slug> --ttl 14d --confirm
 ```
 
 - On a joined remote, mutating `sb host ...` actions print a job receipt (`not_accepted` is
-  safe to rerun). `--wait` on `stack up|down` and `apply` prints the final result instead.
+  safe to rerun; `submitted: false` with your own `--request-id` is safe with the same id). `--wait` on `stack up|down` and `apply` prints the final result instead.
   `host status --name` and `host plan --name` always wait and print the answer (exit 75:
   still running). `host stack list` and `host status --all` read the server directly: no
   job, no receipt. Default TTL 3 days.

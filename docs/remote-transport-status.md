@@ -305,7 +305,7 @@ remain identical. A recovery plan is bound to the current installed revision.
 Historical timeout records are preserved. New parent-deadline cancellation can
 transition to `timed_out`, with cessation evidence recorded after owned work stops.
 
-On a joined Tailscale registration, `host plan`, `host status`,
+On a joined Tailscale registration, `host plan`, `host status`, server-recorded `host diagnose`,
 `host stack up --plan|--confirm`, the other mutating remote `host stack` actions,
 `host recover`, `host retire-delivery`, `host refresh-front-door` and `host destroy`
 use the installed retained server CLI.
@@ -321,10 +321,21 @@ On the host itself, `host stack list --here` reads that store and the host's own
 records, also without a job.
 Their existing plan/confirmation requirements still apply in the receiver.
 
-Commands the server answers from its own records also run outside a Git checkout:
+`host status --remote R --name STACK` and `host diagnose --remote R --name STACK`
+use the server's stack record and rendered manifest. They run from any directory
+without uploading caller files or sharing a source workspace. With `--target
+PROJECT/ENVIRONMENT`, the same server-record route applies when the current
+directory has no hosting manifest and no source is explicitly selected. A local
+manifest with `--target`, an explicit `--project-dir`, or an environment-only
+selection keeps the command's checkout-based behavior. If a server record is
+missing, check `sb host stack list --remote R --json` or the original apply job
+named in the refusal. For a missing rendered worktree, the refusal gives the
+read-only `host stack repair-source` plan command.
+
+Other commands the server answers from its own records also run outside a Git checkout:
 `host tailnet-name --server-held`, `host destroy`, `host stack down|sweep|reap`, and
-`host plan|status|refresh-front-door|retire-delivery` with `--name`, or with
-`--target` in a folder that has no `sandbox.hosting.yml`. There nothing is uploaded:
+`host plan|refresh-front-door|retire-delivery` with `--name`, or with `--target`
+in a folder that has no `sandbox.hosting.yml`. There nothing is uploaded:
 the job runs in the server's own `$SANDBOX_HOME/runtime/hosting/here`, and any number
 of them run at the same time. Inside a checkout they upload it, and one server job at a
 time can use that copy: a second command is refused with `workspace_busy`, "Not
@@ -337,13 +348,12 @@ upload, the copy into the job's folder, or the server's `runtime/hosting/here` f
 `host status --remote R` with no target, in a folder with no
 `sandbox.hosting.yml`, is `host status --all`, inside a checkout too.
 `host plan --name STACK` resolves the server's recorded rendered manifest.
-`host status --target PROJECT/ENVIRONMENT` reads the selected server's record;
-it does not require a controller-local hosting record.
-They return the original durable acceptance receipt, not the command result, with three
-exceptions. `host status --name`, `host plan --name` and `host tailnet-name list
---server-held` wait up to 480 seconds and print the answer; with `--json` it is one
-document that also has the `job_id`. They exit 0 with the answer, 1 when the command
-failed, and 75 when the job is still running (run the printed `resume_cmd`).
+`host status --name`, server-recorded `host diagnose`, `host plan --name`, and
+`host tailnet-name list --server-held` wait up to 480 seconds and print the answer.
+With `--json`, the answer is one document that includes `job_id`. They exit 0 with
+the answer, 1 on failure, and 75 when the job is still running (run the printed
+`resume_cmd`). Other retained commands return the original durable acceptance receipt
+by default.
 
 The server keeps a workspace record for each command that ran without a source. It is
 removed with the job's logs, 7 days after the job ended, and never while the job or a

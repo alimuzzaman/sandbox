@@ -772,6 +772,25 @@ class UnansweredProcessListTests(unittest.TestCase):
                          ("timed_out", "deadline_exceeded"), result)
         self.assertEqual(JobScheduler(self.repo).active(), [])
 
+    def test_a_group_killed_just_before_the_stop_signal_still_ends_as_requested(self):
+        # ``job-cancel --force`` signals the group itself, so the supervisor can
+        # find only an unreaped zombie. Darwin refuses that signal with EPERM.
+        signal_group, signals = supervisor._signal_group, []
+
+        def signal(pgid, number):
+            signals.append(number)
+            os.killpg(pgid, 9)
+            while supervisor._group_running(pgid) is not False:
+                time.sleep(0.02)
+            return signal_group(pgid, number)
+
+        with patch.object(supervisor, "_signal_group", side_effect=signal):
+            snap, result = NormalExitCessationTests.run_job(self, "exec sleep 60", deadline=1)
+        self.assertEqual(signals, [15])
+        self.assertEqual((snap["lifecycle"], snap["termination_reason"]),
+                         ("timed_out", "deadline_exceeded"), result)
+        self.assertEqual(JobScheduler(self.repo).active(), [])
+
     def test_a_ps_that_never_answers_is_never_proof_that_the_group_stopped(self):
         from unittest.mock import Mock
         signals = []

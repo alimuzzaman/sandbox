@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -175,17 +176,20 @@ def _operator_terminal():
 def create_share(remote_name: str, *, stack: str | None = None, target: str | None = None,
                  name: str | None = None, project_dir: str | None = None, environment: str | None = None,
                  entry: str | None = None, path: str | None = None, ttl: object = None,
-                 uses: object = None, email: str | None = None, caller: str = "cli") -> dict:
+                 uses: object = None, email: str | None = None, caller: str = "cli", inbox: bool = False) -> dict:
     """Mint a share link and return the ``create`` result (contracts/cli.md).
 
     ``caller`` is ``cli``, ``mcp`` or ``panel``. Only ``cli`` may fall back to the
     terminal when the target has not opted in to agent-made links.
     """
+    if inbox:
+        share.check_inbox_options(entry=entry, path=path, email=email)
+    whole_stack = bool(stack) and not inbox
     joined = server_share.joined_entry(remote_name, target=target, name=name, stack=stack)
     if joined is not None:
         return _create_joined(remote_name, joined, target=target, name=name, stack=stack, project_dir=project_dir,
                               environment=environment, entry=entry, path=path, ttl=ttl, uses=uses,
-                              email=email, caller=caller)
+                              email=email, caller=caller, inbox=inbox)
     found = None
     label = target or (f"stack:{stack}" if stack else name) or "unresolved"
     request = None
@@ -195,7 +199,7 @@ def create_share(remote_name: str, *, stack: str | None = None, target: str | No
         if os.environ.get(JOB_ENV):
             raise ShareRefusal("job_output_refused",
                                "a durable job stores its output, and a share link must not land there")
-        if stack:
+        if whole_stack:
             for previous in fanout.recorded(remote_name, stack=stack):
                 if previous.phase not in ("active", "revoked", "expired"):
                     cleanup = fanout.revoke_attempt(previous)
@@ -206,21 +210,26 @@ def create_share(remote_name: str, *, stack: str | None = None, target: str | No
         found = resolve_target(remote_name, target=target, name=name, stack=stack,
                                project_dir=project_dir, environment=environment)
         label = found.label
-        declaration = (found.validated.get("login_service") or {}) if stack else _declaration(found)
-        if not stack:
+        declaration = (found.validated.get("login_service") or {}) if whole_stack else _declaration(found)
+        if not whole_stack:
             login.assert_applicable(declaration, now=time.time())
-        name_ = (entry or share.SHARE_ENTRY) if stack else _entry_name(declaration, entry)
-        if stack and path is not None:
+        if whole_stack and path is not None:
             raise ShareRefusal("share_options_conflict", "--path does not apply to a stack page")
         if email is not None and not stack:
             raise ShareRefusal("share_options_conflict", "--email applies only to --stack")
-        request = share.LinkRequest(
-            entry=name_, kind="stack" if stack else "site",
-            scope=share.STACK_PAGE_PATH if stack else share.validate_scope(path),
-            ttl_seconds=share.parse_ttl(ttl), uses=share.parse_uses(uses))
-        agent_mint = False if stack else bool((login.share_declaration(declaration) or {}).get("agent_mint"))
+        if inbox:
+            if not login.mail_upstream(declaration):
+                raise ShareRefusal("mail_share_unavailable", "this share gate does not serve Mailpit")
+            request = share.mail_request(ttl=ttl, uses=uses)
+        else:
+            request = share.LinkRequest(
+                entry=(entry or share.SHARE_ENTRY) if whole_stack else _entry_name(declaration, entry),
+                kind="stack" if whole_stack else "site",
+                scope=share.STACK_PAGE_PATH if whole_stack else share.validate_scope(path),
+                ttl_seconds=share.parse_ttl(ttl), uses=share.parse_uses(uses))
+        agent_mint = bool((login.share_declaration(declaration) or {}).get("agent_mint"))
         terminal = None
-        if not agent_mint and not stack:
+        if not agent_mint and not whole_stack:
             if caller != "cli" or os.environ.get(CALLER_ENV):
                 raise ShareRefusal(
                     "agent_mint_not_enabled",
@@ -232,7 +241,7 @@ def create_share(remote_name: str, *, stack: str | None = None, target: str | No
                     "terminal_required",
                     "this target does not allow agent-made links, so the link is shown only on the "
                     "owner's terminal; set `share.agent_mint: true` to return it in --json")
-        if stack:
+        if whole_stack:
             result = fanout.create(found, request, email=email, requested_entry=entry,
                                    require_opt_in=caller == "panel")
             if result.get("ok") is False:
@@ -241,7 +250,7 @@ def create_share(remote_name: str, *, stack: str | None = None, target: str | No
                 return result
         else:
             result = _mint_locked(found, request, None)
-        if stack:
+        if whole_stack:
             from dataclasses import replace
             request = replace(request, entry=result["entry"])
         minted = result.pop("_minted")
@@ -287,7 +296,7 @@ def _joined(op: str, remote_name: str, label: str, run) -> dict:
 
 
 def _create_joined(remote_name, entry_record, *, target, name, stack=None, project_dir, environment, entry, path,
-                   ttl, uses, email, caller) -> dict:
+                   ttl, uses, email, caller, inbox=False) -> dict:
     """``create`` for a target the joined server records: the token stays here."""
     def run(fields):
         server_share.check_selectors(remote_name=remote_name, target=target, name=name, stack=stack,
@@ -304,10 +313,14 @@ def _create_joined(remote_name, entry_record, *, target, name, stack=None, proje
                 remote_name, entry_record, "create", target=target, name=name, stack=stack,
                 environment=environment, entry=entry, path=None if (stack or path is None) else scope,
                 ttl=None if ttl is None else ttl_seconds, uses=use_limit, email=email,
-                token_sha256=share.token_hash(token), agent_link=terminal is None)
+                token_sha256=share.token_hash(token), agent_link=terminal is None,
+                **({"inbox": True} if inbox else {}))
             fields.update(target=reply["target"], entry=reply["entry"])
             if reply.get("link_id") != share.short_link_id(token):
                 raise ShareRefusal("share_failed", "the server did not confirm this link")
+            if inbox and (reply.get("entry"), reply.get("kind"), reply.get("scope")) != (
+                    share.SHARE_ENTRY, "mail", share.MAIL_PATH_PREFIX):
+                raise ShareRefusal("share_failed", "the server did not confirm the read-only inbox scope")
             result = {key: reply.get(key) for key in (
                 "target", "entry", "kind", "scope", "expires_at", "expires_clamped", "uses", "hostname",
                 "link_id")}
@@ -340,6 +353,22 @@ def _mint_locked(found: ShareTarget, request: share.LinkRequest, stack_record: d
 
     def mint(_current, _save):
         minted = new_link(found.validated, request)
+        if request.kind == "mail":
+            from sandbox.commands.hosting import _remote_checked
+            from sandbox.hosting.share import controller
+
+            gate = controller.locate(fanout.target(found), found.entry)
+            if not gate.gate or gate.gate_source != login._runtime_source():
+                raise ShareRefusal("share_protocol_unsupported",
+                                   "the running gate must match this Sandbox revision; reapply the stack")
+            command = shlex.join(["docker", "exec", "-i", gate.gate,
+                                  *login.site_argv("mint", request.entry, source=gate.gate_source)])
+            payload = json.dumps({"link": share.link_record(request, minted), "stack": None,
+                                  "config_digest": login.applied_config_digest(found.validated)}, sort_keys=True)
+            reply = login.parse_site_reply(_remote_checked(found.entry, command, timeout=60, input_data=payload))
+            if reply.get("id") != minted.link_id:
+                raise ShareRefusal("share_failed", "the gate did not confirm the inbox link")
+            return minted
         page = None
         if stack_record is not None:
             # The key is named for the link, so revoking the link can find and delete it.
@@ -364,14 +393,16 @@ def _mint_locked(found: ShareTarget, request: share.LinkRequest, stack_record: d
 
 def list_shares(remote_name: str, *, target: str | None = None, name: str | None = None,
                 stack: str | None = None, project_dir: str | None = None,
-                environment: str | None = None, entry: str | None = None) -> dict:
+                environment: str | None = None, entry: str | None = None, inbox: bool = False) -> dict:
+    if inbox:
+        share.check_inbox_options(entry=entry)
     joined = server_share.joined_entry(remote_name, target=target, name=name, stack=stack)
     if joined is not None:
         def run(fields):
             server_share.check_selectors(remote_name=remote_name, target=target, name=name, stack=stack,
                                          project_dir=project_dir)
             reply = server_share.call(remote_name, joined, "list", target=target, name=name, stack=stack,
-                                      environment=environment, entry=entry)
+                                      environment=environment, entry=entry, **({"inbox": True} if inbox else {}))
             fields.update(target=reply["target"], entry=reply["entry"])
             return {"ok": True, "target": reply["target"], "entry": reply["entry"],
                     "links": list(reply["links"]), "sessions": list(reply["sessions"])}
@@ -381,13 +412,18 @@ def list_shares(remote_name: str, *, target: str | None = None, name: str | None
     try:
         if sum(bool(value) for value in (target, name, stack)) > 1:
             raise ShareRefusal("share_options_conflict", "pass at most one of --target, --name or --stack")
-        if stack:
+        if stack and not inbox:
             rows = fanout.recorded(remote_name, stack=stack)
         found = resolve_target(remote_name, target=target, name=name, stack=stack,
                                project_dir=project_dir, environment=environment)
         label = found.label
-        name_ = _entry_name(_declaration(found), entry)
-        reply = located(found).manage("list", name_)
+        name_ = _entry_name(_declaration(found), share.SHARE_ENTRY if inbox else entry)
+        if inbox:
+            from sandbox.hosting.share import controller
+
+            reply = controller.locate(fanout.target(found), found.entry).manage("list", name_, share.MAIL_ENTRY)
+        else:
+            reply = located(found).manage("list", name_)
         if reply.get("ok") is not True or not isinstance(reply.get("links"), list) or not isinstance(reply.get("sessions"), list):
             raise ShareRefusal("share_list_unavailable", "current gate grants could not be confirmed")
     except Exception as exc:  # noqa: BLE001
@@ -403,7 +439,7 @@ def list_shares(remote_name: str, *, target: str | None = None, name: str | None
     incomplete = any(row.phase not in ("active", "revoked", "expired") for row in rows)
     return {"ok": not incomplete, "target": label, "entry": name_, "links": list(reply.get("links") or []),
             "sessions": list(reply.get("sessions") or []),
-            **({"attempts": [fanout.summary(row) for row in rows]} if stack else {}),
+            **({"attempts": [fanout.summary(row) for row in rows]} if stack and not inbox else {}),
             **({"partial_reasons": ["durable_cleanup_pending"]} if incomplete else {})}
 
 
@@ -491,7 +527,7 @@ def revoke_on_gate(found: ShareTarget, name: str, link_id: str, *, runtime) -> d
         if exc.code != "site_link_unknown" or link_id.startswith("s-"):
             raise
         reply = None
-    keys = runtime.remove_legacy_wordpress(link_id)
+    keys = 0 if (reply or {}).get("kind") == "mail" else runtime.remove_legacy_wordpress(link_id)
     if reply is None:
         if not keys:
             raise login.LoginServiceError("site_link_unknown", "no live share link or session has that id")
@@ -535,9 +571,12 @@ def _check_recorded_revoke_selectors(remote_name: str, attempt, *, target: str |
 
 def revoke_share(remote_name: str, link_id: str, *, target: str | None = None, name: str | None = None,
                  stack: str | None = None, project_dir: str | None = None,
-                 environment: str | None = None, entry: str | None = None, caller: str = "cli") -> dict:
+                 environment: str | None = None, entry: str | None = None, caller: str = "cli",
+                 inbox: bool = False) -> dict:
+    if inbox:
+        share.check_inbox_options(entry=entry)
     joined = server_share.joined_entry(remote_name, target=target, name=name, stack=stack)
-    if joined is not None and isinstance(link_id, str) and share.LINK_ID_RE.fullmatch(link_id) \
+    if not inbox and joined is not None and isinstance(link_id, str) and share.LINK_ID_RE.fullmatch(link_id) \
             and fanout.recorded(remote_name, link_id=link_id):
         # A link a retained fanout attempt owns is revoked there in full (child
         # grants, sessions and keys), never only on the parent gate.
@@ -549,7 +588,8 @@ def revoke_share(remote_name: str, link_id: str, *, target: str | None = None, n
             if not isinstance(link_id, str) or not share.REVOKE_TARGET_RE.fullmatch(link_id):
                 raise ShareRefusal("site_link_unknown", "pass a link id (l-...), a session id (s-...), or all")
             reply = server_share.call(remote_name, joined, "revoke", target=target, name=name, stack=stack,
-                                      environment=environment, entry=entry, link_id=link_id)
+                                      environment=environment, entry=entry, link_id=link_id,
+                                      **({"inbox": True} if inbox else {}))
             fields.update(target=reply["target"], entry=reply["entry"])
             return {"ok": True, "target": reply["target"], "entry": reply["entry"], "link_id": link_id,
                     **{key: reply.get(key, 0) for key in ("revoked_links", "revoked_sessions", "revoked_keys")}}
@@ -558,7 +598,7 @@ def revoke_share(remote_name: str, link_id: str, *, target: str | None = None, n
     try:
         if sum(value is not None for value in (target, name, stack)) > 1:
             raise ShareRefusal("share_options_conflict", "pass at most one of --target, --name or --stack")
-        if isinstance(link_id, str) and share.LINK_ID_RE.fullmatch(link_id):
+        if not inbox and isinstance(link_id, str) and share.LINK_ID_RE.fullmatch(link_id):
             # Find the retained original by ID first; a conflicting --stack must
             # be refused, not hide the row and fall through to a current runtime.
             rows = fanout.recorded(remote_name, link_id=link_id)
@@ -573,7 +613,7 @@ def revoke_share(remote_name: str, link_id: str, *, target: str | None = None, n
                        outcome="ok" if result["ok"] else "refused", link_id=link_id,
                        code=None if result["ok"] else "share_cleanup_pending", entry=entry)
                 return result
-        if stack and link_id == "all":
+        if stack and link_id == "all" and not inbox:
             result = _revoke_stack_all(remote_name, stack, entry=entry)
             _audit(None, "revoke", remote_name=remote_name, target_label=f"stack:{stack}", entry=entry,
                    outcome="ok" if result["ok"] else "refused", link_id="all",
@@ -584,10 +624,17 @@ def revoke_share(remote_name: str, link_id: str, *, target: str | None = None, n
         found = resolve_target(remote_name, target=target, name=name, stack=stack,
                                project_dir=project_dir, environment=environment)
         label = found.label
-        name_ = _entry_name(_declaration(found), entry)
+        name_ = _entry_name(_declaration(found), share.SHARE_ENTRY if inbox else entry)
         # No writer lock, lease or applied-policy check: revoke is idempotent,
         # and an apply must never hold a link open (see fanout.cleanup).
-        reply = revoke_on_gate(found, name_, link_id, runtime=located(found))
+        if inbox:
+            from sandbox.hosting.share import controller
+
+            runtime = controller.locate(fanout.target(found), found.entry)
+        else:
+            runtime = located(found)
+        reply = (runtime.manage("revoke", name_, link_id, share.MAIL_ENTRY) if inbox
+                 else revoke_on_gate(found, name_, link_id, runtime=runtime))
     except Exception as exc:  # noqa: BLE001
         refusal = _refusal_from(exc)
         _audit(found, "revoke", remote_name=remote_name, target_label=label, outcome="refused",
@@ -690,6 +737,10 @@ def cmd_host_share(args) -> None:
                 "stack": getattr(args, "stack", None), "project_dir": getattr(args, "project_dir", None),
                 "environment": getattr(args, "environment", None), "entry": getattr(args, "entry", None)}
     try:
+        if getattr(args, "inbox", False):
+            share.check_inbox_options(entry=selector["entry"], path=getattr(args, "share_path", None),
+                                      email=getattr(args, "email", None))
+            selector["inbox"] = True
         if verb == "create":
             result = create_share(args.remote, path=getattr(args, "share_path", None),
                                   ttl=getattr(args, "ttl", None), uses=getattr(args, "uses", None),

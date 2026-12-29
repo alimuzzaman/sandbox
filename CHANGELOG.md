@@ -8,10 +8,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Operations
+- Concurrent first uses of `sb run` recognize the directory just initialized by a peer. Unmarked nonempty directories remain protected.
+- On macOS Python builds without `waitid`, follow preparation observes process exit through kqueue and retains the process group until cleanup.
+- Feedback list and count reads load only their command module. Help and parser errors still use the complete command catalog.
+- Dashboard instance rows reuse action markup for running and stopped instances.
+- Python fixtures avoid repeated discovery and stop local test servers promptly. The optional [suite profiler](tests/README.md#measure-suite-time) checks worker results against full discovery.
+- WordPress deploys preserve configured plugin paths. Refreshed remote checkouts keep nested WordPress sources visible through stable read-only mounts. Apply once to an existing instance to replace its old nested mounts.
+- The dashboard offers Workspace, Infrastructure and Native layouts, keyboard search and durable run history.
+- Named remote status and diagnosis can read the server record from an unrelated checkout. Follow failures show the failed phase and the read-only recovery lookup.
+- Compose worktrees share a deploy name. Pin an existing worktree deployment with `deploySlug`. New hosted Compose networks use assigned development ranges and refuse conflicting subnets while retaining the recorded grants.
+- Control protocol 41 records the updated job and workspace contracts. Remote inbox sharing requires a server advertising `host.share-mail-here.v1`.
 - Remote instance deletion accepts the full Compose workspace name printed by `ensure`. A dry run validates the name too.
 - Job listings show the operation and time spent waiting and running. Missing metrics return a structured error. Remote readiness distinguishes the scheduler, stack and storage limits. Storage status reports when an older scan accounts for more than current disk usage.
 - Hosted logs hide WordPress password prompts. Explicit installs explain when the source lacks a required lock file.
 - Update remotes to control protocol 40 to use the new job responses.
+- `sb job-cancel --force`, a deadline or a stall stop on macOS no longer ends a job as `failed` with `supervisor_error` when its processes exit just before the stop signal. The job ends as `cancelled` or `timed_out`.
+- `sb remote docker-pool --recover-interrupted` recognises running containers. Before, it compared short with full container IDs, started containers that already ran and reported them as missing.
+- Storing and reading job output no longer slows down with the square of the number of output chunks. The job writer keeps its counts and hashes between writes, and `job-output` seeks to its cursor or tail instead of reading the whole index. Files, cursors and pages are unchanged, so logs of older jobs stay readable.
 
 ### Added
 - `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input. `--stdin-wait SECONDS` (at most 30) waits longer for the first byte of a slow producer. `sb wp --remote R --stack S` takes both.
@@ -73,6 +86,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `sb host exec` on a joined remote says why it failed. A refusal names the step and cause (`step: identity`, `cause: remote_unreachable`) and the next command, instead of `Server exec is unavailable`. A read-only step that fails for a passing reason is tried once more; nothing is repeated after the request was sent. A lost receipt or result says that the command may have run and prints the commands that find the job and read its output.
 - A `sb host exec` command stopped at `--timeout` reports `host_exec_timeout`, not `host_exec_capture_unavailable`. Migrate the remote to get this. A job that was stopped or cancelled ends the wait at once with its own code. Output that could not be written because its reader stopped is `host_exec_output_write_failed`, with the command's exit code.
 - `host_exec_unknown_service` lists the running services, `remote_unknown` lists the registered remotes, and a usage refusal names the missing option. A plain target used outside its checkout asks for `--project-dir`, and a stack whose source repository moved names the repair command.
+- Mailpit inbox shares require the running gate to verify that its configured Mailpit service serves the inbox list under `/mail/` before issuing a link. If the check fails, the CLI and panel show the required webroot.
 - `sb plugin-check` names the reason when its instance could not start, checks the instance given with `--instance` or `--label`, and removes the containers, networks and volumes of an earlier archive run that was killed.
 - A full disk on a remote server is named (`remote_disk_full`) instead of being reported as a lock problem.
 - `sb remote readiness` has a `jobs` row: it no longer looks ready when the server would refuse a job.

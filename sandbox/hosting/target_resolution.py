@@ -8,7 +8,10 @@ recorded for that remote in this controller's hosting state.
 """
 from __future__ import annotations
 
+import os
 import re
+import shlex
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -206,11 +209,29 @@ def _stack_record(registry: dict, remote_name: str, *, slug: str | None = None,
     return matches[0] if matches else None
 
 
-def _stack_directory(record: dict) -> str:
+def _stack_directory(record: dict, *, server_listing: str | None = None) -> str:
     slug = str(record.get("slug") or "")
     expected = stack_registry.stack_dir(slug)
-    manifest = Path(record.get("manifest") or expected / stack_template.MANIFEST_NAME)
-    if manifest.resolve() != (expected / stack_template.MANIFEST_NAME).resolve():
+    expected_manifest = expected / stack_template.MANIFEST_NAME
+    locator = record.get("manifest") or str(expected_manifest)
+    if not isinstance(locator, str):
+        raise TargetRefusal(TARGET_INVALID, f"stack {slug} has an invalid manifest location")
+    manifest = Path(locator)
+    if server_listing is not None:
+        if manifest != expected_manifest:
+            raise TargetRefusal(TARGET_INVALID, f"stack {slug} records a manifest outside its runtime directory")
+        for path, is_directory in ((expected.parent, True), (expected, True), (manifest, False)):
+            try:
+                details = path.lstat()
+            except OSError:
+                raise TargetRefusal(TARGET_UNKNOWN, f"server stack {slug} has no readable rendered manifest; "
+                                    f"check `{server_listing}` and the last apply job") from None
+            if (details.st_uid != os.geteuid() or details.st_mode & 0o022
+                    or (is_directory and not stat.S_ISDIR(details.st_mode))
+                    or (not is_directory and (not stat.S_ISREG(details.st_mode) or details.st_nlink != 1))):
+                raise TargetRefusal(TARGET_INVALID, f"server stack {slug} has an unsafe rendered manifest path")
+        return str(expected)
+    if manifest.resolve() != expected_manifest.resolve():
         raise TargetRefusal(
             TARGET_INVALID, f"stack {slug} records a manifest outside its runtime directory")
     if not manifest.is_file():
@@ -228,16 +249,24 @@ _ELSEWHERE = ("; a target another controller applied resolves only there: run th
 
 def resolve(remote_name: str | None, *, target: str | None = None, name: str | None = None,
             project_dir: str | None = None, environment: str | None = None,
-            state: dict | None = None, registry: dict | None = None) -> ResolvedTarget:
+            state: dict | None = None, registry: dict | None = None,
+            server_records_only: bool = False) -> ResolvedTarget:
     """Return the recorded target named by ``target`` or stack ``name``."""
     if not remote_name:
         raise TargetRefusal(TARGET_INVALID, "--remote is required with --target or --name")
     if bool(target) == bool(name):
         raise TargetRefusal(TARGET_INVALID, "pass exactly one of --target or --name")
+    server_listing = (shlex.join(["sb", "host", "stack", "list", "--remote", remote_name, "--json"])
+                      if server_records_only else None)
     registry = stack_registry.read() if registry is None else registry
     if name:
+        if server_records_only and not _SLUG_RE.fullmatch(name):
+            raise TargetRefusal(TARGET_INVALID, "--name must be a recorded stack slug")
         record = _stack_record(registry, remote_name, slug=name)
         if record is None:
+            if server_listing is not None:
+                raise TargetRefusal(TARGET_UNKNOWN, f"the server has no recorded stack named {name}; "
+                                    f"check `{server_listing}`")
             raise TargetRefusal(
                 TARGET_UNKNOWN,
                 f"no stack named {name!r} is recorded for remote {remote_name}; "
@@ -246,11 +275,24 @@ def resolve(remote_name: str | None, *, target: str | None = None, name: str | N
     else:
         project, env = parse_target(target)
         record = _stack_record(registry, remote_name, project=project, environment=env)
+        if record is None and server_listing is not None:
+            raise TargetRefusal(TARGET_UNKNOWN, f"the server has no recorded stack for {project}/{env}; "
+                                f"check `{server_listing}` or pass the original project's --project-dir "
+                                "for a target applied from a checkout")
     if environment and environment != env:
         raise TargetRefusal(
             TARGET_INVALID, f"--environment {environment} does not match target {project}/{env}")
     state = hosting.load_host_state() if state is None else state
     if f"{remote_name}/{project}/{env}" not in (state.get("hosts") or {}):
+        if server_listing is not None:
+            last_apply = record.get("last_apply")
+            job_id = last_apply.get("job_id") if isinstance(last_apply, dict) else None
+            if isinstance(job_id, str) and re.fullmatch(r"(?:[0-9a-f]{16}|[0-9a-f]{32})", job_id):
+                follow_up = shlex.join(["sb", "job-status", job_id, "--remote", remote_name, "--json"])
+            else:
+                follow_up = server_listing
+            raise TargetRefusal(TARGET_UNKNOWN, f"the server has no apply record for {project}/{env}; "
+                                f"check `{follow_up}`")
         hint = (f"; stack {record.get('slug')} has no successful apply yet (`sb host stack list`)"
                 if record is not None else "")
         raise TargetRefusal(
@@ -260,7 +302,7 @@ def resolve(remote_name: str | None, *, target: str | None = None, name: str | N
     if record is not None:
         return ResolvedTarget(
             remote=remote_name, project=project, environment=env, kind="stack",
-            project_dir=_stack_directory(record), slug=str(record["slug"]),
+            project_dir=_stack_directory(record, server_listing=server_listing), slug=str(record["slug"]),
             last_apply_job_id=(record.get("last_apply") or {}).get("job_id") or None)
     directory = str(Path(project_dir or ".").resolve())
     if not Path(directory).is_file() and not (Path(directory) / "sandbox.hosting.yml").is_file():

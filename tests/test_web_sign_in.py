@@ -69,8 +69,8 @@ class OwnerSignInTest(unittest.TestCase):
     def request(self):
         from sandbox.hosting import owner_panel_gate as gate
         value = object.__new__(gate.PanelRequest)
-        for key, item in zip(("action", "remote", "stack", "link_id", "_seal"),
-                             ("create", "r", "demo", None, gate._SEAL)):
+        for key, item in zip(("action", "remote", "stack", "link_id", "entry", "_seal"),
+                             ("create", "r", "demo", None, None, gate._SEAL)):
             object.__setattr__(value, key, item)
         return value
 

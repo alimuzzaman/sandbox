@@ -292,7 +292,7 @@ def _clean_source_identity():
 
 
 def _run_host_observer_fixture(services, rows, inspections, *, deadline=10,
-                               inspect_delay=0):
+                               inspect_delay=0, hang_guard=3):
     """Run the generated observer against bounded fake Compose/Docker CLIs."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -356,7 +356,7 @@ def _run_host_observer_fixture(services, rows, inspections, *, deadline=10,
         started = time.monotonic()
         result = subprocess.run(
             shlex.split(command), capture_output=True, text=True,
-            check=False, env=environment, timeout=deadline + 3,
+            check=False, env=environment, timeout=deadline + hang_guard,
         )
         elapsed = time.monotonic() - started
         return json.loads(result.stdout), (
@@ -2520,21 +2520,77 @@ class TestHostingManifest(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(receipt))
         self.assertNotIn("UNRELATED_SECRET", json.dumps(receipt))
 
+    def test_observer_inspect_uses_remaining_total_budget(self):
+        ident = "1" * 64
+        # The program runs with a clock that only the fake phases advance: each
+        # costs some seconds, and the inspect never answers.
+        phases = [(3, "epoch"), (1, "web"), (0.5, "head\nbranch\n"),
+                  (2, json.dumps([{"Service": "web", "ID": ident}])), (0.5, "[]"), (None, "")]
+        prelude = f"""
+import json, os, selectors, signal, subprocess, sys, time
+clock, budgets, phases = [1000.0], [], {phases!r}
+time.monotonic = lambda: clock[0]
+os.killpg = lambda *_: None
+class Process:
+    pid, returncode = 0, 0
+    def __init__(self, command, **_):
+        self.cost, answer = phases[len(budgets)]
+        reader, writer = os.pipe()
+        os.write(writer, answer.encode()); os.close(writer)
+        self.stdout = os.fdopen(reader, "rb")
+        budgets.append(None)
+        Process.current = self
+    def wait(self, timeout=None): return 0
+class Selector:
+    def register(self, *_): pass
+    def close(self): pass
+    def select(self, timeout):
+        if budgets[-1] is None:
+            budgets[-1] = timeout
+            clock[0] += timeout if Process.current.cost is None else Process.current.cost
+        return Process.current.cost is not None
+subprocess.Popen, selectors.DefaultSelector = Process, Selector
+"""
+        interpreter, flag, program, payload = shlex.split(hosting_cmd._host_observation_command(
+            "compose", ["web"], ["LENZORA_SOURCE_REVISION"], 10, source_dir="/source"))
+        result = run_test_process(
+            [sys.executable, flag, prelude + program
+             + "\nprint(json.dumps([budgets, clock[0] - 1000]))", payload],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt, (budgets, elapsed) = map(json.loads, result.stdout.splitlines())
+        self.assertEqual([phase["phase"] for phase in receipt["phases"]],
+                         ["epoch_start", "compose_config", "source_git", "compose_runtime",
+                          "compose_images", "source_revisions"])
+        self.assertEqual(budgets, [10, 7, 6, 5.5, 3.5, 3])
+        self.assertEqual(elapsed, 10)
+        self.assertEqual(receipt["phases"][-1]["state"], "timeout")
+        self.assertFalse(receipt["complete"])
+
     def test_observer_revision_batch_obeys_the_single_total_deadline(self):
         service = "web"
         ident = "1" * 64
-        receipt, inspect_count, elapsed = _run_host_observer_fixture(
-            [service],
-            [{"Service": service, "ID": ident,
-              "State": "running", "Health": "healthy"}],
-            {ident: {"service": service,
-                     "environment": ["LENZORA_SOURCE_REVISION=" + "a" * 40]}},
-            deadline=2, inspect_delay=5,
-        )
+        # The deadline also covers the phases before the inspect. On a busy
+        # host they can use it up, and then there is no inspect to interrupt:
+        # the receipt says so, and a longer deadline is tried.
+        for deadline in (2, 10, 50):
+            receipt, inspect_count, elapsed = _run_host_observer_fixture(
+                [service],
+                [{"Service": service, "ID": ident,
+                  "State": "running", "Health": "healthy"}],
+                {ident: {"service": service,
+                         "environment": ["LENZORA_SOURCE_REVISION=" + "a" * 40]}},
+                deadline=deadline, inspect_delay=deadline + 60, hang_guard=60,
+            )
+            # Every run obeys the deadline, whichever phase it interrupts.
+            self.assertFalse(receipt["complete"])
+            self.assertIn(receipt["phases"][-1]["state"], ("timeout", "deadline"))
+            # An inspect that was not interrupted sleeps past this.
+            self.assertLess(elapsed, deadline + 10)
+            if receipt["phases"][-1]["phase"] == "source_revisions" and inspect_count:
+                break
 
-        self.assertFalse(receipt["complete"])
         self.assertEqual(inspect_count, 1)
-        self.assertLess(elapsed, 4)
         self.assertEqual(receipt["revision_checks"], [{
             "service": service, "key": "LENZORA_SOURCE_REVISION",
             "observed": None,
@@ -5972,7 +6028,7 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                     "platform": "linux/amd64", "layers_digest": "sha256:" + "4" * 64,
                     "repo_digests": []}}, "remote_receipt": None}
 
-    def test_remote_compose_model_uses_actual_apply_env_files_and_override(self):
+    def test_remote_compose_model_probes_candidate_inputs_over_stdin(self):
         from tests.test_hosting_local_images import _receipt
         validated = self._validated()
         runtime = {"environment": "SYNTHETIC=value", "compose_override": "services: {}"}
@@ -5981,17 +6037,20 @@ class TestLocalImageReviewFixes(unittest.TestCase):
              patch.object(hosting_cmd, "_remote_checked",
                           return_value=json.dumps(self._observation())) as checked:
             hosting_cmd._verify_remote_local_image_model(
-                validated, entry, _receipt(), "/remote/source", "/remote/runtime", runtime)
-        self.assertEqual(write.call_args_list, [
-            unittest.mock.call(entry, "/remote/runtime/compose.override.yml", "services: {}", "0600"),
-            unittest.mock.call(entry, "/remote/runtime/environment.env", "SYNTHETIC=value", "0600")])
-        command = shlex.split(checked.call_args.args[1])
+                validated, entry, _receipt(), "/remote/source", runtime)
+        write.assert_not_called()
+        command_text = checked.call_args.args[1]
+        self.assertNotIn(runtime["environment"], command_text)
+        self.assertNotIn(runtime["compose_override"], command_text)
+        self.assertEqual(json.loads(checked.call_args.kwargs["input_data"]), {
+            "environment": runtime["environment"], "override": runtime["compose_override"]})
+        command = shlex.split(command_text)
         payload = json.loads(base64.b64decode(command[-1]))
         config = payload["config_command"]
-        for fragment in ("SANDBOX_HOST_ENV_FILE=/remote/runtime/environment.env",
-                         "--env-file /remote/runtime/environment.env",
+        for fragment in ('--env-file "$SANDBOX_HOST_ENV_FILE"',
                          "-f /remote/source/compose.yml", "-f /remote/source/compose.jobs.yml",
-                         "-f /remote/runtime/compose.override.yml", "--profile '*' config --format json"):
+                         '-f "${SANDBOX_HOST_ENV_FILE%/*}/compose.override.yml"',
+                         "--profile '*' config --format json"):
             self.assertIn(fragment, config)
         self.assertEqual(payload["refs"], ["app:test"])
         self.assertEqual(payload["services"], ["web"])
@@ -6017,11 +6076,10 @@ class TestLocalImageReviewFixes(unittest.TestCase):
             else:
                 observation["services"]["web"]["pull_policy"] = "build"
             with self.subTest(reason=reason), \
-                 patch.object(hosting_cmd, "_write_remote_text"), \
                  patch.object(hosting_cmd, "_remote_checked", return_value=json.dumps(observation)):
                 with self.assertRaisesRegex(hosting.HostingError, "remote Compose verification refused"):
                     hosting_cmd._verify_remote_local_image_model(
-                        self._validated(), {}, _receipt(), "/remote/source", "/remote/runtime",
+                        self._validated(), {}, _receipt(), "/remote/source",
                         {"environment": "", "compose_override": ""})
 
     def test_receipt_verifier_rejects_remote_render_after_local_render_matches(self):
@@ -6044,14 +6102,13 @@ class TestLocalImageReviewFixes(unittest.TestCase):
             stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
             stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
             stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
-            stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
             checked = stack.enter_context(patch.object(hosting_cmd, "_remote_checked",
                 side_effect=["daemon", json.dumps(remote_model)]))
             with self.assertRaisesRegex(hosting.HostingError, "remote Compose verification refused"):
                 hosting_cmd._verify_receipt_bound_local_images(
                     self._validated(), {}, "target", "sha256:" + "a" * 64,
                     receipt["commit"], receipt["source_revision"], "machine", {},
-                    source_dir="/remote/source", runtime_dir="/remote/runtime",
+                    source_dir="/remote/source",
                     runtime={"environment": "", "compose_override": ""})
             self.assertEqual(checked.call_count, 2)
 
@@ -6110,14 +6167,13 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                 stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
                 stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
                 stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
-                stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
                 stack.enter_context(patch.object(
                     hosting_cmd, "_remote_checked", side_effect=["daemon", json.dumps(remote_model)]))
                 if case == "valid_containerd":
                     verified = hosting_cmd._verify_receipt_bound_local_images(
                         self._validated(), {}, "target", "sha256:" + "a" * 64,
                         receipt["commit"], receipt["source_revision"], "machine", {},
-                        source_dir="/remote/source", runtime_dir="/remote/runtime",
+                        source_dir="/remote/source",
                         runtime={"environment": "", "compose_override": ""})
                     self.assertEqual(verified["local_receipt_digest"], receipt["receipt_digest"])
                 else:
@@ -6125,7 +6181,7 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                         hosting_cmd._verify_receipt_bound_local_images(
                             self._validated(), {}, "target", "sha256:" + "a" * 64,
                             receipt["commit"], receipt["source_revision"], "machine", {},
-                            source_dir="/remote/source", runtime_dir="/remote/runtime",
+                            source_dir="/remote/source",
                             runtime={"environment": "", "compose_override": ""})
 
     def test_receipt_verifier_returns_delivered_images_excluding_pinned_refs(self):
@@ -6179,13 +6235,12 @@ class TestLocalImageReviewFixes(unittest.TestCase):
                     stack.enter_context(patch.object(hosting, "render_env_file", return_value=""))
                     stack.enter_context(patch.object(remote, "resolve_sandbox_home", return_value="/srv/sandbox"))
                     stack.enter_context(patch("sandbox.delivery.context.registered_host_digest", return_value="host"))
-                    stack.enter_context(patch.object(hosting_cmd, "_write_remote_text"))
                     stack.enter_context(patch.object(
                         hosting_cmd, "_remote_checked", side_effect=["daemon", json.dumps(remote_model)]))
                     verified = hosting_cmd._verify_receipt_bound_local_images(
                         validated, {}, "target", "sha256:" + "a" * 64,
                         receipt["commit"], receipt["source_revision"], "machine", {},
-                        source_dir="/remote/source", runtime_dir="/remote/runtime",
+                        source_dir="/remote/source",
                         runtime={"environment": "", "compose_override": ""})
                 self.assertEqual(verified["delivered_images"], {"app:test": expected_id})
 

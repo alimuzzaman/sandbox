@@ -156,19 +156,19 @@ export function openTerminal(name: string): void {
   setTimeout(() => { if (!$("console").inert) ($("conInput") as HTMLInputElement).focus(); }, 60);
 }
 
-async function runTerm(): Promise<void> {
+function runTerm(runCommand: (instance: string, command: string) => void): void {
   const input = $("conInput") as HTMLInputElement;
   const cmd = input.value.trim();
   if (!cmd || !termInstance) return;
   termHist.push(cmd); termHistIdx = termHist.length;
   input.value = "";
   // Terminal commands can mutate too: use the same stable instance guard.
-  window.sb.op(termInstance, "term", { cmd });
+  runCommand(termInstance, cmd);
 }
 
-function termKey(e: KeyboardEvent): void {
+function termKey(e: KeyboardEvent, runCommand: (instance: string, command: string) => void): void {
   const input = $("conInput") as HTMLInputElement;
-  if (e.key === "Enter") { e.preventDefault(); runTerm(); }
+  if (e.key === "Enter") { e.preventDefault(); runTerm(runCommand); }
   else if (e.key === "ArrowUp") {
     if (termHistIdx > 0) { termHistIdx--; input.value = termHist[termHistIdx] || ""; }
     e.preventDefault();
@@ -179,7 +179,7 @@ function termKey(e: KeyboardEvent): void {
   }
 }
 
-export function initConsole(): void {
+export function initConsole(runCommand: (instance: string, command: string) => void): void {
   setConsoleExpanded($("console"), false);
   $("console").addEventListener("keydown", event => {
     if (event.key === "Escape") consoleClose();
@@ -203,6 +203,6 @@ export function initConsole(): void {
     pollJob(operation.jobId, key, operation.label);
     repaint();
   });
-  ($("conClose") as HTMLButtonElement).onclick = consoleClose;
-  $("conInput").addEventListener("keydown", (e) => termKey(e as KeyboardEvent));
+  $("conClose").addEventListener("click", consoleClose);
+  $("conInput").addEventListener("keydown", event => termKey(event, runCommand));
 }

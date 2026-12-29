@@ -5,6 +5,7 @@ links, several shares in one cookie, the link-file recheck, no-index on every ga
 answer, robots.txt, and the stack page with authenticated per-click sign-in actions.
 """
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -25,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sandbox.hosting import share  # noqa: E402
 from sandbox.hosting.login_service import runtime  # noqa: E402
-from tests.test_login_service_runtime import _Fake, _serve, _Upstream, secrets_token  # noqa: E402
+from tests.test_login_service_runtime import _Fake, _serve_fixture, _Upstream, secrets_token  # noqa: E402
 
 GATE = "s7k2.dev.example.test"
 HUB = "hub.dev.example.test"
@@ -47,9 +48,7 @@ class _Gate(unittest.TestCase):
         self.upstream_store = {"requests": []}
         self.upstream = _Fake(("127.0.0.1", 0), _Upstream)
         self.upstream.store = self.upstream_store
-        _serve(self.upstream)
-        self.addCleanup(self.upstream.server_close)
-        self.addCleanup(self.upstream.shutdown)
+        _serve_fixture(self, self.upstream)
         self.logs = []
         self.now = time.time()
         self.config = {
@@ -74,10 +73,7 @@ class _Gate(unittest.TestCase):
         self.public, self.health = runtime.create_servers(
             self.config, "", self.state_dir, clock=lambda: self.now, log=self.logs.append,
             public_address=("127.0.0.1", 0), health_address=("127.0.0.1", 0))
-        _serve(self.public)
-        self.addCleanup(self.public.server_close)
-        self.addCleanup(self.public.shutdown)
-        self.addCleanup(self.health.server_close)
+        _serve_fixture(self, self.public, close_only=(self.health,))
         self.ids = {}
 
     def manage(self, *argv, stdin=""):
@@ -102,12 +98,11 @@ class _Gate(unittest.TestCase):
         return minted.token, minted.link_id
 
     def request(self, method, path, *, body=None, headers=None, host=GATE):
-        connection = http.client.HTTPConnection("127.0.0.1", self.public.server_address[1], timeout=10)
-        connection.request(method, path, body=body, headers={"Host": host, **(headers or {})})
-        response = connection.getresponse()
-        data = response.read()
-        connection.close()
-        return response, data
+        with contextlib.closing(http.client.HTTPConnection(
+                "127.0.0.1", self.public.server_address[1], timeout=10)) as connection:
+            connection.request(method, path, body=body, headers={"Host": host, **(headers or {})})
+            with connection.getresponse() as response:
+                return response, response.read()
 
     def mint_legacy(self, *, scope="/", uses=None, ttl=share.DEFAULT_TTL_SECONDS):
         """A link in the old `/s/l-<32 hex>#<43>` form, as a gate holds it until it expires."""
@@ -434,7 +429,7 @@ def _robots_allowing_handle(self):
     self.wfile.write(body)
 
 
-class StackPageTests(_Gate):
+class _StackPageFixture(_Gate):
     STACK = {"title": "hub-1", "hosts": [{"hostname": HUB, "role": "hub", "probe": "internal"},
                                          {"hostname": "site.dev.example.test", "role": "site", "probe": "public"},
                                          {"hostname": "elsewhere.example.org", "role": "x", "probe": "public"}],
@@ -446,15 +441,6 @@ class StackPageTests(_Gate):
         response, _ = self.open(token)
         self.assertEqual(response.getheader("Location"), share.STACK_PAGE_PATH)
         return response.getheader("Set-Cookie").split(";", 1)[0], link_id
-
-    def test_running_applied_opt_out_refuses_stack_mint_before_any_record(self):
-        self.config["panel_share"]["agent_mint"] = False
-        request = share.LinkRequest("share", "stack", share.STACK_PAGE_PATH, 300, None)
-        minted = share.mint(request, now=self.now, ends_at=self.config["enabled_until_epoch"])
-        reply = self.manage("mint", "share", stdin=json.dumps({
-            "link": share.link_record(request, minted), "stack": None}))
-        self.assertEqual(reply, {"ok": False, "code": "agent_mint_not_enabled"})
-        self.assertEqual(self.manage("list", "share")["links"], [])
 
     @staticmethod
     def _fake_probe(host, probe, _upstream, suffixes):
@@ -476,6 +462,17 @@ class StackPageTests(_Gate):
                      "X-Sandbox-Stack-Action": "1", "Content-Type": "application/json"})
         self.assertEqual(response.status, 200, body)
         return json.loads(body)["url"].partition("#sandbox_autologin=")[2]
+
+
+class StackPageTests(_StackPageFixture):
+    def test_running_applied_opt_out_refuses_stack_mint_before_any_record(self):
+        self.config["panel_share"]["agent_mint"] = False
+        request = share.LinkRequest("share", "stack", share.STACK_PAGE_PATH, 300, None)
+        minted = share.mint(request, now=self.now, ends_at=self.config["enabled_until_epoch"])
+        reply = self.manage("mint", "share", stdin=json.dumps({
+            "link": share.link_record(request, minted), "stack": None}))
+        self.assertEqual(reply, {"ok": False, "code": "agent_mint_not_enabled"})
+        self.assertEqual(self.manage("list", "share")["links"], [])
 
     def test_page_lists_hosts_without_minting(self):
         cookie, _ = self.stack_cookie()
@@ -592,7 +589,6 @@ class HealthTests(_Gate):
 
     def test_another_gates_marked_404_is_up_behind_sign_in(self):
         import http.server
-        import threading
 
         class Gated(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -605,9 +601,7 @@ class HealthTests(_Gate):
                 pass
 
         server = http.server.HTTPServer(("127.0.0.1", 0), Gated)
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
+        _serve_fixture(self, server)
         self.assertEqual(runtime._probe(HUB, "internal", ("127.0.0.1", server.server_address[1]), []),
                          "up_login")
 
@@ -896,10 +890,7 @@ class VouchHeaderTests(_Gate):
         self.public, self.health = runtime.create_servers(
             self.config, "", self.state_dir, clock=lambda: self.now, log=self.logs.append,
             public_address=("127.0.0.1", 0), health_address=("127.0.0.1", 0), vouch_key=VOUCH_KEY)
-        _serve(self.public)
-        self.addCleanup(self.public.server_close)
-        self.addCleanup(self.public.shutdown)
-        self.addCleanup(self.health.server_close)
+        _serve_fixture(self, self.public, close_only=(self.health,))
 
     def vouches(self):
         return [value for name, value in self.upstream_store["requests"][-1]["headers"]

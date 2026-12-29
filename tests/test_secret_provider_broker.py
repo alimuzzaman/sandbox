@@ -47,8 +47,10 @@ class ProviderBrokerTests(unittest.TestCase):
         self.started = time.monotonic()
         self.addCleanup(self._duration)
 
+    limit = 5.0
+
     def _duration(self):
-        self.assertLess(time.monotonic() - self.started, 5.0)
+        self.assertLess(time.monotonic() - self.started, self.limit)
 
     @staticmethod
     def _assert_gone(pid):
@@ -115,11 +117,14 @@ class ProviderBrokerTests(unittest.TestCase):
         self.assertLess(_status_budget(DESCRIPTOR), DESCRIPTOR["timeoutSeconds"])
 
     def test_real_isolated_worker_command_returns_stable_error_frame(self):
+        # A real worker has to start Python and answer. These bounds only end a
+        # hung one, so a busy host must not reach them.
+        self.limit = 90.0
         broker = BoundedProviderBroker()
         with mock.patch.object(
                 broker, "_environment", return_value=dict(synthetic_environment())):
             with self.assertRaises(ProviderError) as raised:
-                broker._call("unsupported", DESCRIPTOR)
+                broker._call("unsupported", {**DESCRIPTOR, "timeoutSeconds": 60})
         self.assertEqual(raised.exception.code, "provider_unsupported")
 
     def test_worker_environment_keeps_session_routing_but_drops_proxies(self):

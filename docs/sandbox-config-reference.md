@@ -708,15 +708,21 @@ is integration-only.
 
 ### Remote deploy path (`deploySlug`)
 
-A remote deploy publishes a checkout to `<remote SANDBOX_HOME>/deploy-src/<name>`, where
-`<name>` is the checkout's directory name (a Compose project's `slug` when set). Two
-checkouts with the same directory name, such as two clones both called `hub`, therefore
-share one remote tree and one source lock. `"deploySlug": "guided-setup"` gives a
-checkout its own name for that path, for every project kind. It is opt-in: without it
-nothing changes, and a WordPress `slug` (below) never moves the deploy path. It also
-names the remote workspace and instance derived from that path. Lowercase letters,
-numbers, `-` and `_`, at most 63. Setting it on a checkout that has deployed before
-starts a new remote tree; the old one stays until removed.
+A remote deploy publishes a checkout to `<remote SANDBOX_HOME>/deploy-src/<name>`.
+For a Compose project, Sandbox uses `deploySlug` first, then the configured
+`slug`, then the Git primary checkout's directory name for linked worktrees.
+Worktrees linked to a bare repository use its directory name without the
+`.git` suffix. A standalone directory uses its own name. WordPress uses `deploySlug` or the
+checkout's directory name. Its plugin `slug` has a separate purpose.
+
+Set `"deploySlug": "guided-setup"` to select the deployment tree, source lock,
+and derived remote workspace and instance. Two checkouts with the same resolved
+name share that binding. To retain a Compose deployment previously made from a
+linked worktree under its directory name, set `deploySlug` to that existing
+name before deploying again. Existing remote trees stay where they are.
+Use at most 63 lowercase letters, numbers, hyphens, or underscores, starting
+with a letter or number. Compose also accepts dots, including in legacy names
+such as `example.test`.
 
 ### Project slug
 
@@ -873,6 +879,8 @@ real directory, the rewire path removes only that exact directory and retries
 mode-only permission failures with owner-write bits on the failed entry and its
 immediate parent; it does not run broad `chown` or privileged cleanup.
 
+### Plugin source mounts
+
 Generated local source binds are read-only inside every WordPress execution
 service. This includes `defaults.plugins_home` and local plugin, theme, and
 legacy mapping sources emitted as `extra_mounts`; the Nginx static sidecar uses
@@ -882,6 +890,14 @@ visible immediately. WP.org and ZIP installs still write to the writable
 runtime WordPress tree (`runtime/wp-<instance>`), including its `wp-content`
 state, uploads, and cache directories; the shared download caches remain
 writable as well.
+
+For a remote checkout directly under `$SANDBOX_HOME/deploy-src/`, a nested
+WordPress source is visible through a read-only bind of its top-level directory
+in that checkout. A refresh keeps that directory's inode while replacing its
+contents, so WordPress can follow its existing plugin link to the refreshed source.
+Run `sb apply --project-dir <remote-project-dir>` on the remote once for instances
+created with the old nested binds, or when a mounted top-level directory is removed
+and later restored. Source paths outside the checkout keep their own bind scope.
 
 For a declared local source with a `vendor/` symlink, Sandbox resolves an
 existing readable target and adds a separate read-only bind when no declared

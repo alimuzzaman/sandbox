@@ -2,7 +2,7 @@
 id: 0021
 title: CI jobs named as safe run side by side, two at most
 status: proposed
-updated: 2026-12-24
+updated: 2026-12-29
 paths:
   - sandbox/ci/lanes.py
   - sandbox/commands/ci.py
@@ -24,7 +24,7 @@ WordPress instances still goes one after another (`.instance-ports`).
 - No run may remove, rename or answer for another run's container, volume,
   network or port.
 - No more load than the server's CI slice holds: 3 CPUs and 6 GB for all cells.
-- A job that nobody named as safe runs exactly as before: same command, same lock.
+- A job that nobody named as safe keeps the legacy host lock and its `act` command.
 
 ## Decisions & Rejected Alternatives
 
@@ -78,8 +78,12 @@ WordPress instances still goes one after another (`.instance-ports`).
   cache must not be named.
 - **Chosen: the second lane has its own action and tool cache.** `act` and the setup
   actions write there without a lock another process sees.
-- **Chosen: two named runs of one checkout never run together.** They write the same
-  files.
+- **Chosen: every cell acquires a checkout lock before it takes a lane.** All
+  cells bind the checkout into `act`. An unnamed cell can write the same files
+  as a named cell in lane 2.
+- **Chosen: a cell over 3 GB takes both lane locks.** It takes lane 1 before
+  lane 2 so a larger cell cannot overlap a lane 2 job that could exceed the
+  6 GB slice budget.
 - **Rejected: more lanes.** Two cells of 3 GB fill the slice.
 - **Rejected: services in a lane.** `act` lets a job reach them through host ports.
 
@@ -87,9 +91,9 @@ WordPress instances still goes one after another (`.instance-ports`).
 
 - A wrong name brings back what the lock prevents: a job's containers or ports taken by
   another run.
-- An unnamed cell takes only the lock it always took. It can therefore run beside a
-  named one that was started by hand in the same checkout, and an unnamed cell with more
-  than 3 GB beside a named one. The CI slice still limits the total.
+- Older Sandbox versions do not take the checkout lock for unnamed cells, or
+  both lane locks for larger cells. Deploy the same version to all callers of
+  one controller to get these guarantees.
 - A CI worker that unpacks each run into a folder with a random name cannot be named by
   the host's list.
 
@@ -106,3 +110,4 @@ WordPress instances still goes one after another (`.instance-ports`).
 - 2026-12-24: After the first review. The list of forbidden words became a list of known
   commands, and the random token became the lane's mark with a sweep.
 - 2026-12-24: After the second review. The check was removed; jobs are named instead.
+- 2026-12-29: All cells take the checkout lock, and larger cells take both lanes.

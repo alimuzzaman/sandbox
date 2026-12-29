@@ -458,8 +458,8 @@ def _web_remote_cleanup(payload) -> tuple[int, dict]:
         }
 
 
-def _share_request(payload) -> tuple[str, str, str, str | None]:
-    """(action, remote, stack, id) from a share body; ValueError names what is wrong."""
+def _share_request(payload) -> tuple[str, str, str, str | None, str | None]:
+    """Validate the closed set of share request fields."""
     import sandbox.core._remote as remote_core
 
     if not isinstance(payload, dict):
@@ -468,8 +468,12 @@ def _share_request(payload) -> tuple[str, str, str, str | None]:
     keys = _SHARE_KEYS.get(action) if isinstance(action, str) else None
     if keys is None:
         raise ValueError("action must be create, list or revoke")
-    if set(payload) != keys:
+    entry = payload.get("entry")
+    optional = {"entry"} if action == "create" else set()
+    if set(payload) - optional != keys:
         raise ValueError(f"{action} takes exactly: " + ", ".join(sorted(keys)))
+    if "entry" in payload and entry != "mail":
+        raise ValueError("entry, when supplied, must be mail")
     if not all(isinstance(payload[key], str) for key in keys):
         raise ValueError("every value must be a string")
     remote_name, stack = payload["remote"], payload["stack"]
@@ -483,7 +487,7 @@ def _share_request(payload) -> tuple[str, str, str, str | None]:
     link_id = payload.get("id")
     if action == "revoke" and not _SHARE_ID_RE.fullmatch(link_id):
         raise ValueError("id must be one link (l-...) or session (s-...) id")
-    return action, remote_name, stack, link_id
+    return action, remote_name, stack, link_id, entry
 
 
 def _pick(source: dict, fields) -> dict:
@@ -542,6 +546,10 @@ _SHARE_MESSAGES = {
     "owner_share_gate_unavailable": ("Docker could not show this stack's share gate. "
                                      "Check that the stack is running, then try again."),
     "share_agent_mint_disabled": "This stack has not enabled panel-created sharing links.",
+    "mail_share_unavailable": "This stack's share gate does not serve its Mailpit inbox.",
+    "mailpit_list_unavailable": ("The share gate could not read the Mailpit inbox. "
+                                 "Check that Mailpit is running with MP_WEBROOT=/mail/ and apply the stack."),
+    "share_applied_policy_changed": "Apply the stack's sharing policy before making an inbox link.",
 }
 _SHARE_REASONS = frozenset({"cleanup_unconfirmed", "share_runtime_unknown", "share_cleanup_failed",
     "mint_completion_unknown",
@@ -665,7 +673,7 @@ def _share_rows(rows, *, sessions=False):
             safe.update(link=_share_id(row.get("link")), created_at=_share_int(row.get("created_at")))
         else:
             scope = row.get("scope")
-            safe.update(kind=row.get("kind") if row.get("kind") in ("stack", "site") else None,
+            safe.update(kind=row.get("kind") if row.get("kind") in ("stack", "site", "mail") else None,
                         scope=_share_scope(scope),
                         issued_at=_share_int(row.get("issued_at")), used=_share_int(row.get("used")),
                         uses=None if row.get("uses") is None else _share_int(row.get("uses")))
@@ -677,10 +685,10 @@ def _share_rows(rows, *, sessions=False):
 def _web_share(payload, *, owner_request=None) -> tuple[int, dict]:
     """Project only public share metadata; the create link is the one secret exception."""
     from sandbox.commands import host_share
-    from sandbox.hosting.share import ShareRefusal
+    from sandbox.hosting.share import MAIL_ENTRY, MAIL_PATH_PREFIX, ShareRefusal
 
     try:
-        action, remote_name, stack, link_id = _share_request(payload)
+        action, remote_name, stack, link_id, entry = _share_request(payload)
     except ValueError as exc:
         return 400, {"ok": False, "code": "panel_request_invalid", "message": str(exc)}
     try:
@@ -688,12 +696,13 @@ def _web_share(payload, *, owner_request=None) -> tuple[int, dict]:
             from sandbox.hosting import owner_panel_gate, owner_panel_share
             if (type(owner_request) is not owner_panel_gate.PanelRequest
                     or owner_request._seal is not owner_panel_gate._SEAL
-                    or (owner_request.action, owner_request.remote, owner_request.stack, owner_request.link_id)
-                    != (action, remote_name, stack, link_id)):
+                    or (owner_request.action, owner_request.remote, owner_request.stack,
+                        owner_request.link_id, owner_request.entry) != (action, remote_name, stack, link_id, entry)):
                 raise ValueError("owner request admission mismatch")
             source = owner_panel_share.execute(owner_request)
         elif action == "create":
-            source = host_share.create_share(remote_name, stack=stack, caller="panel")
+            source = host_share.create_share(remote_name, stack=stack, caller="panel",
+                                             **({"inbox": True} if entry == MAIL_ENTRY else {}))
         elif action == "list":
             source = host_share.list_shares(remote_name, stack=stack)
         else:
@@ -737,9 +746,11 @@ def _web_share(payload, *, owner_request=None) -> tuple[int, dict]:
             value = source.get("link")
             if not isinstance(value, str) or len(value) > 4096:
                 raise ValueError("invalid parent link")
-            result.update(link=value, link_id=_share_id(source.get("link_id")),
-                kind=source.get("kind") if source.get("kind") in ("stack", "site") else "stack",
-                scope=_share_scope(source.get("scope")) or "/",
+            kind = source.get("kind") if source.get("kind") in ("stack", "site", "mail") else "stack"
+            scope = _share_scope(source.get("scope")) or "/"
+            if (entry == MAIL_ENTRY) != (kind == "mail") or (kind == "mail" and scope != MAIL_PATH_PREFIX):
+                raise ValueError("share kind or scope does not match the requested entry")
+            result.update(link=value, link_id=_share_id(source.get("link_id")), kind=kind, scope=scope,
                 expires_at=_share_int(source.get("expires_at")), expires_clamped=source.get("expires_clamped") is True,
                 uses=_share_int(source.get("uses")))
         else:
@@ -794,7 +805,7 @@ def _web_sign_in(payload, *, owner_request=None) -> tuple[int, dict]:
         return 400, {'ok': False, 'code': 'panel_request_invalid',
                      'message': 'sign-in takes exactly remote and stack'}
     try:
-        _, remote_name, stack, _ = _share_request({'action': 'create', **payload})
+        _, remote_name, stack, _, _ = _share_request({'action': 'create', **payload})
     except ValueError as exc:
         return 400, {'ok': False, 'code': 'panel_request_invalid', 'message': str(exc)}
     def audit(outcome, code=None):
@@ -817,8 +828,8 @@ def _web_sign_in(payload, *, owner_request=None) -> tuple[int, dict]:
             from sandbox.hosting import magic_login, owner_panel_gate
             if (type(owner_request) is not owner_panel_gate.PanelRequest
                     or owner_request._seal is not owner_panel_gate._SEAL
-                    or (owner_request.action, owner_request.remote, owner_request.stack, owner_request.link_id)
-                    != ("create", remote_name, stack, None)):
+                    or (owner_request.action, owner_request.remote, owner_request.stack,
+                        owner_request.link_id, owner_request.entry) != ("create", remote_name, stack, None, None)):
                 raise ValueError("owner request admission mismatch")
             # Admission above is the authority; sign-in itself reads only the
             # stack record and its WordPress container (decision 0011).
@@ -941,12 +952,80 @@ def cmd_dashboard(cfg, args) -> None:
     import curses
     curses.wrapper(_dash_run, cfg)
 
+def _serve_managed(httpd, host):
+    """Keep the managed state claim through shutdown and any admitted work."""
+    import fcntl
+    import select
+    import signal
+    from sandbox.core._paths import _sandbox_base
+
+    home = _sandbox_base()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Never replace or unlink the inode while another backend can see it.
+    fd = os.open(home / ".desktop-managed.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    stopping = False
+
+    def request_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    previous = {}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            httpd.server_close()
+            print('{"protocol":1,"error":"state_busy"}', flush=True)
+            raise SystemExit(1)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[sig] = signal.signal(sig, request_stop)
+        try:
+            with httpd:
+                httpd.daemon_threads = False
+                print(json.dumps({"protocol": 1, "host": host, "port": httpd.server_port}), flush=True)
+                threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                try:
+                    # A closed owner pipe or further input both end the session.
+                    # Polling lets a signal request a drain without interrupting it.
+                    while not stopping and not select.select([sys.stdin.buffer], [], [], 0.25)[0]:
+                        pass
+                finally:
+                    httpd.shutdown()
+        finally:
+            # server_close has joined all admitted request threads. Their
+            # background operations may outlive the response and the desktop.
+            while True:
+                with _web_jobs_lock:
+                    if all(job["done"] for job in _web_jobs.values()):
+                        break
+                time.sleep(0.1)
+    finally:
+        os.close(fd)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def cmd_web(cfg, args) -> None:
     """Serve the browser dashboard: this machine only by default, or the tailnet with `--host tailscale`."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import hmac
     import socket
 
     port = getattr(args, "port", None) or 8765
+    desktop_key = None
+    if getattr(args, "desktop_managed", False):
+        if os.name != "posix":
+            die("--desktop-managed requires a Unix backend")
+        if (any(getattr(args, name, None) for name in ("host", "allow_host", "open", "exact_port"))
+                or getattr(args, "port", 8765) != 8765):
+            die("--desktop-managed selects its own loopback address and port")
+        if sys.stdin.isatty():
+            die("--desktop-managed requires a desktop input pipe")
+        line = sys.stdin.buffer.readline(66)
+        if not re.fullmatch(rb"[0-9a-f]{64}\n", line):
+            die("invalid desktop startup handshake")
+        desktop_key = line[:-1]
+        port = 0
     requested_hosts = getattr(args, "host", None) or ["127.0.0.1"]
     if isinstance(requested_hosts, str):
         requested_hosts = [requested_hosts]
@@ -957,6 +1036,24 @@ def cmd_web(cfg, args) -> None:
         info("--allow-host is ignored: it applies only while listening on a tailnet address")
 
     class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            if desktop_key is not None:
+                self.request.settimeout(15)
+            super().setup()
+
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if desktop_key is None:
+                return True
+            keys = self.headers.get_all("X-Sandbox-Desktop-Key", [])
+            del self.headers["X-Sandbox-Desktop-Key"]
+            if len(keys) == 1 and hmac.compare_digest(keys[0].encode("latin1"), desktop_key):
+                return True
+            self.close_connection = True
+            self._send(403, '{"error":"desktop authentication required"}', no_store=True)
+            return False
+
         def log_message(self, *a):     # quiet — don't spam the console
             pass
 
@@ -1058,9 +1155,18 @@ def cmd_web(cfg, args) -> None:
         def do_GET(self):
             # Split path + query.
             from urllib.parse import urlparse, parse_qs, unquote
+            runs = urlsplit(self.path)
+            if runs.path == "/api/runs" or runs.path.startswith("/api/runs/"):
+                if not self._local():
+                    return self._send(403, json.dumps({"error": "forbidden"}), no_store=True)
+                from sandbox.jobs import panel_runs
+                code, view = panel_runs.view(runs.path, runs.query,
+                                            this_server=THIS_SERVER,
+                                            hosts_control_service=_hosts_control_service)
+                return self._send(code, json.dumps(view), no_store=True)
+
             u = urlparse(self.path)
             path, qs = u.path, parse_qs(u.query)
-
             if not path.startswith("/api/instance/") and not self._local():
                 return self._send(403, json.dumps({"error": "forbidden"}))
 
@@ -1125,7 +1231,21 @@ def cmd_web(cfg, args) -> None:
             if path == "/api/usage":
                 cfg = load_config()
                 insts = list(resolve_instances(cfg).keys())
-                return self._send(200, json.dumps(claude_usage(insts)))
+                usage = claude_usage(insts)
+                # Only aggregate counts cross this boundary. Reports may
+                # contain private project details and untrusted text.
+                from sandbox.feedback.context import feedback_service
+                try:
+                    counts = feedback_service().counts()
+                    if counts.get("ok"):
+                        statuses = counts["data"]["by_status"]
+                        usage = {**usage, "feedback": {
+                            name: statuses.get(name, 0)
+                            for name in ("unreviewed", "open", "in_progress", "blocked", "resolved", "verified")
+                        }}
+                except (OSError, ValueError, KeyError):
+                    pass  # Feedback storage can be unavailable independently.
+                return self._send(200, json.dumps(usage), no_store=True)
             if path.startswith("/api/"):
                 return self._send(404, json.dumps({"error": "not found"}))
             # SPA fallback: any non-API path serves the app shell; the client
@@ -1171,7 +1291,7 @@ def cmd_web(cfg, args) -> None:
     # binds only the requested port instead of scanning, so the bridge never
     # lands on a different port than the mu-plugin expects. Every address
     # shares one port.
-    exact = getattr(args, "exact_port", False)
+    exact = desktop_key is not None or getattr(args, "exact_port", False)
 
     def server_class(address):
         if ":" not in address:
@@ -1195,6 +1315,8 @@ def cmd_web(cfg, args) -> None:
         die(f"couldn't bind port {requested}"
             + ("" if exact else f"–{requested+19}")
             + f". Something may be stuck — try: lsof -iTCP:{requested} -sTCP:LISTEN")
+    if desktop_key is not None:
+        return _serve_managed(httpd, host)
     if port != requested:
         info(f"port {requested} was busy — using {port} instead "
              f"(another `./sb web` may already be running).")

@@ -122,8 +122,8 @@ test("cleanup-due count covers reap-eligible and reaping records only", () => {
 });
 
 test("a server leads its navigation with stacks and sites", () => {
-  assert.deepEqual(navOrder(true), ["hosting", "overview", "instances", "usage"]);
-  assert.deepEqual(navOrder(false), ["overview", "instances", "hosting", "usage"]);
+  assert.deepEqual(navOrder(true), ["hosting", "overview", "runs", "instances", "usage", "settings"]);
+  assert.deepEqual(navOrder(false), ["overview", "instances", "hosting", "runs", "usage", "settings"]);
 });
 
 test("a folder scan counts only when it finished within two days", () => {

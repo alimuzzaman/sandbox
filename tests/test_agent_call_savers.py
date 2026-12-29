@@ -403,6 +403,7 @@ class OutputNoteTests(unittest.TestCase):
         jobs_runtime.configure_output_parser(parser)
         argv = [JOB, *options, *(() if "--json" in options else ("--json",))]
         args = parser.parse_args(argv)
+        page.update(job_id=JOB, stream=args.stream)
         args._server_cli_argv = ("job-output", *argv)
         out = io.StringIO()
         with redirect_stdout(out), patch.object(
@@ -422,7 +423,8 @@ class OutputNoteTests(unittest.TestCase):
 
         def ssh_run(_remote, command, **_options):
             sent.append(shlex.split(command)[1:])
-            return SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="")
+            printed, _ = self.printed(*sent[-1][2:])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(printed), stderr="")
         transport = RemoteJobTransport(
             deploy=None, ssh_run=ssh_run, remote_lookup=lambda _name: {"ssh": "h", "provisioned": True},
             remote_sb_path=lambda _remote: "sb")

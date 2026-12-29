@@ -77,23 +77,26 @@ class _Connection:
             return False
         return self.active > 0 or _elapsed(self.ended, self.ended_wall) < REUSE_IDLE_SECONDS
 
-    def answers(self) -> bool:
+    def answers(self, deadline: float | None) -> bool:
         """The master itself replies; an accepted socket alone proves nothing."""
-        return self._ask("check")
+        return self._ask("check", deadline)
 
-    def close(self) -> None:
+    def close(self, deadline: float | None) -> None:
         if self.answered:  # Else its master ends by itself when idle.
-            self._ask("exit")
+            self._ask("exit", deadline)
         shutil.rmtree(os.path.dirname(self.path), ignore_errors=True)
 
-    def _ask(self, request: str) -> bool:
+    def _ask(self, request: str, deadline: float | None) -> bool:
         if not os.path.lexists(self.path):
+            return False
+        timeout = ANSWER_SECONDS if deadline is None else min(ANSWER_SECONDS, deadline - time.monotonic())
+        if timeout <= 0:
             return False
         with suppress(OSError, subprocess.SubprocessError):
             return subprocess.run(
                 ["ssh", "-F", "/dev/null", "-o", f"ControlPath={self.path}", "-O", request, self.target],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=ANSWER_SECONDS, check=False).returncode == 0
+                timeout=timeout, check=False).returncode == 0
         return False
 
 
@@ -107,10 +110,18 @@ def _elapsed(monotonic: float, wall: float) -> float:
 
 
 @contextmanager
-def lease(root: Path, target: str, *, may_open: bool = True) -> Iterator[Control | None]:
+def lease(root: Path, target: str, *, may_open: bool = True,
+          deadline: float | None = None) -> Iterator[Control | None]:
     """How one command to ``target`` connects; None: alone, as without this module."""
-    with _lock:
-        connection, control = _take(root, target, may_open)
+    if deadline is not None and not _lock.acquire(timeout=max(0, deadline - time.monotonic())):
+        yield None
+        return
+    if deadline is None:
+        _lock.acquire()
+    try:
+        connection, control = _take(root, target, may_open, deadline)
+    finally:
+        _lock.release()
     try:
         yield control
     finally:
@@ -120,13 +131,19 @@ def lease(root: Path, target: str, *, may_open: bool = True) -> Iterator[Control
                 connection.ended, connection.ended_wall = time.monotonic(), time.time()
                 if control.opens:
                     connection.opening = False
-                _close_unused(_retired)
+                _close_unused(_retired, deadline)
 
 
-def _take(root: Path, target: str, may_open: bool) -> tuple[_Connection | None, Control | None]:
+def _take(root: Path, target: str, may_open: bool,
+          deadline: float | None) -> tuple[_Connection | None, Control | None]:
+    if deadline is not None and time.monotonic() >= deadline:
+        return None, None
     connection = _current.get(target)
     if connection is not None and connection.fresh():
-        if connection.answers():
+        answered = connection.answers(deadline)
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, None  # A short caller budget does not invalidate a master.
+        if answered:
             if connection.active >= MAX_SESSIONS:
                 return None, None
             connection.active += 1
@@ -137,8 +154,8 @@ def _take(root: Path, target: str, may_open: bool) -> tuple[_Connection | None, 
     if connection is not None:
         del _current[target]
         _retired.append(connection)
-    _close_unused(_retired)
-    path = _new_path(root) if may_open else None
+    _close_unused(_retired, deadline)
+    path = _new_path(root) if may_open and (deadline is None or time.monotonic() < deadline) else None
     if path is None:
         return None, None
     _current[target] = connection = _Connection(path, target)
@@ -178,11 +195,11 @@ def _remove_leftovers(root: Path) -> None:
             shutil.rmtree(entry.path, ignore_errors=True)
 
 
-def _close_unused(connections: list[_Connection]) -> None:
+def _close_unused(connections: list[_Connection], deadline: float | None = None) -> None:
     """One with a lease keeps its socket: that command may not have connected yet."""
     for connection in [item for item in connections if item.active == 0]:
         connections.remove(connection)
-        connection.close()
+        connection.close(deadline)
 
 
 def close() -> None:

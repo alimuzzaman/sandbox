@@ -7,8 +7,13 @@ import os
 import platform
 import re
 import subprocess
+import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+
+# How long to look for proof that a group Darwin refuses to signal has ended.
+GROUP_END_PROOF_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -188,8 +193,48 @@ def verify_owned_process_identity(expected: ProcessIdentity) -> bool:
     return verify_process_identity(expected, observed)
 
 
+def group_members(process_group_id: int) -> list[tuple[int, str]]:
+    """Observe group membership without reaping its launch-owned PID anchor."""
+    result = subprocess.run(
+        ["ps", "-axo", "pid=,pgid=,stat="], capture_output=True, text=True,
+        timeout=2, check=True,
+        env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})
+    members = []
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+            if int(parts[1]) == process_group_id:
+                members.append((int(parts[0]), parts[2]))
+    return members
+
+
+def signal_process_group(process_group_id: int, signal_number: int) -> bool:
+    """Signal a group the caller owns; ``False`` when it had already ended.
+
+    Darwin refuses with ``EPERM``, not ``ESRCH``, while an unreaped zombie
+    still pins an ended group. That is an exit race only when ``ps`` shows no
+    live member; otherwise the refusal stands. The signal is never sent twice.
+    """
+    try:
+        os.killpg(process_group_id, signal_number)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        if platform.system() != "Darwin":
+            raise
+        deadline = time.monotonic() + GROUP_END_PROOF_SECONDS
+        while True:
+            # A ``ps`` that does not answer proves nothing: ask again.
+            with suppress(OSError, subprocess.SubprocessError):
+                if all(state.startswith("Z") for _, state in group_members(process_group_id)):
+                    return False
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def signal_owned_process_group(expected: ProcessIdentity, signal_number: int) -> bool:
     if not verify_owned_process_identity(expected):
         return False
-    os.killpg(expected.process_group_id, signal_number)
-    return True
+    return signal_process_group(expected.process_group_id, signal_number)

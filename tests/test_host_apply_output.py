@@ -18,7 +18,8 @@ from unittest.mock import Mock, patch
 
 from sandbox.application import server_cli as sdk
 from sandbox.commands import hosting
-from sandbox.hosting import apply_output, server_cli_target as targets
+from sandbox.core import _hosting as hosting_core
+from sandbox.hosting import apply_output, ports, server_cli_target as targets
 from tests.subprocess_support import run_test_process
 
 
@@ -148,15 +149,88 @@ class ApplyOutputTests(unittest.TestCase):
                     self.assertIn('[REDACTED]', text)
                 self.assertIn('event=finished', log.read_text())
 
-    def test_value_or_reversible_encoding_in_argv_refuses_before_dispatch(self):
-        with apply_output.owner_apply_output_scope(self.entry):
-            apply_output.bind_owner_apply_output(self.entry, [self.canary])
-            for value in (self.canary, base64.b64encode(self.canary.encode()).decode()):
-                with self.subTest(encoding=len(value)), self.assertRaises(apply_output.OutputUnavailable) as failure:
-                    hosting._remote_checked(self.entry, 'printf %s ' + shlex.quote(value),
-                        log_path=str(self.root / 'unsafe.log'))
-                self.assertNotIn(self.canary, str(failure.exception))
-        self.process.assert_not_called()
+    def test_locked_compose_uses_private_values_and_redacts_short_child_output(self):
+        docker = self.root / 'docker'
+        docker.write_text(f'#!{sys.executable}\n'
+            'from pathlib import Path\n'
+            'import sys\n'
+            'args = sys.argv[1:]\n'
+            'assert args[0] == "compose" and "up" in args\n'
+            'env_file = Path(args[args.index("--env-file") + 1])\n'
+            'for line in env_file.read_text().splitlines():\n'
+            '    print("fixture input <" + line.split("=", 1)[1] + ">")\n')
+        docker.chmod(0o700)
+        (self.root / 'python3').symlink_to(sys.executable)
+        self.environment['PATH'] = f'{self.root}:/usr/bin:/bin'
+        validated = {
+            'project': 'fixture', 'environment': 'production', 'deploy': {},
+            'secrets': {'values': {}, 'generated': {},
+                        'required': {'APP_PASSWORD': 'PASSWORD_SRC', 'APP_TOKEN': 'TOKEN_SRC'}},
+            'compose': {'files': ['compose.yml'], 'service': 'web', 'container_port': 8080,
+                        'build': False},
+        }
+        resolved = {'PASSWORD_SRC': '1', 'TOKEN_SRC': self.canary}
+        runtime = {
+            'compose_project': hosting_core.compose_project_name(validated),
+            'loopback_port': 18000, 'port_engine_id': 'fixture',
+            'port_identity': {'target': 'fixture', 'uid': os.geteuid(), 'home': str(self.root)},
+            'compose_override': 'services: {}\n',
+            'environment': hosting_core.render_env_file(validated, resolved),
+        }
+        runtime_dir = self.root / 'runtime'
+        env_file = runtime_dir / 'environment.env'
+        log = runtime_dir / 'apply-1.log'
+        progress = []
+        locked_calls = []
+        private_writes = []
+
+        def dispatch(owner, command, *, timeout, input_data, json_output=False):
+            self.assertNotIn(self.canary, command)
+            self.assertNotIn(base64.b64encode(self.canary.encode()).decode(), command)
+            argv = shlex.split(command)
+            if isinstance(input_data, bytes) and argv[-2] == str(env_file):
+                self.assertEqual(argv[-1], '0600')
+                self.assertEqual(int.from_bytes(input_data[:8], 'big'), len(input_data[8:]))
+                private_writes.append(input_data[8:])
+            if json_output:
+                self.assertNotIn(str(log), argv)
+                payload = json.loads(input_data)
+                self.assertCountEqual(payload['exact_values'], resolved.values())
+                self.assertTrue({'APP_PASSWORD', 'APP_TOKEN'}.isdisjoint(payload['environment']))
+                if payload['phase'] == 'compose_recreate':
+                    self.assertIn('sys.argv[1]', argv[-1])
+                    lock_args = json.loads(shlex.split(argv[-1])[5])
+                    self.assertEqual(lock_args[:6], ['flock', '-w', '300', '-E',
+                        str(ports.LOCK_BUSY_EXIT), hosting._COMPOSE_PUBLISH_LOCK_PATH])
+                    probe, compose = lock_args[-2].rsplit(' && ', 1)
+                    self.assertIn('check_pair', probe)
+                    self.assertTrue({'1', 'APP_PASSWORD=1', 'MQ=='}.isdisjoint(shlex.split(compose)))
+                    locked_calls.append(compose)
+                    # Run the receiver and fixture Compose locally, omitting the
+                    # privileged lock and real host-port probe at dispatch.
+                    argv[-1] = compose
+                    command = shlex.join(argv)
+            return run_test_process(['/bin/sh', '-c', command], input=input_data,
+                env=self.environment, capture_output=True, text=isinstance(input_data, str),
+                timeout=min(10, timeout))
+
+        self.process.side_effect = dispatch
+        with (
+            patch.object(hosting, '_record_built_images'),
+            patch.object(hosting, '_preflight_no_build_images'),
+            apply_output.owner_apply_output_scope(self.entry),
+        ):
+            apply_output.bind_owner_apply_output(self.entry, resolved.values())
+            hosting._run_compose(self.entry, validated, str(self.root), str(runtime_dir), runtime,
+                                 progress=progress.append, apply_log=str(log))
+
+        self.assertEqual(len(locked_calls), 1)
+        self.assertEqual(private_writes, [runtime['environment'].encode()])
+        self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
+        for output in (log.read_text(), '\n'.join(progress)):
+            self.assertEqual(output.count('fixture input <[REDACTED]>'), 4)
+            self.assertNotIn('fixture input <1>', output)
+            self.assertNotIn(self.canary, output)
 
     def test_unknown_receipt_keeps_original_fence_and_withholds_apply_lease_retirement(self):
         self.process.side_effect = None

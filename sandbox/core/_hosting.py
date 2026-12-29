@@ -378,7 +378,23 @@ def _secrets(env: dict) -> dict:
     if not isinstance(raw, dict):
         raise HostingError("secrets must be a mapping")
     values = _environment_values(raw.get("values"), "values")
-    required = _environment_values(raw.get("required"), "required")
+    required_raw = raw.get("required")
+    profiles = {}
+    if isinstance(required_raw, dict):
+        required_raw = dict(required_raw)
+        for destination, binding in required_raw.items():
+            if not isinstance(binding, dict):
+                continue
+            source, profile = binding.get("source"), binding.get("provider_profile")
+            if (set(binding) != {"source", "provider_profile"} or not isinstance(source, str)
+                    or not _ENV_RE.fullmatch(source) or source in profiles
+                    or not isinstance(profile, str) or not 1 <= len(profile) <= 63
+                    or not TARGET_PART_RE.fullmatch(profile) or profile.endswith("-")):
+                raise HostingRefusal("hosting_secret_profile_invalid",
+                                     "required provider bindings need an exact source name and profile")
+            profiles[source] = profile
+            required_raw[destination] = source
+    required = _environment_values(required_raw, "required")
     generated = _environment_values(raw.get("generated"), "generated")
     duplicate = (set(values) & set(required)) | (set(values) & set(generated)) | (set(required) & set(generated))
     if duplicate:
@@ -386,7 +402,16 @@ def _secrets(env: dict) -> dict:
     for source in [*required.values(), *generated.values()]:
         if not _ENV_RE.fullmatch(source):
             raise HostingError("secret source names must be environment variable names")
-    return {"values": values, "required": required, "generated": generated}
+    secrets = {"values": values, "required": required, "generated": generated}
+    if profiles:
+        if (len(profiles) > 8 or any(list(required.values()).count(source) != 1
+                                     or source in generated.values() for source in profiles)):
+            raise HostingRefusal(
+                "hosting_secret_profile_invalid",
+                "an environment allows up to eight distinct required provider bindings",
+            )
+        secrets["provider_profiles"] = profiles
+    return secrets
 
 
 def _derived_environment(deploy: dict, secrets: dict) -> dict[str, str | dict]:
@@ -423,6 +448,10 @@ def _derived_environment(deploy: dict, secrets: dict) -> dict[str, str | dict]:
                        or name not in declared or mode not in ("value", "presence")
                        for name, mode in inputs.items())):
             raise HostingError("hmac_sha256_v1 inputs must name declared environment keys with value or presence mode")
+        if any(mode == "value" and secrets["required"].get(name) in secrets.get("provider_profiles", {})
+               for name, mode in inputs.items()):
+            raise HostingRefusal("hosting_secret_profile_invalid",
+                                 "provider-backed values cannot be used as value-mode fingerprint inputs")
         result[key] = {"provider": "hmac_sha256_v1", "inputs": dict(sorted(inputs.items()))}
     return result
 
@@ -902,6 +931,9 @@ def validate_loaded(root: Path, manifest: dict, environment: str | None = None, 
     if not isinstance(deploy.get("allowed_branches") or [], list) or not deploy["allowed_branches"] or not isinstance(deploy.get("require_clean"), bool):
         raise HostingError("deploy.allowed_branches and deploy.require_clean are required")
     secrets = _secrets(env)
+    if secrets.get("provider_profiles") and not deploy["require_clean"]:
+        raise HostingRefusal("hosting_secret_profile_invalid",
+                             "hosting use profiles require deploy.require_clean: true")
     min_free_disk_mb = deploy.get("min_free_disk_mb", 1024)
     if isinstance(min_free_disk_mb, bool) or not isinstance(min_free_disk_mb, int) or not 1 <= min_free_disk_mb <= 1_048_576:
         raise HostingError("deploy.min_free_disk_mb must be an integer between 1 and 1048576")
@@ -944,6 +976,9 @@ def validate_loaded(root: Path, manifest: dict, environment: str | None = None, 
     if cf_dns == "wildcard":
         _validate_wildcard_dns(routes, public_acme=public_acme)
     basic_auth = _basic_auth(env)
+    if basic_auth and basic_auth["password_secret"] in secrets.get("provider_profiles", {}):
+        raise HostingRefusal("hosting_secret_profile_invalid",
+                             "provider-backed values are restricted to their required Compose binding")
     if public_acme and basic_auth and basic_auth.get("bypass_ips"):
         raise HostingError("basic_auth.bypass_ips requires Cloudflare proxied hosting")
     from sandbox.hosting.edge_cache import EdgeCacheError, validate_policy
@@ -980,6 +1015,10 @@ def validate_loaded(root: Path, manifest: dict, environment: str | None = None, 
             login_service.revision_keys(_pushed_revision_keys(deploy))
     except login_service.LoginServiceError as exc:
         raise HostingError(str(exc)) from None
+    capture = (login_declaration or {}).get("capture") or {}
+    if secrets["required"].get(capture.get("credential_secret")) in secrets.get("provider_profiles", {}):
+        raise HostingRefusal("hosting_secret_profile_invalid",
+                             "provider-backed values are restricted to their required Compose binding")
     if login_service.is_private(login_declaration) and (env.get("cloudflare") or {}).get("proxied"):
         raise HostingError("login_service_invalid: share.private needs cloudflare.proxied: false, "
                            "so no Cloudflare cache can keep serving pages from before the site went "

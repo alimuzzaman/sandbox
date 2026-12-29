@@ -178,6 +178,32 @@ class PrivateConnectionTest(unittest.TestCase):
         self.run_one('effect again')
         self.assertEqual([args[-1] for args in self.calls].count('effect again'), 1)
 
+    def test_master_check_and_command_share_one_deadline(self):
+        path = option(self.run_one(), 'ControlPath')
+        for elapsed in (.75, 1):
+            with self.subTest(check_seconds=elapsed):
+                now = connection.time.monotonic()
+                deadline = now + 1
+                timeouts = []
+
+                def run(args, **kwargs):
+                    nonlocal now
+                    timeouts.append(kwargs['timeout'])
+                    if '-O' in args:
+                        now += elapsed
+                    return self.fake_run(args, **kwargs)
+
+                with mock.patch.object(connection.time, 'monotonic', lambda: now), \
+                        mock.patch.object(subprocess, 'run', run):
+                    if elapsed == 1:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            remote.ssh_run(RECORD, 'bounded', deadline=deadline)
+                        self.assertEqual(timeouts, [1])
+                    else:
+                        remote.ssh_run(RECORD, 'bounded', deadline=deadline)
+                        self.assertEqual(timeouts, [1, .25])
+                        self.assertEqual(option(self.calls[-1], 'ControlPath'), path)
+
     def test_command_started_during_the_login_connects_alone(self):
         seen = []
 

@@ -786,7 +786,9 @@ blocker the key is absent and the exit code is 0. The blockers are:
   address alone is refused too.
 - `wildcard_certificate_unavailable`: a `cloudflare.dns: wildcard` target that cannot
   get or use the shared certificate, for example a front door that is not nginx, a zone
-  missing from `tailnet_names.zones`, or a name with its own record.
+  missing from `tailnet_names.zones`, or a name with its own record. `cause` names which
+  one, for example `acme_client_missing`. The message is fixed text and never contains a
+  configured value such as the path of the ACME client.
 
 A plan without blockers is not a promise: a shared zone coverage refusal
 (`dns_coverage`, exit code 0), missing secrets, zone SSL mode, the front-door

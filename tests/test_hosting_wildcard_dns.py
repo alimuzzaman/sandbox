@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import copy
+import io
+import json
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +18,7 @@ from sandbox.hosting.zone_coverage import targets
 from tests.test_host_share import _environment, _validate
 
 ZONE = "dev.example.test"
+ISSUER_PREFLIGHT = wildcard_cert.issuer_preflight  # the real one; setUp patches it
 ORIGIN = "203.0.113.10"
 ENTRY = {"origin_ipv4": ORIGIN, "front_door": "nginx"}
 CSR = "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n"
@@ -386,9 +392,72 @@ class ApplyHelperTests(unittest.TestCase):
             wildcard_cert.WILDCARD_ISSUER_UNAVAILABLE, f"{ZONE} is not in tailnet_names.zones")
         (blocker,), _ = self.blockers()
         self.assertEqual(blocker["code"], "wildcard_certificate_unavailable")
+        self.assertEqual(blocker["cause"], "zone_not_listed")
         self.assertIn("is not in tailnet_names.zones", blocker["message"])
         for method in ("create_address", "update_record", "delete_record", "ssl_mode"):
             getattr(self.client, method).assert_not_called()
+
+    def plan(self, block, *, as_json):
+        """`host plan` with the real issuer check and this `tailnet_names` block."""
+        from sandbox.core import _cloudflare as cloudflare
+        args = SimpleNamespace(action="plan", project_dir="/p", environment=None, remote="box",
+                               confirm=False, json=as_json, allow_zone_ssl_change=False)
+        code, output = 0, io.StringIO()
+        with patch.object(hosting, "validate_manifest", return_value=self.validated), \
+                patch.object(hosting_cmd.remote, "get_remote",
+                             return_value={**ENTRY, "provisioned": True}), \
+                patch.object(hosting, "load_host_state", return_value={"version": 1, "hosts": {}}), \
+                patch.object(hosting_cmd, "_secret_status", return_value=({}, [])), \
+                patch.object(hosting_cmd, "_cloudflare_drift", return_value={"configured": False}), \
+                patch.object(hosting_cmd, "_add_front_door_plan"), \
+                patch.object(cloudflare, "Client", return_value=self.client), \
+                patch("sandbox.core._config._local_yaml", return_value={"tailnet_names": block}), \
+                patch.object(wildcard_cert, "issuer_preflight", ISSUER_PREFLIGHT), \
+                redirect_stdout(output):
+            try:
+                hosting_cmd.cmd_host(None, args)
+            except SystemExit as exc:
+                code = exc.code
+        return code, output.getvalue()
+
+    def test_wildcard_plan_omits_configured_issuer_path_in_text_and_json(self):
+        marker = "synthetic-Q7vX2mN9pL4kT8wR"
+        block = {"zones": [ZONE], "acme_email": "ops@example.test",
+                 "cloudflare_token": {"source": "personal", "key": "CLOUDFLARE_API_TOKEN"}}
+        with tempfile.TemporaryDirectory() as directory:
+            present = Path(directory) / marker
+            present.write_text("not executable")
+            for lego, cause in ((f"/nonexistent/{marker}/lego", "acme_client_missing"),
+                                (str(present), "acme_client_untrusted"),
+                                (f"relative/{marker}", "issuer_not_configured")):
+                with self.subTest(cause=cause):
+                    code, output = self.plan({**block, "lego": lego}, as_json=True)
+                    (blocker,) = json.loads(output)["blockers"]
+                    self.assertEqual((code, blocker), (1, {
+                        "code": "wildcard_certificate_unavailable", "cause": cause,
+                        "message": hosting_cmd._WILDCARD_BLOCKERS[cause]}))
+                    self.assertNotIn(marker, output)
+                    code, output = self.plan({**block, "lego": lego}, as_json=False)
+                    self.assertEqual(code, 1)
+                    self.assertIn("blocker: wildcard_certificate_unavailable: "
+                                  + hosting_cmd._WILDCARD_BLOCKERS[cause], output)
+                    self.assertNotIn(marker, output)
+
+    def test_every_other_wildcard_blocker_has_a_fixed_text(self):
+        marker = "synthetic-Q7vX2mN9pL4kT8wR"
+        wildcard_cert.issuer_preflight.side_effect = hosting.HostingError(marker)
+        (blocker,), _ = self.blockers()
+        self.assertEqual((blocker["cause"], blocker["message"]),
+                         ("refused", hosting_cmd._WILDCARD_BLOCKERS["refused"]))
+        wildcard_cert.issuer_preflight.side_effect = None
+        self.client.records.side_effect = lambda _zone, name: [
+            {"id": "x", "type": "A", "content": marker, "proxied": False}] if name.startswith("*.") else []
+        (blocker,), _ = self.blockers()
+        self.assertEqual((blocker["cause"], blocker["message"]), (
+            "wildcard_dns_conflict", hosting_cmd._WILDCARD_BLOCKERS["wildcard_dns_conflict"]))
+        self.client.records.side_effect = lambda _zone, name: [{"id": "x", "type": marker}]
+        (blocker,), _ = self.blockers()
+        self.assertEqual((blocker["cause"], marker in blocker["message"]), ("name_has_own_record", False))
 
     def test_the_plan_blocks_a_wildcard_on_a_caddy_remote_without_asking_the_provider(self):
         (blocker,), client = self.blockers({**ENTRY, "front_door": "caddy"})

@@ -786,6 +786,40 @@ class RetireTests(MigrationScriptTestCase):
         retire = next(c for c in self.calls("sb") if c[1:3] == ["host", "retire-delivery"])
         self.assertEqual(retire[retire.index("--original-request-id") + 1], "req-for-job-1")
 
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_retire_failed_script_handles_current_and_legacy_replies(self):
+        retired = {"operation": "retire-delivery", "retired": {"request_id": "req-1"}}
+        pending = {**retired, "ok": False, "code": "operation_busy", "host_state_cleanup": "pending"}
+        cases = {
+            "retired": ({**retired, "ok": True}, 0, ""),
+            "repeated": ({**retired, "ok": True, "already_retired": True}, 0,
+                         "already retired; if the next apply refuses with unproven_staged_revision"),
+            "completed": ({**retired, "ok": True, "already_retired": True,
+                           "host_state_cleanup": "completed"}, 0, ""),
+            "pending": ({**pending, "already_retired": True, "next_command": "sb delivery inspect"}, 1,
+                        "still fences the target; run the next_command above"),
+            "legacy pending": (pending, 1, "still fences the target; run this script again"),
+            "expired": ({"ok": False, "code": "delivery_request_expired"}, 1, ""),
+            # Before decision 0029 a second retire gave this answer too.
+            "legacy repeat": ({"ok": False, "code": "delivery_terminal_conflict"}, 1,
+                              "nothing to retire, apply again; if that refuses with "
+                              "unproven_staged_revision, retire that apply's request id"),
+        }
+        stub = self.bin / "sb"
+        for name, (reply, code, expected) in cases.items():
+            with self.subTest(reply=name):
+                line = json.dumps(reply, sort_keys=True, separators=(",", ":"))
+                stub.write_text(RECORDER.format(name="sb", body=f"echo '{line}'; exit {code}"))
+                self.log.write_text("")
+                result = self.run_script("retire-failed.sh", "--confirm", *self.BASE,
+                                         "--original-request-id", "req-1", env={"SB": "sb"})
+                self.assertEqual((result.returncode, result.stdout), (code, line + "\n"), result.stderr)
+                self.assertEqual([call[1:3] for call in self.calls("sb")], [["host", "retire-delivery"]])
+                if expected:
+                    self.assertIn(expected, result.stderr)
+                else:
+                    self.assertEqual(result.stderr, "")
+
 
 class PrepareHostTests(MigrationScriptTestCase):
     ARGS = ("--root-ssh", "root@new.example.invalid", "--user", "deployer", "--remote-name", "new-remote",

@@ -2094,7 +2094,7 @@ def _render_text(payload: dict) -> str:
              f"  ports: {ports}",
              f"  manifest: {payload['manifest']}"]
     if payload["secrets_missing"]:
-        lines.append("  missing secrets: " + ", ".join(payload["secrets_missing"])
+        lines.append("  missing secret names: " + ", ".join(payload["secrets_missing"])
                      + " (stack up --confirm --generate creates generated ones)")
     if payload["mode"] == "plan":
         lines.append("  would submit: " + " ".join(payload["submission"]))

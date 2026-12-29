@@ -119,7 +119,7 @@ def exec_contract_available():
 
 
 def _exec_argv(argv):
-    from sandbox.services.redaction import require_safe_argv, RedactionError
+    from sandbox.services.redaction import require_safe_argv
     from sandbox.hosting.host_exec import SERVER_ARGV_MAX_BYTES, SERVER_ARGV_MAX_ITEMS
     try:
         values = validate_argv(tuple(argv))
@@ -130,7 +130,7 @@ def _exec_argv(argv):
         raise ServerCLIExecRefused('host_exec_argv_too_large', 'server exec command exceeds its bounded argv')
     try:
         require_safe_argv(values)
-    except RedactionError:
+    except ValueError:
         raise ServerCLIExecRefused('host_exec_argv_unsafe', 'server exec command carries a secret-shaped value') from None
     return values
 

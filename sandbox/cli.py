@@ -206,6 +206,8 @@ def _dispatch_remote_transport_error(exc: RemoteJobTransportError, args) -> None
         suffix = (
             "No remote job receipt was established; retrying the same command is safe."
             if payload.get("retryable")
+            else "Nothing was submitted; change the command and run it again."
+            if payload.get("status") == "refused"
             else "No remote job receipt was established; inspect remote state before retrying."
         )
         print(

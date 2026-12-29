@@ -85,7 +85,9 @@ returned `request_id` shows the full application revision, timestamps, and
 recorded failure phase. Current health or revision must not be used to infer an
 older deployment's result.
 
-`host plan` is read-only. A clean application and target normally report
+`host plan` is read-only. It exits 1 and lists `blockers` for a missing
+origin address or an unusable wildcard certificate, which `host apply` refuses
+([remote-hosting.md](remote-hosting.md)). A clean application and target normally report
 `recovery_eligibility.state=requires_submission` until the durable child exists;
 plan output is never admission. A direct `host apply` with only
 `--request-id`, or a legacy caller without a durable receipt, is unsupported and

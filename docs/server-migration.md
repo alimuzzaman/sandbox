@@ -164,7 +164,8 @@ revision (`LENZORA_REQUIRED_SANDBOX_CLI_REVISION`) and the remote name. So:
    out elsewhere: `git worktree add -f <dir> <branch>`. A dirty checkout is refused.
 2. Make sure every compose service has a Docker healthcheck. Readiness checks the health
    of every service; a service without one is `unverified`, and apply fails with
-   "remote runtime source/topology/health did not become fully ready before deadline".
+   "remote runtime source/topology/health did not become fully ready before deadline",
+   followed by each service that is not ready, for example `web running/no health check`.
 3. Make sure the remote runs Docker Compose 2.24 or later. Sandbox builds with
    `docker compose build --with-dependencies`; without it, a fresh host never builds the
    images of `depends_on` services and `compose_recreate` fails with

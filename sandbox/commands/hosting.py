@@ -319,6 +319,8 @@ def _emit(data: dict, as_json: bool) -> None:
     external = data.get("external_dns") or (data.get("cloudflare") or {}).get("external_dns")
     if external:
         print("  DNS managed outside Sandbox (never written): " + ", ".join(external))
+    for blocker in data.get("blockers", []):
+        print(f"  blocker: {blocker['code']}: {blocker['message']}")
 
 
 def _validate_all_environments(project_dir: str | Path) -> list[dict]:
@@ -1698,12 +1700,17 @@ class _NginxHostEdge:
             raise hosting.HostingError(f"rollback_incomplete: nginx restore failed: {exc}") from exc
 
 
-def _host_edge_preflight(validated: dict, entry: dict) -> None:
-    """Refuse an nginx-fronted apply before any remote change (Caddy: no call)."""
+def _host_edge_wildcard_front_door(validated: dict, entry: dict) -> None:
     from sandbox.hosting.front_door import front_door_mode
     if hosting.wildcard_zone(validated) and front_door_mode(entry) != "nginx":
         raise hosting.HostingError("front_door_capability_unavailable: cloudflare.dns: wildcard "
                                    "needs the nginx front door")
+
+
+def _host_edge_preflight(validated: dict, entry: dict) -> None:
+    """Refuse an nginx-fronted apply before any remote change (Caddy: no call)."""
+    from sandbox.hosting.front_door import front_door_mode
+    _host_edge_wildcard_front_door(validated, entry)
     if front_door_mode(entry) == "caddy":
         return
     name = f"sandbox-host-{validated['project']}-{validated['environment']}"
@@ -3542,6 +3549,36 @@ def _host_observation_has_stable_contradiction(classified: dict) -> bool:
     )
 
 
+_NOT_READY_SERVICES_NAMED = 8
+
+
+def _not_ready_services(observation: dict, classified: dict) -> str:
+    """``web running/unhealthy; worker running/no health check`` for a complete observation."""
+    if classified.get("complete") is not True:
+        return ""
+    rows = {str(row.get("Service")): row for row in observation.get("rows") or []
+            if isinstance(row, dict)}
+
+    def word(value) -> str:
+        return re.sub(r"[^A-Za-z0-9_.-]", "?", str(value))[:64]
+
+    named = []
+    for item in classified.get("services") or []:
+        state, health = item["state"], item["health"]
+        if state == "running" and health == "healthy":
+            continue
+        row = rows.get(item["service"])
+        if row is None:
+            named.append(f"{word(item['service'])} not running")
+            continue
+        # Compose gives an empty Health for a container without a health check. A
+        # missing field proves nothing, so it stays "unknown".
+        shown = "no health check" if row.get("Health") == "" else word(health)
+        named.append(f"{word(item['service'])} {word(state)}/{shown}")
+    rest = len(named) - _NOT_READY_SERVICES_NAMED
+    return "; ".join(named[:_NOT_READY_SERVICES_NAMED]) + (f"; and {rest} more" if rest > 0 else "")
+
+
 def _poll_post_compose_host_observation(
         validated: dict, entry: dict, source_dir: str, runtime_dir: str,
         expected_revision: str, *,
@@ -3615,8 +3652,10 @@ def _poll_post_compose_host_observation(
         time.sleep(min(backoff, remaining))
         backoff = min(float(max_backoff_seconds), backoff * 2)
 
+    not_ready = _not_ready_services(last_observation, last_classified)
     raise _HostRuntimeObservationNotReady(
-        "remote runtime source/topology/health did not become fully ready before deadline",
+        "remote runtime source/topology/health did not become fully ready before deadline"
+        + (f": {not_ready}" if not_ready else ""),
         observation=last_observation, classified=last_classified,
     )
 
@@ -3691,15 +3730,45 @@ def _desired_edge_intent(validated: dict, entry: dict) -> dict:
     return validate_edge_intent(intent)
 
 
+def _no_origin_address(remote_name: str) -> str:
+    return (f"remote '{remote_name}' has no public origin address; "
+            "run `./sb remote set-origin`")
+
+
+def _host_plan_blockers(validated: dict, entry: dict, remote_name: str,
+                        target_record) -> list[dict]:
+    """What ``host apply`` refuses with this manifest and remote, found by reads alone.
+
+    Each entry repeats a check apply makes itself. Anything only possible or only
+    likely to fail (a provider that did not answer, a service whose image may bring
+    its own health check) is not a blocker. A shared zone coverage refusal stays
+    exit-0 data under ``dns_coverage`` (spec 070).
+    """
+    from sandbox.cli_errors import safe_message
+    blockers = []
+    if not entry.get("origin_ipv4"):
+        blockers.append({"code": "origin_address_missing",
+                         "message": _no_origin_address(remote_name)})
+    elif hosting.wildcard_zone(validated):
+        try:
+            # The front door needs no provider, so it is checked before the client.
+            _host_edge_wildcard_front_door(validated, entry)
+            _wildcard_preflight(entry, validated, target_record, cloudflare.Client())
+        except hosting.HostingError as exc:
+            blockers.append({"code": "wildcard_certificate_unavailable",
+                             "message": remote.redact_text(safe_message(exc))[:800]})
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            pass  # The provider or the server did not answer: nothing is proven.
+    return blockers
+
+
 def _guarded_host_apply_plan(validated: dict, entry: dict, remote_name: str,
                              *, allow_zone_ssl_change: bool) -> dict:
     """Recompute every registration-derived apply precondition under its guard."""
     if not can_operate_host(entry):
         raise hosting.HostingError("registered remote changed before host apply")
     if not entry.get("origin_ipv4"):
-        raise hosting.HostingError(
-            f"remote '{remote_name}' has no public origin address; "
-            "run `./sb remote set-origin`")
+        raise hosting.HostingError(_no_origin_address(remote_name))
     plan = hosting.desired_plan(
         validated, entry.get("origin_ipv4"), entry.get("origin_ipv6"))
     plan["remote"] = remote_name
@@ -6388,6 +6457,12 @@ _GATE_HEADER = "X-Sandbox-Gate"
 _GATE_CHECK_PATH = "/__sandbox/gate-check"
 
 
+def _probed_path(path: str) -> str:
+    """`` (path /x)`` for an edge failure. A query can carry a key, so it is left out."""
+    clean = re.split(r"[?#]", str(path), maxsplit=1)[0]
+    return f" (path {re.sub(r'[^!-~]', '?', clean)[:200]})"
+
+
 def _edge_failure_detail(error: BaseException) -> str:
     """Name the edge failure class without stringifying the exception."""
     if isinstance(error, _EdgeAnswerMismatch):
@@ -6580,7 +6655,7 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
         # public error is intentionally bounded and credential-free.
         detail = _edge_failure_detail(last_error)
         raise RuntimeError(
-            f"edge verification failed for {route['hostname']}: {detail}"
+            f"edge verification failed for {route['hostname']}: {detail}{_probed_path(path)}"
         )
     if basic_auth_credentials and route.get("mode") == "serve":
         username, password = basic_auth_credentials
@@ -6602,7 +6677,7 @@ def _verify_route(opener, route: dict, *, healthcheck_path: str, basic_auth_enab
         if auth_error:
             raise RuntimeError(
                 f"authenticated edge verification failed for {route['hostname']}: "
-                f"{_edge_failure_detail(auth_error)}"
+                f"{_edge_failure_detail(auth_error)}{_probed_path(path)}"
             )
 
 
@@ -6668,7 +6743,8 @@ def _verify_private_answer(opener, hostname: str, path: str, *, gate: bool,
             last_error = exc
         _edge_retry_pause(stop)
     raise RuntimeError(
-        f"edge verification failed for {hostname}: {_edge_failure_detail(last_error)}")
+        f"edge verification failed for {hostname}: {_edge_failure_detail(last_error)}"
+        f"{_probed_path(path)}")
 
 
 def _privacy_verify_kwargs(validated: dict) -> dict:
@@ -11105,7 +11181,12 @@ def _cmd_host(cfg, args) -> None:
         _add_front_door_plan(plan, validated, entry)
         if coverage_decision.get("mode") == "refused" or coverage_decision.get("zone"):
             plan["dns_coverage"] = coverage_decision
-        _emit({"ok": True, **plan}, args.json)
+        blockers = _host_plan_blockers(validated, entry, args.remote, target_rec)
+        if blockers:
+            plan["blockers"] = blockers
+        _emit({"ok": not blockers, **plan}, args.json)
+        if blockers:
+            raise SystemExit(1)
         return
     progress = (lambda _message: None) if args.json else (
         lambda message: info(f"host apply: {message}")

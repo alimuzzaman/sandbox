@@ -2947,6 +2947,38 @@ subprocess.Popen, selectors.DefaultSelector = Process, Selector
         self.assertEqual(raised.exception.classified["health"]["state"], "degraded")
         self.assertFalse(raised.exception.stable)
         self.assertEqual(observe.call_count, 2)
+        self.assertEqual(
+            str(raised.exception),
+            "remote runtime source/topology/health did not become fully ready before deadline: "
+            "web running/starting")
+
+    def test_the_readiness_timeout_names_each_service_that_is_not_ready(self):
+        services = ["web", "renderer", "plain", "silent", "gone"]
+        validated = {"compose": {"service": "web", "background_services": services[1:]},
+                     "deploy": {}}
+        observation = _ready_observation(services=services)
+        rows = {row["Service"]: row for row in observation["rows"]}
+        rows["renderer"]["Health"] = "unhealthy"
+        rows["plain"]["Health"] = ""
+        del rows["silent"]["Health"]
+        observation["rows"].remove(rows["gone"])
+
+        def named(seen):
+            return hosting_cmd._not_ready_services(
+                seen, hosting_cmd._classify_host_observation(validated, seen))
+
+        self.assertEqual(named(observation),
+                         "renderer running/unhealthy; plain running/no health check; "
+                         "silent running/unknown; gone not running")
+        # A service without a health check is named, never accepted as ready.
+        self.assertFalse(hosting_cmd._host_observation_is_exact_ready(
+            validated, hosting_cmd._classify_host_observation(validated, observation), "a" * 40))
+        # A partial observation proves nothing about any service.
+        self.assertEqual(named({**observation, "complete": False}), "")
+        many = [f"svc-{index}" for index in range(20)]
+        validated["compose"]["background_services"] = many
+        text = named(_ready_observation(services=["web"]))
+        self.assertIn("svc-7 not running; and 12 more", text)
 
     def test_post_compose_source_mismatch_stops_without_replay_or_mutation(self):
         revision = "c" * 40
@@ -3630,6 +3662,49 @@ subprocess.Popen, selectors.DefaultSelector = Process, Selector
         }])
         self.assertNotIn("commit", plan["runtime"])
         self.assertNotIn("value", plan["runtime"]["derived_environment"][0])
+
+    def _plan(self, entry, *, as_json=True):
+        with self._write(_manifest_with_derived_revision()) as directory:
+            validated = hosting.validate_manifest(directory)
+        args = types.SimpleNamespace(
+            action="plan", project_dir=directory, environment=None,
+            remote="myvps", confirm=False, json=as_json, allow_zone_ssl_change=False)
+        code, output = 0, io.StringIO()
+        with patch.object(hosting_cmd.hosting, "validate_manifest", return_value=validated), \
+             patch.object(hosting_cmd.remote, "get_remote", return_value=entry), \
+             patch.object(hosting_cmd.hosting, "load_host_state",
+                          return_value={"version": 1, "hosts": {}}), \
+             patch.object(hosting_cmd, "_secret_status", return_value=({}, [])), \
+             patch.object(hosting_cmd, "_declared_secret_sources", return_value=set()), \
+             patch.object(hosting_cmd, "_cloudflare_drift", return_value={"configured": False}), \
+             redirect_stdout(output):
+            try:
+                hosting_cmd.cmd_host(None, args)
+            except SystemExit as exc:
+                code = exc.code
+        return code, output.getvalue(), validated
+
+    def test_host_plan_blocks_on_a_missing_origin_address_as_apply_does(self):
+        for entry in ({"provisioned": True}, {"provisioned": True, "origin_ipv6": "2001:db8::1"}):
+            with self.subTest(entry=entry):
+                code, output, validated = self._plan(entry)
+                plan = json.loads(output)
+                self.assertEqual((code, plan["ok"]), (1, False))
+                self.assertEqual([row["code"] for row in plan["blockers"]],
+                                 ["origin_address_missing"])
+                with self.assertRaises(hosting.HostingError) as refused:
+                    hosting_cmd._guarded_host_apply_plan(
+                        validated, entry, "myvps", allow_zone_ssl_change=False)
+                self.assertEqual(plan["blockers"][0]["message"], str(refused.exception))
+        code, output, _ = self._plan({"provisioned": True}, as_json=False)
+        self.assertEqual(code, 1)
+        self.assertIn("blocker: origin_address_missing: remote 'myvps' has no public origin", output)
+
+    def test_host_plan_without_a_blocker_keeps_its_shape_and_exit_code(self):
+        code, output, _ = self._plan({"provisioned": True, "origin_ipv4": "203.0.113.10"})
+        plan = json.loads(output)
+        self.assertEqual((code, plan["ok"]), (0, True))
+        self.assertNotIn("blockers", plan)
 
     def test_host_validate_all_emits_one_result_per_environment(self):
         with self._write(_manifest_with_environments(["production", "development"])) as directory:
@@ -4319,7 +4394,26 @@ subprocess.Popen, selectors.DefaultSelector = Process, Selector
         calls, _, error = self._authenticated_probe([401] + [530] * 30)
         self.assertEqual(calls, 31)
         self.assertEqual(
-            str(error), "authenticated edge verification failed for example.test: HTTP 530")
+            str(error), "authenticated edge verification failed for example.test: HTTP 530 (path /)")
+
+    def _edge_failure(self, route, **kwargs):
+        with patch("sandbox.commands.hosting.urllib.request.build_opener") as build_opener, \
+                patch.object(hosting_cmd.time, "sleep"):
+            build_opener.return_value.open.side_effect = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                urllib.error.HTTPError("https://example.test/", 404, "x", {}, io.BytesIO()))
+            with self.assertRaises(RuntimeError) as raised:
+                hosting_cmd._verify_edge([route], **kwargs)
+        return str(raised.exception)
+
+    def test_edge_failure_names_the_probed_path_without_its_query(self):
+        route = {"hostname": "example.test", "mode": "serve"}
+        self.assertEqual(
+            self._edge_failure(route, healthcheck_path="/healthz?key=do-not-print"),
+            "edge verification failed for example.test: HTTP 404 (path /healthz)")
+        self.assertEqual(
+            self._edge_failure({**route, "mode": "redirect"}, healthcheck_path="/healthz"),
+            "edge verification failed for example.test: HTTP 404 (path /)")
+        self.assertLess(len(self._edge_failure(route, healthcheck_path="/" + "a" * 5000)), 300)
 
 
     def test_host_apply_and_recovery_share_target_single_flight(self):

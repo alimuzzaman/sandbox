@@ -373,6 +373,33 @@ class ApplyHelperTests(unittest.TestCase):
         with self.assertRaises(hosting.HostingError):
             hosting_cmd._host_edge_preflight(self.validated, caddy)
 
+    def blockers(self, entry=ENTRY):
+        from sandbox.core import _cloudflare as cloudflare
+        with patch.object(cloudflare, "Client", return_value=self.client) as client:
+            found = hosting_cmd._host_plan_blockers(
+                self.validated, entry, "box", None)
+        return found, client
+
+    def test_the_plan_blocks_when_the_wildcard_has_no_certificate_issuer(self):
+        self.assertEqual(self.blockers()[0], [])
+        wildcard_cert.issuer_preflight.side_effect = FrontDoorError(
+            wildcard_cert.WILDCARD_ISSUER_UNAVAILABLE, f"{ZONE} is not in tailnet_names.zones")
+        (blocker,), _ = self.blockers()
+        self.assertEqual(blocker["code"], "wildcard_certificate_unavailable")
+        self.assertIn("is not in tailnet_names.zones", blocker["message"])
+        for method in ("create_address", "update_record", "delete_record", "ssl_mode"):
+            getattr(self.client, method).assert_not_called()
+
+    def test_the_plan_blocks_a_wildcard_on_a_caddy_remote_without_asking_the_provider(self):
+        (blocker,), client = self.blockers({**ENTRY, "front_door": "caddy"})
+        self.assertIn("needs the nginx front door", blocker["message"])
+        client.assert_not_called()
+
+    def test_a_provider_that_does_not_answer_is_not_a_blocker(self):
+        from sandbox.core import _cloudflare as cloudflare
+        self.client.zone.side_effect = cloudflare.CloudflareError("rate limited", "rate_limited")
+        self.assertEqual(self.blockers()[0], [])
+
     def test_a_name_outside_any_zone_is_refused(self):
         from sandbox.core import _cloudflare as cloudflare
         self.client.zone.side_effect = cloudflare.CloudflareError("no zone", "zone_not_found")

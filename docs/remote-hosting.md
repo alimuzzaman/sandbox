@@ -776,7 +776,27 @@ be combined with `--environment` and is rejected for mutating or remote actions.
 ```
 
 `validate` is offline. `plan` is read-only and lists only the declared hostnames;
-it never prunes unrelated DNS records. Before `apply` contacts the remote, Sandbox
+it never prunes unrelated DNS records.
+
+For two refusals that `apply` is certain to make, `plan` exits 1 with `ok: false` and
+lists them in `blockers` (`code` and `message`; a `blocker:` line in text). Without a
+blocker the key is absent and the exit code is 0. The blockers are:
+
+- `origin_address_missing`: the remote has no recorded public IPv4 address. An IPv6
+  address alone is refused too.
+- `wildcard_certificate_unavailable`: a `cloudflare.dns: wildcard` target that cannot
+  get or use the shared certificate, for example a front door that is not nginx, a zone
+  missing from `tailnet_names.zones`, or a name with its own record.
+
+A plan without blockers is not a promise: a shared zone coverage refusal
+(`dns_coverage`, exit code 0), missing secrets, zone SSL mode, the front-door
+preflight and provider-managed DNS records have their own fields. The plan also does not
+check that each service has a health check, because an image can bring its own. `apply`
+names such a service when it stops: `... did not become fully ready before deadline: web
+running/no health check`. On a joined remote the server makes the plan, so it reports
+blockers only after that server is migrated.
+
+Before `apply` contacts the remote, Sandbox
 checks the local Git branch and clean-tree policy declared for the target environment.
 `apply` is confirmation-gated: it then transfers the approved checkout, runs
 Compose/init health checks, converges Caddy, and updates only declared DNS records.
@@ -1753,6 +1773,8 @@ The edge check of an apply asks this computer for the address of each hostname. 
 answer is "no such name", which a resolver can remember for 30 minutes or more, the check
 asks 1.1.1.1 and then 8.8.8.8 over HTTPS and connects to the address they give. TLS is
 still verified for the hostname. Behind an HTTPS proxy (`https_proxy`) it does not do this.
+A failed check names the hostname, the cause and the path it asked for, without a query:
+`edge verification failed for app.example.com: HTTP 404 (path /healthz)`.
 
 Cloudflare can keep the DNS record of a hostname itself, for example for the custom domain
 of a Worker. Such a record is read-only. `host plan` lists these names in

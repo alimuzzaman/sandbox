@@ -329,7 +329,7 @@ class ReadBlipTests(unittest.TestCase):
         self.assertLessEqual(clock.now, 60)
 
 
-class SourceCommitTreeTests(unittest.TestCase):
+class _SourceCommitTreeFixture(unittest.TestCase):
     def git(self, root, *argv):
         result = run_test_process(["git", *argv], cwd=root, capture_output=True, text=True,
                                   env={"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -355,6 +355,8 @@ class SourceCommitTreeTests(unittest.TestCase):
         fail = lambda *_a, **_k: self.fail("the tree check must refuse before any remote call")
         return RemoteJobTransport(deploy=fail, ssh_run=fail, remote_lookup=fail, readiness=fail)
 
+
+class SourceCommitTreeTests(_SourceCommitTreeFixture):
     def test_dirty_tree_with_source_commit_fails_before_any_remote_call(self):
         for change in ("tracked", "untracked"):
             with self.subTest(change):
@@ -382,7 +384,7 @@ class SourceCommitTreeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "source_commit_not_checked_out")
 
 
-class SourceCommitStagingRaceTests(SourceCommitTreeTests):
+class SourceCommitStagingRaceTests(_SourceCommitTreeFixture):
     """HEAD can move between the tree check and the staged upload."""
 
     def staged(self, commit, dirty_digest=None):

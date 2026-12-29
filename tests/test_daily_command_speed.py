@@ -192,6 +192,32 @@ class PartlyLoadedCliTests(unittest.TestCase):
                      ["host", "logs"], ["job-capabilities"], ["guide"]):
             self.assertEqual(manifest.sufficient_modules(argv), everything, argv)
 
+    def test_only_feedback_reads_use_the_smaller_catalog(self):
+        for action in ("counts", "list"):
+            args = ["feedback", action]
+            self.assertEqual(manifest.sufficient_modules(args + ["--json"]), ("sandbox.commands.feedback",))
+            for flag in ("-h", "--help", "--help-all"):
+                self.assertEqual(manifest.sufficient_modules(args + [flag]), manifest.BUILTIN_COMMAND_MODULES)
+            response = self.sb(*args, "--json", trace=True)
+            self.assertEqual(response.returncode, 0, response.stderr[-1000:])
+            self.assertTrue(json.loads(response.stdout)["ok"])
+            self.assertNotIn("| sandbox.core._hosting", " ".join(response.stderr.split()))
+        for argv in (["feedback"], ["feedback", "submit"], ["feedback", "review"]):
+            self.assertEqual(manifest.sufficient_modules(argv), manifest.BUILTIN_COMMAND_MODULES)
+        error = self.sb("feedback", "list", "--no-such-option")
+        self.assertEqual(error.returncode, 2)
+        self.assertIn("publisher-proof", error.stderr)
+        for args in (["counts"], ["list", "--limit", "invalid"], ["list", "--since", "invalid"]):
+            argv = ["feedback", *args, "--json"]
+            actual = self.sb(*argv)
+            full = run_test_process(
+                [sys.executable, "-X", "sandbox_all_commands", str(REPO / "sb"), *argv],
+                cwd=self.home, capture_output=True, text=True,
+                env={"HOME": self.home, "SANDBOX_HOME": f"{self.home}/sandbox", "SANDBOX_AUTO_UPDATE": "0"},
+            )
+            self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                             (full.returncode, full.stdout, full.stderr), args)
+
     def test_the_hosted_status_reads_load_one_module(self):
         for words in (["host", "stack", "list"], ["host", "follow", "status"], ["host", "follow", "status-direct"]):
             self.assertEqual(manifest.sufficient_modules([*words, "--json"]), ("sandbox.commands.hosting",))

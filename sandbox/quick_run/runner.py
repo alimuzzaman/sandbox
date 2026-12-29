@@ -125,10 +125,16 @@ def prepare_root():
         raise Refused("the home folder on the remote has a name that cannot be used for a mount")
     marker = os.path.join(ROOT, MARKER)
     if not os.path.exists(marker):
-        if os.path.isdir(ROOT) and os.listdir(ROOT):
+        # A peer may have initialized the root since our first lookup.
+        # Check ownership after observing contents, before refusing them.
+        if os.path.isdir(ROOT) and os.listdir(ROOT) and not os.path.exists(marker):
             raise Refused("%s exists and was not made by sb run" % ROOT)
         os.makedirs(ROOT, 0o700, exist_ok=True)
-        open(marker, "w").close()
+        try:
+            open(marker, "x").close()
+        except FileExistsError:
+            if not os.path.isfile(marker):
+                raise Refused("%s has an invalid sb run marker" % ROOT)
     os.chmod(ROOT, 0o700)  # Logs are kept here as they were printed.
     for name in ("trees", "runs", "cache", "locks"):
         os.makedirs(os.path.join(ROOT, name), exist_ok=True)

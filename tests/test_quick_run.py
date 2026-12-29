@@ -361,6 +361,34 @@ class Connection(unittest.TestCase):
 class Server(unittest.TestCase):
     """Parts of the runner that the end-to-end tests cannot see from outside."""
 
+    @mock.patch.object(runner.os, "getuid", return_value=1000)
+    def test_first_run_rechecks_ownership_after_a_peer_creates_the_root(self, _uid):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home).resolve() / ".sandbox-run"
+            marker = root / runner.MARKER
+            exists = os.path.exists
+            raced = False
+
+            def initialize_after_lookup(path):
+                nonlocal raced
+                present = exists(path)
+                if not raced and path == str(marker):
+                    raced = True
+                    runner.prepare_root()
+                return present
+
+            with mock.patch.object(runner, "ROOT", str(root)), mock.patch.object(
+                runner, "QUEUE", str(root.parent / "testq"),
+            ):
+                with mock.patch.object(os.path, "exists", side_effect=initialize_after_lookup):
+                    runner.prepare_root()
+                self.assertTrue(raced)
+                self.assertTrue(marker.is_file())
+                marker.unlink()
+                with self.assertRaisesRegex(runner.Refused, "not made by sb run"):
+                    runner.prepare_root()
+                self.assertFalse(marker.exists())
+
     def test_progress_reports_changed_holders_once(self):
         progress = command.Progress()
         with mock.patch.object(command, "say") as say:
@@ -776,10 +804,20 @@ class EndToEnd(unittest.TestCase):
             return self.begin("--timeout", "20", "--php", "8.3", "--",
                               f"echo {mine} | tee a.txt {mine}.mark; touch $FAKE/{mine}; "
                               f"while [ ! -e $FAKE/{other} ]; do sleep .1; done; cat *.mark a.txt")
-        runs = {"first": begin("first", "second"), "second": begin("second", "first")}
-        for name, process in runs.items():
-            answer = json.loads(process.communicate(timeout=60)[0])
-            self.assertEqual((process.returncode, self.log(answer)), (0, f"{name}\n" * 3))
+        runs = {}
+        try:
+            runs["first"] = begin("first", "second")
+            runs["second"] = begin("second", "first")
+            for name, process in runs.items():
+                with self.subTest(run=name):
+                    answer = json.loads(process.communicate(timeout=60)[0])
+                    self.assertEqual(process.returncode, 0, answer.get("error"))
+                    self.assertEqual(self.log(answer), f"{name}\n" * 3)
+        finally:
+            for process in runs.values():
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()
 
     def test_the_time_limit_ends_the_step(self):
         began = time.monotonic()

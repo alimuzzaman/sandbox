@@ -1,7 +1,7 @@
 // Per-row "⋯ more actions" popover for the sidebar instance list. One menu is
 // open at a time, anchored to the row's kebab button.
 
-import { esc } from "../dom";
+import { esc } from "../dom.ts";
 import type { InstanceAction } from "../actions";
 
 export interface RowMenuItem {
@@ -12,7 +12,8 @@ export interface RowMenuItem {
   disabled?: boolean;
 }
 
-export function rowMenu(instance: string, items: RowMenuItem[]): string {
+// Action markup is shared by all rows with the same menu items.
+export function createRowMenu(items: RowMenuItem[]): (instance: string) => string {
   const rows = items.map((it) => {
     const dis = it.disabled ? "opacity-40 pointer-events-none" : "";
     const color = it.danger
@@ -25,7 +26,9 @@ export function rowMenu(instance: string, items: RowMenuItem[]): string {
       <span class="flex-1">${esc(it.label)}</span></button>`;
   }).join("");
 
-  return `<span class="relative shrink-0" data-rowmenu="rm-${esc(instance)}" data-instance="${esc(instance)}">
+  return instance => {
+    const name = esc(instance);
+    return `<span class="relative shrink-0" data-rowmenu="rm-${name}" data-instance="${name}">
     <button type="button" title="More actions" aria-label="More actions"
       data-rowmenu-toggle
       class="w-6 h-6 grid place-items-center rounded text-neutral-500 dark:text-neutral-400
@@ -36,6 +39,7 @@ export function rowMenu(instance: string, items: RowMenuItem[]): string {
     <div data-rowmenu-pop class="hidden absolute right-0 z-[60] mt-1 min-w-[10rem] py-1
       rounded-lg border border-brd dark:border-neutral-700 bg-app dark:bg-card-dark shadow-xl">
       ${rows}</div></span>`;
+  };
 }
 
 function rowMenuClose(): void {

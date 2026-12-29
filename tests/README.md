@@ -32,11 +32,10 @@ Runtime acceptance is separate:
 | PostgreSQL recovery | `integration/recovery_reopen_canary.py --image sha256:...` uses real capture/restore, interrupts only the receipt write, then reopens and verifies the retained database. No Docker or SQL response is fabricated. Run explicitly through a finite Sandbox job on a Docker host. |
 | Hosted image deployment | Terminal deployment result, exact signed image/revision, required services and data checks, and public health. Python mocks and the recovery canary cannot supply this proof. |
 
-The smoke workflow is currently manual (`.github/workflows/smoke.yml`); it is
-not included in the automatic Python job. Never describe that job as a live
-startup or deployment gate.
+The separate smoke workflow runs manually and on pull requests that touch
+the paths listed in [smoke.yml](../.github/workflows/smoke.yml).
 
-For a focused Python run, target a module, class, method, or filename pattern:
+For a focused Python run, target a module, class, method, or filename pattern.
 
 ```sh
 .cli-venv/bin/python -m unittest tests.test_cli.TestResolutionGate -v
@@ -75,6 +74,40 @@ the remote bootstrap strings in `sandbox/transports/`, run in a child through
 `integration`; `integration` provisions and runs the external WordPress/PHPUnit
 harness, while `unit` runs plugin unit PHPUnit with the runner tools. Declared Compose modes and `matrix` are separate
 execution paths; none run the Sandbox Python package tests.
+
+## Measure suite time
+
+With Node 24 or newer, the Python suite also picks up every dashboard
+`src/web/tests/*.test.ts` file. The share recovery tests have their own
+runner that also supports Node 22.13 and newer.
+
+To compare serial execution with two worker processes, choose a private scratch
+directory outside the checkout. Each command creates a new output directory.
+Use a finite local job for each long run. Run one experiment at a time on the
+same revision and interpreter.
+
+```sh
+.cli-venv/bin/python scripts/profile_selftest.py ../.scratch/serial
+.cli-venv/bin/python scripts/profile_selftest.py ../.scratch/pair --workers 2 --baseline ../.scratch/serial/summary.json
+```
+
+The workers have separate processes, home directories, temporary files and
+Sandbox state. They share the source tree and host network. Do not run against
+a changing checkout or assume that fixed ports are isolated. Each worker uses
+the same unittest discovery as the gate, including nested packages and
+`load_tests`. Modules stay together and retain discovery order within a worker.
+The baseline supplies seconds per module. With no timing, balancing uses case
+counts. A missing result, different discovery, incomplete run or test failure
+fails the experiment. Keep logs private.
+
+Compare elapsed time and skipped IDs in `summary.json`. Module timings measure
+individual cases including setup and teardown. Class and module fixtures also
+contribute to worker wall time. A faster pair may consume more CPU. Continue
+to run `./sb selftest` as the required serial check.
+
+To reuse fixtures, import their module or factor helpers into a base class
+without test methods. Module-level TestCase bindings and subclasses of concrete
+test classes can silently run another suite's cases again.
 
 ## Layout
 

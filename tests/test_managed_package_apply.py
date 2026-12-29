@@ -3,13 +3,14 @@ import json
 from pathlib import Path
 import tempfile
 
-from tests.test_managed_package_plan import TestManagedPackagePlan, VERSIONS
+from tests import test_managed_package_plan as plan_fixtures
 
 
 class TestManagedPackageApply(unittest.TestCase):
     def test_noninteractive_is_zero_mutation_and_never_confirms(self):
         from sandbox.runtimes.managed.packages import ManagedPackageService
-        plan = TestManagedPackagePlan().planner().plan(); calls = []
+        plan = plan_fixtures.TestManagedPackagePlan().planner().plan()
+        calls = []
         service = ManagedPackageService(
             replanner=lambda: plan,
             apply_transaction=lambda current: calls.append(current) or {"ok": True, "mutated": True},
@@ -20,8 +21,9 @@ class TestManagedPackageApply(unittest.TestCase):
 
     def test_digest_drift_refuses_apply(self):
         from sandbox.runtimes.managed.packages import ManagedPackageService
-        helper = TestManagedPackagePlan(); plan = helper.planner().plan()
-        changed = helper.planner(versions={**VERSIONS, "nginx": "1.24.1"}).plan()
+        helper = plan_fixtures.TestManagedPackagePlan()
+        plan = helper.planner().plan()
+        changed = helper.planner(versions={**plan_fixtures.VERSIONS, "nginx": "1.24.1"}).plan()
         calls = []
         service = ManagedPackageService(
             replanner=lambda: changed,
@@ -34,7 +36,8 @@ class TestManagedPackageApply(unittest.TestCase):
 
     def test_host_service_baseline_must_be_byte_for_byte_unchanged(self):
         from sandbox.runtimes.managed.packages import ManagedPackageService
-        plan = TestManagedPackagePlan().planner().plan(); states = iter(({"nginx": "active"}, {"nginx": "stopped"}))
+        plan = plan_fixtures.TestManagedPackagePlan().planner().plan()
+        states = iter(({"nginx": "active"}, {"nginx": "stopped"}))
         service = ManagedPackageService(
             replanner=lambda: plan,
             apply_transaction=lambda current: {"ok": True, "mutated": True},
@@ -47,7 +50,8 @@ class TestManagedPackageApply(unittest.TestCase):
         from sandbox.runtimes.managed.packages import (
             NativeHostPackageApplier, PackagePlanStager,
         )
-        plan = TestManagedPackagePlan().planner().plan(); calls = []
+        plan = plan_fixtures.TestManagedPackagePlan().planner().plan()
+        calls = []
 
         class Process:
             def run(self, argv, **kwargs):
@@ -73,7 +77,8 @@ class TestManagedPackageApply(unittest.TestCase):
     def test_helper_is_installed_before_privileged_baseline_and_apply(self):
         from sandbox.runtimes.managed.packages import ManagedPackageService
 
-        plan = TestManagedPackagePlan().planner().plan(); calls = []
+        plan = plan_fixtures.TestManagedPackagePlan().planner().plan()
+        calls = []
         baseline = {"ok": True, "digest": "a" * 64, "baseline": {}}
         service = ManagedPackageService(
             replanner=lambda: plan,

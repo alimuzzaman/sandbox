@@ -17,11 +17,12 @@ class WebPollerTests(unittest.TestCase):
         match = re.match(r"v(\d+)", version)
         if not match or int(match.group(1)) < 24:
             self.skipTest("node 24 or newer runs TypeScript tests directly")
+        # ShareRecoveryPureTests runs its own suite on Node 22.13 and newer.
+        suites = sorted(str(path.relative_to(ROOT)) for path in (ROOT / "src/web/tests").glob("*.test.ts")
+                        if path.name != "share-recovery.test.ts")
+        self.assertIn("src/web/tests/poller.test.ts", suites)
         result = run_test_process(
-            [node, "--test", "src/web/tests/poller.test.ts", "src/web/tests/hostlabels.test.ts",
-             "src/web/tests/sharelabels.test.ts", "src/web/tests/stack-route.test.ts",
-             "src/web/tests/stackfacts.test.ts", "src/web/tests/morph.test.ts",
-             "src/web/tests/stack-signin.test.ts", "src/web/tests/remote-view.test.ts"],
+            [node, "--test", *suites],
             cwd=ROOT, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-1000:])

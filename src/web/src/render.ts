@@ -15,7 +15,7 @@ import { hostingView } from "./pages/hosting";
 import { stackView } from "./pages/stack";
 import { notFoundView } from "./pages/notfound";
 import { theme } from "./theme";
-import { rowMenu, type RowMenuItem } from "./ui/rowmenu";
+import { createRowMenu, type RowMenuItem } from "./ui/rowmenu";
 import { hostedCountText, navOrder, showBulkActions, type NavKey } from "./ui/hostlabels";
 import { activityView } from "./ui/console";
 import { detailWriteMode, patchHtml } from "./ui/morph";
@@ -40,15 +40,15 @@ const I = {
   trash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>`,
 };
 
-// The action menu for one instance row, gated by running state.
-function rowMenuItems(r: Instance): RowMenuItem[] {
+// Sidebar action menus have two variants, gated by running state.
+function rowMenuItems(running: boolean): RowMenuItem[] {
   const items: RowMenuItem[] = [
-    r.running
+    running
       ? { label: "Stop", icon: I.stop, action: "stop" }
       : { label: "Start", icon: I.play, action: "start" },
-    { label: "Restart", icon: I.restart, action: "restart", disabled: !r.running },
-    { label: "Open admin", icon: I.admin, action: "admin", disabled: !r.running },
-    { label: "Console", icon: I.term, action: "console", disabled: !r.running },
+    { label: "Restart", icon: I.restart, action: "restart", disabled: !running },
+    { label: "Open admin", icon: I.admin, action: "admin", disabled: !running },
+    { label: "Console", icon: I.term, action: "console", disabled: !running },
     { label: "Snapshot", icon: I.snapshot, action: "snapshot" },
     { label: "Restore…", icon: I.restore, action: "restore" },
   ];
@@ -56,18 +56,21 @@ function rowMenuItems(r: Instance): RowMenuItem[] {
   items.push({ label: "Delete", icon: I.trash, action: "delete", danger: true });
   return items;
 }
+const runningRowMenu = createRowMenu(rowMenuItems(true));
+const stoppedRowMenu = createRowMenu(rowMenuItems(false));
 
 function listItem(r: Instance): string {
   const sel = r.name === activeInstanceName();
   const dot = r.running ? "bg-emerald-500" : "bg-neutral-300 dark:bg-neutral-600";
   const b = store.busy[r.name];
+  const menu = r.running ? runningRowMenu : stoppedRowMenu;
 
   // While an action is in flight, the spinner replaces the ⋯ menu trigger.
   const tail = b
     ? `<svg class="spin ml-auto w-3.5 h-3.5 text-neutral-400 shrink-0" viewBox="0 0 24 24" fill="none">
         <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="3" stroke-dasharray="42" stroke-linecap="round"/></svg>`
     : `<span class="ml-auto transition-opacity ${sel ? "opacity-100" : "opacity-0 group-hover:opacity-100"}">
-        ${rowMenu(r.name, rowMenuItems(r))}</span>`;
+        ${menu(r.name)}</span>`;
 
   return `<a href="${instancePath(r.name)}" data-link class="group w-full text-left px-3 py-2 rounded
      flex items-center gap-2.5 text-[13.5px] ${sel ? "bg-white dark:bg-neutral-800 shadow-sm" : "hover:bg-neutral-100 dark:hover:bg-neutral-800/60"}">
@@ -172,8 +175,7 @@ export function renderSidebar(forceHost = false): void {
   const active = currentRoute();
   const context = hostContext(active);
   const activeHost = context.kind === "remote" ? context.name : context.kind;
-  // Every write below patches in place and skips unchanged markup, so the
-  // several redraws one poll makes cost nothing when nothing changed.
+  // Patch in place and skip DOM writes when the markup is unchanged.
   patchHtml($("hostSelectorSlot"), sidebarHostSelector(activeHost));
   if (forceHost) document.getElementById("hostSelector")?.removeAttribute("open");
   patchHtml($("primaryNav"), primaryNav(active));

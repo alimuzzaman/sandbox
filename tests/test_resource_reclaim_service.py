@@ -561,9 +561,7 @@ class IsolatedProbeRunner:
                              completed.stdout, completed.stderr)
 
 
-class ProbeCase(unittest.TestCase):
-    """Exercise the shipped probe program itself, in a subprocess."""
-
+class _ProbeFixture(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
@@ -583,6 +581,10 @@ class ProbeCase(unittest.TestCase):
                 / f"{run_id}.jsonl")
         return [json.loads(line) for line in
                 path.read_text().splitlines() if line.strip()]
+
+
+class ProbeCase(_ProbeFixture):
+    """Exercise the shipped probe program itself, in a subprocess."""
 
     def test_lease_round_trip(self):
         listing = self.probe.lease("list")
@@ -978,7 +980,7 @@ class TestGeneratedJobEvidence(unittest.TestCase):
         self.assertIsNone(row["retained_terminal_jobs"])
 
 
-class TestHostReclaimGuard(ProbeCase):
+class TestHostReclaimGuard(_ProbeFixture):
     """Spec 057: one host guard serializes every reclaiming path."""
 
     def candidate(self, path):
@@ -1191,7 +1193,7 @@ class TestTargetedCheckoutReap(ServiceCase):
         self.assertEqual(missing["data"]["estimated_reclaimable_bytes"], 0)
 
 
-class TestReclaimTargetsOnlyPlannedShapes(ProbeCase):
+class TestReclaimTargetsOnlyPlannedShapes(_ProbeFixture):
     """Reclaim plans hold a checkout directly under deploy-src, a
     `.drive-volume-fallbacks-*` scratch directory directly under runtime, or a
     workspace volume. Any admitted caller could send the executor any path

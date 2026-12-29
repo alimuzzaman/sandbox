@@ -107,9 +107,7 @@ class AdmissionTest(unittest.TestCase):
         self.assertFalse(decision["ok"])
 
 
-class RemoteProgramTest(unittest.TestCase):
-    """Run the shipped program locally against a temp deploy-src."""
-
+class _RemoteProgramFixture(unittest.TestCase):
     def run_program(self, root, floor, estimate_hint=None, now=None):
         import io, contextlib
         request = {"target": str(root / "deploy-src" / "proj"), "floor_bytes": floor,
@@ -121,6 +119,10 @@ class RemoteProgramTest(unittest.TestCase):
         with contextlib.redirect_stdout(buffer):
             exec(sf._PROGRAM, scope)
         return json.loads(buffer.getvalue().strip().splitlines()[-1])
+
+
+class RemoteProgramTest(_RemoteProgramFixture):
+    """Run the shipped program locally against a temp deploy-src."""
 
     def test_reserves_and_second_admission_sees_it(self):
         import tempfile
@@ -203,7 +205,7 @@ class WiringTest(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(payload))
         self.assertIn("32.0 GiB", payload["detail"])
 
-class SafetyRegressionTest(RemoteProgramTest):
+class SafetyRegressionTest(_RemoteProgramFixture):
     def test_corrupt_reservations_refuse_without_overwrite(self):
         import tempfile
         from pathlib import Path
@@ -260,7 +262,7 @@ class SafetyRegressionTest(RemoteProgramTest):
             self.assertFalse(decision['ok'])
             ssh.assert_not_called()
 
-class CoordinationTest(RemoteProgramTest):
+class CoordinationTest(_RemoteProgramFixture):
     def test_admission_refuses_while_reclaim_guard_held(self):
         import fcntl, tempfile
         from pathlib import Path

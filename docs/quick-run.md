@@ -17,6 +17,9 @@ run: exit 1, 34.2 s
 logs: /Users/me/sandbox/runtime/runs/1223-163014-91ea5e/run.log
 ```
 
+Concurrent first runs can initialize the same remote run directory. A nonempty
+directory without the Sandbox ownership marker is still refused.
+
 ## Several steps
 
 ```sh

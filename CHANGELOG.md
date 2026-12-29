@@ -8,6 +8,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Operations
+- Concurrent first uses of `sb run` recognize the directory just initialized by a peer. Unmarked nonempty directories remain protected.
+- On macOS Python builds without `waitid`, follow preparation observes process exit through kqueue and retains the process group until cleanup.
+- Feedback list and count reads load only their command module. Help and parser errors still use the complete command catalog.
+- Dashboard instance rows reuse action markup for running and stopped instances.
+- Python fixtures avoid repeated discovery and stop local test servers promptly. The optional [suite profiler](tests/README.md#measure-suite-time) checks worker results against full discovery.
 - WordPress deploys preserve configured plugin paths. Refreshed remote checkouts keep nested WordPress sources visible through stable read-only mounts. Apply once to an existing instance to replace its old nested mounts.
 - The dashboard offers Workspace, Infrastructure and Native layouts, keyboard search and durable run history.
 - Named remote status and diagnosis can read the server record from an unrelated checkout. Follow failures show the failed phase and the read-only recovery lookup.

@@ -1371,6 +1371,9 @@ or the focused stdlib
 .cli-venv/bin/python -m unittest tests.test_architecture_boundaries tests.test_owned_storage_architecture -v
 ```
 
+For an opt-in timing comparison with two isolated worker processes, see
+[Measure suite time](tests/README.md#measure-suite-time).
+
 ---
 
 ## Configuration

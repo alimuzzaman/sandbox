@@ -442,6 +442,7 @@ class CommandTests(unittest.TestCase):
         with patch("sandbox.core._remote.get_remote", return_value=None):
             code, out, _err = self._run(_exec_args())
         self.assertEqual((code, json.loads(out)["code"]), (1, "remote_unknown"))
+        self.assertIn("registered remotes:", json.loads(out)["error"])
         with patch("sandbox.core._remote.get_remote", return_value={"provisioned": False}):
             code, out, _err = self._run(_exec_args())
         self.assertEqual((code, json.loads(out)["code"]), (1, "remote_not_provisioned"))

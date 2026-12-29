@@ -256,6 +256,27 @@ class ReadOnlyCommandTests(unittest.TestCase):
                 self.assertEqual(Path(validate.call_args.args[0]),
                                  self.fx.runtime / "stacks" / "demo")
 
+    def test_a_folder_without_the_targets_manifest_names_project_dir(self):
+        state = {"hosts": {"dev/example-site/production": {}}}
+        with patch.object(hosting_cmd.hosting, "load_host_state", return_value=state), \
+                self.assertRaises(TargetRefusal) as refused:
+            target_resolution.resolve("dev", target="example-site/production", project_dir=str(self.fx.base))
+        self.assertEqual(refused.exception.code, target_resolution.TARGET_UNKNOWN)
+        self.assertIn("--project-dir", str(refused.exception))
+
+    def test_a_stack_source_whose_repository_moved_names_it_and_the_repair(self):
+        # Feedback dbc49367.
+        from sandbox.core import _hosting
+        worktree = self.fx.base / "source"
+        worktree.mkdir()
+        (worktree / ".git").write_text(f"gitdir: {self.fx.base}/old/.git/worktrees/source\n")
+        text = _hosting._lost_worktree(worktree)
+        self.assertIn(f"its repository {self.fx.base}/old was moved", text)
+        self.assertIn(f"worktree repair {worktree}", text)
+        (worktree / ".git").unlink()
+        self.assertIn("sb host stack up", _hosting._lost_worktree(worktree))
+        self.assertIn("directory is gone", _hosting._lost_worktree(worktree / "none"))
+
     def test_unknown_target_is_a_json_refusal(self):
         buffer = io.StringIO()
         with redirect_stdout(buffer), self.assertRaises(SystemExit) as caught:

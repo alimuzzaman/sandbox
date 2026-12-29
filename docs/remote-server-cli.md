@@ -428,7 +428,15 @@ before acceptance names its cause. The receiver puts one closed code in the
 refusal's existing `code` field (`sandbox.application.server_cli_exec.REFUSAL_CODES`,
 fixed text, never stdin, argv values or paths), so the payload shape and control
 protocol are unchanged. A receiver older than this sends `server_cli_exec_unavailable`,
-which the controller reports as `server_cli_exec_refused`.
+which the controller reports as `server_cli_exec_refused`. If the receiver fails to
+read the target before acceptance, it refuses with `server_cli_exec_target_unavailable`
+and reason `probe_failed`.
+
+An exception from `submit_server_cli_exec` with `nothing_sent` set proves that no
+request left, or that the server refused the last one. Without it, acceptance is open.
+The step and closed cause that the CLI prints come from
+`sandbox/application/server_cli_exec_cause.py`. They exist only on the controller and
+are not part of the protocol.
 It captures batch stdin before admission; it does not provide an interactive
 TTY or claim live streaming. The generic v1 forwarding adapter still refuses
 `host exec`; normal controller integration must explicitly use this dedicated
@@ -453,7 +461,9 @@ output. After termination it reads bounded retained stdout pages, verifies the
 fixed host-exec result's target/service/exit code and returns the original capture
 envelope for the caller to render. It makes no submission, retries or stdin
 replay. Malformed, missing, mismatched or truncated observations raise
-`ServerCLIExecObservationUnavailable` with the known job and request IDs; known
+`ServerCLIExecObservationUnavailable` with the known job and request IDs, the failed
+step, its cause and the job's lifecycle if it was proven. A job that ended without
+printing anything returns a final result instead, such as `host_exec_job_timed_out`; known
 acceptance is not relabeled as a new unknown submission. Compatible service
 updates may permit reading an older job's ledger without rewriting that job's
 original revision or granting it a new execution context.

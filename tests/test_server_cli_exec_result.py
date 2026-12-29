@@ -154,6 +154,31 @@ class ExecResultTests(unittest.TestCase):
             self.observe([state(), repeated, repeated])
         self.assertEqual(self.control.call_count, 3)
 
+    def test_a_job_that_ended_without_output_is_a_named_final_answer(self):
+        for lifecycle, code, status in (('timed_out', 'host_exec_job_timed_out', 124),
+                ('cancelled', 'host_exec_job_cancelled', 1), ('interrupted', 'host_exec_job_interrupted', 1),
+                ('failed', 'host_exec_result_missing', 1)):
+            for started, says in (('2026-12-29T00:00:00Z', 'may have run in part'), (None, 'nothing ran')):
+                with self.subTest(lifecycle=lifecycle, started=started):
+                    result = self.observe([{**state(lifecycle, None), 'started_at': started}, page(b'')])['result']
+                    self.assertEqual((result['ok'], result['code'], result['exit_code']), (False, code, status))
+                    self.assertIn(says, result['error'])
+                    self.assertIn('sb job-status ' + 'a' * 32 + ' --remote box', result['hint'])
+
+    def test_a_lost_result_names_the_failed_read_and_its_cause(self):
+        cases = (([RemoteJobTransportError('private detail')], 'job', 'remote_job_transport_error', None),
+                 ([{**state(), 'request_id': 'another'}], 'job', 'record_mismatch', None),
+                 ([state(), page(b'')], 'output', 'result_incomplete', 'succeeded'),
+                 ([state(), RemoteJobTransportError('private detail')], 'output', 'remote_job_transport_error',
+                  'succeeded'))
+        for responses, step, cause, lifecycle in cases:
+            with self.subTest(step=step, cause=cause), \
+                    self.assertRaises(execute.ServerCLIExecObservationUnavailable) as failure:
+                self.observe(responses)
+            error = failure.exception
+            self.assertEqual((error.exec_step, error.exec_cause, error.lifecycle), (step, cause, lifecycle))
+            self.assertNotIn('private', str(error))
+
     def test_slot_refusal_is_retained_terminal_result_without_output_or_retry(self):
         result = self.observe([{**state('failed', None), 'termination_reason': 'anonymous_stdin_capacity_unavailable'}])
         self.assertEqual(result['result']['code'], 'anonymous_stdin_capacity_unavailable')

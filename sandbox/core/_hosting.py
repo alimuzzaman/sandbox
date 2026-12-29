@@ -24,6 +24,27 @@ class HostingError(ValueError):
     pass
 
 
+def _lost_worktree(worktree: Path) -> str:
+    """Why a rendered stack source is no Git checkout, and what brings it back."""
+    text = f"the stack's rendered source {worktree} is not a readable Git checkout"
+    again = "run sb host stack up for the stack again"
+    if not worktree.is_dir():
+        return f"{text}: the directory is gone; {again}"
+    try:
+        with (worktree / ".git").open(encoding="utf-8") as handle:
+            link = handle.read(4096).strip()
+    except (OSError, UnicodeError):
+        return f"{text}; {again}"
+    recorded = Path(link.removeprefix("gitdir:").strip())
+    if link.startswith("gitdir:") and recorded.is_absolute() and not recorded.exists():
+        # <repository>/.git/worktrees/<name>, or a bare repository's worktrees/<name>.
+        repository = recorded.parent.parent
+        repository = repository.parent if repository.name == ".git" else repository
+        return (f"{text}: its repository {repository} was moved or deleted; if it was moved, run "
+                f"git -C NEW_REPOSITORY_PATH worktree repair {shlex.quote(str(worktree))}, otherwise {again}")
+    return f"{text}; {again}"
+
+
 class HostingRefusal(HostingError):
     """A hosting refusal with a stable machine-readable ``code``."""
 
@@ -769,7 +790,7 @@ def validate_loaded(root: Path, manifest: dict, environment: str | None = None, 
                 raise HostingError(
                     "a rendered stack source_root must be a worktree `sb host stack up` created")
             if checkout_root is None:
-                raise HostingError("a rendered stack source_root must be inside a Git checkout")
+                raise HostingError(_lost_worktree(source_root_path))
     else:
         if Path(declared_source_root).is_absolute():
             raise HostingError("source_root must be a non-empty relative directory")

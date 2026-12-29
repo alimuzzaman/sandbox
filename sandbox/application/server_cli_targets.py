@@ -5,6 +5,7 @@ import re
 import time
 
 from sandbox.application.server_cli import ServerCLIUnavailable
+from sandbox.application.server_cli_exec_cause import at_step, tagged
 
 CONTRACT = 'host.target-inspect.v1'
 # Typed selector refusals the installed inspector reports. Any other failure
@@ -89,7 +90,11 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
     from sandbox.core import _remote
     from sandbox.resources.context import authenticated_target_identity
     from sandbox.transports.remote_jobs import RemoteJobTransport
-    validate_selector_request(remote_name, target=target, name=name, environment=environment)
+    try:
+        validate_selector_request(remote_name, target=target, name=name, environment=environment)
+    except ServerCLIUnavailable:
+        validate_selector_request(remote_name, name='valid')  # A bad alias is not a bad selector.
+        raise ServerTargetRefused('host_target_invalid') from None
     if (isinstance(budget_seconds, bool) or not isinstance(budget_seconds, (int, float))
             or not math.isfinite(budget_seconds) or not 0 < budget_seconds <= 300):
         raise ServerCLIUnavailable('owner target observation budget is invalid')
@@ -97,7 +102,8 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
     def remaining():
         left = deadline - time.monotonic()
         if left <= 0:
-            raise ServerCLIUnavailable('owner target observation budget expired')
+            raise tagged(ServerCLIUnavailable('owner target observation budget expired'),
+                         'remote_budget_exhausted')
         return left
     argv = ['job-capabilities', '--inspect-host-target', '--origin-remote-name', remote_name,
             '--target' if target else '--name', target or name]
@@ -114,13 +120,15 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
     # Metadata only, so it may run beside the identity read. Its answer counts
     # only after that identity is proven, and only if it names the same one.
     inspected = read_beside(lambda: transport.control(remote_name, argv, timeout=remaining()))
-    identity = authenticated_target_identity(remote_name, budget_seconds=remaining())
+    with at_step('identity'):
+        identity = authenticated_target_identity(remote_name, budget_seconds=remaining())
     record = _remote.get_remote(remote_name, budget_seconds=remaining())
     if (not isinstance(record, dict) or record.get('joined') is not True
             or record.get('control_transport') != 'tailscale'
             or (record.get('control_identity') or {}).get('target_identity') != identity['target_identity']
             or not same_registration(selected, record)):
-        raise ServerCLIUnavailable('joined owner target identity is unavailable')
+        raise tagged(ServerCLIUnavailable('joined owner target identity is unavailable'),
+                     'registration_changed')
     service = record.get('mcp_service') or {}
     expected = SimpleNamespace(target_identity=identity['target_identity'],
         ownership_marker=service.get('ownership_marker'), runtime_revision=service.get('runtime_revision'))
@@ -135,6 +143,9 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
     if not isinstance(result, dict) or result.get('ok') is not True:
         raise ServerCLIUnavailable('installed owner target observation is unavailable')
     snapshot = {key: value for key, value in result.items() if key != 'ok'}
+    if service.get('runtime_revision') != snapshot.get('runtime_revision'):
+        raise tagged(ServerCLIUnavailable('installed owner runtime is not the registered one'),
+                     'runtime_changed')
     validate_target_snapshot(snapshot, owner=expected, origin_remote_name=remote_name)
     if ((name is not None and snapshot['name'] != name)
             or (environment is not None and snapshot['environment'] != environment)

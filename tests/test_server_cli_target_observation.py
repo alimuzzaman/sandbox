@@ -98,6 +98,24 @@ class TargetObservationTests(unittest.TestCase):
                 self.observe({'ok': True, **snapshot()}, **change)
             self.ssh.assert_not_called()
 
+    def test_each_failed_read_names_its_step_and_cause(self):
+        def unproven(*args, **kwargs):
+            raise server_cli.ServerCLIUnavailable('identity was not proven')
+        for options, step, cause in (({'identity': unproven}, 'identity', None),
+                ({'started_with': {'tailscale_host': '100.64.9.9'}}, None, 'registration_changed')):
+            with self.subTest(step=step, cause=cause), self.assertRaises(server_cli.ServerCLIUnavailable) as failure:
+                self.observe({'ok': True, **snapshot()}, **options)
+            self.assertEqual(getattr(failure.exception, 'exec_step', None), step)
+            self.assertEqual(getattr(failure.exception, 'exec_cause', None), cause)
+        with self.assertRaises(server_cli.ServerCLIUnavailable) as failure:
+            self.observe({'ok': True, **snapshot(), 'runtime_revision': 'f' * 24})
+        self.assertEqual(failure.exception.exec_cause, 'runtime_changed')
+
+    def test_a_malformed_selector_is_named_before_any_read(self):
+        with self.assertRaises(targets.ServerTargetRefused) as refused:
+            targets.observe_server_cli_target('box', name='Not A Name')
+        self.assertEqual(refused.exception.code, 'host_target_invalid')
+
     def test_wrong_target_response_and_extra_authority_fields_refuse(self):
         for change in ({'name': 'another'}, {'origin_remote_name': 'other'}, {'actor': 'owner'}):
             with self.subTest(change=change), self.assertRaises(server_cli.ServerCLIUnavailable):

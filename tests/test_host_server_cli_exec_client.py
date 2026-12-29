@@ -16,7 +16,7 @@ from sandbox.hosting import server_cli_dispatch as dispatch
 from sandbox.hosting import server_cli_exec_client as client
 
 
-class ExecClientTests(unittest.TestCase):
+class ClientFixture:
     def setUp(self):
         self.args = Namespace(action="exec", remote="box", name="named", target=None,
             environment=None, project_dir="/not/a/local/checkout", service="web",
@@ -54,6 +54,14 @@ class ExecClientTests(unittest.TestCase):
             self.assertTrue(dispatch.dispatch_host_if_selected(self.args))
         return json.loads(output.getvalue())
 
+    def run_failure(self):
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as failure:
+            dispatch.dispatch_host_if_selected(self.args)
+        return json.loads(output.getvalue()), failure.exception.code
+
+
+class ExecClientTests(ClientFixture, unittest.TestCase):
     def test_normal_joined_exec_uses_server_selector_original_command_and_receipt(self):
         result = self.invoke()
         record = self.lookup.return_value
@@ -260,12 +268,6 @@ class ExecClientTests(unittest.TestCase):
     MATCH = {"job_id": "f" * 32, "request_id": "original-exec", "kind": "server-cli",
              "source_commit": "c" * 40, "source_identity": "sha256:" + "b" * 64}
 
-    def run_failure(self):
-        output = io.StringIO()
-        with redirect_stdout(output), self.assertRaises(SystemExit) as failure:
-            dispatch.dispatch_host_if_selected(self.args)
-        return json.loads(output.getvalue()), failure.exception.code
-
     def test_lost_receipt_with_one_ledger_match_reports_the_original_job_result(self):
         self.lost_receipt([self.MATCH])
         result = self.invoke()
@@ -422,18 +424,20 @@ class ExecClientTests(unittest.TestCase):
                     dispatch.dispatch_host_if_selected(self.args)
                 hint = json.loads(output.getvalue())["hint"] if as_json else errors.getvalue()
                 self.assertIn("sb host stack up", hint)
-                self.assertIn("sb host stack list --remote NAME", hint)
+                self.assertIn("sb host stack list --remote box", hint)
                 self.assertNotIn("classify", hint)
         self.submit.assert_not_called()
 
-    def test_other_observation_failures_stay_generic_unavailable(self):
+    def test_other_observation_failures_stay_unavailable_and_name_their_cause(self):
         self.observe.side_effect = sdk.ServerCLIUnavailable("host_target_busy")
         output = io.StringIO()
         with redirect_stdout(output), self.assertRaises(SystemExit):
             dispatch.dispatch_host_if_selected(self.args)
         payload = json.loads(output.getvalue())
         self.assertEqual(payload["code"], "server_cli_exec_unavailable")
-        self.assertNotIn("hint", payload)
+        self.assertEqual(payload["cause"], "evidence_unavailable")
+        self.assertIn("sb remote service status box", payload["hint"])
+        self.assertNotIn("host_target_busy", output.getvalue())
         self.submit.assert_not_called()
 
     def test_missing_service_or_ambiguous_target_refuses_before_metadata_or_submission(self):
@@ -495,6 +499,144 @@ class ExecClientTests(unittest.TestCase):
         self.submit.assert_called_once()
         self.read.assert_called_once()
         self.sleep.assert_not_called()
+
+
+class NamedCauseTests(ClientFixture, unittest.TestCase):
+    """Every refusal names its step and cause; every lost result says how to read it."""
+
+    def failed(self, error, step):
+        error.exec_step = step
+        return error
+
+    def test_each_read_only_step_reports_its_name_and_cause(self):
+        import subprocess
+        from sandbox.application.server_cli_exec_cause import tagged
+        from sandbox.resources.host_memory.remote import RemoteProtocolError
+        from sandbox.transports.remote_jobs import RemoteJobTransportError
+        cases = ((RemoteProtocolError("remote_unreachable", "private host detail"), "identity", "remote_unreachable"),
+                 (subprocess.TimeoutExpired("ssh private", 9), "identity", "remote_ssh_timeout"),
+                 (RemoteJobTransportError("private host detail"), "target", "remote_job_transport_error"),
+                 (tagged(sdk.ServerCLIUnavailable("private"), "registration_changed"), "identity",
+                  "registration_changed"),
+                 (AssertionError("private host detail"), "target", "unexpected"))
+        for error, step, cause in cases:
+            with self.subTest(cause=cause):
+                self.observe.side_effect = self.failed(error, step)
+                result, code = self.run_failure()
+                self.assertEqual((result["code"], result["acceptance"], code),
+                                 ("server_cli_exec_unavailable", "not_accepted", 1))
+                self.assertEqual((result["step"], result["cause"]), (step, cause))
+                self.assertTrue(result["hint"])
+                self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(result["error_type"], "AssertionError")
+        self.submit.assert_not_called()
+
+    def test_one_transient_failure_before_submission_is_read_again(self):
+        self.observe.side_effect = [sdk.ServerCLIUnavailable("dropped"), {"synthetic": True}]
+        self.assertEqual(self.invoke()["stdout"], "hello\n")
+        self.assertEqual((self.observe.call_count, self.capabilities.call_count), (2, 2))
+        self.submit.assert_called_once()
+
+    def test_a_second_or_a_lasting_failure_is_not_read_again(self):
+        from sandbox.application.server_cli_exec_cause import tagged
+        from sandbox.application.server_cli_targets import ServerTargetRefused
+        for error, reads in ((sdk.ServerCLIUnavailable("dropped"), 2),
+                             (tagged(sdk.ServerCLIUnavailable(""), "tailnet_ssh_denied"), 1),
+                             (ServerTargetRefused("host_target_busy"), 1)):
+            with self.subTest(error=error):
+                self.observe.reset_mock()
+                self.observe.side_effect = error
+                self.run_failure()
+                self.assertEqual(self.observe.call_count, reads)
+
+    def test_a_failure_after_the_submission_is_never_submitted_again(self):
+        self.enterContext(patch.object(execute, "recover_server_cli_exec_acceptance",
+            side_effect=lambda _remote, unknown: setattr(unknown, "lookup", "no_match")))
+        self.submit.side_effect = execute.ServerCLIExecAcceptanceUnknown("original-exec", cause="connection_lost")
+        result, _code = self.run_failure()
+        self.assertEqual((result["acceptance"], result["cause"]), ("unknown", "connection_lost"))
+        self.assertIn("may have run", result["error"])
+        self.assertIn("do not include this request", result["error"])
+        self.assertIn("request_id original-exec in sb job-list --remote box", result["hint"])
+        self.submit.assert_called_once()
+
+    def test_an_error_that_proves_nothing_was_sent_is_a_refusal(self):
+        for error, code, status in ((OSError("private"), "server_cli_exec_unavailable", 1),
+                                    (KeyboardInterrupt(), "host_exec_interrupted", 130)):
+            with self.subTest(error=type(error).__name__):
+                error.nothing_sent = True
+                self.submit.side_effect = error
+                result, exit_code = self.run_failure()
+                self.assertEqual((result["code"], result["acceptance"], exit_code), (code, "not_accepted", status))
+
+    def test_a_usage_refusal_says_what_is_missing(self):
+        for change, expected in (({"service": None}, "--service"), ({"exec_argv": []}, "after --"),
+                                 ({"target": "other/dev"}, "cannot be combined"), ({"name": None}, "--name STACK"),
+                                 ({"timeout": 9999}, "--timeout must be between")):
+            with self.subTest(change=change), patch.dict(self.args.__dict__, change):
+                result, code = self.run_failure()
+                self.assertEqual((result["code"], code), ("host_exec_usage", 2))
+                self.assertIn(expected, result["error"])
+
+    def test_an_unknown_service_lists_the_running_ones(self):
+        refused = execute.ServerCLIExecRefused("host_exec_unknown_service", "")
+        refused.running_services = ["db", "wordpress"]
+        self.submit.side_effect = refused
+        result, _code = self.run_failure()
+        self.assertEqual(result["services"], ["db", "wordpress"])
+        self.assertIn("Running services: db, wordpress.", result["error"])
+
+    def test_credential_options_name_themselves(self):
+        self.args.credential_scope = "personal-local"
+        self.assertEqual(self.run_failure()[0]["cause"], "credentials_unsupported")
+
+    def test_a_lost_result_names_its_cause_and_the_commands_that_read_it(self):
+        from sandbox.application.server_cli_capture import artifact_id
+        self.read.side_effect = execute.ServerCLIExecObservationUnavailable(self.receipt, step="capture",
+            cause="capture_unusable", lifecycle="succeeded")
+        result, code = self.run_failure()
+        self.assertEqual((result["code"], code), ("server_cli_exec_observation_unavailable", 1))
+        self.assertEqual((result["step"], result["cause"], result["job_lifecycle"]),
+                         ("capture", "capture_unusable", "succeeded"))
+        self.assertIn(f"sb job-status {'a' * 32} --remote box", result["hint"])
+        self.assertIn(f"sb job-artifact-get {'a' * 32} {artifact_id('a' * 32, 'stdout')} --remote box", result["hint"])
+        # The job has ended, so waiting out --timeout would not change its output.
+        self.assertEqual(self.read.call_count, client.UNUSABLE_READS)
+        self.submit.assert_called_once()
+
+    def test_a_transport_failure_after_the_job_ended_is_still_read_again(self):
+        failed = execute.ServerCLIExecObservationUnavailable(self.receipt, step="output",
+            cause="remote_unreachable", lifecycle="succeeded")
+        self.read.side_effect = [failed] * 5 + [{"status": "succeeded", "result": self.outcome}]
+        self.assertEqual(self.invoke()["stdout"], "hello\n")
+
+    def test_a_closed_reader_is_told_apart_from_a_lost_result(self):
+        class Closed(io.StringIO):
+            def write(self, _text):
+                raise BrokenPipeError()
+        for status, expected in ((0, 1), (7, 7)):
+            self.outcome.update(exit_code=status, ok=not status, code="host_exec_failed" if status else "ok")
+            errors = io.StringIO()
+            with self.subTest(status=status), redirect_stdout(Closed()), redirect_stderr(errors), \
+                    self.assertRaises(SystemExit) as failure:
+                dispatch.dispatch_host_if_selected(self.args)
+            self.assertEqual(failure.exception.code, expected)
+            result = json.loads(errors.getvalue())
+            self.assertEqual(result["code"], "host_exec_output_write_failed")
+            self.assertIn(f"finished with exit {status}", result["error"])
+            self.assertIn("sb job-artifact-get", result["hint"])
+
+    def test_plain_output_names_the_code_and_job_of_a_stopped_command(self):
+        self.args.json = False
+        self.read.return_value = {"status": "timed_out", "result": {"ok": False, "exit_code": 124,
+            "code": "host_exec_job_timed_out", "error": "stopped at its deadline", "hint": "read it"}}
+        errors = io.StringIO()
+        with redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+            dispatch.dispatch_host_if_selected(self.args)
+        self.assertEqual(failure.exception.code, 124)
+        self.assertIn("host_exec_job_timed_out: stopped at its deadline", errors.getvalue())
+        self.assertIn("job_id=" + "a" * 32, errors.getvalue())
+        self.assertIn("hint: read it", errors.getvalue())
 
 
 class ReboundAliasTests(unittest.TestCase):

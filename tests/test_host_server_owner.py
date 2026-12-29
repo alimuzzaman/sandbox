@@ -886,6 +886,35 @@ class ServerSelectionTests(OwnerTargetTests):
         self.assertGreaterEqual(request.timeout_seconds, 72)
         self.assertEqual(json.loads(output)["code"], "ok")
 
+    def test_a_command_stopped_at_its_limit_says_so_and_exits_like_timeout(self):
+        # Feedback 41c4f482: this was reported as host_exec_capture_unavailable, exit 255.
+        from sandbox.commands import host_exec
+        for name, exit_code in (("TIMED_OUT", 124), ("WATCHDOG_EXPIRED", 124), ("INTERRUPTED", 130)):
+            stopped = getattr(host_exec.host_exec, name)
+            for capture in (False, True):
+                with self.subTest(code=stopped, capture_artifacts=capture):
+                    code, output, _, _, audit = self.run_owner_exec(seconds_left=300, timeout=30,
+                        capture_artifacts=capture,
+                        run=lambda *a, **k: host_exec.host_exec.ExecOutcome(exit_code, stopped, 1))
+                    payload = json.loads(output)
+                    self.assertEqual((code, payload["code"]), (exit_code, stopped))
+                    self.assertIn("ran in part", payload["error"])
+                    self.assertEqual(audit.write.call_args.args[1].code, stopped)
+                    # The lease stays, as before: the command's processes may outlive it.
+                    commands = [" ".join(map(str, call.args[1:])) for call in self.process.call_args_list]
+                    self.assertTrue(any(" acquire" in command for command in commands))
+                    self.assertFalse(any(" release" in command for command in commands))
+
+    def test_output_that_could_not_be_kept_still_tells_the_commands_exit(self):
+        from sandbox.commands import host_exec
+        code, output, _, _, _ = self.run_owner_exec(seconds_left=300, timeout=30, capture_artifacts=True,
+            run=lambda *a, **k: (setattr(self.current, "side_effect", OSError("private")),
+                                 host_exec.host_exec.ExecOutcome(7, "host_exec_failed", 1))[1])
+        payload = json.loads(output)
+        self.assertEqual((code, payload["code"]), (255, "host_exec_capture_unavailable"))
+        self.assertIn("ended with exit 7", payload["error"])
+        self.assertNotIn("private", output)
+
     def test_owner_exec_keeps_a_timeout_that_already_fits(self):
         code, _, acquired, ran, _ = self.run_owner_exec(seconds_left=300, timeout=30)
         self.assertEqual(code, 0)

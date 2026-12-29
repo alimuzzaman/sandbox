@@ -77,6 +77,16 @@ class NoSourceReceiverTests(unittest.TestCase):
             self.receive(observations=[{'ok': True, **snapshot()}, changed])
         self.service.submit.assert_not_called()
 
+    def test_a_failed_target_read_is_a_refusal_not_a_lost_receipt(self):
+        # Feedback bc882349: an exception here left the sender without an answer.
+        for error in (OSError('/srv/private'), RuntimeError('/srv/private'), ValueError('/srv/private')):
+            with self.subTest(error=type(error).__name__), self.assertRaises(execute.ServerCLIExecRefused) as refused:
+                self.receive(observations=[{'ok': True, **snapshot()}, error])
+            self.assertEqual((refused.exception.code, refused.exception.reason),
+                             ('server_cli_exec_target_unavailable', 'probe_failed'))
+            self.assertNotIn('/srv', str(refused.exception))
+            self.service.submit.assert_not_called()
+
     def test_caller_source_path_and_duplicate_selector_keys_are_refused(self):
         with self.assertRaises(ServerCLIUnavailable):
             self.receive(changes={'source_dir': '/caller/chosen/source'})
@@ -157,6 +167,41 @@ class NoSourceClientTests(unittest.TestCase):
                     argv=['cat'], stdin_fd=original.fileno(), request_id='original-exec', timeout_seconds=30,
                     output_mode=output_mode, installed=installed,
                     registration={**record, **(started_with or {})})
+
+    def test_a_dropped_capability_read_is_repeated_once_and_then_named(self):
+        from sandbox.transports.remote_jobs import RemoteJobTransportError
+        reads = []
+        def dropped():
+            reads.append(1)
+            raise RemoteJobTransportError('private detail')
+        self.assertEqual(self.invoke(installed=dropped)['job_id'], 'a' * 32)
+        self.assertEqual((len(reads), self.control.call_count, len(self.calls)), (1, 1, 1))
+
+    def test_capability_refusals_say_which_check_failed(self):
+        for change, cause in (({'runtime_revision': 'f' * 24}, 'runtime_changed'),
+                              ({'server_exec_capabilities': []}, 'contract_missing')):
+            with self.subTest(cause=cause), self.assertRaises(execute.ServerCLIExecRefused) as refused:
+                self.invoke(installed=self.capabilities(**change))
+            error = refused.exception
+            self.assertEqual((error.exec_step, error.exec_cause, error.nothing_sent), ('capability', cause, True))
+            self.assertEqual(self.calls, [])
+
+    def test_an_unknown_service_carries_the_running_ones(self):
+        target = snapshot()
+        target['services'] = [{'name': 'db', 'index': 1, 'container_id': '3' * 64}]
+        with self.assertRaises(execute.ServerCLIExecRefused) as refused:
+            self.invoke(installed=self.capabilities(), target=target)
+        self.assertEqual((refused.exception.code, refused.exception.running_services),
+                         ('host_exec_unknown_service', ['db']))
+
+    def test_only_an_unanswered_send_leaves_the_acceptance_open(self):
+        with self.assertRaises(execute.ServerCLIExecAcceptanceUnknown) as lost:
+            self.invoke(terminated='timeout')
+        self.assertEqual(lost.exception.exec_cause, 'submit_timeout')
+        self.assertFalse(hasattr(lost.exception, 'nothing_sent'))
+        with self.assertRaises(execute.ServerCLIExecRefused) as refused:
+            self.invoke(payload={'ok': False, 'status': 'refused'})
+        self.assertTrue(refused.exception.nothing_sent)
 
     def capabilities(self, **changes):
         return lambda: {'ok': True, 'target_identity': OWNER.target_identity,

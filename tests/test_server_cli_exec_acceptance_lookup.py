@@ -202,6 +202,16 @@ class AcceptanceLookupTests(unittest.TestCase):
                 self.assertIsNone(self.recover(failure))
         self.assertEqual(self.calls, [])
 
+    def test_the_lookup_says_what_the_ledger_showed(self):
+        for rows, state, expected in (([], None, 'no_match'), ([row(), row(job_id=OTHER_JOB)], None, 'ambiguous'),
+                ([row(source_commit='0' * 40)], None, 'mismatch'), ([row()], status(request_id='another'), 'mismatch'),
+                (None, None, 'failed')):
+            with self.subTest(expected=expected):
+                self.rows, self.state = rows, state
+                failure = unknown()
+                self.assertIsNone(self.recover(failure))
+                self.assertEqual(failure.lookup, expected)
+
     def test_unjoined_record_is_not_looked_up(self):
         with mock.patch.object(_remote, 'get_remote', return_value={**RECORD, 'joined': False}):
             self.assertIsNone(self.recover())

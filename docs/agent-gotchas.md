@@ -161,6 +161,10 @@ Published ports are loopback-only: `_port_lines` in `sandbox/core/_docker.py` bi
 
 Read `docs/decisions/0028-job-artifact-collection-lock.md` before you change how a job ends or how its declared files are copied. A reconciler that ends a job does it inside `with ending(...)`, and leaves the job, its leases and its workspace alone when that yields False.
 
+## 40. Failed host applies
+
+Read `docs/decisions/0029-close-apply-refused-before-effects.md` before you add a step to `_apply_host_unleased` or change how a failed apply closes its delivery. Between `attempt.reserve` and the first `attempt.checkpoint` a step may only read; a write there needs a checkpoint first, or the next apply is admitted over an unproven effect.
+
 ## Clean URLs
 
 **Clean URLs default to Docker/Caddy.** The Sandbox Caddy proxy plus Sandbox-owned DNS is

@@ -72,9 +72,11 @@ rc=$?
 set -e
 printf '%s\n' "$out"
 case $out in
+  *'"already_retired":true'*)
+    # The retire that clears a stale staged revision only runs on a fresh record, so
+    # let the next apply refuse, then retire that request instead.
+    printf '%s\n' "delivery $REQUEST_ID was already retired; if the next apply refuses with unproven_staged_revision, retire that apply's request id" >&2 ;;
   *delivery_terminal_conflict*)
-    # Retired once already. The retire that clears a stale staged revision only runs on
-    # a fresh record, so let the next apply refuse, then retire that request instead.
-    die "delivery $REQUEST_ID was already retired; if the next apply refuses with unproven_staged_revision, retire that apply's request id" ;;
+    die "delivery $REQUEST_ID already has a final outcome; nothing to retire, apply again" ;;
 esac
 exit $rc

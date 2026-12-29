@@ -106,6 +106,32 @@ def recorded_operation_lookup(repository, current_target, recorded_operation, re
     return operation
 
 
+_RETIRED_REASON = {
+    'code': 'effect_unknown',
+    'message': 'Retired without evidence: the original owner exited before recording an outcome.'}
+
+
+def _already_retired(operation, target, request_id):
+    """Whether this is this target's own attempt and an operator has retired it."""
+    old = operation['target']
+    return (operation['kind'] == 'hosted_apply' and operation['request_id'] == request_id
+            and operation['execution_state'] == 'interrupted'
+            and operation['pinned_reason'] == _RETIRED_REASON
+            and target.get('runtime_identity') is not None
+            and all(old.get(key) == target.get(key)
+                    for key in ('remote_name', 'environment', 'runtime_identity')))
+
+
+def _retired_summary(validated, remote_name, original_request_id):
+    """The answer to a repeated retire, or None. Read-only."""
+    target = target_for_project(validated.get('manifest_root') or validated['project_root'], remote_name,
+                                environment=validated['environment'])
+    for operation in DeliveryRepository(RUNTIME_DIR.parent).find_request(original_request_id):
+        if _already_retired(operation, target, original_request_id):
+            return {**operation_summary(operation), 'already_retired': True}
+    return None
+
+
 def _retirable_operation(validated, remote_name, original_request_id, *, job_lookup,
                          recorded_operation=None):
     """The retained attempt ``original_request_id`` if it is open and its owner has ended.
@@ -172,7 +198,28 @@ def retire_interrupted_operation(validated, remote_name, original_request_id, *,
     ``recorded_operation`` is a zero-argument callable returning the target's recorded
     hosting operation; it is read only when the current checkout's scope has no such
     request (a stack's later checkout, spec 084).
+
+    An attempt that an operator already retired is not written again: its summary
+    comes back with ``already_retired: True``. Any other closed attempt still
+    refuses ``delivery_terminal_conflict``.
     """
+    try:
+        return _retire_open_operation(validated, remote_name, original_request_id,
+                                      job_lookup=job_lookup, recorded_operation=recorded_operation)
+    except DeliveryError as exc:
+        # The second of two concurrent retires also arrives here, from its write.
+        if exc.code not in {'delivery_terminal_conflict', 'required_evidence_missing'}:
+            raise
+        try:
+            retired = _retired_summary(validated, remote_name, original_request_id)
+        except DeliveryError:
+            retired = None
+        if retired is None:
+            raise
+        return retired
+
+
+def _retire_open_operation(validated, remote_name, original_request_id, *, job_lookup, recorded_operation):
     import copy
     repository, operation = _retirable_operation(
         validated, remote_name, original_request_id, job_lookup=job_lookup,
@@ -185,9 +232,7 @@ def retire_interrupted_operation(validated, remote_name, original_request_id, *,
                    'message': 'An operator retired this attempt; its effects were never observed.'}})
     candidate.update(execution_state='interrupted', finished_at=at, updated_at=at,
                      phase='unknown', failure_stage=candidate.get('failure_stage'))
-    candidate['pinned_reason'] = {
-        'code': 'effect_unknown',
-        'message': 'Retired without evidence: the original owner exited before recording an outcome.'}
+    candidate['pinned_reason'] = dict(_RETIRED_REASON)
     candidate.update(evaluate_operation(candidate))
     return operation_summary(repository.write_operation(candidate))
 
@@ -269,6 +314,16 @@ class HostingAttempt:
                            'message': 'Observed hosting phase' +
                                (': ' + effect + ' is ' + state if effect else '') + '.'}})
         self.operation = self.repository.write_operation(self.operation)
+
+    @property
+    def recorded_no_effect(self):
+        """True until the first ``checkpoint``, which precedes every apply effect.
+
+        ``checkpoint`` changes this copy before it writes, so a checkpoint whose
+        write failed already counts as an effect.
+        """
+        return (self.reserved and self.operation['phase'] == 'admitted'
+                and not self.operation['effects'])
 
     def block(self, kind, passed, *, generation=None, initializer=None, proof_digest=None,
               images=None, known=True, application_revision=None, contract_digest=None):

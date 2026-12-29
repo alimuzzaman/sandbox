@@ -152,6 +152,20 @@ class DeliveryRepository:
                 return {'status': 'missing', 'operation': None, 'operation_id': None, 'guard': None}
             return self._lookup(conn, scope, key)
 
+    def find_request(self, request_key, *, limit=32):
+        """Read the retained operations of one request id in every scope.
+
+        A stack's later checkout has another scope, so a caller must bind each
+        result to its own target before it uses one.
+        """
+        key = request_key_digest(request_key, None)
+        with self._read() as conn:
+            if conn is None:
+                return []
+            rows = conn.execute('SELECT o.document FROM request_bindings b JOIN operations o USING(operation_id) '
+                                'WHERE b.request_key_digest=? LIMIT ?', (key, limit)).fetchall()
+            return [self._document(row) for row in rows]
+
     def lookup_operation(self, scope, operation_id):
         """Expose an expired operation's guard only within its stable scope."""
         scope = scope_digest(scope); identifier(operation_id)

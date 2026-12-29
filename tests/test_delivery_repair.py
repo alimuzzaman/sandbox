@@ -342,7 +342,17 @@ class RetireInterruptedDeliveryTests(unittest.TestCase):
                                  job={'job_id': 'f' * 32, 'lifecycle': lifecycle})
 
     def test_a_settled_record_is_never_rewritten(self):
-        self.retire()
+        first = self.retire()
+        stored = self.repository.lookup_request(self.scope, 'abandoned-apply')['operation']
+        self.assertEqual(self.retire(), {**first, 'already_retired': True})
+        self.assertEqual(self.repository.lookup_request(self.scope, 'abandoned-apply')['operation'], stored)
+
+    def test_a_record_its_owner_closed_is_not_already_retired(self):
+        from sandbox.delivery.hosting import HostingAttempt
+        from sandbox.delivery import hosting as delivery_hosting
+
+        with patch.object(delivery_hosting, 'RUNTIME_DIR', self.home / 'runtime'):
+            HostingAttempt.retained(self.operation).finish(False, failure_stage='runtime')
         self.assert_code('delivery_terminal_conflict', self.retire)
 
     def test_an_unknown_request_changes_nothing(self):

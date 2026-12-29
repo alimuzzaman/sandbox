@@ -85,7 +85,9 @@ returned `request_id` shows the full application revision, timestamps, and
 recorded failure phase. Current health or revision must not be used to infer an
 older deployment's result.
 
-`host plan` is read-only. A clean application and target normally report
+`host plan` is read-only. It exits 1 and lists `blockers` for a missing
+origin address or an unusable wildcard certificate, which `host apply` refuses
+([remote-hosting.md](remote-hosting.md)). A clean application and target normally report
 `recovery_eligibility.state=requires_submission` until the durable child exists;
 plan output is never admission. A direct `host apply` with only
 `--request-id`, or a legacy caller without a durable receipt, is unsupported and
@@ -117,7 +119,11 @@ Diagnosis never grants retry, initializer, deployment, or cleanup authority.
 before recording anything leaves none, so recovery refuses with
 `partial_evidence` while ordinary apply refuses with
 `required_evidence_missing`, and the target stays fenced. That is the one
-case an operator must close by hand:
+case an operator must close by hand. An apply that was refused after admission but
+before it changed anything on the server (for example by the front-door or wildcard
+preflight) closes its own record as `failed` at stage `admission`, so it needs no
+retirement: fix the cause and apply again. An apply that was killed, that had claimed a
+shared zone, or that failed after the source publication started stays open:
 
 ```sh
 ./sb host retire-delivery --project-dir DIR --environment ENV --remote NAME \
@@ -128,7 +134,10 @@ The command observes nothing and changes no runtime effect. It records the
 attempt as `interrupted`, leaves `evidence_completeness` at whatever was
 actually retained, and pins the reason that a human closed it. It refuses while
 the owning job is active (`accepted`, `queued`, `running`, or `cancelling`),
-when the record is already terminal, and when the request is unknown. Use it
+when the owner itself closed the record (`delivery_terminal_conflict`), and when the
+request is unknown. Retiring the same request again changes nothing: it exits 0 with
+`already_retired: true`. If the target still has a fence for that request, it exits 1
+with `host_state_cleanup: pending` and leaves the fence. Use it
 only after `./sb delivery inspect` shows the attempt has no
 `terminal_snapshot_digest` and its job has stopped.
 
@@ -623,7 +632,8 @@ show their commit. Declare the variable, pass it to every service and apply agai
 | Still running | `job-status --wait` of its job, with `--remote NAME` when a joined remote's own job made the delivery and `--local` otherwise |
 | Hosted, execution succeeded or retired | `host status` |
 | Hosted, outcome unknown | `host diagnose` |
-| Hosted, execution failed | `host logs --apply-log` |
+| Hosted, refused before any change (stage `admission`) | `host status` |
+| Hosted, execution failed later | `host logs --apply-log` |
 | Incomplete image activation | `host image status` |
 | Deploy or preview | `delivery inspect --observe`; `null` when that was the query |
 

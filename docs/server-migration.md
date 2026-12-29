@@ -164,7 +164,8 @@ revision (`LENZORA_REQUIRED_SANDBOX_CLI_REVISION`) and the remote name. So:
    out elsewhere: `git worktree add -f <dir> <branch>`. A dirty checkout is refused.
 2. Make sure every compose service has a Docker healthcheck. Readiness checks the health
    of every service; a service without one is `unverified`, and apply fails with
-   "remote runtime source/topology/health did not become fully ready before deadline".
+   "remote runtime source/topology/health did not become fully ready before deadline",
+   followed by each service that is not ready, for example `web running/no health check`.
 3. Make sure the remote runs Docker Compose 2.24 or later. Sandbox builds with
    `docker compose build --with-dependencies`; without it, a fresh host never builds the
    images of `depends_on` services and `compose_recreate` fails with
@@ -239,8 +240,9 @@ out was a new commit). If retire itself refuses, the target stays fenced; for a
 throwaway probe, use a new project name rather than fighting the fence.
 
 **Clearing the fence when the request was already retired.** Retiring a request a
-second time returns **`delivery_terminal_conflict`**, and the staged revision it left
-behind survives. The loop that worked on Lenzora production:
+second time changes nothing and answers `already_retired: true` (before decision 0029
+it returned **`delivery_terminal_conflict`**), so a staged revision that a later refused
+apply left behind survives. The loop that worked on Lenzora production:
 
 1. Run the apply again. It refuses fast (about 2 minutes) with
    `unproven_staged_revision`.
@@ -543,5 +545,6 @@ failed deploy needs no manual rollback, only `retire-failed.sh`.
 | preflight: Compose lacks `build --with-dependencies` | Docker Compose older than 2.24 on the remote | Upgrade the docker-compose-plugin package before deploying |
 | A project's deploy script fails its Sandbox revision check after `sb remote up` | The script pins an exact Sandbox checkout and remote name | Repoint the pin and the remote name in the same change; never move the pinned checkout's HEAD |
 | `No such image: <project>-<service>:latest` at `compose_recreate` | A `depends_on` service had no image on a fresh host (Sandbox before 88af8cf built only the declared services) | Use a Sandbox at or after 88af8cf (`build --with-dependencies`) |
-| `delivery_terminal_conflict` from retire | That request was already retired; the stale staged revision survived it (Sandbox before 66d35ee) | Let the next apply refuse, then retire that apply's request id |
+| `already_retired` from retire, but the target is still fenced | A later request holds the fence | Let the next apply refuse, then retire that apply's request id |
+| `delivery_terminal_conflict` from retire | The apply closed its own record | Nothing to retire: apply again |
 | Database container restarting: `/run/secrets/<name>: No such file` | A failed apply's rollback removed the runtime secrets | Nothing to fix by hand; the next apply writes them again. Do not pre-seed data until then |

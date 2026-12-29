@@ -29,9 +29,12 @@ def _fingerprint(alias: str, source: Mapping, profiles: Mapping, project_root: o
     for name in sorted(profiles):
         profile = profiles[name]
         if isinstance(profile, Mapping) and profile.get("source") == alias:
+            fields = _PROFILE_FIELDS
+            if profile.get("consumer") == "hosting":
+                fields = ("consumer", "source", "key", "project", "environment", "destination")
             selected_profiles.append({
                 "name": name,
-                **{field: copy.deepcopy(profile.get(field)) for field in _PROFILE_FIELDS},
+                **{field: copy.deepcopy(profile.get(field)) for field in fields},
             })
     payload = {
         "version": 1,

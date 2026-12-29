@@ -76,7 +76,10 @@ class LaneCase(unittest.TestCase):
     def assert_keeps_the_lock(self, root: Path, reason: str = "", **options) -> None:
         self.locks.clear()
         cmd, said = self.alone(root, **options)
-        self.assertEqual(self.locks, [ci.RUNTIME_DIR / ".ci-act"])
+        expected = [lanes.checkout_lock(ci.RUNTIME_DIR, root), ci.RUNTIME_DIR / ".ci-act"]
+        if reason == "more than 3 GB":
+            expected.append(ci.RUNTIME_DIR / ".ci-act-2")
+        self.assertEqual(self.locks, expected)
         self.assertEqual(cmd[cmd.index("-W") + 1], str(root / "ci.yml"))
         self.assertFalse({"--network=bridge", "--no-cache-server", "--action-cache-path"} & set(cmd))
         self.assertEqual(self.swept, [])
@@ -88,12 +91,14 @@ class LaneCase(unittest.TestCase):
         self.assertIn("--network=bridge", cmd)
         self.assertEqual(said, "")
 
-    def together(self, *roots, **options) -> bool:
+    def together(self, first, second, *, first_options=None) -> bool:
         """Whether act ran for both checkouts at the same time."""
         meeting, met, self.commands = threading.Barrier(2), [], []
+        first_running = threading.Event()
 
         def run(cmd, **_kwargs):
             self.commands.append((cmd, yaml.safe_load(Path(cmd[cmd.index("-W") + 1]).read_text())))
+            first_running.set()
             try:
                 meeting.wait(timeout=2)
                 met.append(True)
@@ -102,11 +107,13 @@ class LaneCase(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         with patch("sandbox.ci.act.run", side_effect=run):
-            threads = [threading.Thread(target=self.cell, args=(root,), kwargs=options) for root in roots]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(30)
+            first_run = threading.Thread(target=self.cell, args=(first,), kwargs=first_options or {})
+            second_run = threading.Thread(target=self.cell, args=(second,))
+            first_run.start()
+            self.assertTrue(first_running.wait(5))
+            second_run.start()
+            first_run.join(30)
+            second_run.join(30)
         self.assertEqual(len(self.commands), 2)
         return len(met) == 2
 
@@ -156,6 +163,16 @@ class SideBySideTests(LaneCase):
     def test_cells_of_one_checkout_never_run_together(self):
         root = self.checkout("one")
         self.assertFalse(self.together(root, root))
+
+    def test_named_stateless_cell_waits_for_a_wordpress_cell_in_its_checkout(self):
+        root = self.checkout("one")
+        self.assertFalse(self.together(root, root, first_options={"runtime": "sandbox"}))
+        self.assertNotIn("--network=bridge", self.commands[0][0])
+        self.assertIn("--network=bridge", self.commands[1][0])
+
+    def test_large_serialized_cell_excludes_the_second_lane(self):
+        self.assertFalse(self.together(self.checkout("one"), self.checkout("two"),
+                                       first_options={"container_limits": ("memory=4g",)}))
 
 
 class SweepTests(unittest.TestCase):

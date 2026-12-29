@@ -83,9 +83,7 @@ class FailedJobArtifactTests(unittest.TestCase):
         until = time.monotonic() + 15
         while not (self.project / "ready").exists() and time.monotonic() < until:
             time.sleep(.03)
-        # The recorded intent alone: the supervisor then sends the only signal, so
-        # macOS cannot refuse a second one to a group that is already exiting.
-        self.repository.transition(job_id, "cancelling")
+        service.cancel(job_id)
         while (state := service.get(job_id))["lifecycle"] not in TERMINAL and time.monotonic() < until:
             time.sleep(.03)
         self.assertEqual((state["lifecycle"], state["termination_reason"]), ("cancelled", "cancelled_by_request"), state["result_json"])

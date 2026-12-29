@@ -1,0 +1,7 @@
+{
+  "identifier": "recovery",
+  "description": "Reconnect from the bundled Sandbox recovery page",
+  "local": true,
+  "webviews": ["sandbox"],
+  "permissions": ["allow-retry-backend"]
+}

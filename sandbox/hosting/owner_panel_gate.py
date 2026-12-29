@@ -47,6 +47,7 @@ class PanelRequest:
     remote: str
     stack: str
     link_id: str | None
+    entry: str | None
     _seal: object = field(repr=False)
 
     def __reduce__(self):
@@ -57,10 +58,10 @@ def admit(peer, bound_host, headers, allowed_names, payload) -> PanelRequest:
     from sandbox.commands.ui_dash import _share_request_allowed, _share_request
     if not _share_request_allowed(peer, bound_host, headers, allowed_names):
         raise _refuse("panel_request_refused")
-    action, remote, stack, link_id = _share_request(payload)
+    action, remote, stack, link_id, entry = _share_request(payload)
     value = object.__new__(PanelRequest)
-    for key, item in zip(("action", "remote", "stack", "link_id", "_seal"),
-                         (action, remote, stack, link_id, _SEAL)):
+    for key, item in zip(("action", "remote", "stack", "link_id", "entry", "_seal"),
+                         (action, remote, stack, link_id, entry, _SEAL)):
         object.__setattr__(value, key, item)
     return value
 
@@ -306,7 +307,7 @@ def bind(request: PanelRequest, slug: str | None = None) -> GateGrant:
         raise _refuse("owner_share_upgrade_required")
     wordpress_id = None
     wp = access["validated"].get("autologin")
-    if wp:
+    if wp and request.entry != "mail":
         wordpress_id = _first(containers, wp.get("service") or access["validated"]["compose"]["service"])[0]
     result = object.__new__(GateGrant)
     for key, value in (("request", request), ("owner", owner), ("snapshot", snapshot), ("summary", summary),
@@ -513,7 +514,8 @@ def _capabilities(grant):
     return login.parse_site_reply(result.stdout)
 
 
-def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=None, wordpress=None):
+def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=None, wordpress=None,
+             mail_only=False):
     """Closed effect adapter; stdout contains ids/counts only, stdin holds private bytes.
 
     The actual child waits for a one-byte release before any effect. Persist its
@@ -536,6 +538,8 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
         if grant.request.action not in ("create", "revoke"):
             raise _refuse()
     else:
+        raise _refuse()
+    if mail_only and (verb != "revoke" or grant.entry != "share"):
         raise _refuse()
     # The one re-check per effect: a target or container swapped since bind
     # refuses here, before the child starts. A located gate (list and revoke)
@@ -571,6 +575,8 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
         extra = [grant_id] if verb == "revoke" else []
         if extra and not re.fullmatch(r"[ls]-(?:[0-9a-f]{12}|[0-9a-f]{32})", str(grant_id)):
             raise _refuse()
+        if mail_only:
+            extra.append("mail")
         if located and grant.gate_source is None:
             # Never run this checkout's runtime against a gate started by another one.
             raise _refuse("owner_share_upgrade_required")
@@ -592,6 +598,7 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
     except BaseException:
         child.communicate(b"", timeout=5)  # never release the barrier
         raise
+    mail_list_refused = False
     try:
         stdout, stderr = child.communicate(b"\x01" + data, timeout=30)
         if child.returncode or stderr or len(stdout) > 1048576:
@@ -607,21 +614,27 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
                 # located gate runs its own), so a restart or a previous revoke
                 # losing this exact id is absence, not a new cleanup target.
                 reply = {"ok": True, "revoked_links": 0, "revoked_sessions": 0}
+            elif (verb == "mint" and row.get("kind") == "mail"
+                    and decoded == {"ok": False, "code": "mailpit_list_unavailable"}):
+                # The bound gate checked the endpoint before writing a grant.
+                row["grants"][0].update(status="revoked", gate_revoked=True)
+                row["phase"] = "revoked"
+                mail_list_refused = True
+                reply = decoded
             else:
                 reply = login.parse_site_reply(stdout.decode())
-        if verb == "mint":
+        if verb == "mint" and not mail_list_refused:
             expected = payload["link"]
             if (reply.get("id") != grant_id or type(reply.get("expires_at")) is not int
                     or reply["expires_at"] != expected["expires_at"]
                     or type(reply.get("uses")) is not type(expected["uses"])
                     or reply.get("uses") != expected["uses"]):
                 raise _refuse("owner_share_effect_unknown")
-        if reply.get("ok") is not True:
+        if reply.get("ok") is not True and not mail_list_refused:
             raise _refuse("owner_share_effect_unknown")
         row["operation"]["state"] = "completed"
         store.save(row)
         _LIVE.pop(operation, None)
-        return reply
     except BaseException:
         row["operation"]["state"] = "unknown"
         if child.poll() is not None:
@@ -629,6 +642,9 @@ def _execute(grant: GateGrant, verb: str, row, store, *, payload=None, grant_id=
         row["phase"] = "cleanup_pending"
         store.save(row)
         raise _refuse("owner_share_effect_unknown") from None
+    if mail_list_refused:
+        raise _refuse(reply["code"])
+    return reply
 
 
 def _original_gone(operation):

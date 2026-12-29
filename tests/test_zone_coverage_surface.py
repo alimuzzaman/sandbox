@@ -294,7 +294,7 @@ class TestZoneCoverageSurface(unittest.TestCase):
                 (dup2_file, "dup.other.net"),
             ]
 
-            dump_parts = []
+            dump_parts = [f"# configuration file {td}/nginx.conf:\nhttp {{\n    include {conf_dir}/*.conf;\n}}\n"]
             for p, h in files:
                 with open(p, "w") as f:
                     f.write(f"server {{\n    server_name {h};\n    listen 80;\n}}\n")
@@ -344,6 +344,8 @@ exit(0)
             )
             self.assertEqual(res.returncode, 0, f"Probe failed: {res.stderr}")
             probe_facts = json.loads(res.stdout)
+            self.assertIs(probe_facts["config_dump_ok"], True)
+            self.assertIs(probe_facts["includes_conf_d"], True)
 
             routes = probe_facts.get("routes", [])
             self.assertEqual(len(routes), 5)
@@ -398,6 +400,7 @@ exit(0)
                 return json.loads(out.getvalue())["healthy"]
 
             self.assertIs(edge_health(summary), False)
+            self.assertIs(edge_health(dict(summary, conflicts=[], includes_conf_d=False)), False)
             self.assertIs(edge_health(dict(summary, conflicts=[])), True)
 
             # Overdue fallback certificate reports exact advice

@@ -1532,10 +1532,10 @@ class JobService:
         try:
             delivered = signal_owned_process_group(identity, 9 if force else 15)
         except ProcessLookupError:
-            # The supervisor still owns terminal classification after a natural
-            # exit. Persisted cancelling state is not a claim that a signal ran.
             delivered = False
         if not delivered:
+            # The supervisor still owns terminal classification after a natural
+            # exit. Persisted cancelling state is not a claim that a signal ran.
             return self.repository.snapshot(job_id) | {"signal_delivery": "process_unavailable"}
         return self.repository.snapshot(job_id)
 

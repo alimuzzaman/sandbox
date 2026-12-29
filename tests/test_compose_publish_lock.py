@@ -30,7 +30,9 @@ def _locked_argv(command: str) -> list:
 
 class ComposePublishLockTests(unittest.TestCase):
     def test_compose_up_takes_only_the_publish_lock_with_a_budget_wait(self):
-        argv = _locked_argv(hosting_cmd._locked_host_compose_up(VALIDATED, RUNTIME, "docker compose up -d"))
+        argv = _locked_argv(hosting_cmd._locked_host_compose_up(
+            "docker compose up -d", compose=VALIDATED["compose"], **RUNTIME,
+            wait=hosting_cmd._compose_publish_lock_wait(VALIDATED)))
         self.assertNotIn(hosting_cmd._CADDY_LOCK_PATH, argv)
         self.assertNotIn(nginx.LOCK_PATH, argv)
         self.assertEqual(argv[:6], ["flock", "-w", "300", "-E", str(ports.LOCK_BUSY_EXIT),
@@ -51,7 +53,9 @@ class ComposePublishLockTests(unittest.TestCase):
 
     def test_a_short_budget_still_waits_thirty_seconds(self):
         short = {**VALIDATED, "compose": {**VALIDATED["compose"], "build_timeout_seconds": 60}}
-        argv = _locked_argv(hosting_cmd._locked_host_compose_up(short, RUNTIME, "true"))
+        argv = _locked_argv(hosting_cmd._locked_host_compose_up(
+            "true", compose=short["compose"], **RUNTIME,
+            wait=hosting_cmd._compose_publish_lock_wait(short)))
         self.assertEqual(argv[2], "30")
 
     def test_a_busy_lock_is_a_named_pre_effect_refusal(self):

@@ -607,7 +607,8 @@ rc, text = run([nginx, "-t"], timeout=30)
 out["config_valid"] = rc == 0
 out["config_test_tail"] = [l[-200:] for l in text.splitlines()[-4:]]
 rc, dump = run([nginx, "-T"], timeout=30)
-out["includes_conf_d"] = bool(re.search(r"^\\s*include\\s+" + re.escape(CONF_DIR) + r"/\\*\\.conf\\s*;", dump, re.M))
+out["config_dump_ok"] = rc == 0
+out["includes_conf_d"] = rc == 0 and bool(re.search(r"^\\s*include\\s+" + re.escape(CONF_DIR) + r"/\\*\\.conf\\s*;", dump, re.M))
 if payload.get("profile_only") is True:
     print(json.dumps(out)); sys.exit(0)
 pairs = parse_server_names(dump) if rc == 0 else []
@@ -702,13 +703,17 @@ def preflight(entry: dict, *, declared: list[str], own_file: str | None) -> dict
         raise FrontDoorError("front_door_caddy_present",
                              "Sandbox's Caddy is running on this remote; remove it first "
                              "(Sandbox never removes it implicitly)")
-    if not facts.get("includes_conf_d"):
-        raise FrontDoorError("front_door_include_missing",
-                             f"nginx does not include {CONF_DIR}/*.conf; Sandbox will not edit nginx.conf")
     if not facts.get("config_valid"):
         raise FrontDoorError("front_door_nginx_invalid",
                              "`nginx -t` already fails on this remote; fix the existing "
                              "configuration first: " + " | ".join(facts.get("config_test_tail") or []))
+    if facts.get("config_dump_ok") is False:
+        raise FrontDoorError("front_door_nginx_dump_failed",
+                             "`nginx -T` failed. Check the service configuration and permissions "
+                             "before retrying. Includes and hostname conflicts could not be verified.")
+    if not facts.get("includes_conf_d"):
+        raise FrontDoorError("front_door_include_missing",
+                             f"nginx does not include {CONF_DIR}/*.conf; Sandbox will not edit nginx.conf")
     conflicts = facts.get("conflicts") or []
     if conflicts:
         detail = ", ".join(f"{row['hostname']} vs {row['server_name']} in {row['file']} ({row['owner']})"
@@ -1181,8 +1186,9 @@ def summarize(facts: dict) -> dict:
         "nginx_active": bool(facts.get("active")),
         "nginx_version": ".".join(str(x) for x in facts.get("version") or []) or None,
         "config_valid": bool(facts.get("config_valid")),
+        "config_dump_ok": facts.get("config_dump_ok"),
         "config_test_tail": facts.get("config_test_tail") or [],
-        "includes_conf_d": bool(facts.get("includes_conf_d")),
+        "includes_conf_d": None if facts.get("config_dump_ok") is False else bool(facts.get("includes_conf_d")),
         "sandbox_caddy": facts.get("sandbox_caddy") or {},
         "routes": routes,
         "unloaded_routes": unloaded,

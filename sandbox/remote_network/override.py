@@ -8,11 +8,13 @@ pins with its own IPAM, are left alone and reported ``outside_range``.
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 # The range program's network-name bound.
 _DOCKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_HOSTED_DOCKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}")
 _WORKSPACE_RUNS = frozenset({"workspace", "job", "preview", "exec", "ci_cell"})
 _COLLISION = re.compile(r"pool overlaps", re.IGNORECASE)
 
@@ -34,14 +36,14 @@ def compose_networks(config: dict) -> tuple[list[str], list[str]]:
             raise OverrideError("range_override_invalid", "compose network name is invalid")
         spec = spec if isinstance(spec, dict) else {}
         ipam = spec.get("ipam") if isinstance(spec.get("ipam"), dict) else {}
-        if spec.get("external") or ipam.get("config"):
+        if spec.get("external") or ipam.get("config") or spec.get("enable_ipv4") is False:
             outside.append(name)
         else:
             created.append(name)
     return sorted(created), sorted(outside)
 
 
-def docker_names(config: dict, keys: list[str]) -> dict[str, str]:
+def docker_names(config: dict, keys: list[str], *, hosted: bool = False) -> dict[str, str]:
     """Compose key -> the project-scoped Docker network name it creates.
 
     Allocation is keyed by the Docker name, so two stacks in one workspace
@@ -49,13 +51,14 @@ def docker_names(config: dict, keys: list[str]) -> dict[str, str]:
     """
     project = config.get("name") if isinstance(config, dict) else None
     networks = config.get("networks") if isinstance(config, dict) else {}
+    pattern = _HOSTED_DOCKER_NAME if hosted else _DOCKER_NAME
     names = {}
     for key in keys:
         spec = networks.get(key) if isinstance(networks, dict) else None
         name = spec.get("name") if isinstance(spec, dict) else None
         if not isinstance(name, str) and isinstance(project, str):
             name = f"{project}_{key}"
-        if not isinstance(name, str) or not _DOCKER_NAME.fullmatch(name):
+        if not isinstance(name, str) or not pattern.fullmatch(name):
             raise OverrideError("range_override_invalid", "compose network name is invalid")
         names[key] = name
     if len(set(names.values())) != len(names):
@@ -70,15 +73,24 @@ def plan(config: dict, granted: dict[str, str]) -> dict:
     if missing:
         raise OverrideError("range_allocation_incomplete",
                             "a network the stack creates has no granted subnet")
-    lines = ["networks:"] if created else []
-    for name in created:
+    return {"text": render_subnets({name: granted[name] for name in created}),
+            "covered": created, "outside_range": outside}
+
+
+def render_subnets(granted: dict[str, str]) -> str:
+    """Render only networks with a proven hosting or instance grant."""
+    lines = ["networks:"] if granted else []
+    for name, value in sorted(granted.items()):
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
+            raise OverrideError("range_override_invalid", "compose network name is invalid")
+        if not isinstance(value, str):
+            raise OverrideError("range_override_invalid", "granted subnet is invalid")
         try:
-            subnet = ipaddress.IPv4Network(granted[name], strict=True)
+            subnet = ipaddress.IPv4Network(value, strict=True)
         except (TypeError, ValueError):
             raise OverrideError("range_override_invalid", "granted subnet is invalid") from None
-        lines += [f"  {name}:", "    ipam:", "      config:", f"        - subnet: {subnet}"]
-    return {"text": "\n".join(lines) + "\n" if lines else "", "covered": created,
-            "outside_range": outside}
+        lines += [f"  {json.dumps(name)}:", "    ipam:", "      config:", f"        - subnet: {subnet}"]
+    return "\n".join(lines) + "\n" if lines else ""
 
 
 def owner(run: str, *, workspace_id: str, job_id: str | None) -> tuple[str, str]:

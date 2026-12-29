@@ -182,6 +182,37 @@ class ResolveTests(unittest.TestCase):
                                       registry=registry)
         self.assertEqual(caught.exception.code, "host_target_invalid")
 
+    def test_server_read_with_no_stack_never_uses_an_ancestor_manifest(self):
+        with patch.object(target_resolution.hosting, "validate_manifest") as validate:
+            with self.assertRaises(TargetRefusal) as caught:
+                target_resolution.resolve(
+                    "myvps", target="example-site/production", project_dir=self.fx.checkout(PLAIN),
+                    state=_state("myvps/example-site/production"), registry={"stacks": {}},
+                    server_records_only=True)
+        self.assertEqual(caught.exception.code, "host_target_unknown")
+        self.assertIn("sb host stack list --remote myvps --json", str(caught.exception))
+        self.assertIn("--project-dir", str(caught.exception))
+        validate.assert_not_called()
+
+    def test_missing_apply_passes_through_the_known_job_to_inspect(self):
+        job_id = "a" * 32
+        with self.assertRaises(TargetRefusal) as caught:
+            target_resolution.resolve("myvps", name="demo", state=_state(),
+                                      registry=self.fx.stack(job_id=job_id), server_records_only=True)
+        self.assertEqual(caught.exception.code, "host_target_unknown")
+        self.assertIn(f"sb job-status {job_id} --remote myvps --json", str(caught.exception))
+
+    def test_server_read_refuses_a_symlinked_rendered_manifest(self):
+        registry = self.fx.stack()
+        manifest = Path(registry["stacks"]["myvps/demo"]["manifest"])
+        manifest.unlink()
+        manifest.symlink_to(Path(self.fx.checkout(PLAIN)) / manifest.name)
+        with self.assertRaises(TargetRefusal) as caught:
+            target_resolution.resolve("myvps", name="demo", state=_state("myvps/hub-demo/sandbox"),
+                                      registry=registry, server_records_only=True)
+        self.assertEqual(caught.exception.code, "host_target_invalid")
+        self.assertIn("unsafe rendered manifest path", str(caught.exception))
+
 
 def _args(action: str, **overrides) -> SimpleNamespace:
     values = dict(action=action, remote="myvps", lines=20, apply_log=False, json=True,
@@ -263,6 +294,22 @@ class ReadOnlyCommandTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 1)
         payload = json.loads(buffer.getvalue())
         self.assertEqual((payload["ok"], payload["code"]), (False, "host_target_unknown"))
+
+    def test_retained_diagnose_reports_invalid_rendered_source_before_probing(self):
+        context = SimpleNamespace(source_commit=None, origin_remote_name="myvps")
+        buffer = io.StringIO()
+        with patch("sandbox.application.server_cli.server_cli_context_if_selected", return_value=context), \
+                patch.object(hosting_cmd.hosting, "validate_manifest",
+                             side_effect=hosting_cmd.hosting.HostingError("checkout missing")), \
+                patch.object(hosting_cmd, "_host_runtime_diagnose") as diagnose, \
+                redirect_stdout(buffer), self.assertRaises(SystemExit) as caught:
+            hosting_cmd.cmd_host({}, _args("diagnose", name="demo", json=False))
+        self.assertEqual(caught.exception.code, 1)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(payload["code"], "host_target_manifest_unavailable")
+        self.assertIn("sb host stack repair-source --remote myvps --name demo --repair-source deployed --plan",
+                      payload["error"])
+        diagnose.assert_not_called()
 
 
 if __name__ == "__main__":

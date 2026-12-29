@@ -1,5 +1,6 @@
 """The login service over real loopback sockets, with fake upstreams."""
 import base64
+import contextlib
 import hashlib
 import http.client
 import io
@@ -109,9 +110,27 @@ def dt_now():
 
 
 def _serve(server):
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
     return thread
+
+
+def _serve_fixture(test_case, *servers, close_only=()):
+    """Own the listeners and wait for their request handlers during cleanup."""
+    for server in servers:
+        test_case.addCleanup(server.server_close)
+    try:
+        for server in servers:
+            if isinstance(server, http.server.ThreadingHTTPServer):
+                server.daemon_threads = False
+            thread = _serve(server)
+            test_case.addCleanup(thread.join)
+            test_case.addCleanup(server.shutdown)
+    finally:
+        # Close bound listeners that never started before stopping the active ones.
+        for server in close_only:
+            test_case.addCleanup(server.server_close)
 
 
 class _Base(unittest.TestCase):
@@ -123,15 +142,13 @@ class _Base(unittest.TestCase):
         self.capture_store = {"messages": [], "seen_headers": [], "seen_paths": []}
         self.capture = _Fake(("127.0.0.1", 0), _Capture)
         self.capture.store = self.capture_store
-        _serve(self.capture)
-        self.addCleanup(self.capture.shutdown)
+        _serve_fixture(self, self.capture)
 
         self.app_store = {"requests": [], "capture": self.capture_store,
                           "mail": lambda body: _message("new", to=body["email"])}
         self.app = _Fake(("127.0.0.1", 0), _App)
         self.app.store = self.app_store
-        _serve(self.app)
-        self.addCleanup(self.app.shutdown)
+        _serve_fixture(self, self.app)
 
         self.logs = []
         self.now = time.time()
@@ -168,10 +185,7 @@ class _Base(unittest.TestCase):
             self.config, CREDENTIAL, self.state_dir,
             clock=lambda: self.now, log=self.logs.append,
             public_address=("127.0.0.1", 0), health_address=("127.0.0.1", 0))
-        _serve(self.public)
-        _serve(self.health)
-        self.addCleanup(self.public.shutdown)
-        self.addCleanup(self.health.shutdown)
+        _serve_fixture(self, self.public, self.health)
 
     def issue(self, name="inbox", token="t" * 43, *, email=None, ttl=600, expires_at=None):
         issued_at = int(self.now)
@@ -186,13 +200,11 @@ class _Base(unittest.TestCase):
 
     def request(self, method, path, *, body=None, headers=None, host=GATE, server=None):
         target = server or self.public
-        connection = http.client.HTTPConnection("127.0.0.1", target.server_address[1], timeout=5)
-        sent = {"Host": host, **(headers or {})}
-        connection.request(method, path, body=body, headers=sent)
-        response = connection.getresponse()
-        data = response.read()
-        connection.close()
-        return response, data
+        with contextlib.closing(http.client.HTTPConnection(
+                "127.0.0.1", target.server_address[1], timeout=5)) as connection:
+            connection.request(method, path, body=body, headers={"Host": host, **(headers or {})})
+            with connection.getresponse() as response:
+                return response, response.read()
 
     def consume(self, path=INBOX_PATH, token="t" * 43, **fields):
         body = urllib.parse.urlencode({"token": token, **fields})
@@ -400,20 +412,20 @@ class InboxGateTests(_Base):
     def test_websocket_is_tunnelled_only_with_a_session(self):
         cookie = self.session()
         sock = socket.create_connection(("127.0.0.1", self.public.server_address[1]), timeout=5)
+        self.addCleanup(sock.close)
         sock.sendall((f"GET /mail/ws HTTP/1.1\r\nHost: {GATE}\r\nCookie: {cookie}\r\n"
                       "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n").encode())
         head = sock.recv(1024)
         self.assertIn(b"101", head)
         sock.sendall(b"ping")
         self.assertEqual(sock.recv(1024), b"echo:ping")
-        sock.close()
 
     def test_websocket_without_a_session_gets_nothing(self):
         sock = socket.create_connection(("127.0.0.1", self.public.server_address[1]), timeout=5)
+        self.addCleanup(sock.close)
         sock.sendall((f"GET /mail/ws HTTP/1.1\r\nHost: {GATE}\r\n"
                       "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n").encode())
         self.assertIn(b"404", sock.recv(1024))
-        sock.close()
 
 
 class RequestHardeningTests(_Base):
@@ -450,6 +462,7 @@ class RequestHardeningTests(_Base):
     def test_bytes_sent_with_the_upgrade_reach_the_upstream(self):
         cookie = self.session()
         sock = socket.create_connection(("127.0.0.1", self.public.server_address[1]), timeout=5)
+        self.addCleanup(sock.close)
         sock.sendall((f"GET /mail/ws HTTP/1.1\r\nHost: {GATE}\r\nCookie: {cookie}\r\n"
                       "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\nping").encode())
         received = b""
@@ -457,7 +470,6 @@ class RequestHardeningTests(_Base):
             chunk = sock.recv(1024)
             self.assertTrue(chunk, received)
             received += chunk
-        sock.close()
 
 
 class ServiceDeadlineTests(_Base):
@@ -801,8 +813,7 @@ class _SiteBase(unittest.TestCase):
         self.upstream_store = {"requests": []}
         self.upstream = _Fake(("127.0.0.1", 0), _Upstream)
         self.upstream.store = self.upstream_store
-        _serve(self.upstream)
-        self.addCleanup(self.upstream.shutdown)
+        _serve_fixture(self, self.upstream)
         self.logs = []
         self.now = time.time()
         self.config = {
@@ -817,9 +828,7 @@ class _SiteBase(unittest.TestCase):
         self.public, self.health = runtime.create_servers(
             self.config, "", self.state_dir, clock=lambda: self.now, log=self.logs.append,
             public_address=("127.0.0.1", 0), health_address=("127.0.0.1", 0))
-        _serve(self.public)
-        self.addCleanup(self.public.shutdown)
-        self.addCleanup(self.health.server_close)
+        _serve_fixture(self, self.public, close_only=(self.health,))
         self.ids = {}
 
     def link_path(self, token=None):
@@ -847,12 +856,11 @@ class _SiteBase(unittest.TestCase):
         return token, reply["id"]
 
     def request(self, method, path, *, body=None, headers=None, host=SITE):
-        connection = http.client.HTTPConnection("127.0.0.1", self.public.server_address[1], timeout=5)
-        connection.request(method, path, body=body, headers={"Host": host, **(headers or {})})
-        response = connection.getresponse()
-        data = response.read()
-        connection.close()
-        return response, data
+        with contextlib.closing(http.client.HTTPConnection(
+                "127.0.0.1", self.public.server_address[1], timeout=5)) as connection:
+            connection.request(method, path, body=body, headers={"Host": host, **(headers or {})})
+            with connection.getresponse() as response:
+                return response, response.read()
 
     def open_link(self, token, **headers):
         body = urllib.parse.urlencode({"token": token})
@@ -1017,8 +1025,7 @@ class SiteNoAccessTests(_SiteBase):
         other_store = {"requests": []}
         other = _Fake(("127.0.0.1", 0), _Upstream)
         other.store = other_store
-        _serve(other)
-        self.addCleanup(other.shutdown)
+        _serve_fixture(self, other)
         cookie = self.session()
         port = other.server_address[1]
         refused = (

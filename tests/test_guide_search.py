@@ -16,6 +16,7 @@ INTENTS = ["discover", "run-tests", "local-dev", "remote-jobs", "hosted-stacks",
 def _guide(*argv: str, cwd: str) -> "object":
     return run_test_process(
         [str(ROOT / "sb"), "guide", *argv],
+        env={"SANDBOX_PROJECT_ROOTS": str(ROOT)},
         cwd=cwd, capture_output=True, text=True, check=False,
     )
 

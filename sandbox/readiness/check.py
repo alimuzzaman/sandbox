@@ -51,6 +51,8 @@ class Probes:
     instance_present: Callable | None = None
     # name -> None; raises what a job submission would. None skips the row.
     job_check: Callable | None = None
+    # (name, installed_revision=revision) -> None only with live job capability evidence.
+    verify_legacy_jobs: Callable | None = None
     hosted_stack_disk_minimum: Callable | None = None  # registration -> bytes
     job_scheduler_disk_minimum: Callable | None = None  # name -> MiB
 
@@ -88,6 +90,7 @@ def default_probes() -> Probes:
             workspace_path=_remote.remote_workspace_path,
             list_instances=_remote.list_remote_instances),
         job_check=job_transport.check_execution,
+        verify_legacy_jobs=job_transport.check_execution,
         hosted_stack_disk_minimum=_hosted_stack_disk_minimum,
         job_scheduler_disk_minimum=lambda name: job_transport.control(
             name, ["job-policy"])["policy"]["min_free_disk_mb"],
@@ -181,6 +184,9 @@ def generation(home: Path, remote: str) -> str | None:
 
 def reusable(remote: str, identity: str, *, probes: Probes) -> dict | None:
     """A stored proof that may stand in for a fresh check, or None."""
+    from sandbox.remote_runtime.verdict import strict_requested
+    if strict_requested():
+        return None
     proof = _read(readiness_dir(probes.home, remote) / f"{project_key(identity)}.json")
     if proof is None or proof.get("remote") != remote or proof.get("project") != identity:
         return None
@@ -290,7 +296,9 @@ def _evaluate(registration: dict, name: str, probes: Probes,
             found.update(value)
 
     def compatibility():
-        value, revision = rows.runtime_compatibility(probes.service_status, registration, name)
+        value, revision = rows.runtime_compatibility(
+            probes.service_status, registration, name,
+            verify_legacy_jobs=probes.verify_legacy_jobs)
         return {"runtime_compatibility": value, "_revision": revision}
 
     def capacity():

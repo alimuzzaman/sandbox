@@ -48,13 +48,30 @@ Revocation can require cleanup. Partial results and original-id retry guidance
 remain visible; there is no new force or lease-recovery control. Remote creation,
 hosted apply and unavailable sign-in routes do not gain new UI authority.
 
-## Remaining work and verification
+## Create an environment
+
+Open **Create environment** from the local host. In **Configure**, enter the
+absolute path to an existing project folder and, optionally, an instance label.
+The desktop app can pick the folder. Sandbox determines the runtime and PHP
+version from the project configuration and its defaults. **Continue** opens
+**Review & create**, where you can check the values before starting the local
+instance. **Back** returns to the draft. Creation uses the existing local
+dashboard action and reports progress in the activity panel.
+
+Choose **Remote** to prepare a hosted-stack CLI plan. Pick a registered remote,
+enter a stack name and provide the absolute path to the committed hosting template
+on the machine where you’ll run Sandbox. The review shows a copyable
+`sb host stack up --remote=… --template=… --name=… --plan --json` command.
+Sandbox checks the template and stack name when you run the plan. The dashboard
+only reads the remote list and prepares the command.
+
+## Dashboard action behavior
 
 The follow-up also covers local creation and dashboard jobs:
 
 - Create drafts survive action, poll and route replacement in page memory. Native
-  form submission supports Enter. Folder picking and field listeners are rebound
-  after each replacement; focused text fields retain selection on forced renders.
+  form submission supports Enter. Delegated controls survive form replacement,
+  and the local fields retain selection on forced renders.
 - Create uses a conservative page-wide local mutation guard. The backend resolves
   directory aliases; the browser does not use a label or project basename as root
   identity. Instance actions, server changes, operations and terminal commands use
@@ -81,9 +98,8 @@ The follow-up also covers local creation and dashboard jobs:
   inventory. The console overlays at narrow widths and has a viewport width cap,
   wrapping output, a named close button, Escape and connected-opener focus return.
 
-These are page-local guards, not cross-tab locks. Reload discards drafts, receipts
-and guards. Remote creation remains unavailable. Terminal output now uses the
-same activity flow; reopen the terminal to enter the next command.
+Reload discards the page-local drafts, receipts and guards. Terminal output also
+uses the activity flow. Reopen the terminal to enter the next command.
 
 New dashboard receipts use opaque random 128-bit job ids. Both ordinary jobs and
 bulk actions use the same id format; snapshots echo the requested id and the

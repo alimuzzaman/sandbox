@@ -437,7 +437,8 @@ paths across dotenv, JSON, INI, properties, TOML, YAML, XML, PEM, opaque-token,
 binary-container, and opt-in Infisical sources. An Infisical source names one
 exact project/environment/path/key, keeps each controller's distinct bootstrap
 credential in macOS Keychain or an existing unlocked Linux Secret Service, and
-permits only exact inspection/validation and a registered fixed child. Tailscale
+permits exact inspection/validation, a registered fixed child, and explicitly
+bound [hosted Compose inputs](docs/remote-hosting.md#infisical-backed-compose-inputs). Tailscale
 provides the private route; verified HTTPS and Infisical identity still provide
 endpoint authentication and authorization. Sandbox never falls back to a public
 endpoint, plaintext credential, shared controller credential, or general vault
@@ -906,6 +907,15 @@ the human path so the outer durable supervisor persists the same separate eviden
   --output-file tmp/report.tar
 ```
 
+Linked Compose worktrees share the primary checkout's remote deploy name
+by default. Pin `deploySlug` to keep a legacy worktree deployment. New hosted
+Compose networks use assigned development ranges and preserve live network
+addresses on reapply. [Deploy names](docs/sandbox-config-reference.md#remote-deploy-path-deployslug) · [Network ranges](docs/remote-hosting.md#development-ranges-spec-063)
+
+Fetch retained binary artifacts with `job-artifact-get --output-file`. Sandbox
+checks the file's size and SHA-256 before publishing it, and remote downloads
+automatically use pages of at most 512 KiB.
+
 Job ids are never prefix-matched. Every `job-*` command that takes an id requires the
 full 16- or 32-character hex id from `job-list`; a shorter value is refused before any
 registry or remote call (`invalid_job_id`, `retryable: false`).
@@ -1073,6 +1083,11 @@ Use the same runtime operations without an MCP client:
 ./sb wp --remote <name> --project-dir . --timeout 60 -- plugin list
 ```
 
+WordPress deploy uses the plugin sources in `sandbox.config.json`. Existing remote
+WordPress instances with nested source binds need one `sb apply` on the remote to
+adopt the mount layout that follows source refreshes. See the
+[source mount configuration](docs/sandbox-config-reference.md#plugin-source-mounts).
+
 `--json` output is redacted: every credential-shaped field, including the
 `sandbox_autologin` token inside `login_url`, comes back as `[REDACTED]`. This
 applies to `sb apply --json`, even when you target a non-default instance.
@@ -1185,9 +1200,21 @@ You can view and drive instances with:
 ./sb instance delete <exact-instance-name> --remote <name> --yes
 ```
 
-The macOS desktop shell reuses this loopback dashboard and adds a narrowly scoped
-native project-folder picker. It never exposes Docker, SSH, credentials, or generic
-filesystem/process access to the renderer; see [docs/desktop-app.md](docs/desktop-app.md).
+The dashboard layout selector switches between Workspace, Infrastructure and
+Native. Choose Auto, Light or Dark for the color scheme. Auto follows the system
+and defaults to dark in Infrastructure. The browser remembers these preferences.
+Use Cmd+K or Ctrl+K to find a host, stack, instance or page. The Runs page
+shows durable jobs and bounded diagnostic output. On joined remotes, Runs uses
+the authenticated control service with an SSH fallback. Activity tracks
+commands started in the current dashboard process. Open Settings to choose
+appearance and inspect registered connections. Usage & feedback shows aggregate
+local review counts even when session statistics are unavailable.
+
+The [Rust desktop app](docs/desktop-rust.md) shares this dashboard and adds a
+native project-folder picker. It supports an external dashboard and optional
+managed startup on Unix. The managed listener binds a private loopback port,
+skips automatic migration and drains accepted tasks on disconnect.
+The [previous macOS shell](docs/desktop-app.md) remains available during platform validation.
 
 Request wake defaults on for newly resolved Docker instances. Set
 `instanceLifecycle.mode: "always_on"` to opt out and pin an instance on.
@@ -1332,7 +1359,8 @@ regeneration; automatic provisioning baselines remain best-effort.
 `unit` or `integration`; `integration` provisions and runs the external
 WordPress/PHPUnit harness, while `unit` runs plugin unit PHPUnit with the runner tools. Declared Compose modes and
 `matrix` are separate execution paths; none run Sandbox's own Python tests. To test
-this checkout, use `./sb selftest` for the full Python gate or the focused stdlib
+this checkout, use `./sb selftest` for the full Python gate (35-minute limit)
+or the focused stdlib
 `unittest` commands in
 [`tests/README.md`](tests/README.md), for example:
 
@@ -1342,6 +1370,9 @@ this checkout, use `./sb selftest` for the full Python gate or the focused stdli
 .cli-venv/bin/python -m unittest discover -s tests -p 'test_hosting_image_activation*.py' -v
 .cli-venv/bin/python -m unittest tests.test_architecture_boundaries tests.test_owned_storage_architecture -v
 ```
+
+For an opt-in timing comparison with two isolated worker processes, see
+[Measure suite time](tests/README.md#measure-suite-time).
 
 ---
 

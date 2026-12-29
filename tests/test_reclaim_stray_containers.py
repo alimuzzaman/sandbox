@@ -699,7 +699,7 @@ class ProbeTest(unittest.TestCase):
         scope.update(DEPLOY=deploy, RUNTIME=root / "runtime", DEADLINE=time.monotonic() + 30,
                      hosted_site_names=lambda: set(), read_leases=lambda: {},
                      indexed_workspace_names=lambda projection: ({}, True),
-                     bounded_entry_size=lambda path: ("measured", 1))
+                     bounded_entry_size=lambda path, *, index_only: ("measured", 1))
         block = scope["reclaim_inventory"]({"containers": [record, base]}, {}, {}, None,
                                            True, True)
         entries = {item["name"]: item for item in block["entries"]}

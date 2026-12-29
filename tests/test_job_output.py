@@ -197,9 +197,9 @@ class JobOutputTests(unittest.TestCase):
         observed_sizes = []
         original = JobOutputStore._read_event
 
-        def observed(store, event, stream, offset=0, size=None):
+        def observed(store, event, stream, offset=0, size=None, **segments):
             observed_sizes.append(size)
-            return original(store, event, stream, offset, size)
+            return original(store, event, stream, offset, size, **segments)
 
         with patch.object(JobOutputStore, "_read_event", observed):
             page = service.read_output(custom["job_id"], OutputQuery(max_bytes=64, max_events=50,

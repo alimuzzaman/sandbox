@@ -105,6 +105,8 @@ _HOST_READS = frozenset({
     ("host", "stack", "list"), ("host", "follow", "status"), ("host", "follow", "status-direct"),
 })
 
+_FEEDBACK_READS = frozenset({("feedback", "list"), ("feedback", "counts")})
+
 
 def sufficient_modules(argv) -> tuple[str, ...]:
     """The modules an ``sb`` command line needs: one for these reads, else all.
@@ -117,6 +119,10 @@ def sufficient_modules(argv) -> tuple[str, ...]:
         return (_JOB_READS_MODULE,)
     if tuple(argv[:3]) in _HOST_READS:
         return ("sandbox.commands.hosting",)
+    # Common help requests can use the full parser on the first try.
+    if (tuple(argv[:2]) in _FEEDBACK_READS
+            and not {"-h", "--help", "--help-all"}.intersection(argv[2:])):
+        return ("sandbox.commands.feedback",)
     return BUILTIN_COMMAND_MODULES
 
 

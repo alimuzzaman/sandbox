@@ -332,7 +332,9 @@ def _cmd_preview(cfg, args) -> None:
         if reconciled.get('instance') != instance.get('instance'):
             raise RuntimeError('instance_incarnation_changed')
         instance.update(reconciled)
-        remote.activate_remote_plugin(entry, target, instance["instance"], project.get("slug") or remote.deploy_target_slug(root))
+        plugin_slug = project.get("slug") or remote.deploy_target_slug(root)
+        if plugin_slug not in (project.get("plugins_resolved") or {}):
+            remote.activate_remote_plugin(entry, target, instance["instance"], plugin_slug)
         domain = preview_domain(preview_id, remote.deploy_target_slug(root), base_domain)
         client = PreviewProvider(entry)
         zone = _zone_for_hostname(client, domain)

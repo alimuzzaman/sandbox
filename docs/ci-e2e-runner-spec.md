@@ -82,6 +82,9 @@ keep_on_fail=False, strict_provision=False, timeout=900) -> dict` — blocking; 
 aggregated `{ok, workers, concurrency, passed, failed, by_worker:[...]}` report. Each
 worker entry retains its already-bounded Playwright output so a failed detached or remote
 shard remains diagnosable through durable job output.
+Remote shards can use the managed Playwright runner when host tooling is
+incomplete. See [E2E browser preflight](e2e-browser-preflight.md) for setup,
+dependency, and cleanup details.
 (Async MCP wrapping for `run_e2e` is not yet exposed — the CLI's `--async` + `async-job`
 path works standalone; wiring an `async_=` MCP param is a small follow-up, see §7.)
 
@@ -469,7 +472,8 @@ like `./sb instances`.
   across host processes. Sandbox keeps each matrix cell as an independent durable job and
   serializes only the short `act` invocation with a host-wide lock. A job named as safe in
   the project's `ci.sideBySide` or the host's `ci.side_by_side` may instead run in one of
-  two lanes, with names and a network of its own. See
+  two lanes. All cells also hold a checkout lock while `act` has that checkout
+  mounted. Jobs with a requested memory limit above 3 GB take both lanes. See
   [decision 0021](decisions/0021-ci-cells-side-by-side.md).
 - **`act` + Apple Silicon** — act warns about container architecture on M-series chips
   (`--container-architecture linux/amd64` available if issues arise); not needed in any

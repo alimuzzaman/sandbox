@@ -571,6 +571,12 @@ def _share_entry(share: dict, *, gate_hosts: set[str], compose: dict, native: bo
     return entry
 
 
+def mail_upstream(declaration: dict) -> str | None:
+    entry = (declaration.get("entries") or {}).get(SHARE_ENTRY) or {}
+    upstream = entry.get("mail_upstream") if entry.get("mode") == "site_gate" else None
+    return upstream if isinstance(upstream, str) and upstream else None
+
+
 def enabled_until_epoch(declaration: dict) -> int:
     """The declared date counts through its end, UTC."""
     date = parse_enabled_until(declaration["enabled_until"])
@@ -661,6 +667,12 @@ def runtime_config(declaration: dict, *, target_digest: str | None = None) -> di
         "panel_access_digest": digest({key: declaration[key] for key in
             ("enabled_until", "allowed_host_suffixes", "session_ttl_seconds", "entries", "share") if key in declaration}),
     }
+
+
+def applied_config_digest(validated: dict) -> str:
+    from sandbox.hosting.owner_share_record import digest, target_digest
+
+    return digest(runtime_config(validated["login_service"], target_digest=target_digest(validated)))
 
 
 def _b64(data: bytes) -> str:
@@ -960,7 +972,13 @@ def site_argv(verb: str, entry: str, *extra: str, source: str | None = None) -> 
         raise LoginServiceError("site_usage", "unsupported site command")
     if not isinstance(entry, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", entry):
         raise LoginServiceError("site_usage", "invalid site entry")
-    if (verb == "revoke" and (len(extra) != 1 or not valid_revoke_target(extra[0]))) or (verb != "revoke" and extra):
+    mail_only = len(extra) == (2 if verb == "revoke" else 1) and extra[-1] == "mail"
+    if mail_only and entry == SHARE_ENTRY and verb in ("list", "revoke"):
+        extra_to_check = extra[:-1]
+    else:
+        extra_to_check = extra
+    if ((verb == "revoke" and (len(extra_to_check) != 1 or not valid_revoke_target(extra_to_check[0])))
+            or (verb != "revoke" and extra_to_check)):
         raise LoginServiceError("site_usage", "invalid site command arguments")
     return ["python3", "-c", _LOADER, _runtime_source() if source is None else source,
             "site", verb, entry, *extra]
@@ -993,6 +1011,12 @@ _SITE_REFUSALS = {
                          "until they expire; revoke spent links (or all) first",
     "site_link_unknown": "no live share link or session has that id",
     "site_entry_unknown": "the running login service does not know this site_gate entry; run `./sb host apply` first",
+    "site_usage": "the running login service did not accept the command; apply with the current Sandbox revision",
+    "site_record_invalid": "the running login service refused the link record",
+    "mail_share_unavailable": "this stack's share gate has no Mailpit upstream; check its declaration and apply",
+    "mailpit_list_unavailable": "the share gate could not read Mailpit at /mail/api/v1/messages; "
+                                "check that the mailpit service is running with MP_WEBROOT=/mail/ and apply the stack",
+    "share_applied_policy_changed": "apply the selected sharing policy before issuing links",
     "login_service_expired": "autologin.login_service.enabled_until has passed",
 }
 

@@ -390,16 +390,28 @@ class SyncServiceTests(unittest.TestCase):
         ))
 
     def test_live_commit_trigger_returns_without_waiting_for_transport(self):
+        release = threading.Event()
+        finished = threading.Event()
+
+        class ObservedService(SyncService):
+            def once(inner, *args, **kwargs):
+                try:
+                    return super().once(*args, **kwargs)
+                finally:
+                    # "accepted" is visible before the last metrics write.
+                    finished.set()
+
         class SlowTransport:
             def transfer(inner, project_dir, manifest, relationship, generation):
-                time.sleep(0.2)
+                if not release.wait(5):
+                    raise TimeoutError("notify_commit blocked on the transport")
                 return {
                     "status": "accepted", "accepted_generation": generation.generation_id,
                     "manifest_digest": manifest.manifest_digest,
                     "file_count": manifest.file_count, "byte_count": manifest.byte_count,
                 }
 
-        service = SyncService(
+        service = ObservedService(
             self.repository, lambda: SlowTransport(),
             identity_resolver=lambda _root, *, remote: {
                 "identity": "project:fixture", "root": str(self.root),
@@ -407,17 +419,17 @@ class SyncServiceTests(unittest.TestCase):
         )
         service.start(self.root, remote="remote", workspace_id="workspace", mode="live")
         started = time.monotonic()
-        self.assertTrue(service.notify_commit(
+        queued = service.notify_commit(
             self.root, remote="remote", workspace_id="workspace", commit="4" * 40,
-        ))
-        self.assertLess(time.monotonic() - started, 0.1)
-        deadline = time.monotonic() + 1
-        while time.monotonic() < deadline:
-            if service.status(
-                self.root, remote="remote", workspace_id="workspace",
-            )["status"] == "accepted":
-                break
-            time.sleep(0.02)
+        )
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertTrue(queued)
+        self.assertTrue(finished.wait(10), "live transfer did not finish")
+        self.assertLess(elapsed, 0.1)
+        self.assertEqual(service.status(
+            self.root, remote="remote", workspace_id="workspace",
+        )["status"], "accepted")
 
     def test_competing_project_is_refused_before_capture_or_transport(self):
         self.service.start(self.root, remote="remote", workspace_id="workspace", mode="live")

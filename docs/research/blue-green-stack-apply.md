@@ -25,10 +25,13 @@ Only during an apply does a second project exist:
 
 Apply, when the target is eligible (below):
 
-1. **Build** every image, as today. Running containers are untouched.
+1. **Admit the side** against private candidate inputs before publishing the
+   base environment and override. Once subnet admission succeeds, build every
+   image. Running containers are untouched.
 2. **Render the side project** from the new revision's resolved model
    (`docker compose config --format json` with the base files, override and env
-   file). The generated file, written 0600 next to the base override:
+   file). Compose output stays on the host. The generated file, written 0600
+   next to the base override after the service split is checked again:
    - keeps only colored services; drops `depends_on` entries naming shared ones;
    - publishes only the primary service, on `127.0.0.1:S:<container_port>`;
    - maps every named volume to the base's volume (`external: true`,
@@ -128,9 +131,9 @@ which fails requests on the side while it serves.
   the new code needs before it can pass its health check).
 - `auto`: blue-green when every condition below holds, otherwise in-place with
   one progress line, `Blue-green skipped (<reason>); recreating in place`.
-- `blue-green`: the same conditions, but an unmet one refuses the apply instead
-  of falling back: a private target before any effect, the rest before any
-  container or route changes (after the image build).
+- `blue-green`: the same conditions, but an unmet one refuses the apply. The
+  candidate model and side subnet are checked before publishing the base files.
+  The side port and network creation are checked at startup, after the build.
 
 Conditions: an earlier apply recorded this loopback port; the base primary
 service is running; no init services are declared; the installed route names `127.0.0.1:P`;

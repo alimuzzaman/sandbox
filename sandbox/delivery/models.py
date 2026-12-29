@@ -450,17 +450,23 @@ def validate_history(value):
         fail()
     return result
 
+def open_check(value):
+    fields = {'check': identifier, 'state': choice({'failed', 'conflicting', 'pending', 'unverified'}), 'observed': lambda v: text(v, 256), 'detail': lambda v: text(v, 256)}
+    return obj(value, fields, fields)
+
 def validate_projection(value):
     """Validate the entire response, including every nested output boundary."""
     scope_fields = {'project_identity': identifier, 'project_root_digest': digest, 'remote_name': identifier, 'target_kind': choice({'hosted', 'deploy', 'preview'}), 'environment': optional(identifier), 'label': optional(identifier), 'target_digest': optional(digest), 'operation_id': optional(identifier), 'request_id': optional(request_identifier)}
     fields = {'schema_version': schema, 'ok': boolean, 'error': optional(reason), 'query_scope': lambda v: obj(v, scope_fields, ['project_identity', 'remote_name', 'target_kind', 'environment', 'label']), 'recorded_at': timestamp, 'observation_mode': choice({'recorded_only', 'current_read_only'}), 'latest_attempt': optional(validate_summary), 'latest_retained_complete_success': optional(validate_summary), 'selected_operation': optional(validate_operation), 'current_observation': optional(lambda v: obj(v, {k: optional(evidence) for k in ('admission', 'creation', 'runtime', 'routes', 'edge', 'authority')})), 'history': validate_history, 'next_action': optional(action)}
     fields['recorded_source_evidence'] = optional(lambda v: obj(v, {k: optional(evidence) for k in ('admission', 'creation', 'runtime', 'routes', 'edge', 'authority')}))
     fields['next_action_reason'] = reason
+    fields['unverified_checks'] = array(open_check, 16)
+    fields['next_command'] = optional(lambda v: text(v, 16 * 1024))
     fields['recovery_operations'] = lambda v: obj(v, {
         'completeness': choice({'known', 'partial', 'missing', 'expired'}),
         'omitted': integer, 'operations': array(validate_summary, 10)},
         {'completeness', 'omitted', 'operations'})
-    return obj(value, fields, set(fields) - {'recorded_source_evidence', 'next_action_reason', 'recovery_operations'})
+    return obj(value, fields, set(fields) - {'recorded_source_evidence', 'next_action_reason', 'unverified_checks', 'next_command', 'recovery_operations'})
 
 def serialize_projection(value):
     """Serialize only a closed envelope, never an upstream owner dictionary."""

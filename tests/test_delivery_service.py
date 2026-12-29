@@ -1,22 +1,32 @@
 """Regressions from isolated delivery diagnosis CLI/MCP acceptance fixtures."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
+import io
 from pathlib import Path
 import tempfile
+import types
 import unittest
 from unittest import mock
 import uuid
 
 from sandbox.delivery.context import target_for_project
-from sandbox.delivery.models import DeliveryError, canonical_digest, new_operation, now, request_scope
+from sandbox.commands.delivery import format_projection
+from sandbox.delivery.models import (
+    DeliveryError, canonical_digest, encoded, intent_digest, new_operation, now, operation_summary,
+    reason, request_scope,
+)
 from sandbox.delivery.repository import DeliveryRepository
 from sandbox.delivery.service import (
     DeliveryService, evaluate_operation, normalize_creation_receipt,
-    normalize_job_projection, normalize_recovery_projection,
+    normalize_job_projection, normalize_recovery_projection, next_command, outcome_lines,
+    unverified_checks, _next_action_reason,
 )
 from sandbox.server_config.models import creation_digest, validate_creation_context, validate_creation_receipt
+
+from tests.test_hosting_state_lock_reservation import ENVIRONMENT, REMOTE
 
 
 SOURCE_COMMIT = 'a' * 40
@@ -184,6 +194,237 @@ def retain_fixture(repository, operation):
     repository.reserve_request(request_scope(operation['target']), operation['request_id'],
         operation['operation_id'], operation['intent_digest'], operation=initial)
     return repository.write_operation(operation)
+
+
+HOSTED_CHECKS = ('workload', 'runtime_identity', 'runtime_health', 'initializer', 'edge_proof')
+
+
+def finished_apply(home, *, revision=DEPLOYED_COMMIT, edge_known=True, selector=None, **finish):
+    """Record a hosted apply the way ``host apply`` does, and return its summary.
+
+    ``revision=None`` is a manifest that declares no ``pushed_commit_sha`` variable.
+    """
+    from sandbox.delivery.hosting import HostingAttempt
+    source = hosted_source_operation()
+    outcome = copy.deepcopy(source['requested_outcome'])
+    outcome['requirements'] = [{'kind': name, 'applicability': 'required', 'source': 'hosting_owner'}
+                               for name in HOSTED_CHECKS]
+    operation = new_operation(source['target'], outcome, str(uuid.uuid4()), 'request-hosted', 'job-hosted')
+    operation['admission'] = dict(source['admission'], operation_id=operation['operation_id'])
+    with mock.patch('sandbox.delivery.hosting.RUNTIME_DIR', home / 'runtime'):
+        attempt = HostingAttempt.retained(operation)
+        if selector is not None:
+            attempt.selector = selector
+        attempt.reserve()
+        if finish.get('blocks', True):
+            for kind in ('authority', 'runtime', 'edge'):
+                attempt.block(kind, True, generation=1, initializer='passed' if kind == 'runtime' else None,
+                              known=revision is not None if kind == 'runtime' else edge_known if kind == 'edge' else True,
+                              application_revision=revision, contract_digest=CONFIG_DIGEST)
+        finish.pop('blocks', None)
+        succeeded = finish.pop('succeeded', True)
+        return attempt.finish(succeeded, **finish), attempt.operation
+
+
+class TestOpenChecksAreNamed(unittest.TestCase):
+    """An unfinished delivery names its checks and one command (feedback d11a3ac7, 40e38514)."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='delivery-checks-')
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name) / 'home'
+
+    def inspect(self, **kwargs):
+        target = hosted_source_target()
+        service = DeliveryService(DeliveryRepository(self.home), target_resolver=lambda **_query: target)
+        return service.inspect(project_dir='/work/my app', remote=target['remote_name'],
+                               environment=target['environment'], **kwargs)
+
+    def names(self, value):
+        return [item['check'] for item in value['unverified_checks']]
+
+    def test_apply_without_a_source_revision_names_the_check_and_its_fix(self):
+        summary, _operation = finished_apply(self.home, revision=None, selector={'project_dir': '/work/app'})
+
+        self.assertEqual((summary['execution_state'], summary['delivery_state']), ('succeeded', 'incomplete'))
+        self.assertEqual(summary['reason'], {'code': 'required_evidence_missing', 'message':
+            'Unverified checks: workload, runtime_identity, runtime_health, initializer.'})
+        checks = {item['check']: item for item in summary['unverified_checks']}
+        self.assertEqual(set(checks), {'workload', 'runtime_identity', 'runtime_health', 'initializer'})
+        self.assertEqual(checks['runtime_identity']['state'], 'unverified')
+        self.assertEqual(checks['runtime_identity']['observed'], 'partial/unknown')
+        self.assertIn('NAME: pushed_commit_sha', checks['runtime_identity']['detail'])
+        self.assertIn('runtime_identity', checks['workload']['detail'])
+        self.assertEqual(summary['next_command'],
+                         'sb host status --project-dir /work/app --remote fixture-remote --environment qa --json')
+
+    def test_unproven_public_edge_is_the_only_check_named(self):
+        summary, _operation = finished_apply(self.home, edge_known=False,
+                                             selector={'project_dir': '/work/app', 'stack': 'my-stack'})
+        self.assertEqual(self.names(summary), ['edge_proof'])
+        self.assertEqual(summary['reason']['message'], 'Unverified checks: edge_proof.')
+        self.assertEqual(summary['next_command'], 'sb host status --remote fixture-remote --name my-stack --json')
+
+    def test_complete_apply_result_keeps_its_closed_fields(self):
+        summary, operation = finished_apply(self.home)
+        self.assertTrue(summary['delivery_succeeded'])
+        self.assertEqual(summary, operation_summary(operation))
+        self.assertEqual(outcome_lines(summary), [])
+
+    def test_uncertain_apply_points_at_the_runtime_read_not_its_own_ended_job(self):
+        summary, operation = finished_apply(self.home, blocks=False, succeeded=False, uncertain=True,
+                                            failure_stage='initializer')
+        self.assertEqual(self.names(summary), ['execution', *HOSTED_CHECKS])
+        self.assertEqual(summary['unverified_checks'][0]['observed'], 'unknown at initializer')
+        self.assertTrue(summary['next_command'].startswith('sb host diagnose '))
+        self.assertIsNone(operation['next_action'])
+
+    def test_failed_apply_points_at_its_log(self):
+        summary, _operation = finished_apply(self.home, blocks=False, succeeded=False, failure_stage='runtime')
+        self.assertEqual(summary['unverified_checks'][0], {
+            'check': 'execution', 'state': 'failed', 'observed': 'failed at runtime',
+            'detail': 'The operation did not finish.'})
+        self.assertIn('sb host logs ', summary['next_command'])
+        self.assertIn('--apply-log', summary['next_command'])
+
+    def test_inspect_names_the_same_checks_without_changing_the_record(self):
+        summary, operation = finished_apply(self.home, revision=None)
+        repository = DeliveryRepository(self.home)
+        before = repository.path.read_bytes()
+        for selectors in ({'request_id': 'request-hosted'}, {}):
+            with self.subTest(selectors=selectors):
+                result = self.inspect(**selectors)
+                self.assertEqual(result['unverified_checks'], summary['unverified_checks'])
+                self.assertEqual(result['next_command'], "sb host status --project-dir '/work/my app' "
+                                 "--remote fixture-remote --environment qa --json")
+                message = result['next_action_reason']['message']
+                self.assertIn('runtime_identity', message)
+                self.assertIn('a new apply is allowed, retire-delivery is not needed', message)
+                self.assertNotIn('unverified_checks', result['latest_attempt'])
+        self.assertEqual(repository.path.read_bytes(), before)
+        text = format_projection(result)
+        self.assertIn('  runtime_identity: unverified (partial/unknown). ', text)
+        self.assertEqual(text.count('sb host status'), 1)
+        self.assertIn('--name my-stack', self.inspect(stack='my-stack')['next_command'])
+        self.assertEqual(operation['terminal_snapshot_digest'],
+                         repository.get(operation['operation_id'])['terminal_snapshot_digest'])
+
+    def test_inspect_names_checks_of_a_record_with_the_old_message(self):
+        operation = hosted_source_operation(runtime_revision=None)
+        operation.update(evaluate_operation(operation))
+        operation['reason'] = {'code': 'required_evidence_missing',
+                               'message': 'A required delivery check remains unverified.'}
+        retained = retain_fixture(DeliveryRepository(self.home), operation)
+        result = self.inspect(request_id='request-hosted')
+        self.assertEqual(self.names(result), ['runtime_identity'])
+        self.assertEqual(result['selected_operation']['reason'], retained['reason'])
+
+    def test_running_delivery_lists_pending_checks_and_waits_for_its_job(self):
+        operation = hosted_source_operation()
+        operation.update(execution_state='running', phase='runtime', finished_at=None, runtime=None, edge=None)
+        operation.update(evaluate_operation(operation))
+        self.assertEqual([(item['check'], item['state'], item['observed']) for item in unverified_checks(operation)],
+                         [('runtime_identity', 'pending', 'missing'), ('edge_proof', 'pending', 'missing')])
+        self.assertEqual(next_command(operation), 'sb job-status job-hosted --json')
+
+    def test_conflicting_check_is_named(self):
+        operation = hosted_source_operation(edge_revision=SOURCE_COMMIT)
+        result = evaluate_operation(operation)
+        self.assertEqual(result['reason'], {'code': 'conflicting', 'message':
+            'The retained identities disagree for: edge_proof.'})
+        self.assertEqual([(item['check'], item['state']) for item in unverified_checks(operation)],
+                         [('edge_proof', 'conflicting')])
+
+    def test_every_requirement_is_named_within_the_stored_limits(self):
+        kinds = (*HOSTED_CHECKS, 'exposure', 'public_release_identity')
+        for selected in [(kind,) for kind in kinds] + [kinds]:
+            with self.subTest(selected=selected):
+                operation = hosted_source_operation()
+                operation['requested_outcome']['requirements'] = [
+                    {'kind': kind, 'applicability': 'required', 'source': 'fixture_owner'} for kind in selected]
+                operation['intent_digest'] = intent_digest(operation['requested_outcome'])
+                operation.update(admission=None, runtime=None, edge=None)
+                operation.update(evaluate_operation(operation))
+                self.assertEqual([item['check'] for item in unverified_checks(operation)],
+                                 ['admission', *selected])
+                self.assertIn(selected[0], operation['reason']['message'])
+                self.assertLessEqual(len(encoded(operation_summary(operation))), 2048)
+                self.assertFalse(evaluate_operation(operation)['delivery_succeeded'])
+                reason(_next_action_reason(operation, None))
+
+    def test_unfinished_exposure_offers_one_observation(self):
+        operation = delivery_fixture('/tmp', 'exposure')
+        operation['runtime'] = None
+        operation.update(evaluate_operation(operation))
+        self.assertEqual([item['check'] for item in unverified_checks(operation)], ['runtime_health'])
+        self.assertEqual(next_command(operation, project_dir='/work/app'),
+                         'sb delivery inspect --project-dir /work/app --remote fixture-remote '
+                         '--label default --request-id exposure --observe --json')
+        self.assertIsNone(next_command(operation, observed=True))
+
+
+class TestApplyCommandNamesOpenChecks(unittest.TestCase):
+    """``sb host apply`` prints the named checks and the command, as JSON and as text."""
+
+    def setUp(self):
+        from tests.test_hosting_state_lock_reservation import ApplyHarness, deliver
+        directory = tempfile.TemporaryDirectory(prefix='delivery-apply-')
+        self.addCleanup(directory.cleanup)
+        self.summary, self.operation = finished_apply(
+            Path(directory.name), revision=None, selector={'project_dir': '/work/app'})
+        self.harness = ApplyHarness(self)
+        self.project = self.harness.target('alpha', 'alpha.example.test')
+        self.deliver = deliver
+
+    def plain(self):
+        from sandbox.commands import hosting as hosting_cmd
+        args = types.SimpleNamespace(action='apply', remote=REMOTE, project_dir=self.project,
+                                     environment=ENVIRONMENT, confirm=True, json=False, lock_wait=5, plan=False)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), \
+                contextlib.suppress(SystemExit):
+            hosting_cmd.cmd_host({}, args)
+        return output.getvalue() + '\n'.join(self.harness.output)
+
+    def assert_named(self, text):
+        self.assertIn('runtime_identity: unverified (partial/unknown)', text)
+        self.assertEqual(text.count('Next command: ' + self.summary['next_command']), 1)
+
+    def test_successful_apply_with_open_checks(self):
+        self.harness.effects['alpha'] = lambda *args: dict(self.deliver(*args), delivery=self.summary)
+        payload = self.harness.apply(self.project)
+        self.assertTrue(payload['ok'])
+        self.assertIn('runtime_identity', [item['check'] for item in payload['delivery']['unverified_checks']])
+        self.assertEqual(payload['delivery']['next_command'], self.summary['next_command'])
+        self.assert_named(self.plain())
+
+    def test_complete_apply_prints_no_checks(self):
+        self.assertNotIn('Open checks', self.plain())
+
+    def test_repeated_request_names_the_checks_of_the_original(self):
+        from sandbox.delivery.hosting import RetainedDelivery
+
+        def repeated(*_args):
+            raise RetainedDelivery('existing', self.operation['operation_id'], self.operation,
+                                   {'project_dir': '/work/app', 'stack': None})
+        self.harness.effects['alpha'] = repeated
+        payload = self.harness.apply(self.project)
+        self.assertFalse(payload['ok'])
+        self.assertEqual(payload['delivery'], self.summary)
+        self.assert_named(self.plain())
+
+    def test_failed_apply_names_what_stayed_open(self):
+        from tests.test_hosting_state_lock_reservation import FakeAttempt
+
+        def failing(_validated, _runtime, _state, kwargs):
+            attempt = FakeAttempt(reserved=True)
+            attempt.finish = lambda *_args, **_kwargs: self.summary
+            kwargs['delivery_holder'].update(attempt=attempt, admission_committed=True)
+            raise RuntimeError('synthetic failure')
+        self.harness.effects['alpha'] = failing
+        text = self.plain()
+        self.assertIn('synthetic failure', text)
+        self.assert_named(text)
 
 
 class TestDeliveryService(unittest.TestCase):

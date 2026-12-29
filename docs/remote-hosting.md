@@ -2308,7 +2308,8 @@ the first delivery, shown as `not delivered`). `sb host apply` moves `commit` to
 so `last_apply.status`, succeed: the runtime was observed ready and, when the manifest
 declares a `pushed_commit_sha` derived variable, reported that revision (a mismatch
 fails the apply). Without such a variable the runtime revision is not observed, so
-the delivery-outcome summary reads `incomplete` (`required_evidence_missing`); that
+the delivery-outcome summary reads `incomplete` (`required_evidence_missing`) and names
+`runtime_identity` among its [open checks](delivery-outcomes.md#open-checks); that
 still moves `commit`, and only a `failed` or `unknown` summary keeps it back. It moves only for the apply the record is waiting for (same
 `last_apply.request_id`). `list` and the next `up` also treat a succeeded
 `last_apply` as delivered, so a missed write does not leave the record behind: an

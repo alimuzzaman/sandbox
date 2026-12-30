@@ -391,10 +391,18 @@ not permission to run an untrusted child.
 
 Besides exact values, output is searched for credential shapes: a value after a
 name such as `token`, `secret` or `password`, known key prefixes, private keys,
-login headers and URLs. In the text of a log, the harmless shapes below stay
-readable: job, `sb run`, `sb host` and deploy logs, their digests and tails, and
-the output of a child of `sb secrets run`. Exact registered values are hidden
-even there.
+login headers and URLs. The name may also be a quoted key, as in JSON
+(`{"token": "..."}`), and the JSON may itself be a string with escaped quotes.
+Only the value is replaced, and it stays a JSON string. A key counts when it ends
+in such a word: `token_count` and `secret_names` do not. Everywhere, also in
+command arguments, a key with one of these values is left alone: an empty string,
+`null`, `true`, `false`, another word without quotes, a placeholder such as
+`$TOKEN` or `${token}`, an object or a list, and a number without quotes unless
+the key is a password, cookie, credential, login or access or private key.
+
+In the text of a log, the harmless shapes below stay readable too: job,
+`sb run`, `sb host` and deploy logs, their digests and tails, and the output of
+a child of `sb secrets run`. Exact registered values are hidden even there.
 
 - After a name with `token`, `secret` or a key word: a number of up to three
   digits, up to two letters, or `missing`, `present`, `set`, `unset`, `true`,

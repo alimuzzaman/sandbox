@@ -40,10 +40,32 @@ _KEYWORDS = (
 _NAME_START = r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?:" + _KEYWORDS + r"))"
 _NAME_RUN = r"(?=(?P<name>[A-Za-z0-9_-]+))(?P=name)"
 _NAME = _NAME_START + _NAME_RUN
-_ASSIGNED_VALUE = (
-    r"(?P<separator>\s*[=:]\s*)(?:bearer\s+|basic\s+)?"
+# A quote inside a JSON string is escaped, once more for every level of nesting
+# (1, 3, 7 or 15 backslashes). The limit keeps a long run of them cheap.
+_ESCAPE = r"\\{0,15}"
+# A name in quotes is a key of JSON or of a printed mapping. Only a key that ends in
+# one of these words holds a credential: ``token_count`` and ``secret_names`` do not.
+_KEY_WORDS = r"(?:" + _KEYWORDS + r"|secret[_-]?key)"
+# A line that starts with an assignment or a quoted key of its own is not the value of
+# a name on the line before. ``=`` at the end of base64 text is no assignment.
+_BEFORE_NAME = r"(?:[^\s=:,;&\]\[}{\"']*[.$/])?"
+_NEXT_NAME = (
+    r"(?:" + _BEFORE_NAME + _NAME_START + r"[A-Za-z0-9_-]+\s*(?::\s*|=[^\S\r\n]*)"
+    r"(?:\"(?:[^\"'\r\n\\]|\\.)*\"|'(?:[^\"'\r\n\\]|\\.)*'|\[REDACTED\]|[^\s,;&\]\[}{\"'=:])|" +
+    _ESCAPE + r"[\"'][A-Za-z0-9_-]*" + _KEY_WORDS + r"s?" + _ESCAPE + r"[\"'][ \t]*[=:])"
+)
+_SCHEME = r"(?:bearer|basic)(?:[^\S\r\n]+(?=\S)|\s+(?!" + _NEXT_NAME + r"))"
+_VALUE = (
     r"(?:(?P<quote>[\"'])(?P<quoted_value>(?:[^\"'\r\n\\]|\\.)*)(?P=quote)|(?P<value>[^\s,;&\]\[\}\{\"\']+))"
 )
+_ASSIGNED_VALUE = (
+    r"(?P<separator>\s*[=:](?:[^\S\r\n]*(?=\S)|\s*(?!" + _NEXT_NAME + r")))(?:" + _SCHEME + r")?" + _VALUE
+)
+
+
+# Names whose value is a login or another secret that a person may have chosen.
+_CHOSEN = (r"pass|pwd|cookie|credential|authorization|basic[_-]?auth|"
+           r"private[_-]?key|access[_-]?key")
 
 
 def _assignment(line_end: str) -> "re.Pattern[str]":
@@ -62,8 +84,7 @@ def _assignment(line_end: str) -> "re.Pattern[str]":
        on a line after the name, where ``=`` starts no assignment.
     """
     status = (
-        r"(?![A-Za-z0-9_-]*?(?:pass|pwd|cookie|credential|authorization|basic[_-]?auth|"
-        r"private[_-]?key|access[_-]?key|"
+        r"(?![A-Za-z0-9_-]*?(?:" + _CHOSEN + r"|"
         r"(?<![A-Za-z0-9])(?:pin|otp|cvv|cvc)(?![A-Za-z0-9])))"
         r"[A-Za-z0-9_-]+[ \t]*[=:][ \t]*"
         r"(?:[0-9]{1,3}|[A-Za-z]{1,2}|missing|present|set|unset|true|false|none|failed)"
@@ -79,9 +100,38 @@ def _assignment(line_end: str) -> "re.Pattern[str]":
     )
 
 
-_SENSITIVE_NAME = re.compile(
-    r"(?i)(?:authorization|cookie|credential|password|passphrase|secret|token|"
-    r"api[_-]?key|private[_-]?key|basic[_-]?auth|access[_-]?key(?:[_-]?id)?)s?$"
+_SENSITIVE_NAME = re.compile(r"(?i)" + _KEY_WORDS + r"s?$")
+# The text of a value in quotes, and its end: the same quote with the same escape, after
+# any escaped backslashes. A quote with more backslashes is part of the value. One without
+# any ends the string around it, so the text stops there too. Each step takes a whole run
+# and never gives it back, which keeps this linear.
+_QUOTED_END = r"(?:(?P=escape)(?P=escape)\\\\)*(?P=escape)(?P=quote)"
+_QUOTED_TEXT = (
+    r"(?P<body>(?:(?=(?P<plain>[^\\\"'\r\n]+))(?P=plain)|(?!(?P=quote))[\"']|"
+    r"(?!" + _QUOTED_END + r")(?=(?P<run>\\+))(?P=run)[\"']?)*)"
+)
+# A value whose end is missing goes up to the end of its line.
+_QUOTED_VALUE = _QUOTED_TEXT + r"(?:(?P<end>" + _QUOTED_END + r")|(?=(?P=quote)|[\r\n]|\Z))"
+_KEY = (
+    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]+" + _ESCAPE + r"[\"'])"
+    r"(?=[A-Za-z0-9_-]*" + _KEY_WORDS + r"s?" + _ESCAPE + r"[\"'])"
+    r"(?=(?P<chosen>[A-Za-z0-9_-]*?(?:" + _CHOSEN + r")[A-Za-z0-9_-]*(?<!s)" + _ESCAPE + r"[\"'])?)" +
+    _NAME_RUN + r"(?P<escape>" + _ESCAPE + r")(?P<key_quote>[\"'])[ \t\r\n]*"
+)
+_KEY_SEPARATOR = r"(?P<separator>=>?|:)[ \t\r\n]*"
+_BARE = r"[^\s,;&\]\[}{\"'\\=:]"
+# The value after a quoted name: ``"token": "..."``, also escaped. Shown, because it holds
+# no credential: a value without a letter or a digit, a scheme word alone, a placeholder
+# (``$TOKEN``, ``${token}``, ``%s``), and without quotes a word without a digit (``null``)
+# and a number, unless the name suggests a value that a person chose.
+_KEYED_VALUE = re.compile(
+    r"(?i)" + _KEY + _KEY_SEPARATOR +
+    r"(?!" + _ESCAPE + r"[\"'][A-Za-z0-9_-]*" + _KEY_WORDS + r"s?" + _ESCAPE + r"[\"'][ \t]*[=:])"
+    r"(?:(?P=escape)(?P<quote>[\"'])"
+    r"(?!(?:bearer|basic)?[ \t]*(?:(?:(?!(?P=quote))[^\w\\\r\n]){0,3}|\[REDACTED\]|%s|"
+    r"(?-i:\$[A-Z_]+)|\$\{[A-Za-z_][A-Za-z0-9_.]*\})(?:" + _QUOTED_END + r"|(?P=quote)|[\r\n]|\Z))" +
+    _QUOTED_VALUE + r"|(?(chosen)|(?!-?[0-9.]+(?:e[+-]?[0-9]+)?(?!" + _BARE + r")))"
+    r"(?!" + _BARE + r"*[=:])(?=" + _BARE + r"*[0-9])(?P<value>" + _BARE + r"+))"
 )
 _ASSIGNMENT = _assignment(r"(?:[\r\n]|\Z)")
 # For a piece of a stream: its end does not prove that a value is complete.
@@ -91,8 +141,10 @@ _ASSIGNMENT_IN_STREAM = _assignment(r"[\r\n]")
 # must match what a runtime at control protocol 41 refuses. The exemptions hold
 # only for log text that is shown (``shown_log``).
 _STRICT_ASSIGNMENT = re.compile(r"(?i)" + _NAME + _ASSIGNED_VALUE)
+# Such a runtime also takes the next line for the value when it is an assignment of its own.
+_REFUSED_ASSIGNMENT = re.compile(r"(?i)" + _NAME + r"\s*[=:]\s*(?:bearer\s+|basic\s+)?" + _VALUE)
 _AUTH_HEADER = re.compile(
-    r"(?i)\b(?P<name>authorization)\s*:\s*(?:bearer|basic)\s+[^\s,;]+"
+    r"(?i)\b(?P<name>authorization)\s*:\s*" + _SCHEME + r"[^\s,;]+"
 )
 _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}")
 
@@ -151,10 +203,17 @@ def _provider_secret(not_in_slug: str = "", not_in_base64: str = "") -> "re.Patt
 _PROVIDER_SECRET = _provider_secret(_NOT_IN_SLUG, _NOT_IN_BASE64)
 _STRICT_PROVIDER_SECRET = _provider_secret()
 _URL = re.compile(r"(?i)\bhttps?://[^\s<>'\"]+")
-_SENSITIVE_QUERY_NAME = re.compile(
-    r"(?i)(?:^sandbox_autologin$|(?:access[_-]?token|auth|authorization|credential|key|"
-    r"password|passphrase|secret|signature|sig|token|api[_-]?key)s?$)"
+_QUERY_WORDS = (r"(?:access[_-]?token|auth|authorization|credential|key|"
+                r"password|passphrase|secret|signature|sig|token|api[_-]?key)s?")
+_SENSITIVE_QUERY_NAME = re.compile(r"(?i)(?:^sandbox_autologin$|" + _QUERY_WORDS + r"$)")
+# ``_URL`` ends at a quote, so a query value in quotes needs a rule of its own. A quote
+# after ``token=`` may also end the text around it (``{"a":"?token=","b":1}``): then
+# comes one of the characters that no value starts with.
+_QUOTED_QUERY_START = (
+    r"(?i)(?P<before>[?&](?:sandbox_autologin|[^\s=&?#<>'\"\\]*?" + _QUERY_WORDS + r")=)"
+    r"(?P<escape>" + _ESCAPE + r")(?P<quote>[\"'])(?![\s,;:)\]}>.?|]|\\+[nrt])"
 )
+_QUOTED_QUERY = re.compile(_QUOTED_QUERY_START + _QUOTED_VALUE)
 _SENSITIVE_FLAG = re.compile(
     r"(?i)^--?(?:authorization|cookie|credential|password|passphrase|secret|token|"
     r"api[-_]?key|private[-_]?key|basic[-_]?auth|access[-_]?key(?:[-_]?id)?)$"
@@ -176,6 +235,12 @@ _PENDING_OPEN_QUOTED_ASSIGNMENT = re.compile(
     rb"\s*[=:]\s*(?:(?:bearer|basic)\s+)?(?P<quote>[\"'])(?:[^\"'\r\n\\]|\\.)*"
     rb"(?P<escape>\\?)\Z"
 )
+# The same for a quoted query value, and for a quoted name: also when its separator or its
+# value has not arrived yet, or only the start of one without quotes (``rest``).
+_PENDING_QUERY = re.compile((_QUOTED_QUERY_START + _QUOTED_TEXT + r"\Z").encode())
+_PENDING_KEY = re.compile((
+    r"(?i)" + _KEY + r"(?:" + _KEY_SEPARATOR + r"(?:(?P<open>(?P=escape)(?P<quote>[\"']))" + _QUOTED_TEXT +
+    r"|(?P<rest>" + _ESCAPE + r"|" + _BARE + r"+)))?\Z").encode())
 # A credential context that has its separator (or scheme) but no value byte
 # yet: the value (quoted or not) starts in a later chunk, possibly after a
 # newline (matching ``\s*`` / ``\s+`` in ``_ASSIGNMENT`` / ``_AUTH_HEADER`` / ``_BEARER``).
@@ -195,6 +260,10 @@ _AWAITING_SCHEME_PREFIX = re.compile(
 _PENDING_CREDENTIAL_NAME = re.compile(
     rb"(?i)(?:(?<![A-Za-z0-9])authorization|" + _NAME.encode() + rb")[ \t\r\n]*\Z"
 )
+# A complete value without quotes, which may itself look like a name.
+_VALUE_BEFORE_SPACE = re.compile(
+    rb"(?i)" + _NAME.encode() + rb"\s*[=:]\s*(?:(?:bearer|basic)\s+)?"
+    rb"(?!(?:bearer|basic)\s)[^\s,;&\]\[}{\"']+(?=\s)")
 # Whitespace and stripped control bytes before an awaited value (matches
 # ``\s*`` / ``\s+`` in ``_ASSIGNMENT``, ``_AUTH_HEADER``, and ``_BEARER``).
 _AWAITED_VALUE_START = re.compile(rb"[^ \t\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -218,7 +287,12 @@ _PRIVATE_KEY_END = re.compile(rb"(?i)-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"
 # no full credential match in the withheld data crosses it (``_CutSafety``).
 _CUT_WHITESPACE = (b" ", b"\t", b"\n", b"\r")
 _FLUSH_DELIMITER = re.compile(rb"[,;{}\[\]]")
-_CUT_SPAN_PATTERNS = (_URL, _AUTH_HEADER, _ASSIGNMENT_IN_STREAM, _BEARER, _PROVIDER_SECRET)
+_CUT_SPAN_PATTERNS = (
+    _URL, _QUOTED_QUERY, _AUTH_HEADER, _KEYED_VALUE, _ASSIGNMENT_IN_STREAM, _BEARER, _PROVIDER_SECRET,
+    # What follows a name and its colon on the next line decides whether that line is an
+    # assignment of its own (``_NEXT_NAME``).
+    re.compile(r"(?i)(?:" + _NAME + r"\s*:\s+" + _BEFORE_NAME + r")+\S"),
+)
 _MAX_FLUSH_CANDIDATES = 64
 _LOG_SOURCE = rb"(?P<source>[A-Za-z0-9][A-Za-z0-9._-]{0,192})[ \t]*\|[ \t]*"
 _WP_PROMPT = re.compile(
@@ -352,6 +426,20 @@ def _marked(match: "re.Match[str]", shown: str) -> str:
     return shown
 
 
+def _hide_query(match: "re.Match[str]") -> str:
+    """The quotes go with the value. A space ends the URL where they did, if needed."""
+    following = match.string[match.end():match.end() + 1]
+    return match["before"] + REDACTED + ("" if following in "\r\n\t <>'\"" else " ")
+
+
+def _hide_keyed(match: "re.Match[str]") -> str:
+    """Only the value is replaced. One without quotes gets them, so JSON stays valid."""
+    quote = match["escape"] + (match["quote"] or match["key_quote"])
+    if match["quote"]:
+        return match.string[match.start():match.start("body")] + REDACTED + (quote if match["end"] else "")
+    return match.string[match.start():match.start("value")] + quote + REDACTED + quote
+
+
 def _hidden_ranges(text: str, exact_values: Iterable[str], hidden: bool) -> list[tuple[int, int]]:
     """Where ``_redact_text_impl`` hides ``text`` up to the end of a line.
 
@@ -392,12 +480,14 @@ def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
             normalized.append(item)
     for item in sorted(set(normalized), key=len, reverse=True):
         text = text.replace(item, REDACTED)
+    text = _QUOTED_QUERY.sub(lambda match: _marked(match, _hide_query(match)), text)
     if redact_urls:
         text = _URL.sub(lambda match: _redact_or_mark_url(match, shown_log), text)
     if hidden:
         text = _HIDDEN + text
     text = _AUTH_HEADER.sub(
         lambda match: _marked(match, f"{match.group('name')}: {REDACTED}"), text)
+    text = _KEYED_VALUE.sub(lambda match: _marked(match, _hide_keyed(match)), text)
     assignment = _STRICT_ASSIGNMENT if not shown_log else _ASSIGNMENT if complete else _ASSIGNMENT_IN_STREAM
     text = assignment.sub(
         lambda match: _marked(match, f"{match.group('name')}{match.group('separator')}{match.group('quote') or ''}{REDACTED}{match.group('quote') or ''}"),
@@ -433,7 +523,8 @@ def is_credential_free(value: str) -> bool:
     halfway through a remote command.
     """
     try:
-        return _redact_text_impl(value) == value
+        return _redact_text_impl(value) == value and all(
+            REDACTED in match[0] for match in _REFUSED_ASSIGNMENT.finditer(value))
     except Exception:
         return False
 
@@ -551,7 +642,7 @@ def argv_contains_credentials(argv: object) -> bool:
 def _text_contains_credentials(value: str) -> bool:
     """Classify credential syntax without treating URL normalization as removal."""
     if any(pattern.search(value) for pattern in (
-        _AUTH_HEADER, _STRICT_ASSIGNMENT, _BEARER, _STRICT_PROVIDER_SECRET,
+        _AUTH_HEADER, _KEYED_VALUE, _REFUSED_ASSIGNMENT, _BEARER, _STRICT_PROVIDER_SECRET,
     )):
         return True
     for match in _URL.finditer(value):
@@ -576,7 +667,7 @@ def _text_credential_classes(value: str) -> list[str]:
     classes = []
     if _AUTH_HEADER.search(value):
         classes.append("auth_header")
-    if _STRICT_ASSIGNMENT.search(value):
+    if _KEYED_VALUE.search(value) or _REFUSED_ASSIGNMENT.search(value):
         classes.append("assignment")
     if _BEARER.search(value):
         classes.append("bearer")
@@ -643,6 +734,14 @@ class CredentialLikeArgv(ValueError):
 def require_safe_argv(argv: object) -> None:
     if argv_contains_credentials(argv):
         raise CredentialLikeArgv(argv_credential_hint(argv))
+
+
+def _open_credential(text: bytes) -> int | None:
+    """Where a credential starts whose value or end is not in ``text`` yet."""
+    found = [match.start() for pattern in (
+        _PENDING_KEY, _PENDING_QUERY, _PENDING_OPEN_QUOTED_ASSIGNMENT, _AWAITING_CREDENTIAL_VALUE,
+        _PENDING_CREDENTIAL_NAME, _PENDING_PRIVATE_KEY) if (match := pattern.search(text))]
+    return min(found, default=None)
 
 
 class _Clean:
@@ -801,14 +900,23 @@ class StreamingRedactor:
             chunk = window[end.end():]
         if self._discarding:
             boundary = None if final else self._discard_end(chunk)
+            window = (self._discard_tail + chunk[:boundary])[-self.flush_lookback_bytes:]
             if boundary is None:
+                self._discard_tail = window
                 self._discarding = not final
                 if final:
                     self._reset_discard()
                 return b""
             self._discarding = False
+            unquoted = self._discard_quote is None
             self._reset_discard()
             chunk = chunk[boundary:]
+            # The discarded text may end inside a credential: then the rest of the line goes too.
+            window = _VALUE_BEFORE_SPACE.sub(b"", _CONTROL_BYTES.sub(b"", window))
+            start = _open_credential(window) if unquoted else None
+            if start is not None:
+                self._hidden_line = True
+                chunk = window[start:] + chunk
         data = bytes(self._pending) + chunk
         self._pending.clear()
         if final:
@@ -867,6 +975,8 @@ class StreamingRedactor:
             _AWAITING_SCHEME_PREFIX.search(text, awaiting_start),
             _PENDING_CREDENTIAL_NAME.search(text, awaiting_start),
             open_quote,
+            _PENDING_KEY.search(text),
+            _PENDING_QUERY.search(text),
             _PENDING_PRIVATE_KEY.search(text),
         ):
             if context is not None:
@@ -886,9 +996,10 @@ class StreamingRedactor:
         # Use the newest whitespace cut that no credential match or exact
         # value crosses. A whitespace boundary can cut a complete exact value,
         # or a header and its value, so step back until the cut is safe.
-        keep_from = min(max(data.rfind(item) for item in _CUT_WHITESPACE) + 1, hard)
+        spaces = data[:hard].translate(bytes.maketrans(b"\t\r\n", b"   "))
+        keep_from = spaces.rfind(b" ") + 1
         while keep_from and not safety.safe(keep_from):
-            keep_from = max(data.rfind(item, 0, keep_from - 1) for item in _CUT_WHITESPACE) + 1
+            keep_from = spaces.rfind(b" ", 0, keep_from - 1) + 1
         complete, pending = data[:keep_from], data[keep_from:]
         if len(pending) > self.flush_lookback_bytes:
             cut = self._overflow_cut(data, keep_from, hard, safety)
@@ -901,7 +1012,8 @@ class StreamingRedactor:
                 # An interleaved stream can exceed the buffer before the same
                 # service answers. No later bytes can safely complete this record.
                 self._discard_prompt_stream = True
-            elif hidden_from is not None or _OPEN_URL_HOST.search(pending_text):
+            elif (hidden_from is not None or _OPEN_URL_HOST.search(pending_text)
+                  or _PENDING_KEY.search(pending_text) or _PENDING_QUERY.search(pending_text)):
                 self._hidden_line = True
                 self._pending.extend(self._hidden_tail(pending, pending_text))
                 return shown
@@ -912,6 +1024,7 @@ class StreamingRedactor:
                 self._discard_prompt_line = True
             else:
                 self._discarding = True
+                self._discard_tail = pending[-self.flush_lookback_bytes:]
                 if open_quote is not None:
                     # The withheld tail ends inside this quoted value.
                     self._discard_quote = open_quote.group("quote")[0]
@@ -954,6 +1067,7 @@ class StreamingRedactor:
         space = b" " if text[-1:] in _CUT_WHITESPACE else b""
         for pattern, short in (
             (_PENDING_OPEN_QUOTED_ASSIGNMENT, b"token=%(quote)s%(escape)s"),
+            (_PENDING_KEY, b"token%(escape)s%(key_quote)s%(separator)s %(open)s"),
             (_AWAITING_CREDENTIAL_VALUE, b"token= "),
             (_AWAITING_SCHEME_PREFIX, b"token= %(scheme)s"),
             (_PENDING_CREDENTIAL_NAME, b"token" + space),
@@ -961,11 +1075,12 @@ class StreamingRedactor:
             context = pattern.search(text)
             if context is not None and context.start() < len(text) - size:
                 # A name or a gap longer than the tail: keep its meaning only.
-                return short % {key.encode(): value for key, value in context.groupdict().items()}
+                return short % {key.encode(): value for key, value in context.groupdict(b"").items()}
         return tail
 
     def _reset_discard(self) -> None:
         self._discard_quote, self._discard_escaped = None, False
+        self._discard_tail = b""
         self._discard_awaiting_value = False
         self._discard_scheme_buf.clear()
 

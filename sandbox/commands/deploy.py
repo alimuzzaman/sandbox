@@ -206,6 +206,10 @@ def _cmd_deploy(cfg, args) -> None:
             (sr.remote_push_timeout_for_current_job() or sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS)
             if raw_deploy_timeout is None else raw_deploy_timeout
         )
+        # Time left in a job is for the push. Only an explicit option may let the
+        # home lookup, which a hung server can hold, take longer than the default.
+        home_timeout = (min(deploy_timeout, sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS)
+                        if raw_deploy_timeout is None else deploy_timeout)
     except ValueError as exc:
         _fail(remote_name, str(exc), as_json, source_ref=source_ref)
     explicit_instance = getattr(args, "instance", None)
@@ -339,7 +343,7 @@ def _cmd_deploy(cfg, args) -> None:
             attempt.save(phase='source')
             attempt.effect('source_publish', {'commit': commit}, 'unknown')
         target = sr.ensure_deploy_repo(
-            entry, root, home_timeout=deploy_timeout
+            entry, root, home_timeout=home_timeout
         )
         branch = (
             sr.current_branch(root, allow_detached=True)

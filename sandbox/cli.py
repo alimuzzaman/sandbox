@@ -1209,7 +1209,7 @@ Per-project (each plugin carries its own sandbox.config.json):
     deploy_p.add_argument("--deploy-timeout", dest="deploy_timeout", type=int,
         default=None, metavar="SECONDS",
         help="bounded remote-home preflight and Git push timeout for this deploy "
-             "(1-3600 seconds; default 120, or the time left in the durable job that runs this)")
+             "(1-3600 seconds; default 120; in a durable job the push gets the time the job has left)")
     deploy_p.add_argument("--request-id", default=None,
         help="stable delivery request identity; retained reuse never starts a new attempt")
     deploy_p.add_argument("--verify-timeout", type=int, choices=range(10, 301),

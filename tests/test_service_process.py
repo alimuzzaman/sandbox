@@ -165,33 +165,28 @@ class TestBoundedProcessRunner(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX process-group behavior")
     def test_timeout_terminates_descendants_that_inherit_output_pipes(self):
-        grandchild = (
-            "import os,time; "
-            "print(f'grandchild={os.getpid()}', flush=True); "
-            "time.sleep(5)"
-        )
-        child = (
-            "import os,subprocess,sys,time; "
-            f"subprocess.Popen([sys.executable, '-c', {grandchild!r}]); "
-            "print(f'child={os.getpid()}', flush=True); "
-            "time.sleep(5)"
-        )
-        parent = (
-            "import subprocess,sys,time; "
-            f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
-            "time.sleep(5)"
+        # Forks, so that only one interpreter has to start inside the timeout.
+        program = (
+            "import os, time\n"
+            "name = 'parent'\n"
+            "for descendant in ('child', 'grandchild'):\n"
+            "    if os.fork():\n"
+            "        break\n"
+            "    name = descendant\n"
+            "print(f'{name}={os.getpid()}', flush=True)\n"
+            "time.sleep(30)\n"
         )
         started = time.monotonic()
         result = BoundedProcessRunner().run(
-            [sys.executable, "-c", parent],
-            timeout=0.4,
+            [sys.executable, "-c", program],
+            timeout=2,
         )
         elapsed = time.monotonic() - started
 
         self.assertEqual(result.returncode, 124)
-        self.assertLess(elapsed, 1.5)
-        self.assertIn("child=", result.stdout)
-        self.assertIn("grandchild=", result.stdout)
+        self.assertLess(elapsed, 10)
+        self.assertCountEqual(
+            [line.split("=", 1)[0] for line in result.stdout.splitlines()], ["parent", "child", "grandchild"])
         pids = [
             int(line.split("=", 1)[1])
             for line in result.stdout.splitlines()

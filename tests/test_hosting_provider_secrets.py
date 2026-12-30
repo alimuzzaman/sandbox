@@ -142,7 +142,8 @@ class HostingProviderSecretsTest(unittest.TestCase):
         # (bindings, provider value, personal value, missing generated keys, provider reads, accepted)
         for count, value, own, generated, reads, accepted in (
                 (17, large, "", 0, 17, True), (18, large, "", 0, 18, False),
-                (17, large, "p" * 5120, 0, 17, False),
+                (17, large, "p" * 5120, 0, 17, False), (17, large, "p" * 4060, 0, 17, True),
+                (17, large, "p" * 4060, 1, 17, False), (1, str, "p" * 65 * 1024, 0, 1, False),
                 (255, str, "", 1, 255, True), (256, str, "", 0, 256, True), (256, str, "", 1, 256, False),
                 (257, str, "", 0, 0, False)):
             service = self.bind_items(count, value)
@@ -158,7 +159,18 @@ class HostingProviderSecretsTest(unittest.TestCase):
                              side_effect=lambda key, own=own: own if key == "LEGACY_SOURCE" else ""),
                 patch.object(personal, "write_secret") as write,
             ):
+                args = Namespace(action="apply", project_dir=str(self.root), environment="production",
+                                 remote="synthetic-host", confirm=True, generate_secrets=True, json=True)
                 if accepted:
+                    with (
+                        patch.object(hosting, "validate_manifest", return_value=self.validated),
+                        patch.object(hosting_cmd, "host_target", return_value=object()),
+                        patch("sandbox.hosting.server_cli_target.is_owner_target", return_value=True),
+                        patch.object(hosting_cmd, "_submit_existing_owner_apply", return_value=True) as submit,
+                    ):
+                        hosting_cmd.cmd_host({}, args)
+                    submit.assert_called_once_with(self.validated, args)
+                    self.provider.resolve_exact.reset_mock()
                     self.assertEqual(host_stack._secrets_gate(self.validated, generate=True, confirm=True), [])
                     self.assertEqual(self.provider.resolve_exact.call_count, reads)
                     self.assertEqual(write.call_count, generated)
@@ -166,9 +178,8 @@ class HostingProviderSecretsTest(unittest.TestCase):
                 with self.assertRaises(HostingSecretRefusal) as refusal:
                     host_stack._secrets_gate(self.validated, generate=True, confirm=True)
                 self.assertEqual(refusal.exception.code, "hosting_secret_values_too_large")
+                self.assertIn("256 values, 64 KiB in one value and 1024 KiB in total", refusal.exception.detail)
                 self.assertEqual(self.provider.resolve_exact.call_count, reads)
-                args = Namespace(action="apply", project_dir=str(self.root), environment="production",
-                                 remote="synthetic-host", confirm=True, generate_secrets=True, json=True)
                 output = io.StringIO()
                 with (
                     patch.object(hosting, "validate_manifest", return_value=self.validated),

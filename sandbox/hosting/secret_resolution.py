@@ -20,12 +20,13 @@ def require_provider_apply_owner(validated: dict, entry) -> None:
 
 
 def _too_large() -> HostingSecretRefusal:
-    from sandbox.hosting.apply_output import MAX_FILTER_BYTES, MAX_FILTER_VALUES
+    from sandbox.hosting.apply_output import MAX_FILTER_BYTES, MAX_FILTER_VALUE_BYTES, MAX_FILTER_VALUES
 
     return HostingSecretRefusal(
         "hosting_secret_values_too_large",
-        f"the secrets of an environment with Infisical items may hold at most {MAX_FILTER_VALUES} values "
-        f"and {MAX_FILTER_BYTES // 1024} KiB in total, so that apply can redact them")
+        f"the secrets of an environment with Infisical items may hold at most {MAX_FILTER_VALUES} values, "
+        f"{MAX_FILTER_VALUE_BYTES // 1024} KiB in one value and {MAX_FILTER_BYTES // 1024} KiB in total, "
+        "so that apply can redact them")
 
 
 def require_redactable_environment(validated: dict, values: dict[str, str], missing) -> None:

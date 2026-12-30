@@ -926,9 +926,10 @@ personal-file fallback. Source names without a provider binding use the usual
 hosting resolution.
 
 There is no separate limit on the number of bindings. Apply redacts every resolved
-value from its output, and that filter holds at most 256 values and 1 MiB in total.
+value from its output, and that filter holds at most 256 values, 64 KiB in one value
+and 1 MiB in total.
 Values from the personal file and values that `--generate` will create count too. An
-environment with Infisical items that goes over either bound returns
+environment with Infisical items that goes over any of these bounds returns
 `hosting_secret_values_too_large` before apply or stack up reserves a target.
 `sb host secrets --set` still works then, so you can store a shorter value.
 

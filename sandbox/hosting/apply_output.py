@@ -22,6 +22,7 @@ import sys
 from sandbox.services.redaction import StreamingRedactor, redact_text
 
 MAX_FILTER_VALUES = 256
+MAX_FILTER_VALUE_BYTES = 64 * 1024
 MAX_FILTER_BYTES = 1024 * 1024
 # JSON escaping grows a byte up to six times, so every accepted filter fits.
 MAX_INPUT = 6 * MAX_FILTER_BYTES + 2 * 1024 * 1024
@@ -79,7 +80,8 @@ def redact_owner_diagnostic(text: str) -> str:
 def filter_accepts(values) -> bool:
     """Whether one owner apply can redact all of these resolved values."""
     return not (not isinstance(values, (list, tuple)) or len(values) > MAX_FILTER_VALUES
-                or any(not isinstance(value, str) or not value or len(value.encode()) > 65536 for value in values)
+                or any(not isinstance(value, str) or not value
+                       or len(value.encode()) > MAX_FILTER_VALUE_BYTES for value in values)
                 or sum(len(value.encode()) for value in values) > MAX_FILTER_BYTES)
 
 

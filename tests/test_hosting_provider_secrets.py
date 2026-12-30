@@ -139,16 +139,27 @@ class HostingProviderSecretsTest(unittest.TestCase):
 
     def test_items_apply_cannot_redact_are_refused_before_submission(self):
         large = lambda key: key.ljust(60 * 1024, "x")  # noqa: E731
-        for count, value, accepted in ((17, large, True), (18, large, False),
-                                       (256, str, True), (257, str, False)):
+        # (bindings, provider value, personal value, provider reads, accepted)
+        for count, value, own, reads, accepted in (
+                (17, large, "", 17, True), (18, large, "", 18, False), (17, large, "p" * 5120, 17, False),
+                (256, str, "", 256, True), (257, str, "", 0, False)):
+            service = self.bind_items(count, value)
+            if own:
+                self.validated["secrets"]["required"]["LEGACY"] = "LEGACY_SOURCE"
+            self.provider.resolve_exact.reset_mock()
             with (
-                self.subTest(count=count, accepted=accepted),
-                patch("sandbox.hosting.secret_resolution._service",
-                      return_value=self.bind_items(count, value)),
+                self.subTest(count=count, own=len(own), accepted=accepted),
+                patch("sandbox.hosting.secret_resolution._service", return_value=service),
+                patch.object(personal, "resolve_secret", return_value=own),
             ):
                 if accepted:
-                    self.assertEqual(len(resolve_provider_values(self.validated)), count)
+                    self.assertEqual(len(hosting_cmd._secret_status(self.validated)[0]), count)
+                    self.assertEqual(self.provider.resolve_exact.call_count, reads)
                     continue
+                with self.assertRaises(HostingSecretRefusal) as refusal:
+                    host_stack._secrets_gate(self.validated, generate=True, confirm=True)
+                self.assertEqual(refusal.exception.code, "hosting_secret_values_too_large")
+                self.assertEqual(self.provider.resolve_exact.call_count, reads)
                 args = Namespace(action="apply", project_dir=str(self.root), environment="production",
                                  remote="synthetic-host", confirm=True, generate_secrets=True, json=True)
                 output = io.StringIO()

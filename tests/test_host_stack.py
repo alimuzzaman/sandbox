@@ -1392,6 +1392,17 @@ class StackCommandTests(unittest.TestCase):
         submit.assert_not_called()
         self.assertFalse((self.runtime.runtime / "stacks" / "demo" / "source").exists())
 
+    def test_secrets_apply_cannot_redact_refuse_before_any_change(self):
+        from sandbox.hosting.secret_resolution import HostingSecretRefusal
+        refusal = HostingSecretRefusal("hosting_secret_values_too_large", "synthetic")
+        with patch.object(hosting_cmd, "_secret_status", side_effect=refusal), \
+                patch.object(host_stack, "_submit") as submit, \
+                self.assertRaises(HostingSecretRefusal):
+            host_stack._up(self.args("up", confirm=True))
+        submit.assert_not_called()
+        self.assertFalse(self.remote_records())
+        self.assertFalse((self.runtime.runtime / "stacks" / "demo" / "source").exists())
+
     def test_missing_generated_secret_needs_generate(self):
         with patch.object(hosting_cmd, "_secret_status",
                           return_value=({}, ["XSPEED_HUB_SBX_DEMO_PG_PASSWORD"])), \

@@ -927,14 +927,15 @@ hosting resolution.
 
 There is no separate limit on the number of bindings. Apply redacts every resolved
 value from its output, and that filter holds at most 256 values and 1 MiB in total.
-Infisical items over either bound return `hosting_secret_values_too_large` before
-the target is reserved. Values from the personal file count too. Apply checks the
-whole set once it holds the target, before it deploys anything.
+Values from the personal file count too. An environment with Infisical items that
+goes over either bound returns `hosting_secret_values_too_large` before apply or
+stack up reserves a target.
 
 Items are read one after another, and the first failure stops the rest. An apply on
 a joined server reads them twice: before it submits its job, and again in that job.
-Both passes count against the deadline of the apply, 900 seconds by default. Keep
-`timeoutSeconds` of each source short (default 10) when an environment has many items.
+The second job gets only the time the first one has left, so both passes share one
+deadline, 900 seconds by default. Keep `timeoutSeconds` of each source short
+(default 10) when an environment has many items.
 
 The broker keeps audit entries to names and status. The approved item goes to
 the existing owner-only Compose environment file. Hosting uses the credential

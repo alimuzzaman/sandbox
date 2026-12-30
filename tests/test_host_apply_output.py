@@ -106,6 +106,20 @@ class ApplyOutputTests(unittest.TestCase):
                 self.assertNotIn('tee -a', self.calls[0][0])
                 self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
+    def test_largest_accepted_filter_fits_the_private_input_after_json_escaping(self):
+        size = 60 * 1024
+        for name, character in (('multibyte', '\u00e9'), ('quote', '"'), ('control', '\x01')):
+            width = len(character.encode())
+            values = [self.canary] + [f'{index:04d}' + character * ((size - 4) // width) for index in range(17)]
+            self.assertTrue(apply_output.filter_accepts(values))
+            log = self.root / (name + '.log')
+            with self.subTest(name=name), apply_output.owner_apply_output_scope(self.entry):
+                apply_output.bind_owner_apply_output(self.entry, values)
+                returned = hosting._remote_checked(self.entry, self.initializer(0), timeout=9,
+                    log_path=str(log), log_phase='initializer_run')
+                self.assertIn('public stdout [REDACTED]', returned)
+                self.assertNotIn(self.canary, log.read_text())
+
     def test_exact_filter_withholds_a_value_split_across_pipe_chunks(self):
         log = self.root / 'split.log'
         with apply_output.owner_apply_output_scope(self.entry):

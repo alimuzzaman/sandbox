@@ -21,9 +21,10 @@ import sys
 
 from sandbox.services.redaction import StreamingRedactor, redact_text
 
-MAX_INPUT = 2 * 1024 * 1024
 MAX_FILTER_VALUES = 256
 MAX_FILTER_BYTES = 1024 * 1024
+# JSON escaping grows a byte up to six times, so every accepted filter fits.
+MAX_INPUT = 6 * MAX_FILTER_BYTES + 2 * 1024 * 1024
 TAIL_BYTES = 128 * 1024
 _ENV_KEYS = frozenset({'HOME', 'SANDBOX_HOME', 'USER', 'LOGNAME', 'PATH', 'LANG',
     'PYTHONNOUSERSITE', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'})

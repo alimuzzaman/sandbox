@@ -19,6 +19,23 @@ def require_provider_apply_owner(validated: dict, entry) -> None:
                                    "hosting use profiles require server-owner apply with protected logging")
 
 
+def _too_large() -> HostingSecretRefusal:
+    from sandbox.hosting.apply_output import MAX_FILTER_BYTES, MAX_FILTER_VALUES
+
+    return HostingSecretRefusal(
+        "hosting_secret_values_too_large",
+        f"the secrets of an environment with Infisical items may hold at most {MAX_FILTER_VALUES} values "
+        f"and {MAX_FILTER_BYTES // 1024} KiB in total, so that apply can redact them")
+
+
+def require_redactable_values(values: dict[str, str]) -> None:
+    """Refuse a set the apply output filter cannot hold, before any reservation."""
+    from sandbox.hosting.apply_output import filter_accepts
+
+    if not filter_accepts(tuple(value for value in values.values() if value)):
+        raise _too_large()
+
+
 def _service(validated: dict):
     from sandbox.core._paths import RUNTIME_DIR
     from sandbox.core._secrets import secret_file
@@ -50,18 +67,14 @@ def resolve_provider_values(validated: dict) -> dict[str, str]:
         for destination, source in sorted(validated["secrets"]["required"].items())
         if source in declarations
     ]
-    from sandbox.hosting.apply_output import MAX_FILTER_BYTES, MAX_FILTER_VALUES, filter_accepts
+    from sandbox.hosting.apply_output import MAX_FILTER_VALUES
+    if len(selections) > MAX_FILTER_VALUES:
+        raise _too_large()
     try:
         values = _service(validated).resolve_hosting_items(
             selections, project=validated["project"], environment=validated["environment"],
         )
-        # Apply redacts every value from its output and refuses a set it cannot
-        # hold. Refuse here, before a caller reserves a target or submits a job.
-        if not filter_accepts(tuple(values.values())):
-            raise HostingSecretRefusal(
-                "hosting_secret_values_too_large",
-                f"the Infisical items of one environment may hold at most {MAX_FILTER_VALUES} values "
-                f"and {MAX_FILTER_BYTES // 1024} KiB in total, so that apply can redact them")
+        require_redactable_values(values)
         return values
     except HostingSecretRefusal:
         raise

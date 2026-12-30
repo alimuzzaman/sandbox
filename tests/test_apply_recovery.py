@@ -290,6 +290,37 @@ class ApplyLinkRecoveryTests(_Fixture):
         self.apply()
         self.assertEqual(os.readlink(self.wp / "wp-content" / "assets" / "images"), str(other))
 
+    def test_rollback_restores_links_inside_the_source_of_an_outer_mapping(self):
+        """With the outer link gone, the inner one is only found in the project folder."""
+        assets, other, before = (self.tmp / "src" / name for name in ("assets", "other", "before"))
+        for folder in (assets, other, before):
+            folder.mkdir()
+        inner = assets / "images"
+        site = self.wp / "wp-content" / "assets"
+        sources = {"wp-content/assets": str(assets), "wp-content/assets/images": str(other)}
+        for order in (list(sources), list(reversed(sources))):
+            for previous in (None, str(before)):
+                with self.subTest(order=order, previous=previous):
+                    inner.unlink(missing_ok=True)
+                    if previous:
+                        inner.symlink_to(previous)
+                    self.pconf["mappings"] = {path: sources[path] for path in order}
+                    self.reachable = [False, False, False, False]
+                    self.apply_fails("rollback=succeeded")
+                    self.assertFalse(os.path.lexists(site))
+                    self.assertEqual(os.readlink(inner) if inner.is_symlink() else None, previous)
+                    self.assertEqual(os.listdir(assets), ["images"] if previous else [])
+        with self.subTest("the outer path was a link before"):
+            inner.unlink()
+            (before / "images").symlink_to(self.tmp / "src" / "old")
+            site.symlink_to(before)
+            self.pconf["mappings"] = sources
+            self.reachable = [False, False, False, False]
+            self.apply_fails("rollback=succeeded")
+            self.assertEqual(os.readlink(site), str(before))
+            self.assertEqual(os.readlink(before / "images"), str(self.tmp / "src" / "old"))
+            self.assertEqual(os.listdir(assets), [])
+
     def test_apache_apply_repairs_5xx_after_wiring(self):
         self.pconf["server"] = self.runtime["server"] = "apache"
         self.web = {"wp": "running"}
@@ -530,7 +561,7 @@ class StoppedApplyTests(_Fixture):
                                  (_lines([row, oneoff]), ([row], True)),
                                  (_lines([row]) + "\nnoise", ([row], False))):
             with self.subTest(output=output):
-                self.assertEqual(_instances.compose_ps_rows(output), expected)
+                self.assertEqual(_instances._compose_ps_rows(output), expected)
 
 
 class FatalLineTests(_Fixture):

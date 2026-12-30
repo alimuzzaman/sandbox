@@ -16,7 +16,11 @@ import io
 import threading
 from contextlib import redirect_stdout, redirect_stderr
 
-from sandbox.services.compose_ps import compose_ps_rows
+
+def _compose_ps_rows(stdout):
+    # Loaded on use: the services package brings in the HTTP client.
+    from sandbox.services.compose_ps import compose_ps_rows
+    return compose_ps_rows(stdout)
 
 
 def _json_safe_php_extensions(value):
@@ -1399,7 +1403,7 @@ def _running_service_states(name: str) -> dict[str, str] | None:
     )
     if getattr(result, "returncode", 1) != 0:
         return None
-    rows, readable = compose_ps_rows(getattr(result, "stdout", ""))
+    rows, readable = _compose_ps_rows(getattr(result, "stdout", ""))
     if not readable:
         return None
     return {row["Service"]: row["State"].lower() for row in rows}
@@ -2575,7 +2579,7 @@ def _instance_web_state(name: str) -> str | None:
         return None
     if getattr(ps, "returncode", 1) != 0:
         return None
-    rows, _readable = compose_ps_rows(ps.stdout)
+    rows, _readable = _compose_ps_rows(ps.stdout)
     states = {row["State"] for row in rows if row["Service"] == "wp"}
     if "running" in states:
         return "running"
@@ -2595,7 +2599,7 @@ def _instance_web_services_running(name: str, server: str = "nginx", *,
     if server == "nginx":
         required.append("nginx")
     ps = compose("ps", "--all", "--format", "json", instance=name, check=False, capture=True)
-    rows, readable = compose_ps_rows(getattr(ps, "stdout", ""))
+    rows, readable = _compose_ps_rows(getattr(ps, "stdout", ""))
     states = {row["Service"]: row["State"] for row in rows}
     if require_proof and (getattr(ps, "returncode", 1) != 0 or not readable or not states):
         return False, f"the state of {' and '.join(required)} could not be read"
@@ -2643,7 +2647,7 @@ def _capture_apply_rollback_state(name: str, cfg: dict, existing: dict,
         probe = compose("ps", "--format", "json", instance=name,
                         check=False, capture=True, timeout=15)
         if getattr(probe, "returncode", 1) == 0:
-            rows, readable = compose_ps_rows(getattr(probe, "stdout", ""))
+            rows, readable = _compose_ps_rows(getattr(probe, "stdout", ""))
             running = any(row["Service"] in {"wp", "nginx"} and row["State"] == "running"
                           for row in rows)
             runtime_running = True if running else False if readable else None

@@ -382,12 +382,13 @@ def remote_push_timeout_for_deadline(value: object) -> int:
 _PUSH_JOB_RESERVE_SECONDS = 60
 
 
-def remote_push_timeout_for_current_job() -> int | None:
+def remote_push_timeout_for_current_job(keep_seconds: int = 0) -> int | None:
     """The push budget left in the durable job this process runs in, else None.
 
     Read it right before the push: it is always less than the time the job has
     left then, so the push reports its own timeout before the job is stopped.
-    Raises ``RemotePushNoTime`` when that leaves nothing for the push.
+    Raises ``RemotePushNoTime`` when that leaves nothing for the push, or when
+    only ``keep_seconds`` are left, which the caller needs to undo its work.
     """
     if not os.environ.get("SANDBOX_DURABLE_JOB_ID"):
         return None
@@ -395,7 +396,7 @@ def remote_push_timeout_for_current_job() -> int | None:
     remaining = current_job_remaining_seconds(RUNTIME_DIR / "jobs" / "registry.sqlite3")
     if remaining is None:
         return None
-    reserve = min(_PUSH_JOB_RESERVE_SECONDS, max(1, -(-remaining // 4)))
+    reserve = max(keep_seconds, min(_PUSH_JOB_RESERVE_SECONDS, max(1, -(-remaining // 4))))
     if remaining <= reserve:
         raise RemotePushNoTime(remaining)
     return min(REMOTE_PUSH_TIMEOUT_MAX_SECONDS, remaining - reserve)

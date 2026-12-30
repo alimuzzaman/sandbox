@@ -104,6 +104,22 @@ class Base64Passes(unittest.TestCase):
                         self.assertNotIn(key.encode(), _stream(raw, cut))
 
 
+    def test_google_key_suffix_is_found_at_any_distance(self):
+        """The search for a character that base64 lacks is limited, so a longer run is a key itself."""
+        run = base64.b64encode(random.Random(5).randbytes(90)).decode()
+        for prefix in ("AIza", "1//"):
+            for length in (255, 256, 257, 5000):
+                key = prefix + "Q" * length + "_tail"
+                for before in (run, run * 4, "aA1+" * 20):
+                    with self.subTest(prefix=prefix, length=length, before=len(before)):
+                        for text in (redact_text(before + key), redact_text(before + key[:-5] + "Q" * 5)):
+                            self.assertNotIn("Q" * 40, text)
+                        raw = (before + key + "\n").encode()
+                        suffix = len(before) + len(key) - 5
+                        for cut in (len(before), len(before) + 2, len(before) + 200, suffix - 1, suffix, suffix + 1):
+                            self.assertNotIn(b"Q" * 40, _stream(raw, cut))
+
+
 class UnreadableUrl(unittest.TestCase):
     def test_the_rest_of_the_line_is_dropped_and_other_lines_stay(self):
         text = f"start\n302 https://[host]/login done\ntoken={ASSIGNMENT_TOKEN}\nend\n"

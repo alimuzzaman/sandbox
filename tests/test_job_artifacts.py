@@ -1,6 +1,8 @@
+import contextlib
 import io
 import json
 import os
+import sqlite3
 import tarfile
 import tempfile
 import unittest
@@ -8,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sandbox.application.job_service import JobService
-from sandbox.jobs.artifacts import ArtifactError, _copy_exact, collect
+from sandbox.jobs.artifacts import ArtifactError, _copy_exact, collect, listed
 from sandbox.jobs.models import JobSubmission, SourceIdentity
 from sandbox.jobs.registry import JobRepository
 from sandbox.jobs.storage import JobStorage
@@ -46,6 +48,25 @@ class ArtifactTests(unittest.TestCase):
             self.assertIn("plain.txt", [item["display_name"] for item in stored])
             for item in stored:
                 self.assertTrue(is_credential_free(item["display_name"]), item)
+
+    def test_missing_artifact_reason_uses_strict_redaction(self):
+        """The reason repeats the declared path, in the row and in what is listed."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = JobRepository(root / "jobs.sqlite")
+            self.addCleanup(repo.close)
+            job, _ = repo.accept(JobSubmission("test", str(root), "p", "local", "w", ("echo", "x"), 60, SourceIdentity("s")))
+            storage = JobStorage(root, free_disk_reserve=0); storage.job_dir(job["job_id"], create=True)
+            with self.assertRaises(ArtifactError):
+                collect(storage, repo, job["job_id"], project_root=root, declared_paths=("token=7", "out/api_key=set"))
+            state = repo.snapshot(job["job_id"])
+            with contextlib.closing(sqlite3.connect(root / "jobs.sqlite")) as database:
+                rows = database.execute("SELECT * FROM artifacts").fetchall()
+            self.assertEqual(len(rows), 2)
+            for shown in (str(rows), json.dumps(listed(state, state["artifacts"]))):
+                self.assertIn("artifact does not exist", shown)
+                for value in ("token=7", "api_key=set"):
+                    self.assertNotIn(value, shown)
 
     def test_symlink_artifact_is_rejected_even_when_target_stays_under_project(self):
         with tempfile.TemporaryDirectory() as temp:

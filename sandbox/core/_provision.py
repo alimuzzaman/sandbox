@@ -1676,7 +1676,9 @@ def _capture_wiring_links(name: str, root: str, pconf: dict) -> dict:
     """The current state of every path that project wiring would link.
 
     Covers local plugins, local themes and extra mappings, with the target the
-    wiring sets, plus the on-demand source map. Read-only.
+    wiring sets, plus the on-demand source map. A path inside another wired path
+    is also recorded where the wiring really writes it once the outer link is
+    there: inside the source of that one. Read-only.
     """
     wp_root = wp_dir(name)
     root_path = Path(root)
@@ -1704,10 +1706,16 @@ def _capture_wiring_links(name: str, root: str, pconf: dict) -> dict:
                 and ("/" in entry or entry.startswith((".", "~")))):
             source = _abs(entry)
             wanted.append((wp_root / "wp-content" / "themes" / source.name, source))
-    links: dict[Path, dict] = {}
+    targets: dict[Path, set[str]] = {}
     for path, source in wanted:
-        links.setdefault(path, {"before": _link_state(path), "targets": set()})[
-            "targets"].add(str(source))
+        targets.setdefault(path, set()).add(str(source))
+    links = {path: {"before": _link_state(path), "targets": found} for path, found in targets.items()}
+    for path, found in targets.items():
+        for outer in path.parents:
+            for source in sorted(targets.get(outer, ())):
+                place = Path(source) / path.relative_to(outer)
+                links.setdefault(place, {"before": _link_state(place), "targets": set()})[
+                    "targets"].update(found)
     sources = wp_root / "wp-content" / "mu-plugins" / "sandbox-local-sources.json"
     return {"root": wp_root, "links": links, "sources": sources,
             "sources_before": _file_state(sources), "sources_written": None}
@@ -1716,25 +1724,17 @@ def _capture_wiring_links(name: str, root: str, pconf: dict) -> dict:
 def _folders_wiring_would_remove(captured: dict) -> list[str]:
     """Real files and folders with content that the wiring would replace with a link.
 
-    No rollback can bring them back. A missing source is not linked. A path
-    inside another wired path is also looked up in that one's source: once the
-    outer link is there, linking the inner one replaces what the source holds.
+    No rollback can bring them back. A missing source is not linked.
     """
-    links, found = captured["links"], []
+    return [_shown_link(captured, path) for path, record in captured["links"].items()
+            if record["before"][0] == "real" and any(Path(target).exists() for target in record["targets"])
+            and (not path.is_dir() or any(path.iterdir()))]
 
-    def holds_data(path: Path) -> bool:
-        return (_link_state(path)[0] == "real"
-                and (not path.is_dir() or any(path.iterdir())))
 
-    for path, record in links.items():
-        if not any(Path(target).exists() for target in record["targets"]):
-            continue
-        if record["before"][0] == "real" and holds_data(path):
-            found.append(os.path.relpath(path, captured["root"]))
-        found += [str(inner) for outer in path.parents if outer in links
-                  for target in sorted(links[outer]["targets"])
-                  if holds_data(inner := Path(target) / path.relative_to(outer))]
-    return found
+def _shown_link(captured: dict, path: Path) -> str:
+    """A wired path as the user knows it: inside the site, or in a source folder."""
+    root = captured["root"]
+    return str(path.relative_to(root) if path.is_relative_to(root) else path)
 
 
 def _file_state(path: Path) -> tuple[str, bytes | None]:
@@ -1786,15 +1786,13 @@ def _restore_wiring_links(captured: dict) -> list[str]:
 
     Only a link that points where this wiring put it, and a source map that
     still holds what it wrote, are replaced or removed. A real folder is never
-    touched, and what something else changed is only reported.
+    touched, and what something else changed is only reported. An outer link goes
+    first, so that a path below it is judged where it was captured.
     """
     kept: list[str] = []
     replaced: list[str] = []
-    for path, record in captured["links"].items():
-        try:
-            shown = str(path.relative_to(captured["root"]))
-        except ValueError:
-            shown = path.name
+    for path, record in sorted(captured["links"].items(), key=lambda item: len(item[0].parts)):
+        shown = _shown_link(captured, path)
         try:
             now, before = _link_state(path), record["before"]
             if now == before:

@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from sandbox.services.redaction import redact_stored_name, redact_text
+from sandbox.services.redaction import redact_stored
 from .models import Lifecycle, TERMINAL_LIFECYCLES
 from .storage import StoragePressureError
 
@@ -275,9 +275,9 @@ def _shown_names(declared: str | None, display_name: str, kind: str = "file") ->
 
     A credential can span a slash, so a redacted path also gives the name.
     """
-    shown = redact_stored_name(declared) if declared else declared
+    shown = redact_stored(declared) if declared else declared
     if shown == declared:
-        return declared, redact_stored_name(display_name)
+        return declared, redact_stored(display_name)
     return shown, (Path(shown).name or shown) + (".tar" if kind == "archive" else "")
 
 
@@ -353,7 +353,7 @@ def _reason(exc: Exception) -> str:
         text = f"artifact could not be copied: {errno.errorcode.get(exc.errno, type(exc).__name__)}"
     else:
         text = f"artifact could not be copied: {type(exc).__name__}"
-    return redact_text(text)[:MAX_REASON_CHARS]
+    return redact_stored(text)[:MAX_REASON_CHARS]
 
 
 @contextmanager

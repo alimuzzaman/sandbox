@@ -112,8 +112,11 @@ def _not_after_base64(length: int, last: str) -> str:
 # backslash escape, ``-``, ``_``) breaks the run, so a key written next to a
 # name or another key is still found. After a ``/`` the prefix may be the last
 # part of a path, so the run must be longer than such a path would be. A Google
-# key that goes on with ``-``, ``_`` or ``.`` is not in standard base64.
-_NOT_IN_BASE64 = (r"(?:(?=(?:AIza|1//)[0-9A-Za-z]{0,256}[._-])|" + _not_after_base64(64, "[A-Za-z0-9+]") +
+# key that goes on with ``-``, ``_`` or ``.`` is not in standard base64. Base64
+# hardly ever has 256 characters without ``+`` or ``/``, so a longer one is a key
+# too: it is not searched any further for such a character.
+_NOT_IN_BASE64 = (r"(?:(?=(?:AIza|1//)(?:[0-9A-Za-z]{256}|[0-9A-Za-z]{0,255}[._-]))|" +
+                  _not_after_base64(64, "[A-Za-z0-9+]") +
                   _not_after_base64(256, "/") + ")")
 # ``sk-`` that ends one of these whole English words starts no key when the rest
 # is a plain slug: three or more short lower-case words or numbers
@@ -415,8 +418,8 @@ def redact_text(value: object, *, exact_values: Iterable[str | bytes] = ()) -> s
         return REDACTION_FAILED
 
 
-def redact_stored_name(value: str) -> str:
-    """``redact_text`` without its exemptions, for a file name that is stored."""
+def redact_stored(value: str) -> str:
+    """``redact_text`` without its exemptions, for a file name or message that is stored."""
     try:
         return _redact_text_impl(value, strict=True)
     except Exception:
@@ -1064,6 +1067,6 @@ class StreamingRedactor:
 __all__ = [
     "REDACTED", "REDACTION_FAILED", "RedactionError", "StreamingRedactor",
     "ARGV_CREDENTIAL_ALTERNATIVE", "argv_contains_credentials",
-    "argv_credential_classes", "argv_credential_hint", "is_credential_free", "redact_stored_name",
+    "argv_credential_classes", "argv_credential_hint", "is_credential_free", "redact_stored",
     "redact_structure", "redact_text", "redact_url", "require_safe_argv",
 ]

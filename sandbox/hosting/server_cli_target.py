@@ -271,24 +271,27 @@ def can_operate_host(target):
     return is_owner_target(target) or (isinstance(target, dict) and bool(target.get("provisioned")))
 
 
-def require_push_time(target) -> None:
+def require_push_time(target, keep_seconds: int = 0) -> None:
     """Refuse with ``RemotePushNoTime`` while an apply has changed nothing yet.
 
     ``push_host_commits`` asks again, because the steps between take time.
     """
     if not is_owner_target(target):
         from sandbox.core import _remote
-        _remote.remote_push_timeout_for_current_job()
+        _remote.remote_push_timeout_for_current_job(keep_seconds)
 
 
-def push_host_commits(target, *args, **kwargs):
-    """Push a hosting source within what is left of the durable job, if any."""
+def push_host_commits(target, *args, keep_seconds: int = 0, **kwargs):
+    """Push a hosting source within what is left of the durable job, if any.
+
+    ``keep_seconds`` of it stay for what the caller must undo without a push.
+    """
     if is_owner_target(target):
         # A local copy between two folders of the server; it has its own limit.
         return target.push_commits(*args, **kwargs)
     from sandbox.core import _remote
     if kwargs.get("push_timeout") is None:
-        limit = _remote.remote_push_timeout_for_current_job()
+        limit = _remote.remote_push_timeout_for_current_job(keep_seconds)
         if limit is not None:
             kwargs["push_timeout"] = limit
     try:

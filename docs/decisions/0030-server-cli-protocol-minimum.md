@@ -134,7 +134,12 @@ These keep the global rule and stay refused at `protocol_newer`:
   controller refuses nothing in that list which the deployed handler would
   have run. One more refusal is checked on the controller only, because the
   deployed handler reports it after it has read the host: `stack limits` without
-  `--confirm`.
+  `--confirm`. A negative `--min-free-gb` is left to the server, which refuses
+  that number first, with `stack_limits_invalid`;
+  `test_a_negative_disk_limit_keeps_its_own_refusal` compares both.
+  `test_the_installed_handler_reads_the_manifest_before_these_options` compares
+  the answers to `retire-delivery` and `--local-images` with a bad and a good
+  manifest.
   `test_a_command_the_server_refuses_from_its_arguments_is_never_sent` expects
   no identity read, staging or submission for all of them.
 - **Refusals that stay on the server.** A rule that reads a manifest, a

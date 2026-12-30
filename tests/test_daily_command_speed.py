@@ -255,6 +255,12 @@ class PartlyLoadedCliTests(unittest.TestCase):
         self.assertEqual((usage.returncode, usage.stderr), (0, ""))
         self.assertIn("usage: sandbox job-status", usage.stdout)
 
+    def test_the_core_package_alone_loads_no_http_client(self):
+        code = "import sys, sandbox.core; print('sandbox.services' in sys.modules, 'urllib.request' in sys.modules)"
+        result = run_test_process([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True,
+                                  env=synthetic_environment({"HOME": self.home}))
+        self.assertEqual(result.stdout, "False False\n", result.stderr[-2000:])
+
     def test_importing_the_cli_elsewhere_loads_every_command(self):
         code = ("import sys; sys.argv = ['sb', 'job-status', 'x']; from sandbox.cli import COMMANDS; "
                 "print('host' in COMMANDS, 'job-status' in COMMANDS)")

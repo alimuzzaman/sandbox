@@ -110,7 +110,8 @@ def stack_requirement(word: str, args) -> str | None:
     if word == "ttl" and not confirm:
         return "stack ttl changes the stack's expiry; pass --confirm"
     if word == "limits" and not confirm and _given(args, "per_owner", "total", "min_free_gb"):
-        return "changing stack limits needs --confirm"
+        # The action itself refuses a negative number first, with that number's own code.
+        return None if (getattr(args, "min_free_gb", None) or 0) < 0 else "changing stack limits needs --confirm"
     if word in {"down", "ttl"} and not getattr(args, "name", None):
         return f"stack {word} needs --name"
     return None

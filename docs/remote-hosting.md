@@ -151,8 +151,10 @@ budget from the time that job has left when the push starts, up to 3600 seconds.
 60 seconds of it, or a quarter when that is less, stay for the report, so a short
 job gets a short push limit. With less than two seconds left nothing is sent, and the
 error is `remote_push_no_time_left`. `sb host apply` checks this before its first change
-on the server. If the time runs out after that, it releases its rollback space, and
-a target that was already private gets its route back. `--deploy-timeout` still wins for `sb deploy`; without
+on the server. A private target's route is closed before the push, so for such a target 60 seconds always
+stay: with less left the push does not start. If the time runs out after the first change, a target
+that was already private first gets its route back, and then the rollback space is released. A target that was
+public until now stays closed. `--deploy-timeout` still wins for `sb deploy`; without
 it the remote-home preflight takes at most 120 seconds in a job too, less in a short one. Outside a job the push
 budget is 120 seconds. A joined remote copies the source on the server and
 keeps its own 300-second limit.

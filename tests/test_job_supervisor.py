@@ -256,6 +256,28 @@ class SupervisorTests(unittest.TestCase):
             self.assertIn("[REDACTED]", result_json)
             repository.close()
 
+    def test_missing_artifact_failure_detail_uses_strict_redaction(self):
+        """What a log line may show as a status is not kept in the job's own record."""
+        with tempfile.TemporaryDirectory() as temp:
+            repository = JobRepository(Path(temp) / "registry.sqlite")
+            self.addCleanup(repository.close)
+            row, _ = repository.accept(JobSubmission(
+                "test", temp, "p", "local", "missing-artifact", ("/usr/bin/true",), 20, SourceIdentity("source")))
+            storage = JobStorage(temp, free_disk_reserve=0)
+            descriptor_path = storage.job_dir(row["job_id"], create=True) / "descriptor.json"
+            descriptor_path.write_text(json.dumps({
+                "job_id": row["job_id"], "registry_path": str(repository.path),
+                "runtime_dir": str(storage.root.parent), "argv": ["/usr/bin/env", "true"],
+                "cwd": temp, "deadline_seconds": 20, "cancel_grace_seconds": 1,
+                "nonce_hash": "0" * 64, "environment": dict(synthetic_environment()),
+                "execution_runtime": "host", "artifact_paths": ["token=7"],
+            }))
+            self.assertEqual(run_descriptor(descriptor_path), 1)
+            state = repository.snapshot(row["job_id"])
+            self.assertIn("artifact does not exist", state["result_json"])
+            self.assertEqual([item["status"] for item in state["artifacts"]], ["missing"])
+            self.assertNotIn("token=7", json.dumps(state, default=str))
+
     def test_closed_pipes_live_child_deadline(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = JobRepository(Path(temp) / "registry.sqlite")

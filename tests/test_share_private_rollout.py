@@ -678,6 +678,55 @@ class FailedPrivateApplyTests(unittest.TestCase):
                 release.assert_called_once_with(fixture.entry, "/reserve")
                 self.assertEqual(self.live["route"], previous)
 
+    def test_a_late_private_apply_restores_the_route_before_a_slow_cleanup(self):
+        """The supervisor ends the job at its limit, also in the middle of the cleanup."""
+        class JobEnded(BaseException):
+            pass
+        for start in ("private", "public"):
+            with self.subTest(start=start):
+                fixture = self.fixture("public")
+                if start == "private":
+                    self.live["route"] = hosting.caddyfile(
+                        {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
+                previous, left = self.live["route"], [300]
+
+                def spend(seconds, then=lambda *_a, **_k: None):
+                    def step(*args, **kwargs):
+                        left[0] -= seconds
+                        if left[0] <= 0:
+                            raise JobEnded
+                        return then(*args, **kwargs)
+                    return step
+                fixture.patch.object(hosting_cmd, "_prepare_host_apply",
+                                     side_effect=spend(245, lambda *_a, **_k: "/reserve"))
+                fixture.restore_edge.side_effect = spend(20, fixture.restore_edge.side_effect)
+                release = fixture.patch.object(hosting_cmd, "_release_host_apply_reservation", side_effect=spend(50))
+                with patch("sandbox.jobs.owner_evidence.current_job_remaining_seconds", lambda _path: left[0]), \
+                        patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": fixture.context["job_id"]}), \
+                        self.assertRaises(JobEnded):
+                    fixture.apply()
+                release.assert_called_once()
+                fixture.push.assert_not_called()
+                self.assertEqual(self.calls(fixture), ["reconcile", "restore"])
+                if start == "private":
+                    self.assertEqual(self.live["route"], previous)
+                else:
+                    self.assert_denies(self.live["route"])
+
+    def test_a_private_apply_needs_time_to_restore_its_route(self):
+        for private, expected in ((True, []), (False, ["push"])):
+            with self.subTest(private=private):
+                fixture = self.fixture("public", private=private)
+                with patch("sandbox.jobs.owner_evidence.current_job_remaining_seconds", return_value=60), \
+                        patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": fixture.context["job_id"]}):
+                    if private:
+                        with self.assertRaisesRegex(RuntimeError, "leaves no time for a push"):
+                            fixture.apply()
+                    else:
+                        fixture.apply()
+                        self.assertEqual(fixture.push.call_args.kwargs["push_timeout"], 45)
+                self.assertEqual(self.calls(fixture)[:1], expected)
+
     def test_an_unmarked_route_that_looks_private_is_not_put_back(self):
         """Only a route Sandbox rendered private and nobody changed counts as private."""
         fixture = self.fixture(None)

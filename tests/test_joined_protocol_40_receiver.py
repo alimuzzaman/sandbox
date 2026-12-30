@@ -22,7 +22,7 @@ from unittest import mock
 from sandbox.application import server_cli, server_cli_exec as execute, server_cli_grammar as grammar
 from sandbox.commands import hosting as host_commands, remote as remote_commands
 from sandbox.core import _remote
-from sandbox.hosting import server_cli_dispatch as dispatch
+from sandbox.hosting import command_options, server_cli_dispatch as dispatch, server_cli_here
 from sandbox.jobs.registry import JobRepository, RequestIdConflict
 from sandbox.remote_runtime import join_revision, shapes
 from sandbox.remote_runtime.verdict import required_protocol
@@ -31,6 +31,7 @@ from sandbox.resources.host_memory.remote import RemoteProtocolError
 from sandbox.transports.remote_jobs import RemoteJobTransport
 from tests import test_server_cli_exec_result as result_fixture
 from tests.subprocess_support import run_test_process
+from tests.test_hosting import _public_acme_manifest
 from tests.test_remote_join_identity import evidence
 from tests.test_server_cli import OWNER
 from tests.test_server_cli_target_observation import snapshot
@@ -272,9 +273,11 @@ class JoinedHostActionTests(ProtocolFortyRemote):
         self.identity_reads.assert_not_called()
         self.assert_nothing_sent()
 
-    def test_the_installed_handler_refuses_the_same_commands(self):
-        """Keeps the shared rules equal to those of the deployed protocol 40 handler."""
-        tree = self.deployed_tree()
+    def handler_answers(self, tree, commands, registry=''):
+        """``[refused, output]`` of the real CLI in ``tree`` for each ``host`` command."""
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (home / 'home').mkdir()
+        (home / 'home' / 'sandbox.local.yml').write_text(registry)
         program = (
             'import contextlib, io, json, sys\n'
             'sys.path.insert(0, sys.argv[1])\n'
@@ -290,13 +293,67 @@ class JoinedHostActionTests(ProtocolFortyRemote):
             'print(json.dumps(answers))\n')
         answer = run_test_process(
             [os.sys.executable, '-I', '-c', program, str(tree)], timeout=60, capture_output=True, text=True,
-            cwd=str(self.project), input=json.dumps([argv for argv, _named in self.REFUSED]),
-            env={'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
+            cwd=str(self.project), input=json.dumps(commands), env={'HOME': str(home), 'SANDBOX_HOME': str(home / 'home')})
         self.assertEqual(answer.returncode, 0, answer.stderr[-2000:])
-        for (argv, named), (refused, output) in zip(self.REFUSED, json.loads(answer.stdout), strict=True):
+        return json.loads(answer.stdout)
+
+    def test_the_installed_handler_refuses_the_same_commands(self):
+        """Keeps the shared rules equal to those of the deployed protocol 40 handler."""
+        answers = self.handler_answers(self.deployed_tree(), [argv for argv, _named in self.REFUSED])
+        for (argv, named), (refused, output) in zip(self.REFUSED, answers, strict=True):
             with self.subTest(argv=argv):
                 self.assertTrue(refused)
                 self.assertIn(named, output)
+
+    def test_the_installed_handler_reads_the_manifest_before_these_options(self):
+        """A bad manifest comes first there and here; with a good one the option is named."""
+        tree = self.deployed_tree()
+        here = ('--project-dir', str(self.project), '--environment', 'production')
+        commands = [('retire-delivery', '--confirm', *here), ('retire-delivery', '--original-request-id', 'r', *here),
+                    ('apply', '--confirm', '--local-images', 'latest', *here)]
+        manifest = self.project / 'sandbox.hosting.yml'
+        (self.project / 'compose.yml').write_text('services:\n  web:\n    image: example.invalid/web:1\n')
+        for content, named in (('version: [', None), (_public_acme_manifest(), 'options')):
+            manifest.write_text(content)
+            deployed, current = (
+                self.handler_answers(root, commands, 'remotes: {box: {ssh: deploy@203.0.113.20}}\n') for root in (tree, ROOT))
+            for argv, theirs, ours in zip(commands, deployed, current, strict=True):
+                with self.subTest(argv=argv[:3], manifest=named):
+                    self.assertTrue(theirs[0] and ours[0])
+                    self.assertEqual(theirs[1], ours[1])
+                    option = '--local-images' if argv[0] == 'apply' else '--confirm' if 'r' in argv else '--original-request-id'
+                    (self.assertIn if named else self.assertNotIn)(option, ours[1])
+
+    def test_a_negative_disk_limit_keeps_its_own_refusal(self):
+        """The action checks that number before it asks for ``--confirm``."""
+        with mock.patch('sandbox.hosting.host_wait.finish'):
+            _done, output = self.host('stack', 'limits', '--min-free-gb=-1', '--json', '--remote', 'box')
+        self.assertEqual(len(self.submitted), 1, output)
+        self.assertIn('--min-free-gb=-1', self.submitted[0].argv)
+        here = host_parser().parse_args(['stack', 'limits', '--min-free-gb=-1', '--here'])
+        self.assertIsNone(server_cli_here._refuse_from_arguments(here))
+        cases = ({'min_free_gb': -1.0}, {'min_free_gb': -1.0, 'confirm': True}, {'min_free_gb': -1.0, 'total': 3},
+                 {'min_free_gb': 0.0}, {'total': 3})
+        program = (
+            'import json, sys\n'
+            'from types import SimpleNamespace\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'from sandbox.commands import host_stack\n'
+            'host_stack._entry = lambda _name: {}\n'
+            'def answer(case):\n'
+            '    try: host_stack._limits(SimpleNamespace(remote="box", **case))\n'
+            '    except host_stack.StackCommandError as refused: return [refused.code, str(refused)]\n'
+            'print(json.dumps([answer(case) for case in json.load(sys.stdin)]))\n')
+        tree = self.deployed_tree()
+        answer = run_test_process(
+            [os.sys.executable, '-I', '-c', program, str(tree)], timeout=60, capture_output=True, text=True,
+            input=json.dumps(cases), env={'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
+        self.assertEqual(answer.returncode, 0, answer.stderr[-2000:])
+        for case, (code, text) in zip(cases, json.loads(answer.stdout), strict=True):
+            with self.subTest(case=case):
+                early = command_options.stack_requirement('limits', SimpleNamespace(**case))
+                self.assertEqual(code, 'stack_limits_invalid' if early is None else 'stack_confirmation_required')
+                self.assertEqual(text, f"{code}: {early or '--min-free-gb must not be negative'}")
 
     def test_joined_retire_reports_invalid_manifest_before_missing_request_id(self):
         """The server reads the manifest before these options, so it answers for both."""

@@ -180,6 +180,20 @@ class JobDeadlineLimitTests(unittest.TestCase):
                     patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": "a" * 32}):
                 self.assertEqual(_remote.remote_push_timeout_for_current_job(), expected)
 
+    def test_time_the_caller_keeps_is_not_given_to_the_push(self):
+        for left, expected in ((300, 240), (100, 40), (61, 1), (60, None), (30, None)):
+            with self.subTest(left), patch(
+                    "sandbox.jobs.owner_evidence.current_job_remaining_seconds", return_value=left), \
+                    patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": "a" * 32}), \
+                    patch.object(_remote, "push_commits") as push:
+                if expected is None:
+                    with self.assertRaises(_remote.RemotePushNoTime):
+                        server_cli_target.push_host_commits({"ssh": "u@h"}, "/p", "/t", "main", keep_seconds=60)
+                    push.assert_not_called()
+                else:
+                    server_cli_target.push_host_commits({"ssh": "u@h"}, "/p", "/t", "main", keep_seconds=60)
+                    self.assertEqual(push.call_args.kwargs, {"push_timeout": expected})
+
     def test_short_job_without_reporting_budget_skips_push(self):
         for left in (1, 0):
             with self.subTest(left), patch(

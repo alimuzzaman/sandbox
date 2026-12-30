@@ -7397,6 +7397,10 @@ def _apply_host(validated: dict, entry: dict, remote_name: str, runtime: dict, *
                 _release_host_apply_lease(entry, lease)
 
 
+# What stays of a job's time to put a private target's closed route back.
+_ROUTE_RESTORE_SECONDS = 60
+
+
 def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime: dict,
                 state: dict, allow_zone_ssl_change: bool, branch: str,
                 progress=None, recovery_repository=None,
@@ -7409,8 +7413,11 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     from sandbox.delivery.context import require_delivery_capabilities
     require_delivery_capabilities(['delivery_outcomes_v1',
         'ordinary_recovery_admission_v1', 'ordinary_source_artifact_v1'])
+    from sandbox.hosting import login_service
     from sandbox.hosting.server_cli_target import require_push_time
-    require_push_time(entry)
+    # A private target's route closes before the push, so time to open it again stays.
+    keep_seconds = _ROUTE_RESTORE_SECONDS if login_service.is_private(validated.get("login_service")) else 0
+    require_push_time(entry, keep_seconds)
     from sandbox.hosting.phase_timing import PhaseClock
     # Phase names are fixed identifiers, so the unredacted progress is safe here.
     clock = PhaseClock(progress)
@@ -7520,7 +7527,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             "blue_green_ineligible: a private target closes its route first; "
             "use deploy.strategy auto or in-place")
     # Again after the admission, and before a private target's route closes.
-    require_push_time(entry)
+    require_push_time(entry, keep_seconds)
     if before_effects is not None:
         before_effects()
     clock.lap("edge_preflight")
@@ -7561,22 +7568,24 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     try:
         if source_artifact['kind'] == 'git_subtree':
             sha = push_host_commits(entry, source_checkout, target, branch,
-                source_ref=published_commit, resolved_sha=published_commit)
+                source_ref=published_commit, resolved_sha=published_commit, keep_seconds=keep_seconds)
         else:
             # A stack publishes to the immutable sandbox-source-<sha> ref, so a
             # force-pushed PR branch never reads as a diverged deploy branch.
             stack_source = bool(validated.get("stack"))
             sha = push_host_commits(entry, validated['project_root'], target,
                 None if stack_source else branch,
-                resolved_sha=published_commit, source_root=None, allow_detached=stack_source)
+                resolved_sha=published_commit, source_root=None, allow_detached=stack_source,
+                keep_seconds=keep_seconds)
     except remote.RemotePushNoTime as exc:
         # Nothing was sent, so the deployment that the closed route hides is unchanged.
+        # Its route goes first: the job may end before the second step.
         failures = []
         for label, undo in (
-                ("rollback-space cleanup", lambda: _release_host_apply_reservation(entry, reservation)),
                 ("route restore", lambda: private_closure is not None and _restore_edge_fail_closed(
                     edge, caddy_name, previous_caddy, validated=validated, new_edge_live=False,
-                    log_path=None))):
+                    log_path=None)),
+                ("rollback-space cleanup", lambda: _release_host_apply_reservation(entry, reservation))):
             try:
                 undo()
             except Exception as cleanup_error:

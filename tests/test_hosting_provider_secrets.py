@@ -139,22 +139,29 @@ class HostingProviderSecretsTest(unittest.TestCase):
 
     def test_items_apply_cannot_redact_are_refused_before_submission(self):
         large = lambda key: key.ljust(60 * 1024, "x")  # noqa: E731
-        # (bindings, provider value, personal value, provider reads, accepted)
-        for count, value, own, reads, accepted in (
-                (17, large, "", 17, True), (18, large, "", 18, False), (17, large, "p" * 5120, 17, False),
-                (256, str, "", 256, True), (257, str, "", 0, False)):
+        # (bindings, provider value, personal value, missing generated keys, provider reads, accepted)
+        for count, value, own, generated, reads, accepted in (
+                (17, large, "", 0, 17, True), (18, large, "", 0, 18, False),
+                (17, large, "p" * 5120, 0, 17, False),
+                (255, str, "", 1, 255, True), (256, str, "", 0, 256, True), (256, str, "", 1, 256, False),
+                (257, str, "", 0, 0, False)):
             service = self.bind_items(count, value)
             if own:
                 self.validated["secrets"]["required"]["LEGACY"] = "LEGACY_SOURCE"
+            self.validated["secrets"]["generated"] = {
+                f"GENERATED_{index}": f"GENERATED_SOURCE_{index}" for index in range(generated)}
             self.provider.resolve_exact.reset_mock()
             with (
-                self.subTest(count=count, own=len(own), accepted=accepted),
+                self.subTest(count=count, own=len(own), generated=generated, accepted=accepted),
                 patch("sandbox.hosting.secret_resolution._service", return_value=service),
-                patch.object(personal, "resolve_secret", return_value=own),
+                patch.object(personal, "resolve_secret",
+                             side_effect=lambda key, own=own: own if key == "LEGACY_SOURCE" else ""),
+                patch.object(personal, "write_secret") as write,
             ):
                 if accepted:
-                    self.assertEqual(len(hosting_cmd._secret_status(self.validated)[0]), count)
+                    self.assertEqual(host_stack._secrets_gate(self.validated, generate=True, confirm=True), [])
                     self.assertEqual(self.provider.resolve_exact.call_count, reads)
+                    self.assertEqual(write.call_count, generated)
                     continue
                 with self.assertRaises(HostingSecretRefusal) as refusal:
                     host_stack._secrets_gate(self.validated, generate=True, confirm=True)
@@ -176,8 +183,22 @@ class HostingProviderSecretsTest(unittest.TestCase):
                     hosting_cmd.cmd_host({}, args)
                 self.assertEqual(json.loads(output.getvalue())["code"], "hosting_secret_values_too_large")
                 self.assertNotIn("ITEM_", output.getvalue())
-                for effect in (submit, reserve, generate):
+                for effect in (submit, reserve, generate, write):
                     effect.assert_not_called()
+
+    def test_an_oversized_environment_can_store_a_shorter_personal_value(self):
+        service = self.bind_items(17, lambda key: key.ljust(60 * 1024, "x"))
+        self.validated["secrets"]["required"]["LEGACY"] = "LEGACY_SOURCE"
+        args = Namespace(set_secret="LEGACY_SOURCE", generate_secrets=False, json=True)
+        with (
+            patch("sandbox.hosting.secret_resolution._service", return_value=service),
+            patch.object(personal, "resolve_secret", return_value="p" * 5120),
+            patch.object(personal, "write_secret") as write,
+            patch.object(hosting_cmd, "getpass", return_value="shorter"),
+            redirect_stdout(io.StringIO()),
+        ):
+            hosting_cmd._cmd_host_secrets(self.validated, args)
+        write.assert_called_once_with("LEGACY_SOURCE", "shorter")
 
     def test_a_timed_out_item_stops_the_remaining_reads(self):
         service = self.bind_items(3, str)

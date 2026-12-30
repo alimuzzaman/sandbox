@@ -599,7 +599,9 @@ def _write_manifest(path: Path, rendered: dict) -> None:
 def _secrets_gate(validated: dict, *, generate: bool, confirm: bool) -> list[str]:
     """Return missing secret source names; with --generate, create generated ones."""
     from sandbox.commands import hosting as hosting_cmd
-    _values, missing = hosting_cmd._secret_status(validated)
+    from sandbox.hosting.secret_resolution import require_redactable_environment
+    values, missing = hosting_cmd._secret_status(validated)
+    require_redactable_environment(validated, values, missing)
     if not confirm or not missing:
         return missing
     generated = set(validated["secrets"]["generated"].values())

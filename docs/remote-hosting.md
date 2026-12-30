@@ -927,9 +927,10 @@ hosting resolution.
 
 There is no separate limit on the number of bindings. Apply redacts every resolved
 value from its output, and that filter holds at most 256 values and 1 MiB in total.
-Values from the personal file count too. An environment with Infisical items that
-goes over either bound returns `hosting_secret_values_too_large` before apply or
-stack up reserves a target.
+Values from the personal file and values that `--generate` will create count too. An
+environment with Infisical items that goes over either bound returns
+`hosting_secret_values_too_large` before apply or stack up reserves a target.
+`sb host secrets --set` still works then, so you can store a shorter value.
 
 Items are read one after another, and the first failure stops the rest. An apply on
 a joined server reads them twice: before it submits its job, and again in that job.

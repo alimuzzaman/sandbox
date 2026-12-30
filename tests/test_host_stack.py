@@ -1395,11 +1395,14 @@ class StackCommandTests(unittest.TestCase):
     def test_secrets_apply_cannot_redact_refuse_before_any_change(self):
         from sandbox.hosting.secret_resolution import HostingSecretRefusal
         refusal = HostingSecretRefusal("hosting_secret_values_too_large", "synthetic")
-        with patch.object(hosting_cmd, "_secret_status", side_effect=refusal), \
+        with patch("sandbox.hosting.secret_resolution.require_redactable_environment",
+                   side_effect=refusal), \
+                patch.object(hosting_cmd.personal_secrets, "write_secret") as write, \
                 patch.object(host_stack, "_submit") as submit, \
                 self.assertRaises(HostingSecretRefusal):
-            host_stack._up(self.args("up", confirm=True))
+            host_stack._up(self.args("up", confirm=True, generate_secrets=True))
         submit.assert_not_called()
+        write.assert_not_called()
         self.assertFalse(self.remote_records())
         self.assertFalse((self.runtime.runtime / "stacks" / "demo" / "source").exists())
 

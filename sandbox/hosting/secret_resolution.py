@@ -28,11 +28,19 @@ def _too_large() -> HostingSecretRefusal:
         f"and {MAX_FILTER_BYTES // 1024} KiB in total, so that apply can redact them")
 
 
-def require_redactable_values(values: dict[str, str]) -> None:
-    """Refuse a set the apply output filter cannot hold, before any reservation."""
+def require_redactable_environment(validated: dict, values: dict[str, str], missing) -> None:
+    """Refuse a set the apply output filter cannot hold, before any reservation.
+
+    Missing generated secrets count too, because ``--generate`` creates them
+    after this check. Only a server-owner apply filters its output this way.
+    """
+    from sandbox.core._secrets import generate_secret
     from sandbox.hosting.apply_output import filter_accepts
 
-    if not filter_accepts(tuple(value for value in values.values() if value)):
+    if not validated["secrets"].get("provider_profiles"):
+        return
+    planned = [generate_secret() for _ in set(missing) & set(validated["secrets"]["generated"].values())]
+    if not filter_accepts([*values.values(), *planned]):
         raise _too_large()
 
 
@@ -71,11 +79,9 @@ def resolve_provider_values(validated: dict) -> dict[str, str]:
     if len(selections) > MAX_FILTER_VALUES:
         raise _too_large()
     try:
-        values = _service(validated).resolve_hosting_items(
+        return _service(validated).resolve_hosting_items(
             selections, project=validated["project"], environment=validated["environment"],
         )
-        require_redactable_values(values)
-        return values
     except HostingSecretRefusal:
         raise
     except SecretBrokerError as exc:

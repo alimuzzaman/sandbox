@@ -441,7 +441,7 @@ def _cloudflare_drift(plan: dict) -> dict:
 
 
 def _secret_status(validated: dict, *, provider_values=None) -> tuple[dict[str, str], list[str]]:
-    from sandbox.hosting.secret_resolution import require_redactable_values, resolve_provider_values
+    from sandbox.hosting.secret_resolution import resolve_provider_values
 
     values = dict(resolve_provider_values(validated) if provider_values is None else provider_values)
     missing: list[str] = []
@@ -456,8 +456,6 @@ def _secret_status(validated: dict, *, provider_values=None) -> tuple[dict[str, 
             values[source_key] = value
         else:
             missing.append(source_key)
-    if provider_keys:
-        require_redactable_values(values)
     return values, missing
 
 
@@ -11060,15 +11058,16 @@ def _cmd_host(cfg, args) -> None:
             die("--local-images cannot satisfy the declared hostingImages authority")
         if validated.get("secrets", {}).get("provider_profiles"):
             from sandbox.hosting.secret_resolution import (
-                HostingSecretRefusal, require_provider_apply_owner, resolve_provider_values,
+                HostingSecretRefusal, require_provider_apply_owner, require_redactable_environment,
+                resolve_provider_values,
             )
             if local_images_digest is not None:
                 raise HostingSecretRefusal("hosting_secret_profile_denied",
                                            "hosting use profiles require the ordinary Compose apply path")
             require_provider_apply_owner(validated, host_target(args.remote))
             provider_values = resolve_provider_values(validated)
-            # Refuse the whole set, personal values included, before any submission.
-            _secret_status(validated, provider_values=provider_values)
+            require_redactable_environment(
+                validated, *_secret_status(validated, provider_values=provider_values))
         if _submit_existing_owner_apply(validated, args):
             return
         try:

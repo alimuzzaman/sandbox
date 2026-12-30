@@ -287,7 +287,7 @@ def finish(args, name: str, state: dict, folder: Path) -> int:
     if args.json:
         print(json.dumps(shown, sort_keys=True))
     else:
-        print(report.text(state, shown["steps"], shown["notes"], shown["folder"], len(files)))
+        print(report.text(shown))
     return code
 
 

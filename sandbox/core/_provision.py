@@ -1,6 +1,7 @@
 from __future__ import annotations
 import argparse
 import contextlib
+import errno
 import json
 import os
 import re
@@ -689,26 +690,31 @@ def _write_local_sources(instance: str, sources: dict, captured: dict | None = N
     on-demand mu-plugin reads to serve local copies on install (spec 010). Host
     paths only (no secrets); the sources are bind-mounted at the same absolute
     path so the container resolves them. Always written (even empty) so a removed
-    entry is cleared. Idempotent. A link in its place is replaced and never
-    followed: a mapping can point it at a file of the project. `captured`
-    learns how to undo the write."""
+    entry is cleared. Idempotent. The map is written beside its place and then
+    moved there: a link in its place is replaced and never followed (a mapping
+    can point it at a file of the project), and a write that fails leaves what
+    was there. `captured` learns how to undo the write."""
     mu_dir = wp_dir(instance) / "wp-content" / "mu-plugins"
     _make_wiring_folder(mu_dir, captured)
     place = mu_dir.resolve() / "sandbox-local-sources.json"
     before = _file_state(place)
-    record = {"place": place, "before": before, "target": None, "written": None}
-    if captured is not None:
-        captured["changes"].append(record)
-    if before[0] == "link":
-        place.unlink()
-    descriptor = os.open(place, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
-                         | (os.O_TRUNC if before[0] == "real" else os.O_EXCL), 0o666)
-    with os.fdopen(descriptor, "w") as handle:
+    new = f".{place.name}.{secrets.token_hex(8)}"
+    with _folder_handle(place.parent) as folder:
+        descriptor = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=folder)
         try:
-            handle.write(json.dumps(sources or {}, indent=2))
-            handle.flush()
-        finally:
-            record["written"] = _file_identity(os.fstat(handle.fileno()))
+            with os.fdopen(descriptor, "w") as handle:
+                if before[0] == "real":
+                    os.fchmod(handle.fileno(), stat.S_IMODE(os.lstat(place).st_mode))
+                handle.write(json.dumps(sources or {}, indent=2))
+                handle.flush()
+                written = _file_identity(os.fstat(handle.fileno()))
+            if captured is not None:
+                captured["changes"].append({"place": place, "before": before, "target": None, "written": written})
+            os.replace(new, place.name, src_dir_fd=folder, dst_dir_fd=folder)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(new, dir_fd=folder)
+            raise
 
 
 def _write_ondemand_muplugin(instance: str) -> None:
@@ -1174,20 +1180,22 @@ def _wire_link(link: Path, source: Path, captured: dict | None) -> None:
         _force_symlink(place, source)
         return
     shown = str(place.relative_to(captured["root"]) if place.is_relative_to(captured["root"]) else place)
-    if _only_wired(place, captured):
-        _remove_wired(place, shown, captured)
     before = _link_state(place)
+    if before[0] == "real" and place in captured["folders"]:
+        _remove_wired(place, shown, captured)
+        before = ("absent", None)
     if before[0] == "real" and captured["keep_files"] and _has_content(place):
         raise _files_would_be_lost([shown])
     captured["changes"].append({"place": place, "shown": shown, "before": before, "target": str(source)})
     if before[0] == "real" and not captured["keep_files"]:
         _force_symlink(place, source)
         return
-    if before[0] == "link":
-        place.unlink()
-    elif before[0] == "real":
-        place.rmdir()  # Fails when a file has appeared since the check.
-    place.symlink_to(source)  # Fails when anything has.
+    with _folder_handle(place.parent) as folder:
+        if before[0] == "link":
+            os.unlink(place.name, dir_fd=folder)
+        elif before[0] == "real":
+            os.rmdir(place.name, dir_fd=folder)  # Fails when a file has appeared since the check.
+        os.symlink(source, place.name, dir_fd=folder)  # Fails when anything has.
 
 
 def _source_found_at(place: Path, source: Path) -> str | None:
@@ -1206,6 +1214,22 @@ def _source_found_at(place: Path, source: Path) -> str | None:
         return "same"
     return "inside" if any(os.path.samefile(place, folder) for folder in
                            (*source.parent.resolve().parents, source.parent, *source.resolve().parents)) else None
+
+
+@contextmanager
+def _folder_handle(folder: Path):
+    """An open handle of the real folder at exactly this path.
+
+    What is changed through it stays in that folder, also when something puts a
+    link in the place of the folder, or of one above it, in the meantime.
+    """
+    handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if folder.resolve() != folder or not os.path.samestat(os.fstat(handle), os.lstat(folder)):
+            raise OSError(errno.ENOTDIR, "something else is in the place of this folder", str(folder))
+        yield handle
+    finally:
+        os.close(handle)
 
 
 def _make_wiring_folder(folder: Path, captured: dict | None) -> None:
@@ -1800,35 +1824,41 @@ def _has_content(path: Path) -> bool:
     return not path.is_dir() or any(path.iterdir())
 
 
-def _only_wired(folder: Path, captured: dict) -> bool:
-    """Whether this wiring made `folder` and everything in it."""
-    folders, links = set(captured["folders"]), {record["place"] for record in captured["changes"]}
-    return folder in folders and all(
-        path in links if path.is_symlink() else path in folders
-        for base, inner, files in os.walk(folder)
-        for path in (Path(base) / name for name in (*inner, *files)))
-
-
 def _remove_wired(folder: Path, shown: str, captured: dict) -> None:
     """Undo what this wiring made at `folder`, so that a link can take its place.
 
-    Only the recorded links and the empty folders go, never a whole tree: a
-    file that something else adds in the meantime stays, and the apply fails.
+    Only the recorded links and the empty folders go, never a whole tree: what
+    something else adds there stays, and the apply fails.
     """
     try:
         for record in reversed(captured["changes"][:]):
             if record["place"].is_relative_to(folder):
-                if _link_state(record["place"]) == ("link", record["target"]):
-                    record["place"].unlink()
+                with _folder_handle(record["place"].parent) as parent:
+                    _unlink_wired(record, parent)
                 captured["changes"].remove(record)
         for path in reversed(captured["folders"][:]):
             if path.is_relative_to(folder):
-                path.rmdir()
+                _remove_made_folder(path)
                 captured["folders"].remove(path)
     except OSError as exc:
         raise RuntimeError(
             f"something else changed {shown} while the declared sources were linked ({exc}); "
             "move its files elsewhere, then run `sb apply` again") from exc
+
+
+def _unlink_wired(record: dict, parent: int) -> None:
+    """Remove a recorded link, unless something else is in its place now."""
+    name = record["place"].name
+    with contextlib.suppress(FileNotFoundError):
+        if (stat.S_ISLNK(os.lstat(name, dir_fd=parent).st_mode)
+                and os.readlink(name, dir_fd=parent) == record["target"]):
+            os.unlink(name, dir_fd=parent)
+
+
+def _remove_made_folder(folder: Path) -> None:
+    """Fails when it is not empty, gone, or no longer a real folder at this path."""
+    with _folder_handle(folder.parent) as parent:
+        os.rmdir(folder.name, dir_fd=parent)
 
 
 def _file_state(path: Path) -> tuple[str, str | bytes | None]:
@@ -1901,18 +1931,18 @@ def _restore_wiring_links(captured: dict) -> list[str]:
             if before[0] == "real":
                 replaced.append(record["shown"])
                 continue
-            if now not in (("link", record["target"]), ("absent", None)) or place.parent.resolve() != place.parent:
+            if now not in (("link", record["target"]), ("absent", None)):
                 kept.append(record["shown"])
                 continue
-            if now[0] == "link":
-                place.unlink()
-            if before[0] == "link":
-                place.symlink_to(before[1])
+            with _folder_handle(place.parent) as parent:
+                _unlink_wired(record, parent)
+                if before[0] == "link":
+                    os.symlink(before[1], place.name, dir_fd=parent)
         except OSError:
             kept.append(record["shown"])
     for folder in reversed(captured["folders"]):
         with contextlib.suppress(OSError):
-            folder.rmdir()  # Fails when it is not empty, gone, or a link.
+            _remove_made_folder(folder)
     errors = []
     if kept:
         errors.append("links not restored, they can point at the new sources: "

@@ -363,7 +363,7 @@ class LogReadersShowThem(unittest.TestCase):
             made = Path(folder) / "files" / "token=8"
             made.parent.mkdir()
             made.touch()
-            state = {"id": "1230-000000-aaaaaa", "status": "ended", "result": "finished", "steps": [
+            state = {"id": "id, token=8", "status": "ended", "result": "finished", "steps": [
                 {"name": "check", "image": "x", "status": "done", "exit_code": 1, "seconds": 1,
                  "note": "step note, token=8"}],
                 "notes": ["run note, token=8"], "hints": ["hint, token=8"]}
@@ -379,6 +379,7 @@ class LogReadersShowThem(unittest.TestCase):
                 for note in ("step", "run"):
                     self.assertIn(f"{note} note, token={REDACTED}", shown)
                 self.assertIn(f"hint, token={REDACTED}", shown)
+                self.assertIn(f"id, token={REDACTED}", shown)  # Sol, round 8: the remote sends it back.
                 if as_json:
                     report = json.loads(shown)
                     self.assertEqual(report["files"], [str(made).replace("token=8", f"token={REDACTED}")])

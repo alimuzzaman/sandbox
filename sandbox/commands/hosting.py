@@ -7403,8 +7403,12 @@ def _apply_host(validated: dict, entry: dict, remote_name: str, runtime: dict, *
                 _release_host_apply_lease(entry, lease)
 
 
-# What stays of a job's time to put a private target's closed route back.
+# Of a job's time, for a private target: what stays to put its closed route back, the
+# limit of one step between the closure and the push, and the limits of the closure
+# itself (nginx: staging, transaction and read; Caddy takes less).
 _ROUTE_RESTORE_SECONDS = 60
+_ROUTE_STEP_SECONDS = 60
+_ROUTE_CLOSURE_SECONDS = 270
 
 
 def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime: dict,
@@ -7421,10 +7425,12 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         'ordinary_recovery_admission_v1', 'ordinary_source_artifact_v1'])
     from sandbox.hosting import login_service
     from sandbox.hosting.server_cli_target import require_push_time
-    # A private target's route closes before the push. Time to open it again stays, and
-    # the closure, which can take as long, starts only with time for both.
-    keep_seconds = _ROUTE_RESTORE_SECONDS if login_service.is_private(validated.get("login_service")) else 0
-    require_push_time(entry, 2 * keep_seconds)
+    # A private target's route closes before the push, and may have to be opened again. So
+    # the closure, and each step after it, starts only with time for itself and for that.
+    private = login_service.is_private(validated.get("login_service"))
+    keep_seconds = _ROUTE_RESTORE_SECONDS if private else 0
+    closure_seconds = keep_seconds + _ROUTE_CLOSURE_SECONDS if private else 0
+    require_push_time(entry, closure_seconds)
     from sandbox.hosting.phase_timing import PhaseClock
     # Phase names are fixed identifiers, so the unredacted progress is safe here.
     clock = PhaseClock(progress)
@@ -7534,7 +7540,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             "blue_green_ineligible: a private target closes its route first; "
             "use deploy.strategy auto or in-place")
     # Again after the admission.
-    require_push_time(entry, 2 * keep_seconds)
+    require_push_time(entry, closure_seconds)
     if before_effects is not None:
         before_effects()
     clock.lap("edge_preflight")
@@ -7551,7 +7557,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     def before_closure():
         # The checks above and the read of the route can take long. Without enough time
         # left, the route would close and nothing could open it again before the job ends.
-        require_push_time(entry, 2 * keep_seconds)
+        require_push_time(entry, closure_seconds)
         # The closure changes the front door: record that before it runs.
         attempt.checkpoint('source', 'edge_apply')
     private_closure = _close_route_for_private_apply(
@@ -7562,19 +7568,26 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                       else edge.read_previous(caddy_name))
     clock.lap("source_push")
     attempt.checkpoint('source', 'source_publish')
-    reservation = _prepare_host_apply(entry, home, validated)
+    reservation = None
+
+    def before_step():
+        if private_closure is not None:
+            require_push_time(entry, keep_seconds + _ROUTE_STEP_SECONDS)
     try:
-        # Publish only after the rollback reservation is visible to guarded source cleanup.
-        target = _ensure_host_source(entry, home, validated["project"])
-    except Exception:
+        before_step()
+        reservation = _prepare_host_apply(entry, home, validated)
+        before_step()
         try:
-            _release_host_apply_reservation(entry, reservation)
-        except Exception as cleanup_error:
-            raise hosting.HostingError(
-                f"host staging failed; rollback-space cleanup failed: {cleanup_error}"
-            ) from cleanup_error
-        raise
-    try:
+            # Publish only after the rollback reservation is visible to guarded source cleanup.
+            target = _ensure_host_source(entry, home, validated["project"])
+        except Exception:
+            try:
+                _release_host_apply_reservation(entry, reservation)
+            except Exception as cleanup_error:
+                raise hosting.HostingError(
+                    f"host staging failed; rollback-space cleanup failed: {cleanup_error}"
+                ) from cleanup_error
+            raise
         if source_artifact['kind'] == 'git_subtree':
             sha = push_host_commits(entry, source_checkout, target, branch,
                 source_ref=published_commit, resolved_sha=published_commit, keep_seconds=keep_seconds)

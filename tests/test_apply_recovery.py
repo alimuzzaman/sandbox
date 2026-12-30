@@ -328,15 +328,15 @@ class ApplyLinkRecoveryTests(_Fixture):
     def test_a_file_that_appears_in_an_empty_folder_is_kept(self):
         folder = self.plugins / "added"
         folder.mkdir()
-        real = Path.rmdir
+        real = os.rmdir
 
-        def late(path):
-            if path == folder:
+        def late(path, *args, **kwargs):
+            if path == folder.name:
                 (folder / "late.php").write_text("mine\n")
-            real(path)
+            real(path, *args, **kwargs)
 
         self.reachable = [False, False, False, False]
-        with patch.object(Path, "rmdir", late):
+        with patch.object(_provision.os, "rmdir", late):
             self.apply_fails("rollback=succeeded")
         self.assertEqual((folder / "late.php").read_text(), "mine\n")
 
@@ -361,20 +361,23 @@ class ApplyLinkRecoveryTests(_Fixture):
         self.apply_fails("rollback=succeeded")
         self.assertFalse(os.path.lexists(deep))
 
+    def _before_the_nested_link(self, change):
+        """Run `change` once the first mapping made its folders, right before the second needs their place."""
+        real, deep = _provision._source_found_at, self.wp / "wp-content" / "deep"
+
+        def found(place, source):
+            if place == deep and not deep.is_symlink():
+                change()
+            return real(place, source)
+        return patch.object(_provision, "_source_found_at", found)
+
     def test_a_late_file_in_a_folder_the_wiring_made_is_kept(self):
-        """Sol, round 7: it arrives after the folder was found to hold nothing else."""
+        """Sol, rounds 7 and 8: nothing decides from an earlier look into the folder."""
         deep = self._nested()
         late = deep / "a" / "late.txt"
-        real = _provision._only_wired
-
-        def scan(folder, captured):
-            found = real(folder, captured)
-            if found:
-                late.write_text("mine\n")
-            return found
-
         for reachable in ([True, True, True], [False, False, False, False]):
-            with self.subTest(reachable=reachable[0]), patch.object(_provision, "_only_wired", scan):
+            with self.subTest(reachable=reachable[0]), \
+                    self._before_the_nested_link(lambda: late.write_text("mine\n")):
                 self.reachable = list(reachable)
                 self.apply_fails("rollback=succeeded", "something else changed wp-content/deep", "sb apply")
                 self.assertEqual(late.read_text(), "mine\n")
@@ -383,6 +386,56 @@ class ApplyLinkRecoveryTests(_Fixture):
                 late.unlink()
                 late.parent.rmdir()
                 deep.rmdir()
+
+    def test_a_folder_that_gave_way_to_a_link_is_not_followed(self):
+        """Sol, round 8: the recorded paths below it would lead into a folder of someone else."""
+        deep, inner = self._nested(), self.tmp / "src" / "inner"
+        real = _provision._remove_wired
+        # The whole folder, or one inside it, becomes a link right after the wiring looked at it.
+        for swapped in (deep, deep / "a"):
+            for reachable in ([True, True, True], [False, False, False, False]):
+                with self.subTest(swapped=swapped.name, reachable=reachable[0]), \
+                        tempfile.TemporaryDirectory(dir=self.tmp) as temporary:
+                    theirs = Path(temporary) / "theirs"
+                    below = theirs / "a" if swapped == deep else theirs
+                    (below / "empty").mkdir(parents=True)
+                    (below / "b").symlink_to(inner)
+
+                    def swap(*args, swapped=swapped, theirs=theirs, temporary=temporary):
+                        swapped.rename(Path(temporary) / "aside")
+                        swapped.symlink_to(theirs)
+                        return real(*args)
+
+                    self.reachable = list(reachable)
+                    with patch.object(_provision, "_remove_wired", swap):
+                        self.apply_fails("something else changed wp-content/deep")
+                    self.assertEqual(sorted(path.name for path in below.iterdir()), ["b", "empty"])
+                    self.assertEqual(os.readlink(below / "b"), str(inner))
+                    self.assertEqual(os.readlink(swapped), str(theirs))
+                    swapped.unlink()
+                    if swapped != deep:
+                        deep.rmdir()
+
+    def test_rollback_does_not_follow_a_link_in_the_place_of_a_folder_it_made(self):
+        new = self.tmp / "src" / "new"
+        made = self.wp / "wp-content" / "deep"
+        self.pconf["mappings"] = {"wp-content/deep/a/b/c": str(new)}
+        for same_link in (False, True):
+            with self.subTest(same_link=same_link), tempfile.TemporaryDirectory(dir=self.tmp) as temporary:
+                theirs = Path(temporary) / "theirs"
+                (theirs / "b").mkdir(parents=True)
+                if same_link:
+                    (theirs / "b" / "c").symlink_to(new)
+                captured, _path = self._wired()
+                (made / "a").rename(Path(temporary) / "aside")
+                (made / "a").symlink_to(theirs)
+                errors = _provision._restore_wiring_links(captured)
+                self.assertEqual([error.split(" (")[0] for error in errors],
+                                 ["links not restored, they can point at the new sources: wp-content/deep/a/b/c"]
+                                 if same_link else [])
+                self.assertEqual([path.name for path in (theirs / "b").iterdir()], ["c"] if same_link else [])
+                (made / "a").unlink()
+                made.rmdir()
 
     def test_a_folder_that_appears_where_a_link_goes_is_kept(self):
         place = self.plugins / "added"
@@ -509,14 +562,14 @@ class ApplyLinkRecoveryTests(_Fixture):
 
     def test_a_link_that_cannot_be_restored_is_named(self):
         self.reachable = [False, False, False, False]
-        real = Path.unlink
+        real = os.unlink
 
         def unlink(path, *args, **kwargs):
-            if path.name == "demo" and self.target("demo") == "new":
+            if path == "demo" and self.target("demo") == "new":
                 raise PermissionError("denied")
             return real(path, *args, **kwargs)
 
-        with patch.object(Path, "unlink", unlink):
+        with patch.object(_provision.os, "unlink", unlink):
             self.apply_fails("rollback=incomplete", "can point at the new sources: wp-content/plugins/demo",
                       "rerun `sb apply")
 
@@ -689,14 +742,20 @@ class ApplyLinkRecoveryTests(_Fixture):
         self.assertEqual([path.name for path in mine.parent.iterdir()], [mine.name])
         self.assertFalse(os.path.lexists(self.wp / "wp-content" / "mu-plugins"))
 
-    def test_rollback_restores_the_source_map_after_a_write_that_broke_off(self):
-        path = self.wp / self.SOURCES
+    def test_a_source_map_that_cannot_be_written_leaves_what_was_there(self):
+        """Sol, round 8: a link was gone already when the new file could not be opened."""
+        path, theirs = self.wp / self.SOURCES, self.tmp / "theirs.json"
         path.parent.mkdir()
-        path.write_text('{"before": 1}')
-        real = os.fdopen
+        theirs.write_text('{"theirs": 1}')
+        real_open, real_fdopen = os.open, os.fdopen
+
+        def no_descriptor(target, flags, *args, **kwargs):
+            if "sandbox-local-sources" in str(target) and flags & os.O_CREAT:
+                raise OSError(24, "Too many open files")
+            return real_open(target, flags, *args, **kwargs)
 
         def full(descriptor, *args, **kwargs):
-            handle = real(descriptor, *args, **kwargs)
+            handle = real_fdopen(descriptor, *args, **kwargs)
             write = handle.write
 
             class Full:
@@ -716,12 +775,39 @@ class ApplyLinkRecoveryTests(_Fixture):
 
             return Opened()
 
-        captured = _provision._new_wiring_record("fixture")
-        with patch.object(_provision.os, "fdopen", full), self.assertRaises(OSError):
-            _provision._wire_project_plugins("fixture", str(self.root), self.pconf, captured=captured)
-        self.assertNotEqual(path.read_text(), '{"before": 1}')
-        self.assertEqual(_provision._restore_wiring_links(captured), [])
-        self.assertEqual(path.read_text(), '{"before": 1}')
+        def refused(*_args, **_kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        for before in ("nothing", "link", "file"):
+            for call, failing in (("open", no_descriptor), ("fdopen", full), ("replace", refused)):
+                for journal in (True, False):
+                    with self.subTest(before=before, call=call, journal=journal):
+                        path.unlink(missing_ok=True)
+                        if before == "link":
+                            path.symlink_to(theirs)
+                        elif before == "file":
+                            path.write_text('{"before": 1}')
+                        state = _provision._file_state(path)
+                        captured = _provision._new_wiring_record("fixture") if journal else None
+                        with patch.object(_provision.os, call, failing), self.assertRaises(OSError):
+                            _provision._wire_project_plugins(
+                                "fixture", str(self.root), self.pconf, captured=captured)
+                        self.assertEqual(_provision._file_state(path), state)
+                        if journal:
+                            self.assertEqual(_provision._restore_wiring_links(captured), [])
+                            self.assertEqual(_provision._file_state(path), state)
+                        self.assertEqual(os.listdir(path.parent), [] if before == "nothing" else [path.name])
+                        self.assertEqual(theirs.read_text(), '{"theirs": 1}')
+
+    def test_a_new_source_map_keeps_the_mode_of_the_old_one(self):
+        path = self.wp / self.SOURCES
+        path.parent.mkdir()
+        path.write_text('{"before": 1}')
+        path.chmod(0o664)
+        self.reachable = [True, True]
+        self.apply()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o664)
+        self.assertEqual(set(json.loads(path.read_text())), {"demo", "added"})
 
 
 class StoppedApplyTests(_Fixture):

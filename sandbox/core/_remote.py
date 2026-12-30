@@ -131,11 +131,12 @@ class RemotePushNoTime(RuntimeError):
     error_code = "remote_push_no_time_left"
     code = error_code
 
-    def __init__(self, remaining_seconds: int) -> None:
+    def __init__(self, remaining_seconds: int, needed_seconds: int = 0) -> None:
         self.detail = {"remaining_seconds": remaining_seconds}
         super().__init__(
             f"the source was not sent: this job ends in {remaining_seconds} seconds, which leaves no time "
-            "for a push; start the job again with a longer `--timeout SECONDS`")
+            "for a push" + (f" and the steps around it (more than {needed_seconds} seconds)" if needed_seconds else "")
+            + "; start the job again with a longer `--timeout SECONDS`")
 
 
 def push_limit_advice(timeout_seconds: int | None, raise_with: str | None) -> str:
@@ -398,7 +399,7 @@ def remote_push_timeout_for_current_job(keep_seconds: int = 0) -> int | None:
         return None
     reserve = max(keep_seconds, min(_PUSH_JOB_RESERVE_SECONDS, max(1, -(-remaining // 4))))
     if remaining <= reserve:
-        raise RemotePushNoTime(remaining)
+        raise RemotePushNoTime(remaining, keep_seconds)
     return min(REMOTE_PUSH_TIMEOUT_MAX_SECONDS, remaining - reserve)
 
 

@@ -7650,7 +7650,14 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         if owner_effect_unknown(entry):
             raise  # a child of this apply may still run, and the lease stays with it
         unchanged, failures = undo()
-        if unchanged and checkpointed and delivery_holder is not None:
+        if not isinstance(exc, _HOST_APPLY_FAILURES):
+            # A defect, not a named failure: it stays itself, so the record stays open.
+            if failures and exc.__cause__ is None:
+                exc.__cause__ = hosting.HostingError("; ".join(failures))
+            raise
+        # The undo can lose a reply of its own child too.
+        if (unchanged and checkpointed and delivery_holder is not None
+                and not owner_effect_unknown(entry)):
             delivery_holder["site_unchanged"] = True
             if isinstance(exc, remote.RemotePushTimeout) and _failed_before_reset(delivery_holder):
                 exc = exc.without_inspection()

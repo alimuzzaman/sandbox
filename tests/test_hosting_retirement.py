@@ -474,6 +474,38 @@ class PreEffectFailure(unittest.TestCase):
         command._close_failed_delivery(raised.exception, self.holder)
         self.assert_closed_at_the_source(self.owner.delivery()['operation'])
 
+    def test_a_defect_in_the_source_stage_keeps_its_record_open(self):
+        """Only the named failures close a record, also when the cleanup fails as well."""
+        for cleanup in (None, RuntimeError('the server is gone')):
+            with self.subTest(cleanup=cleanup):
+                self.setUp()
+                self.owner.push.side_effect = KeyError('defect')
+                release = self.owner.patch.object(command, '_release_host_apply_reservation',
+                                                  side_effect=cleanup)
+                with self.assertRaisesRegex(KeyError, 'defect') as raised:
+                    self.owner.apply(delivery_holder=self.holder)
+                release.assert_called_once()
+                command._close_failed_delivery(raised.exception, self.holder)
+                self.assertNotIn('site_unchanged', self.holder)
+                self.assertEqual(self.owner.delivery()['operation']['execution_state'], 'running')
+                if cleanup is not None:
+                    self.assertIn('rollback-space cleanup: the server is gone',
+                                  str(raised.exception.__cause__))
+
+    def test_an_owner_reply_lost_during_the_cleanup_keeps_the_fence(self):
+        self.owner.push.side_effect = command.remote.RemoteBranchDiverged()
+        lost = []
+
+        def release(*_args):
+            lost.append(True)
+            raise RuntimeError('completion is unknown')
+        self.owner.patch.object(command, '_release_host_apply_reservation', side_effect=release)
+        lease = self.owner.patch.object(command, '_release_host_apply_lease')
+        with patch('sandbox.hosting.server_cli_target.owner_effect_unknown', side_effect=lambda _entry: bool(lost)):
+            self.assert_fenced(self.failed_apply())
+        self.assertNotIn('site_unchanged', self.holder)
+        lease.assert_not_called()  # the lost child may still run
+
     def test_a_failed_reset_keeps_the_fence(self):
         """The reset is the first step that changes the files the containers mount."""
         self.owner.update.side_effect = command.remote.RemotePushTimeout(1)

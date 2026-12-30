@@ -304,6 +304,15 @@ class HostApplyPushTests(unittest.TestCase):
                     if as_json:
                         self.assertEqual(json.loads(printed)["delivery"]["execution_state"], "failed")
 
+    def test_a_failed_cleanup_is_named_and_a_new_apply_is_still_allowed(self):
+        self.fixture.patch.object(hosting_cmd, "_release_host_apply_reservation",
+                                  side_effect=RuntimeError("the server is gone"))
+        payload = json.loads(self._failed_command(_remote.RemotePushTimeout(240)))
+        self.assertEqual((payload["code"], payload["detail"]["timeout_seconds"]), ("remote_push_timeout", 240))
+        self.assertIn("rollback-space cleanup: the server is gone", payload["message"])
+        self.assertIn("nothing changed on the site; a new apply is allowed", payload["message"])
+        self.assertNotIn("inspect the", payload["message"])
+
     def test_a_push_that_leaves_the_outcome_open_asks_for_an_inspection(self):
         claim = self.fixture.patch.object(hosting_cmd, "_refuse_proxied_records_for_private")
         claim.side_effect = lambda *_a: self.holder.update(unrecorded_effect=True)

@@ -763,15 +763,70 @@ class FailedPrivateApplyTests(unittest.TestCase):
         self.assertEqual(self.live["route"], previous)
         self.assertEqual(fixture.delivery()["operation"]["execution_state"], "unknown")
 
-    def test_a_refused_replay_opens_the_route_again(self):
+    def test_a_failed_record_of_the_opened_route_keeps_the_fence(self):
+        """The route is back, but the record cannot say so."""
+        from sandbox.delivery.hosting import HostingAttempt
         fixture = self.fixture(None)
-        self.live["route"] = previous = hosting.caddyfile(
-            {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
-        fixture.patch.object(hosting_cmd, "_source_replay_must_refuse", return_value=True)
-        with self.assertRaisesRegex(RuntimeError, "refusing before target reset"):
-            fixture.apply()
+        fixture.push.side_effect = RuntimeError("push failed")
+        real = HostingAttempt.checkpoint
+
+        def checkpoint(attempt, phase, effect=None, **kwargs):
+            if kwargs.get("state") == "removed":
+                raise OSError("disk full")
+            return real(attempt, phase, effect, **kwargs)
+        fixture.patch.object(HostingAttempt, "checkpoint", checkpoint)
+        holder = {}
+        with self.assertRaisesRegex(hosting.HostingError, "route restore record: disk full") as raised:
+            fixture.apply(delivery_holder=holder)
+        hosting_cmd._close_failed_delivery(raised.exception, holder)
         self.assertEqual(self.calls(fixture), ["reconcile", "push", "restore"])
-        self.assertEqual(self.live["route"], previous)
+        self.assertIsNone(self.live["route"])
+        self.assertNotIn("site_unchanged", holder)
+        self.assertEqual(fixture.delivery()["operation"]["execution_state"], "unknown")
+
+    def test_a_refused_replay_opens_a_private_route_and_keeps_the_fence(self):
+        for start in ("private", "public"):
+            with self.subTest(start=start):
+                fixture = self.fixture("public")
+                if start == "private":
+                    self.live["route"] = hosting.caddyfile(
+                        {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
+                previous, holder = self.live["route"], {}
+                fixture.patch.object(hosting_cmd, "_source_replay_must_refuse", return_value=True)
+                with self.assertRaisesRegex(RuntimeError, "refusing before target reset") as raised:
+                    fixture.apply(delivery_holder=holder)
+                hosting_cmd._close_failed_delivery(raised.exception, holder)
+                self.assertEqual(self.calls(fixture), ["reconcile", "push", "restore"])
+                record = fixture.delivery()["operation"]
+                self.assertEqual(record["execution_state"], "unknown")
+                edge = {effect["name"]: effect["state"] for effect in record["effects"]}["edge_apply"]
+                if start == "private":
+                    self.assertEqual((self.live["route"], edge), (previous, "removed"))
+                else:
+                    self.assert_denies(self.live["route"])
+                    self.assertEqual(edge, "unknown")
+
+    def test_the_closed_nginx_route_opens_again(self):
+        """The same undo on a server whose front door is nginx."""
+        edge = hosting_cmd._NginxHostEdge({"ssh": "fixture@example.test"})
+        live = {}
+
+        def install(_entry, name, content, **_kwargs):
+            live[name] = content
+            return {"state": "changed", "digest": "x"}
+
+        def remove(_entry, name, **_kwargs):
+            del live[name]
+        with patch.object(nginx, "read_route_strict", side_effect=lambda _entry, name: live.get(name)), \
+                patch.object(nginx, "apply_route", side_effect=install), \
+                patch.object(nginx, "remove_route", side_effect=remove):
+            for previous, baseline, unchanged in ((None, "deny", True), ("private", "private", True),
+                                                  ("public", "deny", False)):
+                with self.subTest(previous=previous):
+                    live[edge.route_name(ROUTE)] = "deny"
+                    closure = {"previous": previous, "baseline": baseline, "deny": "deny"}
+                    self.assertIs(hosting_cmd._reopen_route_before_reset(edge, ROUTE, closure), unchanged)
+                    self.assertEqual(live.get(edge.route_name(ROUTE)), previous if unchanged else "deny")
 
     def test_a_late_private_apply_restores_the_route_before_a_slow_cleanup(self):
         """The supervisor ends the job at its limit, also in the middle of the cleanup."""

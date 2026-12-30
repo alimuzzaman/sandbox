@@ -103,7 +103,11 @@ What an apply does on the server, in order, up to the first change to the site:
 - `site_unchanged` is the proof. It is set in one place, after the undo. Absent
   means `unknown`.
 - `owner_effect_unknown` is checked before the undo: a lost child may still run,
-  so nothing is undone and the lease stays.
+  so nothing is undone and the lease stays. It is checked again after the undo,
+  which can lose a reply too.
+- An exception outside `_HOST_APPLY_FAILURES` is undone, but keeps its own type
+  and leaves the record open (0029). A failed cleanup is its cause, never a
+  `HostingError` around it.
 - The route is restored before the reserve is removed, because the job may end
   in between.
 - A reserve whose creation itself timed out can stay on the server until the

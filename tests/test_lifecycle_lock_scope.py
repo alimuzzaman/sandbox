@@ -183,8 +183,17 @@ class LifecycleLockScopeTests(unittest.TestCase):
 
     def test_a_blocked_same_project_writer_says_it_is_waiting(self):
         """Re-check of Fable [6]: same-project serialization is announced, not silent."""
-        from sandbox.project_registry.lifecycle import PROJECT_WAIT_MESSAGE, project_writer
-        root = str(Path(self.tmp.name) / "project-a")
+        from sandbox.project_registry.lifecycle import PROJECT_WAIT_MESSAGE
+        self._assert_blocked_writer_says("project-a", PROJECT_WAIT_MESSAGE)
+
+    def test_a_writer_blocked_by_the_host_wide_start_lock_names_that(self):
+        self._assert_blocked_writer_says(
+            ".instance-ports", "waiting for another project's instance to finish starting "
+            "(new instances on this machine start one at a time)")
+
+    def _assert_blocked_writer_says(self, name, message):
+        from sandbox.project_registry.lifecycle import project_writer
+        root = str(Path(self.tmp.name) / name)
         held, release = threading.Event(), threading.Event()
 
         def holder():
@@ -211,7 +220,7 @@ class LifecycleLockScopeTests(unittest.TestCase):
         finally:
             release.set()
             worker.join(10)
-        self.assertEqual(captured.getvalue(), PROJECT_WAIT_MESSAGE + "\n")
+        self.assertEqual(captured.getvalue(), message + "\n")
 
 if __name__ == "__main__":
     unittest.main()

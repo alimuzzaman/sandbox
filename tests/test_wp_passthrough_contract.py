@@ -36,6 +36,26 @@ class TestWpPassthroughContract(unittest.TestCase):
         self.assertIn("No command was executed", output.getvalue())
         wpcli.assert_not_called()
 
+    def test_an_uninstalled_site_names_the_ensure_that_finishes_it(self):
+        failed = SimpleNamespace(
+            returncode=1, stdout="",
+            stderr="Error: The site you have requested is not installed.\n")
+        args = SimpleNamespace(resolved_instance="demo", passthrough=["option", "get", "home"],
+                               run_async=False, timeout=60, project_dir=None)
+        for label, selector in (("default", ""), ("qa", " --label qa")):
+            errors = io.StringIO()
+            with self.subTest(label=label), \
+                 patch.object(wp, "preflight_instance_capability", return_value=None), \
+                 patch.object(wp, "managed_native_instance_selected", return_value=None), \
+                 patch.object(wp, "wpcli", return_value=failed), \
+                 patch.object(wp, "registry_find_instance",
+                              return_value={"root": "/tmp/my project", "label": label}), \
+                 contextlib.redirect_stderr(errors), \
+                 self.assertRaises(SystemExit):
+                wp.cmd_wp({}, args)
+            self.assertIn("./sb ensure --local --project-dir '/tmp/my project'" + selector + "\n",
+                          errors.getvalue())
+
     def test_normal_passthrough_is_not_rejected(self):
         wp._reject_redundant_wp_token(["option", "get", "missing_key"])
 

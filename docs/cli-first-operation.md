@@ -296,9 +296,9 @@ after the mode. Keep PHPUnit arguments after the `--` delimiter; only those
 tokens are forwarded to the runner, including a focused file such as
 `./sb test unit -- tests/Unit/SmokeTest.php`.
 
-When a ready instance's containers are stopped, `sb ensure` reports
-`instance_runtime_stopped` instead of presenting it as missing mount evidence;
-start the unchanged stack with `sb up --instance NAME`, then retry ensure.
+When a ready instance's containers are stopped, `sb ensure` and `sb apply` start
+them. If that fails, `sb ensure` reports `instance_runtime_stopped` with the start
+error and the command to rerun after you fix it.
 
 `./sb ensure --json` redacts every credential-shaped field, so `login_url`
 arrives as `?sandbox_autologin=[REDACTED]`. A local test harness that needs a

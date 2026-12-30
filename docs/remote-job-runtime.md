@@ -102,9 +102,10 @@ only says which project the job is listed under.
 - `--local`, `--workspace`, `--cwd-relative`, `--exact-project-dir` and the
   `--source-*` options are refused with `no_source_conflict`.
 
-The readiness check, the storage floor, the time limit, the output and
-`job-status`/`job-output` are the same as for other jobs. Nothing new is sent to the
-server, so no server update is needed for the option
+The readiness check, the time limit, the output and `job-status`/`job-output` are the
+same as for other jobs. With a storage floor, the job is refused with
+`remote_storage_floor` while the server's free space is below the floor. It reserves
+nothing. The option needs no server update, because nothing new is sent to the server
 ([0031](decisions/0031-jobs-without-a-source.md)). A server older than this version keeps
 the small workspace record of each such job.
 

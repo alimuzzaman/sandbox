@@ -25,6 +25,7 @@ from sandbox.cli_errors import Refusal
 from sandbox.jobs.artifacts import ArtifactNotFound
 from sandbox.jobs.registry import JobNotFound
 from sandbox.registry import CommandSpec, register_specs
+from sandbox.services.redaction import require_safe_argv
 
 
 def _die(message: str) -> None:
@@ -141,6 +142,7 @@ _SOURCE_OPTIONS = (
     ("source_dirty_digest", "--source-dirty-digest", None),
     ("source_content_digest", "--source-content-digest", None),
     ("materialization_source_root", "--materialization-source-root", None),
+    ("execution_policy_json", "--execution-policy-json", None),
     ("server_cli", "--server-cli", False),
 )
 
@@ -590,6 +592,9 @@ def cmd_job_start(_cfg, args) -> None:
         command = command[1:]
     if not command:
         _die("usage: ./sb job-start [target options] -- <argv...>")
+    no_source = bool(getattr(args, "no_source", False))
+    if no_source:
+        _require_no_source_options(args)
     server_cli = bool(getattr(args, 'server_cli', False))
     if server_cli:
         from sandbox.application.server_cli import capabilities, fixed_argv, validate_target_metadata
@@ -606,10 +611,7 @@ def cmd_job_start(_cfg, args) -> None:
         command = list(fixed_argv(command))
     elif getattr(args, 'kind', None) == 'server-cli':
         _die('server_cli_capability_unavailable: use the fixed server CLI contract')
-    no_source = bool(getattr(args, "no_source", False))
-    if no_source:
-        _require_no_source_options(args)
-    elif getattr(args, "remote", None) and not getattr(args, "local", False):
+    if not no_source and getattr(args, "remote", None) and not getattr(args, "local", False):
         _refuse_non_git_source(args)
     # Never invent a request_id on the remote-transport receiver path: an older
     # controller that omitted --request-id validates payload["request_id"] == None
@@ -728,6 +730,8 @@ def cmd_job_start(_cfg, args) -> None:
         owner = transport
         interval = 2.0
     else:
+        # The next check names the program, which may be the credential.
+        require_safe_argv(command)
         _require_local_executable(command, target.project_root,
                                   getattr(args, "cwd_relative", ".") or ".",
                                   as_json=bool(getattr(args, "json", False)))

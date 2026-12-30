@@ -366,6 +366,27 @@ class JobCliTests(unittest.TestCase):
         self.assertEqual(submitted, [])
         self.assertEqual(json.loads(output.getvalue())["code"], "executable_unavailable")
 
+    def test_a_credential_in_the_program_name_is_refused_before_it_can_be_printed(self):
+        from sandbox.services.redaction import CredentialLikeArgv
+        parser = __import__("argparse").ArgumentParser()
+        configure_start_parser(parser)
+        target = SimpleNamespace(kind="local", project_root="/project", remote_name=None,
+                                 workspace_label="default", runtime_policy={},
+                                 sources={"identity": "project:cli"})
+        for command in (("API_KEY=synthetic-fixture-value", "env"),
+                        ("definitely-not-a-real-binary-xyz", "--password", "synthetic-fixture-value")):
+            output = StringIO()
+            with self.subTest(command=command[0]), \
+                    patch("sandbox.commands.jobs_runtime.durable_job_dependencies", return_value={
+                        "target_service": SimpleNamespace(resolve=lambda _request: target),
+                        "job_service": SimpleNamespace(submit=self.fail)}), \
+                    redirect_stdout(output), redirect_stderr(output), \
+                    self.assertRaises(CredentialLikeArgv) as caught:
+                cmd_job_start(None, parser.parse_args(
+                    ["--project-dir", "/project", "--local", "--json", "--", *command]))
+            self.assertEqual(caught.exception.error_code, "credential_like_argv")
+            self.assertNotIn("synthetic-fixture-value", output.getvalue() + str(caught.exception))
+
     def _start_remote(self, *options, kind="remote"):
         """What ``job-start`` handed to the transport, its output, from a folder without Git."""
         parser = __import__("argparse").ArgumentParser()
@@ -414,7 +435,10 @@ class JobCliTests(unittest.TestCase):
 
     def test_start_without_a_source_refuses_options_that_need_one(self):
         for options in (("--workspace", "qa"), ("--cwd-relative", "src"), ("--source-commit", "a" * 40),
-                        ("--exact-project-dir",), ("--local",)):
+                        ("--source-identity", "sha256:a"), ("--source-dirty-digest", "b" * 64),
+                        ("--source-content-digest", "sha256:" + "c" * 64),
+                        ("--materialization-source-root", "/srv/a"), ("--execution-policy-json", "e30="),
+                        ("--server-cli",), ("--exact-project-dir",), ("--local",)):
             with self.subTest(options=options):
                 submitted, payload = self._start_remote("--no-source", *options)
                 self.assertEqual((submitted, payload["code"]), ([], "no_source_conflict"))

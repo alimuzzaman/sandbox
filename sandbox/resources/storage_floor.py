@@ -298,6 +298,24 @@ def remote_storage_floor_admission(remote: dict, target: str, *,
     return evaluate_storage_floor(payload, floor_gb=floor // GB)
 
 
+def remote_storage_floor_check(remote: dict, target: str) -> dict | None:
+    """The floor for a job that uploads nothing. None when no floor is set.
+
+    Nobody knows what its command writes, so only the free space of now counts. It
+    takes no lock and reserves nothing: a default reservation for each status check
+    would keep real work out. The reservations of others do not count either. They
+    fitted above the floor when they were made, and their jobs may have used the
+    space already.
+    """
+    floor = floor_bytes(remote)
+    if floor is None or floor > MAX_FLOOR_GB * GB:
+        return remote_storage_floor_admission(remote, target)  # Unset or invalid: no probe.
+    space = remote_free_space(remote, timeout=PROBE_TIMEOUT_SECONDS, target=target)
+    return evaluate_storage_floor(
+        dict(space, reserved_bytes=0, estimate_bytes=0, estimate_source="default"),
+        floor_gb=floor // GB)
+
+
 def remote_storage_floor_inspection(remote: dict, target: str, *, archive_bytes: int | None = None,
                                     multiplier: int = 3, timeout: int = 60,
                                     rexenv_data_root: str | None = None,
@@ -357,9 +375,12 @@ def remote_storage_floor_inspection(remote: dict, target: str, *, archive_bytes:
 
 def remote_free_space(remote: dict, *, timeout: int = 30,
                       rexenv_data_root: str | None = None,
-                      owned_native: bool = False) -> dict:
-    """Measure free space only (no estimate, no reservation) for heal."""
-    request = {"target": None, "floor_bytes": None, "default_estimate": 0,
+                      owned_native: bool = False, target: str | None = None) -> dict:
+    """Measure free space only (no estimate, no reservation).
+
+    ``target`` names the Sandbox home of the server, as a path in its ``deploy-src``.
+    """
+    request = {"target": target, "floor_bytes": None, "default_estimate": 0,
                "window_seconds": RESERVATION_WINDOW_SECONDS, "reservations": None,
                "measure_only": True}
     options = data_root_options(rexenv_data_root, owned_native)

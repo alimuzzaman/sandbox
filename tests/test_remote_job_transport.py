@@ -76,7 +76,7 @@ class RemoteJobTransportTests(unittest.TestCase):
                     [payload[key] for key in ("code", "retryable", "status", "acceptance")],
                     ["credential_like_argv", False, "refused", "not_accepted"])
 
-    def _submit_without_source(self, argv, *, respond=None, **fields):
+    def _submit_without_source(self, argv, *, respond=None, floor=None, **fields):
         """The one command sent for a ``--no-source`` job, and its receipt."""
         from sandbox.application.server_cli import no_source_job_dir
         folder = "/srv/sandbox/" + no_source_job_dir("project:remote")
@@ -100,7 +100,7 @@ class RemoteJobTransportTests(unittest.TestCase):
             deploy=lambda *_a, **_k: self.fail("a job without a source must upload nothing"),
             ssh_run=ssh_run, remote_sb_path=lambda _remote: "/srv/sandbox/tool/sb",
             readiness=lambda *_args: sent.append("readiness") or {},
-            remote_lookup=lambda _name: {"provisioned": True, "capabilities": [
+            remote_lookup=lambda _name: {"provisioned": True, "storage_floor_gb": floor, "capabilities": [
                 "job.exec", "job.execution-policy.v1", "job.acceptance-receipt.v1", "job.source-content.v1"]})
         submission = replace(JobSubmission(
             "exec", "/not-a-checkout", "project:remote", "remote", "no-source-" + "b" * 24, argv, 60,
@@ -122,6 +122,25 @@ class RemoteJobTransportTests(unittest.TestCase):
         self.assertNotIn("--materialization-source-root", words)
         self.assertNotIn("--source-commit", words)
         self.assertEqual(words[-3:], ["--", "docker", "ps"])
+
+    def test_the_storage_floor_also_stops_a_job_without_a_source(self):
+        from sandbox.resources import storage_floor
+        from sandbox.transports.remote_jobs import RemoteJobStorageFloorError
+        GB = storage_floor.GB
+        answer = {"status": "complete", "reserved_bytes": 0, "estimate_bytes": 0,
+                  "estimate_source": "default"}
+        for free, sent_count in ((5, 1), (25, 2)):
+            _folder, sent, submit = self._submit_without_source(("docker", "ps"), floor=20)
+            with self.subTest(free=free), patch.object(
+                    storage_floor, "_run_probe", return_value={**answer, "free_bytes": free * GB}):
+                if free < 20:
+                    with self.assertRaises(RemoteJobStorageFloorError) as caught:
+                        submit()
+                    payload = caught.exception.to_payload(remote="vps", operation="job-start")
+                    self.assertEqual(payload["code"], "remote_storage_floor")
+                else:
+                    submit()
+                self.assertEqual(len(sent), sent_count)
 
     def test_sb_in_a_job_without_a_source_is_the_servers_own_and_prepares_no_instance(self):
         _folder, sent, submit = self._submit_without_source(("sb", "job-list"))
@@ -1534,6 +1553,63 @@ class LostJobReplyTests(unittest.TestCase):
                 self.assertTrue(receipt["receipt_recovered"])
                 self.assertEqual(receipt["request_digest"], rows[0]["request_digest"])
                 self.assertEqual(self.verbs(), ["job-start", "job-list", "job-status"])
+
+    def test_a_job_without_a_source_is_recovered_and_a_repeat_is_the_same_job(self):
+        """The real server parser, job service and ledger; only ``ssh`` is replaced."""
+        import argparse
+        import shlex
+        from sandbox.application.server_cli import no_source_job_dir, no_source_job_label
+        from sandbox.application.target_service import TargetService
+        from sandbox.commands import jobs_runtime
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        folder = home / no_source_job_dir(self.PROJECT)
+        folder.mkdir(parents=True)
+        targets = TargetService(config_loader=lambda root, **_kwargs: {"root": root, "runtime": {}},
+                                remote_lookup=lambda _name: None)
+        rows, lost = [], [True]
+        ledger = self.ssh
+
+        def server(record, command, **kwargs):
+            if "job-start" not in command:
+                return ledger(record, command, **kwargs)
+            self.calls.append(("job-start", record["ssh_host"]))
+            parser = argparse.ArgumentParser()
+            jobs_runtime.configure_start_parser(parser)
+            words, output = shlex.split(command), io.StringIO()
+
+            def submit(item):
+                row, replay = self.repository.accept(item)
+                if not replay:
+                    row = self.repository.transition(row["job_id"], "queued")
+                rows.append(row["job_id"])
+                return self.service._accepted(row, replay=replay)
+            with patch.object(jobs_runtime, "durable_job_dependencies", return_value={
+                    "target_service": targets, "job_service": SimpleNamespace(submit=submit, get=None)}), \
+                    contextlib.redirect_stdout(output):
+                jobs_runtime.cmd_job_start(None, parser.parse_args(words[words.index("job-start") + 1:]))
+            self.job_id = rows[-1]
+            if lost[0]:
+                raise subprocess.TimeoutExpired("fixture", 1)
+            return SimpleNamespace(returncode=0, stdout=output.getvalue(), stderr="")
+        from sandbox.config.runtime import resolve_execution_policy
+        policy = resolve_execution_policy({}, workspace="unit", timeout_seconds=90)
+        client = replace(
+            self.client, kind="exec", argv=("sh", "-c", "true"), workspace_label=no_source_job_label("once"),
+            deadline_seconds=policy.deadline_seconds, deadline_source=policy.deadline_source,
+            deadline_reminder=policy.deadline_reminder, stall_seconds=policy.stall_seconds,
+            execution_profile=policy.execution_profile, execution_policy_provenance=policy.provenance)
+        from sandbox.application import job_wait
+        job_wait._own_request_ids["once"] = os.getpid()
+        with patch.object(self.transport, "ssh_run", server), \
+                patch.object(self.transport, "remote_sb_path", lambda _remote: f"{home}/sb-src/sb"):
+            receipt = self.transport.submit(client, without_source=True)
+            self.assertTrue(receipt["receipt_recovered"])
+            self.assertEqual(self.verbs(), ["job-start", "job-list", "job-status"])
+            self.assertEqual(receipt["workspace_path"], str(folder))
+            lost[0] = False
+            again = self.transport.submit(client, without_source=True)
+        self.assertEqual((again["job_id"], again["idempotent_replay"]), (receipt["job_id"], True))
+        self.assertEqual(rows, [receipt["job_id"]] * 2)
 
     def test_lost_conflict_after_server_output_profile_change_stays_unknown(self):
         from sandbox.jobs.registry import RequestIdConflict

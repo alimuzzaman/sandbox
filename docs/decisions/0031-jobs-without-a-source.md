@@ -54,6 +54,10 @@ the server's user.
 - **Chosen:** the workspace record of such a job is dropped with the job, as for
   server CLI commands (`forget_request_workspace`). It must match kind, label and
   the project's folder.
+- **Chosen:** the storage floor holds for the free space of now. Such a job takes no
+  lock and reserves nothing: an upload reserves 5 GB for 45 minutes by default, so a
+  few status checks would keep real jobs out. The reservations of other jobs do not
+  count, because those jobs may have used the space already.
 - **Rejected:** the shared `runtime/hosting/here` folder. The fixed host commands
   write nothing there; any other command may, and projects would see each other's
   files.
@@ -67,6 +71,9 @@ the server's user.
 ## Invariants / Traps
 
 - The readiness gate, the argument checks and the request id apply as for any job.
+- The storage floor is checked in `_submit_deployed`, because the upload, where other
+  jobs are checked, does not run. A server CLI command is not checked: it is needed to
+  clean up a full server.
 - `deployed is None` in `_submit_deployed` means "no source" for both kinds. Only a
   server CLI command runs in `here`.
 - `sb` as the command is replaced by the server's `sb`, and no `ensure` runs.

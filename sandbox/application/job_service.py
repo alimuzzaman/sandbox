@@ -1945,6 +1945,7 @@ class JobService:
         from contextlib import ExitStack
         from sandbox.workspaces.content import checkout_guard, verify_content
         for item in submissions:
+            require_safe_argv(item.argv)  # Before the parent and its first children are recorded.
             _require_measured_materialization(item)
         with ExitStack() as stack:
             roots = sorted({item.project_root for item in submissions if item.source.content_digest is not None})

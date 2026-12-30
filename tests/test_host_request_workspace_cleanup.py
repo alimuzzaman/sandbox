@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+from dataclasses import replace
 from pathlib import Path
 
 from sandbox.application.job_service import JobService
@@ -118,6 +119,13 @@ class RequestWorkspaceCleanupTests(unittest.TestCase):
                          ["workspace_record"])
         self.assertEqual(self.traces(), self.before)
         self.assertEqual((folder / "report.txt").read_text(), "kept")
+        first, record = self.job("again", kind="exec", label=label, root=folder)
+        retry, _same = self.job("retry", kind="exec", label=label, root=folder, finished=False, retry_of=first)
+        self.service.cleanup(first)
+        self.assertIsNotNone(self.index.get(record.workspace_id))  # The retry still runs with it.
+        self.finish(retry)
+        self.service.retention_sweep(retention_days=0)
+        self.assertEqual(self.traces(), self.before)
         other = self.home / no_source_job_dir("another project")
         other.mkdir()
         for name, fields in (("two", {"kind": "test", "root": folder}), ("three", {"root": other}),
@@ -136,6 +144,18 @@ class RequestWorkspaceCleanupTests(unittest.TestCase):
         with self.assertRaises(CredentialLikeArgv) as caught:
             self.service.submit(submission)
         self.assertNotIn("synthetic-fixture", str(caught.exception))
+        self.assertEqual(self.traces(), self.before)
+
+    def test_a_local_matrix_with_a_credential_like_command_records_nothing(self):
+        from sandbox.services.redaction import CredentialLikeArgv
+        safe = JobSubmission(
+            kind="exec", project_root=str(self.here), project_identity="p" * 8, target_kind="local",
+            remote_name=None, workspace_label="a", argv=("true",), deadline_seconds=60,
+            source=SourceIdentity("s"), workspace_mode="isolated")
+        unsafe = replace(safe, workspace_label="b", argv=("run", "--password", "synthetic-fixture"))
+        with self.assertRaises(CredentialLikeArgv):
+            self.service.submit_matrix([safe, unsafe])
+        self.assertEqual(self.jobs.connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
         self.assertEqual(self.traces(), self.before)
 
     def test_a_folder_with_other_files_is_kept(self):

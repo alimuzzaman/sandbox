@@ -98,6 +98,21 @@ class AdmissionTest(unittest.TestCase):
         self.assertFalse(decision["ok"])
         self.assertEqual(decision["reason"], "measurement_unavailable")
 
+    def test_a_job_without_a_source_needs_only_the_free_space_of_now(self):
+        remote, target = {"storage_floor_gb": 30}, "/h/deploy-src/x"
+        for free, admitted in ((30, True), (29, False), (None, False)):
+            with self.subTest(free=free), mock.patch.object(
+                    sf, "_run_probe", return_value=free and probe(free * GB)) as run:
+                self.assertIs(sf.remote_storage_floor_check(remote, target)["ok"], admitted)
+                request = run.call_args.args[1]
+                self.assertEqual((request["measure_only"], request["target"]), (True, target))
+        with mock.patch.object(sf, "_run_probe") as run:
+            for unset in ({}, {"storage_floor_gb": 0}):
+                self.assertIsNone(sf.remote_storage_floor_check(unset, target))
+            for invalid in ("30", -1, True, sf.MAX_FLOOR_GB + 1):
+                self.assertIs(sf.remote_storage_floor_check({"storage_floor_gb": invalid}, target)["ok"], False)
+        run.assert_not_called()
+
     def test_ambiguous_output_refuses(self):
         out = json.dumps(probe(80 * GB)) + "\n" + json.dumps(probe(80 * GB))
         with mock.patch.object(sf, "ssh_run", return_value=SimpleNamespace(
@@ -595,6 +610,28 @@ class ReadOnlyInspectionTests(unittest.TestCase):
         with contextlib.redirect_stdout(output), mock.patch.object(sf, 'ssh_run', side_effect=AssertionError('no network')):
             exec(sf._PROGRAM, {"REQUEST": request})
         return json.loads(output.getvalue())
+
+    def test_the_check_for_a_job_without_a_source_writes_nothing_on_the_server(self):
+        import contextlib, io, tempfile
+        from pathlib import Path
+
+        def run(_remote, command, **_kwargs):
+            import shlex
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exec(shlex.split(command)[2], {})
+            return SimpleNamespace(returncode=0, stdout=output.getvalue())
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sf, "ssh_run", run):
+            root = Path(tmp)
+            (root / "deploy-src" / "project").mkdir(parents=True)
+            # Ubuntu's default umask; the stricter inspection refuses it.
+            (root / "runtime" / "resources").mkdir(parents=True)
+            (root / "runtime" / "resources").chmod(0o775)
+            before = list(root.rglob("*"))
+            decision = sf.remote_storage_floor_check(
+                {"storage_floor_gb": 1}, str(root / "deploy-src" / "no-source"))
+            self.assertIs(decision["ok"], decision["free_bytes"] >= GB)
+            self.assertEqual(list(root.rglob("*")), before)
 
     def test_empty_home_has_no_created_files(self):
         import tempfile

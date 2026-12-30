@@ -1603,7 +1603,13 @@ class RemoteJobTransport:
                 exc.server_cli_not_submitted = True
                 exc.server_cli_failed_step = "here_folder"
                 raise
-            workspace_path = str(PurePosixPath(sb_path).parent.parent / folder)
+            home = PurePosixPath(sb_path).parent.parent
+            workspace_path = str(home / folder)
+            if submission.kind != KIND:
+                from sandbox.resources.storage_floor import remote_storage_floor_check
+                floor = remote_storage_floor_check(remote, str(home / "deploy-src" / "no-source"))
+                if floor is not None and floor["ok"] is not True:
+                    raise RemoteJobStorageFloorError(floor)
             expected_source = deployed_source(dict(
                 identity="sha256:" + hashlib.sha256(workspace_path.encode()).hexdigest()))
             source_args = list(NO_SOURCE_JOB_ARGS)

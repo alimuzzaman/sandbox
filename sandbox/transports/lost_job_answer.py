@@ -67,7 +67,7 @@ def retained_submission(submission, argv: list[str], source: dict, workspace_pat
         workspace_label=submission.workspace_label, argv=tuple(argv),
         deadline_seconds=submission.deadline_seconds,
         source=SourceIdentity(source["identity"], source["commit"], source["dirty_digest"],
-                              source["content_digest"]),
+                              source.get("content_digest")),  # None without a checkout
         request_id=submission.request_id, cwd_relative=submission.cwd_relative,
         execution_profile=submission.execution_profile, output_profile=submission.output_profile,
         output_profile_definition=output_profile_definition,

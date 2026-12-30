@@ -7045,6 +7045,9 @@ def _validate_apply_source(validated: dict) -> str:
         if status.stdout.strip():
             raise hosting.HostingError(
                 f"{validated['environment']} requires a clean working tree"
+                f"{remote.changed_files_text(status.stdout)}; an apply "
+                "deploys the commit only, so commit these files, move them out of the checkout or "
+                "add them to .gitignore"
             )
     return branch
 
@@ -7449,7 +7452,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         require_clean = validated["deploy"]["require_clean"]
         if require_clean and (diff or untracked):
             raise hosting.HostingError(
-                f"{validated['environment']} working tree changed before source staging")
+                f"{validated['environment']} working tree changed before source staging"
+                f"{remote.changed_files_text(diff_text=diff, untracked=untracked)}")
         source_snapshot = remote.snapshot_dirty_overlay(
             validated["project_root"], diff, untracked,
             max_files=_HOST_SOURCE_SNAPSHOT_MAX_FILES,
@@ -7552,14 +7556,15 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         raise
     if source_artifact['kind'] == 'git_subtree':
         sha = push_host_commits(entry, source_checkout, target, branch,
-            source_ref=published_commit, resolved_sha=published_commit)
+            source_ref=published_commit, resolved_sha=published_commit, progress=progress)
     else:
         # A stack publishes to the immutable sandbox-source-<sha> ref, so a
         # force-pushed PR branch never reads as a diverged deploy branch.
         stack_source = bool(validated.get("stack"))
         sha = push_host_commits(entry, validated['project_root'], target,
             None if stack_source else branch,
-            resolved_sha=published_commit, source_root=None, allow_detached=stack_source)
+            resolved_sha=published_commit, source_root=None, allow_detached=stack_source,
+            progress=progress)
     if sha != published_commit:
         _release_host_apply_reservation(entry, reservation)
         raise _HostSourceArtifactError('source_artifact_mismatch')

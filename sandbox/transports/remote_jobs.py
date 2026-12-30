@@ -149,6 +149,12 @@ class RemoteJobSourceNotGitCheckout(RemoteJobTransportError):
     retryable = False
 
 
+class RemoteJobSourcePushTimeout(RemoteJobTransportError):
+    """The source push hit its limit; no job was accepted."""
+
+    code = "remote_push_timeout"
+
+
 class RemoteJobSourceCommitConflict(RemoteJobTransportError):
     """``--source-commit`` names a tree other than the one a deploy would upload."""
 
@@ -193,7 +199,7 @@ def require_source_commit_matches_tree(project_root: str, commit: str | None) ->
     """
     if not commit or not os.path.isdir(project_root):
         return None  # A missing directory is the deploy's refusal to make.
-    from sandbox.core._remote import git_environment
+    from sandbox.core._remote import changed_files_text, current_files_command, git_environment
 
     def git(*argv: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", *argv], cwd=project_root, env=git_environment(),
@@ -205,7 +211,9 @@ def require_source_commit_matches_tree(project_root: str, commit: str | None) ->
     if dirty.stdout.strip():
         raise RemoteJobSourceCommitConflict(
             "--source-commit was given but the working tree has uncommitted tracked or "
-            "untracked changes; commit or remove them, or drop --source-commit")
+            f"untracked changes{changed_files_text(dirty.stdout)}; drop "
+            "--source-commit to send the current files, or commit or remove them. "
+            f"`{current_files_command()}` sends them without Git")
     head = git("rev-parse", "--verify", "--quiet", "HEAD^{commit}").stdout.strip()
     wanted = git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}").stdout.strip()
     if not wanted or wanted != head:
@@ -1096,6 +1104,8 @@ class RemoteJobTransport:
             RemoteHomeResolutionTimeout,
             RemotePushTimeout,
             SourceNotGitCheckout,
+            current_files_command,
+            push_limit_advice,
             remote_push_timeout_for_deadline,
             require_git_checkout,
         )
@@ -1105,7 +1115,7 @@ class RemoteJobTransport:
         caught = False
         floor_decision = None
         timed_out = False
-        timeout_seconds = None
+        push_expired = None
         decision = None
         source_refusal = None
         home_timeout = None
@@ -1144,7 +1154,7 @@ class RemoteJobTransport:
             timed_out = True
         except RemotePushTimeout as exc:
             timed_out = True
-            timeout_seconds = exc.timeout_seconds
+            push_expired = (exc.timeout_seconds, exc.sent)
         except RemoteHomeResolutionTimeout as exc:
             home_timeout = remote_timeout_error(exc)
         except SourceNotGitCheckout as exc:
@@ -1157,15 +1167,18 @@ class RemoteJobTransport:
         if timed_out:
             # Raise after leaving the handler so the private subprocess
             # exception is not retained as the public exception context.
-            suffix = (
-                f" after {timeout_seconds} seconds"
-                if timeout_seconds is not None else ""
-            )
-            raise RemoteJobTransportError(
-                "remote source deployment timed out"
-                f"{suffix} before job acceptance; "
-                "retry with --local or inspect the remote deployment state before replaying"
-            ) from None
+            if push_expired is None:
+                raise RemoteJobTransportError(
+                    "remote source deployment timed out before job acceptance; "
+                    "retry with --local or inspect the remote deployment state before replaying"
+                ) from None
+            limit, sent = push_expired
+            raise RemoteJobSourcePushTimeout(
+                f"remote source deployment timed out after {limit} seconds before job acceptance; "
+                + (f"Git had sent {sent}; " if sent else "")
+                + push_limit_advice(limit, "--timeout SECONDS")
+                + "; for a command that needs only the current files, "
+                f"`{current_files_command()}` sends them without Git history") from None
         if floor_decision is not None:
             raise RemoteJobStorageFloorError(floor_decision) from None
         if caught:

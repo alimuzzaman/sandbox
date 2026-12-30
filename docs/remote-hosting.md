@@ -143,9 +143,26 @@ The remote-home preflight and Git push budget both default to 120 seconds. The
 home is resolved once before any deploy-target mutation. For a large first-time transfer,
 set a bounded value explicitly with `--deploy-timeout SECONDS` (1-3600). Remote
 test/job submissions derive the same budget from their job deadline, retaining
-a 120-second minimum and a 3600-second cap. A push timeout is reported as a
-handled, command-free error; inspect the remote deployment state before replaying
-because the final state is unknown.
+a 120-second minimum and a 3600-second cap.
+
+`sb host apply`, `sb host preview` and `sb deploy` inside a durable job
+(`sb job-start --local --timeout SECONDS -- ./sb host apply ...`) derive the push
+budget from the time that job has left, minus 60 seconds for the report, with the
+same minimum and cap. `--deploy-timeout` still wins for `sb deploy`. Outside a job
+the budget is 120 seconds. A joined remote copies the source on the server and
+keeps its own 300-second limit.
+
+A push that takes longer than 15 seconds reports on stderr what Git has sent, at
+doubling intervals, so an hour-long push prints about eight lines. JSON output on
+stdout is unchanged. A push timeout has the code `remote_push_timeout`. The error
+names the limit, what Git had sent and the option that raises the limit; with
+`--json`, `sb host apply` also returns `detail.timeout_seconds` and `detail.sent`.
+Inspect the remote deployment state before replaying, because the final state is
+unknown.
+
+The first push of a project sends its full Git history. `sb run --remote NAME
+--project-dir DIR -- COMMAND` sends only the current files, so use it for a test or
+build that does not need a deploy. See [quick-run.md](quick-run.md).
 
 Runtime source uploads used by confirmed `remote provision`, `remote up`, and
 `remote service migrate` default to 300 seconds. Set their SSH upload budget

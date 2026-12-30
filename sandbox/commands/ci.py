@@ -1164,6 +1164,10 @@ def cmd_ci(cfg, args) -> None:
     if action == "preflight":
         from sandbox.ci.workflow import WorkflowError, preflight
         project_root = getattr(args, "project_dir", None) or str(wf_path.parent.parent.parent if ".github" in wf_path.parts else Path.cwd())
+        if getattr(args, "remote", None):
+            # A remote run pushes a commit, so it would refuse this folder.
+            from sandbox.commands.jobs_runtime import _refuse_non_git_source
+            _refuse_non_git_source(args, operation="ci-preflight", project_dir=project_root)
         try:
             result = preflight(project_root, wf_path, selected_jobs=getattr(args, "jobs", None),
                 accepted_differences=getattr(args, "accepted_differences", None), safe_mode=not getattr(args, "allow_deploy", False))

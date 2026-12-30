@@ -30,7 +30,18 @@ snapshot of uncommitted files. A named branch is pushed under its own name. A
 detached `HEAD` (the usual `git worktree add --detach` PR-review checkout) is
 pushed to an immutable `sandbox-source-<sha>` ref, so no branch has to be
 checked out. A project directory that is not a git checkout with a commit is
-refused with a message that says so; use `--local` for those.
+refused with `source_not_git_checkout` before anything is sent, also by
+`sb ci preflight --remote`. Use `--local`, or
+`sb run --remote NAME --project-dir DIR -- COMMAND`, which sends the current files
+without Git and runs the command in a container.
+
+`--source-commit` and `--source-ref` need a checkout without uncommitted changes.
+The refusal names up to five changed files. Drop the option to send the current
+files, or commit them.
+
+The push limit follows `--timeout`, from 120 to 3600 seconds. A push that reaches it
+fails with `remote_push_timeout`, which names the limit and what Git had sent. No job
+is accepted then.
 
 On a joined remote that names `job.staged-source.v1`, a single job (`job-start`, `exec`,
 `test`) does not use the shared checkout below. The commit is pushed to a ref of that start,

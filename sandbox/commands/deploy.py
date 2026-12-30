@@ -119,6 +119,8 @@ def _deploy_error_code(error: BaseException, source_ref: str | None) -> str:
         return sr.RemoteBranchDiverged.error_code
     if isinstance(error, sr.RemoteHomeResolutionTimeout):
         return sr.RemoteHomeResolutionTimeout.error_code
+    if isinstance(error, sr.RemotePushTimeout):
+        return sr.RemotePushTimeout.error_code
     from sandbox.config.public_domain import PublicDomainConfigError
     if isinstance(error, PublicDomainConfigError):
         return PublicDomainConfigError.code
@@ -201,7 +203,7 @@ def _cmd_deploy(cfg, args) -> None:
         raw_deploy_timeout = None
     try:
         deploy_timeout = sr.normalize_remote_push_timeout(
-            sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS
+            (sr.remote_push_timeout_for_current_job() or sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS)
             if raw_deploy_timeout is None else raw_deploy_timeout
         )
     except ValueError as exc:
@@ -491,6 +493,8 @@ def _cmd_deploy(cfg, args) -> None:
             raise SystemExit(1)
         return
     except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as e:
+        if isinstance(e, sr.RemotePushTimeout):
+            e = e.advised("sb deploy --deploy-timeout SECONDS")
         if attempt is not None and attempt.operation['finished_at'] is None:
             try:
                 delivery_summary = attempt.finish(False, phase=attempt.operation['phase'])

@@ -2,7 +2,7 @@
 id: 0014
 title: Remote jobs accept a runtime behind the global protocol when the job payloads are unchanged
 status: proposed
-updated: 2026-12-29
+updated: 2026-12-30
 paths:
   - sandbox/remote_runtime/verdict.py
   - sandbox/remote_runtime/shapes.py
@@ -161,3 +161,4 @@ mode, no change to checks that bind a remote-written artifact to its writer
   labels on protocol 40 output pages, controller transport options, and the CLI
   parser flags for managed desktop and negotiated inbox sharing. Retain
   every field of the inline artifact response and all remote argv flags.
+- 2026-12-30: decision 0030 adds the verb `server.cli` for joined host commands.

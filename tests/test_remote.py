@@ -2314,13 +2314,20 @@ class TestUploadRuntimeSource(unittest.TestCase):
                         if mutation == "tracked": tracked.write_text("v2")
                         elif mutation == "untracked": (root / "untracked.txt").write_text("x")
                         else: tracked.unlink()
-                        with self.assertRaisesRegex(RuntimeError, "dirty"):
+                        name = "untracked.txt" if mutation == "untracked" else "tracked.txt"
+                        with self.assertRaisesRegex(RuntimeError, f"dirty.*Changed: {name}[.]"):
                             remote_cmd._assert_clean_source_revision(revision)
                         # Restore only this fixture's known tracked file.
                         tracked.write_text("v1")
                         (root / "untracked.txt").unlink(missing_ok=True)
                 with self.assertRaisesRegex(RuntimeError, "revision changed"):
                     remote_cmd._assert_clean_source_revision("b" * 40)
+
+    def test_dirty_paths_are_bounded_and_control_characters_are_quoted(self):
+        porcelain = b"R  new.txt\0old.txt\0" + b"".join(b"?? f%d\0" % i for i in range(6)) + b" M a\x1b[31m\0"
+        text = remote_cmd._changed_paths(porcelain)
+        self.assertEqual(text, "new.txt, f0, f1, f2, f3 and 3 more")
+        self.assertNotIn("\x1b", remote_cmd._changed_paths(b" M a\x1b[31m\0"))
 
     @patch.object(sr, "ssh_process")
     def test_uploaded_archive_bytes_are_bound_to_exact_clean_sha(self, ssh_process):

@@ -40,7 +40,9 @@ CAUSES = {
         _RETRY, True),
     "remote_runtime_revision_mismatch": Cause(
         "the server's installed runtime cannot serve this controller",
-        _STATUS + "; if it reports a mismatch, sb remote service migrate {remote} --confirm"),
+        "run sb remote service status {remote}: compatibility.state protocol_newer means the server is "
+        "older, protocol_too_old means this checkout is; for an older server, "
+        "sb remote service migrate {remote} --plan shows what an update replaces"),
     "remote_swap_protocol_mismatch": Cause(
         "the server's control service does not speak the needed protocol",
         _STATUS + "; if it reports a mismatch, sb remote service migrate {remote} --confirm"),

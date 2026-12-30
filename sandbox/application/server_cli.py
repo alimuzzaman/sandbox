@@ -322,6 +322,24 @@ def _command_head(values: tuple[str, ...]) -> tuple[str, ...]:
     return values[index:]
 
 
+# The control verb whose recorded protocol admits an older runtime (decision 0030).
+ADMISSION_VERB = 'server.cli'
+# `sb host` actions the installed CLI has served unchanged since that protocol.
+_ADMITTED_HOST_ACTIONS = frozenset({
+    'plan', 'status', 'diagnose', 'recover', 'retire-delivery', 'refresh-front-door', 'destroy',
+    'apply', 'stack', 'follow', 'tailnet-name'})
+
+
+def _admission_verb(argv) -> str | None:
+    """The verb for one submitted command, or None to keep the global rule."""
+    try:
+        head = _command_head(tuple(argv))
+    except ServerCLIUnavailable:
+        return None
+    return (ADMISSION_VERB if head[:1] == ('host',) and len(head) > 1
+            and head[1] in _ADMITTED_HOST_ACTIONS else None)
+
+
 def _command_argv(argv) -> tuple[str, ...]:
     values = validate_argv(tuple(argv))
     if values[0] in {'sb', 'sandbox'} or Path(values[0]).is_absolute():
@@ -801,7 +819,8 @@ def _dispatch_server_cli_selected(remote_name, entry, submission, *, clock, sour
     from sandbox.resources.context import authenticated_target_identity
     clock.lap('identity')
     budget = {} if deadline is None else {'budget_seconds': admission_time_left(deadline, 15)}
-    identity = authenticated_target_identity(remote_name, **budget)
+    identity = authenticated_target_identity(remote_name, **budget,
+                                             verb=_admission_verb(submission.argv))
     # A fresh identity read may have safely reconnected the observed revision
     # cache. Use that current registration, preserving the original owner pin.
     budget = {} if deadline is None else {'budget_seconds': admission_time_left(deadline, 15)}

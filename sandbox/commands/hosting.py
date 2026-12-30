@@ -3860,10 +3860,19 @@ def _control_dns_failure(exc: BaseException) -> str:
     return ""
 
 
-def _target_identity_unavailable(exc: BaseException) -> RecoveryAuthorityError:
+def _identity_failure(exc: BaseException, remote_name: str) -> str:
+    """The cause of a failed identity read, from fixed texts; never the error's own."""
     detail = _control_dns_failure(exc)
+    if detail:
+        return detail
+    from sandbox.application.server_cli_exec_cause import CAUSES, failure_cause
+    return (f"{CAUSES[failure_cause(exc)].text} ({type(exc).__name__}); check it with "
+            f"`{shlex.join(['./sb', 'remote', 'service', 'status', remote_name])}`")
+
+
+def _target_identity_unavailable(exc: BaseException, remote_name: str) -> RecoveryAuthorityError:
     return RecoveryAuthorityError(
-        "recovery_target_identity_unavailable" + (f": {detail}" if detail else ""))
+        f"recovery_target_identity_unavailable: {_identity_failure(exc, remote_name)}")
 
 
 def _authenticated_machine_identity(remote_name: str, *, allow_partial: bool = False) -> str:
@@ -3878,9 +3887,9 @@ def _authenticated_machine_identity(remote_name: str, *, allow_partial: bool = F
     except RemoteProtocolError as exc:
         if exc.code == "remote_runtime_revision_mismatch":
             raise
-        raise _target_identity_unavailable(exc) from exc
+        raise _target_identity_unavailable(exc, remote_name) from exc
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise _target_identity_unavailable(exc) from exc
+        raise _target_identity_unavailable(exc, remote_name) from exc
 
 
 @contextmanager
@@ -4102,12 +4111,12 @@ def _host_recovery_eligibility(validated: dict, remote_name: str, *, apply_args=
         if exc.code == "remote_runtime_revision_mismatch":
             failures.append("remote_runtime_revision_mismatch")
         else:
-            identity_error = _control_dns_failure(exc)
-            failures += (["control_dns_record_missing"] if identity_error else [])
+            identity_error = _identity_failure(exc, remote_name)
+            failures += (["control_dns_record_missing"] if _control_dns_failure(exc) else [])
             failures.append("recovery_target_identity_unavailable")
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
-        identity_error = _control_dns_failure(exc)
-        failures += (["control_dns_record_missing"] if identity_error else [])
+        identity_error = _identity_failure(exc, remote_name)
+        failures += (["control_dns_record_missing"] if _control_dns_failure(exc) else [])
         failures.append('recovery_target_identity_unavailable')
     try:
         _validate_apply_source(validated)
@@ -11073,15 +11082,15 @@ def _cmd_host(cfg, args) -> None:
             die(str(exc))
         eligibility = _host_recovery_eligibility(validated, args.remote, apply_args=args)
         if eligibility.get("code") == "remote_runtime_revision_mismatch":
-            eligibility["remedies"] = _runtime_mismatch_remedies(args.remote)
+            eligibility["message"], eligibility["remedies"] = _runtime_mismatch_details(args.remote)
         if not eligibility["eligible"]:
             if args.json:
                 print(json.dumps({"ok": False, **eligibility}, sort_keys=True))
                 raise SystemExit(1)
             if eligibility["code"] == "remote_runtime_revision_mismatch":
-                die(eligibility["code"] + "; controller runtime revision does not match remote; "
-                    "run from a checkout matching the remote revision (`./sb remote service status` "
-                    "shows it), or: " + "; then ".join(eligibility.get("remedies") or ()))
+                die(eligibility["code"] + "; " + eligibility["message"])
+            if eligibility["code"] in {"control_dns_record_missing", "recovery_target_identity_unavailable"}:
+                die(eligibility["code"] + "; " + eligibility["target_identity_error"])
             if eligibility["code"] == "recovery_job_evidence_unavailable":
                 die(eligibility["code"] + "; this durable job's own record could not be read from "
                     "the host's job registry before the admission deadline, so nothing was applied. "
@@ -11655,14 +11664,16 @@ def _host_predispatch_policy(args) -> bool:
             or (action in {"status", "diagnose"} and bool(getattr(args, "name", None) or getattr(args, "target", None))))
 
 
-def _runtime_mismatch_remedies(remote_name: str) -> list[str]:
-    """The shared spec 061 remedies for this remote's live verdict, never a blind
-    ``remote up``: that would overwrite a shared server's code line."""
+def _runtime_mismatch_details(remote_name: str) -> tuple[str, list[str]]:
+    """The refusal text and the shared spec 061 remedies for this remote's live
+    verdict, never a blind ``remote up``: that would overwrite a shared server's
+    code line."""
+    from sandbox.resources.runtime_mismatch import mismatch_message
     from sandbox.remote_runtime.refusal import remedies_for, remote_name_or_none
     from sandbox.remote_runtime.verdict import UNKNOWN, Verdict, admitted
     name = remote_name_or_none(remote_name)
     if name is None:
-        return []
+        return mismatch_message(None), []
     try:
         status = remote.remote_runtime_status_for_operation(remote.get_remote(name))
     except Exception:  # noqa: BLE001 -- an unreadable state is the unknown verdict
@@ -11670,7 +11681,8 @@ def _runtime_mismatch_remedies(remote_name: str) -> list[str]:
     _, state = admitted(status)
     if status is None:
         state = UNKNOWN
-    return remedies_for(Verdict(state, False, "host_apply_refused", None, None, None, None), name)
+    return (mismatch_message(status, name, state=state),
+            remedies_for(Verdict(state, False, "host_apply_refused", None, None, None, None), name))
 
 
 def _cmd_host_status_all(args) -> None:

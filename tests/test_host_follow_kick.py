@@ -341,7 +341,7 @@ class CommandTests(unittest.TestCase):
                 server_cli.dispatch_server_cli("box", ["host", "follow", "kick", "--name", "dev", "--json"],
                     project_dir=root, request_id="original-kick", timeout_seconds=120,
                     without_source=True, deadline=deadline)
-        observe_identity.assert_called_once_with("box", budget_seconds=5.0)
+        observe_identity.assert_called_once_with("box", budget_seconds=5.0, verb="server.cli")
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(timeout == 5.0 and until == deadline for _, timeout, until in calls))
         self.assertEqual(remote_path.call_args.kwargs, {"deadline": deadline})

@@ -127,7 +127,7 @@ class EnableTests(CliCase):
             payload = self.run_cli("--remote", "r1", "--enable", "--confirm")
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"]["code"], "runtime_revision_mismatch")
-        self.assertIn("sb remote service migrate r1 --confirm", payload["error"]["message"])
+        self.assertIn("./sb remote service migrate r1 --plan", payload["error"]["message"])
         self.assertEqual(self.transport.requests, [])
 
     def test_strict_mode_enables_at_the_exact_revision(self):

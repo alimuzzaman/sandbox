@@ -192,8 +192,12 @@ class RuntimeMismatchRemedyTests(unittest.TestCase):
                     patch.object(hosting_cmd.remote, "get_remote", return_value={}), \
                     patch.object(hosting_cmd.remote, "remote_runtime_status_for_operation",
                                  return_value=status):
-                self.assertEqual(hosting_cmd._runtime_mismatch_remedies("box"), expected)
-        self.assertEqual(hosting_cmd._runtime_mismatch_remedies("Bad Name"), [])
+                self.assertEqual(hosting_cmd._runtime_mismatch_details("box")[1], expected)
+                message = hosting_cmd._runtime_mismatch_details("box")[0]
+                self.assertEqual(message.count("./sb "), 1, message)
+                if status is not None and status["compatibility"]["state"] == "protocol_too_old":
+                    self.assertNotIn("migrate", message)
+        self.assertEqual(hosting_cmd._runtime_mismatch_details("Bad Name")[1], [])
         source = (ROOT / "sandbox" / "commands" / "hosting.py").read_text()
         self.assertNotIn("update the remote with: ./sb remote up", source)
 

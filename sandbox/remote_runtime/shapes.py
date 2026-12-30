@@ -120,6 +120,15 @@ VERB_SOURCES = {
         "sandbox/transports/remote_workspaces.py",
     ) + RUNTIME_PRODUCERS,
 }
+# ``server.cli`` is the joined owner path (decision 0030): ``host exec`` and the
+# ``host`` commands sent as one retained server job. It submits and reads through
+# the job transport, so it depends on every ``job.exec`` source as well.
+VERB_SOURCES["server.cli"] = VERB_SOURCES["job.exec"] + (
+    "sandbox/application/server_cli.py",
+    "sandbox/application/server_cli_exec.py",
+    "sandbox/application/server_cli_capture.py",
+    "sandbox/application/server_cli_targets.py",
+)
 
 # Further modules whose CLI flags count for a verb: the commands that build
 # the remote argv of a readiness-gated job, and the runtime parsers that read
@@ -139,6 +148,9 @@ VERB_ARGV_SOURCES = {
         "mcp/wp-server/tools/wp.py",
     ),
 }
+# Flags the controller itself adds to a sent ``host`` command are gated by a
+# contract name in ``job-capabilities``, never by this list.
+VERB_ARGV_SOURCES["server.cli"] = VERB_ARGV_SOURCES["job.exec"]
 
 # Bumped when the fingerprint method changes (not the payloads): a manifest
 # recorded with an older format may be re-recorded under the same protocol.
@@ -385,7 +397,7 @@ def verb_flags(verb: str, root: Path = ROOT) -> list[str]:
     for path in VERB_SOURCES[verb] + VERB_ARGV_SOURCES.get(verb, ()):
         flags: set[str] = set()
         _flags(ast.parse((root / path).read_text(encoding="utf-8")), flags, _EMBEDDED_DEPTH)
-        if verb == "job.exec" and path == "sandbox/cli.py":
+        if path == "sandbox/cli.py":
             # A local web launch and a separately negotiated sharing command.
             # An occurrence in any remote argv builder still counts.
             flags.difference_update({"--desktop-managed", "--inbox"})
@@ -417,6 +429,18 @@ def _job_wire_keys(path: str, entries: list[str]) -> list[str]:
         if "RemoteJobTransport.read_output:read[stream]" in entries:
             local.add("stream")  # flat index, other sites stay fingerprinted
         return [key for key in entries if key not in local]
+    if path == "sandbox/application/server_cli.py":
+        # Keyword arguments of local calls: the caller's own wait limit. Only
+        # these sites are named, so the same key in a payload still counts.
+        local = {
+            "_dispatch_server_cli_selected:budget={budget_seconds}",
+            "_dispatch_server_cli_selected:budget#2={budget_seconds}",
+            "_dispatch_server_cli_selected:budget#3={deadline}",
+            "dispatch_server_cli:budget={budget_seconds}",
+        }
+        if local <= set(entries):
+            local |= {"budget_seconds", "deadline"}  # flat index of those sites
+        return [key for key in entries if key not in local]
     if path == "sandbox/commands/jobs_runtime.py":
         # Saving a file is local. The inline artifact reply moved from a
         # nested fetch function to the command itself. Keep all its keys.
@@ -431,9 +455,8 @@ def verb_digest(shapes: dict, verb: str, root: Path = ROOT) -> str:
     """Digest of the shapes and CLI flags one verb's payloads depend on."""
     keys = set(VERB_SOURCES[verb]) | {key for key in shapes if key.startswith("receipt:")}
     subset = {key: shapes.get(key) for key in sorted(keys)}
-    if verb == "job.exec":
-        subset = {key: _job_wire_keys(key, entries) if entries else entries
-                  for key, entries in subset.items()}
+    subset = {key: _job_wire_keys(key, entries) if entries else entries
+              for key, entries in subset.items()}
     subset["flags"] = verb_flags(verb, root)
     return hashlib.sha256(json.dumps(subset, sort_keys=True).encode()).hexdigest()
 

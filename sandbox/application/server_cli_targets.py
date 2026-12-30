@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import time
 
-from sandbox.application.server_cli import ServerCLIUnavailable
+from sandbox.application.server_cli import ADMISSION_VERB, ServerCLIUnavailable
 from sandbox.application.server_cli_exec_cause import at_step, tagged
 
 CONTRACT = 'host.target-inspect.v1'
@@ -121,7 +121,8 @@ def observe_server_cli_target(remote_name, *, target=None, name=None, environmen
     # only after that identity is proven, and only if it names the same one.
     inspected = read_beside(lambda: transport.control(remote_name, argv, timeout=remaining()))
     with at_step('identity'):
-        identity = authenticated_target_identity(remote_name, budget_seconds=remaining())
+        identity = authenticated_target_identity(remote_name, budget_seconds=remaining(),
+                                                 verb=ADMISSION_VERB)
     record = _remote.get_remote(remote_name, budget_seconds=remaining())
     if (not isinstance(record, dict) or record.get('joined') is not True
             or record.get('control_transport') != 'tailscale'

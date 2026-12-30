@@ -14,7 +14,7 @@ import subprocess
 import time
 import base64
 
-from sandbox.application.server_cli import (ServerCLIUnavailable, ServerCLIDeadlineExpired,
+from sandbox.application.server_cli import (ADMISSION_VERB, ServerCLIUnavailable, ServerCLIDeadlineExpired,
     read_current_server_owner, validate_target_metadata)
 from sandbox.application.server_cli_targets import inspect_current_server_target
 from sandbox.application.server_cli_exec_cause import (failure_cause, is_transient, tagged,
@@ -427,7 +427,8 @@ def submit_server_cli_exec(remote_name, *, snapshot, service, argv, stdin_fd, re
         seconds=min(timeout_seconds + SERVER_POST_COMMAND_SECONDS, 3600))
     def remaining():
         return remaining_deadline(deadline.isoformat())
-    identity = (authenticated_target_identity(remote_name, budget_seconds=min(15, remaining()))
+    identity = (authenticated_target_identity(remote_name, budget_seconds=min(15, remaining()),
+                                              verb=ADMISSION_VERB)
                 if installed is None else snapshot)
     record = _remote.get_remote(remote_name, budget_seconds=min(15, remaining()))
     if (not isinstance(record, dict) or record.get('joined') is not True
@@ -702,7 +703,7 @@ def read_server_cli_exec_result(remote_name, receipt, *, budget_seconds=15, wait
             target_identity = pinned_machine(record)
         else:
             target_identity = authenticated_target_identity(
-                remote_name, budget_seconds=remaining())['target_identity']
+                remote_name, budget_seconds=remaining(), verb=ADMISSION_VERB)['target_identity']
             record = _remote.get_remote(remote_name, budget_seconds=remaining())
         if (not isinstance(record, dict) or record.get('joined') is not True
                 or record.get('control_transport') != 'tailscale'

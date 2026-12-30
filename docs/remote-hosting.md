@@ -3691,17 +3691,30 @@ versioned by `pins.SCHEMA` instead.
 | Verdict | Meaning | Admitted |
 |---|---|---|
 | `compatible` | the installed runtime serves this controller's protocol | yes, at any revision |
-| `protocol_newer` | this controller speaks a newer protocol than the runtime | no |
+| `protocol_newer` | this controller speaks a newer protocol than the runtime | only for remote jobs and joined `host` commands whose payloads are unchanged |
 | `protocol_too_old` | the runtime no longer serves this controller's protocol | no |
 | `exact_only` | the unit declares no protocol (written before 061) | only at the same revision |
 | `unknown` | installed state could not be established | no |
+
+A runtime one or more protocols behind still serves a command when nothing that
+command sends has changed since. This covers remote jobs and workspaces, and, on
+a joined remote, `host exec` and the `host` commands that run on the server
+(`stack`, `apply`, `plan`, `status` and others). See decisions
+[0014](decisions/0014-per-verb-protocol-minimum.md) and
+[0030](decisions/0030-server-cli-protocol-minimum.md).
+
+A refusal says which side is older, gives the runtime revision and control
+protocol of both, and names one command. For an older remote that is
+`./sb remote service migrate NAME --plan`, which changes nothing. When this
+checkout is the older side, update it: a migrate would put the older runtime on
+the remote. `./sb remote service status NAME` also works while the runtime is
+refused.
 
 Workspace preflight, hosted apply eligibility, hosted recovery and server
 capture, Postgres recovery and host memory all consume this verdict, so a
 different revision that speaks the same protocol is accepted. Checks that bind
 a remote-written artifact to its runtime (deployment receipts, delivery
-traces, staging helpers), remote WP-CLI signatures and cleanup-routine enable
-stay exact-revision.
+traces, staging helpers) stay exact-revision.
 
 **Strict mode** (`--strict-runtime` anywhere on the command line, or
 `SANDBOX_STRICT_RUNTIME=1`, which also applies to every tool call of a local

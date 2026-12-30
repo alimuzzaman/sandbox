@@ -109,20 +109,25 @@ class RemotePushTimeout(RuntimeError):
     code = error_code  # The hosting envelope reads ``code``.
 
     def __init__(self, timeout_seconds: int, *, sent: str | None = None,
-                 raise_with: str | None = None) -> None:
+                 raise_with: str | None = None, inspect: bool = True) -> None:
         self.timeout_seconds = timeout_seconds
         self.sent = sent
+        self.raise_with = raise_with
         self.detail = {"timeout_seconds": timeout_seconds, "sent": sent}
         super().__init__("; ".join(part for part in (
             f"git push to remote timed out after {timeout_seconds} seconds",
             f"Git had sent {sent}" if sent else "",
             push_limit_advice(timeout_seconds, raise_with),
-            "inspect the remote deployment state before retrying",
+            "inspect the remote deployment state before retrying" if inspect else "",
         ) if part))
 
     def advised(self, raise_with: str) -> "RemotePushTimeout":
         """The same failure, naming the option of the command that ran the push."""
         return type(self)(self.timeout_seconds, sent=self.sent, raise_with=raise_with)
+
+    def without_inspection(self) -> "RemotePushTimeout":
+        """The same failure, for a caller that proved its deployment unchanged."""
+        return type(self)(self.timeout_seconds, sent=self.sent, raise_with=self.raise_with, inspect=False)
 
 
 class RemotePushNoTime(RuntimeError):

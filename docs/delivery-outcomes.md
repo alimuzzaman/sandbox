@@ -122,8 +122,23 @@ before recording anything leaves none, so recovery refuses with
 case an operator must close by hand. An apply that was refused after admission but
 before it changed anything on the server (for example by the front-door or wildcard
 preflight) closes its own record as `failed` at stage `admission`, so it needs no
-retirement: fix the cause and apply again. An apply that was killed, that had claimed a
-shared zone, or that failed after the source publication started stays open:
+retirement: fix the cause and apply again. The same holds, at stage `source`, for an apply
+that failed before it changed the deployed files: too little disk space, or a source upload
+that failed or timed out (`remote_push_timeout`). The error then says that nothing changed on
+the site and that a new apply is allowed. The upload may still finish on the server; it only adds Git
+objects and a ref, so its `source_publish` effect stays `unknown` and the next apply is not
+disturbed. Start the new apply with a new request ID: the old one returns the old outcome. See
+[decision 0031](decisions/0031-close-apply-failed-before-reset.md).
+
+These applies stay open and must be retired:
+
+- its job was killed or reached its deadline, also during the upload;
+- it had claimed a shared zone;
+- it failed while it changed the deployed files, or later (except in the image build);
+- it closed the route of a private target and could not put the old state back, or the target
+  was public before: its name then stays closed;
+- its source replay was refused (`refusing before target reset`);
+- a joined server lost the answer of its own upload.
 
 ```sh
 ./sb host retire-delivery --project-dir DIR --environment ENV --remote NAME \
@@ -635,13 +650,14 @@ show their commit. Declare the variable, pass it to every service and apply agai
 | Still running | `job-status --wait` of its job, with `--remote NAME` when a joined remote's own job made the delivery and `--local` otherwise |
 | Hosted, execution succeeded or retired | `host status` |
 | Hosted, outcome unknown | `host diagnose` |
-| Hosted, refused before any change (stage `admission`) | `host status` |
+| Hosted, failed before the site changed (stage `admission`, or `source` before the reset) | `host status` |
 | Hosted, execution failed later | `host logs --apply-log` |
 | Incomplete image activation | `host image status` |
 | Deploy or preview | `delivery inspect --observe`; `null` when that was the query |
 
 A hosted apply whose execution succeeded is final even with open checks: a new
-apply is allowed and `retire-delivery` is not needed.
+apply is allowed and `retire-delivery` is not needed. The same holds for one that failed
+before the site changed; `next_action_reason` in `delivery inspect` says so for both.
 
 Checks are computed when the result is printed, so records made before this
 change are explained too. The stored records, the history rows and the control

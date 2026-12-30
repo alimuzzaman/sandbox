@@ -336,6 +336,21 @@ def _next_action(operation):
     return None
 
 
+def _failed_before_site_change(operation):
+    """A hosted apply that its owner closed before the site changed (decisions 0029, 0031).
+
+    Its record is final and the apply log has nothing of it.
+    """
+    return (operation["kind"] == "hosted_apply" and operation["execution_state"] == "failed"
+            and (operation["failure_stage"] == "admission"
+                 or operation["failure_stage"] == "source" and not any(
+                     effect["name"] == "source_publish" and effect["state"] == "configured"
+                     for effect in operation["effects"])))
+
+
+_FINAL_RECORD = "This record is final: a new apply is allowed, retire-delivery is not needed."
+
+
 def _next_action_reason(operation, action):
     """Query-time explanation; retained terminal messages and digests stay intact."""
     if operation["delivery_succeeded"]:
@@ -350,7 +365,8 @@ def _next_action_reason(operation, action):
         stage = stages.get(operation["failure_stage"])
         message = "Delivery failed" + (" at " + stage if stage else "") + "."
         guidance = (" Read the original owner status; this does not authorize recovery."
-                    if action is not None else " No authorized continuation is established.")
+                    if action is not None else " " + _FINAL_RECORD if _failed_before_site_change(operation)
+                    else " No authorized continuation is established.")
         return {"code": "failed", "message": message + guidance}
     if action is not None:
         return action["reason"]
@@ -361,7 +377,7 @@ def _next_action_reason(operation, action):
     message = ("Unverified checks: " + _names(checks) + ". ") if checks else ""
     if operation["kind"] == "hosted_apply" and operation["execution_state"] == "succeeded":
         # Terminal records never change, and the next apply only needs a closed one.
-        message += "This record is final: a new apply is allowed, retire-delivery is not needed."
+        message += _FINAL_RECORD
     else:
         message += "No authorized continuation is established."
     return {"code": "required_evidence_missing", "message": message}
@@ -595,7 +611,8 @@ def next_command(operation, *, project_dir=None, stack=None, observed=False, ser
         selector = [*remote, "--name", stack] if stack else [*project, *remote, "--environment", target["environment"]]
         execution = operation["execution_state"]
         # An apply refused at admission wrote nothing to the apply log.
-        if execution in STOPPED - {"interrupted"} and operation["failure_stage"] != "admission":
+        if (execution in STOPPED - {"interrupted"} and operation["failure_stage"] != "admission"
+                and not _failed_before_site_change(operation)):
             return shlex.join(["sb", "host", "logs", *selector, "--apply-log", "--lines", "200"])
         return shlex.join(["sb", "host", "diagnose" if execution == "unknown" else "status", *selector, "--json"])
     if observed:

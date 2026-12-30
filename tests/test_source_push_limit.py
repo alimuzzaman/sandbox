@@ -100,6 +100,24 @@ class MeteredPushTests(unittest.TestCase):
         self.assertEqual(_git(self.target, "rev-parse", "main"), _git(self.work, "rev-parse", "HEAD"))
         self.assertIn("inspect the remote deployment state before retrying", str(raised.exception))
 
+    def test_an_upload_that_lands_after_its_timeout_changes_no_file_of_the_checkout(self):
+        """Decision 0031: a hosted site runs from the files, which only the reset changes."""
+        self.target = self.work.parent / "checkout"
+        _git(self.work.parent, "clone", "-q", str(self.work), str(self.target))
+        # As `_ensure_host_source` makes it; the deployed branch itself is checked out.
+        _git(self.target, "config", "receive.denyCurrentBranch", "updateInstead")
+        self.enterContext(patch.object(_remote, "git_ssh_url", return_value=str(self.target)))
+        (self.work / "a.txt").write_text("new\n")
+        _git(self.work, "commit", "-qam", "two")
+        hook = self.target / ".git" / "hooks" / "post-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nsleep 4\n")
+        hook.chmod(0o755)
+        with self.assertRaises(_remote.RemotePushTimeout):
+            self._push(push_timeout=2)
+        self.assertEqual(_git(self.target, "rev-parse", "main"), _git(self.work, "rev-parse", "HEAD"))
+        self.assertEqual((self.target / "a.txt").read_text(), "a\n")
+
     def test_push_session_setup_spends_the_push_deadline(self):
         """Opening the connection is part of the one budget, not extra time."""
         clock, given, limits = [100.0], [], []
@@ -259,18 +277,50 @@ class HostApplyPushTests(unittest.TestCase):
         for effect in (self.fixture.push, self.fixture.update, self.fixture.compose, self.fixture.configure_edge):
             effect.assert_not_called()
 
-    def test_a_timeout_reaches_the_json_envelope_with_the_option_that_raises_it(self):
-        self.fixture.push.side_effect = _remote.RemotePushTimeout(240, sent="45% of the objects, 3.21 MiB")
+    def _failed_command(self, error, *, as_json=True):
+        """The whole ``sb host apply`` with a push that fails; returns what it printed."""
+        self.fixture.push.side_effect = error
         args = types.SimpleNamespace(
             action="apply", project_dir=str(self.fixture.root), environment=None,
-            remote=self.fixture.remote_name, confirm=True, json=True, allow_zone_ssl_change=False)
+            remote=self.fixture.remote_name, confirm=True, json=as_json, allow_zone_ssl_change=False)
         self.fixture.patch.object(hosting_cmd, "_cloudflare_drift", return_value={"configured": False})
         self.fixture.patch.object(hosting_cmd, "_declared_secret_sources", return_value=set())
         self.fixture.patch.object(hosting_cmd.hosting, "load_host_state", return_value=self.fixture.state)
-        out = io.StringIO()
-        with redirect_stdout(out), self.assertRaises(SystemExit):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
             hosting_cmd.cmd_host(None, args)
-        payload = json.loads(out.getvalue())
+        self.assertEqual(stopped.exception.code, 1)
+        return out.getvalue() if as_json else out.getvalue() + err.getvalue()
+
+    def test_a_failed_push_says_that_a_new_apply_is_allowed(self):
+        for error in (_remote.RemotePushTimeout(240), _remote.RemotePushFailed("git push to remote failed")):
+            for as_json in (True, False):
+                with self.subTest(error=type(error).__name__, json=as_json):
+                    self.setUp()
+                    printed = self._failed_command(error, as_json=as_json)
+                    text = json.loads(printed)["message"] if as_json else printed
+                    self.assertIn("nothing changed on the site; a new apply is allowed", text)
+                    self.assertNotIn("inspect the", text)
+                    if as_json:
+                        self.assertEqual(json.loads(printed)["delivery"]["execution_state"], "failed")
+
+    def test_a_push_that_leaves_the_outcome_open_asks_for_an_inspection(self):
+        claim = self.fixture.patch.object(hosting_cmd, "_refuse_proxied_records_for_private")
+        claim.side_effect = lambda *_a: self.holder.update(unrecorded_effect=True)
+        close = hosting_cmd._apply_host_unleased
+
+        def apply(*args, **kwargs):
+            self.holder = kwargs["delivery_holder"]
+            return close(*args, **kwargs)
+        self.fixture.patch.object(hosting_cmd, "_apply_host_unleased", side_effect=apply)
+        payload = json.loads(self._failed_command(_remote.RemotePushTimeout(240)))
+        self.assertEqual(payload["delivery"]["execution_state"], "unknown")
+        self.assertIn("inspect the remote deployment state before retrying", payload["message"])
+        self.assertNotIn("a new apply is allowed", payload["message"])
+
+    def test_a_timeout_reaches_the_json_envelope_with_the_option_that_raises_it(self):
+        payload = json.loads(self._failed_command(
+            _remote.RemotePushTimeout(240, sent="45% of the objects, 3.21 MiB")))
         self.assertEqual(payload["code"], "remote_push_timeout")
         self.assertEqual(payload["detail"], {"timeout_seconds": 240, "sent": "45% of the objects, 3.21 MiB"})
         self.assertIn("raise the limit with `sb job-start --local --timeout SECONDS` (at most 3600)",

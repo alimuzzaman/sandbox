@@ -216,6 +216,9 @@ def finished_apply(home, *, revision=DEPLOYED_COMMIT, edge_known=True, selector=
         if selector is not None:
             attempt.selector = selector
         attempt.reserve()
+        source_publish = finish.pop('source_publish', None)
+        if source_publish is not None:
+            attempt.checkpoint('source', 'source_publish', state=source_publish)
         if finish.get('blocks', True):
             for kind in ('authority', 'runtime', 'edge'):
                 attempt.block(kind, True, generation=1, initializer='passed' if kind == 'runtime' else None,
@@ -286,6 +289,18 @@ class TestOpenChecksAreNamed(unittest.TestCase):
             'detail': 'The operation did not finish.'})
         self.assertIn('sb host logs ', summary['next_command'])
         self.assertIn('--apply-log', summary['next_command'])
+
+    def test_an_apply_that_failed_before_the_site_changed_is_final(self):
+        """Decisions 0029 and 0031: neither wrote to the apply log, and neither blocks the next apply."""
+        for stage, effect, unchanged in (('admission', None, True), ('source', 'unknown', True),
+                                         ('source', 'configured', False)):
+            with self.subTest(stage=stage, effect=effect):
+                self.setUp()
+                summary, _operation = finished_apply(
+                    self.home, blocks=False, succeeded=False, failure_stage=stage, source_publish=effect)
+                self.assertIn('sb host status ' if unchanged else 'sb host logs ', summary['next_command'])
+                message = self.inspect()['next_action_reason']['message']
+                self.assertEqual('a new apply is allowed, retire-delivery is not needed' in message, unchanged)
 
     def test_inspect_names_the_same_checks_without_changing_the_record(self):
         summary, operation = finished_apply(self.home, revision=None)

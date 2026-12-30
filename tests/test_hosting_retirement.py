@@ -2,6 +2,7 @@
 import copy
 import io
 import json
+import subprocess
 import tempfile
 import types
 import unittest
@@ -389,7 +390,8 @@ class PreEffectFailure(unittest.TestCase):
         self.owner = _HostingOwnerFixture(self)
         self.holder = {}
 
-    def fail(self, *, before_effects=None):  # noqa: A003 -- one failing apply
+    def failed_apply(self, *, before_effects=None):
+        """The closed or open record of one failing apply."""
         with self.assertRaises(command._HOST_APPLY_FAILURES) as raised:
             self.owner.apply(delivery_holder=self.holder, before_effects=before_effects)
         self.assertTrue(self.holder['admission_committed'])
@@ -414,7 +416,7 @@ class PreEffectFailure(unittest.TestCase):
 
     def test_an_edge_preflight_refusal_is_final_and_admits_the_next_apply(self):
         self.preflight(command.hosting.HostingError('wildcard_name_ineligible: fixture'))
-        record = self.fail()
+        record = self.failed_apply()
         self.assertEqual((record['execution_state'], record['delivery_state'], record['failure_stage']),
                          ('failed', 'failed', 'admission'))
         self.assertEqual(record['effects'], [])
@@ -428,13 +430,112 @@ class PreEffectFailure(unittest.TestCase):
     def test_a_refused_route_read_is_final(self):
         self.owner.patch.object(command, '_read_remote_optional',
                                 side_effect=command.hosting.HostingError('route state unknown'))
-        self.assertEqual(self.fail()['execution_state'], 'failed')
+        self.assertEqual(self.failed_apply()['execution_state'], 'failed')
 
-    def test_a_failure_after_source_publish_keeps_the_fence(self):
-        self.owner.push.side_effect = RuntimeError('push failed')
-        record = self.fail()
-        self.assertEqual([item['name'] for item in record['effects']], ['source_publish'])
+    def assert_closed_at_the_source(self, record):
+        self.assertEqual((record['execution_state'], record['delivery_state'], record['failure_stage']),
+                         ('failed', 'failed', 'source'))
+        # The upload may still arrive: its own effect is never reported as known.
+        self.assertEqual([(item['name'], item['state']) for item in record['effects']],
+                         [('source_publish', 'unknown')])
+        self.assertIsNotNone(record['terminal_snapshot_digest'])
+        self.owner.update.assert_not_called()
+        self.next_apply()
+
+    def test_a_failure_before_the_deployed_files_change_admits_the_next_apply(self):
+        """Decision 0031: an upload adds Git objects and a ref, never a file of the site."""
+        for step, error in (('push', command.remote.RemotePushTimeout(240)),
+                            ('push', command.remote.RemotePushFailed('git push to remote failed')),
+                            ('push', command.remote.RemoteBranchDiverged()),
+                            ('push', command.remote.RemotePushNoTime(1)),
+                            ('prepare', command.hosting.HostingError('insufficient remote disk')),
+                            ('source', subprocess.TimeoutExpired('ssh', 60))):
+            with self.subTest(step=step, error=type(error).__name__):
+                self.setUp()
+                getattr(self.owner, step).side_effect = error
+                self.assert_closed_at_the_source(self.failed_apply())
+                # The apply log has nothing of this attempt.
+                self.assertIn('sb host status', self.holder['summary']['next_command'])
+
+    def test_a_wrong_upload_receipt_admits_the_next_apply(self):
+        self.owner.push.return_value = 'f' * 40
+        self.assert_closed_at_the_source(self.failed_apply())
+
+    def test_a_failed_reserve_cleanup_does_not_keep_the_fence(self):
+        """The next apply writes the same file again, and the cause keeps its code."""
+        self.owner.push.side_effect = command.remote.RemotePushTimeout(240, sent='45% of the objects')
+        self.owner.patch.object(command, '_release_host_apply_reservation',
+                                side_effect=RuntimeError('the server is gone'))
+        with self.assertRaises(command.hosting.HostingError) as raised:
+            self.owner.apply(delivery_holder=self.holder)
+        self.assertEqual(raised.exception.code, 'remote_push_timeout')
+        self.assertEqual(raised.exception.detail, {'timeout_seconds': 240, 'sent': '45% of the objects'})
+        self.assertIn('rollback-space cleanup: the server is gone', str(raised.exception))
+        command._close_failed_delivery(raised.exception, self.holder)
+        self.assert_closed_at_the_source(self.owner.delivery()['operation'])
+
+    def test_a_failed_reset_keeps_the_fence(self):
+        """The reset is the first step that changes the files the containers mount."""
+        self.owner.update.side_effect = command.remote.RemotePushTimeout(1)
+        self.assert_fenced(self.failed_apply())
+
+    def test_a_push_failure_after_a_shared_zone_claim_keeps_the_fence(self):
+        self.owner.push.side_effect = command.remote.RemotePushTimeout(240)
+        self.assert_fenced(self.failed_apply(
+            before_effects=lambda: self.holder.update(unrecorded_effect=True)))
+
+    def test_a_push_whose_owner_reply_was_lost_keeps_the_fence(self):
+        self.owner.push.side_effect = RuntimeError('completion is unknown')
+        release = self.owner.patch.object(command, '_release_host_apply_reservation')
+        with patch('sandbox.hosting.server_cli_target.owner_effect_unknown', return_value=True):
+            self.assert_fenced(self.failed_apply())
+        release.assert_not_called()  # its child may still run
+
+    def test_a_job_that_ends_during_the_push_keeps_its_record_open(self):
+        self.owner.push.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            self.owner.apply(delivery_holder=self.holder)
+        command._close_failed_delivery(raised.exception, self.holder)
+        self.assertEqual(self.owner.delivery()['operation']['execution_state'], 'running')
+        with self.assertRaisesRegex(DeliveryError, 'required_evidence_missing'):
+            self.next_apply()
+
+    def test_a_refused_replay_keeps_the_fence(self):
+        """Only its retirement clears the unproven revision; a closed record cannot be retired."""
+        self.owner.state['hosts'][self.owner.key] = {
+            'recorded_revision': self.owner.commit, 'observed_runtime_revision': self.owner.commit,
+            'config_digest': self.owner.config_digest(), 'runtime': {'state': 'ready'},
+            'edge': {'state': 'pending'}}
+        record = self.failed_apply()
+        self.owner.push.assert_called_once()
+        self.owner.update.assert_not_called()
         self.assert_fenced(record)
+
+    def test_the_same_request_returns_its_outcome_and_changes_nothing(self):
+        self.owner.push.side_effect = command.remote.RemotePushTimeout(240)
+        first = self.failed_apply()
+        self.owner.push.reset_mock(side_effect=True)
+        with self.assertRaises(command.RetainedDelivery) as raised:
+            self.owner.apply(delivery_holder={})
+        self.assertEqual((raised.exception.status, raised.exception.operation), ('existing', first))
+        self.owner.push.assert_not_called()
+
+    def test_a_follow_finds_no_open_predecessor_after_a_push_timeout(self):
+        self.owner.push.side_effect = command.remote.RemotePushTimeout(240)
+        self.failed_apply()
+        with self.assertRaises(DeliveryError) as raised:
+            delivery.interrupted_operation(
+                self.owner.validated, self.owner.remote_name, self.owner.context['request_id'],
+                job_lookup=lambda _job: {'lifecycle': 'failed'})
+        self.assertEqual(raised.exception.code, 'delivery_terminal_conflict')
+        from sandbox.hosting.follow import apply as follow
+        state = self.owner.repository.load()
+        with patch('sandbox.core._hosting.load_host_state', return_value=state), \
+                patch.object(follow, '_stack_manifest', return_value=self.owner.validated):
+            self.assertIsNone(follow.default_predecessor(
+                {'remote': self.owner.remote_name},
+                {'slug': 'named', 'project': self.owner.validated['project'],
+                 'environment': self.owner.validated['environment']}))
 
     def test_a_failed_checkpoint_write_keeps_the_fence(self):
         write = DeliveryRepository.write_operation
@@ -446,18 +547,18 @@ class PreEffectFailure(unittest.TestCase):
                 raise OSError('disk full')
             return write(repository, operation)
         with patch.object(DeliveryRepository, 'write_operation', once):
-            record = self.fail()
+            record = self.failed_apply()
         self.assert_fenced(record)
 
     def test_a_shared_zone_claim_keeps_the_fence(self):
         self.preflight(RuntimeError('probe failed'))
-        self.assert_fenced(self.fail(
+        self.assert_fenced(self.failed_apply(
             before_effects=lambda: self.holder.update(unrecorded_effect=True)))
 
     def test_a_lost_owner_reply_keeps_the_fence(self):
         self.preflight(RuntimeError('probe failed'))
         with patch('sandbox.hosting.server_cli_target.owner_effect_unknown', return_value=True):
-            self.assert_fenced(self.fail())
+            self.assert_fenced(self.failed_apply())
 
     def test_an_interrupted_apply_keeps_its_record_open(self):
         self.preflight(KeyboardInterrupt())
@@ -476,7 +577,7 @@ class PreEffectFailure(unittest.TestCase):
                 job_lookup=lambda _job: {'lifecycle': 'failed'})
             raise command.hosting.HostingError('refused')
         self.preflight(retire_then_refuse)
-        self.assertEqual(self.fail()['execution_state'], 'interrupted')
+        self.assertEqual(self.failed_apply()['execution_state'], 'interrupted')
         self.assertTrue(self.holder['record_incomplete'])
 
 

@@ -154,8 +154,9 @@ error is `remote_push_no_time_left`. `sb host apply` checks this before its firs
 on the server. A private target's route is closed before the push and may have to be opened again, so
 each step starts only when its own time limit and 60 seconds for the reopening are left: more than 330 seconds for
 the closure, 160 for each preparation step after it, and 60 for the push. If the time runs out after
-the first change, a target that was already private first gets its route back, and then the rollback space is
-released. A target that was public until now stays closed. `--deploy-timeout` still wins for `sb deploy`; without
+the first change, or the push fails, a target that was already private first gets its route back (one that
+had no route has none again), and then the rollback space is released. The route is
+put back only while the installed one is still the one this apply wrote. A target that was public until now stays closed. `--deploy-timeout` still wins for `sb deploy`; without
 it the remote-home preflight takes at most 120 seconds in a job too, less in a short one. Outside a job the push
 budget is 120 seconds. A joined remote copies the source on the server and
 keeps its own 300-second limit.
@@ -165,8 +166,12 @@ doubling intervals, so an hour-long push prints about eight lines. JSON output o
 stdout is unchanged. A push timeout has the code `remote_push_timeout`. The error
 names the limit, what Git had sent and the option that raises the limit; with
 `--json`, `sb host apply` also returns `detail.timeout_seconds` and `detail.sent`.
-Inspect the remote deployment state before replaying, because the final state is
-unknown.
+For `sb deploy` and `sb host preview`, inspect the remote deployment state before
+replaying, because the final state is unknown. For `sb host apply` the push cannot change the
+running site, so a failed or timed-out push closes the delivery as `failed`; the error says
+that nothing changed on the site, and you can apply again. If it asks for an inspection instead, the
+delivery stayed open: see [Retiring an attempt that left no
+evidence](delivery-outcomes.md#retiring-an-attempt-that-left-no-evidence).
 
 The first push of a project sends its full Git history. `sb run --remote NAME
 --project-dir DIR -- COMMAND` sends only the current files, so use it for a test or
@@ -1618,9 +1623,10 @@ outcome) and `front_door_declaration`.
 
 A delivery fence does not stop a refresh. A `host apply` that is interrupted, or that fails
 after it may have changed something, leaves its delivery record `unknown` (`effect_unknown`),
-which makes the next apply refuse `required_evidence_missing`. An apply refused before any
-change closes its record as `failed`, and the next apply is admitted
-([decision 0029](decisions/0029-close-apply-refused-before-effects.md)). The refresh holds the same effect lock and target lease as an
+which makes the next apply refuse `required_evidence_missing`. An apply that failed before
+it changed the site, also during the source upload, closes its record as `failed`, and the
+next apply is admitted ([0029](decisions/0029-close-apply-refused-before-effects.md),
+[0031](decisions/0031-close-apply-failed-before-reset.md)). The refresh holds the same effect lock and target lease as an
 apply (so no apply or recovery is running), binds only fields a successful delivery
 writes, and leaves that record as it is. Retire the attempt only before the next real
 apply: `host retire-delivery` also marks an unproven runtime retired, so that apply

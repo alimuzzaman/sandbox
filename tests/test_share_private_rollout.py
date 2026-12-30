@@ -680,6 +680,99 @@ class FailedPrivateApplyTests(unittest.TestCase):
                 release.assert_called_once_with(fixture.entry, "/reserve")
                 self.assertEqual(self.live["route"], previous)
 
+    def push_failure(self, start, *, during=lambda: None):
+        """One private apply whose upload times out; returns its fixture and closed record."""
+        from sandbox.core import _remote
+        fixture = self.fixture("public" if start == "public" else None)
+        if start == "private":
+            self.live["route"] = hosting.caddyfile(
+                {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
+        self.before = self.live["route"]
+
+        def push(*_args, **_kwargs):
+            during()
+            raise _remote.RemotePushTimeout(240)
+        fixture.push.side_effect = push
+        fixture.patch.object(hosting_cmd, "_prepare_host_apply", return_value="/reserve")
+        fixture.release = fixture.patch.object(hosting_cmd, "_release_host_apply_reservation")
+        holder = {}
+        with self.assertRaises(hosting_cmd._HOST_APPLY_FAILURES) as raised:
+            fixture.apply(delivery_holder=holder)
+        hosting_cmd._close_failed_delivery(raised.exception, holder)
+        fixture.release.assert_called_once_with(fixture.entry, "/reserve")
+        fixture.update.assert_not_called()
+        record = fixture.delivery()["operation"]
+        return fixture, raised.exception, record, {
+            effect["name"]: effect["state"] for effect in record["effects"]}
+
+    def test_a_push_timeout_opens_the_route_again_and_closes_the_record(self):
+        """Decision 0031: the runtime behind the closed route is the one from before."""
+        for start in ("private", "no route"):
+            with self.subTest(start=start):
+                fixture, _error, record, effects = self.push_failure(start)
+                self.assertEqual(self.calls(fixture), ["reconcile", "push", "restore"])
+                self.assertEqual(self.live["route"], self.before)
+                self.assertEqual((record["execution_state"], record["failure_stage"]), ("failed", "source"))
+                self.assertEqual(effects, {"edge_apply": "removed", "source_publish": "unknown"})
+
+    def test_a_push_timeout_keeps_a_public_name_closed_and_the_fence(self):
+        """The owner asked for a private site, so its public route does not come back."""
+        _fixture, _error, record, effects = self.push_failure("public")
+        self.assert_denies(self.live["route"])
+        self.assertEqual(record["execution_state"], "unknown")
+        self.assertEqual(effects, {"edge_apply": "unknown", "source_publish": "unknown"})
+
+    def test_a_route_that_changed_during_the_push_is_left_alone(self):
+        def other_writer():
+            self.live["route"] = "other.example.test {\n    respond 200\n}\n"
+        fixture, error, record, _effects = self.push_failure("private", during=other_writer)
+        self.assertEqual(self.calls(fixture), ["reconcile", "push"])
+        self.assertIn("other.example.test", self.live["route"])
+        self.assertIn("route restore: the front door route is no longer the one this apply installed",
+                      str(error))
+        self.assertEqual(error.code, "remote_push_timeout")
+        self.assertEqual(record["execution_state"], "unknown")
+
+    def test_a_route_that_is_not_the_old_one_after_the_restore_keeps_the_fence(self):
+        fixture = self.fixture(None)
+        fixture.push.side_effect = RuntimeError("push failed")
+        fixture.restore_edge.side_effect = lambda *_a, **_k: {"state": "rollback_complete"}
+        holder = {}
+        with self.assertRaisesRegex(hosting.HostingError, "route restore: ") as raised:
+            fixture.apply(delivery_holder=holder)
+        hosting_cmd._close_failed_delivery(raised.exception, holder)
+        self.assertEqual(fixture.delivery()["operation"]["execution_state"], "unknown")
+
+    def test_a_failed_checkpoint_after_the_closure_opens_the_route_and_keeps_the_fence(self):
+        from sandbox.delivery.hosting import HostingAttempt
+        fixture = self.fixture(None)
+        self.live["route"] = previous = hosting.caddyfile(
+            {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
+        real = HostingAttempt.checkpoint
+
+        def checkpoint(attempt, phase, effect=None, **kwargs):
+            if effect == "source_publish":
+                raise OSError("disk full")
+            return real(attempt, phase, effect, **kwargs)
+        fixture.patch.object(HostingAttempt, "checkpoint", checkpoint)
+        holder = {}
+        with self.assertRaisesRegex(OSError, "disk full") as raised:
+            fixture.apply(delivery_holder=holder)
+        hosting_cmd._close_failed_delivery(raised.exception, holder)
+        self.assertEqual(self.calls(fixture), ["reconcile", "restore"])
+        self.assertEqual(self.live["route"], previous)
+        self.assertEqual(fixture.delivery()["operation"]["execution_state"], "unknown")
+
+    def test_a_refused_replay_opens_the_route_again(self):
+        fixture = self.fixture(None)
+        self.live["route"] = previous = hosting.caddyfile(
+            {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
+        fixture.patch.object(hosting_cmd, "_source_replay_must_refuse", return_value=True)
+        with self.assertRaisesRegex(RuntimeError, "refusing before target reset"):
+            fixture.apply()
+        self.assertEqual(self.calls(fixture), ["reconcile", "push", "restore"])
+        self.assertEqual(self.live["route"], previous)
+
     def test_a_late_private_apply_restores_the_route_before_a_slow_cleanup(self):
         """The supervisor ends the job at its limit, also in the middle of the cleanup."""
         class JobEnded(BaseException):

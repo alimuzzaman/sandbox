@@ -60,7 +60,8 @@ argument, which needs a protocol change.
   Source upload, the disk check with its rollback reserve, image build,
   containers, DNS writes and route changes all come after the
   `source_publish` checkpoint. The target lease is taken before admission and
-  released by the apply; it is not a deployment effect.
+  released by the apply; it is not a deployment effect. Decision 0031 covers the
+  steps between that checkpoint and the first change to the deployed files.
 - **Chosen:** the record is closed inside the target lock, before the next
   apply of that target can read it. The error envelope is printed later from
   the same result.
@@ -86,8 +87,9 @@ argument, which needs a protocol change.
   shared zone claim is written before the first checkpoint.
 - **Rejected:** moving the first checkpoint before the preflight. Each refusal
   would then look like an effect, which is the reported problem.
-- **Rejected:** closing low-disk refusals as `failed`. The disk check runs
-  after the `source_publish` checkpoint, so the record cannot prove it.
+- **Rejected here, replaced by 0031:** closing low-disk refusals as `failed`.
+  The disk check runs after the `source_publish` checkpoint, so the absence of a
+  checkpoint cannot prove it.
 - **Rejected:** a second retire that clears `active_operation`,
   `recovery_uncertainty` or an active image activation. A recovery or an
   activation may own the fence by then.
@@ -129,6 +131,7 @@ argument, which needs a protocol change.
   `ClosingOrder`, and the second-retire tests in `RetirementOutcomes`),
   `tests/test_delivery_repair.py`
 - Related: `docs/decisions/0001-hosting-state-lock-reservation.md`,
+  `docs/decisions/0031-close-apply-failed-before-reset.md`,
   `docs/delivery-outcomes.md`
 
 ## Decision Log
@@ -140,3 +143,5 @@ argument, which needs a protocol change.
   another checkout's record by request id.
 - 2026-12-30: After the second review, an expired request of the current
   checkout refuses instead of selecting the attempt of another one.
+- 2026-12-30: 0031 extends this to the source stage: a low-disk refusal and a
+  failed source upload now close as `failed` at stage `source`.

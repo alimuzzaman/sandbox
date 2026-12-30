@@ -31,10 +31,22 @@ KIND = 'server-cli'
 # `sb host ... --here`), and the shell's exit status when it cannot be created.
 NO_SOURCE_DIR = 'runtime/hosting/here'
 NO_SOURCE_DIR_EXIT = 97
+# Where `job-start --no-source` commands run: one folder per project, which stays.
+NO_SOURCE_JOBS_DIR = 'runtime/hosting/no-source'
 # The workspace label of a job without a source: one per request.
 REQUEST_LABEL = re.compile(r'server-cli-[0-9a-f]{24}')
+NO_SOURCE_JOB_LABEL = re.compile(r'no-source-[0-9a-f]{24}')
 # `job-start` has taken this since 2026-11-10 (protocol 22).
 NO_SOURCE_JOB_ARGS = ('--exact-project-dir',)
+
+
+def no_source_job_dir(project_identity: str) -> str:
+    return f'{NO_SOURCE_JOBS_DIR}/{hashlib.sha256(project_identity.encode()).hexdigest()[:24]}'
+
+
+def no_source_job_label(request_id: str) -> str:
+    """Its own label for every request: jobs that share one run one at a time."""
+    return 'no-source-' + hashlib.sha256(request_id.encode()).hexdigest()[:24]
 
 
 class ServerCLIUnavailable(RuntimeError):

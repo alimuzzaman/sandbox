@@ -8,6 +8,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Operations
+- A job command that looks like it holds a credential is refused with the code `credential_like_argv`, locally and for a remote. Before, `sb job-start --local` ended with an internal error, and `--remote` reported a transport error that could be retried. What is refused is unchanged.
+- `sb remote service migrate` no longer refuses a checkout in which only `.specify/feature.json` changed. The upload is still the exact commit.
 - `sb host exec`, `sb host stack up` and the other `sb host` commands that run on a joined server work again when this controller is newer than the installed runtime and nothing those commands send has changed since. Controller protocol 41 with runtime protocol 40 is such a pair. The whole command is checked: an option the older runtime does not know is refused by name before your source is uploaded. Other combinations are refused as before. See [decision 0030](docs/decisions/0030-server-cli-protocol-minimum.md).
 - A refusal because of the remote runtime says which side is older, gives the runtime revision and control protocol of both, and names one command. An older checkout is told to update itself, not to migrate. This covers hosted commands, `sb wp --remote` and `sb resources routine --enable` in strict mode.
 - `sb remote service status` and a migrate plan work on a joined remote whose installed runtime does not serve this controller. Before, the status read failed with the mismatch it should report. The text output now shows the mismatch and both revisions, not only `observed`.
@@ -58,6 +60,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A job is refused before it is recorded when the disk is below the reserve of job storage, and a job command that is too long is refused before the upload. Migrate a remote to get the new answers from its jobs.
 
 ### Added
+- `sb job-start --remote R --no-source -- COMMAND` runs a command on a server without uploading anything, for a command that needs no project files. `--project-dir` needs no Git then. It works with servers that are already installed. See [docs/remote-job-runtime.md](docs/remote-job-runtime.md#commands-that-need-no-project-files).
 - `sb host exec -n` (`--no-stdin`) never reads stdin, like `ssh -n`, for a command that needs no input. `--stdin-wait SECONDS` (at most 30) waits longer for the first byte of a slow producer. `sb wp --remote R --stack S` takes both.
 - `sb host follow kick --remote R --name STACK --wait` looks for new commits of a followed stack now, builds them and waits for the result: `applied`, `unchanged`, `failed` with the last log lines, or exit 75 while the build goes on. It joins a build that already runs. `--here` works on the server. Migrate a remote to use it. See [docs/remote-hosting.md](docs/remote-hosting.md#kick).
 - `sb host follow add --ttl 30d` sets the time limit of the followed stack: every apply gives it that long again, and the next commit renews one that has expired.

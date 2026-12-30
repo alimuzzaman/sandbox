@@ -33,6 +33,7 @@ from sandbox.jobs.process import (ProcessIdentity, capture_process_identity,
 from sandbox.jobs.artifacts import ArtifactNotFound
 from sandbox.jobs.registry import JobNotFound, JobTransitionConflict
 from sandbox.jobs.scheduler import HOST_WIDE_REFUSALS, WorkspaceBusy
+from sandbox.services.redaction import require_safe_argv
 from sandbox.sync.projection import ProjectionPending, ProjectionTerminal
 
 
@@ -152,6 +153,8 @@ class JobService:
             if component is None or type(component.component) is not FixedServerCLI:
                 raise ServerCLIUnavailable('fixed installed CLI component is not assembled')
             component.component.environment(submission)
+        # Also checked when the job is recorded; here no workspace exists yet.
+        require_safe_argv(submission.argv)
         pending_sync = False
         request_digest = submission.canonical_digest()
         if submission.sync_relationship_id is not None:

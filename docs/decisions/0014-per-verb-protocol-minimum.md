@@ -162,3 +162,5 @@ mode, no change to checks that bind a remote-written artifact to its writer
   parser flags for managed desktop and negotiated inbox sharing. Retain
   every field of the inline artifact response and all remote argv flags.
 - 2026-12-30: decision 0030 adds the verb `server.cli` for joined host commands.
+- 2026-12-30: decision 0031 leaves the parser flag `--no-source` out of the verb
+  digests. The controller reads it and never sends it.

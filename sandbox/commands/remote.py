@@ -1966,6 +1966,21 @@ def _runtime_source_upload_timeout_arg(args) -> int:
     return _normalize_runtime_source_upload_timeout(value)
 
 
+# A note on this machine about the selected feature. The upload is the exact
+# commit, so a change here never reaches a server.
+_LOCAL_SELECTION_FILE = b".specify/feature.json"
+
+
+def _without_local_selection(porcelain: bytes) -> bytes:
+    """``git status --porcelain=v1 -z`` without a change to the feature selection file."""
+    kept, renamed_from = [], False
+    for entry in porcelain.split(b"\0"):
+        if renamed_from or entry[3:] != _LOCAL_SELECTION_FILE or entry[:1] in (b"R", b"C"):
+            kept.append(entry)
+        renamed_from = not renamed_from and entry[:1] in (b"R", b"C")
+    return b"\0".join(kept)
+
+
 def _changed_paths(porcelain: bytes, limit: int = 5) -> str:
     """The first changed paths of ``git status --porcelain=v1 -z``, control characters quoted."""
     entries = iter(porcelain.decode(errors="replace").split("\0"))
@@ -1999,6 +2014,8 @@ def _assert_clean_source_revision(source_revision: str) -> None:
             output = output.encode()
         if result.returncode != 0:
             raise RuntimeError("could not verify the local Sandbox source")
+        if dirty_check:
+            output = _without_local_selection(output)
         if dirty_check and output:
             raise RuntimeError(
                 "local Sandbox source is dirty; refusing remote runtime upload. Changed: "

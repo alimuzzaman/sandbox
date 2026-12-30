@@ -433,6 +433,18 @@ class ShapeGuardTests(unittest.TestCase):
             (root / job).write_text("PROGRAM = 'import sys; sys.argv += [\"--embedded\"]'\n")
             self.assertIn(f"{job}:--embedded", shapes.verb_flags("job.exec", root))
 
+    def test_no_source_does_not_raise_the_minimum_until_it_is_sent(self):
+        """Decision 0031: the controller reads the flag and never sends it."""
+        self.assertNotIn("sandbox/commands/jobs_runtime.py:--no-source", shapes.verb_flags("job.exec"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in shapes.verb_files("job.exec"):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("ARGV = ['job-start', '--no-source']\n")
+            sent = shapes.verb_flags("job.exec", root)
+        self.assertIn("sandbox/transports/remote_jobs.py:--no-source", sent)
+        self.assertNotIn("sandbox/commands/jobs_runtime.py:--no-source", sent)
+
     def test_a_hand_edited_minimum_above_the_protocol_is_not_kept(self):
         job = shapes.VERB_SOURCES["job.exec"][0]
         with tempfile.TemporaryDirectory() as tmp:

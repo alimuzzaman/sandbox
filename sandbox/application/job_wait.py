@@ -541,6 +541,15 @@ def acceptance_unknown_from_error(exc: BaseException, *, request_id: str | None,
                      + lookup_hint({"detail": detail}))
 
 
+def no_receipt_text(payload: dict) -> str:
+    """What a failed remote submission or control call left behind, in one sentence."""
+    if payload.get("acceptance") == "not_accepted":
+        return "Nothing was submitted."
+    if payload.get("retryable"):
+        return "No remote job receipt was established; retrying the same command is safe."
+    return "No remote job receipt was established; inspect remote state before retrying."
+
+
 def lookup_hint(payload: dict) -> str:
     """The sentence naming the lookup command of a lost job answer, or nothing."""
     detail = payload.get("detail")

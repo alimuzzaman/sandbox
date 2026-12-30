@@ -366,6 +366,63 @@ class JobCliTests(unittest.TestCase):
         self.assertEqual(submitted, [])
         self.assertEqual(json.loads(output.getvalue())["code"], "executable_unavailable")
 
+    def _start_remote(self, *options, kind="remote"):
+        """What ``job-start`` handed to the transport, its output, from a folder without Git."""
+        parser = __import__("argparse").ArgumentParser()
+        configure_start_parser(parser)
+        target = SimpleNamespace(kind=kind, project_root="/project", workspace_label="default",
+                                 remote_name="vps" if kind == "remote" else None,
+                                 runtime_policy={}, sources={"identity": "project:cli"})
+        submitted, output = [], StringIO()
+        from sandbox.transports.remote_jobs import RemoteJobRefused
+
+        class Transport:
+            def __init__(self, **_options): pass
+
+            def submit(self, submission, **options):
+                submitted.append((submission, options))
+                return {"ok": True, "job_id": "a" * 32, "workspace": submission.workspace_label}
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("sandbox.commands.jobs_runtime.durable_job_dependencies", return_value={
+                    "target_service": SimpleNamespace(resolve=lambda _request: target)}), \
+                patch("sandbox.transports.remote_jobs.RemoteJobTransport", Transport), \
+                redirect_stdout(output), redirect_stderr(StringIO()):
+            try:
+                cmd_job_start(None, parser.parse_args(
+                    ["--project-dir", folder, "--json", *options, "--", "docker", "ps"]))
+            except SystemExit:
+                pass
+            except RemoteJobRefused as exc:  # What ``sb`` prints for it.
+                return submitted, exc.to_payload(remote="vps", operation="job-start")
+        return submitted, json.loads(output.getvalue())
+
+    def test_start_without_a_source_needs_no_checkout_and_gets_its_own_workspace(self):
+        refused, payload = self._start_remote("--remote", "vps")
+        self.assertEqual((refused, payload["code"]), ([], "source_not_git_checkout"))
+        self.assertIn("--no-source", payload["hint"])
+        labels = []
+        for options in (("--remote", "vps"), ()):  # Named, or the project's own remote.
+            ((submission, sent),), payload = self._start_remote("--no-source", *options)
+            self.assertEqual(sent, {"without_source": True})
+            self.assertEqual((submission.kind, submission.argv), ("exec", ("docker", "ps")))
+            self.assertRegex(submission.workspace_label, r"\Ano-source-[0-9a-f]{24}\Z")
+            self.assertTrue(payload["ok"])
+            labels.append(submission.workspace_label)
+        self.assertNotEqual(*labels)
+        again = [self._start_remote("--no-source", "--request-id", "same")[0][0][0] for _ in range(2)]
+        self.assertEqual(again[0].workspace_label, again[1].workspace_label)
+
+    def test_start_without_a_source_refuses_options_that_need_one(self):
+        for options in (("--workspace", "qa"), ("--cwd-relative", "src"), ("--source-commit", "a" * 40),
+                        ("--exact-project-dir",), ("--local",)):
+            with self.subTest(options=options):
+                submitted, payload = self._start_remote("--no-source", *options)
+                self.assertEqual((submitted, payload["code"]), ([], "no_source_conflict"))
+                self.assertIn(options[0], payload["error"])
+        submitted, payload = self._start_remote("--no-source", kind="local")
+        self.assertEqual((submitted, payload["code"]), ([], "no_source_conflict"))
+        self.assertIn("--remote NAME", payload["error"])
+
     def test_start_exact_project_dir_binds_the_named_source_root(self):
         """Host apply admission binds its job to the manifest's source root, which
         the resolver would widen to the enclosing checkout (feedback 20153592)."""

@@ -102,6 +102,9 @@ _GUIDE_INTENTS = (
          "Submit and wait up to 300 s; needs a git checkout with a commit (--project-dir <git-repo>); exit 75 = pending: run resume_cmd. "
          "The next job in the same workspace does not keep the files this one made.",
          "wait timeout pending job start submit git checkout"),
+        ("./sb job-start --remote <R> --no-source --wait -- <argv...>",
+         "Run a command on the server that needs no project files: nothing is uploaded and --project-dir needs no Git.",
+         "server command host status no upload no source no git"),
         ("./sb job-status <id> --remote <R> --json", "Read one durable job's lifecycle.",
          "job poll state"),
         ("./sb job-artifact-get <child-id> <artifact-id> --remote <R> --output-file <file>",

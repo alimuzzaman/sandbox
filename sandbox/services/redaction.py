@@ -633,9 +633,16 @@ def argv_credential_hint(argv: object) -> str:
     )
 
 
+class CredentialLikeArgv(ValueError):
+    """The arguments look like they hold a credential; nothing was stored or run."""
+
+    error_code = "credential_like_argv"
+    retryable = False
+
+
 def require_safe_argv(argv: object) -> None:
     if argv_contains_credentials(argv):
-        raise ValueError(argv_credential_hint(argv))
+        raise CredentialLikeArgv(argv_credential_hint(argv))
 
 
 class _Clean:
@@ -1073,7 +1080,7 @@ class StreamingRedactor:
 
 
 __all__ = [
-    "REDACTED", "REDACTION_FAILED", "RedactionError", "StreamingRedactor",
+    "REDACTED", "REDACTION_FAILED", "CredentialLikeArgv", "RedactionError", "StreamingRedactor",
     "ARGV_CREDENTIAL_ALTERNATIVE", "argv_contains_credentials",
     "argv_credential_classes", "argv_credential_hint", "is_credential_free",
     "redact_structure", "redact_text", "redact_url", "require_safe_argv",

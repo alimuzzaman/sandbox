@@ -18,7 +18,8 @@ from typing import Any, Callable
 
 from sandbox.jobs.models import (normalize_output_page_bytes,
                                  normalize_output_wait_seconds, validate_ack_job_id)
-from sandbox.services.redaction import redact_structure, redact_text, require_safe_argv
+from sandbox.services.redaction import (
+    CredentialLikeArgv, redact_structure, redact_text, require_safe_argv)
 from sandbox.transports.job_deploy import job_deploy_options, own_start_ref, run_with_input
 from sandbox.workspaces import staged_source
 from sandbox.workspaces.checkout import BUSY_CAUSES, TRANSIENT_BUSY_CAUSES
@@ -124,6 +125,23 @@ class RemoteJobRefused(RemoteJobTransportError):
         payload = super().to_payload(remote=remote, operation=operation)
         payload.update(status="refused", acceptance="not_accepted")
         return payload
+
+
+def _require_storable_argv(argv) -> None:
+    """Refuse a command the server cannot record here, before anything is sent."""
+    try:
+        require_safe_argv(argv)
+    except CredentialLikeArgv as exc:
+        raise RemoteJobRefused(exc.error_code, _CREDENTIAL_ARGV_REFUSAL) from None
+    _require_argv_size(argv)
+
+
+def _require_plain_command(submission) -> None:
+    """A job without a source has no checkout for any of these to refer to."""
+    if (submission.kind != "exec" or submission.cwd_relative != "."
+            or submission.sync_relationship_id is not None or submission.source.commit is not None):
+        raise RemoteJobRefused(
+            "no_source_conflict", "a job without a source takes only a plain command")
 
 
 def _require_argv_size(argv) -> None:
@@ -1192,14 +1210,14 @@ class RemoteJobTransport:
             raise RemoteJobAdmissionError(decision) from None
         return deployed
 
-    def submit(self, submission) -> dict:
+    # ``without_source``: the command needs no project files, so nothing is
+    # uploaded. It runs in a server folder kept for this project's such jobs.
+    def submit(self, submission, *, without_source: bool = False) -> dict:
         if submission.target_kind != "remote" or not submission.remote_name:
             raise RemoteJobTransportError("remote transport requires a remote submission")
-        try:
-            require_safe_argv(submission.argv)
-        except ValueError:
-            raise RemoteJobTransportError(_CREDENTIAL_ARGV_REFUSAL) from None
-        _require_argv_size(submission.argv)
+        _require_storable_argv(submission.argv)
+        if without_source:
+            _require_plain_command(submission)
         if submission.sync_relationship_id is not None and self.sync_submit is None:
             raise RemoteJobTransportError(
                 "synchronized job execution is unavailable without an enforced source authority"
@@ -1249,6 +1267,8 @@ class RemoteJobTransport:
                 "acceptance_contract", "request_id", "request_digest",
             )
             return {key: accepted[key] for key in allowed if key in accepted}
+        if without_source:
+            return self._submit_deployed(remote, None, submission)
         deployed = self._deploy(
             remote, submission.project_root,
             deployment_timeout=submission.deadline_seconds,
@@ -1322,11 +1342,7 @@ class RemoteJobTransport:
                 "synchronized matrix execution requires an explicit batch source authority"
             )
         for item in submissions:
-            try:
-                require_safe_argv(item.argv)
-            except ValueError:
-                raise RemoteJobTransportError(_CREDENTIAL_ARGV_REFUSAL) from None
-            _require_argv_size(item.argv)
+            _require_storable_argv(item.argv)
         first = submissions[0]
         if (first.target_kind != "remote" or not first.remote_name or
                 any(item.target_kind != "remote" or item.remote_name != first.remote_name or
@@ -1570,10 +1586,14 @@ class RemoteJobTransport:
         # Stable request ID lets the remote durable repository replay an uncertain
         # SSH submission safely after a control-plane timeout.
         if deployed is None:
-            # The folder `sb host ... --here` jobs run in. Nothing is written to
-            # it, so any number of jobs may share it.
             from sandbox.application.server_cli import (
-                NO_SOURCE_DIR, NO_SOURCE_DIR_EXIT, NO_SOURCE_JOB_ARGS, admission_time_left)
+                KIND, NO_SOURCE_DIR, NO_SOURCE_DIR_EXIT, NO_SOURCE_JOB_ARGS, admission_time_left,
+                no_source_job_dir)
+            # A server CLI command runs in the folder of `sb host ... --here`. It
+            # writes nothing there, so any number of jobs may share it. Any other
+            # command may write files, so each project has its own folder.
+            folder = (NO_SOURCE_DIR if submission.kind == KIND
+                      else no_source_job_dir(submission.project_identity))
             admission_time_left(deadline, 30)
             budget = ({"deadline": deadline} if deadline is not None
                       and self._accepts_keyword(self.remote_sb_path, "deadline") else {})
@@ -1583,13 +1603,14 @@ class RemoteJobTransport:
                 exc.server_cli_not_submitted = True
                 exc.server_cli_failed_step = "here_folder"
                 raise
-            workspace_path = str(PurePosixPath(sb_path).parent.parent / NO_SOURCE_DIR)
+            workspace_path = str(PurePosixPath(sb_path).parent.parent / folder)
             expected_source = deployed_source(dict(
                 identity="sha256:" + hashlib.sha256(workspace_path.encode()).hexdigest()))
             source_args = list(NO_SOURCE_JOB_ARGS)
-            if submission.argv[:3] == ("host", "follow", "kick"):
-                # Share the request namespace with clients that stage the tiny
-                # control checkout. A legacy request can conflict but cannot
+            if submission.kind != KIND or submission.argv[:3] == ("host", "follow", "kick"):
+                # A command job is listed with its project's other jobs. A kick
+                # shares the request namespace with clients that stage the tiny
+                # control checkout: a legacy request can conflict but cannot
                 # admit a second kick under the same identity.
                 source_args += ["--project-identity", submission.project_identity]
         else:
@@ -1696,6 +1717,8 @@ class RemoteJobTransport:
                     sb, workspace_path),
             ))
             argv = ["sh", "-lc", controller]
+        elif argv[:1] == ["sb"] and deployed is None:
+            argv[0] = sb_path  # Not on the server's PATH; there is no project to prepare.
         elif argv[:1] == ["sb"]:
             # Test, E2E, and compatibility coordinators deliberately invoke
             # the co-located CLI with an explicit local target.  The staged

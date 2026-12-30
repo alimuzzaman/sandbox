@@ -61,6 +61,7 @@ sb exec --remote <R> --workspace <ws> --timeout 3600 --detach --request-id <id> 
 sb job-status <id> --remote <R> --wait --follow-children    # one wait, up to 300 s; exit 75 = still pending
 sb job-status <id> --remote <R> --wait --max-seconds 1800 --follow-children   # same, run in the background (max 7200)
 sb job-start --remote <R> --wait -- <argv...>                # submit and wait up to 300 s
+sb job-start --remote <R> --no-source --wait -- <argv...>    # a server command that needs no project files: no upload, no Git
 sb job-output <id> --remote <R> --stream stderr --tail-bytes 8192 --wait-seconds 20 --json
 sb test --wait                               # follow a remote test job, exit with its code
 sb ci run .github/workflows/<f>.yml --remote <R> --workspace ci-run --timeout 1200 --json

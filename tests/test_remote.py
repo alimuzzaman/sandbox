@@ -2323,6 +2323,29 @@ class TestUploadRuntimeSource(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "revision changed"):
                     remote_cmd._assert_clean_source_revision("b" * 40)
 
+    def test_a_changed_feature_selection_is_not_a_dirty_source(self):
+        selection = ".specify/feature.json"
+        for porcelain in (f"?? {selection}\0", f" M {selection}\0", f"M  {selection}\0", f" D {selection}\0"):
+            self.assertEqual(remote_cmd._without_local_selection(porcelain.encode()), b"", porcelain)
+        for kept in (f"?? {selection}.bak\0", f"?? sub/{selection}\0", "?? .specify/other.json\0",
+                     f"R  {selection}\0sandbox/cli.py\0", f"R  new.json\0{selection}\0"):
+            changes = f" M {selection}\0{kept}".encode()
+            self.assertEqual(remote_cmd._without_local_selection(changes), kept.encode())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for argv in (("init", "-q"), ("-c", "user.email=t@example.test", "-c", "user.name=T",
+                                          "commit", "-q", "--allow-empty", "-m", "base")):
+                run_test_process(("git", "-C", str(root), *argv), check=True)
+            revision = run_test_process(("git", "-C", str(root), "rev-parse", "HEAD"),
+                                        capture_output=True, text=True, check=True).stdout.strip()
+            (root / ".specify").mkdir()
+            (root / selection).write_text("{}")
+            with patch.object(remote_cmd, "ROOT", root):
+                remote_cmd._assert_clean_source_revision(revision)
+                (root / "other.txt").write_text("x")
+                with self.assertRaisesRegex(RuntimeError, "Changed: other.txt[.]"):
+                    remote_cmd._assert_clean_source_revision(revision)
+
     def test_dirty_paths_are_bounded_and_control_characters_are_quoted(self):
         porcelain = b"R  new.txt\0old.txt\0" + b"".join(b"?? f%d\0" % i for i in range(6)) + b" M a\x1b[31m\0"
         text = remote_cmd._changed_paths(porcelain)

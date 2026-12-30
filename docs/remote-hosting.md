@@ -186,6 +186,8 @@ mode, link count, digest, manifest, or revision refuses before service changes.
 
 The controller requires a clean checkout, packages the exact validated Git object
 (never live worktree bytes), and rechecks clean HEAD before first remote contact.
+Only a changed or untracked `.specify/feature.json`, a note about the feature you
+work on, is allowed; it is not uploaded.
 The remote extracts into an owner-only same-filesystem staging directory, verifies
 the archive receipt's exact source SHA, archive digest, and precomputed runtime-record
 revision, then builds that complete tree as `$HOME/sandbox/releases/<runtime-revision>`

@@ -404,6 +404,11 @@ def verb_flags(verb: str, root: Path = ROOT) -> list[str]:
             # that is new since the minimum is refused, excluded here or not.
             # An occurrence in any remote argv builder still counts.
             flags.difference_update({"--desktop-managed", "--inbox"})
+        elif path == "sandbox/commands/jobs_runtime.py":
+            # Read by the controller, which then sends no source and only
+            # arguments every served runtime takes (decision 0031). Sending the
+            # flag itself, from any argv builder, still counts.
+            flags.discard("--no-source")
         found.extend(f"{path}:{flag}" for flag in flags)
     return sorted(found)
 

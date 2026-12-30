@@ -107,6 +107,37 @@ class RequestWorkspaceCleanupTests(unittest.TestCase):
                 self.assertIsNotNone(self.index.get(record.workspace_id))
                 self.assertTrue(Path(record.path).is_file())
 
+    def test_the_record_of_a_no_source_job_ends_with_it_but_its_folder_stays(self):
+        from sandbox.application.server_cli import no_source_job_dir, no_source_job_label
+        folder = self.home / no_source_job_dir("p" * 8)
+        folder.mkdir(parents=True)
+        (folder / "report.txt").write_text("kept")
+        label = no_source_job_label("one")
+        self.job("one", kind="exec", label=label, root=folder)
+        self.assertEqual(self.service.retention_sweep(retention_days=0)["cleaned"][0]["removed"],
+                         ["workspace_record"])
+        self.assertEqual(self.traces(), self.before)
+        self.assertEqual((folder / "report.txt").read_text(), "kept")
+        other = self.home / no_source_job_dir("another project")
+        other.mkdir()
+        for name, fields in (("two", {"kind": "test", "root": folder}), ("three", {"root": other}),
+                             ("four", {"root": self.here})):
+            with self.subTest(name):
+                job_id, record = self.job(name, **{"kind": "exec", "label": no_source_job_label(name), **fields})
+                self.assertNotIn("workspace_record", self.service.cleanup(job_id)["removed"])
+                self.assertIsNotNone(self.index.get(record.workspace_id))
+
+    def test_a_credential_like_command_is_refused_before_a_workspace_exists(self):
+        from sandbox.services.redaction import CredentialLikeArgv
+        submission = JobSubmission(
+            kind="exec", project_root=str(self.here), project_identity="p" * 8, target_kind="local",
+            remote_name=None, workspace_label="default", argv=("run", "--password", "synthetic-fixture"),
+            deadline_seconds=60, source=SourceIdentity("s"), request_id="one")
+        with self.assertRaises(CredentialLikeArgv) as caught:
+            self.service.submit(submission)
+        self.assertNotIn("synthetic-fixture", str(caught.exception))
+        self.assertEqual(self.traces(), self.before)
+
     def test_a_folder_with_other_files_is_kept(self):
         job_id, record = self.job("one")
         extra = Path(record.path).with_name("notes.txt")

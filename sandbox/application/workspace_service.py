@@ -2471,17 +2471,20 @@ class WorkspaceService:
     def forget_request_workspace(self, job: dict, job_repository) -> bool:
         """Drop the workspace record of a finished command that ran without a source.
 
-        Every such command has its own label (``dispatch_server_cli``), so its
-        record serves no later request. Only a record that points at the shared
-        ``runtime/hosting/here`` folder qualifies; the folder itself stays. A
-        retry has the same label: while one is active the record stays, and the
-        retry's own cleanup drops it.
+        Every such command has its own label (``dispatch_server_cli`` and
+        ``job-start --no-source``), so its record serves no later request. Only a
+        record that points at the folder of such commands qualifies; the folder
+        itself stays. A retry has the same label: while one is active the record
+        stays, and the retry's own cleanup drops it.
         """
-        from sandbox.application.server_cli import KIND, NO_SOURCE_DIR, REQUEST_LABEL
+        from sandbox.application.server_cli import (
+            KIND, NO_SOURCE_DIR, NO_SOURCE_JOB_LABEL, REQUEST_LABEL, no_source_job_dir)
         label, identity = job.get("workspace_label"), job.get("project_identity")
         workspace_id = job.get("workspace_id")
-        if (job.get("kind") != KIND or not isinstance(label, str) or not REQUEST_LABEL.fullmatch(label)
-                or not isinstance(workspace_id, str)):
+        shape, folder = ((REQUEST_LABEL, NO_SOURCE_DIR) if job.get("kind") == KIND
+                         else (NO_SOURCE_JOB_LABEL, no_source_job_dir(str(identity))))
+        if (job.get("kind") not in (KIND, "exec") or not isinstance(label, str)
+                or not shape.fullmatch(label) or not isinstance(workspace_id, str)):
             return False
         repo = self._repo()
         if repo.get(workspace_id) is None:
@@ -2489,7 +2492,7 @@ class WorkspaceService:
         key = self._submission_operation_key(str(identity), label)
         with repo.operation_lock(key):
             record = repo.get(workspace_id)
-            here = (repo.index_path.parent.parent.parent / NO_SOURCE_DIR).resolve(strict=False)
+            here = (repo.index_path.parent.parent.parent / folder).resolve(strict=False)
             if (record is None or (record.project_identity, record.label) != (identity, label)
                     or record.source != "job-reference" or record.bindings
                     or record.metadata.get("checkout_locator") != str(here)

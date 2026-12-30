@@ -52,7 +52,7 @@ def lookup_command(submission) -> str:
 
 
 def retained_submission(submission, argv: list[str], source: dict, workspace_path: str,
-                        source_root: str, output_profile_definition: dict):
+                        source_root: str | None, output_profile_definition: dict):
     """The submission as the server's ``job-start`` builds it from what was sent.
 
     Its canonical digest is the retained ``request_digest``. It covers every
@@ -95,7 +95,7 @@ def _listed(row: dict, submission, source: dict) -> bool:
 
 
 def _receipt(state: dict, submission, argv: list[str], source: dict, workspace_path: str,
-             source_root: str) -> dict | None:
+             source_root: str | None) -> dict | None:
     """The receipt of a retained job, or None unless it has all that was sent.
 
     The output profile definition is taken from the job itself, so this alone does
@@ -134,7 +134,7 @@ def _receipt(state: dict, submission, argv: list[str], source: dict, workspace_p
 
 
 def _look_up(view, submission, argv: list[str], source: dict, workspace_path: str,
-             source_root: str, own_id: bool) -> tuple[str, dict | None]:
+             source_root: str | None, own_id: bool) -> tuple[str, dict | None]:
     """``(what the ledger showed, receipt or recorded job)`` from one bounded lookup."""
     from sandbox.jobs.models import validate_ack_job_id
     from sandbox.transports.remote_jobs import _decode_job_page
@@ -195,7 +195,7 @@ def recover(transport, remote: dict, submission, argv: list[str], source: dict,
             try:
                 outcome, found = _look_up(
                     pinned(transport, remote), submission, argv, source, workspace_path,
-                    deployed["target_path"], own_id)
+                    None if deployed is None else deployed["target_path"], own_id)
             except Exception:  # noqa: BLE001 - the lost answer is reported either way
                 outcome, found = "failed", None
             if outcome == "found":

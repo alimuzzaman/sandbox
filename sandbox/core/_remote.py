@@ -249,9 +249,10 @@ class SourceNotGitCheckout(RuntimeError):
     alternative = ""
 
     def offer_current_files(self, remote: str | None) -> None:
-        """Name ``sb run`` too, for a command that needs only the files."""
+        """Name the ways to run a command without a Git checkout too."""
         self.alternative = ("; to run a command in a container with these files, use "
-                            f"`{current_files_command(remote)}`, which needs no Git")
+                            f"`{current_files_command(remote)}`, which needs no Git; for a command "
+                            "that needs no project files, add --no-source to `sb job-start`")
 
     def detail(self) -> dict:
         return {"project_dir": self.project_dir, "hint": self.hint + self.alternative,

@@ -82,13 +82,8 @@ def _remote_job_transport_failure(exc, args, operation: str) -> None:
     readiness_message = human_refusal(payload)
     if readiness_message is not None:
         _die(readiness_message)
-    suffix = (
-        "No remote job receipt was established; retrying the same command is safe."
-        if bool(getattr(exc, "retryable", False))
-        else "No remote job receipt was established; inspect remote state before retrying."
-    )
-    from sandbox.application.job_wait import lookup_hint
-    _die(f"{payload['error']} ({payload['code']}). {suffix}{lookup_hint(payload)}")
+    from sandbox.application.job_wait import lookup_hint, no_receipt_text
+    _die(f"{payload['error']} ({payload['code']}). {no_receipt_text(payload)}{lookup_hint(payload)}")
 
 
 def _typed_refusals(default_code: str):
@@ -136,6 +131,28 @@ def _refuse_non_git_source(args, *, operation: str = "job-start", project_dir=No
         _emit_json_line(refusal.payload(remote=remote_name, operation=operation))
         raise SystemExit(1)
     _die(f"{refusal.error_code}: {refusal}{refusal.alternative}")
+
+
+# What ``--no-source`` leaves no meaning for: (attribute, option, its unset value).
+_SOURCE_OPTIONS = (
+    ("local", "--local", False), ("workspace", "--workspace", None),
+    ("cwd_relative", "--cwd-relative", "."), ("exact_project_dir", "--exact-project-dir", False),
+    ("source_commit", "--source-commit", None), ("source_identity", "--source-identity", None),
+    ("source_dirty_digest", "--source-dirty-digest", None),
+    ("source_content_digest", "--source-content-digest", None),
+    ("materialization_source_root", "--materialization-source-root", None),
+    ("server_cli", "--server-cli", False),
+)
+
+
+def _require_no_source_options(args) -> None:
+    from sandbox.transports.remote_jobs import RemoteJobRefused
+    given = [option for name, option, unset in _SOURCE_OPTIONS
+             if getattr(args, name, unset) not in (unset, None)]
+    if given:
+        raise RemoteJobRefused(
+            "no_source_conflict", "--no-source uploads nothing and gives every job its own workspace "
+            f"name; leave out {', '.join(given)}")
 
 
 def _remote_timeout_failure(exc, args, operation: str) -> None:
@@ -227,7 +244,8 @@ def _resolved_output_profile(target, explicit: str | None) -> str:
 def configure_start_parser(parser) -> None:
     parser.description = ("Start a detached durable job from explicit argv after --. A --remote "
                           "job uploads --project-dir, so it must be a git checkout with at least "
-                          "one commit; use --local for a plain directory.")
+                          "one commit; use --local for a plain directory, or --no-source for a "
+                          "remote command that needs no project files.")
     parser.add_argument("--project-dir", default=".",
                         help="project checkout (default: .); a --remote job needs a git checkout "
                              "with at least one commit (--project-dir <git-repo>)")
@@ -235,6 +253,10 @@ def configure_start_parser(parser) -> None:
                         help="record --project-dir itself as the job's project root instead of "
                              "the project root above it; it must lie inside that project (local jobs "
                              "only: leave it out with --remote)")
+    parser.add_argument("--no-source", action="store_true",
+                        help="upload nothing: run the command on the remote in a folder kept for "
+                             "this project's --no-source jobs. For a command that needs only the "
+                             "server, such as a status check; --project-dir may be any directory")
     parser.add_argument("--project-identity",
                         help="canonical project identity supplied by a detached controller")
     parser.add_argument("--kind", default="exec", help=argparse.SUPPRESS)
@@ -584,7 +606,10 @@ def cmd_job_start(_cfg, args) -> None:
         command = list(fixed_argv(command))
     elif getattr(args, 'kind', None) == 'server-cli':
         _die('server_cli_capability_unavailable: use the fixed server CLI contract')
-    if getattr(args, "remote", None) and not getattr(args, "local", False):
+    no_source = bool(getattr(args, "no_source", False))
+    if no_source:
+        _require_no_source_options(args)
+    elif getattr(args, "remote", None) and not getattr(args, "local", False):
         _refuse_non_git_source(args)
     # Never invent a request_id on the remote-transport receiver path: an older
     # controller that omitted --request-id validates payload["request_id"] == None
@@ -617,6 +642,14 @@ def cmd_job_start(_cfg, args) -> None:
         from sandbox.readiness.errors import raise_registration_refusal
         raise_registration_refusal(exc)
         _die(f"{exc.code}: {exc}")
+    workspace_label = target.workspace_label
+    if no_source:
+        if target.kind != "remote":
+            from sandbox.transports.remote_jobs import RemoteJobRefused
+            raise RemoteJobRefused("no_source_conflict", "--no-source is for a remote job; name "
+                                   "the server with --remote NAME")
+        from sandbox.application.server_cli import no_source_job_label
+        workspace_label = no_source_job_label(args.request_id)
     policy = _resolved_execution_policy(target, args)
     parent_job_id = getattr(args, 'parent_job_id', None)
     if parent_job_id and not server_cli:
@@ -652,7 +685,7 @@ def cmd_job_start(_cfg, args) -> None:
     submission = JobSubmission(
         kind='server-cli' if server_cli else getattr(args, "kind", "exec"), project_root=target.project_root,
         project_identity=project_identity,
-        target_kind=target.kind, remote_name=target.remote_name, workspace_label=target.workspace_label,
+        target_kind=target.kind, remote_name=target.remote_name, workspace_label=workspace_label,
         argv=tuple(command), deadline_seconds=policy.deadline_seconds, source=source,
         request_id=getattr(args, "request_id", None), parent_job_id=parent_job_id,
         execution_profile=policy.execution_profile, output_profile=output_profile,
@@ -667,7 +700,7 @@ def cmd_job_start(_cfg, args) -> None:
             args, "materialization_source_root", None),
     )
     if target.kind == "remote":
-        if not getattr(args, "remote", None):
+        if not getattr(args, "remote", None) and not no_source:
             _refuse_non_git_source(args)
         from sandbox.core import _remote
         from sandbox.transports.remote_jobs import RemoteJobTransport
@@ -677,7 +710,8 @@ def cmd_job_start(_cfg, args) -> None:
             remote_sb_path=_remote.remote_sb_path, readiness=require_ready)
         from sandbox.transports.remote_jobs import RemoteJobTransportError
         try:
-            accepted = transport.submit(submission)
+            accepted = (transport.submit(submission, without_source=True) if no_source
+                        else transport.submit(submission))
         except (_remote.RemoteHomeResolutionTimeout, subprocess.TimeoutExpired) as exc:
             _remote_timeout_failure(exc, args, "exec")
         except RemoteJobTransportError as exc:
@@ -738,7 +772,7 @@ def cmd_job_start(_cfg, args) -> None:
         target_info = accepted.get("target", {})
         target_name = target_info.get("remote") or target_info.get("kind", target.kind)
         deadline = accepted.get("deadline", {})
-        print(f"{accepted['job_id']} target={target_name} workspace={accepted.get('workspace', target.workspace_label)} "
+        print(f"{accepted['job_id']} target={target_name} workspace={accepted.get('workspace', workspace_label)} "
               f"deadline={deadline.get('seconds', policy.deadline_seconds)}s source={deadline.get('source', submission.deadline_source)}")
         if waited:
             result = accepted["result"]

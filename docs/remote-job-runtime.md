@@ -33,7 +33,8 @@ checked out. A project directory that is not a git checkout with a commit is
 refused with `source_not_git_checkout` before anything is sent, also by
 `sb ci preflight --remote`. Use `--local`, or
 `sb run --remote NAME --project-dir DIR -- COMMAND`, which sends the current files
-without Git and runs the command in a container.
+without Git and runs the command in a container. For a command that needs no
+project files, use `--no-source` (next section).
 
 `--source-commit` and `--source-ref` need a checkout without uncommitted changes.
 The refusal names up to five changed files. Drop the option to send the current
@@ -82,6 +83,37 @@ before relying on it. This contract adds no operator role or credential grant.
 A matrix checks every child's measured-source requirement and every supplied
 measurement before admitting its parent. A missing measurement in any new
 materialized child refuses the batch before any parent, child or launch.
+
+## Commands that need no project files
+
+`sb job-start --remote NAME --no-source -- COMMAND` uploads nothing. Use it for a
+command that needs only the server, such as a status check or a script that is
+already there. `--project-dir` may then be any directory, with or without Git; it
+only says which project the job is listed under.
+
+- The command runs as the server's user, on the server itself, like any `job-start`
+  command. It is not in a container.
+- It starts in `$SANDBOX_HOME/runtime/hosting/no-source/<id>` on the server, one
+  folder per project. Files that a command writes there stay for the project's next
+  `--no-source` job. Sandbox does not delete them.
+- Every request has its own workspace name, so these jobs do not wait for each other
+  or for the project's other jobs.
+- `sb` as the command is the server's own `sb`. No instance is started for it.
+- `--local`, `--workspace`, `--cwd-relative`, `--exact-project-dir` and the
+  `--source-*` options are refused with `no_source_conflict`.
+
+The readiness check, the storage floor, the time limit, the output and
+`job-status`/`job-output` are the same as for other jobs. Nothing new is sent to the
+server, so no server update is needed for the option
+([0031](decisions/0031-jobs-without-a-source.md)). A server older than this version keeps
+the small workspace record of each such job.
+
+## Commands that look like they hold a credential
+
+A job's command is stored and shown later, so a command with something that looks like
+a password or token is refused with `credential_like_argv`. Nothing is stored, sent or
+run, and the same command is refused again. Pass the value on stdin, from a file in the
+project, or through `sb secrets run`.
 
 ## Normal operation
 

@@ -71,6 +71,82 @@ class RemoteJobTransportTests(unittest.TestCase):
                         RemoteJobTransportError, "project-relative file path") as caught:
                     submit()
                 self.assertIn("commit and dirty digest", str(caught.exception))
+                payload = caught.exception.to_payload(remote="vps", operation="exec")
+                self.assertEqual(
+                    [payload[key] for key in ("code", "retryable", "status", "acceptance")],
+                    ["credential_like_argv", False, "refused", "not_accepted"])
+
+    def _submit_without_source(self, argv, *, respond=None, **fields):
+        """The one command sent for a ``--no-source`` job, and its receipt."""
+        from sandbox.application.server_cli import no_source_job_dir
+        folder = "/srv/sandbox/" + no_source_job_dir("project:remote")
+        identity = "sha256:" + hashlib.sha256(folder.encode()).hexdigest()
+        sent = []
+
+        def ssh_run(_remote, command, **_kwargs):
+            sent.append(command)
+            return respond(command) if respond is not None else SimpleNamespace(
+                returncode=0, stderr="", stdout=json.dumps({
+                    "ok": True, "status": "accepted", "job_id": "a" * 32, "kind": "exec",
+                    "acceptance_contract": "job.acceptance-receipt.v1", "request_id": "request-1",
+                    "request_digest": "d" * 64,
+                    "source": {"identity": identity, "commit": None, "dirty_digest": None,
+                               "dirty": False},
+                    "execution_policy": {
+                        "profile": "exec", "deadline_seconds": 60, "deadline_source": "explicit",
+                        "deadline_reminder": None, "stall_seconds": 300, "cancel_grace_seconds": 20,
+                        "cancel_on_stall": False, "cleanup_policy": "retain", "provenance": {}}}))
+        transport = RemoteJobTransport(
+            deploy=lambda *_a, **_k: self.fail("a job without a source must upload nothing"),
+            ssh_run=ssh_run, remote_sb_path=lambda _remote: "/srv/sandbox/tool/sb",
+            readiness=lambda *_args: sent.append("readiness") or {},
+            remote_lookup=lambda _name: {"provisioned": True, "capabilities": [
+                "job.exec", "job.execution-policy.v1", "job.acceptance-receipt.v1", "job.source-content.v1"]})
+        submission = replace(JobSubmission(
+            "exec", "/not-a-checkout", "project:remote", "remote", "no-source-" + "b" * 24, argv, 60,
+            SourceIdentity("caller"), remote_name="vps", request_id="request-1"), **fields)
+        return folder, sent, lambda: transport.submit(submission, without_source=True)
+
+    def test_a_job_without_a_source_uploads_nothing_and_runs_in_its_projects_folder(self):
+        import shlex
+        folder, sent, submit = self._submit_without_source(("docker", "ps"))
+        receipt = submit()
+        self.assertEqual((receipt["workspace_path"], receipt["target"]["workspace"]), (folder, "no-source-" + "b" * 24))
+        self.assertEqual(sent[0], "readiness")
+        self.assertEqual(len(sent), 2)
+        words = shlex.split(sent[1])
+        self.assertEqual(words[:5], ["mkdir", "-p", "-m", "700", folder])
+        self.assertEqual(words[words.index("--project-dir") + 1], folder)
+        self.assertEqual(words[words.index("--project-identity") + 1], "project:remote")
+        self.assertIn("--exact-project-dir", words)
+        self.assertNotIn("--materialization-source-root", words)
+        self.assertNotIn("--source-commit", words)
+        self.assertEqual(words[-3:], ["--", "docker", "ps"])
+
+    def test_sb_in_a_job_without_a_source_is_the_servers_own_and_prepares_no_instance(self):
+        _folder, sent, submit = self._submit_without_source(("sb", "job-list"))
+        submit()
+        self.assertTrue(sent[1].endswith("-- /srv/sandbox/tool/sb job-list"), sent[1])
+        self.assertNotIn("ensure", sent[1])
+
+    def test_a_job_without_a_source_takes_only_a_plain_command(self):
+        for fields in ({"kind": "test"}, {"cwd_relative": "src"},
+                       {"source": SourceIdentity("caller", "a" * 40)}):
+            with self.subTest(fields=fields):
+                _folder, sent, submit = self._submit_without_source(("true",), **fields)
+                with self.assertRaisesRegex(RemoteJobTransportError, "plain command") as caught:
+                    submit()
+                self.assertEqual(caught.exception.code, "no_source_conflict")
+                self.assertEqual(sent, [])
+
+    def test_a_lost_answer_of_a_job_without_a_source_is_looked_up(self):
+        _folder, sent, submit = self._submit_without_source(
+            ("true",), respond=lambda _command: SimpleNamespace(returncode=255, stdout="", stderr=""))
+        with self.assertRaises(RemoteJobTransportError) as caught:
+            submit()
+        self.assertEqual(caught.exception.detail["acceptance"], "unknown")
+        self.assertIn("lookup_cmd", caught.exception.detail)
+        self.assertIn("job-list", sent[-1])
 
     def test_deploy_only_submission_ignores_generation_authority(self):
         calls = []

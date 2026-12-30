@@ -493,7 +493,7 @@ class PreEffectFailure(unittest.TestCase):
                                   str(raised.exception.__cause__))
 
     def test_an_owner_reply_lost_during_the_cleanup_keeps_the_fence(self):
-        self.owner.push.side_effect = command.remote.RemoteBranchDiverged()
+        self.owner.push.side_effect = command.remote.RemotePushTimeout(240)
         lost = []
 
         def release(*_args):
@@ -502,7 +502,10 @@ class PreEffectFailure(unittest.TestCase):
         self.owner.patch.object(command, '_release_host_apply_reservation', side_effect=release)
         lease = self.owner.patch.object(command, '_release_host_apply_lease')
         with patch('sandbox.hosting.server_cli_target.owner_effect_unknown', side_effect=lambda _entry: bool(lost)):
-            self.assert_fenced(self.failed_apply())
+            with self.assertRaisesRegex(command.hosting.HostingError, 'inspect the remote') as raised:
+                self.owner.apply(delivery_holder=self.holder)
+            command._close_failed_delivery(raised.exception, self.holder)
+        self.assert_fenced(self.owner.delivery()['operation'])
         self.assertNotIn('site_unchanged', self.holder)
         lease.assert_not_called()  # the lost child may still run
 

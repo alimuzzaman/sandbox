@@ -51,7 +51,14 @@ HIDDEN = (
     (json.dumps({"url": f"https://example.test/?a=1&token='{SPACED}'"}),
      json.dumps({"url": f"https://example.test/?a=1&token={REDACTED}"})),
     (json.dumps({"url": f'https://example.test/?token="{SPACED}"&password="{SPACED}"'}),
-     json.dumps({"url": f"https://example.test/?token={REDACTED} &password={REDACTED}"})),
+     json.dumps({"url": f"https://example.test/?token={REDACTED}&password={REDACTED}"})),
+    # The rest of the same URL is still searched.
+    (f'https://example.test/?token="{SECRET}"&key={SECRET} 200',
+     f"https://example.test/?token={REDACTED}&key=%5BREDACTED%5D 200"),
+    # A string that was cut off: the quote that ends the text around it stays.
+    (json.dumps({"m": f'{{"token": "{SPACED}\\', "b": 1}), json.dumps({"m": f'{{"token": "{REDACTED}\\', "b": 1})),
+    (json.dumps({"a": json.dumps({"b": f'{{"token": "{SPACED}'}), "c": 1}),
+     json.dumps({"a": json.dumps({"b": f'{{"token": "{REDACTED}'}), "c": 1})),
     (_nested(f'https://example.test/?token="{SPACED}"\nnext', 2),
      _nested(f"https://example.test/?token={REDACTED} \nnext", 2)),
     (f'GET https://example.test/?token="{SPACED}" 200', f"GET https://example.test/?token={REDACTED} 200"),
@@ -164,6 +171,20 @@ class Streamed(unittest.TestCase):
                     for part in ("fixture", "one", "two", "three"):
                         self.assertNotIn(part, shown)
 
+    def test_after_an_overlong_token_or_gap_the_value_on_the_next_line_stays_hidden(self):
+        filler, gap = b"x" * (StreamingRedactor.max_pending_bytes - 6), b" " * 50
+        for first, second in (
+                (filler + b"token=\n" + gap, b'password: "fixture one two"'),
+                (filler + b"token=basic\n" + gap, b"password: fixture-secret"),
+                (filler + b"token=\n" + gap, b"password:\nfixture-secret"),
+                (b'{"password":' + b" " * 70_000, b"\n493822}"),
+                (b'{"' + b"a" * 70_000 + b'password":', b"\n493822}")):
+            with self.subTest(first=first[:20], end=first[-60:], second=second):
+                shown = _stream(first + second + b"\nnext line\n", len(first))
+                self.assertNotIn(b"fixture", shown)
+                self.assertNotIn(b"493822", shown)
+                self.assertTrue(shown.endswith(b"\nnext line\n"))
+
     def test_an_overlong_value_is_hidden_to_the_end_of_its_line(self):
         for before in ('{"token": "', '{\\"token\\": \\"', "https://example.test/?token=\\\""):
             raw = f"{before}{'fixture one, ' * 12_000}\"}}\nnext line\n".encode()
@@ -207,6 +228,9 @@ class LongLines(unittest.TestCase):
         cases["one open run"] = '"token":"' + "\\" * 120_000
         cases["one long gap"] = '"token"' + " " * 120_000
         cases["one long name"] = "token=\n" + "a.b" * 40_000
+        cases["one long key"] = '"' + "pass" * 30_000 + 'tokens": "a"'
+        cases["one long plural key"] = '"' + "password" * 15_000 + 's": 1'
+        cases["escaped quotes"] = '"token":"' + '\\"' * 60_000
         for name, text in cases.items():
             raw = text.encode()
             for render in (lambda: _shown(text), lambda: argv_contains_credentials([text]),

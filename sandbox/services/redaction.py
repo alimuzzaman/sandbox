@@ -102,20 +102,22 @@ def _assignment(line_end: str) -> "re.Pattern[str]":
 
 _SENSITIVE_NAME = re.compile(r"(?i)" + _KEY_WORDS + r"s?$")
 # The text of a value in quotes, and its end: the same quote with the same escape, after
-# any escaped backslashes. A quote with more backslashes is part of the value. One without
-# any ends the string around it, so the text stops there too. Each step takes a whole run
-# and never gives it back, which keeps this linear.
-_QUOTED_END = r"(?:(?P=escape)(?P=escape)\\\\)*(?P=escape)(?P=quote)"
+# any escaped backslashes. A quote that is escaped once more is part of the value. Any
+# other one ends a string around it, so the text stops there too, before its backslashes.
+# Each step takes a whole run and never gives it back, which keeps this linear.
+_ESCAPED_BACKSLASHES = r"(?:(?P=escape)(?P=escape)\\\\)*"
+_QUOTED_END = _ESCAPED_BACKSLASHES + r"(?P=escape)(?P=quote)"
 _QUOTED_TEXT = (
     r"(?P<body>(?:(?=(?P<plain>[^\\\"'\r\n]+))(?P=plain)|(?!(?P=quote))[\"']|"
-    r"(?!" + _QUOTED_END + r")(?=(?P<run>\\+))(?P=run)[\"']?)*)"
+    r"(?=(?P<run>\\+))(?P=run)(?!(?P=quote))|" +
+    _ESCAPED_BACKSLASHES + r"(?P=escape)(?P=escape)\\(?P=quote))*)"
 )
 # A value whose end is missing goes up to the end of its line.
-_QUOTED_VALUE = _QUOTED_TEXT + r"(?:(?P<end>" + _QUOTED_END + r")|(?=(?P=quote)|[\r\n]|\Z))"
+_QUOTED_VALUE = _QUOTED_TEXT + r"(?:(?P<end>" + _QUOTED_END + r")|(?=\\*(?P=quote)|[\r\n]|\Z))"
 _KEY = (
     r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]+" + _ESCAPE + r"[\"'])"
     r"(?=[A-Za-z0-9_-]*" + _KEY_WORDS + r"s?" + _ESCAPE + r"[\"'])"
-    r"(?=(?P<chosen>[A-Za-z0-9_-]*?(?:" + _CHOSEN + r")[A-Za-z0-9_-]*(?<!s)" + _ESCAPE + r"[\"'])?)" +
+    r"(?=(?P<chosen>(?=[A-Za-z0-9_-]*(?<!s)" + _ESCAPE + r"[\"'])[A-Za-z0-9_-]*?(?:" + _CHOSEN + r"))?)" +
     _NAME_RUN + r"(?P<escape>" + _ESCAPE + r")(?P<key_quote>[\"'])[ \t\r\n]*"
 )
 _KEY_SEPARATOR = r"(?P<separator>=>?|:)[ \t\r\n]*"
@@ -260,10 +262,11 @@ _AWAITING_SCHEME_PREFIX = re.compile(
 _PENDING_CREDENTIAL_NAME = re.compile(
     rb"(?i)(?:(?<![A-Za-z0-9])authorization|" + _NAME.encode() + rb")[ \t\r\n]*\Z"
 )
-# A complete value without quotes, which may itself look like a name.
+# A complete value without quotes, which may itself look like a name. One that ends in a
+# separator is a name (``token=``, then ``password: "..."`` on the next line).
 _VALUE_BEFORE_SPACE = re.compile(
     rb"(?i)" + _NAME.encode() + rb"\s*[=:]\s*(?:(?:bearer|basic)\s+)?"
-    rb"(?!(?:bearer|basic)\s)[^\s,;&\]\[}{\"']+(?=\s)")
+    rb"(?!(?:bearer|basic)\s)[^\s,;&\]\[}{\"']+(?<![=:])(?=\s)")
 # Whitespace and stripped control bytes before an awaited value (matches
 # ``\s*`` / ``\s+`` in ``_ASSIGNMENT``, ``_AUTH_HEADER``, and ``_BEARER``).
 _AWAITED_VALUE_START = re.compile(rb"[^ \t\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -427,9 +430,12 @@ def _marked(match: "re.Match[str]", shown: str) -> str:
 
 
 def _hide_query(match: "re.Match[str]") -> str:
-    """The quotes go with the value. A space ends the URL where they did, if needed."""
+    """The quotes go with the value. A space ends the URL where they did, if needed.
+
+    Not before the next ``&name=value``: it belongs to the same URL.
+    """
     following = match.string[match.end():match.end() + 1]
-    return match["before"] + REDACTED + ("" if following in "\r\n\t <>'\"" else " ")
+    return match["before"] + REDACTED + ("" if following in "\r\n\t <>'\"&" else " ")
 
 
 def _hide_keyed(match: "re.Match[str]") -> str:
@@ -1067,7 +1073,8 @@ class StreamingRedactor:
         space = b" " if text[-1:] in _CUT_WHITESPACE else b""
         for pattern, short in (
             (_PENDING_OPEN_QUOTED_ASSIGNMENT, b"token=%(quote)s%(escape)s"),
-            (_PENDING_KEY, b"token%(escape)s%(key_quote)s%(separator)s %(open)s"),
+            # Any kept name will do; behind this one a number is hidden too.
+            (_PENDING_KEY, b"password%(escape)s%(key_quote)s%(separator)s %(open)s"),
             (_AWAITING_CREDENTIAL_VALUE, b"token= "),
             (_AWAITING_SCHEME_PREFIX, b"token= %(scheme)s"),
             (_PENDING_CREDENTIAL_NAME, b"token" + space),

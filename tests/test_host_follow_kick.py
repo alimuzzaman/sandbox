@@ -314,7 +314,8 @@ class CommandTests(unittest.TestCase):
 
         root = "/synthetic/runtime/server-cli/control-source"
         revision, marker, identity = "a" * 24, "b" * 24, "c" * 24
-        remote = {**JOINED, "provisioned": True,
+        # A server command is needed to clean up a full server: the floor does not stop it.
+        remote = {**JOINED, "provisioned": True, "storage_floor_gb": 20,
                   "mcp_service": {"runtime_revision": revision, "ownership_marker": marker}}
         deadline = 105.0
         calls = []
@@ -334,6 +335,7 @@ class CommandTests(unittest.TestCase):
                 patch("sandbox.core._remote.remote_sb_path", return_value="/synthetic/sb-src/sb") as remote_path, \
                 patch("sandbox.core._remote.ssh_run", side_effect=ssh_run), \
                 patch("sandbox.core._remote.deploy_exact_working_tree", side_effect=AssertionError("no source upload")), \
+                patch("sandbox.resources.storage_floor._run_probe") as probe, \
                 patch("sandbox.resources.context.authenticated_target_identity",
                       return_value={"target_identity": identity}) as observe_identity:
             from sandbox.transports.remote_jobs import RemoteSshTimeout
@@ -341,6 +343,7 @@ class CommandTests(unittest.TestCase):
                 server_cli.dispatch_server_cli("box", ["host", "follow", "kick", "--name", "dev", "--json"],
                     project_dir=root, request_id="original-kick", timeout_seconds=120,
                     without_source=True, deadline=deadline)
+        probe.assert_not_called()
         observe_identity.assert_called_once_with("box", budget_seconds=5.0, verb="server.cli")
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(timeout == 5.0 and until == deadline for _, timeout, until in calls))

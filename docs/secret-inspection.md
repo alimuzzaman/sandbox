@@ -415,8 +415,9 @@ where it ends. The text before it and the other lines are kept. Digests and
 commit ids after a secret-like name stay hidden, because a digest can identify a
 weak value. Put another word before the value.
 
-Everything else that Sandbox writes, such as error messages and job and delivery
-records, hides these shapes too.
+Everything else that Sandbox writes, such as error messages, job and delivery
+records, and the notes and file names that `sb run` prints around a log, hides
+these shapes too.
 
 Command arguments, request IDs, fragment names and
 content, source paths and the checkout path of a remote runtime pin are

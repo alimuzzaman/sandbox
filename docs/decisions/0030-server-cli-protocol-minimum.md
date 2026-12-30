@@ -1,7 +1,7 @@
 ---
 id: 0030
 title: Joined host commands accept a runtime behind the global protocol when their payloads are unchanged
-status: proposed
+status: accepted
 updated: 2026-12-30
 paths:
   - sandbox/remote_runtime/shapes.py
@@ -224,3 +224,4 @@ These keep the global rule and stay refused at `protocol_newer`:
 - 2026-12-30: review found that the early checks of `retire-delivery` and
   `--local-images` hid the server's answer about an invalid manifest. They went
   back to the server.
+- 2026-12-30: accepted by an independent review.

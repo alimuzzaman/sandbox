@@ -340,6 +340,70 @@ class ApplyLinkRecoveryTests(_Fixture):
             self.apply_fails("rollback=succeeded")
         self.assertEqual((folder / "late.php").read_text(), "mine\n")
 
+    def _nested(self):
+        """A mapping inside a folder that the wiring makes, then one in its place."""
+        outer, inner = self.tmp / "src" / "outer", self.tmp / "src" / "inner"
+        outer.mkdir()
+        inner.mkdir()
+        self.pconf["mappings"] = {"wp-content/deep/a/b": str(inner), "wp-content/deep": str(outer)}
+        return self.wp / "wp-content" / "deep"
+
+    def test_a_folder_the_wiring_made_gives_way_to_a_later_mapping(self):
+        deep = self._nested()
+        for reachable in ([True, True], [False, False, True]):
+            with self.subTest(reachable=reachable[0]):
+                self.reachable = list(reachable)
+                self.apply()
+                self.assertEqual(os.readlink(deep), str(self.tmp / "src" / "outer"))
+                deep.unlink()
+        self.published.clear()
+        self.reachable = [False, False, False, False]
+        self.apply_fails("rollback=succeeded")
+        self.assertFalse(os.path.lexists(deep))
+
+    def test_a_late_file_in_a_folder_the_wiring_made_is_kept(self):
+        """Sol, round 7: it arrives after the folder was found to hold nothing else."""
+        deep = self._nested()
+        late = deep / "a" / "late.txt"
+        real = _provision._only_wired
+
+        def scan(folder, captured):
+            found = real(folder, captured)
+            if found:
+                late.write_text("mine\n")
+            return found
+
+        for reachable in ([True, True, True], [False, False, False, False]):
+            with self.subTest(reachable=reachable[0]), patch.object(_provision, "_only_wired", scan):
+                self.reachable = list(reachable)
+                self.apply_fails("rollback=succeeded", "something else changed wp-content/deep", "sb apply")
+                self.assertEqual(late.read_text(), "mine\n")
+                self.assertEqual(os.listdir(late.parent), ["late.txt"])
+                self.assertEqual((self.target("demo"), self.target("added")), ("old", None))
+                late.unlink()
+                late.parent.rmdir()
+                deep.rmdir()
+
+    def test_a_folder_that_appears_where_a_link_goes_is_kept(self):
+        place = self.plugins / "added"
+        real = _provision._link_state
+
+        def state(path):
+            found = real(path)
+            if path == place and found[0] == "absent":
+                place.mkdir()
+                (place / "late.php").write_text("mine\n")
+            return found
+
+        for reachable in ([True, True, True], [False, False, False, False]):
+            with self.subTest(reachable=reachable[0]), patch.object(_provision, "_link_state", state):
+                self.reachable = list(reachable)
+                self.apply_fails("wp-content/plugins/added")
+                self.assertEqual((place / "late.php").read_text(), "mine\n")
+                self.assertEqual(self.target("demo"), "old")
+                (place / "late.php").unlink()
+                place.rmdir()
+
     def test_a_source_that_the_outer_mapping_shows_already_is_left_alone(self):
         """A link there would replace the source with a link to itself."""
         assets = self.tmp / "src" / "assets"
@@ -499,8 +563,7 @@ class ApplyLinkRecoveryTests(_Fixture):
         path.write_text('{"before": 1}')
         captured = _provision._new_wiring_record("fixture")
         path.write_bytes(same)
-        errors = _provision._restore_wiring_links(captured)
-        self.assertIn("source map", errors[0])
+        self.assertEqual(_provision._restore_wiring_links(captured), [])
         self.assertEqual(path.read_bytes(), same)
 
     def test_rollback_preserves_source_map_replaced_between_check_and_mutation(self):
@@ -572,8 +635,93 @@ class ApplyLinkRecoveryTests(_Fixture):
         path = self.wp / self.SOURCES
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{"other": 1}')
-        self.assertIn("source map", _provision._restore_wiring_links(captured)[0])
+        self.assertEqual(_provision._restore_wiring_links(captured), [])
         self.assertEqual(path.read_text(), '{"other": 1}')
+
+    def _project_file(self):
+        mine = self.tmp / "src" / "mu" / "sandbox-local-sources.json"
+        mine.parent.mkdir()
+        mine.write_text('{"mine": 1}\n')
+        return mine
+
+    def test_the_source_map_never_replaces_a_project_file_that_a_mapping_shows(self):
+        """Sol, round 7: the mapping links the map's own path to a file of the project."""
+        mine, place = self._project_file(), self.wp / self.SOURCES
+        for previous in (None, "link", "map"):
+            for reachable in ([True, True, True], [False, False, False, False]):
+                with self.subTest(previous=previous, reachable=reachable[0]):
+                    self.pconf["mappings"] = {self.SOURCES: str(mine)}
+                    place.parent.mkdir(exist_ok=True)
+                    if previous == "link":
+                        place.symlink_to(mine)
+                    elif previous == "map":
+                        place.write_text('{"before": 1}')
+                    self.reachable = list(reachable)
+                    fails = patch.object(_instances, "_reconcile_wp_core", side_effect=RuntimeError("late failure"))
+                    with fails if reachable[0] else contextlib.nullcontext():
+                        message = self.apply_fails("rollback=")
+                    self.assertEqual(mine.read_text(), '{"mine": 1}\n')
+                    if previous == "map" and reachable[0]:  # The link replaced a real file for good.
+                        self.assertIn("rollback=incomplete", message)
+                        self.assertIn(self.SOURCES, message)
+                    else:
+                        self.assertIn("rollback=succeeded", message)
+                        self.assertEqual(os.readlink(place) if place.is_symlink() else None,
+                                         str(mine) if previous == "link" else None)
+                    if previous == "map" and not reachable[0]:
+                        self.assertEqual(place.read_text(), '{"before": 1}')
+                    self.assertEqual([path.name for path in mine.parent.iterdir()], [mine.name])
+                    if os.path.lexists(place):
+                        place.unlink()
+        with self.subTest("an apply that succeeds"):
+            self.reachable = [True, True]
+            self.apply()
+            self.assertEqual(mine.read_text(), '{"mine": 1}\n')
+            self.assertFalse(place.is_symlink())
+            self.assertEqual(set(json.loads(place.read_text())), {"demo", "added"})
+
+    def test_rollback_restores_a_project_file_in_a_mapped_mu_plugins_folder(self):
+        mine = self._project_file()
+        self.pconf["mappings"] = {"wp-content/mu-plugins": str(mine.parent)}
+        self.reachable = [False, False, False, False]
+        self.apply_fails("rollback=succeeded")
+        self.assertEqual(mine.read_text(), '{"mine": 1}\n')
+        self.assertEqual([path.name for path in mine.parent.iterdir()], [mine.name])
+        self.assertFalse(os.path.lexists(self.wp / "wp-content" / "mu-plugins"))
+
+    def test_rollback_restores_the_source_map_after_a_write_that_broke_off(self):
+        path = self.wp / self.SOURCES
+        path.parent.mkdir()
+        path.write_text('{"before": 1}')
+        real = os.fdopen
+
+        def full(descriptor, *args, **kwargs):
+            handle = real(descriptor, *args, **kwargs)
+            write = handle.write
+
+            class Full:
+                fileno, flush = handle.fileno, handle.flush
+
+                def write(self, text):
+                    write(text[:5])
+                    handle.flush()
+                    raise OSError(28, "No space left on device")
+
+            class Opened:
+                def __enter__(self):
+                    return Full()
+
+                def __exit__(self, *_error):
+                    handle.close()
+
+            return Opened()
+
+        captured = _provision._new_wiring_record("fixture")
+        with patch.object(_provision.os, "fdopen", full), self.assertRaises(OSError):
+            _provision._wire_project_plugins("fixture", str(self.root), self.pconf, captured=captured)
+        self.assertNotEqual(path.read_text(), '{"before": 1}')
+        self.assertEqual(_provision._restore_wiring_links(captured), [])
+        self.assertEqual(path.read_text(), '{"before": 1}')
 
 
 class StoppedApplyTests(_Fixture):

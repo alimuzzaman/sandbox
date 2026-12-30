@@ -276,13 +276,18 @@ def finish(args, name: str, state: dict, folder: Path) -> int:
     code = report.exit_code(state)
     rows = report.steps(state, folder)
     files = sorted(str(path) for path in (folder / "files").rglob("*") if path.is_file())
+    # Only a digest is the text of a log. Everything around it follows the strict rules.
+    digests = [redact_text(row.pop("digest"), shown_log=True) if "digest" in row else None for row in rows]
+    shown = redact_structure({
+        "ok": code == 0, "id": state["id"], "remote": name, "result": state.get("result"), "exit_code": code,
+        "steps": rows, "notes": report.notes_of(state), "folder": str(folder), "files": files})
+    for row, digest in zip(shown["steps"], digests):
+        if digest is not None:
+            row["digest"] = digest
     if args.json:
-        print(json.dumps(redact_structure({
-            "ok": code == 0, "id": state["id"], "remote": name, "result": state.get("result"), "exit_code": code,
-            "steps": rows, "notes": [*state.get("notes", ()), *(state.get("hints", ()) if code else ())],
-            "folder": str(folder), "files": files}, shown_log=True), sort_keys=True))
+        print(json.dumps(shown, sort_keys=True))
     else:
-        print(redact_text(report.text(state, rows, folder, len(files)), shown_log=True))
+        print(report.text(state, shown["steps"], shown["notes"], shown["folder"], len(files)))
     return code
 
 

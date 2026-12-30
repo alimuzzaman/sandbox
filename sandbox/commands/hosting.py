@@ -6923,7 +6923,7 @@ def _restore_edge_fail_closed(edge, name: str, previous: str | None, *, validate
 
 
 def _close_route_for_private_apply(edge, name: str, *, validated: dict, runtime: dict,
-                                   log_path: str | None = None) -> dict | None:
+                                   before_change=lambda: None, log_path: str | None = None) -> dict | None:
     """Put a deny route in front of a ``share.private`` target before anything changes.
 
     Runs before the deployed checkout is updated: a public route left in place would
@@ -6931,7 +6931,9 @@ def _close_route_for_private_apply(edge, name: str, *, validated: dict, runtime:
     name, gate included, answers 404) is installed with a forced validate and reload
     and, on nginx, proven loaded by its own marker; it owns the hostnames, so no
     default or catch-all server can answer for them. The current route is read
-    strictly first (a failed read is not "no route"). Returns ``{"baseline": route}``,
+    strictly first (a failed read is not "no route"). ``before_change`` runs after that
+    read, right before the deny route is installed, and may still refuse, with its own
+    error. Returns ``{"baseline": route}``,
     the route a failed apply may put back: the current route when it is a marked
     private route, otherwise the deny route. Returns None for a public manifest.
     Raises, before any change but the deny route, when the closure is not confirmed.
@@ -6939,15 +6941,19 @@ def _close_route_for_private_apply(edge, name: str, *, validated: dict, runtime:
     from sandbox.hosting import login_service as login
     if not login.is_private(validated.get("login_service")):
         return None
+    unconfirmed = ("private_route_closure_failed: the deny route could not be confirmed before "
+                   "the private apply; the deployment was not changed: ")
     try:
         current = edge.read_strict(name)
         deny = edge.deny_route(validated, runtime, name, current)
+    except Exception as exc:
+        raise hosting.HostingError(f"{unconfirmed}{exc}") from exc
+    before_change()
+    try:
         edge.reconcile(name, deny, log_path=log_path)
         installed = edge.read_strict(name)
     except Exception as exc:
-        raise hosting.HostingError(
-            f"private_route_closure_failed: the deny route could not be confirmed before "
-            f"the private apply; the deployment was not changed: {exc}") from exc
+        raise hosting.HostingError(f"{unconfirmed}{exc}") from exc
     if installed != deny:
         raise hosting.HostingError(
             "private_route_closure_failed: the front door route changed during closure; "
@@ -7415,9 +7421,10 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         'ordinary_recovery_admission_v1', 'ordinary_source_artifact_v1'])
     from sandbox.hosting import login_service
     from sandbox.hosting.server_cli_target import require_push_time
-    # A private target's route closes before the push, so time to open it again stays.
+    # A private target's route closes before the push. Time to open it again stays, and
+    # the closure, which can take as long, starts only with time for both.
     keep_seconds = _ROUTE_RESTORE_SECONDS if login_service.is_private(validated.get("login_service")) else 0
-    require_push_time(entry, keep_seconds)
+    require_push_time(entry, 2 * keep_seconds)
     from sandbox.hosting.phase_timing import PhaseClock
     # Phase names are fixed identifiers, so the unredacted progress is safe here.
     clock = PhaseClock(progress)
@@ -7527,7 +7534,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             "blue_green_ineligible: a private target closes its route first; "
             "use deploy.strategy auto or in-place")
     # Again after the admission.
-    require_push_time(entry, keep_seconds)
+    require_push_time(entry, 2 * keep_seconds)
     if before_effects is not None:
         before_effects()
     clock.lap("edge_preflight")
@@ -7541,15 +7548,14 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     # updates the working tree), a private target's names are DNS-only and answer 404
     # behind a confirmed deny route.
     _refuse_proxied_records_for_private(client, validated, runtime)
-    from sandbox.hosting import login_service as _login
-    if _login.is_private(validated.get("login_service")):
-        # The checks above can take long. Without enough time left, the route would
-        # close and nothing could open it again before the job ends.
-        require_push_time(entry, keep_seconds)
+    def before_closure():
+        # The checks above and the read of the route can take long. Without enough time
+        # left, the route would close and nothing could open it again before the job ends.
+        require_push_time(entry, 2 * keep_seconds)
         # The closure changes the front door: record that before it runs.
         attempt.checkpoint('source', 'edge_apply')
     private_closure = _close_route_for_private_apply(
-        edge, caddy_name, validated=validated, runtime=runtime)
+        edge, caddy_name, validated=validated, runtime=runtime, before_change=before_closure)
     # The route a failed apply puts back, read (and verified byte for byte) before
     # any source, space or state effect, so a refused read changes nothing.
     previous_caddy = (private_closure["baseline"] if private_closure is not None

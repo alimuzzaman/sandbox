@@ -272,7 +272,7 @@ class Result(unittest.TestCase):
             state = {"id": "1223-000000-abcdef", "exit_code": 3, "result": "finished", "steps": [
                 {"name": "good", "status": "done", "exit_code": 0, "seconds": 1.0},
                 {"name": "bad", "status": "done", "exit_code": 3, "seconds": 2.0}]}
-            text = report.text(state, report.steps(state, Path(folder)), Path(folder), 0)
+            text = report.text(state, report.steps(state, Path(folder)), [], Path(folder), 0)
         lines = text.splitlines()
         self.assertLessEqual(len(lines), 40)
         self.assertEqual(lines[0], "FAILED: exit 3, run 1223-000000-abcdef")
@@ -299,7 +299,7 @@ class Result(unittest.TestCase):
     def test_a_step_of_a_lost_run_did_run(self):
         state = {"id": "x", "exit_code": 125, "result": "lost", "steps": [{"name": "a", "status": "running"},
                                                                           {"name": "b", "status": "waiting"}]}
-        shown = report.text(state, report.steps(state, Path("/nowhere")), Path("/nowhere"), 0)
+        shown = report.text(state, report.steps(state, Path("/nowhere")), [], Path("/nowhere"), 0)
         self.assertIn("a: has no result\nb: did not run", shown)
 
     def test_a_step_that_asked_git_is_told_that_git_is_not_sent(self):
@@ -840,6 +840,7 @@ class EndToEnd(unittest.TestCase):
         self.assertFalse((self.fake / "docker.log").exists())
         held[1].close()
         self.assertEqual(self.sb("--wait", answer["id"]).returncode, 0)
+        self.settle()  # The answer is there before the slot is free: the clean-up comes in between.
         self.assertRegex((queue / "log").read_text(),
                          rf"slot2 pid=\d+ sb-run {answer['id']} shop\n.*slot2 pid=\d+ done rc=0")
 

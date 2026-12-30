@@ -684,19 +684,31 @@ add_filter( 'upgrader_pre_download', function ( $reply, $package, $upgrader ) {
 '''
 
 
-def _write_local_sources(instance: str, sources: dict) -> tuple[int, ...] | None:
+def _write_local_sources(instance: str, sources: dict, captured: dict | None = None) -> None:
     """Write the per-instance local-source map (slug -> {path|zip}) that the
     on-demand mu-plugin reads to serve local copies on install (spec 010). Host
     paths only (no secrets); the sources are bind-mounted at the same absolute
     path so the container resolves them. Always written (even empty) so a removed
-    entry is cleared. Idempotent. Returns the ``_file_identity`` of the file
-    it wrote."""
+    entry is cleared. Idempotent. A link in its place is replaced and never
+    followed: a mapping can point it at a file of the project. `captured`
+    learns how to undo the write."""
     mu_dir = wp_dir(instance) / "wp-content" / "mu-plugins"
-    mu_dir.mkdir(parents=True, exist_ok=True)
-    with open(mu_dir / "sandbox-local-sources.json", "w") as handle:
-        handle.write(json.dumps(sources or {}, indent=2))
-        handle.flush()
-        return _file_identity(os.fstat(handle.fileno()))
+    _make_wiring_folder(mu_dir, captured)
+    place = mu_dir.resolve() / "sandbox-local-sources.json"
+    before = _file_state(place)
+    record = {"place": place, "before": before, "target": None, "written": None}
+    if captured is not None:
+        captured["changes"].append(record)
+    if before[0] == "link":
+        place.unlink()
+    descriptor = os.open(place, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+                         | (os.O_TRUNC if before[0] == "real" else os.O_EXCL), 0o666)
+    with os.fdopen(descriptor, "w") as handle:
+        try:
+            handle.write(json.dumps(sources or {}, indent=2))
+            handle.flush()
+        finally:
+            record["written"] = _file_identity(os.fstat(handle.fileno()))
 
 
 def _write_ondemand_muplugin(instance: str) -> None:
@@ -1158,18 +1170,24 @@ def _wire_link(link: Path, source: Path, captured: dict | None) -> None:
         if found == "inside":
             info(f"{link}: its source {source} is inside the folder it would replace — skipping.")
         return
+    if captured is None:
+        _force_symlink(place, source)
+        return
+    shown = str(place.relative_to(captured["root"]) if place.is_relative_to(captured["root"]) else place)
+    if _only_wired(place, captured):
+        _remove_wired(place, shown, captured)
     before = _link_state(place)
-    if captured is not None:
-        shown = str(place.relative_to(captured["root"]) if place.is_relative_to(captured["root"]) else place)
-        keep = before[0] == "real" and captured["keep_files"]
-        if before[0] == "real" and _only_wired(place, captured):
-            before, keep = ("wired", None), False
-        if keep and _has_content(place):
-            raise _files_would_be_lost([shown])
-        captured["links"].append({"place": place, "shown": shown, "before": before, "target": str(source)})
-        if keep:
-            place.rmdir()  # Fails when a file has appeared since the check.
-    _force_symlink(place, source)
+    if before[0] == "real" and captured["keep_files"] and _has_content(place):
+        raise _files_would_be_lost([shown])
+    captured["changes"].append({"place": place, "shown": shown, "before": before, "target": str(source)})
+    if before[0] == "real" and not captured["keep_files"]:
+        _force_symlink(place, source)
+        return
+    if before[0] == "link":
+        place.unlink()
+    elif before[0] == "real":
+        place.rmdir()  # Fails when a file has appeared since the check.
+    place.symlink_to(source)  # Fails when anything has.
 
 
 def _source_found_at(place: Path, source: Path) -> str | None:
@@ -1712,9 +1730,7 @@ def _wire_project_plugins(
                     [item["plugin"] for item in failures], error_factory, failures,
                 )
 
-    written = _write_local_sources(name, local_sources)
-    if captured is not None:
-        captured["sources_written"] = written
+    _write_local_sources(name, local_sources, captured)
 
 
 def _link_state(path: Path) -> tuple[str, str | None]:
@@ -1730,10 +1746,7 @@ def _new_wiring_record(name: str, *, keep_files: bool = False) -> dict:
     `keep_files`: refuse to replace a file or a folder with content, which no
     rollback can bring back.
     """
-    wp_root = wp_dir(name)
-    sources = wp_root / "wp-content" / "mu-plugins" / "sandbox-local-sources.json"
-    return {"root": wp_root.resolve(), "keep_files": keep_files, "links": [], "folders": [], "sources": sources,
-            "sources_before": _file_state(sources), "sources_written": None}
+    return {"root": wp_dir(name).resolve(), "keep_files": keep_files, "changes": [], "folders": []}
 
 
 def _folders_wiring_would_remove(name: str, root: str, pconf: dict) -> list[str]:
@@ -1789,16 +1802,39 @@ def _has_content(path: Path) -> bool:
 
 def _only_wired(folder: Path, captured: dict) -> bool:
     """Whether this wiring made `folder` and everything in it."""
-    folders, links = set(captured["folders"]), {record["place"] for record in captured["links"]}
+    folders, links = set(captured["folders"]), {record["place"] for record in captured["changes"]}
     return folder in folders and all(
         path in links if path.is_symlink() else path in folders
         for base, inner, files in os.walk(folder)
         for path in (Path(base) / name for name in (*inner, *files)))
 
 
-def _file_state(path: Path) -> tuple[str, bytes | None]:
-    """Like ``_link_state``, with the content that is read at `path`."""
-    return _link_state(path)[0], path.read_bytes() if path.is_file() else None
+def _remove_wired(folder: Path, shown: str, captured: dict) -> None:
+    """Undo what this wiring made at `folder`, so that a link can take its place.
+
+    Only the recorded links and the empty folders go, never a whole tree: a
+    file that something else adds in the meantime stays, and the apply fails.
+    """
+    try:
+        for record in reversed(captured["changes"][:]):
+            if record["place"].is_relative_to(folder):
+                if _link_state(record["place"]) == ("link", record["target"]):
+                    record["place"].unlink()
+                captured["changes"].remove(record)
+        for path in reversed(captured["folders"][:]):
+            if path.is_relative_to(folder):
+                path.rmdir()
+                captured["folders"].remove(path)
+    except OSError as exc:
+        raise RuntimeError(
+            f"something else changed {shown} while the declared sources were linked ({exc}); "
+            "move its files elsewhere, then run `sb apply` again") from exc
+
+
+def _file_state(path: Path) -> tuple[str, str | bytes | None]:
+    """Like ``_link_state``, with the content of a real file."""
+    kind, target = _link_state(path)
+    return kind, path.read_bytes() if kind == "real" and path.is_file() else target
 
 
 def _file_identity(found: os.stat_result) -> tuple[int, ...] | None:
@@ -1807,18 +1843,17 @@ def _file_identity(found: os.stat_result) -> tuple[int, ...] | None:
             if stat.S_ISREG(found.st_mode) else None)
 
 
-def _restore_local_sources(captured: dict) -> bool:
+def _restore_local_sources(record: dict) -> bool:
     """Put the source map back if it is still the file the wiring wrote.
 
     False when it is not: a map that something else wrote, or a link in its
     place, is never overwritten or removed. The file is moved aside before it is
     judged, so nothing can take its place between the check and the change.
     """
-    path, before, written = (captured[key] for key in ("sources", "sources_before", "sources_written"))
+    path, before, written = record["place"], record["before"], record["written"]
     if _file_state(path) == before:
         return True
-    if (written is None or _file_identity(os.lstat(path)) != written
-            or before[0] == "link" or (before[0] == "real" and before[1] is None)):
+    if written is None or path.parent.resolve() != path.parent or _file_identity(os.lstat(path)) != written:
         return False
     aside = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
     os.rename(path, aside)
@@ -1829,8 +1864,10 @@ def _restore_local_sources(captured: dict) -> bool:
         aside.unlink()
         return False
     try:
-        if before[0] == "real":
-            # Fails when something else wrote a new map in the meantime.
+        # Both fail when something else wrote a new map in the meantime.
+        if before[0] == "link":
+            path.symlink_to(before[1])
+        elif before[0] == "real":
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "wb") as handle:
                 os.fchmod(handle.fileno(), stat.S_IMODE(os.lstat(aside).st_mode))
@@ -1849,7 +1886,13 @@ def _restore_wiring_links(captured: dict) -> list[str]:
     """
     kept: list[str] = []
     replaced: list[str] = []
-    for record in reversed(captured["links"]):
+    sources_kept = False
+    for record in reversed(captured["changes"]):
+        if "written" in record:
+            sources_kept = True
+            with contextlib.suppress(OSError):
+                sources_kept = not _restore_local_sources(record)
+            continue
         place, before = record["place"], record["before"]
         try:
             now = _link_state(place)
@@ -1877,11 +1920,7 @@ def _restore_wiring_links(captured: dict) -> list[str]:
     if replaced:
         errors.append("real folders that this apply replaced with a link cannot be restored: "
                       + ", ".join(dict.fromkeys(replaced)))
-    try:
-        restored = _restore_local_sources(captured)
-    except OSError:
-        restored = False
-    if not restored:
+    if sources_kept:
         errors.append("the on-demand plugin source map (sandbox-local-sources.json) was not restored; "
                       "a successful `sb apply` writes it again")
     return errors

@@ -251,7 +251,7 @@ class HiddenOutsideLogs(unittest.TestCase):
     # Each place that shows the text of a log. Add one only for such a place.
     SITES = {
         "sandbox/commands/hosting.py": 1,        # host logs
-        "sandbox/commands/run.py": 2,            # the printed report of `sb run`
+        "sandbox/commands/run.py": 1,            # the digests in the report of `sb run`
         "sandbox/hosting/host_wait.py": 1,       # the end of a failed job's log
         "sandbox/jobs/digest.py": 2,             # what a failed job's log says
         "sandbox/jobs/panel_runs.py": 2,         # the output view of the panel
@@ -360,8 +360,13 @@ class LogReadersShowThem(unittest.TestCase):
         from sandbox.commands import run
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "check.log").write_text(f"{self.TEXT}{self.SECRET}\n")
+            made = Path(folder) / "files" / "token=8"
+            made.parent.mkdir()
+            made.touch()
             state = {"id": "1230-000000-aaaaaa", "status": "ended", "result": "finished", "steps": [
-                {"name": "check", "image": "x", "status": "done", "exit_code": 1, "seconds": 1}]}
+                {"name": "check", "image": "x", "status": "done", "exit_code": 1, "seconds": 1,
+                 "note": "step note, token=8"}],
+                "notes": ["run note, token=8"], "hints": ["hint, token=8"]}
             for as_json in (False, True):
                 with self.subTest(json=as_json), redirect_stdout(StringIO()) as printed:
                     run.finish(SimpleNamespace(json=as_json), "box", state, Path(folder))
@@ -369,6 +374,17 @@ class LogReadersShowThem(unittest.TestCase):
                 self.assertIn("renderer /capacity with token: 200", shown)
                 self.assertIn(f"token={REDACTED}", shown)
                 self.assertNotIn(ASSIGNMENT_TOKEN, shown)
+                # Only the digest is a log (Sol, round 7).
+                self.assertNotIn("token=8", shown)
+                for note in ("step", "run"):
+                    self.assertIn(f"{note} note, token={REDACTED}", shown)
+                self.assertIn(f"hint, token={REDACTED}", shown)
+                if as_json:
+                    report = json.loads(shown)
+                    self.assertEqual(report["files"], [str(made).replace("token=8", f"token={REDACTED}")])
+                    self.assertIn("token: 200", report["steps"][0]["digest"])
+                else:
+                    self.assertIn(f"files: {folder}/files/ (1)", shown)
 
 
 class SendingStaysStrict(unittest.TestCase):

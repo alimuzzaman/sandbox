@@ -28,6 +28,7 @@ from sandbox.jobs.models import JobSubmission, Lifecycle, SourceIdentity
 from sandbox.jobs.registry import JobRepository
 from sandbox.jobs.scheduler import JobScheduler
 from sandbox.jobs.storage import JobStorage
+from sandbox.services.redaction import REDACTED
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -480,9 +481,9 @@ class JobTests(unittest.TestCase):
         self.assertNotIn(digest.FIELD, json.dumps(after))
         self.assertEqual(len(self.state(children[0])[digest.FIELD]), 4000)
 
-    def test_the_status_command_here_and_from_a_controller(self):
-        job = self.run_job(self.PRINT + "exit 3")
-
+    @contextlib.contextmanager
+    def status_command(self, job):
+        """``status(remote=None, json=False, wait=False)``, the real command, also through a controller."""
         def status(remote=None, **flags):
             printed, args = io.StringIO(), SimpleNamespace(remote=remote, job_id=job, json=flags.pop("json", False), **flags)
             with contextlib.redirect_stdout(printed), contextlib.suppress(SystemExit):
@@ -497,11 +498,33 @@ class JobTests(unittest.TestCase):
                 patch("sandbox.core._remote.ssh_run", side_effect=ssh_run), \
                 patch("sandbox.core._remote.get_remote", return_value=remote), \
                 patch("sandbox.core._remote.remote_sb_path", return_value="/srv/sb"):
+            yield status
+
+    def test_the_status_command_here_and_from_a_controller(self):
+        job = self.run_job(self.PRINT + "exit 3")
+        with self.status_command(job) as status:
             for name in (None, "vps"):
                 with self.subTest(remote=name):
                     self.assertEqual(json.loads(status(name, json=True))[digest.FIELD], self.TEXT)
                     self.assertTrue(status(name).endswith(f"\nexit code 3\n{self.TEXT}\n"), status(name))
             self.assertEqual(json.loads(status(json=True, wait=True))[digest.FIELD], self.TEXT)
+
+    def test_only_the_log_of_a_failed_job_shows_harmless_shapes(self):
+        """The record of the job beside the digest follows the strict rules."""
+        Path(self.temp.name, "report.txt").write_text("not ok 1 - one\n  error: token: 200\n# fail 1\n")
+        with patch.object(supervisor, "collect_artifacts", side_effect=RuntimeError("artifact refused: token=7")):
+            job = self.run_job("cat report.txt", artifact_paths=("reports",))
+        stored = json.loads(self.repository.snapshot(job)["result_json"])
+        self.assertEqual((stored["error"], stored["detail"]), ("RuntimeError", f"artifact refused: token={REDACTED}"))
+        with self.status_command(job) as status:
+            for name in (None, "vps"):
+                with self.subTest(remote=name):
+                    state = json.loads(status(name, json=True))
+                    self.assertEqual(state["lifecycle"], "failed")
+                    self.assertIn("  error: token: 200", state[digest.FIELD].splitlines())
+                    self.assertNotIn("token=7", json.dumps(state))
+                    self.assertIn("  error: token: 200", status(name).splitlines())
+                    self.assertNotIn("token=7", status(name))
 
     def test_a_wait_prints_it_in_place_of_the_raw_tail(self):
         state = {"job_id": "a" * 32, "lifecycle": "failed", "exit_code": 3, digest.FIELD: self.TEXT}

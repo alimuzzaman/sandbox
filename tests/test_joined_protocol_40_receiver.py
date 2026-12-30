@@ -326,11 +326,12 @@ class JoinedHostActionTests(ProtocolFortyRemote):
 
     def test_a_number_that_is_no_disk_limit_keeps_its_own_refusal(self):
         """The action checks that number before it asks for ``--confirm``."""
-        with mock.patch('sandbox.hosting.host_wait.finish'):
-            _done, output = self.host('stack', 'limits', '--min-free-gb=-1', '--json', '--remote', 'box')
-        self.assertEqual(len(self.submitted), 1, output)
-        self.assertIn('--min-free-gb=-1', self.submitted[0].argv)
-        for number in ('-1', 'nan', '1e300'):
+        for number in ('-1', 'nan', 'inf', '-inf', '1e300'):
+            with self.subTest(number=number), mock.patch('sandbox.hosting.host_wait.finish'):
+                self.submitted.clear()
+                _done, output = self.host('stack', 'limits', f'--min-free-gb={number}', '--json', '--remote', 'box')
+                self.assertEqual(len(self.submitted), 1, output)
+                self.assertIn(f'--min-free-gb={number}', self.submitted[0].argv)
             here = host_parser().parse_args(['stack', 'limits', f'--min-free-gb={number}', '--here'])
             self.assertIsNone(server_cli_here._refuse_from_arguments(here))
         cases = [{'min_free_gb': -1.0}, {'min_free_gb': -1.0, 'confirm': True}, {'min_free_gb': -1.0, 'total': 3},

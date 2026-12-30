@@ -714,10 +714,10 @@ class FailedPrivateApplyTests(unittest.TestCase):
                     self.assert_denies(self.live["route"])
 
     def test_slow_checks_before_the_closure_leave_the_route_open(self):
-        """Sol, round 6: they can use up the time that the restore needs."""
+        """Sol, rounds 6 and 7: they can use up the time that the restore needs."""
         from sandbox.core import _remote
-        for slow in ("edge preflight", "DNS check", "callback"):
-            for spent, expected in ((250, []), (100, ["reconcile", "push"])):
+        for slow in ("edge preflight", "DNS check", "callback", "route read"):
+            for spent, expected in ((250, []), (190, []), (100, ["reconcile", "push"])):
                 with self.subTest(slow=slow, spent=spent):
                     fixture = self.fixture("public")
                     previous, left = self.live["route"], [300]
@@ -731,6 +731,14 @@ class FailedPrivateApplyTests(unittest.TestCase):
                         fixture.patch.object(type(edge), "preflight", side_effect=spend)
                     elif slow == "DNS check":
                         fixture.patch.object(hosting_cmd, "_refuse_proxied_records_for_private", side_effect=spend)
+                    elif slow == "route read":
+                        edge = hosting_cmd._host_edge(fixture.entry)
+                        read, spend_once = type(edge).read_strict, iter([spend])
+
+                        def slow_read(edge, name, read=read, spend_once=spend_once):
+                            next(spend_once, lambda: None)()
+                            return read(edge, name)
+                        fixture.patch.object(type(edge), "read_strict", slow_read)
                     with patch("sandbox.jobs.owner_evidence.current_job_remaining_seconds", lambda _path: left[0]), \
                             patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": fixture.context["job_id"]}):
                         options = {"before_effects": spend} if slow == "callback" else {}

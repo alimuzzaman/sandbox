@@ -185,7 +185,7 @@ class PluginActivationOrderTests(unittest.TestCase):
             })
 
             write_sources.assert_called_once_with(
-                "fixture", {"optional": {"path": str((root / "missing-checkout").resolve())}})
+                "fixture", {"optional": {"path": str((root / "missing-checkout").resolve())}}, None)
             self.assertEqual(wpcli.call_count, 0)
 
     @patch("sandbox.core._provision._managed_execution_gate", return_value=None)
@@ -285,7 +285,7 @@ class PluginActivationOrderTests(unittest.TestCase):
                     },
                 })
 
-            write_sources.assert_called_once_with("fixture", {})
+            write_sources.assert_called_once_with("fixture", {}, None)
             observed = next(call for call in mocked.call_args_list
                             if call.args[0][:2] == ["plugin", "list"])
             self.assertEqual(observed.args[0], [

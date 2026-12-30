@@ -66,13 +66,16 @@ def steps(state: dict, folder: Path) -> list[dict]:
     return found
 
 
-def text(state: dict, rows: list[dict], folder: Path, files: int) -> str:
-    """At most ``MAX_LINES`` lines; the failed steps get the room."""
+def notes_of(state: dict) -> list[str]:
+    return [*state.get("notes", ()), *(state.get("hints", ()) if exit_code(state) else ())]
+
+
+def text(state: dict, rows: list[dict], notes: list[str], folder: Path | str, files: int) -> str:
+    """At most ``MAX_LINES`` lines; the failed steps get the room. Hides nothing itself."""
     code, result = exit_code(state), state.get("result")
     verdict = "passed" if code == 0 else {"stopped": "stopped", "lost": "lost", "refused": "nothing ran",
                                           "not_submitted": "nothing ran", "error": "broken off"}.get(result, "FAILED")
     out = [f"{verdict}: exit {code}, run {state['id']}"]
-    notes = [*state.get("notes", ()), *(state.get("hints", ()) if code else ())]
     rows = [row for row in rows if not (row.get("install") and not row.get("exit_code"))]
     end = []
     if any("log" in row for row in rows):

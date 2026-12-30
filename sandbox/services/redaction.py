@@ -413,9 +413,9 @@ def redact_text(value: object, *, exact_values: Iterable[str | bytes] = (),
                 shown_log: bool = False) -> str:
     """Redact text without ever returning raw input after an internal failure.
 
-    ``shown_log`` is only for the text of a command or service log, or a report
-    that quotes one, on its way to the reader: a few harmless shapes (``token: 200``)
-    stay readable there. Never set it for a record, a message or a request.
+    ``shown_log`` is only for the text of a command or service log on its way to the
+    reader: a few harmless shapes (``token: 200``) stay readable there. Never set it
+    for a record, a message, a request or what a report says around a log.
     """
     try:
         if not isinstance(value, str):

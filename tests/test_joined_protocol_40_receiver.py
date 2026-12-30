@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from sandbox.application import server_cli, server_cli_exec as execute, server_cli_grammar as grammar
+from sandbox.application import command_selection, server_cli, server_cli_exec as execute, server_cli_grammar as grammar
 from sandbox.commands import hosting as host_commands, remote as remote_commands
 from sandbox.core import _remote
 from sandbox.hosting import command_options, server_cli_dispatch as dispatch, server_cli_here
@@ -468,6 +468,9 @@ class JoinedHostActionTests(ProtocolFortyRemote):
 
     def test_an_argument_newer_than_the_minimum_is_refused_before_staging(self):
         """Below the dispatcher too, so the next new flag needs no rule of its own."""
+        # An earlier test may have run the CLI in this process, whose parser then
+        # refuses some of these words first. Here none is installed.
+        self.enterContext(mock.patch.object(command_selection, 'selected_invocation', return_value=None))
         for word, named in (('--inbox', '--inbox'), ('--inb', '--inb'), ('--inbox=1', '--inbox'),
                             ('--future-flag=private-value', '--future-flag')):
             with self.subTest(word=word), self.assertRaises(RemoteProtocolError) as refused:

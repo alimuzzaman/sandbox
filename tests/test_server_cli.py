@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 from datetime import datetime, timezone
 
-from sandbox.application import server_cli as cli
+from sandbox.application import command_selection, server_cli as cli
 from sandbox.core import _paths, _remote
 from sandbox.jobs.supervisor import _child_identity_context
 
@@ -178,6 +178,9 @@ class AdmissionVerbTests(unittest.TestCase):
                 self.assertEqual(cli._admission(argv), (None, None))
 
     def test_dispatch_passes_the_verb_of_the_submitted_command(self):
+        # An earlier test may have run the CLI in this process, whose parser then
+        # refuses the incomplete command. Here none is installed.
+        self.enterContext(mock.patch.object(command_selection, 'selected_invocation', return_value=None))
         record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',
             'mcp_service': {'ownership_marker': 'a' * 24, 'runtime_revision': 'b' * 24}}
         for argv, verb in ((['host', 'stack', 'list'], 'server.cli'),

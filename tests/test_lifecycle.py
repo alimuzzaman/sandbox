@@ -290,9 +290,20 @@ class TestApplyRollbackLifecycleState(unittest.TestCase):
         }
 
     def test_rollback_of_an_already_broken_site_is_complete(self):
-        done = SimpleNamespace(returncode=0, stdout="", stderr="")
-        for before, ok in ((False, True), (True, False), (None, False)):
-            with self.subTest(before=before), tempfile.TemporaryDirectory() as directory, \
+        def ps(*states):
+            return "\n".join(json.dumps({"Service": service, "State": state})
+                             for service, state in zip(("wp", "nginx"), states))
+        up = ps("running", "running")
+        for before, stdout, ok, reason in (
+                (False, up, True, ""),
+                (True, up, False, "did not become reachable"),
+                (None, up, False, "did not become reachable"),
+                (False, ps("running"), False, "nginx (not running)"),
+                (False, ps("restarting", "running"), False, "wp (restarting)"),
+                (False, "", False, "wp (not running), nginx (not running)"),
+                (False, "warning", False, "the state of wp and nginx could not be read")):
+            done = SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+            with self.subTest(before=before, stdout=stdout), tempfile.TemporaryDirectory() as directory, \
                     patch.object(instances, "_write_local_yaml"), \
                     patch.object(instances, "compose", return_value=done), \
                     patch.object(instances, "_wait_reachable", return_value=False):
@@ -305,7 +316,8 @@ class TestApplyRollbackLifecycleState(unittest.TestCase):
                 self.assertIn("rollback=succeeded", message)
                 self.assertIn("did not answer before this apply either", message)
             else:
-                self.assertIn("rollback=failed", message)
+                self.assertIn("rollback=incomplete", message)
+                self.assertIn(reason, message)
                 self.assertIn("`sb logs --instance demo`", message)
 
 
@@ -352,9 +364,11 @@ class TestInterruptedFirstInstall(unittest.TestCase):
                              return_value=self._result(1, stderr="Access denied")):
             with self.assertRaisesRegex(
                     Exception, "instance_database_unavailable.*Access denied.*"
-                    "sb instance delete demo --yes") as caught:
+                    "sb logs --instance demo.*rerun `sb ensure`") as caught:
                 instances._ensure_declared_database("demo")
         self.assertEqual(caught.exception.code, "instance_database_unavailable")
+        for advice in ("instance delete", "no site data", "--yes", "destroy"):
+            self.assertNotIn(advice, str(caught.exception))
 
     def test_only_a_marker_without_network_tables_is_removed(self):
         for stdout, code, kept in (("", 0, False), ("wp_blogs\n", 0, True), ("", 1, True)):

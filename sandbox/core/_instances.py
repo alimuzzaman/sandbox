@@ -899,9 +899,8 @@ def _ensure_declared_database(instance: str) -> None:
     error = _core().ConfigError(
         f"instance_database_unavailable: the database of '{instance}' is not usable and "
         f"could not be created{': ' + detail if detail else ''}. Inspect it with "
-        f"`sb logs --instance {instance}`. If this instance never finished its first "
-        f"start, it holds no site data: run `sb instance delete {instance} --yes`, "
-        "then `sb ensure` again.")
+        f"`sb logs --instance {instance}` and fix the cause it shows, then rerun "
+        "`sb ensure`: it continues this setup. Existing data was not changed.")
     error.code = "instance_database_unavailable"
     raise error
 
@@ -1391,6 +1390,41 @@ def _desired_source_mounts(cfg: dict, root: str, pconf: dict) -> list[str] | Non
         return None
 
 
+def _compose_ps_rows(stdout: object) -> tuple[list[dict], bool]:
+    """Service rows of `compose ps --format json`, and whether all of it was readable.
+
+    Compose prints one JSON array or one object per line, by version. Empty
+    output is readable and lists nothing. One-off `compose run` containers are
+    left out: they are not the instance's services.
+    """
+    raw = stdout.strip() if isinstance(stdout, str) else ""
+    if not raw:
+        return [], True
+    readable = True
+    try:
+        decoded = json.loads(raw)
+        items = decoded if isinstance(decoded, list) else [decoded]
+    except ValueError:
+        items = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                decoded = json.loads(line)
+            except ValueError:
+                readable = False
+                continue
+            items.extend(decoded if isinstance(decoded, list) else [decoded])
+    rows = []
+    for item in items:
+        if not (isinstance(item, dict) and isinstance(item.get("Service"), str) and item["Service"]
+                and isinstance(item.get("State"), str) and item["State"]):
+            readable = False
+        elif "com.docker.compose.oneoff=True" not in str(item.get("Labels") or ""):
+            rows.append(item)
+    return rows, readable
+
+
 def _running_service_states(name: str) -> dict[str, str] | None:
     """State per Compose service that `compose ps` lists; None when unreadable."""
     result = compose(
@@ -1398,23 +1432,10 @@ def _running_service_states(name: str) -> dict[str, str] | None:
     )
     if getattr(result, "returncode", 1) != 0:
         return None
-    rows = []
-    raw = (getattr(result, "stdout", "") or "").strip()
-    try:
-        decoded = json.loads(raw) if raw else []
-        rows = decoded if isinstance(decoded, list) else [decoded]
-    except (TypeError, ValueError):
-        for line in raw.splitlines():
-            try:
-                row = json.loads(line)
-            except (TypeError, ValueError):
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
-    return {
-        str(row.get("Service")): str(row.get("State", "")).lower()
-        for row in rows if isinstance(row, dict) and row.get("Service")
-    }
+    rows, readable = _compose_ps_rows(getattr(result, "stdout", ""))
+    if not readable:
+        return None
+    return {row["Service"]: row["State"].lower() for row in rows}
 
 
 def _assert_apply_runtime_dependencies(name: str, server: str,
@@ -2335,7 +2356,7 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
             rollback_detail = "; ".join(rollback.get("errors") or ())
             raise sc.ConfigError(
                 f"apply failed before web reconcile: {detail}; "
-                f"rollback=failed ({rollback_detail}); manual recovery required"
+                f"rollback=incomplete ({rollback_detail}); manual recovery required"
             ) from exc
         if server == "herd":
             _pin_wp_constants_in_config(name, inst_cfg)
@@ -2406,6 +2427,8 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
         # while the registry still describes the old one.
         try:
             # 3. Re-sync plugins + themes (idempotent symlinks + installs).
+            # Record first what a rollback has to put back.
+            rollback_snapshot["wiring"] = _capture_wiring_links(name, root, pconf)
             _wire_project_plugins(name, root, pconf, error_factory=sc.ConfigError)
             _wire_project_themes(name, root, pconf)
             if server != "herd" and not web_reachable and not _wait_reachable(inst_cfg):
@@ -2471,8 +2494,17 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
         return record
 
 
+_PHP_FATAL = re.compile(r"PHP (Fatal|Parse) error:\s+(.*)")
+_PHP_UNCAUGHT = re.compile(r"Uncaught ([A-Za-z_\\][\w\\]*)(?::| in /)", re.ASCII)
+_PHP_LOCATION = re.compile(r" in (/[\w./@+-]+\.php)(?: on line |:)(\d+)\"?\s*$", re.ASCII)
+
+
 def _last_php_fatal(name: str) -> str:
-    """`; last PHP error: ...` from the web container's log, or an empty string."""
+    """`; last PHP error: Fatal error (TypeError) at plugins/x/y.php:12 ...`, or empty.
+
+    Only structured parts of the log line are shown. Its message is free text
+    that can hold a secret no pattern recognises, so it stays in the log.
+    """
     try:
         logs = compose("logs", "--no-color", "--tail", "200", "wp", instance=name,
                        check=False, capture=True, timeout=15)
@@ -2480,13 +2512,20 @@ def _last_php_fatal(name: str) -> str:
         return ""
     text = "\n".join(value for value in (getattr(logs, "stdout", ""), getattr(logs, "stderr", ""))
                      if isinstance(value, str))
-    fatal = [line for line in text.splitlines()
-             if "PHP Fatal error" in line or "PHP Parse error" in line]
-    if not fatal:
+    found = [match for match in map(_PHP_FATAL.search, text.splitlines()) if match]
+    if not found:
         return ""
-    from sandbox.services.redaction import redact_text
-    line = " ".join(redact_text(fatal[-1]).split())
-    return f"; last PHP error: {line[line.index('PHP '):][:300]}" if "PHP " in line else ""
+    kind, rest = found[-1].groups()
+    summary = f"{kind} error"
+    uncaught = _PHP_UNCAUGHT.match(rest)
+    if uncaught:
+        summary += f" ({uncaught.group(1)})"
+    location = _PHP_LOCATION.search(rest)
+    if location:
+        path, line = location.groups()
+        below = path.rpartition("/wp-content/")[2] if "/wp-content/" in path else Path(path).name
+        summary += f" at {below}:{line}"
+    return f"; last PHP error: {summary} (its text: `sb logs --instance {name}`)"
 
 
 def _apply_web_failure(detail: str, rollback: Mapping, name: str, root: str,
@@ -2498,8 +2537,11 @@ def _apply_web_failure(detail: str, rollback: Mapping, name: str, root: str,
     message = f"apply failed after web reconcile: {detail}; "
     if not rollback["ok"]:
         errors = "; ".join(rollback.get("errors") or ())
-        return f"{message}rollback=failed ({errors}); manual recovery required. {rerun}"
+        return f"{message}rollback=incomplete ({errors}); manual recovery required. {rerun}"
     message += "rollback=succeeded (prior state and web runtime restored)"
+    if rollback.get("wiring_started"):
+        message += (". Plugin and theme links are restored; plugin activation, newly "
+                    "installed packages and database changes are not undone")
     if rollback.get("site_unreachable_before"):
         message += (". The site did not answer before this apply either, so its "
                     f"problem is older than this change. {rerun}")
@@ -2539,17 +2581,8 @@ def _instance_web_state(name: str) -> str | None:
         return None
     if getattr(ps, "returncode", 1) != 0:
         return None
-    rows = []
-    for ln in (ps.stdout or "").splitlines():
-        try:
-            row = json.loads(ln)
-        except ValueError:
-            continue
-        rows.extend(item for item in (row if isinstance(row, list) else [row])
-                    if isinstance(item, dict))
-    # `compose run wp ...` one-off containers are not the site's web container.
-    states = {row.get("State") for row in rows if row.get("Service") == "wp"
-              and "com.docker.compose.oneoff=True" not in str(row.get("Labels") or "")}
+    rows, _readable = _compose_ps_rows(ps.stdout)
+    states = {row["State"] for row in rows if row["Service"] == "wp"}
     if "running" in states:
         return "running"
     if states and states <= {"exited", "created"}:
@@ -2566,25 +2599,11 @@ def _instance_web_services_running(name: str, server: str = "nginx") -> tuple[bo
     if server == "nginx":
         required.append("nginx")
     ps = compose("ps", "--all", "--format", "json", instance=name, check=False, capture=True)
-    stdout = getattr(ps, "stdout", "") or ""
-    if not stdout.strip():
-        return True, ""
-    running = set()
-    states = {}
-    for ln in stdout.splitlines():
-        try:
-            row = json.loads(ln)
-        except ValueError:
-            continue
-        svc = row.get("Service")
-        state = row.get("State")
-        if svc:
-            states[svc] = state
-            if state == "running":
-                running.add(svc)
+    rows, _readable = _compose_ps_rows(getattr(ps, "stdout", ""))
+    states = {row["Service"]: row["State"] for row in rows}
     if not states:
         return True, ""
-    missing = [s for s in required if s not in running]
+    missing = [s for s in required if states.get(s) != "running"]
     if missing:
         details = [f"{s} ({states.get(s, 'not created')})" for s in missing]
         return False, f"web service(s) not running: {', '.join(details)}"
@@ -2626,29 +2645,14 @@ def _capture_apply_rollback_state(name: str, cfg: dict, existing: dict,
         probe = compose("ps", "--format", "json", instance=name,
                         check=False, capture=True, timeout=15)
         if getattr(probe, "returncode", 1) == 0:
-            rows = []
-            raw = (getattr(probe, "stdout", "") or "").strip()
-            lines = ()
-            try:
-                decoded = json.loads(raw) if raw else []
-                rows = decoded if isinstance(decoded, list) else [decoded]
-            except (TypeError, ValueError):
-                lines = (getattr(probe, "stdout", "") or "").splitlines()
-            for line in lines:
-                try:
-                    rows.append(json.loads(line))
-                except (TypeError, ValueError):
-                    continue
-            runtime_running = any(
-                isinstance(row, dict)
-                and row.get("Service") in {"wp", "nginx"}
-                and row.get("State") == "running"
-                for row in rows
-            )
+            rows, readable = _compose_ps_rows(getattr(probe, "stdout", ""))
+            running = any(row["Service"] in {"wp", "nginx"} and row["State"] == "running"
+                          for row in rows)
+            runtime_running = True if running else False if readable else None
     except Exception:
         runtime_running = None
     # A site that is already broken cannot be made reachable by a rollback, so
-    # note it here; otherwise a complete rollback is reported as failed.
+    # note it here; otherwise a complete rollback is reported as incomplete.
     site_reachable = None
     if runtime_running and (prior_runtime or {}).get("wordpress_port"):
         try:
@@ -2711,6 +2715,11 @@ def _restore_apply_rollback_state(snapshot: dict, name: str,
     except Exception as exc:
         errors.append(f"Compose artifact restore failed: {str(exc)[:240]}")
 
+    # Before the web tier: the restored mounts need the links that match them.
+    wiring = snapshot.get("wiring")
+    if wiring is not None:
+        errors.extend(_restore_wiring_links(wiring))
+
     unreachable_before = False
     runtime = snapshot.get("runtime") or {}
     old_server = runtime.get("server", "nginx")
@@ -2733,11 +2742,22 @@ def _restore_apply_rollback_state(snapshot: dict, name: str,
                           getattr(result, "stdout", "") or
                           f"exit {returncode}").strip()
                 errors.append(f"runtime rollback failed: {detail[:240]}")
-            elif was_running is not False and runtime.get("wordpress_port") \
-                    and not _wait_reachable(runtime):
-                if snapshot.get("site_reachable") is False:
+            elif was_running is not False:
+                reachable = not runtime.get("wordpress_port") or _wait_reachable(runtime)
+                # `up -d` also exits 0 for a container that stops right after.
+                states = _running_service_states(name)
+                down = [f"{service} ({states.get(service, 'not running')})"
+                        for service in services if states.get(service) != "running"] \
+                    if states is not None else []
+                if states is None:
+                    errors.append("runtime rollback unconfirmed: the state of "
+                                  f"{' and '.join(services)} could not be read")
+                elif down:
+                    errors.append("runtime rollback failed: web service(s) not running: "
+                                  + ", ".join(down))
+                elif not reachable and snapshot.get("site_reachable") is False:
                     unreachable_before = True
-                else:
+                elif not reachable:
                     errors.append("runtime rollback failed: restored web tier did not become reachable")
         except Exception as exc:
             errors.append(f"runtime rollback failed: {str(exc)[:240]}")
@@ -2749,6 +2769,7 @@ def _restore_apply_rollback_state(snapshot: dict, name: str,
         "state": "rolled_back" if runtime_touched else "state_and_artifact_restored",
         "runtime_restored": bool(runtime_touched and old_server != "herd"),
         "site_unreachable_before": unreachable_before,
+        "wiring_started": wiring is not None,
         "errors": [],
     }
 def registry_all() -> dict:

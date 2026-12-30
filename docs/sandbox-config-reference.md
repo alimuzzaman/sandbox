@@ -406,7 +406,8 @@ lockfile-dependent state, such as dependencies in a named `node_modules`
 volume. It force-recreates the service container while preserving its declared
 volumes. If the health deadline expires, the durable result includes a bounded
 tail of the declared service's Compose logs, the service state and exit code, and
-the `sb logs --instance` command. The instance stays registered as `pending`, so
+the `sb logs --instance` command. The instance is registered as `pending`, also if
+it was `ready` before, so
 `sb logs` and `sb instance delete` work on it and the next `sb ensure` continues.
 
 The start before that wait, with its image downloads and builds, has its own limit of
@@ -1628,16 +1629,23 @@ server rather than reverting to the default.
    persisted config and generated Compose artifact, then restores the prior web
    lifecycle state. A web tier that was stopped before apply is stopped again
    without a reachability wait; a tier that was running is recreated and checked
-   for reachability. A site that did not answer before apply is not held against
-   the rollback; the error says that the problem is older than this change. If that
+   for reachability. Links that apply changed for local plugins, themes and
+   mappings point at their old sources again. Plugin activation, newly installed
+   packages and database changes are not undone. The error says
+   `rollback=succeeded` only when the links are back and the web services run.
+   Otherwise it says `rollback=incomplete` and names what is not restored, for
+   example a real folder that apply replaced with a link. A site that did not
+   answer before apply is not held against the rollback; the error says that the
+   problem is older than this change. If that
    pre-apply state cannot be observed, apply uses the
    existing best-effort running-tier recovery path and reports any rollback
    failure explicitly.
 
 3. Re-syncs plugin/theme symlinks + installs (idempotent). If the recreated web
    tier runs but answers with an error, its reachability is judged after this step,
-   because the new links can be what repairs it. If it still fails, the error quotes
-   the last PHP fatal error from the web log and names the `sb logs` command.
+   because the new links can be what repairs it. If it still fails, the error names
+   the kind, class, file and line of the last PHP fatal error in the web log. Its
+   text can hold secrets, so it is shown only by the `sb logs` command it names.
 4. Runs `wp core multisite-convert` if multisite was **newly** enabled
    (idempotent — skips an already-converted network). Switching an existing
    multisite between subdirectory↔subdomain is **not** applied in place; that

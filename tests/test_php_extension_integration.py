@@ -905,7 +905,7 @@ class PhpExtensionIntegrationTests(unittest.TestCase):
                     stack.enter_context(patch.object(instances, "_write_host_runtime_muplugins"))
                     stack.enter_context(patch.object(instances, "_write_licensing_muplugin"))
                     stack.enter_context(patch.object(instances, "_remove_obsolete_builder_authoring_assets"))
-                    with self.assertRaisesRegex(ValueError, "rollback=(succeeded|failed)") as raised:
+                    with self.assertRaisesRegex(ValueError, "rollback=(succeeded|incomplete)") as raised:
                         instances.apply_config({}, str(root))
                 self._assert_named_db_volume_contract(docker, runtime_root, root)
                 self.assertEqual(current_local["value"], old_local)
@@ -939,7 +939,7 @@ class PhpExtensionIntegrationTests(unittest.TestCase):
                         self.assertNotIn("mailpit", args)
                         self.assertNotIn("down", args)
                         self.assertNotIn("-v", args)
-                    expected = "rollback=succeeded" if rollback_ok else "rollback=failed"
+                    expected = "rollback=succeeded" if rollback_ok else "rollback=incomplete"
                     self.assertIn(expected, str(raised.exception))
                     self.assertEqual(len(wait_reachable.call_args_list),
                                      3 if rollback_ok else 2)

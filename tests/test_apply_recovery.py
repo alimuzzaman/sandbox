@@ -1,0 +1,306 @@
+"""`sb apply` recovery: links, dead web tiers, stopped stacks and fatal lines."""
+import contextlib
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from sandbox.core import _instances, _provision
+from sandbox.project_registry.lifecycle import project_lock_path, project_writer
+
+OPAQUE = "zq7Vb1mXk9TtR4"
+
+
+def _done(stdout="", returncode=0, stderr=""):
+    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def _lines(rows):
+    return "\n".join(json.dumps(row) for row in rows)
+
+
+class _Fixture(unittest.TestCase):
+    """One registered instance on a temporary disk; Docker and WP-CLI are fakes."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name).resolve()
+        self.root = self.tmp / "project"
+        self.wp = self.tmp / "wp"
+        self.locks = self.tmp / "locks"
+        self.plugins = self.wp / "wp-content" / "plugins"
+        self.themes = self.wp / "wp-content" / "themes"
+        for path in (self.root, self.plugins, self.themes, self.locks,
+                     *(self.tmp / "src" / name for name in
+                       ("old", "new", "added", "folder", "old-theme/skin", "new-theme/skin"))):
+            path.mkdir(parents=True)
+        self.compose_path = self.tmp / "fixture.yml"
+        self.compose_path.write_text("old\n")
+        source = self.tmp / "src"
+        self.pconf = {
+            "root": str(self.root), "server": "nginx",
+            "plugins_resolved": {
+                "demo": {"source": {"kind": "path", "value": str(source / "new")}, "active": True},
+                "added": {"source": {"kind": "path", "value": str(source / "added")}, "active": True},
+            },
+            "themes": [str(source / "new-theme" / "skin")],
+        }
+        (self.plugins / "demo").symlink_to(source / "old")
+        (self.themes / "skin").symlink_to(source / "old-theme" / "skin")
+        (self.plugins / "unrelated").symlink_to(source / "old")
+        self.web = {"wp": "running", "nginx": "running"}
+        self.format = _lines
+        self.logs = ""
+        self.links_at_up = []
+        self.ups = 0
+        self.reachable = []
+
+        record = {"instance": "fixture", "label": "default", "status": "ready", "root": str(self.root),
+                  "wordpress_port": 8188, "db_port": 3318, "mailpit_port": 8125, "server": "nginx"}
+        self.published = []
+        test = self
+
+        class Core:
+            ConfigError = ValueError
+
+            @staticmethod
+            def load_project_config(_project, label=None):
+                return test.pconf
+
+            @staticmethod
+            def registry_get(_root, label="default"):
+                return dict(record)
+
+            @staticmethod
+            def registry_list_for_root(_root):
+                return [record]
+
+            @staticmethod
+            def registry_put(_root, **fields):
+                test.published.append(fields)
+                return {**record, **fields}
+
+            @staticmethod
+            def project_lock(root):
+                return project_writer(root, test.locks)
+
+        runtime = {"fixture": {"server": "nginx", "wordpress_port": 8188,
+                               "db_port": 3318, "mailpit_port": 8125}}
+        for module, name, value in (
+                (_instances, "_core", lambda: Core),
+                (_instances, "_local_yaml", lambda: {"instances": {"fixture": {}}}),
+                (_instances, "_write_local_yaml", lambda _value: None),
+                (_instances, "_build_instance_block", lambda *_a, **_k: {"server": "nginx"}),
+                (_instances, "prepare_php_extension_runtime", lambda *_a: None),
+                (_instances, "load_config", lambda: {}),
+                (_instances, "write_compose_files", lambda _cfg: None),
+                (_instances, "resolve_instances", lambda _cfg: runtime),
+                (_instances, "compose_file", lambda _name: self.compose_path),
+                (_instances, "announce_port_binding", lambda *_a: None),
+                (_instances, "_reconcile_wp_core", lambda *_a: {}),
+                (_instances, "site_url", lambda _cfg: "http://localhost:8188"),
+                (_instances, "compose", self.compose),
+                (_instances, "_wait_reachable", self.wait_reachable),
+                (_instances, "wp_dir", lambda _name: self.wp),
+                (_provision, "wp_dir", lambda _name: self.wp),
+                (_provision, "plugins_dir", lambda _name: self.plugins),
+                (_provision, "_managed_execution_gate", lambda *_a, **_k: None),
+                (_provision, "wpcli", lambda *_a, **_k: _done()),
+                *((_instances, helper, lambda _name: None) for helper in (
+                    "_write_mail_muplugin", "_write_loopback_muplugin", "_write_dl_cache_muplugin",
+                    "_write_ondemand_muplugin", "_write_host_runtime_muplugins",
+                    "_write_licensing_muplugin", "_remove_obsolete_builder_authoring_assets"))):
+            patcher = patch.object(module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def compose(self, *args, **_kwargs):
+        if args[0] == "ps":
+            rows = [{"Service": "db", "State": "running"},
+                    *({"Service": name, "State": state} for name, state in self.web.items())]
+            return _done(self.format(rows))
+        if args[0] == "logs":
+            return _done(self.logs)
+        if args[0] == "up":
+            self.ups += 1
+            self.links_at_up.append(self.target("demo"))
+        return _done()
+
+    def wait_reachable(self, _runtime, timeout=30, **_kwargs):
+        return self.reachable.pop(0)
+
+    def target(self, slug):
+        path = self.plugins / slug
+        return Path(os.readlink(path)).name if path.is_symlink() else None
+
+    def apply(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return _instances.apply_config({}, str(self.root))
+
+    def apply_fails(self, *parts):
+        with self.assertRaises(ValueError) as caught:
+            self.apply()
+        for part in parts:
+            self.assertIn(part, str(caught.exception))
+        self.assertEqual(self.published, [])
+        return str(caught.exception)
+
+
+class ApplyLinkRecoveryTests(_Fixture):
+    # Every array and line form of `compose ps`.
+    FORMATS = {"array": json.dumps, "lines": _lines}
+
+    def test_a_5xx_repaired_by_new_links_is_applied(self):
+        self.reachable = [False, False, True]
+        self.apply()
+        self.assertEqual((self.target("demo"), self.target("added")), ("new", "added"))
+        self.assertEqual(self.published[-1]["status"], "ready")
+
+    def test_a_failed_apply_restores_only_the_links_it_changed(self):
+        for name, form in self.FORMATS.items():
+            with self.subTest(format=name):
+                self.format = form
+                self.links_at_up = []
+                self.reachable = [False, False, False, False]
+                message = self.apply_fails("rollback=succeeded", "Plugin and theme links are restored",
+                                    "did not answer before this apply either")
+                self.assertNotIn("incomplete", message)
+                self.assertEqual((self.target("demo"), self.target("added")), ("old", None))
+                self.assertEqual(self.target("unrelated"), "old")
+                self.assertEqual(os.readlink(self.themes / "skin"),
+                                 str(self.tmp / "src" / "old-theme" / "skin"))
+                self.assertFalse((self.wp / "wp-content/mu-plugins/sandbox-local-sources.json").exists())
+                # The old mounts come back with the old links already in place.
+                self.assertEqual(self.links_at_up, ["old", "old"])
+
+    def test_an_unreadable_state_after_the_rollback_is_incomplete(self):
+        self.format = lambda rows: _lines(rows) + "\nnot json"
+        self.reachable = [False, False, False, False]
+        with patch.object(_instances, "_assert_apply_runtime_dependencies"):
+            self.apply_fails("rollback=incomplete", "the state of wp and nginx could not be read")
+        self.assertEqual(self.target("demo"), "old")
+
+    def test_a_dead_web_tier_is_final_and_never_a_succeeded_rollback(self):
+        for name, form in self.FORMATS.items():
+            with self.subTest(format=name):
+                self.format = form
+                self.web = {"wp": "running", "nginx": "running"}
+                self.reachable = [False, False, False]
+                real, ups = self.compose, []
+
+                def dies(*args, **kwargs):
+                    if args[0] == "up":
+                        self.web["wp"] = "exited"
+                        ups.append(args)
+                    return real(*args, **kwargs)
+
+                with patch.object(_instances, "compose", dies):
+                    self.apply_fails("web service(s) not running: wp (exited)", "rollback=incomplete")
+                self.assertEqual(len(ups), 2)
+                self.assertEqual(self.target("demo"), "old")
+
+    def test_a_replaced_real_folder_is_named_and_not_called_restored(self):
+        folder = self.plugins / "added"
+        folder.mkdir()
+        self.reachable = [False, False, False, False]
+        self.apply_fails("rollback=incomplete", "real folders that this apply replaced",
+                  "wp-content/plugins/added")
+        self.assertEqual(self.target("demo"), "old")
+
+    def test_a_link_that_cannot_be_restored_is_named(self):
+        self.reachable = [False, False, False, False]
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path.name == "demo" and self.target("demo") == "new":
+                raise PermissionError("denied")
+            return real(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            self.apply_fails("rollback=incomplete", "can point at the new sources: wp-content/plugins/demo",
+                      "rerun `sb apply")
+
+    def test_a_link_changed_by_something_else_is_left_alone(self):
+        captured = _provision._capture_wiring_links("fixture", str(self.root), self.pconf)
+        (self.plugins / "demo").unlink()
+        (self.plugins / "demo").symlink_to(self.tmp / "elsewhere")
+        errors = _provision._restore_wiring_links(captured)
+        self.assertEqual(self.target("demo"), "elsewhere")
+        self.assertIn("wp-content/plugins/demo", errors[0])
+
+
+class StoppedApplyTests(_Fixture):
+    def test_a_stopped_apply_starts_the_child_once_under_the_project_lock(self):
+        rows = []
+        self.format = lambda _rows: _lines(rows)
+        starts = []
+
+        def child(argv, **_kwargs):
+            with open(project_lock_path(self.root, self.locks), "a") as handle:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            starts.append(argv[1:])
+            rows.extend({"Service": name, "State": "running"} for name in ("db", "wp", "nginx"))
+            return _done('{"ok": true}\n')
+
+        self.reachable = [True, True]
+        with patch.object(_instances.subprocess, "run", side_effect=child):
+            self.apply()
+        self.assertEqual(starts, [["up", "--instance", "fixture", "--json"]])
+        self.assertEqual(self.published[-1]["status"], "ready")
+
+    def test_malformed_state_output_never_starts_a_stack(self):
+        for output in ("not json", "[1, null]", "{}", '{"Service": "wp"}',
+                       '{"Service": "wp", "State": ""}'):
+            with self.subTest(output=output):
+                self.format = lambda _rows, output=output: output
+                with patch.object(_instances, "_start_stopped_instance") as start:
+                    self.apply_fails("runtime dependency state is unavailable")
+                start.assert_not_called()
+
+    def test_ps_forms(self):
+        row = {"Service": "wp", "State": "running"}
+        oneoff = {"Service": "wp", "State": "exited", "Labels": "com.docker.compose.oneoff=True"}
+        for output, expected in (("", ([], True)), ("[]", ([], True)),
+                                 (json.dumps([row, oneoff]), ([row], True)),
+                                 (_lines([row, oneoff]), ([row], True)),
+                                 (_lines([row]) + "\nnoise", ([row], False))):
+            with self.subTest(output=output):
+                self.assertEqual(_instances._compose_ps_rows(output), expected)
+
+
+class FatalLineTests(_Fixture):
+    def summary(self, line):
+        self.logs = line
+        return _instances._last_php_fatal("fixture")
+
+    def test_only_structured_parts_are_shown(self):
+        plugin = "/var/www/html/wp-content/plugins/demo/inc/a.php"
+        text = " (its text: `sb logs --instance fixture`)"
+        for line, expected in (
+                (f"PHP Fatal error:  Uncaught Acme\\Api\\Failure: key {OPAQUE} in {plugin}:12",
+                 "Fatal error (Acme\\Api\\Failure) at plugins/demo/inc/a.php:12"),
+                (f"PHP Fatal error:  Uncaught Exception: key {OPAQUE}", "Fatal error (Exception)"),
+                (f"PHP Parse error:  unexpected '{OPAQUE}' in /srv/{OPAQUE}/b.php on line 3",
+                 "Parse error at b.php:3"),
+                (f"PHP Fatal error:  {OPAQUE} in {plugin} on line 9 and {OPAQUE}", "Fatal error"),
+                (f"PHP Fatal error:  Uncaught {OPAQUE} is wrong", "Fatal error")):
+            with self.subTest(line=line):
+                result = self.summary("wp-1  | " + line)
+                self.assertEqual(result, f"; last PHP error: {expected}{text}")
+                self.assertNotIn(OPAQUE, result)
+
+    def test_an_opaque_value_never_reaches_the_apply_error(self):
+        self.logs = f"wp-1  | PHP Fatal error:  Uncaught Error: refused {OPAQUE} in /x/demo.php:4\n"
+        self.reachable = [False, False, False, False]
+        self.assertNotIn(OPAQUE, self.apply_fails("last PHP error: Fatal error (Error) at demo.php:4"))
+
+
+if __name__ == "__main__":
+    unittest.main()

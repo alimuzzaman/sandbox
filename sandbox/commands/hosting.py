@@ -3109,7 +3109,7 @@ def _read_host_logs(validated: dict, entry: dict, *, lines: int, service: str | 
         chunks.append(safe_output(logs, lines=lines, by_service=True))
     if not chunks:
         chunks.append("[no declared services found in deployed compose configuration]\n")
-    return remote.redact_text("".join(chunks))
+    return remote.redact_text("".join(chunks), shown_log=True)
 
 
 def _host_logs_unavailable(args, exc: Exception) -> None:
@@ -7526,7 +7526,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         raise hosting.HostingError(
             "blue_green_ineligible: a private target closes its route first; "
             "use deploy.strategy auto or in-place")
-    # Again after the admission, and before a private target's route closes.
+    # Again after the admission.
     require_push_time(entry, keep_seconds)
     if before_effects is not None:
         before_effects()
@@ -7543,6 +7543,9 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     _refuse_proxied_records_for_private(client, validated, runtime)
     from sandbox.hosting import login_service as _login
     if _login.is_private(validated.get("login_service")):
+        # The checks above can take long. Without enough time left, the route would
+        # close and nothing could open it again before the job ends.
+        require_push_time(entry, keep_seconds)
         # The closure changes the front door: record that before it runs.
         attempt.checkpoint('source', 'edge_apply')
     private_closure = _close_route_for_private_apply(

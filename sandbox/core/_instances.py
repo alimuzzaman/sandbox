@@ -2418,18 +2418,15 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
         try:
             # 3. Re-sync plugins + themes (idempotent symlinks + installs).
             # Record first what a rollback has to put back.
-            wiring = rollback_snapshot["wiring"] = _capture_wiring_links(name, root, pconf)
-            if server != "herd" and not web_reachable and (folders := _folders_wiring_would_remove(wiring)):
-                # A link replaces these for good, and this site may still fail
-                # after that. A reachable site is linked as it always was.
-                raise RuntimeError(
-                    "the site answers with an error, and linking the declared sources would remove files "
-                    f"that a rollback cannot bring back: {', '.join(folders[:5])}"
-                    f"{f' and {len(folders) - 5} more' if len(folders) > 5 else ''}; "
-                    "move them out of the site, then run `sb apply` again")
+            # A link replaces a real folder for good, and a site that does not
+            # answer may still fail after that. A reachable one is linked as ever.
+            repairing = server != "herd" and not web_reachable
+            wiring = rollback_snapshot["wiring"] = _new_wiring_record(name, keep_files=repairing)
+            if repairing and (folders := _folders_wiring_would_remove(name, root, pconf)):
+                raise _files_would_be_lost(folders)
             _wire_project_plugins(name, root, pconf, error_factory=sc.ConfigError, captured=wiring)
-            _wire_project_themes(name, root, pconf)
-            if server != "herd" and not web_reachable and not _wait_reachable(inst_cfg):
+            _wire_project_themes(name, root, pconf, captured=wiring)
+            if repairing and not _wait_reachable(inst_cfg):
                 raise RuntimeError(
                     "web reconcile did not become reachable, also after the "
                     f"declared plugins and themes were linked{_last_php_fatal(name)}")

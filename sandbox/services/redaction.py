@@ -86,9 +86,10 @@ _SENSITIVE_NAME = re.compile(
 _ASSIGNMENT = _assignment(r"(?:[\r\n]|\Z)")
 # For a piece of a stream: its end does not prove that a value is complete.
 _ASSIGNMENT_IN_STREAM = _assignment(r"[\r\n]")
-# Every assignment, without the exemptions above. The strict patterns decide what
-# may be sent or stored (argv, ``is_credential_free``), not what is shown. They
-# must match what a runtime at control protocol 41 refuses.
+# Every assignment, without the exemptions above. The strict patterns are the
+# default, and decide what may be sent (argv, ``is_credential_free``): there they
+# must match what a runtime at control protocol 41 refuses. The exemptions hold
+# only for log text that is shown (``shown_log``).
 _STRICT_ASSIGNMENT = re.compile(r"(?i)" + _NAME + _ASSIGNED_VALUE)
 _AUTH_HEADER = re.compile(
     r"(?i)\b(?P<name>authorization)\s*:\s*(?:bearer|basic)\s+[^\s,;]+"
@@ -293,7 +294,7 @@ def _split_url(value: str) -> tuple[SplitResult, str]:
     return parsed, f"{host}{port}"
 
 
-def _redact_url_impl(value: str, *, strict: bool = False) -> str:
+def _redact_url_impl(value: str, *, shown_log: bool = False) -> str:
     parsed, netloc = _split_url(value)
     if parsed.username is not None or parsed.password is not None:
         netloc = f"{REDACTED}@{netloc}"
@@ -302,7 +303,7 @@ def _redact_url_impl(value: str, *, strict: bool = False) -> str:
         if _SENSITIVE_QUERY_NAME.search(name):
             query.append((name, REDACTED))
         else:
-            query.append((name, _redact_text_impl(item, redact_urls=False, strict=strict)))
+            query.append((name, _redact_text_impl(item, redact_urls=False, shown_log=shown_log)))
     return urlunsplit((parsed.scheme, netloc, parsed.path, urlencode(query), ""))
 
 
@@ -328,9 +329,9 @@ _LINE_END = re.compile(r"[\r\n]|\Z")
 _OPEN_URL_HOST = re.compile(rb"(?i)https?://[^\s<>'\"/?#]*\Z")
 
 
-def _redact_or_mark_url(match: "re.Match[str]", strict: bool) -> str:
+def _redact_or_mark_url(match: "re.Match[str]", shown_log: bool) -> str:
     try:
-        return _redact_url_impl(match.group(0), strict=strict)
+        return _redact_url_impl(match.group(0), shown_log=shown_log)
     except Exception:
         return _HIDDEN + match.group(0)
 
@@ -374,11 +375,11 @@ def _hidden_ranges(text: str, exact_values: Iterable[str], hidden: bool) -> list
 
 def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
                       redact_urls: bool = True, complete: bool = True,
-                      strict: bool = False, hidden: bool = False) -> str:
+                      shown_log: bool = False, hidden: bool = False) -> str:
     """Redact one text. ``complete=False``: more of the same text may follow.
 
     ``hidden``: the text continues a line whose rest must stay hidden.
-    ``strict`` applies every rule without the exemptions for harmless output.
+    ``shown_log`` leaves harmless shapes of command output readable.
     """
     text = _redact_wordpress_prompts(_CONTROL.sub("", value))
     normalized: list[str] = []
@@ -392,73 +393,73 @@ def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
     for item in sorted(set(normalized), key=len, reverse=True):
         text = text.replace(item, REDACTED)
     if redact_urls:
-        text = _URL.sub(lambda match: _redact_or_mark_url(match, strict), text)
+        text = _URL.sub(lambda match: _redact_or_mark_url(match, shown_log), text)
     if hidden:
         text = _HIDDEN + text
     text = _AUTH_HEADER.sub(
         lambda match: _marked(match, f"{match.group('name')}: {REDACTED}"), text)
-    assignment = _STRICT_ASSIGNMENT if strict else _ASSIGNMENT if complete else _ASSIGNMENT_IN_STREAM
+    assignment = _STRICT_ASSIGNMENT if not shown_log else _ASSIGNMENT if complete else _ASSIGNMENT_IN_STREAM
     text = assignment.sub(
         lambda match: _marked(match, f"{match.group('name')}{match.group('separator')}{match.group('quote') or ''}{REDACTED}{match.group('quote') or ''}"),
         text,
     )
     text = _BEARER.sub(lambda match: _marked(match, f"Bearer {REDACTED}"), text)
-    text = (_STRICT_PROVIDER_SECRET if strict else _PROVIDER_SECRET).sub(
+    text = (_PROVIDER_SECRET if shown_log else _STRICT_PROVIDER_SECRET).sub(
         lambda match: _marked(match, REDACTED), text)
     return _HIDDEN_LINE.sub(REDACTION_FAILED, text)
 
 
-def redact_text(value: object, *, exact_values: Iterable[str | bytes] = ()) -> str:
-    """Redact text without ever returning raw input after an internal failure."""
+def redact_text(value: object, *, exact_values: Iterable[str | bytes] = (),
+                shown_log: bool = False) -> str:
+    """Redact text without ever returning raw input after an internal failure.
+
+    ``shown_log`` is only for the text of a command or service log, or a report
+    that quotes one, on its way to the reader: a few harmless shapes (``token: 200``)
+    stay readable there. Never set it for a record, a message or a request.
+    """
     try:
         if not isinstance(value, str):
             return REDACTION_FAILED
-        return _redact_text_impl(value, exact_values=exact_values)
-    except Exception:
-        return REDACTION_FAILED
-
-
-def redact_stored(value: str) -> str:
-    """``redact_text`` without its exemptions, for a file name or message that is stored."""
-    try:
-        return _redact_text_impl(value, strict=True)
+        return _redact_text_impl(value, exact_values=exact_values, shown_log=shown_log)
     except Exception:
         return REDACTION_FAILED
 
 
 def is_credential_free(value: str) -> bool:
-    """Whether the strict rules find nothing in ``value``.
+    """Whether the rules find nothing in ``value``.
 
-    For an identifier, path or file that will be sent or stored. ``redact_text``
-    leaves some harmless shapes readable; a runtime that predates that refuses
-    them, so accepting more here would fail halfway through a remote command.
+    For an identifier, path or file that will be sent or stored. A runtime at an
+    older revision applies the same rules, so accepting more here would fail
+    halfway through a remote command.
     """
     try:
-        return _redact_text_impl(value, strict=True) == value
+        return _redact_text_impl(value) == value
     except Exception:
         return False
 
 
 def _redact_stream_piece(data: bytes, exact_values: Iterable[str], *,
                          complete: bool = False, hidden: bool = False) -> bytes:
-    """``redact_text`` for one piece of streamed output."""
+    """``redact_text`` for one piece of a streamed log."""
     try:
         return _redact_text_impl(data.decode("utf-8", errors="replace"),
-                                 exact_values=exact_values, complete=complete, hidden=hidden).encode()
+                                 exact_values=exact_values, complete=complete,
+                                 shown_log=True, hidden=hidden).encode()
     except Exception:
         return REDACTION_FAILED.encode()
 
 
 def _redact_structure_impl(value: Any, *, exact_values: Iterable[str | bytes],
-                           depth: int, seen: set[int]) -> Any:
+                           shown_log: bool, depth: int, seen: set[int]) -> Any:
     if depth > 32:
         return REDACTION_FAILED
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
-        return _redact_text_impl(value, exact_values=exact_values)
+        return _redact_text_impl(value, exact_values=exact_values, shown_log=shown_log)
     if isinstance(value, bytes):
-        return _redact_text_impl(value.decode("utf-8", errors="replace"), exact_values=exact_values)
+        return _redact_text_impl(value.decode("utf-8", errors="replace"), exact_values=exact_values,
+                                 shown_log=shown_log)
     identity = id(value)
     if identity in seen:
         return REDACTION_FAILED
@@ -467,12 +468,12 @@ def _redact_structure_impl(value: Any, *, exact_values: Iterable[str | bytes],
         try:
             result: dict[str, Any] = {
                 "type": type(value).__name__,
-                "message": _redact_text_impl(str(value), exact_values=exact_values),
+                "message": _redact_text_impl(str(value), exact_values=exact_values, shown_log=shown_log),
             }
             chained = value.__cause__ or (None if value.__suppress_context__ else value.__context__)
             if chained is not None:
                 result["cause"] = _redact_structure_impl(
-                    chained, exact_values=exact_values, depth=depth + 1, seen=seen,
+                    chained, exact_values=exact_values, shown_log=shown_log, depth=depth + 1, seen=seen,
                 )
             return result
         finally:
@@ -482,10 +483,11 @@ def _redact_structure_impl(value: Any, *, exact_values: Iterable[str | bytes],
         try:
             output = {}
             for key, item in value.items():
-                safe_key = _redact_text_impl(str(key), exact_values=exact_values)
+                safe_key = _redact_text_impl(str(key), exact_values=exact_values, shown_log=shown_log)
                 output[safe_key] = (
                     REDACTED if _SENSITIVE_NAME.search(str(key)) else
-                    _redact_structure_impl(item, exact_values=exact_values, depth=depth + 1, seen=seen)
+                    _redact_structure_impl(item, exact_values=exact_values, shown_log=shown_log,
+                                           depth=depth + 1, seen=seen)
                 )
             return output
         finally:
@@ -494,7 +496,8 @@ def _redact_structure_impl(value: Any, *, exact_values: Iterable[str | bytes],
         seen.add(identity)
         try:
             items = [
-                _redact_structure_impl(item, exact_values=exact_values, depth=depth + 1, seen=seen)
+                _redact_structure_impl(item, exact_values=exact_values, shown_log=shown_log,
+                                       depth=depth + 1, seen=seen)
                 for item in value
             ]
             return tuple(items) if isinstance(value, tuple) else items
@@ -503,10 +506,15 @@ def _redact_structure_impl(value: Any, *, exact_values: Iterable[str | bytes],
     return REDACTION_FAILED
 
 
-def redact_structure(value: Any, *, exact_values: Iterable[str | bytes] = ()) -> Any:
-    """Recursively sanitize JSON-like values and bounded exception chains."""
+def redact_structure(value: Any, *, exact_values: Iterable[str | bytes] = (),
+                     shown_log: bool = False) -> Any:
+    """Recursively sanitize JSON-like values and bounded exception chains.
+
+    ``shown_log``: as in ``redact_text``, for a log line that holds JSON.
+    """
     try:
-        return _redact_structure_impl(value, exact_values=tuple(exact_values), depth=0, seen=set())
+        return _redact_structure_impl(value, exact_values=tuple(exact_values), shown_log=shown_log,
+                                      depth=0, seen=set())
     except Exception:
         return REDACTION_FAILED
 
@@ -1067,6 +1075,6 @@ class StreamingRedactor:
 __all__ = [
     "REDACTED", "REDACTION_FAILED", "RedactionError", "StreamingRedactor",
     "ARGV_CREDENTIAL_ALTERNATIVE", "argv_contains_credentials",
-    "argv_credential_classes", "argv_credential_hint", "is_credential_free", "redact_stored",
+    "argv_credential_classes", "argv_credential_hint", "is_credential_free",
     "redact_structure", "redact_text", "redact_url", "require_safe_argv",
 ]

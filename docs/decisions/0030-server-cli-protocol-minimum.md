@@ -134,9 +134,11 @@ These keep the global rule and stay refused at `protocol_newer`:
   controller refuses nothing in that list which the deployed handler would
   have run. One more refusal is checked on the controller only, because the
   deployed handler reports it after it has read the host: `stack limits` without
-  `--confirm`. A negative `--min-free-gb` is left to the server, which refuses
-  that number first, with `stack_limits_invalid`;
-  `test_a_negative_disk_limit_keeps_its_own_refusal` compares both.
+  `--confirm`. A `--min-free-gb` that is no disk size (negative, not a number or
+  too large to count in bytes) is left to the server, because the deployed
+  handler fails on that number before it asks for `--confirm`; a later one
+  refuses it with `stack_limits_invalid`.
+  `test_a_number_that_is_no_disk_limit_keeps_its_own_refusal` compares both.
   `test_the_installed_handler_reads_the_manifest_before_these_options` compares
   the answers to `retire-delivery` and `--local-images` with a bad and a good
   manifest.

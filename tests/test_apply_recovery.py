@@ -267,7 +267,10 @@ class ApplyLinkRecoveryTests(_Fixture):
                 sources = {"wp-content/assets": str(assets), "wp-content/assets/images": str(other)}
                 self.pconf["mappings"] = {path: sources[path] for path in order}
                 self.reachable = [False, False, False, False]
-                self.apply_fails("rollback=succeeded", "a rollback cannot bring back", str(assets / "images"))
+                message = self.apply_fails("rollback=succeeded")
+                if order[0] == "wp-content/assets":  # Else nothing goes through the outer link.
+                    self.assertIn("a rollback cannot bring back", message)
+                    self.assertIn(str(assets / "images"), message)
                 self.assertEqual((assets / "images" / "mine.png").read_text(), "mine\n")
                 self.assertFalse((self.wp / "wp-content" / "assets").exists())
         with self.subTest("a plugin inside a mapped plugins folder"):
@@ -278,8 +281,82 @@ class ApplyLinkRecoveryTests(_Fixture):
             self.plugins.rmdir()
             self.pconf["mappings"] = {"wp-content/plugins": str(assets)}
             self.reachable = [False, False, False, False]
-            self.apply_fails("a rollback cannot bring back", str(assets / "demo"))
+            self.apply_fails("rollback=succeeded")
             self.assertEqual((assets / "demo" / "mine.php").read_text(), "mine\n")
+            self.assertFalse(os.path.lexists(self.plugins))
+            self.plugins.symlink_to(assets)
+            self.reachable = [False, False, False, False]
+            self.apply_fails("rollback=succeeded", "a rollback cannot bring back", "wp-content/plugins/demo")
+            self.assertEqual((assets / "demo" / "mine.php").read_text(), "mine\n")
+
+    def test_a_source_that_an_earlier_mapping_brings_about_removes_no_files(self):
+        """Sol, round 6: the third source exists only after the second link."""
+        project = self.tmp / "src"
+        images, replacement = project / "assets" / "images", project / "replacement"
+        images.mkdir(parents=True)
+        (images / "mine.png").write_text("mine\n")
+        (replacement / "images").mkdir(parents=True)
+        self.pconf["mappings"] = {
+            "wp-content/assets": str(project / "assets"),
+            "wp-content/assets/incoming": str(replacement),
+            "wp-content/assets/images": str(project / "assets" / "incoming" / "images")}
+        self.reachable = [False, False, False, False]
+        self.apply_fails("rollback=succeeded", "a rollback cannot bring back", str(images))
+        self.assertEqual((images / "mine.png").read_text(), "mine\n")
+        self.assertEqual(os.listdir(project / "assets"), ["images"])
+        self.assertFalse(os.path.lexists(self.wp / "wp-content" / "assets"))
+
+    def test_links_through_two_mappings_are_checked_and_undone_where_they_lead(self):
+        """``c`` leads into ``a/b``, which an earlier mapping has turned into a link."""
+        project = self.tmp / "src"
+        a, b, other = project / "a", project / "b", project / "other"
+        for folder in (a, b, other):
+            folder.mkdir()
+        self.pconf["mappings"] = {"wp-content/a": str(a), "wp-content/a/b": str(b),
+                                  "wp-content/c": str(a / "b"), "wp-content/c/deep/d": str(other)}
+        self.reachable = [False, False, False, False]
+        self.apply_fails("rollback=succeeded")
+        self.assertEqual([os.listdir(folder) for folder in (a, b, other)], [[], [], []])
+        self.assertEqual({"a", "c"} & set(os.listdir(self.wp / "wp-content")), set())
+        (b / "deep" / "d").mkdir(parents=True)
+        (b / "deep" / "d" / "mine.txt").write_text("mine\n")
+        self.reachable = [False, False, False, False]
+        self.apply_fails("rollback=succeeded", "a rollback cannot bring back", str(b / "deep" / "d"))
+        self.assertEqual((b / "deep" / "d" / "mine.txt").read_text(), "mine\n")
+        self.assertEqual(os.listdir(a), [])
+
+    def test_a_file_that_appears_in_an_empty_folder_is_kept(self):
+        folder = self.plugins / "added"
+        folder.mkdir()
+        real = Path.rmdir
+
+        def late(path):
+            if path == folder:
+                (folder / "late.php").write_text("mine\n")
+            real(path)
+
+        self.reachable = [False, False, False, False]
+        with patch.object(Path, "rmdir", late):
+            self.apply_fails("rollback=succeeded")
+        self.assertEqual((folder / "late.php").read_text(), "mine\n")
+
+    def test_a_source_that_the_outer_mapping_shows_already_is_left_alone(self):
+        """A link there would replace the source with a link to itself."""
+        assets = self.tmp / "src" / "assets"
+        (assets / "images" / "v2").mkdir(parents=True)
+        (assets / "images" / "v2" / "mine.png").write_text("mine\n")
+        (self.tmp / "src" / "alias").symlink_to(assets / "images")
+        # One folder under several names, also one that macOS reads as the same.
+        for inner in ("images", "../alias", *(["../ASSETS/images"] if (self.tmp / "src" / "ASSETS").exists() else []),
+                      "images/v2"):
+            for reachable in ([True, True], [False, False, True]):
+                with self.subTest(inner=inner, reachable=reachable[0]):
+                    self.pconf["mappings"] = {"wp-content/assets": str(assets),
+                                              "wp-content/assets/images": str(assets / inner)}
+                    self.reachable = list(reachable)
+                    self.apply()
+                    self.assertEqual((assets / "images" / "v2" / "mine.png").read_text(), "mine\n")
+                    self.assertFalse((assets / "images").is_symlink())
 
     def test_overlapping_mappings_without_files_to_lose_are_linked(self):
         assets, other = self.tmp / "src" / "assets", self.tmp / "src" / "other"
@@ -380,7 +457,7 @@ class ApplyLinkRecoveryTests(_Fixture):
                       "rerun `sb apply")
 
     def test_a_link_changed_by_something_else_is_left_alone(self):
-        captured = _provision._capture_wiring_links("fixture", str(self.root), self.pconf)
+        captured, _path = self._wired()
         (self.plugins / "demo").unlink()
         (self.plugins / "demo").symlink_to(self.tmp / "elsewhere")
         errors = _provision._restore_wiring_links(captured)
@@ -395,7 +472,7 @@ class ApplyLinkRecoveryTests(_Fixture):
         path.parent.mkdir(parents=True, exist_ok=True)
         if before is not None:
             path.write_text(before)
-        captured = _provision._capture_wiring_links("fixture", str(self.root), self.pconf)
+        captured = _provision._new_wiring_record("fixture")
         _provision._wire_project_plugins("fixture", str(self.root), self.pconf, captured=captured)
         return captured, path
 
@@ -420,7 +497,7 @@ class ApplyLinkRecoveryTests(_Fixture):
         captured, path = self._wired('{"before": 1}')
         same = path.read_bytes()
         path.write_text('{"before": 1}')
-        captured = _provision._capture_wiring_links("fixture", str(self.root), self.pconf)
+        captured = _provision._new_wiring_record("fixture")
         path.write_bytes(same)
         errors = _provision._restore_wiring_links(captured)
         self.assertIn("source map", errors[0])
@@ -491,7 +568,7 @@ class ApplyLinkRecoveryTests(_Fixture):
                 path.unlink()
 
     def test_a_source_map_that_appears_before_the_wiring_writes_is_kept(self):
-        captured = _provision._capture_wiring_links("fixture", str(self.root), self.pconf)
+        captured = _provision._new_wiring_record("fixture")
         path = self.wp / self.SOURCES
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{"other": 1}')

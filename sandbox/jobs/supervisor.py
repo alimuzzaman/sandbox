@@ -23,7 +23,7 @@ from .registry import JobRepository
 from .storage import JobStorage
 from .artifacts import collect as collect_artifacts, keep_after_failure
 from .metrics import append as append_metric, sample as sample_metric
-from sandbox.services.redaction import redact_stored, redact_structure
+from sandbox.services.redaction import redact_structure, redact_text
 from . import exec_reaper
 
 # Waits out the install gate's hold of job admission (pins.INSTALL_GATE),
@@ -505,7 +505,7 @@ def run_descriptor(path: str | Path) -> int:
                     if output_error else "supervisor_error",
                 completeness=("storage_pressure" if pressure else "write_failed")
                     if output_error else "partial",
-                detail={"error": type(exc).__name__, "detail": redact_stored(str(exc))},
+                detail={"error": type(exc).__name__, "detail": redact_text(str(exc))},
                 observed_descendants=observed_descendants, exec_job=exec_job,
                 exec_registry_id=exec_registry_id, storage=storage)
         except Exception:

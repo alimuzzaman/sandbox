@@ -239,7 +239,7 @@ def make(streams: Iterable[tuple[bytes, int]], *, failed: bool, whole: bool = Tr
     if parts and not whole:
         parts.insert(0, CUT)
     # Once more on what is written: joining or cutting a line can form a new match.
-    text = redact_text("\n".join(parts), exact_values=hidden)
+    text = redact_text("\n".join(parts), exact_values=hidden, shown_log=True)
     while len(json.dumps(text)) >= FILE_BYTES:
         text = text.rpartition("\n")[0]
     return text
@@ -259,7 +259,7 @@ def _lines(raw: bytes, complete: bool, hidden: tuple[str, ...]) -> tuple[list[st
         lines += decoded
         complete = complete and not cut
     text = _ANSI.sub("", "\n".join(lines)).replace("\r\n", "\n").replace("\r", "\n")
-    lines = redact_text(text, exact_values=hidden).split("\n")
+    lines = redact_text(text, exact_values=hidden, shown_log=True).split("\n")
     return lines[-STREAM_LINES:], complete and len(lines) <= STREAM_LINES
 
 

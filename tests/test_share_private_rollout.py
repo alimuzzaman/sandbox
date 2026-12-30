@@ -537,8 +537,8 @@ class DenyRouteTests(unittest.TestCase):
 class FailedPrivateApplyTests(unittest.TestCase):
     """A private apply that fails never leaves the public name serving the application."""
 
-    def fixture(self, previous, *, private=True):
-        fixture = _HostingOwnerFixture(self, _private_manifest(private))
+    def fixture(self, previous, *, private=True, nested=False):
+        fixture = _HostingOwnerFixture(self, _private_manifest(private), nested=nested)
         self.port = fixture.runtime["loopback_port"]
         self.live = {"route": self.public_route() if previous == "public" else previous}
 
@@ -669,9 +669,9 @@ class FailedPrivateApplyTests(unittest.TestCase):
                 previous = self.live["route"]
                 fixture.patch.object(hosting_cmd, "_prepare_host_apply", return_value="/reserve")
                 release = fixture.patch.object(hosting_cmd, "_release_host_apply_reservation")
-                # Time for the two checks before the first change, and none for the push itself.
+                # Time for the checks before the first change, and none for the push itself.
                 fixture.patch.object(_remote, "remote_push_timeout_for_current_job",
-                                     side_effect=[90, 60, _remote.RemotePushNoTime(1)])
+                                     side_effect=[90, 60, *([30] if private else []), _remote.RemotePushNoTime(1)])
                 with self.assertRaises(_remote.RemotePushNoTime):
                     fixture.apply()
                 self.assertEqual(self.calls(fixture), ["reconcile", "restore"] if private else [])
@@ -712,6 +712,65 @@ class FailedPrivateApplyTests(unittest.TestCase):
                     self.assertEqual(self.live["route"], previous)
                 else:
                     self.assert_denies(self.live["route"])
+
+    def test_slow_checks_before_the_closure_leave_the_route_open(self):
+        """Sol, round 6: they can use up the time that the restore needs."""
+        from sandbox.core import _remote
+        for slow in ("edge preflight", "DNS check", "callback"):
+            for spent, expected in ((250, []), (100, ["reconcile", "push"])):
+                with self.subTest(slow=slow, spent=spent):
+                    fixture = self.fixture("public")
+                    previous, left = self.live["route"], [300]
+
+                    def spend(*_args, left=left, spent=spent, **_kwargs):
+                        left[0] -= spent
+
+                    prepare = fixture.patch.object(hosting_cmd, "_prepare_host_apply", return_value="/reserve")
+                    if slow == "edge preflight":
+                        edge = hosting_cmd._host_edge(fixture.entry)
+                        fixture.patch.object(type(edge), "preflight", side_effect=spend)
+                    elif slow == "DNS check":
+                        fixture.patch.object(hosting_cmd, "_refuse_proxied_records_for_private", side_effect=spend)
+                    with patch("sandbox.jobs.owner_evidence.current_job_remaining_seconds", lambda _path: left[0]), \
+                            patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": fixture.context["job_id"]}):
+                        options = {"before_effects": spend} if slow == "callback" else {}
+                        if expected:
+                            fixture.apply(**options)
+                        else:
+                            with self.assertRaises(_remote.RemotePushNoTime):
+                                fixture.apply(**options)
+                            self.assertEqual(self.live["route"], previous)
+                            prepare.assert_not_called()
+                    self.assertEqual(self.calls(fixture)[:2], expected)
+
+    def test_a_private_subtree_push_leaves_time_to_restore_its_route(self):
+        fixture = self.fixture("public", nested=True)
+        with patch("sandbox.jobs.owner_evidence.current_job_remaining_seconds", return_value=300), \
+                patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": fixture.context["job_id"]}):
+            fixture.apply()
+        self.assertEqual(fixture.push.call_args.kwargs["source_ref"], fixture.deployed_commit)
+        self.assertEqual(fixture.push.call_args.kwargs["push_timeout"], 300 - hosting_cmd._ROUTE_RESTORE_SECONDS)
+
+    def test_a_failed_route_restore_still_releases_the_reserve(self):
+        from sandbox.core import _remote
+        for release_error in (None, "the server is gone"):
+            with self.subTest(release=release_error):
+                fixture = self.fixture("public")
+                fixture.patch.object(hosting_cmd, "_prepare_host_apply", return_value="/reserve")
+                release = fixture.patch.object(hosting_cmd, "_release_host_apply_reservation",
+                                               side_effect=RuntimeError(release_error) if release_error else None)
+                fixture.restore_edge.side_effect = RuntimeError("caddy reload failed")
+                fixture.patch.object(_remote, "remote_push_timeout_for_current_job",
+                                     side_effect=[90, 60, 30, _remote.RemotePushNoTime(1)])
+                with self.assertRaises(hosting.HostingError) as raised:
+                    fixture.apply()
+                release.assert_called_once_with(fixture.entry, "/reserve")
+                fixture.push.assert_not_called()
+                message = str(raised.exception)
+                self.assertIn("was not sent: this job ends in 1 second", message)
+                self.assertIn("route restore: caddy reload failed", message)
+                self.assertEqual("rollback-space cleanup: the server is gone" in message, bool(release_error))
+                self.assert_denies(self.live["route"])
 
     def test_a_private_apply_needs_time_to_restore_its_route(self):
         for private, expected in ((True, []), (False, ["push"])):

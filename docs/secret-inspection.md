@@ -391,8 +391,10 @@ not permission to run an untrusted child.
 
 Besides exact values, output is searched for credential shapes: a value after a
 name such as `token`, `secret` or `password`, known key prefixes, private keys,
-login headers and URLs. The harmless shapes below stay readable. Exact
-registered values are hidden even there.
+login headers and URLs. In the text of a log, the harmless shapes below stay
+readable: job, `sb run`, `sb host` and deploy logs, their digests and tails, and
+the output of a child of `sb secrets run`. Exact registered values are hidden
+even there.
 
 - After a name with `token`, `secret` or a key word: a number of up to three
   digits, up to two letters, or `missing`, `present`, `set`, `unset`, `true`,
@@ -413,8 +415,11 @@ where it ends. The text before it and the other lines are kept. Digests and
 commit ids after a secret-like name stay hidden, because a digest can identify a
 weak value. Put another word before the value.
 
-This applies to output only. Command arguments, request IDs, fragment names and
-content, source paths and the checkout path of a remote runtime pin are still
+Everything else that Sandbox writes, such as error messages and job and delivery
+records, hides these shapes too.
+
+Command arguments, request IDs, fragment names and
+content, source paths and the checkout path of a remote runtime pin are
 refused when they have one of these shapes, also inside a URL query:
 an older remote refuses them, and for a job it does so only after the source was
 uploaded. For `sb secrets run`, use `--key KEY --destination DEST` instead of

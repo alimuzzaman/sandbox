@@ -280,9 +280,9 @@ def finish(args, name: str, state: dict, folder: Path) -> int:
         print(json.dumps(redact_structure({
             "ok": code == 0, "id": state["id"], "remote": name, "result": state.get("result"), "exit_code": code,
             "steps": rows, "notes": [*state.get("notes", ()), *(state.get("hints", ()) if code else ())],
-            "folder": str(folder), "files": files}), sort_keys=True))
+            "folder": str(folder), "files": files}, shown_log=True), sort_keys=True))
     else:
-        print(redact_text(report.text(state, rows, folder, len(files))))
+        print(redact_text(report.text(state, rows, folder, len(files)), shown_log=True))
     return code
 
 

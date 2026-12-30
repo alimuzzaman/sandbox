@@ -1,5 +1,6 @@
 from __future__ import annotations
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -1143,6 +1144,59 @@ def _force_symlink(link: Path, src: Path) -> None:
     link.symlink_to(src)
 
 
+def _wire_link(link: Path, source: Path, captured: dict | None) -> None:
+    """Make `link` point to `source`, and record in `captured` how to undo it.
+
+    An earlier link can change where a path leads, so nothing is decided before
+    the wiring starts: the place is resolved, checked and recorded here, right
+    before it changes.
+    """
+    _make_wiring_folder(link.parent, captured)
+    place = link.parent.resolve() / link.name
+    found = _source_found_at(place, source)
+    if found:
+        if found == "inside":
+            info(f"{link}: its source {source} is inside the folder it would replace — skipping.")
+        return
+    before = _link_state(place)
+    if captured is not None:
+        shown = str(place.relative_to(captured["root"]) if place.is_relative_to(captured["root"]) else place)
+        keep = before[0] == "real" and captured["keep_files"]
+        if before[0] == "real" and _only_wired(place, captured):
+            before, keep = ("wired", None), False
+        if keep and _has_content(place):
+            raise _files_would_be_lost([shown])
+        captured["links"].append({"place": place, "shown": shown, "before": before, "target": str(source)})
+        if keep:
+            place.rmdir()  # Fails when a file has appeared since the check.
+    _force_symlink(place, source)
+
+
+def _source_found_at(place: Path, source: Path) -> str | None:
+    """Whether a link at `place` would remove its own `source`.
+
+    "same": an outer mapping shows the source here already, maybe under another
+    name. "inside": the source is in the real folder at `place`.
+    """
+    if not os.path.lexists(place):
+        return None
+    if os.path.samestat(place.lstat(), source.lstat()):
+        return "same"
+    if place.is_symlink():
+        return None
+    if os.path.samefile(place, source):
+        return "same"
+    return "inside" if any(os.path.samefile(place, folder) for folder in
+                           (*source.parent.resolve().parents, source.parent, *source.resolve().parents)) else None
+
+
+def _make_wiring_folder(folder: Path, captured: dict | None) -> None:
+    if captured is not None:
+        captured["folders"] += [path.resolve() for path in reversed((folder, *folder.parents))
+                                if not path.exists()]
+    folder.mkdir(parents=True, exist_ok=True)
+
+
 def _active_project_name(instance: str) -> str | None:
     apf = active_project_file(instance)
     return apf.read_text().strip() if apf.exists() else None
@@ -1425,8 +1479,8 @@ def _wire_project_plugins(
     ) -> None:
     """Wire the project's plugins into the instance from the canonical resolved
     map (spec 010: `plugins_resolved` = {slug: {source, active, on_demand}}).
-    `captured`, from `_capture_wiring_links`, then learns which source map file
-    this wiring wrote, which is the only one a rollback may replace.
+    `captured`, from `_new_wiring_record`, learns every link and source map file
+    this wiring writes, which is all that a rollback may change.
 
     Per entry: local path -> symlink under the SLUG KEY (worktree-safe); zip/org ->
     install; activate per state; on-demand -> NOT installed (its local source is
@@ -1460,7 +1514,7 @@ def _wire_project_plugins(
             raise ValueError(f"plugin '{slug}': resolved source value must be a string")
 
     pdir = plugins_dir(name)
-    pdir.mkdir(parents=True, exist_ok=True)
+    _make_wiring_folder(pdir, captured)
     root_path = Path(root)
     wp_root = wp_dir(name)
 
@@ -1529,7 +1583,7 @@ def _wire_project_plugins(
                 if e.get("active"):
                     missing_sources[slug] = p
                 continue
-            _force_symlink(pdir / slug, p)         # slug = map KEY (worktree-safe)
+            _wire_link(pdir / slug, p, captured)   # slug = map KEY (worktree-safe)
             local_sources[slug] = {"path": str(p)}  # also serve local on re-install
             if e.get("active"):
                 activate.append(slug)
@@ -1585,9 +1639,7 @@ def _wire_project_plugins(
                 continue  # handled via plugins_resolved
             src_p = _abs(src)
             if src_p.exists():
-                dest = wp_root / str(wp_path)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                _force_symlink(dest, src_p)
+                _wire_link(wp_root / str(wp_path), src_p, captured)
 
     if org_install_active:
         for slug in org_install_active:
@@ -1672,13 +1724,24 @@ def _link_state(path: Path) -> tuple[str, str | None]:
     return ("real" if path.exists() else "absent"), None
 
 
-def _capture_wiring_links(name: str, root: str, pconf: dict) -> dict:
-    """The current state of every path that project wiring would link.
+def _new_wiring_record(name: str, *, keep_files: bool = False) -> dict:
+    """What a rollback of the project wiring needs; the wiring fills it in.
 
-    Covers local plugins, local themes and extra mappings, with the target the
-    wiring sets, plus the on-demand source map. A path inside another wired path
-    is also recorded where the wiring really writes it once the outer link is
-    there: inside the source of that one. Read-only.
+    `keep_files`: refuse to replace a file or a folder with content, which no
+    rollback can bring back.
+    """
+    wp_root = wp_dir(name)
+    sources = wp_root / "wp-content" / "mu-plugins" / "sandbox-local-sources.json"
+    return {"root": wp_root.resolve(), "keep_files": keep_files, "links": [], "folders": [], "sources": sources,
+            "sources_before": _file_state(sources), "sources_written": None}
+
+
+def _folders_wiring_would_remove(name: str, root: str, pconf: dict) -> list[str]:
+    """Files and folders with content where the wiring would put a link now.
+
+    Names them all before anything changes. What only an earlier link of the
+    same wiring brings about is refused by `_wire_link`. A missing source is
+    not linked. Read-only.
     """
     wp_root = wp_dir(name)
     root_path = Path(root)
@@ -1706,35 +1769,31 @@ def _capture_wiring_links(name: str, root: str, pconf: dict) -> dict:
                 and ("/" in entry or entry.startswith((".", "~")))):
             source = _abs(entry)
             wanted.append((wp_root / "wp-content" / "themes" / source.name, source))
-    targets: dict[Path, set[str]] = {}
-    for path, source in wanted:
-        targets.setdefault(path, set()).add(str(source))
-    links = {path: {"before": _link_state(path), "targets": found} for path, found in targets.items()}
-    for path, found in targets.items():
-        for outer in path.parents:
-            for source in sorted(targets.get(outer, ())):
-                place = Path(source) / path.relative_to(outer)
-                links.setdefault(place, {"before": _link_state(place), "targets": set()})[
-                    "targets"].update(found)
-    sources = wp_root / "wp-content" / "mu-plugins" / "sandbox-local-sources.json"
-    return {"root": wp_root, "links": links, "sources": sources,
-            "sources_before": _file_state(sources), "sources_written": None}
+    return list(dict.fromkeys(
+        str(path.relative_to(wp_root)) for path, source in wanted
+        if source.exists() and _link_state(path)[0] == "real" and _has_content(path)
+        and not _source_found_at(path, source)))
 
 
-def _folders_wiring_would_remove(captured: dict) -> list[str]:
-    """Real files and folders with content that the wiring would replace with a link.
-
-    No rollback can bring them back. A missing source is not linked.
-    """
-    return [_shown_link(captured, path) for path, record in captured["links"].items()
-            if record["before"][0] == "real" and any(Path(target).exists() for target in record["targets"])
-            and (not path.is_dir() or any(path.iterdir()))]
+def _files_would_be_lost(folders: list[str]) -> RuntimeError:
+    return RuntimeError(
+        "the site answers with an error, and linking the declared sources would remove files "
+        f"that a rollback cannot bring back: {', '.join(folders[:5])}"
+        f"{f' and {len(folders) - 5} more' if len(folders) > 5 else ''}; "
+        "move them elsewhere, then run `sb apply` again")
 
 
-def _shown_link(captured: dict, path: Path) -> str:
-    """A wired path as the user knows it: inside the site, or in a source folder."""
-    root = captured["root"]
-    return str(path.relative_to(root) if path.is_relative_to(root) else path)
+def _has_content(path: Path) -> bool:
+    return not path.is_dir() or any(path.iterdir())
+
+
+def _only_wired(folder: Path, captured: dict) -> bool:
+    """Whether this wiring made `folder` and everything in it."""
+    folders, links = set(captured["folders"]), {record["place"] for record in captured["links"]}
+    return folder in folders and all(
+        path in links if path.is_symlink() else path in folders
+        for base, inner, files in os.walk(folder)
+        for path in (Path(base) / name for name in (*inner, *files)))
 
 
 def _file_state(path: Path) -> tuple[str, bytes | None]:
@@ -1782,40 +1841,42 @@ def _restore_local_sources(captured: dict) -> bool:
 
 
 def _restore_wiring_links(captured: dict) -> list[str]:
-    """Put back the links that the wiring changed; return what is not restored.
+    """Undo the recorded wiring, last change first; return what is not restored.
 
-    Only a link that points where this wiring put it, and a source map that
-    still holds what it wrote, are replaced or removed. A real folder is never
-    touched, and what something else changed is only reported. An outer link goes
-    first, so that a path below it is judged where it was captured.
+    Only a link that still points where this wiring put it, a folder that it
+    made and that is empty again, and a source map that still holds what it
+    wrote are replaced or removed. What something else changed is only reported.
     """
     kept: list[str] = []
     replaced: list[str] = []
-    for path, record in sorted(captured["links"].items(), key=lambda item: len(item[0].parts)):
-        shown = _shown_link(captured, path)
+    for record in reversed(captured["links"]):
+        place, before = record["place"], record["before"]
         try:
-            now, before = _link_state(path), record["before"]
+            now = _link_state(place)
             if now == before:
                 continue
             if before[0] == "real":
-                replaced.append(shown)
+                replaced.append(record["shown"])
                 continue
-            if now[0] == "real" or (now[0] == "link" and now[1] not in record["targets"]):
-                kept.append(shown)
+            if now not in (("link", record["target"]), ("absent", None)) or place.parent.resolve() != place.parent:
+                kept.append(record["shown"])
                 continue
             if now[0] == "link":
-                path.unlink()
+                place.unlink()
             if before[0] == "link":
-                path.symlink_to(before[1])
+                place.symlink_to(before[1])
         except OSError:
-            kept.append(shown)
+            kept.append(record["shown"])
+    for folder in reversed(captured["folders"]):
+        with contextlib.suppress(OSError):
+            folder.rmdir()  # Fails when it is not empty, gone, or a link.
     errors = []
     if kept:
         errors.append("links not restored, they can point at the new sources: "
-                      + ", ".join(kept) + " (a successful `sb apply` links them again)")
+                      + ", ".join(dict.fromkeys(kept)) + " (a successful `sb apply` links them again)")
     if replaced:
         errors.append("real folders that this apply replaced with a link cannot be restored: "
-                      + ", ".join(replaced))
+                      + ", ".join(dict.fromkeys(replaced)))
     try:
         restored = _restore_local_sources(captured)
     except OSError:
@@ -1839,7 +1900,7 @@ def _pkg_slug(entry: str) -> str:
     return entry
 
 
-def _wire_project_themes(name: str, root: str, pconf: dict) -> None:
+def _wire_project_themes(name: str, root: str, pconf: dict, *, captured: dict | None = None) -> None:
     """Install the project's `themes` and activate the FIRST one. Same entry
     forms as plugins: wp.org slug, zip URL, or local path (symlinked in —
     needs an extra_mounts bind like plugin paths do). Activation is a
@@ -1854,7 +1915,7 @@ def _wire_project_themes(name: str, root: str, pconf: dict) -> None:
     if not themes:
         return
     tdir = wp_dir(name) / "wp-content" / "themes"
-    tdir.mkdir(parents=True, exist_ok=True)
+    _make_wiring_folder(tdir, captured)
     root_path = Path(root)
     for entry in themes:
         if entry.startswith("http") and entry.endswith(".zip"):
@@ -1867,7 +1928,7 @@ def _wire_project_themes(name: str, root: str, pconf: dict) -> None:
             if not src.is_absolute():
                 src = (root_path / entry).resolve()
             if src.exists():
-                _force_symlink(tdir / src.name, src)
+                _wire_link(tdir / src.name, src, captured)
         elif (tdir / _pkg_slug(entry)).exists():
             # Already present (e.g. a default theme bundled with WP core, or a
             # prior provision). Reinstalling only emits "Destination folder

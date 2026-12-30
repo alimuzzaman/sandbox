@@ -25,6 +25,7 @@ import sandbox.core._remote as remote
 from sandbox.core import die, info
 from sandbox.core._config import ensure_pyyaml
 from sandbox.hosting import hostname_ownership, stack_facts, stack_registry, stack_template
+from sandbox.hosting.command_options import disk_limit_refusal
 from sandbox.hosting.lifetime import client as lifetime_client, hoststore, naming
 from sandbox.hosting.stack_template import StackRef, StackTemplateError
 from sandbox.hosting.server_cli_target import host_target, is_owner_target
@@ -1974,8 +1975,8 @@ def _limits(args) -> dict:
             wanted[key] = value
     gigabytes = getattr(args, "min_free_gb", None)
     if gigabytes is not None:
-        if gigabytes < 0:
-            raise StackCommandError(hoststore.LIMITS_INVALID, "--min-free-gb must not be negative")
+        if refused := disk_limit_refusal(gigabytes):
+            raise StackCommandError(hoststore.LIMITS_INVALID, refused)
         wanted["min_free_bytes"] = int(gigabytes * 1024 ** 3)
     if not wanted:
         policy = _store(entry, None).call("policy")["policy"]

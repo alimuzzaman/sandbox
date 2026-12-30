@@ -324,16 +324,19 @@ class JoinedHostActionTests(ProtocolFortyRemote):
                     option = '--local-images' if argv[0] == 'apply' else '--confirm' if 'r' in argv else '--original-request-id'
                     (self.assertIn if named else self.assertNotIn)(option, ours[1])
 
-    def test_a_negative_disk_limit_keeps_its_own_refusal(self):
+    def test_a_number_that_is_no_disk_limit_keeps_its_own_refusal(self):
         """The action checks that number before it asks for ``--confirm``."""
         with mock.patch('sandbox.hosting.host_wait.finish'):
             _done, output = self.host('stack', 'limits', '--min-free-gb=-1', '--json', '--remote', 'box')
         self.assertEqual(len(self.submitted), 1, output)
         self.assertIn('--min-free-gb=-1', self.submitted[0].argv)
-        here = host_parser().parse_args(['stack', 'limits', '--min-free-gb=-1', '--here'])
-        self.assertIsNone(server_cli_here._refuse_from_arguments(here))
-        cases = ({'min_free_gb': -1.0}, {'min_free_gb': -1.0, 'confirm': True}, {'min_free_gb': -1.0, 'total': 3},
-                 {'min_free_gb': 0.0}, {'total': 3})
+        for number in ('-1', 'nan', '1e300'):
+            here = host_parser().parse_args(['stack', 'limits', f'--min-free-gb={number}', '--here'])
+            self.assertIsNone(server_cli_here._refuse_from_arguments(here))
+        cases = [{'min_free_gb': -1.0}, {'min_free_gb': -1.0, 'confirm': True}, {'min_free_gb': -1.0, 'total': 3},
+                 {'min_free_gb': 0.0}, {'total': 3}, {'min_free_gb': 1e200},
+                 *({'min_free_gb': float(word), **more} for word in ('nan', 'inf', '-inf', '1e300')
+                   for more in ({}, {'total': 3}, {'confirm': True}))]
         program = (
             'import json, sys\n'
             'from types import SimpleNamespace\n'
@@ -343,17 +346,26 @@ class JoinedHostActionTests(ProtocolFortyRemote):
             'def answer(case):\n'
             '    try: host_stack._limits(SimpleNamespace(remote="box", **case))\n'
             '    except host_stack.StackCommandError as refused: return [refused.code, str(refused)]\n'
+            '    except (OverflowError, ValueError) as broken: return [None, type(broken).__name__]\n'
             'print(json.dumps([answer(case) for case in json.load(sys.stdin)]))\n')
-        tree = self.deployed_tree()
-        answer = run_test_process(
-            [os.sys.executable, '-I', '-c', program, str(tree)], timeout=60, capture_output=True, text=True,
-            input=json.dumps(cases), env={'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
-        self.assertEqual(answer.returncode, 0, answer.stderr[-2000:])
-        for case, (code, text) in zip(cases, json.loads(answer.stdout), strict=True):
-            with self.subTest(case=case):
-                early = command_options.stack_requirement('limits', SimpleNamespace(**case))
-                self.assertEqual(code, 'stack_limits_invalid' if early is None else 'stack_confirmation_required')
-                self.assertEqual(text, f"{code}: {early or '--min-free-gb must not be negative'}")
+        for deployed, tree in ((True, self.deployed_tree()), (False, ROOT)):
+            answer = run_test_process(
+                [os.sys.executable, '-I', '-c', program, str(tree)], timeout=60, capture_output=True, text=True,
+                input=json.dumps(cases), env={'HOME': str(self.project), 'SANDBOX_HOME': str(self.project / 'home')})
+            self.assertEqual(answer.returncode, 0, answer.stderr[-2000:])
+            for case, (code, text) in zip(cases, json.loads(answer.stdout), strict=True):
+                with self.subTest(case=case, deployed=deployed):
+                    early = command_options.stack_requirement('limits', SimpleNamespace(**case))
+                    refused = command_options.disk_limit_refusal(case.get('min_free_gb', 0))
+                    self.assertEqual(early is None, refused is not None or bool(case.get('confirm')))
+                    if early:
+                        self.assertEqual([code, text], ['stack_confirmation_required', f'{code}: {early}'])
+                    elif deployed and not case['min_free_gb'] < 0:
+                        # Protocol 40 breaks on such a number, also before it asks for ``--confirm``.
+                        self.assertEqual([code, text], [None, 'ValueError' if case['min_free_gb'] !=
+                                                        case['min_free_gb'] else 'OverflowError'])
+                    else:
+                        self.assertEqual([code, text], ['stack_limits_invalid', f'{code}: {refused}'])
 
     def test_joined_retire_reports_invalid_manifest_before_missing_request_id(self):
         """The server reads the manifest before these options, so it answers for both."""

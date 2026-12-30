@@ -594,7 +594,8 @@ def _is_local_unit_test_command(argv: Sequence[str]) -> bool:
     return False
 
 
-def _last_json(text: str) -> dict | None:
+def _last_json(text: str, *, log_field: str | None = None) -> dict | None:
+    """The last JSON object in ``text``, redacted. ``log_field`` holds log text for the reader."""
     if not isinstance(text, str) or len(text.encode("utf-8", errors="replace")) > _MAX_REMOTE_JSON_BYTES:
         return None
     for line in reversed((text or "").splitlines()):
@@ -606,7 +607,11 @@ def _last_json(text: str) -> dict | None:
             continue
         if isinstance(value, dict):
             sanitized = redact_structure(value)
-            return sanitized if isinstance(sanitized, dict) else None
+            if not isinstance(sanitized, dict):
+                return None
+            if isinstance(value.get(log_field), str):
+                sanitized[log_field] = redact_text(value[log_field], shown_log=True)
+            return sanitized
     return None
 
 
@@ -1814,7 +1819,7 @@ class RemoteJobTransport:
         if wait_seconds:
             args += ["--wait-seconds", str(wait_seconds)]
         result = self._read(remote, args, timeout=25, deadline=deadline)
-        payload = _last_json(getattr(result, "stdout", ""))
+        payload = _last_json(getattr(result, "stdout", ""), log_field="data")
         if getattr(result, "returncode", 1) != 0 or not payload or payload.get("ok") is not True:
             raise RemoteJobTransportError(
                 f"remote output read failed: {_error_detail(payload, result)}")
@@ -1825,6 +1830,7 @@ class RemoteJobTransport:
     def control(self, remote_name: str, argv: list[str], *, timeout: int = 25,
                 deadline: float | None = None) -> dict:
         """Invoke a bounded JSON-only remote job control operation."""
+        from sandbox.jobs import digest
         remote = self._read_remote(remote_name, deadline)
         if not isinstance(remote, dict) or not remote.get("provisioned"):
             raise RemoteNotRegistered("unknown or unprovisioned remote")
@@ -1837,7 +1843,7 @@ class RemoteJobTransport:
             except RemoteSshTimeout as exc:
                 exc.retryable = False
                 raise
-        payload = _last_json(getattr(result, "stdout", ""))
+        payload = _last_json(getattr(result, "stdout", ""), log_field=digest.FIELD)
         if (len(argv) >= 2 and argv[0] == "job-metrics" and getattr(result, "returncode", 1) == 1
                 and payload is not None and payload.get("ok") is False
                 and payload.get("job_id") == argv[1]):

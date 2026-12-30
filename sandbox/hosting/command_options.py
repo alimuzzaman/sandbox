@@ -5,6 +5,8 @@ server would refuse is refused before its source is sent there.
 """
 from __future__ import annotations
 
+import math
+
 # These actions run before the per-action rules and check their own options.
 _OWN_RULES = frozenset({"exec", "busy", "tailnet-name", "share", "follow", "login-url"})
 _IMAGE_WORK = ("storage-admission", "build-local", "push-local")
@@ -98,6 +100,15 @@ def all_option(args) -> str | None:
     return None
 
 
+def disk_limit_refusal(gigabytes: float) -> str | None:
+    """Why a number cannot be the ``--min-free-gb`` limit."""
+    if gigabytes < 0:
+        return "--min-free-gb must not be negative"
+    if not math.isfinite(gigabytes * 1024 ** 3):
+        return "--min-free-gb must be a number of GiB that a disk can have"
+    return None
+
+
 def stack_requirement(word: str, args) -> str | None:
     """What one ``host stack`` action asks for before it reads anything."""
     plan, confirm = (bool(getattr(args, name, False)) for name in ("plan", "confirm"))
@@ -110,8 +121,9 @@ def stack_requirement(word: str, args) -> str | None:
     if word == "ttl" and not confirm:
         return "stack ttl changes the stack's expiry; pass --confirm"
     if word == "limits" and not confirm and _given(args, "per_owner", "total", "min_free_gb"):
-        # The action itself refuses a negative number first, with that number's own code.
-        return None if (getattr(args, "min_free_gb", None) or 0) < 0 else "changing stack limits needs --confirm"
+        # The action itself refuses such a number first, with that number's own error.
+        refused = disk_limit_refusal(getattr(args, "min_free_gb", None) or 0)
+        return None if refused else "changing stack limits needs --confirm"
     if word in {"down", "ttl"} and not getattr(args, "name", None):
         return f"stack {word} needs --name"
     return None

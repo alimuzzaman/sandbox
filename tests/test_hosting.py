@@ -5327,6 +5327,19 @@ class TestRemotePreviewIdentity(unittest.TestCase):
         self.assertEqual(payload["preview"], {"label": "preview-label", "instance": "preview-demo"})
         self.assertFalse(payload["delivery"]["delivery_succeeded"])
 
+    def test_preview_reports_no_push_budget_in_json(self):
+        for error, code in ((remote.RemotePushNoTime(1), "remote_push_no_time_left"),
+                            (remote.RemotePushTimeout(60), "remote_push_timeout"), (RuntimeError("other"), None)):
+            with self.subTest(code=code):
+                owner, args, _ = self._preview_fixture()
+                owner.push.side_effect = error
+                output = io.StringIO()
+                with self._preview_owners(owner.root), redirect_stdout(output), self.assertRaises(SystemExit):
+                    preview.cmd_preview(None, args)
+                payload = json.loads(output.getvalue())
+                self.assertEqual(payload.get("code"), code)
+                self.assertIn(str(error).split(";")[0], payload["error"])
+
     def test_preview_create_loads_project_config_from_core_facade(self):
         owner, args, config = self._preview_fixture()
         output = io.StringIO()

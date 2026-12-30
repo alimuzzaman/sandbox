@@ -5213,10 +5213,12 @@ def _cmd_host_retire_delivery(validated: dict, remote_name: str, args) -> None:
     from sandbox.delivery.models import DeliveryError
     from sandbox.core._hosting import HostingRefusal
 
-    from sandbox.hosting.command_options import retire_requirement
-    if refusal := retire_requirement(args):
-        die(refusal)
-    original = args.original_request_id
+    original = getattr(args, "original_request_id", None)
+    if not isinstance(original, str) or not original.strip():
+        die("host retire-delivery requires --original-request-id; no record was changed")
+    if not getattr(args, "confirm", False):
+        die("host retire-delivery is protected; review `./sb delivery inspect` "
+            "then pass --confirm")
     try:
         summary = retire_delivery(validated, remote_name, original.strip(),
                                   lock_wait=_host_apply_lock_wait(args))
@@ -7407,6 +7409,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     from sandbox.delivery.context import require_delivery_capabilities
     require_delivery_capabilities(['delivery_outcomes_v1',
         'ordinary_recovery_admission_v1', 'ordinary_source_artifact_v1'])
+    from sandbox.hosting.server_cli_target import require_push_time
+    require_push_time(entry)
     from sandbox.hosting.phase_timing import PhaseClock
     # Phase names are fixed identifiers, so the unredacted progress is safe here.
     clock = PhaseClock(progress)
@@ -7515,6 +7519,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         raise hosting.HostingError(
             "blue_green_ineligible: a private target closes its route first; "
             "use deploy.strategy auto or in-place")
+    # Again after the admission, and before a private target's route closes.
+    require_push_time(entry)
     if before_effects is not None:
         before_effects()
     clock.lap("edge_preflight")
@@ -7552,16 +7558,32 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                 f"host staging failed; rollback-space cleanup failed: {cleanup_error}"
             ) from cleanup_error
         raise
-    if source_artifact['kind'] == 'git_subtree':
-        sha = push_host_commits(entry, source_checkout, target, branch,
-            source_ref=published_commit, resolved_sha=published_commit)
-    else:
-        # A stack publishes to the immutable sandbox-source-<sha> ref, so a
-        # force-pushed PR branch never reads as a diverged deploy branch.
-        stack_source = bool(validated.get("stack"))
-        sha = push_host_commits(entry, validated['project_root'], target,
-            None if stack_source else branch,
-            resolved_sha=published_commit, source_root=None, allow_detached=stack_source)
+    try:
+        if source_artifact['kind'] == 'git_subtree':
+            sha = push_host_commits(entry, source_checkout, target, branch,
+                source_ref=published_commit, resolved_sha=published_commit)
+        else:
+            # A stack publishes to the immutable sandbox-source-<sha> ref, so a
+            # force-pushed PR branch never reads as a diverged deploy branch.
+            stack_source = bool(validated.get("stack"))
+            sha = push_host_commits(entry, validated['project_root'], target,
+                None if stack_source else branch,
+                resolved_sha=published_commit, source_root=None, allow_detached=stack_source)
+    except remote.RemotePushNoTime as exc:
+        # Nothing was sent, so the deployment that the closed route hides is unchanged.
+        failures = []
+        for label, undo in (
+                ("rollback-space cleanup", lambda: _release_host_apply_reservation(entry, reservation)),
+                ("route restore", lambda: private_closure is not None and _restore_edge_fail_closed(
+                    edge, caddy_name, previous_caddy, validated=validated, new_edge_live=False,
+                    log_path=None))):
+            try:
+                undo()
+            except Exception as cleanup_error:
+                failures.append(f"{label}: {cleanup_error}")
+        if failures:
+            raise hosting.HostingError(f"{exc}; " + "; ".join(failures)) from exc
+        raise
     if sha != published_commit:
         _release_host_apply_reservation(entry, reservation)
         raise _HostSourceArtifactError('source_artifact_mismatch')
@@ -11040,6 +11062,9 @@ def _cmd_host(cfg, args) -> None:
         except hosting.HostingError as exc:
             die(str(exc))
         local_images_digest = getattr(args, "local_images", None)
+        if local_images_digest is not None and re.fullmatch(
+                r"sha256:[0-9a-f]{64}", local_images_digest) is None:
+            die("--local-images must be an immutable sha256 receipt digest")
         if local_images_digest is not None and isinstance(cfg, dict) \
                 and cfg.get("hostingImages") is not None:
             die("--local-images cannot satisfy the declared hostingImages authority")

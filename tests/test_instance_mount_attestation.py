@@ -549,6 +549,9 @@ class TestSourceMountAttestation(unittest.TestCase):
 
 
 class TestApplyRuntimeDependencies(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(_instances, "_database_volume_exists", return_value=True))
+
     def test_running_database_satisfies_non_destructive_apply_preflight(self):
         result = _Result(0, json.dumps([
             {"Service": "db", "State": "running"},

@@ -424,7 +424,9 @@ def _cmd_preview(cfg, args) -> None:
             "instance state retained for explicit reconciliation"
         )
         if args.json:
+            code = getattr(exc, "code", None)
             print(json.dumps({"ok": False, "preview": identity, "error": message,
+                              **({"code": code} if isinstance(code, str) else {}),
                               "delivery": delivery_summary,
                               "effects": attempt.operation['effects'] if attempt else []}))
             raise SystemExit(1)

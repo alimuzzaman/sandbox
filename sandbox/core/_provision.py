@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 import types as _types
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 import io
 import threading
 from contextlib import redirect_stdout, redirect_stderr
@@ -1716,12 +1716,25 @@ def _capture_wiring_links(name: str, root: str, pconf: dict) -> dict:
 def _folders_wiring_would_remove(captured: dict) -> list[str]:
     """Real files and folders with content that the wiring would replace with a link.
 
-    No rollback can bring them back. A missing source is not linked.
+    No rollback can bring them back. A missing source is not linked. A path
+    inside another wired path is also looked up in that one's source: once the
+    outer link is there, linking the inner one replaces what the source holds.
     """
-    return [os.path.relpath(path, captured["root"])
-            for path, record in captured["links"].items()
-            if record["before"][0] == "real" and any(Path(target).exists() for target in record["targets"])
-            and (not path.is_dir() or any(path.iterdir()))]
+    links, found = captured["links"], []
+
+    def holds_data(path: Path) -> bool:
+        return (_link_state(path)[0] == "real"
+                and (not path.is_dir() or any(path.iterdir())))
+
+    for path, record in links.items():
+        if not any(Path(target).exists() for target in record["targets"]):
+            continue
+        if record["before"][0] == "real" and holds_data(path):
+            found.append(os.path.relpath(path, captured["root"]))
+        found += [str(inner) for outer in path.parents if outer in links
+                  for target in sorted(links[outer]["targets"])
+                  if holds_data(inner := Path(target) / path.relative_to(outer))]
+    return found
 
 
 def _file_state(path: Path) -> tuple[str, bytes | None]:
@@ -1751,8 +1764,9 @@ def _restore_local_sources(captured: dict) -> bool:
     aside = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
     os.rename(path, aside)
     if _file_identity(os.lstat(aside)) != written:
-        with suppress(FileExistsError):  # A newer file took the place already.
-            os.link(aside, path, follow_symlinks=False)
+        # Something else wrote it. When yet another file took the place already,
+        # this raises, and the one that was moved stays beside it.
+        os.link(aside, path, follow_symlinks=False)
         aside.unlink()
         return False
     try:

@@ -719,10 +719,11 @@ sources and must exist and be readable before a ready instance can be reused.
 
 `sb apply` reconciles only the web tier with `--no-deps`; it never creates
 or replaces the database volume. Before writing generated config, apply proves
-that the existing `db` service is running. If the whole stack is stopped, apply
-starts it once, as `sb ensure` does; if that fails, the refusal says why. A web
-tier that runs while its database is missing or stopped is refused with the exact
-instance identity: apply never creates a database behind a live site.
+that the existing `db` service is running. If the whole stack is stopped and its
+database volume exists, apply starts it once, as `sb ensure` does; if that fails,
+the refusal says why. A stopped stack whose database volume cannot be confirmed,
+and a web tier that runs while its database is missing or stopped, are refused
+with the exact instance identity: apply never creates a database behind a site.
 
 All fields are optional; omitted fields take the defaults above.
 

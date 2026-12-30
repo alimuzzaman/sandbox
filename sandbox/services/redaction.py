@@ -56,12 +56,14 @@ def _assignment(line_end: str) -> "re.Pattern[str]":
 
     1. A status: up to three digits, up to two letters, or one fixed word,
        alone at the end of its line. Not for a name that suggests a value a
-       person chose (password, PIN, cookie, login header): those can be short.
+       person chose (password, PIN, cookie, login header), because those can be
+       short, and not for a private or access key.
     2. A ruler (``=====``) or banner (``===END file===``, ``=== title ===``)
        on a line after the name, where ``=`` starts no assignment.
     """
     status = (
         r"(?![A-Za-z0-9_-]*?(?:pass|pwd|cookie|credential|authorization|basic[_-]?auth|"
+        r"private[_-]?key|access[_-]?key|"
         r"(?<![A-Za-z0-9])(?:pin|otp|cvv|cvc)(?![A-Za-z0-9])))"
         r"[A-Za-z0-9_-]+[ \t]*[=:][ \t]*"
         r"(?:[0-9]{1,3}|[A-Za-z]{1,2}|missing|present|set|unset|true|false|none|failed)"
@@ -109,8 +111,10 @@ def _not_after_base64(length: int, last: str) -> str:
 # 64 is longer than an AWS secret key, and any separator (``=``, a quote, a
 # backslash escape, ``-``, ``_``) breaks the run, so a key written next to a
 # name or another key is still found. After a ``/`` the prefix may be the last
-# part of a path, so the run must be longer than such a path would be.
-_NOT_IN_BASE64 = _not_after_base64(64, "[A-Za-z0-9+]") + _not_after_base64(256, "/")
+# part of a path, so the run must be longer than such a path would be. A Google
+# key that goes on with ``-``, ``_`` or ``.`` is not in standard base64.
+_NOT_IN_BASE64 = (r"(?:(?=(?:AIza|1//)[0-9A-Za-z]{0,256}[._-])|" + _not_after_base64(64, "[A-Za-z0-9+]") +
+                  _not_after_base64(256, "/") + ")")
 # ``sk-`` that ends one of these whole English words starts no key when the rest
 # is a plain slug: three or more short lower-case words or numbers
 # (``task-fix-the-login-page``). A backslash or ``%`` before the word may be an
@@ -407,6 +411,14 @@ def redact_text(value: object, *, exact_values: Iterable[str | bytes] = ()) -> s
         if not isinstance(value, str):
             return REDACTION_FAILED
         return _redact_text_impl(value, exact_values=exact_values)
+    except Exception:
+        return REDACTION_FAILED
+
+
+def redact_stored_name(value: str) -> str:
+    """``redact_text`` without its exemptions, for a file name that is stored."""
+    try:
+        return _redact_text_impl(value, strict=True)
     except Exception:
         return REDACTION_FAILED
 
@@ -1052,6 +1064,6 @@ class StreamingRedactor:
 __all__ = [
     "REDACTED", "REDACTION_FAILED", "RedactionError", "StreamingRedactor",
     "ARGV_CREDENTIAL_ALTERNATIVE", "argv_contains_credentials",
-    "argv_credential_classes", "argv_credential_hint", "is_credential_free", "redact_structure", "redact_text", "redact_url",
-    "require_safe_argv",
+    "argv_credential_classes", "argv_credential_hint", "is_credential_free", "redact_stored_name",
+    "redact_structure", "redact_text", "redact_url", "require_safe_argv",
 ]

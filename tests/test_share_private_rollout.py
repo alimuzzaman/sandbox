@@ -657,6 +657,27 @@ class FailedPrivateApplyTests(unittest.TestCase):
         fixture.restore_edge.assert_called_once_with(fixture.entry, ROUTE, previous, log_path=APPLY_LOG)
         self.assert_never_public(fixture)
 
+    def test_private_apply_no_push_budget_keeps_route_and_releases_reserve(self):
+        """Nothing was sent, so the site behind the closed route is still the same one."""
+        from sandbox.core import _remote
+        for private in (True, False):
+            with self.subTest(private=private):
+                fixture = self.fixture("public", private=private)
+                if private:
+                    self.live["route"] = hosting.caddyfile(
+                        {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
+                previous = self.live["route"]
+                fixture.patch.object(hosting_cmd, "_prepare_host_apply", return_value="/reserve")
+                release = fixture.patch.object(hosting_cmd, "_release_host_apply_reservation")
+                # Time for the two checks before the first change, and none for the push itself.
+                fixture.patch.object(_remote, "remote_push_timeout_for_current_job",
+                                     side_effect=[90, 60, _remote.RemotePushNoTime(1)])
+                with self.assertRaises(_remote.RemotePushNoTime):
+                    fixture.apply()
+                self.assertEqual(self.calls(fixture), ["reconcile", "restore"] if private else [])
+                release.assert_called_once_with(fixture.entry, "/reserve")
+                self.assertEqual(self.live["route"], previous)
+
     def test_an_unmarked_route_that_looks_private_is_not_put_back(self):
         """Only a route Sandbox rendered private and nobody changed counts as private."""
         fixture = self.fixture(None)

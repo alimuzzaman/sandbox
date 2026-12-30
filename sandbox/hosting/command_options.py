@@ -5,8 +5,6 @@ server would refuse is refused before its source is sent there.
 """
 from __future__ import annotations
 
-import re
-
 # These actions run before the per-action rules and check their own options.
 _OWN_RULES = frozenset({"exec", "busy", "tailnet-name", "share", "follow", "login-url"})
 _IMAGE_WORK = ("storage-admission", "build-local", "push-local")
@@ -70,8 +68,6 @@ def action_option(args) -> str | None:
         if (_given(args, field) and image_action != expected
                 and not (label == "--receipt" and image_action == "storage-admission")):
             return f"{label} is only available with `host image {expected}`"
-    if _given(args, "local_images") and not re.fullmatch(r"sha256:[0-9a-f]{64}", args.local_images):
-        return "--local-images must be an immutable sha256 receipt digest"
     return None
 
 
@@ -120,20 +116,13 @@ def stack_requirement(word: str, args) -> str | None:
     return None
 
 
-def retire_requirement(args) -> str | None:
-    original = getattr(args, "original_request_id", None)
-    if not isinstance(original, str) or not original.strip():
-        return "host retire-delivery requires --original-request-id; no record was changed"
-    if not getattr(args, "confirm", False):
-        return "host retire-delivery is protected; review `./sb delivery inspect` then pass --confirm"
-    return None
-
-
 def refusal_before_dispatch(args) -> str | None:
     """The first plain refusal of ``cmd_host`` on the server, in its order.
 
     ``missing_selectors``, ``stack_requirement`` and ``host destroy --target``
-    are separate, because those refusals have their own code or JSON form.
+    are separate, because those refusals have their own code or JSON form. What
+    the server refuses only after it has read the manifest is left to it: an
+    invalid manifest is the first thing it reports.
     """
     refusal = misplaced_option(args)
     if refusal is None and args.action == "follow":
@@ -142,10 +131,6 @@ def refusal_before_dispatch(args) -> str | None:
         refusal = follow_only_option(args) or action_option(args) or misplaced_subaction(args)
         if refusal is None and not missing_selectors(args):
             refusal = all_option(args)
-            # With --name or --target the server first says whether that target exists.
-            if refusal is None and args.action == "retire-delivery" and not (
-                    getattr(args, "target", None) or getattr(args, "name", None)):
-                refusal = retire_requirement(args)
     return refusal
 
 

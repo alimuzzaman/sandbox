@@ -75,7 +75,7 @@ class _Fixture(unittest.TestCase):
 
             @staticmethod
             def registry_get(_root, label="default"):
-                return dict(record)
+                return {**record, "server": test.runtime["server"]}
 
             @staticmethod
             def registry_list_for_root(_root):
@@ -90,8 +90,7 @@ class _Fixture(unittest.TestCase):
             def project_lock(root):
                 return project_writer(root, test.locks)
 
-        runtime = {"fixture": {"server": "nginx", "wordpress_port": 8188,
-                               "db_port": 3318, "mailpit_port": 8125}}
+        self.runtime = {"server": "nginx", "wordpress_port": 8188, "db_port": 3318, "mailpit_port": 8125}
         for module, name, value in (
                 (_instances, "_core", lambda: Core),
                 (_instances, "_local_yaml", lambda: {"instances": {"fixture": {}}}),
@@ -100,7 +99,7 @@ class _Fixture(unittest.TestCase):
                 (_instances, "prepare_php_extension_runtime", lambda *_a: None),
                 (_instances, "load_config", lambda: {}),
                 (_instances, "write_compose_files", lambda _cfg: None),
-                (_instances, "resolve_instances", lambda _cfg: runtime),
+                (_instances, "resolve_instances", lambda _cfg: {"fixture": self.runtime}),
                 (_instances, "compose_file", lambda _name: self.compose_path),
                 (_instances, "announce_port_binding", lambda *_a: None),
                 (_instances, "_reconcile_wp_core", lambda *_a: {}),
@@ -256,6 +255,70 @@ class ApplyLinkRecoveryTests(_Fixture):
         self.assertEqual((theme / "style.css").read_text(), "mine\n")
         self.assertEqual(self.target("demo"), "old")
 
+    def test_failed_unhealthy_apply_preserves_files_under_overlapping_mappings(self):
+        """Linking the outer path first makes the inner path a folder of the project."""
+        assets, other = self.tmp / "src" / "assets", self.tmp / "src" / "other"
+        (assets / "images").mkdir(parents=True)
+        (assets / "images" / "mine.png").write_text("mine\n")
+        other.mkdir()
+        for order in (("wp-content/assets", "wp-content/assets/images"),
+                      ("wp-content/assets/images", "wp-content/assets")):
+            with self.subTest(order=order):
+                sources = {"wp-content/assets": str(assets), "wp-content/assets/images": str(other)}
+                self.pconf["mappings"] = {path: sources[path] for path in order}
+                self.reachable = [False, False, False, False]
+                self.apply_fails("rollback=succeeded", "a rollback cannot bring back", str(assets / "images"))
+                self.assertEqual((assets / "images" / "mine.png").read_text(), "mine\n")
+                self.assertFalse((self.wp / "wp-content" / "assets").exists())
+        with self.subTest("a plugin inside a mapped plugins folder"):
+            (assets / "demo").mkdir()
+            (assets / "demo" / "mine.php").write_text("mine\n")
+            for name in ("demo", "unrelated"):
+                (self.plugins / name).unlink()
+            self.plugins.rmdir()
+            self.pconf["mappings"] = {"wp-content/plugins": str(assets)}
+            self.reachable = [False, False, False, False]
+            self.apply_fails("a rollback cannot bring back", str(assets / "demo"))
+            self.assertEqual((assets / "demo" / "mine.php").read_text(), "mine\n")
+
+    def test_overlapping_mappings_without_files_to_lose_are_linked(self):
+        assets, other = self.tmp / "src" / "assets", self.tmp / "src" / "other"
+        assets.mkdir()
+        other.mkdir()
+        self.pconf["mappings"] = {"wp-content/assets": str(assets), "wp-content/assets/images": str(other)}
+        self.reachable = [False, False, True]
+        self.apply()
+        self.assertEqual(os.readlink(self.wp / "wp-content" / "assets" / "images"), str(other))
+
+    def test_apache_apply_repairs_5xx_after_wiring(self):
+        self.pconf["server"] = self.runtime["server"] = "apache"
+        self.web = {"wp": "running"}
+        with patch.object(_instances, "_build_instance_block", lambda *_a, **_k: {"server": "apache"}):
+            self.reachable = [False, False, True]
+            self.apply()
+            self.assertEqual((self.target("demo"), self.published[-1]["status"]), ("new", "ready"))
+            self.published.clear()
+            (self.plugins / "demo").unlink()
+            (self.plugins / "demo").symlink_to(self.tmp / "src" / "old")
+            self.reachable = [False, False, False, False]
+            self.apply_fails("rollback=succeeded", "after the declared plugins and themes were linked")
+            self.assertEqual(self.target("demo"), "old")
+
+    def test_herd_apply_skips_compose_reachability_repair(self):
+        """Herd serves the site itself: no containers to start, probe or prove."""
+        self.pconf["server"] = self.runtime["server"] = "herd"
+        folder = self.plugins / "added"
+        folder.mkdir()
+        (folder / "old.php").write_text("old\n")
+        with patch.object(_instances, "_build_instance_block", lambda *_a, **_k: {"server": "herd"}), \
+                patch.object(_instances, "_pin_wp_constants_in_config"), \
+                patch.object(_instances, "compose", side_effect=AssertionError("no Compose")), \
+                patch.object(_instances, "exec_docker", side_effect=AssertionError("no Docker")), \
+                patch.object(_instances, "_wait_reachable", side_effect=AssertionError("no probe")):
+            self.apply()
+        self.assertEqual((self.target("demo"), self.target("added")), ("new", "added"))
+        self.assertEqual(self.published[-1]["status"], "ready")
+
     def test_a_reachable_site_still_gets_a_link_for_a_real_folder(self):
         folder = self.plugins / "added"
         folder.mkdir()
@@ -356,6 +419,25 @@ class ApplyLinkRecoveryTests(_Fixture):
                     self.assertEqual(os.listdir(path.parent), [path.name])
                     path.unlink()
 
+    def test_source_map_rollback_keeps_both_foreign_writes(self):
+        """Two other writers, one before and one after the map is moved aside."""
+        captured, path = self._wired('{"before": 1}')
+        rename = os.rename
+
+        def racing(source, target):
+            other = path.with_name("other")
+            other.write_text('{"first": 1}')
+            os.replace(other, path)
+            rename(source, target)
+            path.write_text('{"second": 1}')
+
+        with patch.object(_provision.os, "rename", racing):
+            errors = _provision._restore_wiring_links(captured)
+        self.assertIn("source map", errors[0])
+        self.assertEqual(path.read_text(), '{"second": 1}')
+        self.assertEqual({(path.parent / name).read_text() for name in os.listdir(path.parent)},
+                         {'{"first": 1}', '{"second": 1}'})
+
     def test_rollback_preserves_replaced_source_map(self):
         for before in (None, '{"before": 1}'):
             with self.subTest(before=before, by="another writer"):
@@ -387,6 +469,31 @@ class ApplyLinkRecoveryTests(_Fixture):
 
 
 class StoppedApplyTests(_Fixture):
+    def setUp(self):
+        super().setUp()
+        self.volumes = ["sandbox-fixture_db_data"]
+        self.docker = []
+
+        def exec_docker(*args, **_kwargs):
+            self.docker.append(args)
+            found = args[-1] in self.volumes
+            return _done(args[-1] + "\n" if found else "", returncode=0 if found else 1)
+
+        self.enterContext(patch.object(_instances, "exec_docker", exec_docker))
+
+    def test_stopped_apply_refuses_a_missing_database_volume(self):
+        """`up` would create an empty one behind the site's files."""
+        self.format = lambda _rows: ""
+        gone = lambda *_a, **_k: _done("", returncode=1)
+        for name, answer in (("missing", gone), ("no docker", lambda *_a, **_k: None),
+                             ("another name", lambda *_a, **_k: _done("other\n"))):
+            with self.subTest(name), patch.object(_instances, "exec_docker", answer), \
+                    patch.object(_instances, "_start_stopped_instance") as start:
+                self.apply_fails("database volume could not be confirmed", "will not create or replace that volume",
+                                 "restore a snapshot")
+                start.assert_not_called()
+        self.assertEqual((self.ups, self.target("demo")), (0, "old"))
+
     def test_a_stopped_apply_starts_the_child_once_under_the_project_lock(self):
         rows = []
         self.format = lambda _rows: _lines(rows)

@@ -10,7 +10,7 @@ import os
 import tempfile
 import types
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -99,6 +99,30 @@ class MeteredPushTests(unittest.TestCase):
         self.assertEqual(len(pushes), 1)
         self.assertEqual(_git(self.target, "rev-parse", "main"), _git(self.work, "rev-parse", "HEAD"))
         self.assertIn("inspect the remote deployment state before retrying", str(raised.exception))
+
+    def test_push_session_setup_spends_the_push_deadline(self):
+        """Opening the connection is part of the one budget, not extra time."""
+        clock, given, limits = [100.0], [], []
+
+        @contextmanager
+        def session(_remote_record, *, deadline=None, **_kwargs):
+            given.append(deadline)
+            clock[0] += self.setup
+            yield {"multiplex": False}
+
+        def run(_argv, *, timeout, **_kwargs):
+            limits.append(timeout)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.object(_remote, "_ssh_session", session), patch.object(_remote, "_run_metered_push", run), \
+                patch.object(_remote.time, "monotonic", lambda: clock[0]):
+            self.setup = 25
+            self._push(push_timeout=60)
+            self.assertEqual((given[-1], limits), (160.0, [35]))
+            self.setup = 60
+            with self.assertRaises(_remote.RemotePushTimeout):
+                self._push(push_timeout=60)
+        self.assertEqual(limits, [35])
 
     def test_a_long_push_reports_a_few_lines_and_keeps_stdout_clean(self):
         self._hook("sleep 1.5\n")
@@ -211,6 +235,15 @@ class HostApplyPushTests(unittest.TestCase):
         self.assertTrue(120 < options["push_timeout"] <= 240, options)
         # So the push reports on stderr, with and without --json; stdout is the result.
         self.assertNotIn("progress", options)
+
+    def test_apply_without_push_time_changes_nothing(self):
+        for answers in ([_remote.RemotePushNoTime(1)], [240, _remote.RemotePushNoTime(1)]):
+            with self.subTest(checks=len(answers)), \
+                    patch.object(_remote, "remote_push_timeout_for_current_job", side_effect=answers), \
+                    self.assertRaises(_remote.RemotePushNoTime):
+                self.fixture.apply()
+        for effect in (self.fixture.push, self.fixture.update, self.fixture.compose, self.fixture.configure_edge):
+            effect.assert_not_called()
 
     def test_a_timeout_reaches_the_json_envelope_with_the_option_that_raises_it(self):
         self.fixture.push.side_effect = _remote.RemotePushTimeout(240, sent="45% of the objects, 3.21 MiB")

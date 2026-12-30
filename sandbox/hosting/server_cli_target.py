@@ -271,6 +271,16 @@ def can_operate_host(target):
     return is_owner_target(target) or (isinstance(target, dict) and bool(target.get("provisioned")))
 
 
+def require_push_time(target) -> None:
+    """Refuse with ``RemotePushNoTime`` while an apply has changed nothing yet.
+
+    ``push_host_commits`` asks again, because the steps between take time.
+    """
+    if not is_owner_target(target):
+        from sandbox.core import _remote
+        _remote.remote_push_timeout_for_current_job()
+
+
 def push_host_commits(target, *args, **kwargs):
     """Push a hosting source within what is left of the durable job, if any."""
     if is_owner_target(target):
@@ -288,4 +298,5 @@ def push_host_commits(target, *args, **kwargs):
 
 
 __all__ = ["OwnerHostTarget", "OwnerTargetUnavailable", "selected_owner_target", "require_owner_target",
-           "host_target", "is_owner_target", "can_operate_host", "push_host_commits", "owner_effect_unknown"]
+           "host_target", "is_owner_target", "can_operate_host", "push_host_commits", "require_push_time",
+           "owner_effect_unknown"]

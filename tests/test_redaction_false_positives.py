@@ -85,6 +85,24 @@ class Base64Passes(unittest.TestCase):
                     self.assertNotIn(key.encode(), _stream(raw, len(before) + 2))
         self.assertNotIn(AWS.lower(), redact_text("id " + AWS.lower()))
 
+    def test_private_key_status_and_non_base64_key_suffix_stay_redacted(self):
+        """The accepted exemptions stop at key names, and at characters base64 does not have."""
+        run = base64.b64encode(random.Random(5).randbytes(90)).decode()
+        for name in ("private_key", "deploy-private-key", "PRIVATEKEY", "aws_access_key_id", "access-key"):
+            for value in ("123", "ab", "missing", "set"):
+                with self.subTest(name=name, value=value):
+                    text = f"{name}: {value}"
+                    self.assertNotIn(value, redact_text(text)[len(name):])
+                    self.assertNotIn(value.encode(), _stream((text + "\n").encode(), len(name) + 3)[len(name):])
+        for key in ("AIza" + "D" * 20 + "-" + "D" * 14, "AIza" + "D" * 34 + "_x", "1//0" + "Fixture9" * 5 + "_tail",
+                    "1//0" + "Fixture9" * 5 + ".tail"):
+            for before in (run, run * 4):
+                with self.subTest(key=key[:4], length=len(before)):
+                    self.assertNotIn(key, redact_text(before + key))
+                    raw = (before + key + "\n").encode()
+                    for cut in range(len(before), len(raw) + 1):
+                        self.assertNotIn(key.encode(), _stream(raw, cut))
+
 
 class UnreadableUrl(unittest.TestCase):
     def test_the_rest_of_the_line_is_dropped_and_other_lines_stay(self):

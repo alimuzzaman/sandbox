@@ -3142,11 +3142,12 @@ def push_commits(
         # the one push budget. Auth, permission and transport errors return
         # on the first attempt.
         for attempt in range(_PUSH_REF_LOCK_ATTEMPTS):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RemotePushTimeout(push_timeout)
             try:
-                with _ssh_session(remote) as session:
+                with _ssh_session(remote, deadline=deadline) as session:
+                    # Read here, because opening the connection takes time too.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RemotePushTimeout(push_timeout)
                     env = git_environment(overrides={"GIT_SSH_COMMAND": git_ssh_command(remote, **session)})
                     result = _run_metered_push(
                         ["git", "push", "--progress",

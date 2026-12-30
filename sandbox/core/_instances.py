@@ -1405,20 +1405,37 @@ def _running_service_states(name: str) -> dict[str, str] | None:
     return {row["Service"]: row["State"].lower() for row in rows}
 
 
+def _database_volume_exists(name: str) -> bool:
+    """Whether the engine confirms the volume that holds this instance's database."""
+    volume = f"{project_name(name)}_db_data"
+    result = exec_docker("volume", "inspect", "--format", "{{.Name}}", volume)
+    return (result is not None and getattr(result, "returncode", 1) == 0
+            and (result.stdout or "").strip() == volume)
+
+
 def _assert_apply_runtime_dependencies(name: str, server: str,
                                        error_factory=RuntimeError) -> None:
     """Have a running database before apply writes state, or refuse.
 
-    A stack with neither web tier nor database running is only stopped. It is
-    started once with `sb up`, as `sb ensure` does. A web tier that runs
-    without its database is refused: its database may be gone, and apply must
-    not create or replace one behind a live site.
+    A stack with neither web tier nor database running is only stopped, when
+    its database volume is still there. It is started once with `sb up`, as
+    `sb ensure` does. Without that proof, and when a web tier runs without its
+    database, apply refuses: the database may be gone, and `up` would put a new
+    empty one behind the site.
     """
     if server == "herd":
         return
     states = _running_service_states(name)
     if states is not None and "running" not in (states.get("db"), states.get("wp"),
                                                 states.get("nginx")):
+        if not _database_volume_exists(name):
+            raise error_factory(
+                f"apply blocked for instance '{name}': its containers are stopped and its "
+                "database volume could not be confirmed; no state was changed and `sb apply` "
+                "will not create or replace that volume. `sb up --instance "
+                f"{name}` creates an empty one if it is gone: run it only when that is fine, "
+                "or restore a snapshot after it, then rerun `sb apply`."
+            )
         info(f"apply: instance '{name}' is stopped; starting it first…")
         failure = _start_stopped_instance(name)
         if failure is not None:

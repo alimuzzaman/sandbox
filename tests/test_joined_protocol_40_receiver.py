@@ -7,6 +7,7 @@ protocol 40 runtime and fails the test on anything else.
 import base64
 import contextlib
 import copy
+import dataclasses
 import hashlib
 import io
 import json
@@ -22,6 +23,7 @@ from sandbox.application import server_cli, server_cli_exec as execute, server_c
 from sandbox.commands import hosting as host_commands, remote as remote_commands
 from sandbox.core import _remote
 from sandbox.hosting import server_cli_dispatch as dispatch
+from sandbox.jobs.registry import JobRepository, RequestIdConflict
 from sandbox.remote_runtime import join_revision, shapes
 from sandbox.remote_runtime.verdict import required_protocol
 from sandbox.resources import context
@@ -215,7 +217,7 @@ class JoinedHostActionTests(ProtocolFortyRemote):
         answer = run_test_process(
             [os.sys.executable, '-I', '-c', program, str(tree), str(ROOT / 'sandbox/application/server_cli_grammar.py')],
             timeout=60, capture_output=True, text=True, input=json.dumps(commands),
-            env={'PATH': os.environ['PATH'], 'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
+            env={'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
         self.assertEqual(answer.returncode, 0, answer.stderr[-2000:])
         self.assertEqual(json.loads(answer.stdout), recorded_grammar())
 
@@ -260,13 +262,9 @@ class JoinedHostActionTests(ProtocolFortyRemote):
         (('retire-delivery', '--confirm'), 'host retire-delivery requires explicit --project-dir and --environment'))
 
     def test_a_command_the_server_refuses_from_its_arguments_is_never_sent(self):
-        RECORD = ('--project-dir', '.', '--environment', 'dev')
-        # The deployed handler refuses the added ones too, after it has read a manifest or the host.
+        # The deployed handler refuses the added one too, after it has read the host.
         for argv, named in (*self.REFUSED,
-                            (('stack', 'limits', '--total', '3'), 'changing stack limits needs --confirm'),
-                            (('retire-delivery', *RECORD, '--confirm'), 'requires --original-request-id'),
-                            (('retire-delivery', *RECORD, '--original-request-id', 'r'), 'retire-delivery is protected'),
-                            (('apply', '--confirm', '--local-images', 'latest'), 'immutable sha256 receipt digest')):
+                            (('stack', 'limits', '--total', '3'), 'changing stack limits needs --confirm')):
             with self.subTest(argv=argv):
                 done, output = self.host(*argv, '--remote', 'box', handled=True)
                 self.assertIsNone(done, output)
@@ -293,12 +291,30 @@ class JoinedHostActionTests(ProtocolFortyRemote):
         answer = run_test_process(
             [os.sys.executable, '-I', '-c', program, str(tree)], timeout=60, capture_output=True, text=True,
             cwd=str(self.project), input=json.dumps([argv for argv, _named in self.REFUSED]),
-            env={'PATH': os.environ['PATH'], 'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
+            env={'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
         self.assertEqual(answer.returncode, 0, answer.stderr[-2000:])
         for (argv, named), (refused, output) in zip(self.REFUSED, json.loads(answer.stdout), strict=True):
             with self.subTest(argv=argv):
                 self.assertTrue(refused)
                 self.assertIn(named, output)
+
+    def test_joined_retire_reports_invalid_manifest_before_missing_request_id(self):
+        """The server reads the manifest before these options, so it answers for both."""
+        here = ('--project-dir', str(self.project), '--environment', 'dev')
+        for argv in (('retire-delivery', '--confirm', *here), ('retire-delivery', '--original-request-id', 'r', *here),
+                     ('apply', '--confirm', '--local-images', 'latest', *here)):
+            with self.subTest(argv=argv[:3]):
+                self.submitted.clear()
+                with mock.patch('sandbox.hosting.host_wait.finish'):
+                    _done, output = self.host(*argv, '--remote', 'box')
+                self.assertEqual(len(self.submitted), 1, output)
+                self.assertEqual(self.submitted[0].argv[1], argv[0])
+        # On one machine the same handler gives that order: the project has no valid manifest.
+        self.record['joined'] = False
+        done, output = self.host('retire-delivery', '--confirm', *here, '--remote', 'box', handled=True)
+        self.assertIsNone(done)
+        self.assertNotIn('--original-request-id', output)
+        self.assertIn('sandbox.hosting.yml', output)
 
     def test_a_target_the_server_resolves_first_is_left_to_the_server(self):
         """It answers host_target_unknown before it looks at the other options."""
@@ -333,6 +349,34 @@ class JoinedHostActionTests(ProtocolFortyRemote):
                     fixed = action[:len(action) - len(sent)]
                     self.assertEqual(submission.argv, ('host', *fixed, *sent, *limit, '--remote', 'box'))
                     self.assertEqual(submission.deadline_seconds, 120)
+
+    def test_follow_and_tailnet_replay_retained_preupgrade_receipt(self):
+        """Through the real job ledger, which compares the whole request."""
+        here = ('--project-dir', str(self.project))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        jobs = JobRepository(folder / 'registry.sqlite3')
+        self.addCleanup(jobs.close)
+        # The command as a controller before this change sent it.
+        for request, action, before in (
+                ('one', ('follow', 'pause', '--name', 'fixture', '--timeout', '120', '--request-id', 'one'),
+                 ('host', 'follow', 'pause', '--name', 'fixture', '--timeout', '120', '--request-id', 'one',
+                  '--remote', 'box')),
+                ('two', ('tailnet-name', 'list', '--server-held', '--timeout=120', '--request-id', 'two', '--json', *here),
+                 ('host', 'tailnet-name', 'list', '--server-held', '--timeout=120', '--request-id', 'two',
+                  '--json', '--project-dir', '.', '--remote', 'box'))):
+            with self.subTest(action=action[0]):
+                self.submitted.clear()
+                with mock.patch('sandbox.hosting.host_wait.finish'):
+                    _done, output = self.host(*action, '--remote', 'box')
+                self.assertTrue(self.submitted, output)
+                (submission,) = self.submitted
+                self.assertEqual(submission.request_id, request)
+                first, replayed = jobs.accept(dataclasses.replace(submission, argv=before))
+                self.assertFalse(replayed)
+                again, replayed = jobs.accept(submission)
+                self.assertEqual((again['job_id'], replayed), (first['job_id'], True))
+                with self.assertRaises(RequestIdConflict):
+                    jobs.accept(dataclasses.replace(submission, argv=before[:-2]))
 
     def test_the_job_limit_stays_out_of_the_command_the_server_runs(self):
         """``cmd_host`` accepts --timeout only for image work, so a copy would fail there."""

@@ -36,7 +36,9 @@ existing bounded provider broker and metadata-only audit. Missing or denied
 items stop the workflow before source publication, target reservation, Compose,
 DNS, or local secret generation. An environment has no limit on the number of
 bindings: reads run one after another, each with its own timeout, and the first
-failure stops the rest. Server-owner execution supplies the protected
+failure stops the rest. The output filter of the apply still holds at most 256
+values and 1 MiB, so the resolver refuses a larger set before any reservation.
+Server-owner execution supplies the protected
 logging path and the existing private Compose input writer. Ordinary command
 and MCP use profiles cannot consume a hosting profile.
 
@@ -64,4 +66,6 @@ public control wire contract and revision-based release discovery apply.
   before retention. An incidental match in command text cannot block apply.
 - 2026-12-30. Removed the limit of eight bindings per environment. It had no
   recorded reason, and a real environment already needs 19. The rule that a
-  provider-backed source supplies exactly one required key stays.
+  provider-backed source supplies exactly one required key stays. The limit had
+  kept provider values under the 1 MiB output filter of the apply, so the
+  resolver now checks that bound itself (`hosting_secret_values_too_large`).

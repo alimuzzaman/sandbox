@@ -22,6 +22,8 @@ import sys
 from sandbox.services.redaction import StreamingRedactor, redact_text
 
 MAX_INPUT = 2 * 1024 * 1024
+MAX_FILTER_VALUES = 256
+MAX_FILTER_BYTES = 1024 * 1024
 TAIL_BYTES = 128 * 1024
 _ENV_KEYS = frozenset({'HOME', 'SANDBOX_HOME', 'USER', 'LOGNAME', 'PATH', 'LANG',
     'PYTHONNOUSERSITE', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'})
@@ -73,10 +75,15 @@ def redact_owner_diagnostic(text: str) -> str:
     return redact_text(text, exact_values=scope.values)
 
 
+def filter_accepts(values) -> bool:
+    """Whether one owner apply can redact all of these resolved values."""
+    return not (not isinstance(values, (list, tuple)) or len(values) > MAX_FILTER_VALUES
+                or any(not isinstance(value, str) or not value or len(value.encode()) > 65536 for value in values)
+                or sum(len(value.encode()) for value in values) > MAX_FILTER_BYTES)
+
+
 def _validate_values(values):
-    if (not isinstance(values, (list, tuple)) or len(values) > 256
-            or any(not isinstance(value, str) or not value or len(value.encode()) > 65536 for value in values)
-            or sum(len(value.encode()) for value in values) > 1024 * 1024):
+    if not filter_accepts(values):
         raise OutputUnavailable('resolved output filter exceeds its bounded contract')
 
 

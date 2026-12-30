@@ -50,10 +50,19 @@ def resolve_provider_values(validated: dict) -> dict[str, str]:
         for destination, source in sorted(validated["secrets"]["required"].items())
         if source in declarations
     ]
+    from sandbox.hosting.apply_output import MAX_FILTER_BYTES, MAX_FILTER_VALUES, filter_accepts
     try:
-        return _service(validated).resolve_hosting_items(
+        values = _service(validated).resolve_hosting_items(
             selections, project=validated["project"], environment=validated["environment"],
         )
+        # Apply redacts every value from its output and refuses a set it cannot
+        # hold. Refuse here, before a caller reserves a target or submits a job.
+        if not filter_accepts(tuple(values.values())):
+            raise HostingSecretRefusal(
+                "hosting_secret_values_too_large",
+                f"the Infisical items of one environment may hold at most {MAX_FILTER_VALUES} values "
+                f"and {MAX_FILTER_BYTES // 1024} KiB in total, so that apply can redact them")
+        return values
     except HostingSecretRefusal:
         raise
     except SecretBrokerError as exc:

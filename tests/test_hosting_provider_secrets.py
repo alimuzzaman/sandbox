@@ -15,6 +15,7 @@ from sandbox.hosting.secret_resolution import HostingSecretRefusal, resolve_prov
 from sandbox.secrets.authority import bind_provider_authorities
 from sandbox.secrets.context import build_secret_service
 from sandbox.secrets.models import SecretBrokerError
+from sandbox.services.redaction import redact_text
 
 
 VALUE = "synthetic-host-item-501"
@@ -97,8 +98,8 @@ class HostingProviderSecretsTest(unittest.TestCase):
         self.provider.resolve_exact.assert_not_called()
         self.assertFalse(self.audits.exists())
 
-    def test_an_environment_can_bind_every_required_item_to_the_provider(self):
-        count = 40
+    def bind_items(self, count, value):
+        """Bind ``count`` required keys through the manifest parser and return their service."""
         config = {"sources": {}, "useProfiles": {}}
         required = {}
         for index in range(count):
@@ -111,11 +112,14 @@ class HostingProviderSecretsTest(unittest.TestCase):
             }
             required[f"APP_{index}"] = {
                 "source": f"SOURCE_{index}", "provider_profile": f"profile-{index}"}
-        self.provider.resolve_exact.side_effect = (
-            lambda policy, _handle: f"value-of-{policy['key']}".encode())
+        self.provider.resolve_exact.side_effect = lambda policy, _handle: value(policy["key"]).encode()
         self.validated["secrets"] = hosting._secrets({"secrets": {"required": required}})
         self.assertEqual(len(self.validated["secrets"]["provider_profiles"]), count)
-        service = self.make_service({"secrets": normalize_secret_config({"secrets": config})})
+        return self.make_service({"secrets": normalize_secret_config({"secrets": config})})
+
+    def test_an_environment_can_bind_every_required_item_to_the_provider(self):
+        count = 40
+        service = self.bind_items(count, lambda key: f"value-of-{key}")
         with (
             patch("sandbox.hosting.secret_resolution._service", return_value=service),
             patch.object(personal, "resolve_secret") as legacy,
@@ -128,6 +132,62 @@ class HostingProviderSecretsTest(unittest.TestCase):
         self.assertEqual(self.provider.resolve_exact.call_count, count)
         events = [json.loads(line) for line in self.audits.read_text().splitlines()]
         self.assertEqual(len(events), 2 * count)
+        rendered = hosting.render_env_file({**self.validated, "deploy": {}}, values)
+        for index in range(count):
+            self.assertIn(f"APP_{index}=value-of-ITEM_{index}\n", rendered)
+        self.assertNotIn("value-of-", redact_text(rendered, exact_values=tuple(values.values())))
+
+    def test_items_apply_cannot_redact_are_refused_before_submission(self):
+        large = lambda key: key.ljust(60 * 1024, "x")  # noqa: E731
+        for count, value, accepted in ((17, large, True), (18, large, False),
+                                       (256, str, True), (257, str, False)):
+            with (
+                self.subTest(count=count, accepted=accepted),
+                patch("sandbox.hosting.secret_resolution._service",
+                      return_value=self.bind_items(count, value)),
+            ):
+                if accepted:
+                    self.assertEqual(len(resolve_provider_values(self.validated)), count)
+                    continue
+                args = Namespace(action="apply", project_dir=str(self.root), environment="production",
+                                 remote="synthetic-host", confirm=True, generate_secrets=True, json=True)
+                output = io.StringIO()
+                with (
+                    patch.object(hosting, "validate_manifest", return_value=self.validated),
+                    patch.object(hosting_cmd, "host_target", return_value=object()),
+                    patch("sandbox.hosting.server_cli_target.is_owner_target", return_value=True),
+                    patch.object(hosting_cmd, "_submit_existing_owner_apply") as submit,
+                    patch.object(hosting_cmd, "_acquire_host_apply_lease") as reserve,
+                    patch.object(hosting_cmd, "_generate_missing_secrets") as generate,
+                    redirect_stdout(output), redirect_stderr(output),
+                    self.assertRaises(SystemExit),
+                ):
+                    hosting_cmd.cmd_host({}, args)
+                self.assertEqual(json.loads(output.getvalue())["code"], "hosting_secret_values_too_large")
+                self.assertNotIn("ITEM_", output.getvalue())
+                for effect in (submit, reserve, generate):
+                    effect.assert_not_called()
+
+    def test_a_timed_out_item_stops_the_remaining_reads(self):
+        service = self.bind_items(3, str)
+        self.provider.resolve_exact.side_effect = [
+            VALUE.encode(), SecretBrokerError("operation_timeout", PRIVATE_DIAGNOSTIC), VALUE.encode()]
+        with (
+            patch("sandbox.hosting.secret_resolution._service", return_value=service),
+            patch.object(personal, "resolve_secret") as legacy,
+            self.assertRaises(HostingSecretRefusal) as failure,
+        ):
+            hosting_cmd._secret_status(self.validated)
+        self.assertEqual(failure.exception.code, "hosting_secret_unavailable")
+        self.assertIn("operation_timeout", failure.exception.detail)
+        self.assertEqual(self.provider.resolve_exact.call_count, 2)
+        legacy.assert_not_called()
+        audit = self.audits.read_text()
+        self.assertEqual([(event["phase"], event["keys"]) for event in map(json.loads, audit.splitlines())],
+                         [("intent", ["ITEM_0"]), ("outcome", ["ITEM_0"]),
+                          ("intent", ["ITEM_1"]), ("outcome", ["ITEM_1"])])
+        for private in (VALUE, PRIVATE_DIAGNOSTIC):
+            self.assertNotIn(private, audit)
 
     def test_consumer_only_profile_cannot_be_run_or_edited_as_a_personal_item(self):
         for surface in ("cli", "mcp"):
@@ -220,11 +280,15 @@ class HostingProviderSecretsTest(unittest.TestCase):
         binding = {"source": "SOURCE", "provider_profile": "database"}
         self.assertEqual(hosting._secrets({"secrets": {"required": {"A": binding}}})["provider_profiles"],
                          {"SOURCE": "database"})
-        for required, generated in (({"A": {"source": "SOURCE"}}, {}),
-                                    ({"A": binding, "B": "SOURCE"}, {}),
-                                    ({"A": binding}, {"B": "SOURCE"})):
-            with self.subTest(required=required, generated=generated), self.assertRaises(hosting.HostingRefusal):
+        for required, generated, detail in (
+                ({"A": {"source": "SOURCE"}}, {}, ""),
+                ({"A": binding, "B": "SOURCE"}, {}, "exactly one required key and no generated key"),
+                ({"A": binding}, {"B": "SOURCE"}, "exactly one required key and no generated key")):
+            with (self.subTest(required=required, generated=generated),
+                  self.assertRaises(hosting.HostingRefusal) as refusal):
                 hosting._secrets({"secrets": {"required": required, "generated": generated}})
+            self.assertEqual(refusal.exception.code, "hosting_secret_profile_invalid")
+            self.assertIn(detail, refusal.exception.detail)
 
     def test_provider_marker_preserves_live_checkpoint_and_refuses_recovery(self):
         target = "synthetic-host/example-app/production"

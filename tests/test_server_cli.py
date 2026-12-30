@@ -163,6 +163,34 @@ class ServerCLIRevisionCacheTest(unittest.TestCase):
             self.assertNotIsInstance(refused.exception, getattr(cli, 'ServerCLIDeadlineExpired', ()))
 
 
+class AdmissionVerbTests(unittest.TestCase):
+    """Decision 0030: only listed ``host`` actions use the server CLI minimum."""
+
+    def test_only_listed_host_actions_name_the_verb(self):
+        for argv in (('host', 'stack', 'up'), ('host', 'apply', '--confirm'),
+                     ('--label', 'qa', 'host', 'status')):
+            with self.subTest(argv=argv):
+                self.assertEqual(cli._admission_verb(argv), 'server.cli')
+        for argv in (('host',), ('host', '--json', 'plan'), ('host', 'publisher-proof'),
+                     ('host', 'image'), ('host', 'postgres'), ('secrets', 'list'), ('resources', 'cleanup'),
+                     ('--unknown', 'host', 'stack', 'up'), ('--version',), ()):
+            with self.subTest(argv=argv):
+                self.assertIsNone(cli._admission_verb(argv))
+
+    def test_dispatch_passes_the_verb_of_the_submitted_command(self):
+        record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',
+            'mcp_service': {'ownership_marker': 'a' * 24, 'runtime_revision': 'b' * 24}}
+        for argv, verb in ((['host', 'stack', 'list'], 'server.cli'),
+                           (['host', 'publisher-proof'], None)):
+            with self.subTest(argv=argv), mock.patch.object(_remote, 'get_remote', return_value=record), \
+                    mock.patch('sandbox.resources.context.authenticated_target_identity',
+                               side_effect=RuntimeError('stop here')) as identity:
+                with self.assertRaises(RuntimeError):
+                    cli.dispatch_server_cli('box', argv, project_dir='/synthetic/project',
+                                            request_id='original-request', timeout_seconds=90)
+                self.assertEqual(identity.call_args.kwargs['verb'], verb)
+
+
 class ServerCLIDispatchTest(unittest.TestCase):
     def dispatch(self, *, capability=None, capability_error=None):
         record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',

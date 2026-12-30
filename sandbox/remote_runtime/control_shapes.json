@@ -6454,6 +6454,42 @@
     "sandbox/workspaces/content.py"
    ],
    "since": 40
+  },
+  "server.cli": {
+   "digest": "6c730ca0c5a67c093b602e5f4e6f7a0bf38994b7d9caa155b21a4ea40ab8228f",
+   "files": [
+    "mcp/wp-server/tools/jobs.py",
+    "mcp/wp-server/tools/wp.py",
+    "sandbox/application/job_service.py",
+    "sandbox/application/server_cli.py",
+    "sandbox/application/server_cli_capture.py",
+    "sandbox/application/server_cli_exec.py",
+    "sandbox/application/server_cli_targets.py",
+    "sandbox/application/workspace_service.py",
+    "sandbox/cli.py",
+    "sandbox/commands/ci.py",
+    "sandbox/commands/debug.py",
+    "sandbox/commands/e2e.py",
+    "sandbox/commands/job_policy.py",
+    "sandbox/commands/jobs_runtime.py",
+    "sandbox/commands/lifecycle.py",
+    "sandbox/commands/runtime.py",
+    "sandbox/commands/workspaces.py",
+    "sandbox/core/remote_materialization.py",
+    "sandbox/jobs/acceptance.py",
+    "sandbox/jobs/listing.py",
+    "sandbox/jobs/models.py",
+    "sandbox/jobs/output.py",
+    "sandbox/jobs/registry.py",
+    "sandbox/resources/detached.py",
+    "sandbox/resources/storage_floor.py",
+    "sandbox/transports/remote_jobs.py",
+    "sandbox/transports/remote_sync.py",
+    "sandbox/transports/remote_workspaces.py",
+    "sandbox/workspaces/checkout.py",
+    "sandbox/workspaces/content.py"
+   ],
+   "since": 40
   }
  }
 }

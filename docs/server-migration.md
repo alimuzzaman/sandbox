@@ -129,16 +129,19 @@ only IPv4 origins. Restore the record either way.
 
 ## Phase 3: runtime revision
 
-`sb host apply` refuses with **`remote_runtime_revision_mismatch`** whenever the local
-Sandbox checkout's runtime differs from the one installed on the remote. The runtime
-revision is a hash of the Sandbox CLI sources, so in practice every local Sandbox commit
-needs this before the next apply. Check it with
-`./sb remote service status xcloud-london --json` (`data.runtime_revision_state` is
-`match` or `mismatch`; `deploy-project.sh` does this as a preflight). Fix:
+`sb host apply` refuses with **`remote_runtime_revision_mismatch`** when the installed
+runtime cannot serve this checkout's control protocol. A different revision that speaks
+the same protocol is accepted. The refusal says which side is older. Check it with
+`./sb remote service status xcloud-london --json` (`data.compatibility.state`;
+`deploy-project.sh` is stricter and wants `data.runtime_revision_state: match`).
+If the remote is older:
 
 ```sh
-./sb remote up xcloud-london --confirm     # positional name; --remote is rejected
+./sb remote service migrate xcloud-london --plan      # what an update replaces
+./sb remote service migrate xcloud-london --confirm
 ```
+
+If this checkout is older (`protocol_too_old`), update the checkout instead.
 
 `remote up` refuses with **`remote_registration_busy`** while any `sb host apply` holds
 `~/sandbox/runtime/remote-registration/registry.lock`. That is one global lock, and an
@@ -546,7 +549,7 @@ failed deploy needs no manual rollback, only `retire-failed.sh`.
 
 | Message | Cause | Fix |
 |---|---|---|
-| `remote_runtime_revision_mismatch` | Local Sandbox commit differs from the remote runtime | `./sb remote up <name> --confirm` (positional; `--remote` is rejected) |
+| `remote_runtime_revision_mismatch` | The installed runtime does not serve this checkout's control protocol | Run the command the refusal names: `./sb remote service migrate <name> --plan` for an older remote, or update this checkout |
 | `remote_registration_busy` | Any host apply, to any remote, holds `registry.lock` | `lsof` the lock, wait for the holder; never kill it |
 | `recovery_context_required; prepare with: ...` | apply must run inside a durable job | Run the printed `sb job-start` with a raised `--timeout` (`deploy-project.sh` does this) |
 | `required_evidence_missing`, `operation_busy` | A failed delivery is still recorded | `retire-failed.sh --job-id <job> --confirm` |

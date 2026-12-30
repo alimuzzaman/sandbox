@@ -57,6 +57,63 @@ class JoinedRevisionReconnectTests(unittest.TestCase):
         self.assertEqual(value['control_admission']['state'], 'admitted')
         self.writer.assert_called_once()
 
+    def older_runtime(self, spoken=40):
+        """The live unit runs protocol ``spoken``; this controller speaks a later one."""
+        patch = mock.patch('sandbox.remote_runtime.verdict.required_protocol',
+                           side_effect=lambda verb: 40 if verb == 'server.cli' else None)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.status = {'installed_runtime_revision': 'd' * 24,
+            **_remote._runtime_compatibility_fields('e' * 24, 'd' * 24, f'{spoken}:1', determinate=True)}
+        self.assertEqual(self.status['compatibility']['state'], 'protocol_newer')
+
+    def test_server_cli_admits_an_older_runtime_that_still_serves_it(self):
+        """Decision 0030: one protocol behind no longer blocks joined host commands."""
+        self.older_runtime()
+        value = context.authenticated_target_identity('box', budget_seconds=2, verb='server.cli')
+        self.assertEqual(value['target_identity'], 'c' * 24)
+        self.writer.assert_called_once()
+        self.assertEqual(self.writer.call_args.kwargs['mcp_service']['runtime_revision'], 'd' * 24)
+
+    def test_an_older_runtime_stays_refused_without_the_verb_or_below_its_minimum(self):
+        for spoken, verb in ((40, None), (40, 'push_local'), (39, 'server.cli')):
+            with self.subTest(spoken=spoken, verb=verb):
+                self.older_runtime(spoken)
+                with self.assertRaises(RemoteProtocolError) as refused:
+                    context.authenticated_target_identity('box', budget_seconds=2, verb=verb)
+                self.assertEqual(refused.exception.code, 'remote_runtime_revision_mismatch')
+                with self.assertRaises(RemoteProtocolError):
+                    join_revision.reconnect_join_record('box', self.record, budget_seconds=2, verb=verb)
+        self.writer.assert_not_called()
+
+    def test_the_verb_never_widens_strict_machine_or_marker_checks(self):
+        self.older_runtime()
+        for changed in (evidence(identity='f' * 24, revision='d' * 24),
+                        evidence(marker='f' * 24, revision='d' * 24)):
+            self.request.return_value = changed
+            with self.assertRaises(RemoteProtocolError):
+                context.authenticated_target_identity('box', budget_seconds=2, verb='server.cli')
+        self.request.return_value = evidence(revision='d' * 24)
+        with mock.patch.object(join_revision, 'strict_requested', return_value=True):
+            with self.assertRaises(RemoteProtocolError):
+                join_revision.reconnect_join_record('box', self.record, budget_seconds=2, verb='server.cli')
+        self.writer.assert_not_called()
+
+    def test_service_status_reports_an_unserved_runtime_instead_of_refusing_to_read_it(self):
+        """The status is the command every mismatch refusal recommends."""
+        self.older_runtime(39)
+        value = _remote.remote_mcp_service_status(self.record, timeout_seconds=2)
+        self.assertEqual(value['compatibility']['state'], 'protocol_newer')
+        self.assertFalse(value['compatibility']['ok'])
+        self.assertEqual(value['control_admission']['state'], 'admitted')
+        self.assertEqual(self.ssh.call_args.args[0]['mcp_service']['runtime_revision'], 'd' * 24)
+        self.writer.assert_not_called()
+        for changed in (evidence(identity='f' * 24, revision='d' * 24),
+                        evidence(marker='f' * 24, revision='d' * 24)):
+            self.request.return_value = changed
+            with self.assertRaises(RemoteProtocolError):
+                _remote.remote_mcp_service_status(self.record, timeout_seconds=2)
+
     def test_compatibility_observation_alone_does_not_rebind_retained_adapter(self):
         adapter = HostMemoryRemote('box', self.record, lambda *args: evidence(revision='d' * 24))
         context._require_compatible_runtime('box', self.record, timeout_seconds=2)

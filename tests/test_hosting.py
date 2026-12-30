@@ -5946,6 +5946,26 @@ class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
             self.assertEqual(eligibility["code"], "remote_runtime_revision_mismatch")
             self.assertIn("remote_runtime_revision_mismatch", eligibility["prerequisite_failures"])
 
+    def test_host_recovery_eligibility_names_why_the_identity_read_failed(self):
+        """Feedback 5b993352, 50650fc6: the refusal kept no cause at all."""
+        from sandbox.resources.host_memory.remote import RemoteProtocolError
+        for error, text in (
+                (RemoteProtocolError("remote_target_identity_mismatch", "token=secret"),
+                 "the machine that answered is not the registered one"),
+                (TimeoutError("token=secret"), "timed out"),
+                (RuntimeError("token=secret"), "RuntimeError")):
+            with self.subTest(error=type(error).__name__), \
+                 patch("sandbox.commands.hosting._durable_host_context",
+                       return_value={"job_id": "j" * 32, "request_id": "r" * 32}), \
+                 patch("sandbox.delivery.context.require_delivery_capabilities"), \
+                 patch("sandbox.resources.context.authenticated_target_identity", side_effect=error):
+                eligibility = hosting_cmd._host_recovery_eligibility(
+                    {"project_root": "/path/to/project", "project": "proj", "environment": "env"}, "myvps")
+                self.assertEqual(eligibility["code"], "recovery_target_identity_unavailable")
+                self.assertIn(text, eligibility["target_identity_error"])
+                self.assertIn("./sb remote service status myvps", eligibility["target_identity_error"])
+                self.assertNotIn("secret", json.dumps(eligibility))
+
     def _without_control_dns(self, call):
         """Run ``call`` with the control hostname gone from DNS and no recorded origin."""
         from sandbox.resources import context

@@ -4205,11 +4205,9 @@ def remote_wp_cli(
     error = result.get("error") if isinstance(result.get("error"), dict) else {}
     if result.get("ok") is not True:
         code = error.get("code")
-        if code == "runtime_revision_mismatch":
-            raise RemoteWpRefusalError(code, "remote runtime revision does not match this Sandbox build")
-        if code == "runtime_protocol_incompatible":
+        if code in {"runtime_revision_mismatch", "runtime_protocol_incompatible"}:
             raise RemoteWpRefusalError(
-                code, "remote runtime does not serve this Sandbox build's control protocol")
+                code, "remote runtime revision refused, nothing ran: " + _runtime_mismatch_text(remote, revision))
         if code == "remote_service_ownership_unknown":
             raise RemoteWpRefusalError(code, "remote service ownership could not be proven")
         if code == "output_too_large":
@@ -5917,6 +5915,16 @@ def remote_runtime_status_for_operation(remote: dict, *, purpose: str | None = N
                        recheck=observe, **kwargs)
 
 
+def _runtime_mismatch_text(remote: dict, controller: str) -> str:
+    """Why the installed runtime refused, from one read-only live observation."""
+    from sandbox.resources.runtime_mismatch import mismatch_message
+    try:
+        status = remote_mcp_service_status(remote, timeout_seconds=10, _refresh_revision_cache=False)
+    except Exception:  # noqa: BLE001 - remote detail is never forwarded
+        status = None
+    return mismatch_message(status, remote.get("_remote_name"), controller=controller)
+
+
 def remote_mcp_service_status(remote: dict, *, timeout_seconds: float = 18,
                               _refresh_revision_cache: bool = True) -> dict:
     """Keep live Tailnet admission distinct from SSH unit/credential metadata."""
@@ -5945,8 +5953,18 @@ def remote_mcp_service_status(remote: dict, *, timeout_seconds: float = 18,
         available = deadline - time.monotonic()
         if available <= 0:
             raise RemoteProtocolError('remote_budget_exhausted', 'service revision observation exhausted its budget')
-        remote = reconnect_join_record(remote['_remote_name'], remote,
-            budget_seconds=available)
+        try:
+            remote = reconnect_join_record(remote['_remote_name'], remote,
+                budget_seconds=available)
+        except RemoteProtocolError as mismatch:
+            if mismatch.code != 'remote_runtime_revision_mismatch':
+                raise
+            # The runtime does not serve this controller, which is what this
+            # read must report. Same marker and machine checks; the live
+            # revision is used for this answer only and never registered.
+            evidence = discover_join_identity(remote['_remote_name'], remote, request,
+                budget_seconds=min(5, max(0.1, deadline - time.monotonic())), allow_revision_cache=True)
+            remote = {**remote, 'mcp_service': evidence['mcp_service']}
         admission = {'state': 'admitted', 'method': 'tailnet', 'code': None}
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         if 'HTTP 401' in str(exc) or 'HTTP 403' in str(exc):

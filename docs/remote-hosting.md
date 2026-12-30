@@ -153,7 +153,7 @@ job gets a short push limit. With less than two seconds left nothing is sent, an
 error is `remote_push_no_time_left`. `sb host apply` checks this before its first change
 on the server. A private target's route is closed before the push and may have to be opened again, so
 each step starts only when its own time limit and 60 seconds for the reopening are left: more than 330 seconds for
-the closure, 120 for each preparation step after it, and 60 for the push. If the time runs out after
+the closure, 160 for each preparation step after it, and 60 for the push. If the time runs out after
 the first change, a target that was already private first gets its route back, and then the rollback space is
 released. A target that was public until now stays closed. `--deploy-timeout` still wins for `sb deploy`; without
 it the remote-home preflight takes at most 120 seconds in a job too, less in a short one. Outside a job the push

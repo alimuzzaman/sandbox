@@ -7404,10 +7404,11 @@ def _apply_host(validated: dict, entry: dict, remote_name: str, runtime: dict, *
 
 
 # Of a job's time, for a private target: what stays to put its closed route back, the
-# limit of one step between the closure and the push, and the limits of the closure
-# itself (nginx: staging, transaction and read; Caddy takes less).
+# limits of one step between the closure and the push (the longer one: two reads of the
+# free space, then the reservation), and the limits of the closure itself (nginx:
+# staging, transaction and read; Caddy takes less).
 _ROUTE_RESTORE_SECONDS = 60
-_ROUTE_STEP_SECONDS = 60
+_ROUTE_STEP_SECONDS = 100
 _ROUTE_CLOSURE_SECONDS = 270
 
 

@@ -874,12 +874,12 @@ WORDPRESS_LATEST_DOWNLOAD_ARGS = (
 
 # What the MariaDB image does on a first boot, safe to repeat: nothing existing
 # is replaced. The second client call covers a first boot that was stopped
-# before the image set the root password.
+# before the image set the root password. When both fail, both errors are shown.
 _DECLARED_DATABASE_SCRIPT = r"""
 sql="CREATE DATABASE IF NOT EXISTS \`$MARIADB_DATABASE\`;
 CREATE USER IF NOT EXISTS '$MARIADB_USER'@'%' IDENTIFIED BY '$MARIADB_PASSWORD';
 GRANT ALL ON \`$MARIADB_DATABASE\`.* TO '$MARIADB_USER'@'%';"
-MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb --user=root -e "$sql" 2>/dev/null ||
+MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb --user=root -e "$sql" ||
 mariadb --user=root --skip-password -e "$sql"
 """
 

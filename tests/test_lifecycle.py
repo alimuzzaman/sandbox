@@ -358,6 +358,22 @@ class TestInterruptedFirstInstall(unittest.TestCase):
         self.assertEqual(calls.count("CREATE DATABASE IF NOT EXISTS `wp`;"), 2)
         self.assertIn("GRANT ALL ON `wp`.* TO 'wp'@'%';", calls)
 
+    def test_a_failed_repair_shows_the_errors_of_both_tries(self):
+        """Neon, round 9: only "Access denied" of the second one was left."""
+        with tempfile.TemporaryDirectory() as directory:
+            client = Path(directory) / "mariadb"
+            client.write_text('#!/bin/sh\n[ "$2" = --skip-password ] && echo "Access denied" >&2 ||'
+                              ' echo "running with --read-only" >&2\nexit 1\n')
+            client.chmod(0o755)
+
+            def compose(*args, **_kwargs):
+                return run_test_process(["sh", "-c", args[5]], capture_output=True, text=True, timeout=10,
+                                        env={"PATH": f"{directory}:/usr/bin:/bin"})
+            with patch.object(instances, "wpcli", return_value=self._result(1)), \
+                    patch.object(instances, "compose", compose), \
+                    self.assertRaisesRegex(Exception, "running with --read-only Access denied"):
+                instances._ensure_declared_database("demo")
+
     def test_an_unrepairable_database_names_the_next_command(self):
         with patch.object(instances, "wpcli", return_value=self._result(1)), \
                 patch.object(instances, "compose",

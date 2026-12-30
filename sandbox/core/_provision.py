@@ -703,8 +703,9 @@ def _write_local_sources(instance: str, sources: dict, captured: dict | None = N
         descriptor = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=folder)
         try:
             with os.fdopen(descriptor, "w") as handle:
-                if before[0] == "real":
-                    os.fchmod(handle.fileno(), stat.S_IMODE(os.lstat(place).st_mode))
+                old = os.lstat(place.name, dir_fd=folder) if before[0] == "real" else None
+                if old and stat.S_ISREG(old.st_mode):
+                    os.fchmod(handle.fileno(), stat.S_IMODE(old.st_mode))
                 handle.write(json.dumps(sources or {}, indent=2))
                 handle.flush()
                 written = _file_identity(os.fstat(handle.fileno()))
@@ -1883,27 +1884,29 @@ def _restore_local_sources(record: dict) -> bool:
     path, before, written = record["place"], record["before"], record["written"]
     if _file_state(path) == before:
         return True
-    if written is None or path.parent.resolve() != path.parent or _file_identity(os.lstat(path)) != written:
-        return False
-    aside = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
-    os.rename(path, aside)
-    if _file_identity(os.lstat(aside)) != written:
-        # Something else wrote it. When yet another file took the place already,
-        # this raises, and the one that was moved stays beside it.
-        os.link(aside, path, follow_symlinks=False)
-        aside.unlink()
-        return False
-    try:
-        # Both fail when something else wrote a new map in the meantime.
-        if before[0] == "link":
-            path.symlink_to(before[1])
-        elif before[0] == "real":
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "wb") as handle:
-                os.fchmod(handle.fileno(), stat.S_IMODE(os.lstat(aside).st_mode))
-                handle.write(before[1])
-    finally:
-        aside.unlink()
+    name, aside = path.name, f".{path.name}.{secrets.token_hex(8)}"
+    with _folder_handle(path.parent) as folder:
+        if _file_identity(os.lstat(name, dir_fd=folder)) != written:
+            return False
+        os.rename(name, aside, src_dir_fd=folder, dst_dir_fd=folder)
+        moved = os.lstat(aside, dir_fd=folder)
+        if _file_identity(moved) != written:
+            # Something else wrote it. When yet another file took the place already,
+            # this raises, and the one that was moved stays beside it.
+            os.link(aside, name, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
+            os.unlink(aside, dir_fd=folder)
+            return False
+        try:
+            # Both fail when something else wrote a new map in the meantime.
+            if before[0] == "link":
+                os.symlink(before[1], name, dir_fd=folder)
+            elif before[0] == "real":
+                descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+                with os.fdopen(descriptor, "wb") as handle:
+                    os.fchmod(handle.fileno(), stat.S_IMODE(moved.st_mode))
+                    handle.write(before[1])
+        finally:
+            os.unlink(aside, dir_fd=folder)
     return True
 
 

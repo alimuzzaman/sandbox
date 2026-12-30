@@ -8,6 +8,7 @@ front of the newly built, unlocked runtime.
 import contextlib
 import datetime as dt
 import hashlib
+import inspect
 import io
 import os
 import re
@@ -782,7 +783,7 @@ class FailedPrivateApplyTests(unittest.TestCase):
         from sandbox.core import _remote
         # Seconds that the closure, the reservation and the source folder take, of 331.
         for closure, reserve, folder, steps in (
-                (270, 0, 0, []), (211, 0, 0, []), (205, 60, 0, ["reserve"]), (150, 61, 0, ["reserve"]),
+                (270, 0, 0, []), (171, 0, 0, []), (170, 100, 0, ["reserve"]), (75, 96, 0, ["reserve"]),
                 (75, 60, 136, ["reserve", "folder"])):
             with self.subTest(closure=closure, reserve=reserve, folder=folder):
                 fixture, left, done = self.fixture("public"), [331], []
@@ -813,10 +814,37 @@ class FailedPrivateApplyTests(unittest.TestCase):
                 release.assert_called_once_with(fixture.entry, "/reserve" if steps else None)
 
     def test_the_time_of_a_step_covers_its_own_limits(self):
-        from sandbox.hosting.front_door import nginx
-        self.assertEqual(hosting_cmd._ROUTE_CLOSURE_SECONDS, 60 + nginx.TRANSACTION_TIMEOUT_SECONDS + 30)
-        self.assertGreaterEqual(hosting_cmd._ROUTE_CLOSURE_SECONDS,
-                                30 + hosting_cmd._CADDY_TRANSACTION_TIMEOUT_SECONDS + 30)
+        """Neon, round 9: the reservation first reads the free space, maybe in two ways."""
+        limits = []
+
+        def ran(*_args, timeout, **_kwargs):
+            limits.append(timeout)
+            return subprocess.CompletedProcess([], 0, "999999\n", "")
+
+        def total(step, *args):
+            limits.clear()
+            step(*args)
+            return sum(limits)
+        entry = {"ssh": "deploy@example.invalid"}
+        diagnostics = inspect.signature(hosting_cmd.remote.remote_diagnostics).parameters["timeout"].default
+        with patch.object(hosting_cmd.remote, "ssh_run", side_effect=ran), \
+                patch.object(hosting_cmd, "_remote_checked", side_effect=ran), \
+                patch.object(hosting_cmd.remote, "control_ready", return_value=True), \
+                patch.object(hosting_cmd.remote, "remote_diagnostics", side_effect=RuntimeError("no answer")):
+            reserve = total(hosting_cmd._prepare_host_apply, entry, "/home/x",
+                            {"deploy": {}, "project": "acme", "environment": "staging"})
+            folder = total(hosting_cmd._ensure_host_source, entry, "/home/x", "acme")
+        self.assertEqual((reserve, folder), (90, 60))
+        self.assertEqual(max(reserve + diagnostics, folder), hosting_cmd._ROUTE_STEP_SECONDS)
+        with patch.object(nginx, "_ssh", side_effect=ran), patch.object(nginx, "route_marker", return_value="x"), \
+                patch.object(nginx, "_probe_host", return_value="example.invalid"):
+            limits.clear()
+            nginx.reconcile_route(entry, ROUTE, "server {}\n")
+            with contextlib.suppress(nginx.FrontDoorError):
+                nginx.read_route_strict(entry, ROUTE)
+        self.assertEqual(sum(limits), hosting_cmd._ROUTE_CLOSURE_SECONDS)
+        # Caddy: the file, the transaction and the read.
+        self.assertLess(30 + hosting_cmd._CADDY_TRANSACTION_TIMEOUT_SECONDS + 30, hosting_cmd._ROUTE_CLOSURE_SECONDS)
 
     def test_a_private_subtree_push_leaves_time_to_restore_its_route(self):
         fixture = self.fixture("public", nested=True)

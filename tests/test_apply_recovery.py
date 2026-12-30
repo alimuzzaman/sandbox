@@ -626,12 +626,12 @@ class ApplyLinkRecoveryTests(_Fixture):
                     captured, path = self._wired(before)
                     rename = os.rename
 
-                    def racing(source, target):
+                    def racing(source, target, **folders):
                         if moment == "check":  # A new file, after the check of the old one.
                             other = path.with_name("other")
                             other.write_text('{"other": 1}')
                             os.replace(other, path)
-                        rename(source, target)
+                        rename(source, target, **folders)
                         if moment == "rename":  # A new file in the place that is now free.
                             path.write_text('{"other": 1}')
 
@@ -643,16 +643,58 @@ class ApplyLinkRecoveryTests(_Fixture):
                     self.assertEqual(os.listdir(path.parent), [path.name])
                     path.unlink()
 
+    def test_source_map_rollback_does_not_follow_a_folder_that_became_a_link(self):
+        """Neon, round 9: the folder is swapped after the rollback looked at it."""
+        captured, path = self._wired('{"before": 1}')
+        theirs, aside = self.tmp / "theirs", self.tmp / "aside"
+        theirs.mkdir()
+        os.link(path, theirs / path.name)  # The same file, so the check of the content passes.
+        written, real = path.read_text(), _provision._file_identity
+
+        def swapping(found):
+            if not aside.exists():
+                path.parent.rename(aside)
+                path.parent.symlink_to(theirs)
+            return real(found)
+
+        with patch.object(_provision, "_file_identity", swapping):
+            _provision._restore_wiring_links(captured)
+        self.assertEqual((theirs / path.name).read_text(), written)
+        self.assertEqual(os.listdir(theirs), [path.name])
+        self.assertEqual(os.listdir(aside), [path.name])
+
+    def test_a_source_map_that_becomes_a_link_gives_no_mode(self):
+        path = self.wp / self.SOURCES
+        path.parent.mkdir()
+        path.write_text('{"before": 1}')
+        path.chmod(0o640)
+        theirs = self.tmp / "theirs.json"
+        theirs.write_text("{}")
+        theirs.chmod(0o777)
+        real = _provision._file_state
+
+        def swapping(place):
+            found = real(place)
+            path.unlink()
+            path.symlink_to(theirs)
+            return found
+
+        with patch.object(_provision, "_file_state", swapping):
+            _provision._write_local_sources("fixture", {"demo": {}})
+        self.assertFalse(path.is_symlink())
+        self.assertEqual(path.stat().st_mode & 0o111, 0)
+        self.assertEqual(theirs.read_text(), "{}")
+
     def test_source_map_rollback_keeps_both_foreign_writes(self):
         """Two other writers, one before and one after the map is moved aside."""
         captured, path = self._wired('{"before": 1}')
         rename = os.rename
 
-        def racing(source, target):
+        def racing(source, target, **folders):
             other = path.with_name("other")
             other.write_text('{"first": 1}')
             os.replace(other, path)
-            rename(source, target)
+            rename(source, target, **folders)
             path.write_text('{"second": 1}')
 
         with patch.object(_provision.os, "rename", racing):

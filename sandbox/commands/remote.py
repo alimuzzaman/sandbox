@@ -1246,6 +1246,10 @@ def _cmd_service(args, as_json: bool) -> None:
         print(f"remote service {name}: {payload['status']}")
         if payload.get("next_step"):
             print(payload["next_step"])
+        verdict = (payload.get("data") or {}).get("compatibility") if operation == "status" else None
+        if isinstance(verdict, dict) and verdict.get("ok") is False:
+            from sandbox.resources.runtime_mismatch import mismatch_message
+            print(mismatch_message(payload["data"], name, state=verdict.get("state")))
         slots = (payload.get("data") or {}).get("job_slots") if operation == "diagnostics" else None
         if isinstance(slots, dict):
             from sandbox.jobs.scheduler import capacity_line

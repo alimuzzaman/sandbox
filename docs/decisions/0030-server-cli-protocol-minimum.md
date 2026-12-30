@@ -10,9 +10,12 @@ paths:
   - sandbox/resources/context.py
   - sandbox/resources/runtime_mismatch.py
   - sandbox/application/server_cli.py
+  - sandbox/application/server_cli_grammar.py
   - sandbox/application/server_cli_exec.py
   - sandbox/application/server_cli_targets.py
   - sandbox/core/_remote.py
+  - sandbox/hosting/command_options.py
+  - tests/test_joined_protocol_40_receiver.py
   - tests/test_joined_revision_reconnect.py
   - tests/test_revision_mismatch_message.py
   - tests/test_remote_runtime_protocol_shapes.py
@@ -47,12 +50,14 @@ controller 41 with runtime 40.
 | Command on a joined remote | Verb |
 |---|---|
 | `host exec`: target observation, submission, result read | `server.cli` |
-| `host plan`, `status`, `diagnose`, `recover`, `retire-delivery`, `refresh-front-door`, `destroy`, `apply`, `stack`, `follow`, `tailnet-name` sent through `dispatch_server_cli` | `server.cli` |
+| `host plan`, `status`, `diagnose`, `recover`, `retire-delivery`, `refresh-front-door`, `destroy`, `apply`, `stack`, `follow`, `tailnet-name` sent through `dispatch_server_cli`, when the recorded grammar covers the complete argv | `server.cli` |
 
 These keep the global rule and stay refused at `protocol_newer`:
 
 - every other command through `dispatch_server_cli` (`publisher-proof`, secret
   metadata, previews) and `host` with an option before its action;
+- a listed `host` command with an option, abbreviation or choice that is not in
+  the recorded grammar, for example `--inbox`;
 - hosted commands on a remote that is not joined, where the controller writes
   host files itself instead of asking the installed CLI;
 - `host image push-local`, server delivery and source repair, exposure
@@ -83,9 +88,30 @@ These keep the global rule and stay refused at `protocol_newer`:
 - **What the digest cannot see is negotiated.** The dispatch asks
   `job-capabilities` for named contracts before it submits, and refuses when
   one is missing. `host exec` needs the exact exec and capture contracts. The
-  answer must repeat the registered machine, marker and revision. A `host` flag
-  the older CLI does not know is refused by its argument parser before any
-  effect, which already holds for two revisions of one protocol.
+  answer must repeat the registered machine, marker and revision.
+- **The complete argv is checked against a recorded grammar.** `verbs.server.cli.grammar`
+  in `control_shapes.json` is the closed list of `host` arguments at the
+  minimum: options, whether each takes a value, value types, choices,
+  positionals and exclusive groups. It was read from the parser of `aba3a1b11`.
+  `server_cli_grammar.uncovered` parses the final argv with it, after the
+  dispatcher has added its own `--server-cli-*` options, so abbreviations
+  (`--inb`) and `--flag=value` resolve as they would on the server. One list
+  serves all listed actions, because the installed parser is one flat parser. A
+  flag added later is outside the list until the minimum moves.
+- **What happens to argv outside the grammar.** The command gets no verb, so the
+  global rule applies: a runtime at the controller's protocol receives it, an
+  older one is refused with the name of the argument. The live protocol is
+  known only from the identity read, so that read still happens. Capability
+  reads, source staging and submission do not.
+- **The server's parser is not the guard.** It refuses an unknown flag only
+  after the source was staged, which is already a change on the server.
+- **Options of another action are refused first.** Options that
+  `cmd_host` refuses from the arguments alone, such as `--inbox` outside
+  `host share`, are refused by the same rules (`sandbox/hosting/command_options.py`)
+  before the dispatcher reads the registration.
+- **`--inbox` and `--desktop-managed` stay out of the digest.** No job builder
+  sends them. Counting them would move the minimum to 41 for commands that do
+  not use them; the grammar refuses them for the commands that do.
 - **An allowlist of actions, not every command.** A new action has to be added
   on purpose.
 - **Adopting the live revision.** `reconnect_join_record` records the observed
@@ -104,6 +130,11 @@ These keep the global rule and stay refused at `protocol_newer`:
 - A payload key or flag change in a `server.cli` source needs a
   `CONTROL_PROTOCOL_SPOKEN` bump. The next such change moves `since` and the
   pair above stops being admitted until the remote is migrated.
+- Never edit the recorded grammar by hand. `shapes --write` keeps it while
+  `since` stays and reads it from the current parser when `since` moves to the
+  current protocol. A missing grammar, or one of another protocol, covers nothing.
+- The grammar knows spelling, not meaning. An existing `host` option whose
+  effect changes needs a protocol bump like a changed payload.
 - Do not pass a verb from a caller that writes host files or binds an artifact
   to the runtime.
 - `runtime_mismatch.mismatch_message` prints states, integers and hex values
@@ -112,10 +143,14 @@ These keep the global rule and stay refused at `protocol_newer`:
 ## Pointers
 
 - Code: `sandbox/resources/context.py:authenticated_target_identity`,
-  `sandbox/application/server_cli.py:_admission_verb`
-- Tests: `tests/test_joined_revision_reconnect.py`,
+  `sandbox/application/server_cli.py:_admission`,
+  `sandbox/application/server_cli_grammar.py:uncovered`
+- Tests: `tests/test_joined_protocol_40_receiver.py`, `tests/test_joined_revision_reconnect.py`,
   `tests/test_server_cli.py:AdmissionVerbTests`
 
 ## Decision Log
 
 - 2026-12-30: proposed with the fixes for the runtime revision reports.
+- 2026-12-30: review found that an action name alone admitted a protocol 41 flag
+  (`--inbox`), which the server refused only after staging. The complete argv is
+  now checked against the recorded protocol 40 grammar.

@@ -114,7 +114,7 @@ def _typed_refusals(default_code: str):
     return wrap
 
 
-def _refuse_non_git_source(args) -> None:
+def _refuse_non_git_source(args, *, operation: str = "job-start", project_dir=None) -> None:
     """Refuse a remote job whose ``--project-dir`` is not a git checkout.
 
     Runs before target resolution and any remote call, and names the
@@ -122,16 +122,20 @@ def _refuse_non_git_source(args) -> None:
     directory to an unrelated ancestor such as the home directory.
     """
     from sandbox.core._remote import SourceNotGitCheckout, require_git_checkout
-    supplied = os.path.abspath(os.path.expanduser(getattr(args, "project_dir", None) or "."))
+    supplied = os.path.abspath(os.path.expanduser(
+        str(project_dir or getattr(args, "project_dir", None) or ".")))
     try:
         require_git_checkout(supplied)
         return
     except SourceNotGitCheckout as exc:
         refusal = exc
+    remote_name = getattr(args, "remote", None)
+    if operation == "job-start":  # A workflow needs the checkout; a command may not.
+        refusal.offer_current_files(remote_name)
     if getattr(args, "json", False):
-        _emit_json_line(refusal.payload(remote=getattr(args, "remote", None)))
+        _emit_json_line(refusal.payload(remote=remote_name, operation=operation))
         raise SystemExit(1)
-    _die(f"{refusal.error_code}: {refusal}")
+    _die(f"{refusal.error_code}: {refusal}{refusal.alternative}")
 
 
 def _remote_timeout_failure(exc, args, operation: str) -> None:

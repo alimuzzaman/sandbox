@@ -271,11 +271,22 @@ def can_operate_host(target):
     return is_owner_target(target) or (isinstance(target, dict) and bool(target.get("provisioned")))
 
 
-def push_host_commits(target, *args, **kwargs):
+def push_host_commits(target, *args, progress=None, **kwargs):
+    """Push a hosting source within what is left of the durable job, if any."""
     if is_owner_target(target):
+        # A local copy between two folders of the server; it has its own limit.
         return target.push_commits(*args, **kwargs)
-    from sandbox.core._remote import push_commits
-    return push_commits(target, *args, **kwargs)
+    from sandbox.core import _remote
+    if kwargs.get("push_timeout") is None:
+        limit = _remote.remote_push_timeout_for_current_job()
+        if limit is not None:
+            kwargs["push_timeout"] = limit
+    if progress is not None:
+        kwargs["progress"] = progress
+    try:
+        return _remote.push_commits(target, *args, **kwargs)
+    except _remote.RemotePushTimeout as exc:
+        raise exc.advised("sb job-start --local --timeout SECONDS") from None
 
 
 __all__ = ["OwnerHostTarget", "OwnerTargetUnavailable", "selected_owner_target", "require_owner_target",

@@ -236,7 +236,8 @@ def _source_bindings(args, root: Path) -> tuple[list[str], str]:
         # The controller stages these, and the apply job refuses them
         # (recovery_source_dirty); refuse before staging anything.
         raise HereRefusal("host_here_source_dirty",
-                          f"{root} has uncommitted or untracked changes; commit or drop them first")
+                          f"{root} has uncommitted or untracked changes"
+                          f"{_remote.changed_files_text(diff_text=dirty, untracked=untracked)}; commit or drop them first")
     try:
         branch = _remote.current_branch(root, allow_detached=True)
     except RuntimeError:

@@ -51,6 +51,7 @@ import urllib.error
 import urllib.request
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 import selectors
@@ -105,13 +106,33 @@ class RemotePushTimeout(RuntimeError):
     """Safe, command-free failure for a timed-out source push."""
 
     error_code = "remote_push_timeout"
+    code = error_code  # The hosting envelope reads ``code``.
 
-    def __init__(self, timeout_seconds: int) -> None:
+    def __init__(self, timeout_seconds: int, *, sent: str | None = None,
+                 raise_with: str | None = None) -> None:
         self.timeout_seconds = timeout_seconds
-        super().__init__(
-            f"git push to remote timed out after {timeout_seconds} seconds; "
-            "inspect the remote deployment state before retrying"
-        )
+        self.sent = sent
+        self.detail = {"timeout_seconds": timeout_seconds, "sent": sent}
+        super().__init__("; ".join(part for part in (
+            f"git push to remote timed out after {timeout_seconds} seconds",
+            f"Git had sent {sent}" if sent else "",
+            push_limit_advice(timeout_seconds, raise_with),
+            "inspect the remote deployment state before retrying",
+        ) if part))
+
+    def advised(self, raise_with: str) -> "RemotePushTimeout":
+        """The same failure, naming the option of the command that ran the push."""
+        return type(self)(self.timeout_seconds, sent=self.sent, raise_with=raise_with)
+
+
+def push_limit_advice(timeout_seconds: int | None, raise_with: str | None) -> str:
+    """How to get past a push limit: the option that raises it, up to the maximum."""
+    if timeout_seconds is not None and timeout_seconds >= REMOTE_PUSH_TIMEOUT_MAX_SECONDS:
+        return ("this is the longest push limit, so make the push smaller, for example by "
+                "keeping large files out of Git")
+    if not raise_with:
+        return ""
+    return f"raise the limit with `{raise_with}` (at most {REMOTE_PUSH_TIMEOUT_MAX_SECONDS})"
 
 
 class RemoteHomeResolutionTimeout(RuntimeError):
@@ -211,8 +232,15 @@ class SourceNotGitCheckout(RuntimeError):
             "deploys push committed source; run `git init` and commit, or use --local"
         )
 
+    alternative = ""
+
+    def offer_current_files(self, remote: str | None) -> None:
+        """Name ``sb run`` too, for a command that needs only the files."""
+        self.alternative = ("; to run a command in a container with these files, use "
+                            f"`{current_files_command(remote)}`, which needs no Git")
+
     def detail(self) -> dict:
-        return {"project_dir": self.project_dir, "hint": self.hint,
+        return {"project_dir": self.project_dir, "hint": self.hint + self.alternative,
                 "bytes_transferred": 0}
 
     def payload(self, *, remote: str | None = None,
@@ -334,6 +362,46 @@ def remote_push_timeout_for_deadline(value: object) -> int:
         REMOTE_PUSH_TIMEOUT_MAX_SECONDS,
         max(REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS, value),
     ))
+
+
+# Left of a job's time for reporting a push timeout before the job itself ends.
+_PUSH_JOB_RESERVE_SECONDS = 60
+
+
+def remote_push_timeout_for_current_job() -> int | None:
+    """The push budget left in the durable job this process runs in, else None."""
+    if not os.environ.get("SANDBOX_DURABLE_JOB_ID"):
+        return None
+    from sandbox.jobs.owner_evidence import current_job_remaining_seconds
+    remaining = current_job_remaining_seconds(RUNTIME_DIR / "jobs" / "registry.sqlite3")
+    if remaining is None:
+        return None
+    return remote_push_timeout_for_deadline(max(1, remaining - _PUSH_JOB_RESERVE_SECONDS))
+
+
+def current_files_command(remote_name: str | None = None) -> str:
+    """The command that sends the files as they are, without Git or its history."""
+    return f"sb run --remote {remote_name or 'NAME'} --project-dir DIR -- COMMAND"
+
+
+_CHANGED_FILES_SHOWN = 5
+
+
+def changed_files_text(porcelain: str = "", *, diff_text: str = "", untracked=()) -> str:
+    """`` (changed: a, b and 3 more)`` for a dirty-checkout refusal, or nothing.
+
+    Takes what the refusing check already read: ``git status --porcelain``
+    output, or the pair from ``capture_uncommitted``.
+    """
+    names = [line[3:].strip() for line in str(porcelain or "").splitlines()]
+    names += re.findall(r"^diff --git a/.* b/(.+)$", diff_text or "", re.MULTILINE)
+    names = ["".join(char if char.isprintable() else "?" for char in name[:200])
+             for name in (*names, *untracked) if name]
+    if not names:
+        return ""
+    more = len(names) - _CHANGED_FILES_SHOWN
+    return (" (changed: " + ", ".join(names[:_CHANGED_FILES_SHOWN])
+            + (f" and {more} more" if more > 0 else "") + ")")
 
 
 def is_appledouble_basename(value: str | os.PathLike) -> bool:
@@ -690,9 +758,11 @@ def resolve_source_ref(project_root: str | Path, source_ref: str, *, require_cle
     if require_clean:
         diff_text, untracked = capture_uncommitted(root)
         if diff_text.strip() or untracked:
+            changed = changed_files_text(diff_text=diff_text, untracked=untracked)
             raise ValueError(
                 "source_ref requires a clean working tree; immutable source was not combined "
-                "with local changes"
+                f"with local changes{changed}; leave out --source-ref to send "
+                "the current files, or commit them"
             )
     return commit
 
@@ -2869,6 +2939,80 @@ def _source_tree_commit(project_root, source_root, commit: str) -> tuple[str, Pa
     return split_sha, checkout_path
 
 
+_PUSH_PROGRESS_FIRST_SECONDS = 15
+_PUSH_LOG_TAIL_BYTES = 64 * 1024
+_PUSH_METER_LINE = re.compile(
+    r"^(?:remote: )?(?:(?:Enumerating|Counting|Compressing|Writing) objects|Resolving deltas"
+    r"|Unpacking objects):|^Delta compression using |^Total \d+ \(delta ")
+_PUSH_SENT = re.compile(
+    r"Writing objects:\s+(\d{1,3})% \(\d+/\d+\)(?:, ([\d.]+ (?:bytes|[KMGT]iB)))?")
+
+
+class _PushExpired(Exception):
+    def __init__(self, sent: str | None) -> None:
+        self.sent = sent
+        super().__init__("push expired")
+
+
+def _push_sent(log: str) -> str | None:
+    """How far Git's own meter says the upload is, for example ``45% of the objects, 3.21 MiB``."""
+    found = _PUSH_SENT.findall(log)
+    if not found:
+        return None
+    percent, size = found[-1]
+    return f"{percent}% of the objects" + (f", {size}" if size else "")
+
+
+def _push_progress_to_stderr(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def _run_metered_push(argv: list[str], *, cwd: str, env: dict, timeout: int, limit: int,
+                      progress=None) -> subprocess.CompletedProcess:
+    """Run one push. Report it after 15 s and then at doubling intervals.
+
+    Git's meter goes to a private file, so its output is never streamed. The
+    returned ``stderr`` holds only what is not the meter. The child stays in
+    this process group: cancelling the job that owns the push ends it too.
+    """
+    emit = progress or _push_progress_to_stderr
+    started = time.monotonic()
+    done = threading.Event()
+    with tempfile.TemporaryFile() as log:
+        def read() -> str:
+            # ``pread`` leaves the offset, which the child shares, alone.
+            size = os.fstat(log.fileno()).st_size
+            offset = max(0, size - _PUSH_LOG_TAIL_BYTES)
+            return os.pread(log.fileno(), _PUSH_LOG_TAIL_BYTES, offset).decode("utf-8", "replace")
+
+        def report() -> None:
+            pause = _PUSH_PROGRESS_FIRST_SECONDS
+            while not done.wait(pause):
+                elapsed = time.monotonic() - started
+                pause = max(pause, elapsed)
+                try:
+                    emit(f"[Sandbox] source push: {_push_sent(read()) or 'preparing the objects'}"
+                         f" after {elapsed:.0f}s (this try may take {timeout}s, limit {limit}s)")
+                except (OSError, ValueError):
+                    return  # A closed stream never fails the push.
+
+        reporter = threading.Thread(target=report, name="source-push-progress", daemon=True)
+        reporter.start()
+        try:
+            result = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=log,
+                                    text=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            raise _PushExpired(_push_sent(read())) from None
+        finally:
+            done.set()
+            reporter.join()
+        if result.stderr is None:
+            result.stderr = "\n".join(
+                line for line in re.split(r"[\r\n]+", read())
+                if line.strip() and not _PUSH_METER_LINE.match(line))
+        return result
+
+
 def push_commits(
     remote: dict,
     project_root,
@@ -2883,8 +3027,12 @@ def push_commits(
     fallback_to_sha_ref: bool = False,
     pinned_commit: str | None = None,
     destination: str | None = None,
+    progress=None,
 ) -> str:
     """Push the committed source artifact to the deploy-target repo.
+
+    ``progress`` receives a few lines during a long push; without it they go
+    to stderr, so ``--json`` output on stdout stays one object.
 
     ``pinned_commit`` names the exact local commit object to push. It must
     exist locally; it is pushed as ``<sha>:refs/heads/sandbox-source-<sha>``
@@ -2978,14 +3126,14 @@ def push_commits(
             try:
                 with _ssh_session(remote) as session:
                     env = git_environment(overrides={"GIT_SSH_COMMAND": git_ssh_command(remote, **session)})
-                    result = subprocess.run(
-                        ["git", "push", "--receive-pack=git -c receive.denyCurrentBranch=ignore receive-pack",
+                    result = _run_metered_push(
+                        ["git", "push", "--progress",
+                         "--receive-pack=git -c receive.denyCurrentBranch=ignore receive-pack",
                          push_url, spec],
-                        cwd=str(push_cwd), env=env, capture_output=True, text=True,
-                        timeout=max(1, math.ceil(remaining)), check=False,
-                    )
-            except subprocess.TimeoutExpired:
-                raise RemotePushTimeout(push_timeout) from None
+                        cwd=str(push_cwd), env=env, timeout=max(1, math.ceil(remaining)),
+                        limit=push_timeout, progress=progress)
+            except _PushExpired as exc:
+                raise RemotePushTimeout(push_timeout, sent=exc.sent) from None
             if not _is_ref_lock_contention(result) or attempt + 1 >= _PUSH_REF_LOCK_ATTEMPTS:
                 return result
             delay = min(_PUSH_REF_LOCK_MAX_DELAY, _PUSH_REF_LOCK_BASE_DELAY * (2 ** attempt))

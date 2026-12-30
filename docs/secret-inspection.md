@@ -423,6 +423,11 @@ where it ends. The text before it and the other lines are kept. Digests and
 commit ids after a secret-like name stay hidden, because a digest can identify a
 weak value. Put another word before the value.
 
+A log is searched while it is written, and a piece of more than 64 KiB without a
+space or a line break is replaced by `[REDACTION_FAILED]`. If such a piece ends in
+a name without its value, such as `token=`, a credential on the next line may stay
+visible. Do not print one right after a long piece of unbroken text.
+
 Everything else that Sandbox writes, such as error messages, job and delivery
 records, and the notes and file names that `sb run` prints around a log, hides
 these shapes too.

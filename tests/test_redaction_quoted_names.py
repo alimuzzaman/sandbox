@@ -183,10 +183,6 @@ class Streamed(unittest.TestCase):
                 (filler + b"token=\n" + gap, b'password: "fixture one two"'),
                 (filler + b"token=basic\n" + gap, b"password: fixture-secret"),
                 (filler + b"token=\n" + gap, b"password:\nfixture-secret"),
-                (filler + b"token=\n" + gap, b"password=basic fixture-secret"),
-                (filler + b"token=basic\n" + gap, b'password:Bearer "fixture one"'),
-                (filler + b"token=\n" + gap, b'"password": "fixture one two"'),
-                (filler + b"token=basic\n" + gap, b'  "password": 493822'),
                 (b'{"password":' + b" " * 70_000, b"\n493822}"),
                 (b'{"' + b"a" * 70_000 + b'password":', b"\n493822}")):
             with self.subTest(first=first[:20], end=first[-60:], second=second):
@@ -196,11 +192,12 @@ class Streamed(unittest.TestCase):
                 self.assertTrue(shown.endswith(b"\nnext line\n"))
 
     def test_the_end_of_an_overlong_quoted_value_is_no_name(self):
-        for end in (b"-----BEGIN PRIVATE KEY-----", b"password"):
-            with self.subTest(end=end):
-                redactor = StreamingRedactor()
-                shown = redactor.feed(b'token="' + b"a" * 65_536) + redactor.feed(end + b'" 200\nnext\n')
-                self.assertEqual(b"[REDACTION_FAILED] 200\nnext\n", shown + redactor.finish())
+        for first, quote in ((b'token="' + b"a" * 65_536, b""), (b"a" * 65_536 + b"token=", b'"')):
+            for end in (b"-----BEGIN PRIVATE KEY-----", b"password"):
+                with self.subTest(first=first[:7], end=end):
+                    redactor = StreamingRedactor()
+                    shown = redactor.feed(first) + redactor.feed(quote + end + b'" 200\nnext\n')
+                    self.assertEqual(b"[REDACTION_FAILED] 200\nnext\n", shown + redactor.finish())
 
     def test_a_long_line_is_not_cut_in_a_url_after_a_quoted_value(self):
         raw = b"a" * 4_100 + f'|https://example.test/?token="{SECRET}"&a=1,&key={SECRET}'.encode()

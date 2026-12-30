@@ -5,6 +5,7 @@ re-versions WordPress. Without this reconcile an instance keeps whatever core it
 was installed with forever — the failure mode where an edited (or deleted)
 `wpVersion` pin only affected NEW instances.
 """
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -123,7 +124,21 @@ class TestReconcileWpCore(unittest.TestCase):
             wiring=error)
         self.assertEqual(caught.plugin_failures, failures)
 
-    def _assert_apply_rolls_back(self, message, wiring=None):
+    def test_plugins_are_linked_before_an_answering_but_broken_site_is_judged(self):
+        """New plugin links can be what repairs the 5xx after new mounts."""
+        self._assert_apply_rolls_back(
+            "WordPress core reconcile failed", reachable=[False, True])
+
+    def test_a_site_still_broken_after_linking_reports_the_php_error(self):
+        self._assert_apply_rolls_back(
+            "also after the declared plugins and themes were linked; "
+            r"last PHP error: Fatal error \(Error\) at plugins/demo/demo.php:7 "
+            r"\(its text: `sb logs --instance fixture`\)",
+            reachable=[False, False],
+            logs="wp-1  | PHP Fatal error:  Uncaught Error: nope in "
+                 "/var/www/html/wp-content/plugins/demo/demo.php:7\nwp-1  | later\n")
+
+    def _assert_apply_rolls_back(self, message, wiring=None, reachable=None, logs=""):
         import sandbox.core._instances as module
 
         root = Path(tempfile.mkdtemp(prefix="sb-apply-core-error-"))
@@ -182,9 +197,11 @@ class TestReconcileWpCore(unittest.TestCase):
             stack.enter_context(patch.object(
                 module, "resolve_instances", return_value=resolved))
             stack.enter_context(patch.object(
-                module, "compose", return_value=SimpleNamespace(
-                    returncode=0, stdout="", stderr="")))
-            stack.enter_context(patch.object(module, "_wait_reachable", return_value=True))
+                module, "compose", side_effect=lambda *command, **_k: SimpleNamespace(
+                    returncode=0, stderr="", stdout=logs if command[0] != "ps" else json.dumps(
+                        [{"Service": name, "State": "running"} for name in ("wp", "nginx")]))))
+            stack.enter_context(patch.object(
+                module, "_wait_reachable", side_effect=reachable or (lambda *_a, **_k: True)))
             stack.enter_context(patch.object(
                 module, "_wire_project_plugins", side_effect=wiring))
             stack.enter_context(patch.object(module, "_wire_project_themes"))

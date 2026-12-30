@@ -505,7 +505,7 @@ def run_descriptor(path: str | Path) -> int:
                     if output_error else "supervisor_error",
                 completeness=("storage_pressure" if pressure else "write_failed")
                     if output_error else "partial",
-                detail={"error": type(exc).__name__, "detail": str(exc)},
+                detail={"error": type(exc).__name__, "detail": redact_text(str(exc))},
                 observed_descendants=observed_descendants, exec_job=exec_job,
                 exec_registry_id=exec_registry_id, storage=storage)
         except Exception:

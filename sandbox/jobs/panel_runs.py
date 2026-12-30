@@ -115,13 +115,13 @@ def _output_view(data: str, *, available: bool, truncated: bool) -> dict:
         if line.lstrip().startswith(("{", "[")):
             try:
                 parsed = json.loads(line)
-                redacted = redact_structure(parsed)
+                redacted = redact_structure(parsed, shown_log=True)
                 if redacted != parsed:
                     line = json.dumps(redacted) + ("\n" if line.endswith("\n") else "")
             except (ValueError, RecursionError):
                 pass
         lines.append(line)
-    sanitized = redact_text("".join(lines))
+    sanitized = redact_text("".join(lines), shown_log=True)
     encoded = sanitized.encode("utf-8", "replace")
     if len(encoded) > OUTPUT_BYTES:
         encoded = encoded[-OUTPUT_BYTES:].partition(b"\n")[2]

@@ -357,7 +357,8 @@ class HostDispatchAcceptanceTest(unittest.TestCase):
             selected_args._server_cli_submission_started = True
             if prior is not None:
                 raise prior
-            return server_cli._dispatch_server_cli_selected('box', dict(JOINED), None,
+            return server_cli._dispatch_server_cli_selected('box', dict(JOINED),
+                SimpleNamespace(argv=('host', 'stack', 'up')),
                 clock=SimpleNamespace(lap=lambda *_: None), source_ref=None,
                 required_capabilities=(), source_branch_bound=False, nested_apply=False, deadline=deadline)
 

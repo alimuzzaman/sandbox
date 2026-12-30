@@ -105,11 +105,13 @@ class NotSentTests(unittest.TestCase):
         self.assertEqual(self.jobs, [])
 
     def test_an_invalid_command_is_refused_with_its_reason(self):
-        payload = self._refuse(self._args(request_id="mine", timeout=-5))
-        self.assertEqual((payload["code"], payload["acceptance"], payload["submitted"]),
-                         ("server_cli_request_invalid", "unknown", False))
-        self.assertIn("Not submitted: ", payload["error"])
-        self.assertRegex(payload["error"], "(?i)timeout|deadline")
+        for timeout in (-5, 0):
+            with self.subTest(timeout=timeout):
+                payload = self._refuse(self._args(request_id="mine", timeout=timeout))
+                self.assertEqual((payload["code"], payload["acceptance"], payload["submitted"]),
+                                 ("server_cli_request_invalid", "unknown", False))
+                self.assertIn("Not submitted: ", payload["error"])
+                self.assertRegex(payload["error"], "(?i)timeout|deadline")
         self.identity.assert_not_called()
 
     def test_an_unreadable_server_names_the_cause_and_sends_nothing(self):
@@ -154,8 +156,8 @@ class NotSentTests(unittest.TestCase):
             with self.subTest(request_id=request_id):
                 self.jobs.clear()
                 with patch.object(dispatch, "_head_commit", return_value=None):
-                    args = self._args("destroy", project_dir=None, request_id=request_id, name="demo")
-                    args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo")
+                    args = self._args("destroy", project_dir=None, request_id=request_id, target="demo/dev")
+                    args._server_cli_argv = ("host", "destroy", "--remote", "box", "--target", "demo/dev")
                     payload = self._refuse(args)
                 self.assertEqual(len(self.jobs), 1)
                 self.assertEqual((payload["code"], payload["acceptance"]),
@@ -166,8 +168,8 @@ class NotSentTests(unittest.TestCase):
         self.reply = SimpleNamespace(returncode=1, stderr="", stdout=json.dumps(
             {"ok": False, "code": "workspace_owner_conflict", "error": "workspace belongs to another project"}))
         with patch.object(dispatch, "_head_commit", return_value=None):
-            args = self._args("destroy", project_dir=None, name="demo")
-            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo")
+            args = self._args("destroy", project_dir=None, target="demo/dev")
+            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--target", "demo/dev")
             payload = self._refuse(args)
         self.assertEqual(payload["acceptance"], "unknown")
         self.assertIn("workspace belongs to another project", payload["error"])
@@ -178,8 +180,8 @@ class NotSentTests(unittest.TestCase):
             "    raise RequestIdConflict()\n"
             "sandbox.jobs.registry.RequestIdConflict: request id was already used for a different submission\n"))
         with patch.object(dispatch, "_head_commit", return_value=None):
-            args = self._args("destroy", project_dir=None, request_id="mine", name="demo")
-            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo")
+            args = self._args("destroy", project_dir=None, request_id="mine", target="demo/dev")
+            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--target", "demo/dev")
             payload = self._refuse(args)
         self.assertEqual((payload["code"], payload["acceptance"]), ("server_cli_acceptance_unknown", "unknown"))
         self.assertNotIn("/srv/private", json.dumps(payload))
@@ -191,8 +193,8 @@ class NotSentTests(unittest.TestCase):
             "    raise RequestIdConflict()\n"
             "sandbox.jobs.registry.RequestIdConflict: request id was already used for a different submission\n"))
         with patch.object(dispatch, "_head_commit", return_value=None):
-            args = self._args("destroy", project_dir=None, request_id="mine", name="demo")
-            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo")
+            args = self._args("destroy", project_dir=None, request_id="mine", target="demo/dev")
+            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--target", "demo/dev")
             payload = self._refuse(args)
         self.assertEqual((payload["code"], payload["acceptance"]), ("server_cli_acceptance_unknown", "unknown"))
         self.assertNotIn("deep/", json.dumps(payload))
@@ -249,7 +251,11 @@ class NotSentTests(unittest.TestCase):
         return submit.call_args.args[2].as_dict()
 
     def test_joined_stack_up_submission_matches_base_with_and_without_timeout(self):
-        """Pinned from 677e76a35: any change makes an older request id a different submission."""
+        """Pinned from 677e76a35: any change makes an older request id a different submission.
+
+        The limit is only in the deadline. The server refuses ``--timeout`` in the
+        command, so no older request that carried it can have run.
+        """
         self.maxDiff = None
         reference = "--server-cli-stack-ref=" + json.dumps(
             {"commit": _git(self.root, "rev-parse", "HEAD"), "ref": "HEAD", "ref_branch": "main"},
@@ -272,16 +278,14 @@ class NotSentTests(unittest.TestCase):
             "compatibility_differences": [], "sync_relationship_id": None, "sync_generation_id": None,
             "source_access": None, "parallel_safe": False, "materialization_source_root": None,
             "source": {"identity": "server-cli-request", "commit": None, "dirty_digest": None}}
-        for extra, forwarded, seconds in (
-                ((), [], 900), (("--timeout", "120"), ["--timeout", "120"], 120),
-                (("--timeout=120",), ["--timeout=120"], 120), (("--timeo", "120"), ["--timeo", "120"], 120),
-                (("--timeout", "0"), ["--timeout", "0"], 900)):
+        for extra, seconds in (
+                ((), 900), (("--timeout", "120"), 120), (("--timeout=120",), 120), (("--timeo", "120"), 120)):
             with self.subTest(extra=extra):
                 self.assertEqual(self._submission(*extra), {
                     **pinned, "deadline_seconds": seconds, "argv": [
                         "host", "stack", "up", "--remote", "box", "--project-dir", ".",
                         "--template", "sandbox.hosting.yml", "--plan", "--json", "--request-id", "mine",
-                        *forwarded, reference]})
+                        reference]})
 
     def test_stack_ref_timeout_withholds_child_argv(self):
         canary = "customer-canary-branch"

@@ -18,7 +18,7 @@ class _Process:
     def __init__(self):
         self.calls = []
 
-    def run(self, argv, *, cwd=None, env=None, timeout=None):
+    def run(self, argv, *, cwd=None, env=None, timeout=None, json_output=False):
         self.calls.append((tuple(argv), cwd, timeout))
         if "config" in argv:
             return ProcessResult(tuple(argv), 0, "web\n", "")
@@ -226,7 +226,7 @@ class TestGenericComposeAdapter(unittest.TestCase):
         self.assertTrue(adapter.invoke(OperationRequest(str(root), "ensure")).ok)
         calls = []
 
-        def run(argv, *, cwd=None, env=None, timeout=None):
+        def run(argv, *, cwd=None, env=None, timeout=None, json_output=False):
             calls.append((tuple(argv), timeout))
             if "--format" in argv and "config" in argv:
                 return ProcessResult(tuple(argv), config_rc, json.dumps(
@@ -667,6 +667,69 @@ class TestGenericComposeAdapter(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "(?s)health check.*pnpm install failed"):
                 adapter.invoke(OperationRequest(str(root), "ensure"))
             self.assertTrue(any("logs" in call for call, _, _ in process.calls))
+
+    def test_generic_health_timeout_reports_multiline_ps_array(self):
+        rows = [{"Service": "db", "State": "running"}, {"Service": "web", "State": "exited", "ExitCode": 3}]
+        for name, listing in (("array", json.dumps(rows, indent=2)),
+                              ("object", json.dumps(rows[1], indent=2)),
+                              ("lines", "\n".join(map(json.dumps, rows)))):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "compose.yaml").write_text("services: {web: {image: nginx}}\n")
+                adapter, process, http, _ = self.make_adapter(root)
+                adapter.timeout = 0.01
+                http.probe = lambda *_args, **_kwargs: False
+
+                def run(argv, *, cwd=None, env=None, timeout=None):
+                    printed = "web\n" if "config" in argv else listing if "ps" in argv else ""
+                    return ProcessResult(tuple(argv), 0, printed, "")
+
+                process.run = run
+                with self.assertRaisesRegex(RuntimeError, r"web is exited \(exit code 3\)"):
+                    adapter.invoke(OperationRequest(str(root), "ensure"))
+
+    def test_silent_health_timeout_names_the_state_and_keeps_the_instance(self):
+        for logs_code, expected in ((0, "printed nothing to its log"),
+                                    (1, "log failed with exit code 1")):
+            with self.subTest(logs_code=logs_code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "compose.yaml").write_text("services: {web: {image: nginx}}\n")
+                adapter, process, http, _ = self.make_adapter(root)
+                adapter.timeout = 0.01
+                http.probe = lambda *_args, **_kwargs: False
+
+                def silent(argv, *, cwd=None, env=None, timeout=None):
+                    if "config" in argv:
+                        return ProcessResult(tuple(argv), 0, "web\n", "")
+                    if "logs" in argv:
+                        return ProcessResult(tuple(argv), logs_code, "", "")
+                    if "ps" in argv:
+                        return ProcessResult(tuple(argv), 0, json.dumps(
+                            {"Service": "web", "State": "exited", "ExitCode": 3}), "")
+                    return ProcessResult(tuple(argv), 0, "", "")
+
+                process.run = silent
+                with self.assertRaisesRegex(
+                        RuntimeError, r"web is exited \(exit code 3\).*sb logs --instance .*"
+                        + expected):
+                    adapter.invoke(OperationRequest(str(root), "ensure"))
+                record = adapter.registry.registry_get(str(root), label="default")
+                self.assertEqual(record["status"], "pending")
+
+    def test_failed_generic_reensure_records_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "compose.yaml").write_text("services: {web: {image: nginx}}\n")
+            adapter, _process, http, registry = self.make_adapter(root)
+            adapter.invoke(OperationRequest(str(root), "ensure"))
+            registry.records["default"]["domain"] = "demo.example.test"
+            before = dict(registry.records["default"])
+            self.assertEqual(before["status"], "ready")
+            adapter.timeout = 0.01
+            http.probe = lambda *_args, **_kwargs: False
+            with self.assertRaisesRegex(RuntimeError, "health check"):
+                adapter.invoke(OperationRequest(str(root), "ensure"))
+            self.assertEqual(registry.records["default"], {**before, "status": "pending"})
 
     def test_descriptor_validation_rejects_command_ambiguous_fields(self):
         invalid = (

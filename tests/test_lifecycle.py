@@ -216,6 +216,7 @@ class TestWordPressCoreDownload(unittest.TestCase):
                 patch.object(lifecycle, "_ensure_litespeed_htaccess"), \
                 patch.object(lifecycle, "_pin_wp_constants_in_config"), \
                 patch.object(lifecycle, "_convert_multisite"), \
+                patch.object(lifecycle, "_ensure_declared_database") as database, \
                 patch.object(lifecycle, "wp_dir", return_value=Path(directory)), \
                 patch.object(lifecycle, "_autologin_mu_plugin", return_value="<?php"), \
                 patch.object(lifecycle, "save_local_autologin_token"), \
@@ -228,6 +229,7 @@ class TestWordPressCoreDownload(unittest.TestCase):
                 patch.object(lifecycle, "_remove_obsolete_builder_authoring_assets"):
             output = _run_install_capture_stdout(args)
 
+        database.assert_called_once_with("preview-demo")
         self.assertIn("Admin: http://localhost:8188/wp-admin", output)
         self.assertNotIn("install-login-sentinel", output)
         self.assertNotIn("sandbox_autologin=", output)
@@ -238,7 +240,7 @@ class TestWordPressCoreDownload(unittest.TestCase):
             instance="preview-demo", check=True,
         )
         core_download = call(
-            ["core", "download", lifecycle.WORDPRESS_LATEST_DOWNLOAD_URL, "--force"],
+            ["core", "download", lifecycle.WORDPRESS_LATEST_DOWNLOAD_URL, "--force", "--quiet"],
             instance="preview-demo", check=True,
         )
         config_create = call([
@@ -277,6 +279,137 @@ class TestApplyRollbackLifecycleState(unittest.TestCase):
             capture=True, timeout=30,
         )
         wait.assert_not_called()
+
+
+    def _snapshot(self, directory, **extra):
+        return {
+            "local": {}, "compose_path": Path(directory) / "compose.yml",
+            "compose_exists": False, "compose_bytes": None,
+            "runtime": {"server": "nginx", "wordpress_port": 8188},
+            "runtime_running": True, **extra,
+        }
+
+    def test_rollback_of_an_already_broken_site_is_complete(self):
+        def ps(*states):
+            return "\n".join(json.dumps({"Service": service, "State": state})
+                             for service, state in zip(("wp", "nginx"), states))
+        up = ps("running", "running")
+        for before, stdout, ok, reason in (
+                (False, up, True, ""),
+                (True, up, False, "did not become reachable"),
+                (None, up, False, "did not become reachable"),
+                (False, ps("running"), False, "nginx (not running)"),
+                (False, ps("restarting", "running"), False, "wp (restarting)"),
+                (False, "", False, "wp (not running), nginx (not running)"),
+                (False, "warning", False, "the state of wp and nginx could not be read")):
+            done = SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+            with self.subTest(before=before, stdout=stdout), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(instances, "_write_local_yaml"), \
+                    patch.object(instances, "compose", return_value=done), \
+                    patch.object(instances, "_wait_reachable", return_value=False):
+                result = instances._restore_apply_rollback_state(
+                    self._snapshot(directory, site_reachable=before), "demo")
+                message = instances._apply_web_failure("boom", result, "demo", "/p", "qa")
+            self.assertEqual(result["ok"], ok)
+            self.assertIn("`sb apply --project-dir /p --label qa`", message)
+            if ok:
+                self.assertIn("rollback=succeeded", message)
+                self.assertIn("did not answer before this apply either", message)
+            else:
+                self.assertIn("rollback=incomplete", message)
+                self.assertIn(reason, message)
+                self.assertIn("`sb logs --instance demo`", message)
+
+
+class TestInterruptedFirstInstall(unittest.TestCase):
+    """An interrupted first start is finished by the next ensure."""
+
+    @staticmethod
+    def _result(code=0, stdout="", stderr=""):
+        return SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
+
+    def test_a_usable_database_is_left_alone(self):
+        with patch.object(instances, "wpcli", return_value=self._result(0, "1\n")), \
+                patch.object(instances, "compose") as compose:
+            instances._ensure_declared_database("demo")
+        compose.assert_not_called()
+
+    def test_a_missing_database_is_created_without_replacing_anything(self):
+        with patch.object(instances, "wpcli", return_value=self._result(1)), \
+                patch.object(instances, "compose", return_value=self._result()) as compose:
+            instances._ensure_declared_database("demo")
+        self.assertEqual(compose.call_args.args[:5], ("exec", "-T", "db", "sh", "-c"))
+        script = compose.call_args.args[5]
+        for word in ("DROP", "REPLACE", "ALTER"):
+            self.assertNotIn(word, script)
+        # Run the script against a fake client: the SQL reaches it fully
+        # expanded, and a refused password falls back to the unset one.
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "log"
+            client = Path(directory) / "mariadb"
+            client.write_text('#!/bin/sh\nprintf "%s|" "$@" >> "$LOG"\n[ "$2" = --skip-password ]\n')
+            client.chmod(0o755)
+            done = run_test_process(["sh", "-c", script], capture_output=True, text=True, timeout=10,
+                env={"PATH": f"{directory}:/usr/bin:/bin", "LOG": str(log),
+                     "MARIADB_DATABASE": "wp", "MARIADB_USER": "wp",
+                     "MARIADB_PASSWORD": "fixture", "MARIADB_ROOT_PASSWORD": "fixture"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            calls = log.read_text()
+        self.assertEqual(calls.count("CREATE DATABASE IF NOT EXISTS `wp`;"), 2)
+        self.assertIn("GRANT ALL ON `wp`.* TO 'wp'@'%';", calls)
+
+    def test_a_failed_repair_shows_the_errors_of_both_tries(self):
+        """Neon, round 9: only "Access denied" of the second one was left."""
+        with tempfile.TemporaryDirectory() as directory:
+            client = Path(directory) / "mariadb"
+            client.write_text('#!/bin/sh\n[ "$2" = --skip-password ] && echo "Access denied" >&2 ||'
+                              ' echo "running with --read-only" >&2\nexit 1\n')
+            client.chmod(0o755)
+
+            def compose(*args, **_kwargs):
+                return run_test_process(["sh", "-c", args[5]], capture_output=True, text=True, timeout=10,
+                                        env={"PATH": f"{directory}:/usr/bin:/bin"})
+            with patch.object(instances, "wpcli", return_value=self._result(1)), \
+                    patch.object(instances, "compose", compose), \
+                    self.assertRaisesRegex(Exception, "running with --read-only Access denied"):
+                instances._ensure_declared_database("demo")
+
+    def test_an_unrepairable_database_names_the_next_command(self):
+        with patch.object(instances, "wpcli", return_value=self._result(1)), \
+                patch.object(instances, "compose",
+                             return_value=self._result(1, stderr="Access denied")):
+            with self.assertRaisesRegex(
+                    Exception, "instance_database_unavailable.*Access denied.*"
+                    "sb logs --instance demo.*rerun `sb ensure`") as caught:
+                instances._ensure_declared_database("demo")
+        self.assertEqual(caught.exception.code, "instance_database_unavailable")
+        for advice in ("instance delete", "no site data", "--yes", "destroy"):
+            self.assertNotIn(advice, str(caught.exception))
+
+    def test_only_a_marker_without_network_tables_is_removed(self):
+        for stdout, code, kept in (("", 0, False), ("wp_blogs\n", 0, True), ("", 1, True)):
+            with self.subTest(stdout=stdout, code=code), \
+                    tempfile.TemporaryDirectory() as directory, \
+                    patch.object(instances, "wp_dir", return_value=Path(directory)), \
+                    patch.object(instances, "wpcli", return_value=self._result(code, stdout)):
+                marker = Path(directory) / instances.MULTISITE_MARKER
+                marker.write_text("marker")
+                instances._drop_stale_multisite_marker("demo")
+                self.assertEqual(marker.exists(), kept)
+
+    def test_up_renders_a_removed_compose_file_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.yml"
+            missing = self._result(1, stderr=f"open {path}: no such file or directory")
+            with patch.object(lifecycle, "compose_file", return_value=path), \
+                    patch.object(lifecycle, "load_config", return_value={}), \
+                    patch.object(lifecycle, "write_compose_files",
+                                 side_effect=lambda _cfg: path.write_text("x")) as render, \
+                    patch.object(lifecycle, "compose",
+                                 side_effect=[missing, self._result()]) as compose:
+                lifecycle._compose_up("demo", ("wp",), quiet=True)
+        render.assert_called_once()
+        self.assertEqual(compose.call_count, 2)
 
 
 class TestMuPluginDirectoryPreparation(unittest.TestCase):
@@ -452,7 +585,7 @@ class TestHostRuntimeMuPluginLifecycle(unittest.TestCase):
 
         self.assertLess(events.index("download"), events.index("prepare"))
         self.assertEqual(download_args, [[
-            "core", "download", lifecycle.WORDPRESS_LATEST_DOWNLOAD_URL, "--force"
+            "core", "download", lifecycle.WORDPRESS_LATEST_DOWNLOAD_URL, "--force", "--quiet"
         ]])
         self.assertEqual(events.count("host-plugins"), 1)
         self.assertLess(events.index("prepare"), events.index("host-plugins"))

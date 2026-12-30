@@ -10,9 +10,12 @@ process: argv is hashed in place and never exported.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
+import os
 import sqlite3
+import time
 
 from . import registry
 from ._trace_snapshot import SnapshotBudget, SnapshotMissing, read_connection
@@ -69,3 +72,31 @@ def read_owner_job_evidence(path, job_id: str, *, include_deadline: bool = False
     finally:
         if connection is not None:
             connection.close()
+
+
+def current_job_remaining_seconds(path) -> int | None:
+    """Whole seconds left of the durable job this process runs in, else None.
+
+    A budget for a child step, never an authority: the job id comes from the
+    environment, and an unreadable or finished job answers None.
+    """
+    job_id = os.environ.get("SANDBOX_DURABLE_JOB_ID")
+    if not job_id:
+        return None
+    for attempt in range(5):
+        if attempt:
+            time.sleep(0.05)
+        evidence = read_owner_job_evidence(path, job_id, include_deadline=True)
+        # A concurrent registry write makes one snapshot unreadable, not the job.
+        if evidence.get("reason") != "job_evidence_unavailable":
+            break
+    job = evidence.get("job") or {}
+    duration = job.get("deadline_seconds")
+    if job.get("lifecycle") != "running" or type(duration) is not int:
+        return None
+    try:
+        started = datetime.fromisoformat(job["started_at"].replace("Z", "+00:00"))
+        elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return max(0, int(duration - max(0.0, elapsed)))

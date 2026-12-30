@@ -10,7 +10,7 @@ import re
 from sandbox.config.server_config import (
     CACHE_AUTHORITY, PLUGIN_RULES_AUTHORITY, normalize_cache_status_header,
 )
-from sandbox.services.redaction import REDACTION_FAILED, redact_text
+from sandbox.services.redaction import is_credential_free
 
 from .input import MAX_FRAGMENT_BYTES
 
@@ -59,7 +59,7 @@ def _digest(value: object) -> str:
 def validate_fragment_name(name: str) -> str:
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise ValueError("fragment_name_invalid")
-    if _SENSITIVE_NAME.search(name) or redact_text(f"{name}=synthetic") != f"{name}=synthetic":
+    if _SENSITIVE_NAME.search(name) or not is_credential_free(f"{name}=synthetic"):
         raise ValueError("fragment_secret_like_input")
     return name
 
@@ -107,8 +107,7 @@ def validate_fragment_bytes(payload: bytes) -> str:
                 quote = None
     if quote is not None or escaped:
         raise ValueError("fragment_content_invalid")
-    redacted = redact_text(text)
-    if redacted == REDACTION_FAILED or redacted != text:
+    if not is_credential_free(text):
         raise ValueError("fragment_secret_like_input")
     return text
 

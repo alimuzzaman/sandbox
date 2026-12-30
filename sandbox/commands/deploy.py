@@ -119,6 +119,8 @@ def _deploy_error_code(error: BaseException, source_ref: str | None) -> str:
         return sr.RemoteBranchDiverged.error_code
     if isinstance(error, sr.RemoteHomeResolutionTimeout):
         return sr.RemoteHomeResolutionTimeout.error_code
+    if isinstance(error, (sr.RemotePushTimeout, sr.RemotePushNoTime)):
+        return error.error_code
     from sandbox.config.public_domain import PublicDomainConfigError
     if isinstance(error, PublicDomainConfigError):
         return PublicDomainConfigError.code
@@ -201,11 +203,18 @@ def _cmd_deploy(cfg, args) -> None:
         raw_deploy_timeout = None
     try:
         deploy_timeout = sr.normalize_remote_push_timeout(
-            sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS
+            (sr.remote_push_timeout_for_current_job() or sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS)
             if raw_deploy_timeout is None else raw_deploy_timeout
         )
+        # Time left in a job is for the push, and the steps before it use some:
+        # read it again when the push starts. Only an explicit option may let the
+        # home lookup, which a hung server can hold, take longer than the default.
+        home_timeout = (min(deploy_timeout, sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS)
+                        if raw_deploy_timeout is None else deploy_timeout)
     except ValueError as exc:
         _fail(remote_name, str(exc), as_json, source_ref=source_ref)
+    except sr.RemotePushNoTime as exc:
+        _fail(remote_name, str(exc), as_json, source_ref=source_ref, error_code=exc.error_code)
     explicit_instance = getattr(args, "instance", None)
     if isinstance(explicit_instance, str) and explicit_instance.strip():
         # ``--instance`` is a global selector for observation/control commands,
@@ -337,7 +346,7 @@ def _cmd_deploy(cfg, args) -> None:
             attempt.save(phase='source')
             attempt.effect('source_publish', {'commit': commit}, 'unknown')
         target = sr.ensure_deploy_repo(
-            entry, root, home_timeout=deploy_timeout
+            entry, root, home_timeout=home_timeout
         )
         branch = (
             sr.current_branch(root, allow_detached=True)
@@ -346,7 +355,8 @@ def _cmd_deploy(cfg, args) -> None:
         pushed_sha = sr.push_commits(
             entry, root, target, branch,
             source_ref=source_ref, resolved_sha=commit if covered else resolved_source,
-            push_timeout=deploy_timeout,
+            push_timeout=deploy_timeout if raw_deploy_timeout is not None else (
+                sr.remote_push_timeout_for_current_job() or sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS),
             allow_detached=resolved_source is None and branch is None,
         )
         if resolved_source is None:
@@ -491,6 +501,8 @@ def _cmd_deploy(cfg, args) -> None:
             raise SystemExit(1)
         return
     except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as e:
+        if isinstance(e, sr.RemotePushTimeout):
+            e = e.advised("sb deploy --deploy-timeout SECONDS")
         if attempt is not None and attempt.operation['finished_at'] is None:
             try:
                 delivery_summary = attempt.finish(False, phase=attempt.operation['phase'])

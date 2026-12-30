@@ -417,8 +417,9 @@ def cmd_host_follow(args) -> None:
     action = getattr(args, "image_action", None)
     if action not in HANDLERS:
         die("use `sb host follow add|status|pause|resume|remove|run-now|kick|key`")
-    if getattr(args, "missing_ok", None) and action != "remove":
-        die("--missing-ok is only accepted by `host follow remove`")
+    from sandbox.hosting.command_options import missing_ok_option
+    if refusal := missing_ok_option(args):
+        die(refusal)
     try:
         payload = HANDLERS[action](args)
     except Exception as exc:  # noqa: BLE001 -- every refusal is one JSON line, never a traceback

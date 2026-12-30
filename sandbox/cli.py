@@ -1209,7 +1209,7 @@ Per-project (each plugin carries its own sandbox.config.json):
     deploy_p.add_argument("--deploy-timeout", dest="deploy_timeout", type=int,
         default=None, metavar="SECONDS",
         help="bounded remote-home preflight and Git push timeout for this deploy "
-             "(1-3600 seconds; default 120)")
+             "(1-3600 seconds; default 120; in a durable job the push gets the time the job has left)")
     deploy_p.add_argument("--request-id", default=None,
         help="stable delivery request identity; retained reuse never starts a new attempt")
     deploy_p.add_argument("--verify-timeout", type=int, choices=range(10, 301),
@@ -1337,7 +1337,8 @@ Per-project (each plugin carries its own sandbox.config.json):
     host_p.add_argument("--local-images", default=None, metavar="DIGEST",
         help="immutable remote local-image receipt for `host apply`")
     host_p.add_argument("--timeout", type=int, default=None, metavar="SECONDS",
-        help="bounded local image build or aggregate transfer timeout; host exec: 1-3600 seconds, default 300")
+        help="bounded local image build or aggregate transfer timeout; host exec: 1-3600 seconds, default 300; "
+             "other commands on a joined server or with --here: the limit of their job")
     host_p.add_argument("--artifact-timeout", type=int, default=None, metavar="SECONDS",
         help="per-artifact local image transfer timeout")
     host_p.add_argument("--upload-streams", type=int, default=None, metavar="N",

@@ -71,7 +71,8 @@ class _Server:
         if self.args.here:
             from sandbox.hosting import server_cli_here
             from sandbox.jobs.scheduler import FAST_LANE_MAX_DEADLINE_SECONDS
-            self.args.timeout = self.args.timeout or FAST_LANE_MAX_DEADLINE_SECONDS
+            if self.args.timeout is None:
+                self.args.timeout = FAST_LANE_MAX_DEADLINE_SECONDS
             self.args._here_submitted, self.args._here_job_id, self.args._here_request_id = False, None, None
             self.args._here_wait_seconds = deadline - time.monotonic()
             answer = server_cli_here.outcome(self.args)

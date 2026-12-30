@@ -25,6 +25,7 @@ import sandbox.core._remote as remote
 from sandbox.core import die, info
 from sandbox.core._config import ensure_pyyaml
 from sandbox.hosting import hostname_ownership, stack_facts, stack_registry, stack_template
+from sandbox.hosting.command_options import disk_limit_refusal
 from sandbox.hosting.lifetime import client as lifetime_client, hoststore, naming
 from sandbox.hosting.stack_template import StackRef, StackTemplateError
 from sandbox.hosting.server_cli_target import host_target, is_owner_target
@@ -459,6 +460,20 @@ def _refuse(args, exc: Exception) -> None:
     die(message if message.startswith(code) else f"{code}: {message}")
 
 
+def _require(word: str, args) -> None:
+    from sandbox.hosting.command_options import stack_requirement
+    if refusal := stack_requirement(word, args):
+        raise StackCommandError(CONFIRMATION_REQUIRED, refusal)
+
+
+def refuse_unmet_requirement(args) -> None:
+    """The refusal of the ``host stack`` action itself, before it is sent to a server."""
+    try:
+        _require(args.image_action, args)
+    except StackCommandError as exc:
+        _refuse(args, exc)
+
+
 def _entry(remote_name: str | None) -> dict:
     if not remote_name:
         raise StackCommandError(REMOTE_UNKNOWN, "--remote is required")
@@ -764,11 +779,8 @@ def _lifetime_fields(record: dict) -> dict:
 # ----------------------------------------------------------------- commands
 
 def _up(args) -> dict:
+    _require("up", args)
     plan, confirm = bool(getattr(args, "plan", False)), bool(getattr(args, "confirm", False))
-    if plan == confirm:
-        raise StackCommandError(CONFIRMATION_REQUIRED, "stack up needs exactly one of --plan or --confirm")
-    if not getattr(args, "template", None):
-        raise StackCommandError(CONFIRMATION_REQUIRED, "stack up needs --template")
     from sandbox.hosting.phase_timing import PhaseClock, stderr_emit
     clock = PhaseClock(stderr_emit, scope="stack-up")
     try:
@@ -1811,11 +1823,7 @@ def forget_destroyed_target(entry: dict, remote_name: str, project: str, environ
 
 
 def _down(args) -> dict:
-    if not getattr(args, "confirm", False):
-        raise StackCommandError(CONFIRMATION_REQUIRED,
-                                "stack down is destructive; pass --confirm to tear the stack down")
-    if not getattr(args, "name", None):
-        raise StackCommandError(CONFIRMATION_REQUIRED, "stack down needs --name")
+    _require("down", args)
     entry = _entry(getattr(args, "remote", None))
     remote_name, slug = args.remote, args.name
     force = bool(getattr(args, "force_owner", False))
@@ -1881,10 +1889,7 @@ def _down(args) -> dict:
 
 
 def _ttl(args) -> dict:
-    if not getattr(args, "confirm", False):
-        raise StackCommandError(CONFIRMATION_REQUIRED, "stack ttl changes the stack's expiry; pass --confirm")
-    if not getattr(args, "name", None):
-        raise StackCommandError(CONFIRMATION_REQUIRED, "stack ttl needs --name")
+    _require("ttl", args)
     lifetime = getattr(args, "lifetime", None)
     ttl_text = getattr(args, "ttl", None)
     if ttl_text is None and lifetime is None:
@@ -1972,14 +1977,13 @@ def _limits(args) -> dict:
             wanted[key] = value
     gigabytes = getattr(args, "min_free_gb", None)
     if gigabytes is not None:
-        if gigabytes < 0:
-            raise StackCommandError(hoststore.LIMITS_INVALID, "--min-free-gb must not be negative")
+        if refused := disk_limit_refusal(gigabytes):
+            raise StackCommandError(hoststore.LIMITS_INVALID, refused)
         wanted["min_free_bytes"] = int(gigabytes * 1024 ** 3)
     if not wanted:
         policy = _store(entry, None).call("policy")["policy"]
         return {"ok": True, "action": "stack-limits", "mode": "show", "remote": args.remote, "policy": policy}
-    if not getattr(args, "confirm", False):
-        raise StackCommandError(CONFIRMATION_REQUIRED, "changing stack limits needs --confirm")
+    _require("limits", args)
     store = _store(entry, _caller(Path.cwd(), args))
     policy = store.call("policy", set=wanted)["policy"]
     return {"ok": True, "action": "stack-limits", "mode": "confirm", "remote": args.remote, "policy": policy}
@@ -1987,9 +1991,8 @@ def _limits(args) -> dict:
 
 def _reap(args) -> dict:
     from sandbox.hosting.lifetime import reaper
-    plan, confirm = bool(getattr(args, "plan", False)), bool(getattr(args, "confirm", False))
-    if plan == confirm:
-        raise StackCommandError(CONFIRMATION_REQUIRED, "stack reap needs exactly one of --plan or --confirm")
+    _require("reap", args)
+    confirm = bool(getattr(args, "confirm", False))
     if getattr(args, "here", False):
         if getattr(args, "remote", None):
             raise StackCommandError(CONFIRMATION_REQUIRED, "--here runs on the host itself; drop --remote")
@@ -2099,7 +2102,7 @@ def _render_text(payload: dict) -> str:
              f"  ports: {ports}",
              f"  manifest: {payload['manifest']}"]
     if payload["secrets_missing"]:
-        lines.append("  missing secrets: " + ", ".join(payload["secrets_missing"])
+        lines.append("  missing secret names: " + ", ".join(payload["secrets_missing"])
                      + " (stack up --confirm --generate creates generated ones)")
     if payload["mode"] == "plan":
         lines.append("  would submit: " + " ".join(payload["submission"]))

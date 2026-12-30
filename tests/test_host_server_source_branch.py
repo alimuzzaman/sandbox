@@ -44,6 +44,7 @@ class SourceBranchTests(unittest.TestCase):
     def arguments(self, *extra, **fields):
         values = dict(action='apply', confirm=True, plan=False, remote='box', project_dir=str(self.client),
             template=None, ref=None, request_id='original', timeout=None, json=True,
+            environment='sandbox',
             server_cli_stack_ref=None, server_cli_source_branch=None,
             _server_cli_argv=('host', 'apply', '--remote', 'box', '--project-dir', str(self.client),
                 '--environment', 'sandbox', '--confirm', *extra))

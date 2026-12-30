@@ -5327,6 +5327,19 @@ class TestRemotePreviewIdentity(unittest.TestCase):
         self.assertEqual(payload["preview"], {"label": "preview-label", "instance": "preview-demo"})
         self.assertFalse(payload["delivery"]["delivery_succeeded"])
 
+    def test_preview_reports_no_push_budget_in_json(self):
+        for error, code in ((remote.RemotePushNoTime(1), "remote_push_no_time_left"),
+                            (remote.RemotePushTimeout(60), "remote_push_timeout"), (RuntimeError("other"), None)):
+            with self.subTest(code=code):
+                owner, args, _ = self._preview_fixture()
+                owner.push.side_effect = error
+                output = io.StringIO()
+                with self._preview_owners(owner.root), redirect_stdout(output), self.assertRaises(SystemExit):
+                    preview.cmd_preview(None, args)
+                payload = json.loads(output.getvalue())
+                self.assertEqual(payload.get("code"), code)
+                self.assertIn(str(error).split(";")[0], payload["error"])
+
     def test_preview_create_loads_project_config_from_core_facade(self):
         owner, args, config = self._preview_fixture()
         output = io.StringIO()
@@ -5945,6 +5958,26 @@ class TestRuntimeApplyRefusalDiagnostics(unittest.TestCase):
             self.assertFalse(eligibility["eligible"])
             self.assertEqual(eligibility["code"], "remote_runtime_revision_mismatch")
             self.assertIn("remote_runtime_revision_mismatch", eligibility["prerequisite_failures"])
+
+    def test_host_recovery_eligibility_names_why_the_identity_read_failed(self):
+        """Feedback 5b993352, 50650fc6: the refusal kept no cause at all."""
+        from sandbox.resources.host_memory.remote import RemoteProtocolError
+        for error, text in (
+                (RemoteProtocolError("remote_target_identity_mismatch", "token=secret"),
+                 "the machine that answered is not the registered one"),
+                (TimeoutError("token=secret"), "timed out"),
+                (RuntimeError("token=secret"), "RuntimeError")):
+            with self.subTest(error=type(error).__name__), \
+                 patch("sandbox.commands.hosting._durable_host_context",
+                       return_value={"job_id": "j" * 32, "request_id": "r" * 32}), \
+                 patch("sandbox.delivery.context.require_delivery_capabilities"), \
+                 patch("sandbox.resources.context.authenticated_target_identity", side_effect=error):
+                eligibility = hosting_cmd._host_recovery_eligibility(
+                    {"project_root": "/path/to/project", "project": "proj", "environment": "env"}, "myvps")
+                self.assertEqual(eligibility["code"], "recovery_target_identity_unavailable")
+                self.assertIn(text, eligibility["target_identity_error"])
+                self.assertIn("./sb remote service status myvps", eligibility["target_identity_error"])
+                self.assertNotIn("secret", json.dumps(eligibility))
 
     def _without_control_dns(self, call):
         """Run ``call`` with the control hostname gone from DNS and no recorded origin."""

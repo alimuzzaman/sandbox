@@ -152,17 +152,32 @@ class TestSourceMountAttestation(unittest.TestCase):
     def test_ensure_starts_a_stopped_instance_then_attests_again(self):
         result, attest, start = self._ensure_stopped(
             [{"ok": False, "code": "instance_runtime_stopped"},
-             {"ok": False, "code": "instance_mount_drift"}], True)
+             {"ok": False, "code": "instance_mount_drift"}], None)
         start.assert_called_once_with("fixture")
         self.assertEqual(attest.call_count, 2)
         self.assertEqual(result["error"]["code"], "instance_mount_drift")
 
     def test_ensure_refuses_when_starting_a_stopped_instance_fails(self):
         result, attest, start = self._ensure_stopped(
-            [{"ok": False, "code": "instance_runtime_stopped"}], False)
+            [{"ok": False, "code": "instance_runtime_stopped"}],
+            "compose_up_failed: pull access denied")
         start.assert_called_once_with("fixture")
         self.assertEqual(attest.call_count, 1)
         self.assertEqual(result["error"]["code"], "instance_runtime_stopped")
+        self.assertIn("compose_up_failed: pull access denied", result["error"]["message"])
+        self.assertIn("rerun `sb ensure --project-dir ", result["error"]["message"])
+
+    def test_start_failure_detail_is_the_typed_error_of_sb_up(self):
+        typed = mock.Mock(returncode=1, stderr="noise\n", stdout="progress\n" + json.dumps(
+            {"ok": False, "error": {"code": "docker_address_pools_exhausted",
+                                    "message": "no free pool"}}) + "\n")
+        plain = mock.Mock(returncode=1, stdout="", stderr="error: boom\ntrailing\n")
+        with mock.patch.object(_instances.subprocess, "run", side_effect=[
+                typed, plain, mock.Mock(returncode=0, stdout="", stderr="")]):
+            self.assertEqual(_instances._start_stopped_instance("fixture"),
+                             "docker_address_pools_exhausted: no free pool")
+            self.assertEqual(_instances._start_stopped_instance("fixture"), "error: boom")
+            self.assertIsNone(_instances._start_stopped_instance("fixture"))
 
     def test_ready_refusal_precedes_every_write_capable_ensure_step(self):
         missing_plugins_home = Path(tempfile.mkdtemp()) / "not-created"
@@ -534,6 +549,9 @@ class TestSourceMountAttestation(unittest.TestCase):
 
 
 class TestApplyRuntimeDependencies(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(_instances, "_database_volume_exists", return_value=True))
+
     def test_running_database_satisfies_non_destructive_apply_preflight(self):
         result = _Result(0, json.dumps([
             {"Service": "db", "State": "running"},
@@ -541,6 +559,31 @@ class TestApplyRuntimeDependencies(unittest.TestCase):
         ]))
         with mock.patch.object(_instances, "compose", return_value=result):
             _instances._assert_apply_runtime_dependencies("fixture", "nginx")
+
+    def test_a_stopped_stack_is_started_inside_the_same_apply(self):
+        running = _Result(0, json.dumps([{"Service": "db", "State": "running"}]))
+        with mock.patch.object(_instances, "compose", side_effect=[_Result(0, ""), running]), \
+                mock.patch.object(_instances, "_start_stopped_instance",
+                                  return_value=None) as start:
+            _instances._assert_apply_runtime_dependencies("fixture", "nginx")
+        start.assert_called_once_with("fixture")
+
+    def test_a_stack_that_cannot_start_names_the_cause(self):
+        with mock.patch.object(_instances, "compose", return_value=_Result(0, "")), \
+                mock.patch.object(_instances, "_start_stopped_instance",
+                                  return_value="compose_up_failed: pull access denied"):
+            with self.assertRaisesRegex(
+                    RuntimeError, "could not start them: compose_up_failed: pull access denied.*"
+                    "rerun `sb apply`"):
+                _instances._assert_apply_runtime_dependencies("fixture", "nginx")
+
+    def test_a_live_web_tier_without_its_database_is_not_restarted(self):
+        ps = _Result(0, json.dumps([{"Service": "wp", "State": "running"}]))
+        with mock.patch.object(_instances, "compose", return_value=ps), \
+                mock.patch.object(_instances, "_start_stopped_instance") as start:
+            with self.assertRaisesRegex(RuntimeError, "'db' is missing"):
+                _instances._assert_apply_runtime_dependencies("fixture", "nginx")
+        start.assert_not_called()
 
     def test_missing_database_blocks_before_apply_state_writes(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -614,6 +657,12 @@ class MountDriftDetailTests(unittest.TestCase):
         self.assertIn("1 declared source(s) not mounted on service nginx", message)
         self.assertNotIn("undeclared", message)
         self.assertIn("sb apply --project-dir /p", message)
+        self.assertNotIn("keep a paired plugin", message)
+        extra = _instances._mount_attestation_refusal(
+            "instance_mount_drift", "/p", "fixture",
+            drift={"service": "wp", "missing": 0, "undeclared": 1, "writable": 0})
+        self.assertIn("first add its path to `plugins` in sandbox.config.json",
+                      extra["error"]["message"])
         plain = _instances._mount_attestation_refusal("instance_mount_drift", "/p", "fixture")
         self.assertIn("do not match the declared policy; run", plain["error"]["message"])
 

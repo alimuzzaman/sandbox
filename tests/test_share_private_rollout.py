@@ -5,8 +5,10 @@ The 2026-11-11 mockups rollout failed both ways: verification expected the priva
 primary to answer like a public site, and the rollback put the previous public route in
 front of the newly built, unlocked runtime.
 """
+import contextlib
 import datetime as dt
 import hashlib
+import inspect
 import io
 import os
 import re
@@ -537,8 +539,8 @@ class DenyRouteTests(unittest.TestCase):
 class FailedPrivateApplyTests(unittest.TestCase):
     """A private apply that fails never leaves the public name serving the application."""
 
-    def fixture(self, previous, *, private=True):
-        fixture = _HostingOwnerFixture(self, _private_manifest(private))
+    def fixture(self, previous, *, private=True, nested=False):
+        fixture = _HostingOwnerFixture(self, _private_manifest(private), nested=nested)
         self.port = fixture.runtime["loopback_port"]
         self.live = {"route": self.public_route() if previous == "public" else previous}
 
@@ -656,6 +658,235 @@ class FailedPrivateApplyTests(unittest.TestCase):
         self.assert_denies(fixture.reconcile.call_args.args[2])
         fixture.restore_edge.assert_called_once_with(fixture.entry, ROUTE, previous, log_path=APPLY_LOG)
         self.assert_never_public(fixture)
+
+    def test_private_apply_no_push_budget_keeps_route_and_releases_reserve(self):
+        """Nothing was sent, so the site behind the closed route is still the same one."""
+        from sandbox.core import _remote
+        for private in (True, False):
+            with self.subTest(private=private):
+                fixture = self.fixture("public", private=private)
+                if private:
+                    self.live["route"] = hosting.caddyfile(
+                        {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
+                previous = self.live["route"]
+                fixture.patch.object(hosting_cmd, "_prepare_host_apply", return_value="/reserve")
+                release = fixture.patch.object(hosting_cmd, "_release_host_apply_reservation")
+                # Time for the checks before the first change, and none for the push itself.
+                fixture.patch.object(_remote, "remote_push_timeout_for_current_job",
+                                     side_effect=[90, 60, *([30] * 3 if private else []), _remote.RemotePushNoTime(1)])
+                with self.assertRaises(_remote.RemotePushNoTime):
+                    fixture.apply()
+                self.assertEqual(self.calls(fixture), ["reconcile", "restore"] if private else [])
+                release.assert_called_once_with(fixture.entry, "/reserve")
+                self.assertEqual(self.live["route"], previous)
+
+    def test_a_late_private_apply_restores_the_route_before_a_slow_cleanup(self):
+        """The supervisor ends the job at its limit, also in the middle of the cleanup."""
+        class JobEnded(BaseException):
+            pass
+        for start in ("private", "public"):
+            with self.subTest(start=start):
+                fixture = self.fixture("public")
+                if start == "private":
+                    self.live["route"] = hosting.caddyfile(
+                        {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
+                previous, left = self.live["route"], [400]
+
+                def spend(seconds, then=lambda *_a, **_k: None):
+                    def step(*args, **kwargs):
+                        left[0] -= seconds
+                        if left[0] <= 0:
+                            raise JobEnded
+                        return then(*args, **kwargs)
+                    return step
+                fixture.patch.object(hosting_cmd, "_prepare_host_apply",
+                                     side_effect=spend(345, lambda *_a, **_k: "/reserve"))
+                fixture.restore_edge.side_effect = spend(20, fixture.restore_edge.side_effect)
+                release = fixture.patch.object(hosting_cmd, "_release_host_apply_reservation", side_effect=spend(50))
+                with patch("sandbox.jobs.owner_evidence.current_job_remaining_seconds", lambda _path: left[0]), \
+                        patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": fixture.context["job_id"]}), \
+                        self.assertRaises(JobEnded):
+                    fixture.apply()
+                release.assert_called_once()
+                fixture.push.assert_not_called()
+                self.assertEqual(self.calls(fixture), ["reconcile", "restore"])
+                if start == "private":
+                    self.assertEqual(self.live["route"], previous)
+                else:
+                    self.assert_denies(self.live["route"])
+
+    def in_a_job(self, fixture, left):
+        """The apply runs in a job that has `left[0]` seconds left."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch("sandbox.jobs.owner_evidence.current_job_remaining_seconds", lambda _path: left[0]))
+        stack.enter_context(patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": fixture.context["job_id"]}))
+        return stack
+
+    def effects(self, fixture):
+        return [effect["name"] for effect in fixture.delivery()["operation"]["effects"]]
+
+    def test_slow_checks_before_the_closure_leave_the_route_open(self):
+        """Sol, rounds 6 to 8: they can use up the time that the closure and the restore need."""
+        from sandbox.core import _remote
+        for slow in ("edge preflight", "DNS check", "callback", "route read"):
+            for spent, expected in ((550, []), (270, []), (269, ["reconcile", "push"])):
+                with self.subTest(slow=slow, spent=spent):
+                    fixture = self.fixture("public")
+                    previous, left = self.live["route"], [600]
+
+                    def spend(*_args, left=left, spent=spent, **_kwargs):
+                        left[0] -= spent
+
+                    prepare = fixture.patch.object(hosting_cmd, "_prepare_host_apply", return_value="/reserve")
+                    if slow == "edge preflight":
+                        edge = hosting_cmd._host_edge(fixture.entry)
+                        fixture.patch.object(type(edge), "preflight", side_effect=spend)
+                    elif slow == "DNS check":
+                        fixture.patch.object(hosting_cmd, "_refuse_proxied_records_for_private", side_effect=spend)
+                    elif slow == "route read":
+                        edge = hosting_cmd._host_edge(fixture.entry)
+                        read, spend_once = type(edge).read_strict, iter([spend])
+
+                        def slow_read(edge, name, read=read, spend_once=spend_once):
+                            next(spend_once, lambda: None)()
+                            return read(edge, name)
+                        fixture.patch.object(type(edge), "read_strict", slow_read)
+                    with self.in_a_job(fixture, left):
+                        options = {"before_effects": spend} if slow == "callback" else {}
+                        if expected:
+                            fixture.apply(**options)
+                        else:
+                            with self.assertRaisesRegex(_remote.RemotePushNoTime, "more than 330 seconds"):
+                                fixture.apply(**options)
+                            self.assertEqual(self.live["route"], previous)
+                            prepare.assert_not_called()
+                            self.assertNotIn("edge_apply", self.effects(fixture))
+                    self.assertEqual(self.calls(fixture)[:2], expected)
+
+    def test_the_closure_is_recorded_right_before_it_and_not_after_a_refused_read(self):
+        fixture, seen = self.fixture("public"), []
+        install = fixture.reconcile.side_effect
+
+        def reconcile(*args, **kwargs):
+            seen.append("edge_apply" in self.effects(fixture))
+            return install(*args, **kwargs)
+        fixture.reconcile.side_effect = reconcile
+        fixture.apply()
+        self.assertEqual(seen, [True])
+        fixture = self.fixture("public")
+        fixture.read_strict.side_effect = hosting.HostingError("route state unknown: exit 255")
+        self.run_failing(fixture)
+        self.assertNotIn("edge_apply", self.effects(fixture))
+
+    def test_slow_steps_after_the_closure_leave_time_to_open_the_route(self):
+        """Sol, round 8: each step may use its whole limit, and the route is still opened again."""
+        from sandbox.core import _remote
+        # Seconds that the closure, the reservation and the source folder take, of 331.
+        for closure, reserve, folder, steps in (
+                (270, 0, 0, []), (171, 0, 0, []), (170, 100, 0, ["reserve"]), (75, 96, 0, ["reserve"]),
+                (75, 60, 136, ["reserve", "folder"])):
+            with self.subTest(closure=closure, reserve=reserve, folder=folder):
+                fixture, left, done = self.fixture("public"), [331], []
+                self.live["route"] = previous = hosting.caddyfile(
+                    {**fixture.validated, "route_tag": "e" * 32}, self.port, "/c", "/k")
+
+                def spend(seconds, then, name=None, left=left, done=done):
+                    def step(*args, **kwargs):
+                        left[0] -= seconds
+                        done.extend([name] if name else [])
+                        return then(*args, **kwargs)
+                    return step
+                fixture.reconcile.side_effect = spend(closure, fixture.reconcile.side_effect)
+                fixture.patch.object(hosting_cmd, "_prepare_host_apply",
+                                     side_effect=spend(reserve, lambda *_a: "/reserve", "reserve"))
+                fixture.patch.object(hosting_cmd, "_ensure_host_source",
+                                     side_effect=spend(folder, lambda *_a: "/target", "folder"))
+                release = fixture.patch.object(hosting_cmd, "_release_host_apply_reservation")
+                restore, at_restore = fixture.restore_edge.side_effect, []
+                fixture.restore_edge.side_effect = lambda *args, **kwargs: (
+                    at_restore.append(left[0]), restore(*args, **kwargs))[1]
+                with self.in_a_job(fixture, left), self.assertRaises(_remote.RemotePushNoTime):
+                    fixture.apply()
+                self.assertEqual(done, steps)
+                self.assertGreaterEqual(at_restore[0], 60)
+                self.assertEqual(self.calls(fixture), ["reconcile", "restore"])
+                self.assertEqual(self.live["route"], previous)
+                release.assert_called_once_with(fixture.entry, "/reserve" if steps else None)
+
+    def test_the_time_of_a_step_covers_its_own_limits(self):
+        """Neon, round 9: the reservation first reads the free space, maybe in two ways."""
+        limits = []
+
+        def ran(*_args, timeout, **_kwargs):
+            limits.append(timeout)
+            return subprocess.CompletedProcess([], 0, "999999\n", "")
+
+        def total(step, *args):
+            limits.clear()
+            step(*args)
+            return sum(limits)
+        entry = {"ssh": "deploy@example.invalid"}
+        diagnostics = inspect.signature(hosting_cmd.remote.remote_diagnostics).parameters["timeout"].default
+        with patch.object(hosting_cmd.remote, "ssh_run", side_effect=ran), \
+                patch.object(hosting_cmd, "_remote_checked", side_effect=ran), \
+                patch.object(hosting_cmd.remote, "control_ready", return_value=True), \
+                patch.object(hosting_cmd.remote, "remote_diagnostics", side_effect=RuntimeError("no answer")):
+            reserve = total(hosting_cmd._prepare_host_apply, entry, "/home/x",
+                            {"deploy": {}, "project": "acme", "environment": "staging"})
+            folder = total(hosting_cmd._ensure_host_source, entry, "/home/x", "acme")
+        self.assertEqual((reserve, folder), (90, 60))
+        self.assertEqual(max(reserve + diagnostics, folder), hosting_cmd._ROUTE_STEP_SECONDS)
+        with patch.object(nginx, "_ssh", side_effect=ran), patch.object(nginx, "route_marker", return_value="x"), \
+                patch.object(nginx, "_probe_host", return_value="example.invalid"):
+            limits.clear()
+            nginx.reconcile_route(entry, ROUTE, "server {}\n")
+            with contextlib.suppress(nginx.FrontDoorError):
+                nginx.read_route_strict(entry, ROUTE)
+        self.assertEqual(sum(limits), hosting_cmd._ROUTE_CLOSURE_SECONDS)
+        # Caddy: the file, the transaction and the read.
+        self.assertLess(30 + hosting_cmd._CADDY_TRANSACTION_TIMEOUT_SECONDS + 30, hosting_cmd._ROUTE_CLOSURE_SECONDS)
+
+    def test_a_private_subtree_push_leaves_time_to_restore_its_route(self):
+        fixture = self.fixture("public", nested=True)
+        with self.in_a_job(fixture, [400]):
+            fixture.apply()
+        self.assertEqual(fixture.push.call_args.kwargs["source_ref"], fixture.deployed_commit)
+        self.assertEqual(fixture.push.call_args.kwargs["push_timeout"], 400 - hosting_cmd._ROUTE_RESTORE_SECONDS)
+
+    def test_a_failed_route_restore_still_releases_the_reserve(self):
+        from sandbox.core import _remote
+        for release_error in (None, "the server is gone"):
+            with self.subTest(release=release_error):
+                fixture = self.fixture("public")
+                fixture.patch.object(hosting_cmd, "_prepare_host_apply", return_value="/reserve")
+                release = fixture.patch.object(hosting_cmd, "_release_host_apply_reservation",
+                                               side_effect=RuntimeError(release_error) if release_error else None)
+                fixture.restore_edge.side_effect = RuntimeError("caddy reload failed")
+                fixture.patch.object(_remote, "remote_push_timeout_for_current_job",
+                                     side_effect=[90, 60, 30, 30, 30, _remote.RemotePushNoTime(1)])
+                with self.assertRaises(hosting.HostingError) as raised:
+                    fixture.apply()
+                release.assert_called_once_with(fixture.entry, "/reserve")
+                fixture.push.assert_not_called()
+                message = str(raised.exception)
+                self.assertIn("was not sent: this job ends in 1 second", message)
+                self.assertIn("route restore: caddy reload failed", message)
+                self.assertEqual("rollback-space cleanup: the server is gone" in message, bool(release_error))
+                self.assert_denies(self.live["route"])
+
+    def test_a_private_apply_needs_time_to_restore_its_route(self):
+        for private, expected in ((True, []), (False, ["push"])):
+            with self.subTest(private=private):
+                fixture = self.fixture("public", private=private)
+                with patch("sandbox.jobs.owner_evidence.current_job_remaining_seconds", return_value=60), \
+                        patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": fixture.context["job_id"]}):
+                    if private:
+                        with self.assertRaisesRegex(RuntimeError, "leaves no time for a push"):
+                            fixture.apply()
+                    else:
+                        fixture.apply()
+                        self.assertEqual(fixture.push.call_args.kwargs["push_timeout"], 45)
+                self.assertEqual(self.calls(fixture)[:1], expected)
 
     def test_an_unmarked_route_that_looks_private_is_not_put_back(self):
         """Only a route Sandbox rendered private and nobody changed counts as private."""

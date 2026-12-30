@@ -2,6 +2,8 @@ import argparse
 import contextlib
 import io
 import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -105,6 +107,40 @@ class TestUpJson(unittest.TestCase):
             payload["recovery"]["command"],
             "./sb down --instance demo && ./sb up --instance demo",
         )
+
+    def test_up_json_remains_parseable_across_file_and_network_retries(self):
+        def failed(text):
+            return SimpleNamespace(returncode=1, stdout="", stderr=text)
+        calls = []
+
+        def alternating(*args, **_kwargs):
+            # The file disappears again before every second start.
+            self.assertLess(len(calls), 10, "the recoveries repeat")
+            calls.append(args)
+            if len(calls) % 2:
+                path.unlink(missing_ok=True)
+                return failed(f"open {path}: no such file or directory")
+            return failed("network sandbox-demo_default not found")
+
+        def render(_cfg):
+            print("rendering progress")
+            path.write_text("services: {}\n")
+
+        output, errors = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.yml"
+            with patch.object(lifecycle, "compose", side_effect=alternating), \
+                 patch.object(lifecycle, "compose_file", return_value=path), \
+                 patch.object(lifecycle, "load_config", return_value={}), \
+                 patch.object(lifecycle, "write_compose_files", side_effect=render) as rendered, \
+                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors), \
+                 self.assertRaises(SystemExit):
+                lifecycle._compose_up("demo", ("wp",), quiet=True, json_output=True)
+
+        self.assertEqual(json.loads(output.getvalue())["error"]["code"], "compose_up_failed")
+        rendered.assert_called_once()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(["--force-recreate" in call for call in calls], [False, False, True])
 
 
 if __name__ == "__main__":

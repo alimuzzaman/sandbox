@@ -76,7 +76,7 @@ class ShapeGuardTests(unittest.TestCase):
         job = shapes.VERB_SOURCES["job.exec"][0]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "src"
-            for path in shapes.verb_files("job.exec"):
+            for path in {item for verb in shapes.VERB_SOURCES for item in shapes.verb_files(verb)}:
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_text("ARGV = ['job-start']\n")
             manifest = Path(tmp) / "shapes.json"
@@ -399,6 +399,23 @@ class ShapeGuardTests(unittest.TestCase):
         manifest = shapes.read_manifest()
         if manifest["spoken"] == 41:
             self.assertEqual(manifest["verbs"]["job.exec"]["since"], 40)
+
+    def test_server_cli_minimum_covers_the_job_transport_and_ignores_only_local_waits(self):
+        """Decision 0030: joined ``host`` jobs depend on every job.exec source."""
+        self.assertLessEqual(set(shapes.verb_files("job.exec")), set(shapes.verb_files("server.cli")))
+        path = "sandbox/application/server_cli.py"
+        local = ["_dispatch_server_cli_selected:budget={budget_seconds}",
+                 "_dispatch_server_cli_selected:budget#2={budget_seconds}",
+                 "_dispatch_server_cli_selected:budget#3={deadline}",
+                 "dispatch_server_cli:budget={budget_seconds}", "budget_seconds", "deadline"]
+        digest = lambda keys: shapes.verb_digest({path: keys}, "server.cli")
+        before = ["read_current_server_owner:read[marker]"]
+        self.assertEqual(digest(before), digest(before + local))
+        self.assertNotEqual(digest(before), digest(before + ["deadline"]))
+        self.assertNotEqual(digest(before), digest(before + local + ["submit:payload={deadline}"]))
+        manifest = shapes.read_manifest()
+        if manifest["spoken"] == 41:
+            self.assertEqual(manifest["verbs"]["server.cli"]["since"], 40)
 
     def test_a_new_cli_flag_in_a_verb_source_moves_its_minimum(self):
         """Argv is not a payload key, but a newer flag sent to an older

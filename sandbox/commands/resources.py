@@ -544,11 +544,8 @@ def _routine_strict_refusal(remote: str, adapter) -> dict | None:
     ok, _ = admitted(status)
     if ok:
         return None
-    return _routine_refusal(
-        remote, "runtime_revision_mismatch",
-        "strict runtime mode requires the remote runtime at this checkout's "
-        f"revision; run `sb remote service migrate {remote} --confirm` first",
-    )
+    from sandbox.resources.runtime_mismatch import mismatch_message
+    return _routine_refusal(remote, "runtime_revision_mismatch", mismatch_message(status, remote))
 
 
 def _routine_envelope(remote: str | None, *, ok: bool, status: str,

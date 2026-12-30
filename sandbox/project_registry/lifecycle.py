@@ -21,6 +21,8 @@ _roots = threading.local()
 
 WAIT_MESSAGE = 'waiting for another instance operation'
 PROJECT_WAIT_MESSAGE = 'waiting for another instance operation on this project'
+PORTS_WAIT_MESSAGE = ('waiting for another project\'s instance to finish starting '
+                      '(new instances on this machine start one at a time)')
 DEFAULT_WAIT_SECONDS = 120.0
 
 
@@ -122,7 +124,8 @@ def project_writer(root, directory=None):
         except BlockingIOError:
             # Same-project operations serialize by design and may take as long
             # as a Compose up; say so instead of waiting silently.
-            print(PROJECT_WAIT_MESSAGE, file=sys.stderr, flush=True)
+            print(PORTS_WAIT_MESSAGE if Path(root).name == '.instance-ports'
+                  else PROJECT_WAIT_MESSAGE, file=sys.stderr, flush=True)
             fcntl.flock(handle, fcntl.LOCK_EX)
         held.add(canonical)
         try:

@@ -387,6 +387,48 @@ exact-match output redaction before launch, but transformed, encoded, fragmented
 or remotely logged forms may escape redaction. Redaction is defense in depth,
 not permission to run an untrusted child.
 
+### What pattern redaction leaves alone
+
+Besides exact values, output is searched for credential shapes: a value after a
+name such as `token`, `secret` or `password`, known key prefixes, private keys,
+login headers and URLs. In the text of a log, the harmless shapes below stay
+readable: job, `sb run`, `sb host` and deploy logs, their digests and tails, and
+the output of a child of `sb secrets run`. Exact registered values are hidden
+even there.
+
+- After a name with `token`, `secret` or a key word: a number of up to three
+  digits, up to two letters, or `missing`, `present`, `set`, `unset`, `true`,
+  `false`, `none` or `failed`, alone at the end of its line. This does not
+  apply to names with `pass`, `pwd`, `cookie`, `credential`, `authorization`,
+  `basic_auth`, `pin`, `otp`, `cvv` or `cvc`: people choose short values there.
+- A line of `=` signs, or a marker such as `===END file===`, on the line after
+  such a name.
+- An AWS or Google key prefix inside an unbroken base64 run, at least 64
+  characters in. Base64 wrapped into short lines can still be changed by
+  chance: write it on one line (`base64 -w0`) and check a digest.
+- `task-`, `disk-`, `risk-`, `desk-` or `mask-` followed by three or more short
+  lower-case words or numbers.
+
+A URL that cannot be parsed, such as `https://[host]/`, is replaced by
+`[REDACTION_FAILED]` together with the rest of its line, because nothing tells
+where it ends. The text before it and the other lines are kept. Digests and
+commit ids after a secret-like name stay hidden, because a digest can identify a
+weak value. Put another word before the value.
+
+Everything else that Sandbox writes, such as error messages, job and delivery
+records, and the notes and file names that `sb run` prints around a log, hides
+these shapes too.
+
+Command arguments, request IDs, fragment names and
+content, source paths and the checkout path of a remote runtime pin are
+refused when they have one of these shapes, also inside a URL query:
+an older remote refuses them, and for a job it does so only after the source was
+uploaded. For `sb secrets run`, use `--key KEY --destination DEST` instead of
+`--secret KEY=DEST` when the command itself runs as a durable job.
+
+A job log is redacted by the server that runs the job, before it is stored.
+Update that remote to get this in its new job logs.
+
 For MCP, arbitrary commands are prohibited. `secret_source_info` performs only
 the metadata-only file probe above. `secret_use_profile` accepts only a
 registered reviewed profile whose source, key, direct argv, destination, output

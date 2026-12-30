@@ -63,8 +63,8 @@ def _printable(value: str) -> bool:
 
 
 def _secret_free(value: str) -> bool:
-    from sandbox.services.redaction import redact_text
-    return redact_text(value) == value
+    from sandbox.services.redaction import is_credential_free
+    return is_credential_free(value)
 
 
 def purpose_for(command: str, checkout: str) -> str:

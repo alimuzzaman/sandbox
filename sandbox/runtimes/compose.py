@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from sandbox.config.instance_lifecycle import normalize_instance_lifecycle
+from sandbox.services.compose_ps import compose_ps_rows
 
 from .base import OperationRequest, OperationResult, RuntimeDependencies
 
@@ -297,7 +298,7 @@ class ComposeAdapter:
         def compose_config(_instance: str) -> dict:
             result = self.dependencies.process.run(
                 ["docker", "compose", *base, "config", "--format", "json"],
-                cwd=descriptor["root"], timeout=30)
+                cwd=descriptor["root"], timeout=30, json_output=True)
             if result.returncode != 0:
                 raise RuntimeError("Compose config failed before range allocation")
             return json.loads(result.stdout)
@@ -335,7 +336,7 @@ class ComposeAdapter:
                 "adapter": self.adapter_id, "service": service, "uid": uid, "gid": gid}
         config = self.dependencies.process.run(
             ["docker", "compose", *project_args, "config", "--format", "json"],
-            cwd=descriptor["root"], timeout=30,
+            cwd=descriptor["root"], timeout=30, json_output=True,
         )
         try:
             volumes = json.loads(config.stdout or "{}")["services"][service].get("volumes") or []
@@ -483,6 +484,23 @@ class ComposeAdapter:
             receipt = lookup_creation_receipt(record, context, expected)['creation_receipt']
             return OperationResult(result.ok, result.operation, result.project_root,
                 result.project_kind, dict(result.data, creation_receipt=receipt))
+
+    def _service_state(self, project_args: list[str], root: str, service: str) -> str:
+        """`web is exited (exit code 1)` for a service that is not healthy."""
+        try:
+            result = self.dependencies.process.run(
+                ["docker", "compose", *project_args, "ps", "-a", "--format", "json", service],
+                cwd=root, timeout=30)
+            rows, _readable = compose_ps_rows(result.stdout)
+        except (OSError, TypeError, ValueError):
+            rows = []
+        row = next((item for item in rows if item["Service"] == service), None)
+        if row is None:
+            return f"the state of {service} could not be read"
+        state = f"{service} is {row['State']}"
+        if row["State"] == "running":
+            return state + " but its health path did not answer"
+        return state + f" (exit code {row.get('ExitCode', 'unknown')})"
 
     def _pull_missing_images(self, descriptor: dict[str, Any]) -> float:
         """Download the images a start needs, without a port; return the seconds it took.
@@ -640,7 +658,27 @@ class ComposeAdapter:
                 cwd=descriptor["root"], timeout=30,
             )
             detail = "\n".join(part.strip() for part in (logs.stderr, logs.stdout) if part.strip())[-4096:]
-            message = "generic Compose service did not pass its health check"
+            if record is None:
+                # Keep a handle on the started stack, so status, logs and
+                # delete work on it and the next ensure reuses its port.
+                self.registry.registry_put(
+                    descriptor["root"], label=request.label, instance=runtime_id,
+                    kind="compose", adapter=self.adapter_id, service=service,
+                    http_port=http_port, url=url, health_path=descriptor["health_path"],
+                    framework=descriptor.get("framework"), status="pending",
+                    instanceLifecycle=descriptor["instanceLifecycle"])
+            elif record.get("status") != "pending":
+                # An earlier `ready` is no longer true; the rest still is.
+                self.registry.registry_put(descriptor["root"], **{
+                    **{key: value for key, value in record.items() if key != "root"},
+                    "label": request.label, "status": "pending"})
+            message = ("generic Compose service did not pass its health check: "
+                       f"{self._service_state(project_args, descriptor['root'], service)}. "
+                       f"The stack is kept as instance {runtime_id!r}: read "
+                       f"`sb logs --instance {runtime_id}`, fix the service, then rerun ensure")
+            if not detail:
+                message += (f". Reading its log failed with exit code {logs.returncode}"
+                            if logs.returncode else ". The service printed nothing to its log")
             raise RuntimeError(f"{message}:\n{detail}" if detail else message)
 
         if op == "status":

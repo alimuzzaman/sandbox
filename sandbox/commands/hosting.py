@@ -3109,7 +3109,7 @@ def _read_host_logs(validated: dict, entry: dict, *, lines: int, service: str | 
         chunks.append(safe_output(logs, lines=lines, by_service=True))
     if not chunks:
         chunks.append("[no declared services found in deployed compose configuration]\n")
-    return remote.redact_text("".join(chunks))
+    return remote.redact_text("".join(chunks), shown_log=True)
 
 
 def _host_logs_unavailable(args, exc: Exception) -> None:
@@ -3860,10 +3860,19 @@ def _control_dns_failure(exc: BaseException) -> str:
     return ""
 
 
-def _target_identity_unavailable(exc: BaseException) -> RecoveryAuthorityError:
+def _identity_failure(exc: BaseException, remote_name: str) -> str:
+    """The cause of a failed identity read, from fixed texts; never the error's own."""
     detail = _control_dns_failure(exc)
+    if detail:
+        return detail
+    from sandbox.application.server_cli_exec_cause import CAUSES, failure_cause
+    return (f"{CAUSES[failure_cause(exc)].text} ({type(exc).__name__}); check it with "
+            f"`{shlex.join(['./sb', 'remote', 'service', 'status', remote_name])}`")
+
+
+def _target_identity_unavailable(exc: BaseException, remote_name: str) -> RecoveryAuthorityError:
     return RecoveryAuthorityError(
-        "recovery_target_identity_unavailable" + (f": {detail}" if detail else ""))
+        f"recovery_target_identity_unavailable: {_identity_failure(exc, remote_name)}")
 
 
 def _authenticated_machine_identity(remote_name: str, *, allow_partial: bool = False) -> str:
@@ -3878,9 +3887,9 @@ def _authenticated_machine_identity(remote_name: str, *, allow_partial: bool = F
     except RemoteProtocolError as exc:
         if exc.code == "remote_runtime_revision_mismatch":
             raise
-        raise _target_identity_unavailable(exc) from exc
+        raise _target_identity_unavailable(exc, remote_name) from exc
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise _target_identity_unavailable(exc) from exc
+        raise _target_identity_unavailable(exc, remote_name) from exc
 
 
 @contextmanager
@@ -4102,12 +4111,12 @@ def _host_recovery_eligibility(validated: dict, remote_name: str, *, apply_args=
         if exc.code == "remote_runtime_revision_mismatch":
             failures.append("remote_runtime_revision_mismatch")
         else:
-            identity_error = _control_dns_failure(exc)
-            failures += (["control_dns_record_missing"] if identity_error else [])
+            identity_error = _identity_failure(exc, remote_name)
+            failures += (["control_dns_record_missing"] if _control_dns_failure(exc) else [])
             failures.append("recovery_target_identity_unavailable")
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
-        identity_error = _control_dns_failure(exc)
-        failures += (["control_dns_record_missing"] if identity_error else [])
+        identity_error = _identity_failure(exc, remote_name)
+        failures += (["control_dns_record_missing"] if _control_dns_failure(exc) else [])
         failures.append('recovery_target_identity_unavailable')
     try:
         _validate_apply_source(validated)
@@ -6914,7 +6923,7 @@ def _restore_edge_fail_closed(edge, name: str, previous: str | None, *, validate
 
 
 def _close_route_for_private_apply(edge, name: str, *, validated: dict, runtime: dict,
-                                   log_path: str | None = None) -> dict | None:
+                                   before_change=lambda: None, log_path: str | None = None) -> dict | None:
     """Put a deny route in front of a ``share.private`` target before anything changes.
 
     Runs before the deployed checkout is updated: a public route left in place would
@@ -6922,7 +6931,9 @@ def _close_route_for_private_apply(edge, name: str, *, validated: dict, runtime:
     name, gate included, answers 404) is installed with a forced validate and reload
     and, on nginx, proven loaded by its own marker; it owns the hostnames, so no
     default or catch-all server can answer for them. The current route is read
-    strictly first (a failed read is not "no route"). Returns ``{"baseline": route}``,
+    strictly first (a failed read is not "no route"). ``before_change`` runs after that
+    read, right before the deny route is installed, and may still refuse, with its own
+    error. Returns ``{"baseline": route}``,
     the route a failed apply may put back: the current route when it is a marked
     private route, otherwise the deny route. Returns None for a public manifest.
     Raises, before any change but the deny route, when the closure is not confirmed.
@@ -6930,15 +6941,19 @@ def _close_route_for_private_apply(edge, name: str, *, validated: dict, runtime:
     from sandbox.hosting import login_service as login
     if not login.is_private(validated.get("login_service")):
         return None
+    unconfirmed = ("private_route_closure_failed: the deny route could not be confirmed before "
+                   "the private apply; the deployment was not changed: ")
     try:
         current = edge.read_strict(name)
         deny = edge.deny_route(validated, runtime, name, current)
+    except Exception as exc:
+        raise hosting.HostingError(f"{unconfirmed}{exc}") from exc
+    before_change()
+    try:
         edge.reconcile(name, deny, log_path=log_path)
         installed = edge.read_strict(name)
     except Exception as exc:
-        raise hosting.HostingError(
-            f"private_route_closure_failed: the deny route could not be confirmed before "
-            f"the private apply; the deployment was not changed: {exc}") from exc
+        raise hosting.HostingError(f"{unconfirmed}{exc}") from exc
     if installed != deny:
         raise hosting.HostingError(
             "private_route_closure_failed: the front door route changed during closure; "
@@ -7036,6 +7051,9 @@ def _validate_apply_source(validated: dict) -> str:
         if status.stdout.strip():
             raise hosting.HostingError(
                 f"{validated['environment']} requires a clean working tree"
+                f"{remote.changed_files_text(status.stdout)}; an apply "
+                "deploys the commit only, so commit these files, move them out of the checkout or "
+                "add them to .gitignore"
             )
     return branch
 
@@ -7385,6 +7403,15 @@ def _apply_host(validated: dict, entry: dict, remote_name: str, runtime: dict, *
                 _release_host_apply_lease(entry, lease)
 
 
+# Of a job's time, for a private target: what stays to put its closed route back, the
+# limits of one step between the closure and the push (the longer one: two reads of the
+# free space, then the reservation), and the limits of the closure itself (nginx:
+# staging, transaction and read; Caddy takes less).
+_ROUTE_RESTORE_SECONDS = 60
+_ROUTE_STEP_SECONDS = 100
+_ROUTE_CLOSURE_SECONDS = 270
+
+
 def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime: dict,
                 state: dict, allow_zone_ssl_change: bool, branch: str,
                 progress=None, recovery_repository=None,
@@ -7397,6 +7424,14 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     from sandbox.delivery.context import require_delivery_capabilities
     require_delivery_capabilities(['delivery_outcomes_v1',
         'ordinary_recovery_admission_v1', 'ordinary_source_artifact_v1'])
+    from sandbox.hosting import login_service
+    from sandbox.hosting.server_cli_target import require_push_time
+    # A private target's route closes before the push, and may have to be opened again. So
+    # the closure, and each step after it, starts only with time for itself and for that.
+    private = login_service.is_private(validated.get("login_service"))
+    keep_seconds = _ROUTE_RESTORE_SECONDS if private else 0
+    closure_seconds = keep_seconds + _ROUTE_CLOSURE_SECONDS if private else 0
+    require_push_time(entry, closure_seconds)
     from sandbox.hosting.phase_timing import PhaseClock
     # Phase names are fixed identifiers, so the unredacted progress is safe here.
     clock = PhaseClock(progress)
@@ -7440,7 +7475,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         require_clean = validated["deploy"]["require_clean"]
         if require_clean and (diff or untracked):
             raise hosting.HostingError(
-                f"{validated['environment']} working tree changed before source staging")
+                f"{validated['environment']} working tree changed before source staging"
+                f"{remote.changed_files_text(diff_text=diff, untracked=untracked)}")
         source_snapshot = remote.snapshot_dirty_overlay(
             validated["project_root"], diff, untracked,
             max_files=_HOST_SOURCE_SNAPSHOT_MAX_FILES,
@@ -7504,6 +7540,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         raise hosting.HostingError(
             "blue_green_ineligible: a private target closes its route first; "
             "use deploy.strategy auto or in-place")
+    # Again after the admission.
+    require_push_time(entry, closure_seconds)
     if before_effects is not None:
         before_effects()
     clock.lap("edge_preflight")
@@ -7517,40 +7555,67 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     # updates the working tree), a private target's names are DNS-only and answer 404
     # behind a confirmed deny route.
     _refuse_proxied_records_for_private(client, validated, runtime)
-    from sandbox.hosting import login_service as _login
-    if _login.is_private(validated.get("login_service")):
+    def before_closure():
+        # The checks above and the read of the route can take long. Without enough time
+        # left, the route would close and nothing could open it again before the job ends.
+        require_push_time(entry, closure_seconds)
         # The closure changes the front door: record that before it runs.
         attempt.checkpoint('source', 'edge_apply')
     private_closure = _close_route_for_private_apply(
-        edge, caddy_name, validated=validated, runtime=runtime)
+        edge, caddy_name, validated=validated, runtime=runtime, before_change=before_closure)
     # The route a failed apply puts back, read (and verified byte for byte) before
     # any source, space or state effect, so a refused read changes nothing.
     previous_caddy = (private_closure["baseline"] if private_closure is not None
                       else edge.read_previous(caddy_name))
     clock.lap("source_push")
     attempt.checkpoint('source', 'source_publish')
-    reservation = _prepare_host_apply(entry, home, validated)
+    reservation = None
+
+    def before_step():
+        if private_closure is not None:
+            require_push_time(entry, keep_seconds + _ROUTE_STEP_SECONDS)
     try:
-        # Publish only after the rollback reservation is visible to guarded source cleanup.
-        target = _ensure_host_source(entry, home, validated["project"])
-    except Exception:
+        before_step()
+        reservation = _prepare_host_apply(entry, home, validated)
+        before_step()
         try:
-            _release_host_apply_reservation(entry, reservation)
-        except Exception as cleanup_error:
-            raise hosting.HostingError(
-                f"host staging failed; rollback-space cleanup failed: {cleanup_error}"
-            ) from cleanup_error
+            # Publish only after the rollback reservation is visible to guarded source cleanup.
+            target = _ensure_host_source(entry, home, validated["project"])
+        except Exception:
+            try:
+                _release_host_apply_reservation(entry, reservation)
+            except Exception as cleanup_error:
+                raise hosting.HostingError(
+                    f"host staging failed; rollback-space cleanup failed: {cleanup_error}"
+                ) from cleanup_error
+            raise
+        if source_artifact['kind'] == 'git_subtree':
+            sha = push_host_commits(entry, source_checkout, target, branch,
+                source_ref=published_commit, resolved_sha=published_commit, keep_seconds=keep_seconds)
+        else:
+            # A stack publishes to the immutable sandbox-source-<sha> ref, so a
+            # force-pushed PR branch never reads as a diverged deploy branch.
+            stack_source = bool(validated.get("stack"))
+            sha = push_host_commits(entry, validated['project_root'], target,
+                None if stack_source else branch,
+                resolved_sha=published_commit, source_root=None, allow_detached=stack_source,
+                keep_seconds=keep_seconds)
+    except remote.RemotePushNoTime as exc:
+        # Nothing was sent, so the deployment that the closed route hides is unchanged.
+        # Its route goes first: the job may end before the second step.
+        failures = []
+        for label, undo in (
+                ("route restore", lambda: private_closure is not None and _restore_edge_fail_closed(
+                    edge, caddy_name, previous_caddy, validated=validated, new_edge_live=False,
+                    log_path=None)),
+                ("rollback-space cleanup", lambda: _release_host_apply_reservation(entry, reservation))):
+            try:
+                undo()
+            except Exception as cleanup_error:
+                failures.append(f"{label}: {cleanup_error}")
+        if failures:
+            raise hosting.HostingError(f"{exc}; " + "; ".join(failures)) from exc
         raise
-    if source_artifact['kind'] == 'git_subtree':
-        sha = push_host_commits(entry, source_checkout, target, branch,
-            source_ref=published_commit, resolved_sha=published_commit)
-    else:
-        # A stack publishes to the immutable sandbox-source-<sha> ref, so a
-        # force-pushed PR branch never reads as a diverged deploy branch.
-        stack_source = bool(validated.get("stack"))
-        sha = push_host_commits(entry, validated['project_root'], target,
-            None if stack_source else branch,
-            resolved_sha=published_commit, source_root=None, allow_detached=stack_source)
     if sha != published_commit:
         _release_host_apply_reservation(entry, reservation)
         raise _HostSourceArtifactError('source_artifact_mismatch')
@@ -10634,13 +10699,30 @@ def _cmd_host_forget(args) -> None:
         raise SystemExit(1)
 
 
+def _refuse_destroy(args, exc: Exception) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": False, "code": getattr(exc, "code", "host_destroy_failed"),
+                          "error": str(exc)}, sort_keys=True))
+        raise SystemExit(1)
+    die(str(exc))
+
+
+def destroy_target(args) -> tuple[str, str]:
+    """The project and environment of ``host destroy --target``, or its refusal."""
+    from sandbox.hosting import destroy
+    try:
+        return destroy.parse_target(getattr(args, "target", None) or "")
+    except destroy.DestroyError as exc:
+        _refuse_destroy(args, exc)
+
+
 def _cmd_host_destroy(args) -> None:
     """Remove one hosted target from recorded state; dry run without --confirm."""
     from sandbox.hosting import destroy
     if not getattr(args, "remote", None):
         die("host destroy requires --remote and --target <project>/<environment>")
+    project, environment = destroy_target(args)
     try:
-        project, environment = destroy.parse_target(getattr(args, "target", None) or "")
         entry = host_target(args.remote)
         if not entry:
             die(f"no remote named '{args.remote}'")
@@ -10659,11 +10741,7 @@ def _cmd_host_destroy(args) -> None:
     except TimeoutError:
         die("another host operation owns this target")
     except (hosting.HostingError, cloudflare.CloudflareError) as exc:
-        if args.json:
-            print(json.dumps({"ok": False, "code": getattr(exc, "code", "host_destroy_failed"),
-                              "error": str(exc)}, sort_keys=True))
-            raise SystemExit(1)
-        die(str(exc))
+        _refuse_destroy(args, exc)
     if args.json:
         print(json.dumps({"ok": True, "confirmed": bool(args.confirm), **result}, sort_keys=True))
     else:
@@ -10762,19 +10840,24 @@ def cmd_host(cfg, args) -> None:
         die(str(exc))
 
 
+def refuse_missing_selectors(args, missing: list[str]) -> None:
+    """Refuse ``recover`` or ``retire-delivery`` without an explicit target."""
+    if args.action == "retire-delivery":
+        die("host retire-delivery requires explicit " + " and ".join(missing) +
+            "; no delivery record was opened")
+    if getattr(args, "json", False):
+        _recovery_selector_refusal(args, missing)
+    die("host recover requires explicit " + " and ".join(missing) +
+        "; no manifest, target, or writer was opened")
+
+
 def _cmd_host(cfg, args) -> None:
-    if getattr(args, "inbox", False) and args.action != "share":
-        die("--inbox is only accepted by `host share`")
-    if getattr(args, "permanent", False):
-        if args.action != "login-url":
-            die("--permanent is only available with host login-url")
-        if os.environ.get("SANDBOX_DURABLE_JOB_ID"):
-            die("a durable job stores its output, and a permanent login link must not land there")
-    if getattr(args, "reallocate_loopback_port", None) is not None:
-        if (args.action != "apply" or getattr(args, "plan", False)
-                or not getattr(args, "original_request_id", None)
-                or getattr(args, "expected_generation", None) is None):
-            die("--reallocate-loopback-port requires host apply, --original-request-id and --expected-generation")
+    from sandbox.hosting.command_options import (
+        action_option, all_option, follow_only_option, misplaced_option, misplaced_subaction, missing_selectors)
+    if refusal := misplaced_option(args):
+        die(refusal)
+    if getattr(args, "permanent", False) and os.environ.get("SANDBOX_DURABLE_JOB_ID"):
+        die("a durable job stores its output, and a permanent login link must not land there")
     if args.action == "exec":
         from sandbox.commands.host_exec import cmd_host_exec
         cmd_host_exec(args)
@@ -10795,10 +10878,8 @@ def _cmd_host(cfg, args) -> None:
         from sandbox.commands.host_follow import cmd_host_follow
         cmd_host_follow(args)
         return
-    if any(getattr(args, field, None) is not None
-           for field in ("follow_repo", "stack_template", "prepare", "prepare_timeout", "attempt", "missing_ok")):
-        die("--repo, --stack-template, --prepare, --prepare-timeout, --attempt and --missing-ok "
-            "are only accepted by `host follow`")
+    if refusal := follow_only_option(args):
+        die(refusal)
     if args.action == "login-url" and getattr(args, "remote", None):
         # A joined remote records its targets on the server: mint there.
         from sandbox.hosting import server_login_url
@@ -10808,50 +10889,27 @@ def _cmd_host(cfg, args) -> None:
             return
         if _login_url_for_controller_stack(args, joined_entry):
             return
-    if getattr(args, "stack", None) is not None or getattr(args, "share_path", None) is not None \
-            or getattr(args, "share_id", None) is not None or getattr(args, "entry", None) is not None:
-        die("--stack, --path, --entry and a link id are only accepted by `host share`")
-    if getattr(args, "tailnet_hostname", None) is not None:
-        die("a hostname argument is only accepted by `host tailnet-name`")
-    if getattr(args, "exec_argv", None) is not None:
-        die("arguments after -- are only accepted by `host exec`")
-    if getattr(args, "initializer", None) is not None and args.action != "diagnose":
-        die("--initializer is only available with `host diagnose`")
+    if refusal := action_option(args):
+        die(refusal)
     image_action = getattr(args, "image_action", None)
-    if getattr(args, "local_images", None) is not None and args.action != "apply":
-        die("--local-images is only available with `host apply`")
-    for value, expected, label in (
-            (getattr(args, "revision", None), "build-local", "--revision"),
-            (getattr(args, "receipt", None), "push-local", "--receipt"),
-            (getattr(args, "artifact_timeout", None), "push-local", "--artifact-timeout"),
-            (getattr(args, "upload_streams", None), "push-local", "--upload-streams")):
-        if value is not None and image_action != expected and not (label == "--receipt" and image_action == "storage-admission"):
-            die(f"{label} is only available with `host image {expected}`")
     if getattr(args, "timeout", None) is not None \
             and image_action not in {"build-local", "push-local"}:
         die("--timeout is only available with `host image build-local` or `push-local`")
+    if refusal := misplaced_subaction(args):
+        die(refusal)
     if image_action == "storage-admission":
-        if args.action != "image":
-            die("storage-admission is only available with `host image`")
         _cmd_host_image_storage_admission(args)
         return
     if image_action == "build-local":
-        if args.action != "image":
-            die("build-local is only available with `host image`")
         _cmd_host_image_build_local(args)
         return
     if image_action == "push-local":
-        if args.action != "image":
-            die("push-local is only available with `host image`")
         _cmd_host_image_push_local(args)
         return
     if args.action == "image" and getattr(args, "image_action", None) == "verify":
         _cmd_host_image_verify(args)
         return
-    stack_actions = {"up", "list", "down", "ttl", "sweep", "reap", "limits"}
-    if args.action == "stack" or image_action in stack_actions:
-        if args.action != "stack" or image_action not in stack_actions:
-            die("use `sb host stack up|list|down|ttl|sweep|reap|limits`")
+    if args.action == "stack":
         from sandbox.commands.host_stack import cmd_host_stack
         args.stack_action = image_action
         cmd_host_stack(args)
@@ -10891,28 +10949,14 @@ def _cmd_host(cfg, args) -> None:
         if missing:
             die("host image requires explicit " + ", ".join(missing) +
                 "; no manifest or state was opened")
-    if args.action in {"recover", "retire-delivery"} and not (
-            args.action == "retire-delivery"
-            and (getattr(args, "target", None) or getattr(args, "name", None))):
-        missing = []
-        if not isinstance(getattr(args, "project_dir", None), str) or not args.project_dir.strip():
-            missing.append("--project-dir")
-        if not isinstance(getattr(args, "environment", None), str) or not args.environment.strip():
-            missing.append("--environment")
-        if missing:
-            if args.action == "retire-delivery":
-                die("host retire-delivery requires explicit " + " and ".join(missing) +
-                    "; no delivery record was opened")
-            if getattr(args, "json", False):
-                _recovery_selector_refusal(args, missing)
-            die("host recover requires explicit " + " and ".join(missing) +
-                "; no manifest, target, or writer was opened")
+    if missing := missing_selectors(args):
+        refuse_missing_selectors(args, missing)
     if getattr(args, "all", False) and args.action == "status":
         _cmd_host_status_all(args)
         return
+    if refusal := all_option(args):
+        die(refusal)
     if getattr(args, "all", False):
-        if args.action != "validate":
-            die("--all is only valid with `host validate`; no command was executed")
         if getattr(args, "environment", None):
             die("--all cannot be combined with --environment; no command was executed")
         try:
@@ -11076,15 +11120,15 @@ def _cmd_host(cfg, args) -> None:
             die(str(exc))
         eligibility = _host_recovery_eligibility(validated, args.remote, apply_args=args)
         if eligibility.get("code") == "remote_runtime_revision_mismatch":
-            eligibility["remedies"] = _runtime_mismatch_remedies(args.remote)
+            eligibility["message"], eligibility["remedies"] = _runtime_mismatch_details(args.remote)
         if not eligibility["eligible"]:
             if args.json:
                 print(json.dumps({"ok": False, **eligibility}, sort_keys=True))
                 raise SystemExit(1)
             if eligibility["code"] == "remote_runtime_revision_mismatch":
-                die(eligibility["code"] + "; controller runtime revision does not match remote; "
-                    "run from a checkout matching the remote revision (`./sb remote service status` "
-                    "shows it), or: " + "; then ".join(eligibility.get("remedies") or ()))
+                die(eligibility["code"] + "; " + eligibility["message"])
+            if eligibility["code"] in {"control_dns_record_missing", "recovery_target_identity_unavailable"}:
+                die(eligibility["code"] + "; " + eligibility["target_identity_error"])
             if eligibility["code"] == "recovery_job_evidence_unavailable":
                 die(eligibility["code"] + "; this durable job's own record could not be read from "
                     "the host's job registry before the admission deadline, so nothing was applied. "
@@ -11658,14 +11702,16 @@ def _host_predispatch_policy(args) -> bool:
             or (action in {"status", "diagnose"} and bool(getattr(args, "name", None) or getattr(args, "target", None))))
 
 
-def _runtime_mismatch_remedies(remote_name: str) -> list[str]:
-    """The shared spec 061 remedies for this remote's live verdict, never a blind
-    ``remote up``: that would overwrite a shared server's code line."""
+def _runtime_mismatch_details(remote_name: str) -> tuple[str, list[str]]:
+    """The refusal text and the shared spec 061 remedies for this remote's live
+    verdict, never a blind ``remote up``: that would overwrite a shared server's
+    code line."""
+    from sandbox.resources.runtime_mismatch import mismatch_message
     from sandbox.remote_runtime.refusal import remedies_for, remote_name_or_none
     from sandbox.remote_runtime.verdict import UNKNOWN, Verdict, admitted
     name = remote_name_or_none(remote_name)
     if name is None:
-        return []
+        return mismatch_message(None), []
     try:
         status = remote.remote_runtime_status_for_operation(remote.get_remote(name))
     except Exception:  # noqa: BLE001 -- an unreadable state is the unknown verdict
@@ -11673,7 +11719,8 @@ def _runtime_mismatch_remedies(remote_name: str) -> list[str]:
     _, state = admitted(status)
     if status is None:
         state = UNKNOWN
-    return remedies_for(Verdict(state, False, "host_apply_refused", None, None, None, None), name)
+    return (mismatch_message(status, name, state=state),
+            remedies_for(Verdict(state, False, "host_apply_refused", None, None, None, None), name))
 
 
 def _cmd_host_status_all(args) -> None:

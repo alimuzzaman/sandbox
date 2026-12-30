@@ -136,11 +136,13 @@ def check_argv(original: list[str]) -> None:
             raise HereRefusal("host_here_argv_invalid", f"{option} is reserved")
 
 
-def inner_argv(original: list[str], origin: str) -> list[str]:
-    """The command as a controller would send it: ``--here`` dropped, ``--remote`` the
-    origin, and ``--json`` always (the result is relayed from the job's last JSON line)."""
+def inner_argv(action: str, original: list[str], origin: str) -> list[str]:
+    """The command as a controller would send it: ``--here`` dropped, ``--timeout`` kept
+    only where the command accepts it, ``--remote`` the origin, and ``--json`` always
+    (the result is relayed from the job's last JSON line)."""
+    from sandbox.hosting.command_options import without_job_limit
     check_argv(original)
-    argv = list(original)
+    argv = without_job_limit(action, original)
     head = _head(argv)
     out, index = [], 0
     while index < head:
@@ -236,7 +238,8 @@ def _source_bindings(args, root: Path) -> tuple[list[str], str]:
         # The controller stages these, and the apply job refuses them
         # (recovery_source_dirty); refuse before staging anything.
         raise HereRefusal("host_here_source_dirty",
-                          f"{root} has uncommitted or untracked changes; commit or drop them first")
+                          f"{root} has uncommitted or untracked changes"
+                          f"{_remote.changed_files_text(diff_text=dirty, untracked=untracked)}; commit or drop them first")
     try:
         branch = _remote.current_branch(root, allow_detached=True)
     except RuntimeError:
@@ -282,7 +285,7 @@ def job_argv(args, original: list[str], *, owner, record: dict, capability: dict
     """``root`` is the folder the job runs in: a snapshot for stack up and apply
     (the caller's paths already relocated into it), the here folder otherwise."""
     origin = record["remote_name"]
-    argv = inner_argv(original, origin)
+    argv = inner_argv(args.action, original, origin)
     head = _head(argv)
     argv[head:head] = list(bindings)
     observed = capability.get("target_metadata") or {}
@@ -449,6 +452,22 @@ def _follow_child(result: dict, outer_id: str, *, view, sleep, clock) -> dict:
     return result
 
 
+def _refuse_from_arguments(args) -> None:
+    """Refuse what the job's command would refuse from the arguments alone.
+
+    Only on the way to a job: the direct reads never checked these.
+    """
+    from sandbox.commands.host_stack import CONFIRMATION_REQUIRED
+    from sandbox.hosting.command_options import refusal_before_dispatch, stack_requirement
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None and timeout < 1:
+        raise HereRefusal("host_here_argv_invalid", "--timeout must be at least 1 second")
+    if refusal := refusal_before_dispatch(args):
+        raise HereRefusal("host_here_argv_invalid", refusal)
+    if args.action == "stack" and (refusal := stack_requirement(args.image_action, args)):
+        raise HereRefusal(CONFIRMATION_REQUIRED, refusal)
+
+
 def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
         capability=None, sleep=time.sleep, clock=time.monotonic) -> dict:
     """Submit and wait; returns the command's own JSON result (with ``job_id``)."""
@@ -508,11 +527,12 @@ def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
         payload = list_here(args, owner, record["remote_name"], _no_source_root(owner))
         if payload is not None:
             return payload
+    if not _needs_source(args) and any(True for _ in _path_options(original)):
+        raise HereRefusal("host_here_argv_invalid",
+                          "--project-dir and --template apply only to stack up and apply with --here")
+    _refuse_from_arguments(args)
     capability = capability or _capability(owner)
     if not _needs_source(args):
-        if any(True for _ in _path_options(original)):
-            raise HereRefusal("host_here_argv_invalid",
-                              "--project-dir and --template apply only to stack up and apply with --here")
         root = _no_source_root(owner)
         return _submit_and_wait(args, job_argv(args, original, owner=owner, record=record,
                                 capability=capability, request_id=request_id, root=root),

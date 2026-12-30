@@ -405,7 +405,10 @@ health endpoint after `ensure` (30–3600 seconds; default 120). Set
 lockfile-dependent state, such as dependencies in a named `node_modules`
 volume. It force-recreates the service container while preserving its declared
 volumes. If the health deadline expires, the durable result includes a bounded
-tail of the declared service's Compose logs.
+tail of the declared service's Compose logs, the service state and exit code, and
+the `sb logs --instance` command. The instance is registered as `pending`, also if
+it was `ready` before, so
+`sb logs` and `sb instance delete` work on it and the next `sb ensure` continues.
 
 The start before that wait, with its image downloads and builds, has its own limit of
 15 minutes. If it runs out, run the command again: finished image layers are kept.
@@ -716,9 +719,11 @@ sources and must exist and be readable before a ready instance can be reused.
 
 `sb apply` reconciles only the web tier with `--no-deps`; it never creates
 or replaces the database volume. Before writing generated config, apply proves
-that the existing `db` service is running. A missing or stopped database is
-reported as a runtime-dependency failure with the exact instance identity,
-instead of falling through to a misleading unresolved-plugin error.
+that the existing `db` service is running. If the whole stack is stopped and its
+database volume exists, apply starts it once, as `sb ensure` does; if that fails,
+the refusal says why. A stopped stack whose database volume cannot be confirmed,
+and a web tier that runs while its database is missing or stopped, are refused
+with the exact instance identity: apply never creates a database behind a site.
 
 All fields are optional; omitted fields take the defaults above.
 
@@ -932,7 +937,10 @@ inside the container. If the target is missing, cannot be resolved, or remains
 outside the generated Compose mounts, Sandbox prints a warning and leaves the
 link unchanged. On an already-ready instance, a newly required target changes
 the source mount policy; `ensure` refuses with `instance_mount_drift` without
-mutation and directs the operator to `sb apply` to reconcile it.
+mutation and directs the operator to `sb apply` to reconcile it. Apply also
+removes a mount the project does not declare. To keep a paired plugin mounted, for
+example a free plugin next to its pro add-on, add its path to `plugins` first; the
+refusal says so when it finds such a mount.
 
 The local runtime also sets WordPress `FS_METHOD` to `direct` and repairs the
 parent `wp-content` directory during bootstrap. This prevents wp-admin and
@@ -1583,9 +1591,9 @@ For a ready Docker instance, `sb ensure` first attests that every required web
 plane has exactly the read-only self-bind source set generated from
 `defaults.plugins_home` plus that instance's `extra_mounts`. Drift returns
 `instance_mount_drift`; unavailable or malformed Docker inspection returns
-`instance_mount_state_unavailable`; an identified but stopped container set
-returns `instance_runtime_stopped` with `sb up --instance NAME` as the safe
-start command. These refusals happen before writing registry, Compose,
+`instance_mount_state_unavailable`; an identified but stopped container set is
+started once with `sb up`, and only a failed start returns
+`instance_runtime_stopped`, with the start error and the ensure command to rerun. These refusals happen before writing registry, Compose,
 environment, snapshots, or project wiring. Run the explicit
 `sb apply --project-dir <DIR>` / `apply_config` reconciliation after the state
 is available; Herd has no Docker source-bind attestation.
@@ -1622,11 +1630,23 @@ server rather than reverting to the default.
    persisted config and generated Compose artifact, then restores the prior web
    lifecycle state. A web tier that was stopped before apply is stopped again
    without a reachability wait; a tier that was running is recreated and checked
-   for reachability. If that pre-apply state cannot be observed, apply uses the
+   for reachability. Links that apply changed for local plugins, themes and
+   mappings point at their old sources again. Plugin activation, newly installed
+   packages and database changes are not undone. The error says
+   `rollback=succeeded` only when the links are back and the web services run.
+   Otherwise it says `rollback=incomplete` and names what is not restored, for
+   example a real folder that apply replaced with a link. A site that did not
+   answer before apply is not held against the rollback; the error says that the
+   problem is older than this change. If that
+   pre-apply state cannot be observed, apply uses the
    existing best-effort running-tier recovery path and reports any rollback
    failure explicitly.
 
-3. Re-syncs plugin/theme symlinks + installs (idempotent).
+3. Re-syncs plugin/theme symlinks + installs (idempotent). If the recreated web
+   tier runs but answers with an error, its reachability is judged after this step,
+   because the new links can be what repairs it. If it still fails, the error names
+   the kind, class, file and line of the last PHP fatal error in the web log. Its
+   text can hold secrets, so it is shown only by the `sb logs` command it names.
 4. Runs `wp core multisite-convert` if multisite was **newly** enabled
    (idempotent — skips an already-converted network). Switching an existing
    multisite between subdirectory↔subdomain is **not** applied in place; that

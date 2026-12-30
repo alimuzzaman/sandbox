@@ -137,7 +137,7 @@ def _log_tail(owner, remote: str | None, job_id: str, *, size: int, deadline: fl
                 page = owner.read_output(job_id, OutputQuery(**query))
             window = (window + base64.b64decode(page["data"], validate=True))[-size:]
             if page.get("has_more") is False:
-                return redact_text(window.decode("utf-8", errors="replace"))
+                return redact_text(window.decode("utf-8", errors="replace"), shown_log=True)
             cursor = page.get("cursor")
             if not isinstance(cursor, str) or not cursor or cursor in seen:
                 break

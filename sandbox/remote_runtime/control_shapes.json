@@ -6454,6 +6454,401 @@
     "sandbox/workspaces/content.py"
    ],
    "since": 40
+  },
+  "server.cli": {
+   "digest": "6c730ca0c5a67c093b602e5f4e6f7a0bf38994b7d9caa155b21a4ea40ab8228f",
+   "files": [
+    "mcp/wp-server/tools/jobs.py",
+    "mcp/wp-server/tools/wp.py",
+    "sandbox/application/job_service.py",
+    "sandbox/application/server_cli.py",
+    "sandbox/application/server_cli_capture.py",
+    "sandbox/application/server_cli_exec.py",
+    "sandbox/application/server_cli_targets.py",
+    "sandbox/application/workspace_service.py",
+    "sandbox/cli.py",
+    "sandbox/commands/ci.py",
+    "sandbox/commands/debug.py",
+    "sandbox/commands/e2e.py",
+    "sandbox/commands/job_policy.py",
+    "sandbox/commands/jobs_runtime.py",
+    "sandbox/commands/lifecycle.py",
+    "sandbox/commands/runtime.py",
+    "sandbox/commands/workspaces.py",
+    "sandbox/core/remote_materialization.py",
+    "sandbox/jobs/acceptance.py",
+    "sandbox/jobs/listing.py",
+    "sandbox/jobs/models.py",
+    "sandbox/jobs/output.py",
+    "sandbox/jobs/registry.py",
+    "sandbox/resources/detached.py",
+    "sandbox/resources/storage_floor.py",
+    "sandbox/transports/remote_jobs.py",
+    "sandbox/transports/remote_sync.py",
+    "sandbox/transports/remote_workspaces.py",
+    "sandbox/workspaces/checkout.py",
+    "sandbox/workspaces/content.py"
+   ],
+   "grammar": {
+    "exclusive": [
+     [
+      "--permanent",
+      "--ttl-seconds"
+     ]
+    ],
+    "options": {
+     "--acme-server": {},
+     "--activation-environment-binding": {},
+     "--activation-transaction": {},
+     "--admission-deadline": {},
+     "--agent-link": {
+      "value": false
+     },
+     "--all": {
+      "value": false
+     },
+     "--allow-record-overwrite": {
+      "value": false
+     },
+     "--allow-zone-ssl-change": {
+      "value": false
+     },
+     "--apply-log": {
+      "value": false
+     },
+     "--approval-file": {},
+     "--approval-public-key": {},
+     "--artifact-timeout": {
+      "type": "int"
+     },
+     "--attempt": {},
+     "--candidate-input-contract": {
+      "choices": [
+       "candidate-v1",
+       "candidate-v2"
+      ]
+     },
+     "--checkout": {},
+     "--clear-fenced": {
+      "value": false
+     },
+     "--compose-provider-revision": {},
+     "--confirm": {
+      "value": false
+     },
+     "--continue-edge": {
+      "value": false
+     },
+     "--copy": {},
+     "--credential-expires-at": {},
+     "--credential-scope": {
+      "choices": [
+       "personal-local"
+      ]
+     },
+     "--credential-source-reference": {},
+     "--debounce": {
+      "type": "float"
+     },
+     "--email": {},
+     "--entry": {},
+     "--environment": {},
+     "--evidence-id": {},
+     "--exec-capture-artifacts": {
+      "value": false
+     },
+     "--expected-generation": {
+      "type": "int"
+     },
+     "--force": {
+      "value": false
+     },
+     "--force-owner": {
+      "value": false
+     },
+     "--forward-review": {},
+     "--generate": {
+      "value": false
+     },
+     "--grant-ttl-seconds": {
+      "type": "int"
+     },
+     "--here": {
+      "value": false
+     },
+     "--include": {},
+     "--initializer": {},
+     "--installed-source-repair": {},
+     "--instance": {},
+     "--interval": {
+      "type": "float"
+     },
+     "--job-id": {},
+     "--json": {
+      "value": false
+     },
+     "--label": {},
+     "--lifetime": {
+      "choices": [
+       "hosted",
+       "permanent",
+       "temporary"
+      ]
+     },
+     "--lines --tail": {
+      "type": "int"
+     },
+     "--list": {
+      "value": false
+     },
+     "--local-images": {},
+     "--lock-wait": {
+      "type": "int"
+     },
+     "--machine-plan-set-policy": {},
+     "--max-wait": {
+      "type": "int"
+     },
+     "--min-free-gb": {
+      "type": "float"
+     },
+     "--missing-ok": {
+      "value": false
+     },
+     "--name": {},
+     "--observation-request-id": {},
+     "--original-request-id": {},
+     "--owner": {},
+     "--path": {},
+     "--per-owner": {
+      "type": "int"
+     },
+     "--permanent": {
+      "value": false
+     },
+     "--plan": {
+      "value": false
+     },
+     "--policy-authority-id": {},
+     "--policy-revision": {
+      "type": "int"
+     },
+     "--port": {},
+     "--prepare": {},
+     "--prepare-timeout": {
+      "type": "int"
+     },
+     "--project": {},
+     "--project-dir": {},
+     "--provision-phase": {
+      "choices": [
+       "activation-bundle",
+       "machine-policy",
+       "stage-bundle"
+      ]
+     },
+     "--public-address": {},
+     "--purge-edge-cache": {
+      "value": false
+     },
+     "--query": {},
+     "--reallocate-loopback-port": {
+      "type": "int"
+     },
+     "--receipt": {},
+     "--receipt-version": {
+      "choices": [
+       "v1",
+       "v2"
+      ]
+     },
+     "--reconcile": {
+      "value": false
+     },
+     "--ref": {},
+     "--remote": {},
+     "--repair-plan-digest": {},
+     "--repair-source": {
+      "choices": [
+       "deployed"
+      ]
+     },
+     "--replace-upstream": {
+      "value": false
+     },
+     "--repo": {},
+     "--request-id": {},
+     "--revision": {},
+     "--revoke": {},
+     "--rollback-authority-id": {},
+     "--rollback-authority-revision": {},
+     "--rollback-public-key": {},
+     "--save-email": {
+      "value": false
+     },
+     "--server-cli-source-branch": {},
+     "--server-cli-stack-ref": {},
+     "--server-held": {
+      "value": false
+     },
+     "--service": {},
+     "--service-image-binding": {},
+     "--set": {},
+     "--settlement-approval": {},
+     "--settlement-data-assessment": {},
+     "--settlement-forward-approval": {},
+     "--settlement-phase": {
+      "choices": [
+       "apply",
+       "containment-apply",
+       "containment-plan",
+       "install-approval",
+       "install-forward-approval",
+       "observe",
+       "plan",
+       "sign-approval",
+       "sign-forward-approval"
+      ]
+     },
+     "--settlement-plan": {},
+     "--settlement-predecessor": {},
+     "--signed-receipt-directory": {},
+     "--snapshot-expires-at": {
+      "type": "int"
+     },
+     "--stack": {},
+     "--stack-template": {},
+     "--stage-status": {
+      "value": false
+     },
+     "--staged-proof": {},
+     "--stdin-wait": {},
+     "--target": {},
+     "--template": {},
+     "--timeout": {
+      "type": "int"
+     },
+     "--token-sha256": {},
+     "--total": {
+      "type": "int"
+     },
+     "--trigger": {
+      "choices": [
+       "safe_tier",
+       "scheduled_routine",
+       "stack_reap"
+      ]
+     },
+     "--ttl": {},
+     "--ttl-seconds": {
+      "type": "int"
+     },
+     "--unclassify": {
+      "value": false
+     },
+     "--upload-streams": {
+      "type": "int"
+     },
+     "--upstream": {},
+     "--use-installed-authority": {
+      "value": false
+     },
+     "--uses": {
+      "type": "int"
+     },
+     "--verified-plan": {},
+     "--wait": {
+      "value": false
+     },
+     "--watch": {
+      "value": false
+     },
+     "--watch-seconds": {
+      "type": "int"
+     },
+     "-n --no-stdin": {
+      "value": false
+     }
+    },
+    "positionals": [
+     {
+      "choices": [
+       "apply",
+       "busy",
+       "classify",
+       "destroy",
+       "diagnose",
+       "exec",
+       "follow",
+       "forget",
+       "heal",
+       "image",
+       "login-url",
+       "logs",
+       "plan",
+       "recover",
+       "refresh-front-door",
+       "retire-delivery",
+       "secrets",
+       "share",
+       "stack",
+       "stage",
+       "status",
+       "sync",
+       "tailnet-name",
+       "validate"
+      ],
+      "name": "action",
+      "optional": false
+     },
+     {
+      "choices": [
+       "activate",
+       "add",
+       "adopt",
+       "apply",
+       "authority",
+       "build-local",
+       "create",
+       "down",
+       "forward-review",
+       "key",
+       "kick",
+       "limits",
+       "list",
+       "pause",
+       "provision",
+       "push-local",
+       "reap",
+       "recover",
+       "remove",
+       "renew",
+       "repair-source",
+       "resume",
+       "revoke",
+       "rollback",
+       "run-now",
+       "settle",
+       "status",
+       "status-direct",
+       "storage-admission",
+       "sweep",
+       "tick",
+       "ttl",
+       "up",
+       "verify"
+      ],
+      "name": "image_action",
+      "optional": true
+     },
+     {
+      "name": "tailnet_hostname",
+      "optional": true
+     }
+    ],
+    "protocol": 40
+   },
+   "since": 40
   }
  }
 }

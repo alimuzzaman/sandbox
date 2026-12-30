@@ -89,36 +89,18 @@ def node_store_service(remote: str | None = None):
     )
 
 
-def _revision_mismatch_message(installed: object, controller: object,
-                               remote: str | None = None, state: str | None = None) -> str:
-    """Name both runtime revisions (short, hex-only), the verdict and the remedies."""
-    import re
-    from sandbox.remote_runtime.refusal import (
-        migrate_plan_remedy, remote_name_or_none, status_remedy,
-    )
-
-    def short(value: object) -> str:
-        text = str(value or "")
-        return text[:12] if re.fullmatch(r"[0-9a-f]{7,64}", text) else "unknown"
-    name = remote_name_or_none(remote)
-    verdict = f" (compatibility: {state})" if state else ""
-    if name:
-        remedy = f"inspect with `{status_remedy(name)}`, then `{migrate_plan_remedy(name)}`"
-    else:
-        remedy = "inspect with `./sb remote service status <remote>`"
-    return (f"installed remote runtime {short(installed)} is not compatible with this "
-            f"controller {short(controller)}{verdict}; {remedy}, or use a controller "
-            f"checkout at the installed revision")
-
-
-def _require_compatible_runtime(remote: str, record: dict, *, timeout_seconds=None) -> None:
+def _require_compatible_runtime(remote: str, record: dict, *, timeout_seconds=None,
+                                verb: str | None = None) -> None:
     """Spec 061 FR-003: admit the registered runtime when it is this exact
     revision, or when the live status verdict says it serves this
     controller's protocol. The live probe runs only on a revision difference.
+    ``verb`` also admits an older runtime that still serves that verb's
+    payloads (decisions 0014 and 0030).
     """
     from sandbox.core import _remote
     from sandbox.remote_runtime.verdict import UNKNOWN, admitted, strict_requested
     from .host_memory.remote import RemoteProtocolError
+    from .runtime_mismatch import mismatch_message
 
     installed = (record.get("mcp_service") or {}).get("runtime_revision")
     controller = _remote._remote_mcp_runtime_revision()
@@ -129,13 +111,13 @@ def _require_compatible_runtime(remote: str, record: dict, *, timeout_seconds=No
                   _remote.remote_runtime_status_for_operation(record, timeout_seconds=timeout_seconds))
     except Exception:  # noqa: BLE001 - remote detail is never forwarded
         status = None
-    ok, state = admitted(status)
+    ok, state = admitted(status, verb)
     if ok:
         return
     raise RemoteProtocolError(
         "remote_runtime_revision_mismatch",
-        _revision_mismatch_message(installed, controller, remote,
-                                   state if status is not None else UNKNOWN),
+        mismatch_message(status, remote, state=state if status is not None else UNKNOWN,
+                         installed=installed, controller=controller),
     )
 
 
@@ -182,7 +164,8 @@ def host_memory_status(remote: str, *, budget_seconds: float = 15):
     return _build_host_memory_service(remote, budget_seconds=budget_seconds).status(budget_seconds)
 
 
-def _record_at_compatible_revision(record: dict, *, timeout_seconds: float) -> dict:
+def _record_at_compatible_revision(record: dict, *, timeout_seconds: float,
+                                   remote: str | None = None, verb: str | None = None) -> dict:
     """``record`` bound, for one fresh identity read, to the live revision.
 
     Another controller's migrate changes the live revision without updating
@@ -195,9 +178,14 @@ def _record_at_compatible_revision(record: dict, *, timeout_seconds: float) -> d
     from sandbox.remote_runtime.verdict import admitted, strict_requested
     from .host_memory.remote import HEX24, RemoteProtocolError
 
-    def refuse():
-        return RemoteProtocolError('remote_runtime_revision_mismatch',
-                                   'runtime revision does not match')
+    def refuse(status=None):
+        from .runtime_mismatch import mismatch_message
+        return RemoteProtocolError(
+            'remote_runtime_revision_mismatch',
+            mismatch_message(status, remote, state=admitted(status, verb)[1],
+                             installed=(record.get('mcp_service') or {}).get('runtime_revision')
+                             if isinstance(record.get('mcp_service'), dict) else None,
+                             controller=_remote._remote_mcp_runtime_revision()))
     if strict_requested():
         raise refuse()
     try:
@@ -206,17 +194,21 @@ def _record_at_compatible_revision(record: dict, *, timeout_seconds: float) -> d
     except Exception:  # noqa: BLE001 - remote detail is never forwarded
         raise refuse() from None
     live = status.get('installed_runtime_revision') if isinstance(status, dict) else None
-    ok, _ = admitted(status)
+    ok, _ = admitted(status, verb)
     if not ok or not isinstance(live, str) or not HEX24.fullmatch(live):
-        raise refuse()
+        raise refuse(status)
     service = record.get('mcp_service')
     if not isinstance(service, dict):
         raise refuse()
     return {**record, 'mcp_service': {**service, 'runtime_revision': live}}
 
 
-def authenticated_target_identity(remote: str, *, budget_seconds: float = 15) -> dict:
+def authenticated_target_identity(remote: str, *, budget_seconds: float = 15,
+                                  verb: str | None = None) -> dict:
     """Read authenticated identity without creating a telemetry repository.
+
+    ``verb`` names what the caller does next, so an older runtime that still
+    serves it is admitted (decision 0030). Without it the global rule applies.
 
     Partial telemetry is not an identity failure or a resource-policy approval.
     The adapter validates the service marker, revision and entire status schema.
@@ -236,7 +228,7 @@ def authenticated_target_identity(remote: str, *, budget_seconds: float = 15) ->
     record = _remote.get_remote(remote, budget_seconds=remaining())
     if not isinstance(record, dict):
         raise ValueError("recovery_target_identity_unavailable")
-    _require_compatible_runtime(remote, record, timeout_seconds=remaining())
+    _require_compatible_runtime(remote, record, timeout_seconds=remaining(), verb=verb)
     adapter = HostMemoryRemote(remote, record, lambda selected, payload:
         _remote.remote_host_memory_request(selected, payload, timeout_seconds=remaining()))
     try:
@@ -249,9 +241,10 @@ def authenticated_target_identity(remote: str, *, budget_seconds: float = 15) ->
         # previously constructed adapters and persisted plans revision-bound.
         if joined(record):
             from sandbox.remote_runtime.join_revision import reconnect_join_record
-            record = reconnect_join_record(remote, record, budget_seconds=remaining())
+            record = reconnect_join_record(remote, record, budget_seconds=remaining(), verb=verb)
         else:
-            record = _record_at_compatible_revision(record, timeout_seconds=remaining())
+            record = _record_at_compatible_revision(
+                record, timeout_seconds=remaining(), remote=remote, verb=verb)
         adapter = HostMemoryRemote(remote, record, lambda selected, payload:
             _remote.remote_host_memory_request(selected, payload, timeout_seconds=remaining()))
         value = adapter.call("host_memory_status", budget_seconds=remaining())

@@ -191,12 +191,38 @@ class TestWriteComposeFilesConcurrency(unittest.TestCase):
                   patch.object(docker, "DL_CACHE_DIR", Path(root) / "cache"),
                   patch.object(docker, "_DL_CACHE_LAYERS", ()),
                   patch.object(docker, "_plugins_home", return_value=Path(root)),
+                  patch.object(docker, "load_config", return_value={}),
                   patch.object(docker, "resolve_instances", return_value={})):
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     futures = [pool.submit(docker.write_compose_files, {}) for _ in range(2)]
                     for future in futures:
                         future.result(timeout=5)
             self.assertFalse(orphan.exists())
+
+    def test_sweep_keeps_the_file_of_an_instance_created_after_the_config_was_read(self):
+        """A stale `sb` process must not delete a parallel ensure's Compose file."""
+        stale, fresh = {"view": "stale"}, {"view": "fresh"}
+        with tempfile.TemporaryDirectory(prefix="sb-compose-stale-") as root:
+            compose_root = Path(root) / "compose"
+            compose_root.mkdir()
+            new, orphan = compose_root / "new.yml", compose_root / "gone.yml"
+            new.write_text("new\n")
+            orphan.write_text("orphan\n")
+            with (patch.object(docker, "COMPOSE_DIR", compose_root),
+                  patch.object(docker, "_ensure_wp_cli_phar"),
+                  patch.object(docker, "_sync_shipped_seeds"),
+                  patch.object(docker, "_DL_CACHE_LAYERS", ()),
+                  patch.object(docker, "_plugins_home", return_value=Path(root)),
+                  patch.object(docker, "load_config", return_value=fresh),
+                  patch.object(docker, "resolve_instances",
+                               side_effect=lambda cfg: {"new": {"server": "nginx"}}
+                               if cfg is fresh else {})):
+                docker.write_compose_files(stale)
+                self.assertEqual(new.read_text(), "new\n")
+                self.assertFalse(orphan.exists())
+                with patch.object(docker, "load_config", side_effect=ValueError("unreadable")):
+                    docker.write_compose_files(stale)
+            self.assertTrue(new.exists())
 
 
 if __name__ == "__main__":

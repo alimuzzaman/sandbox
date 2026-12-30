@@ -39,14 +39,14 @@ def validate_source_artifact(value: object, source_commit: str) -> dict:
     root = value['root_relative']
     if not isinstance(root, str):
         raise ValueError('source_artifact_invalid')
-    from sandbox.services.redaction import redact_text
+    from sandbox.services.redaction import is_credential_free
     try:
         size = len(root.encode('utf-8'))
     except UnicodeError:
         raise ValueError('source_artifact_invalid') from None
     if (not 1 <= size <= 1024 or len(root.split('/')) > 64
             or '\\' in root or any(ord(char) < 32 or ord(char) == 127 for char in root)
-            or redact_text(root) != root):
+            or not is_credential_free(root)):
         raise ValueError('source_artifact_invalid')
     if value['kind'] == 'git_commit':
         if root != '.' or value['revision'] != source_commit:

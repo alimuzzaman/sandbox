@@ -2314,13 +2314,20 @@ class TestUploadRuntimeSource(unittest.TestCase):
                         if mutation == "tracked": tracked.write_text("v2")
                         elif mutation == "untracked": (root / "untracked.txt").write_text("x")
                         else: tracked.unlink()
-                        with self.assertRaisesRegex(RuntimeError, "dirty"):
+                        name = "untracked.txt" if mutation == "untracked" else "tracked.txt"
+                        with self.assertRaisesRegex(RuntimeError, f"dirty.*Changed: {name}[.]"):
                             remote_cmd._assert_clean_source_revision(revision)
                         # Restore only this fixture's known tracked file.
                         tracked.write_text("v1")
                         (root / "untracked.txt").unlink(missing_ok=True)
                 with self.assertRaisesRegex(RuntimeError, "revision changed"):
                     remote_cmd._assert_clean_source_revision("b" * 40)
+
+    def test_dirty_paths_are_bounded_and_control_characters_are_quoted(self):
+        porcelain = b"R  new.txt\0old.txt\0" + b"".join(b"?? f%d\0" % i for i in range(6)) + b" M a\x1b[31m\0"
+        text = remote_cmd._changed_paths(porcelain)
+        self.assertEqual(text, "new.txt, f0, f1, f2, f3 and 3 more")
+        self.assertNotIn("\x1b", remote_cmd._changed_paths(b" M a\x1b[31m\0"))
 
     @patch.object(sr, "ssh_process")
     def test_uploaded_archive_bytes_are_bound_to_exact_clean_sha(self, ssh_process):
@@ -4639,6 +4646,44 @@ class TestDeployEnsureExpose(unittest.TestCase):
                     sr.get_remote("myvps"), root, home_timeout=900
                 )
                 self.assertEqual(push.call_args.kwargs["push_timeout"], 900)
+
+    def test_deploy_in_a_job_gives_its_time_to_the_push_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / ".git").mkdir()
+            (root / "sandbox.config.json").write_text(
+                '{"slug":"demo","plugins":{"demo":"."}}'
+            )
+            with _patched_config_local(root / "sandbox.local.yml"):
+                sr.put_remote("myvps", ssh="ubuntu@1.2.3.4", provisioned=True)
+                args = types.SimpleNamespace(
+                    project_dir=str(root), remote="myvps", source_ref=None,
+                    json=True, ensure=False, expose=False, pro_plugins=False,
+                    deploy_timeout=None, include=None, plugin_slug=None,
+                )
+                sc = deploy_cmd._core()
+                expired = sr.RemotePushTimeout(1740, sent="45% of the objects")
+                with patch.object(sc, "load_project_config", return_value={
+                        "root": str(root), "slug": "demo", "kind": "wordpress"}), \
+                     patch.object(deploy_cmd, "preflight_project_capability", return_value=None), \
+                     patch.object(sr, "remote_push_timeout_for_current_job", side_effect=[1740, 1650]), \
+                     patch.object(sr, "ensure_deploy_repo", return_value="/remote/demo") as ensure_repo, \
+                     patch.object(sr, "current_branch", return_value="latest"), \
+                     patch.object(sr, "push_commits", side_effect=expired) as push, \
+                     patch.object(sr, "capture_uncommitted", return_value=("", [])), \
+                     patch("builtins.print") as printed, \
+                     self.assertRaises(SystemExit):
+                    deploy_cmd.cmd_deploy(None, args)
+                # A server that hangs in the home lookup must not hold the job for its time.
+                ensure_repo.assert_called_once_with(
+                    sr.get_remote("myvps"), root, home_timeout=120
+                )
+                # The lookup used some of the job's time, so the push reads what is left then.
+                self.assertEqual(push.call_args.kwargs["push_timeout"], 1650)
+                payload = json.loads(printed.call_args.args[0])
+                self.assertEqual(payload["error_code"], "remote_push_timeout")
+                self.assertIn("after 1740 seconds; Git had sent 45% of the objects; raise the limit "
+                              "with `sb deploy --deploy-timeout SECONDS`", json.dumps(payload))
 
     def test_deploy_home_timeout_is_typed_and_prevents_push(self):
         with tempfile.TemporaryDirectory() as d:

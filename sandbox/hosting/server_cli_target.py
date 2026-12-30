@@ -271,12 +271,35 @@ def can_operate_host(target):
     return is_owner_target(target) or (isinstance(target, dict) and bool(target.get("provisioned")))
 
 
-def push_host_commits(target, *args, **kwargs):
+def require_push_time(target, keep_seconds: int = 0) -> None:
+    """Refuse with ``RemotePushNoTime`` while an apply has changed nothing yet.
+
+    ``push_host_commits`` asks again, because the steps between take time.
+    """
+    if not is_owner_target(target):
+        from sandbox.core import _remote
+        _remote.remote_push_timeout_for_current_job(keep_seconds)
+
+
+def push_host_commits(target, *args, keep_seconds: int = 0, **kwargs):
+    """Push a hosting source within what is left of the durable job, if any.
+
+    ``keep_seconds`` of it stay for what the caller must undo without a push.
+    """
     if is_owner_target(target):
+        # A local copy between two folders of the server; it has its own limit.
         return target.push_commits(*args, **kwargs)
-    from sandbox.core._remote import push_commits
-    return push_commits(target, *args, **kwargs)
+    from sandbox.core import _remote
+    if kwargs.get("push_timeout") is None:
+        limit = _remote.remote_push_timeout_for_current_job(keep_seconds)
+        if limit is not None:
+            kwargs["push_timeout"] = limit
+    try:
+        return _remote.push_commits(target, *args, **kwargs)
+    except _remote.RemotePushTimeout as exc:
+        raise exc.advised("sb job-start --local --timeout SECONDS") from None
 
 
 __all__ = ["OwnerHostTarget", "OwnerTargetUnavailable", "selected_owner_target", "require_owner_target",
-           "host_target", "is_owner_target", "can_operate_host", "push_host_commits", "owner_effect_unknown"]
+           "host_target", "is_owner_target", "can_operate_host", "push_host_commits", "require_push_time",
+           "owner_effect_unknown"]

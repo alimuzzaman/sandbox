@@ -703,11 +703,35 @@ def control_source_checkout() -> Path:
     return target
 
 
+def _refuse_from_arguments(args) -> None:
+    """Refuse what the server's handler refuses from the arguments alone.
+
+    Same text, code and order as there, but before the source is staged. A
+    remote that is not joined never gets here: ``cmd_host`` runs on this machine.
+    """
+    from sandbox.commands import host_stack, hosting
+    from sandbox.core import die
+    from sandbox.hosting.command_options import missing_selectors, refusal_before_dispatch
+    if refusal := refusal_before_dispatch(args):
+        die(refusal)
+    if missing := missing_selectors(args):
+        hosting.refuse_missing_selectors(args, missing)
+    if args.action == "stack":
+        host_stack.refuse_unmet_requirement(args)
+    if args.action == "destroy":
+        hosting.destroy_target(args)
+
+
 def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     original = getattr(args, "_server_cli_argv", None)
     remote_name = getattr(args, "remote", None)
     if not original or not remote_name:
         return False
+    # What ``cmd_host`` checks first for every remote, before any call to one.
+    from sandbox.hosting.command_options import misplaced_option
+    if refusal := misplaced_option(args):
+        from sandbox.core import die
+        die(refusal)
     # Exec has a separate no-source contract and result adapter. Provider-aware
     # hosting commands run in the retained owner context before local preflight.
     action = getattr(args, "action", None)
@@ -779,6 +803,7 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         from sandbox.commands.host_follow import read_remote_status
         if read_remote_status(args, entry):
             return True
+    _refuse_from_arguments(args)
     try:
         from sandbox.application.server_cli import dispatch_server_cli
     except ModuleNotFoundError as exc:
@@ -810,7 +835,8 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         and source_optional(args) and _head_commit(root) is None)
     # Only for a fixed failure hint (_source_failure_hint); never shown.
     args._server_cli_source_root = None if without_source else str(root)
-    argv = list(original)
+    from sandbox.hosting.command_options import without_job_limit
+    argv = without_job_limit(action, original)
     source_ref = None
     if action == 'stack' and stack_action == 'up':
         if getattr(args, 'server_cli_stack_ref', None) is not None or any(
@@ -899,7 +925,7 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     # ``server_cli_not_submitted`` (report_dispatch_failure).
     args._server_cli_submission_started = True
     timeout = getattr(args, "timeout", None)
-    if not timeout:
+    if timeout is None:  # Any other limit is judged with the rest of the request.
         from sandbox.jobs.scheduler import FAST_LANE_CONTROL_COMMANDS, FAST_LANE_MAX_DEADLINE_SECONDS
         # A follow control command fits the server's reserved fast lane
         # (decision 0002), so it never waits behind follow builds.

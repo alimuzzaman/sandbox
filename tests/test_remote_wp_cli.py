@@ -86,6 +86,9 @@ class TestRemoteWpCliTransport(unittest.TestCase):
     @patch("sandbox.core._remote._remote_mcp_runtime_revision", return_value="a" * 24)
     def test_revision_or_ownership_mismatch_is_not_accepted(self, _revision, request):
         remote = {"mcp_service": {"ownership_marker": "b" * 24}}
+        probe = patch("sandbox.core._remote.remote_mcp_service_status", side_effect=OSError("down"))
+        probe.start()
+        self.addCleanup(probe.stop)
         for response, message in (
             ({"ok": False, "wp_cli_schema": 1, "transport": "control",
               "error": {"code": "runtime_revision_mismatch"}}, "revision"),
@@ -101,6 +104,33 @@ class TestRemoteWpCliTransport(unittest.TestCase):
                         remote, project_slug="project", label="default",
                         argv=["core", "version"], timeout=5,
                     )
+
+    @patch("sandbox.core._remote.remote_mcp_service_status")
+    @patch("sandbox.core._remote._remote_control_request")
+    @patch("sandbox.core._remote._remote_mcp_runtime_revision", return_value="a" * 24)
+    def test_runtime_refusal_names_the_older_side_both_revisions_and_one_command(
+            self, _revision, request, status):
+        """Feedback 1388bdbb, 79b6541d."""
+        status.return_value = {
+            "installed_runtime_revision": "d" * 24, "local_runtime_revision": "a" * 24,
+            "installed_source_revision": "c" * 40,
+            "control_protocol": {"installed": {"spoken": 40}, "local": {"spoken": 41}},
+            "compatibility": {"state": "protocol_newer", "ok": False}}
+        remote = {"_remote_name": "vps", "mcp_service": {"ownership_marker": "b" * 24}}
+        for code in ("runtime_revision_mismatch", "runtime_protocol_incompatible"):
+            request.return_value = {"ok": False, "wp_cli_schema": 1, "transport": "control",
+                                    "error": {"code": code}}
+            with self.subTest(code=code), self.assertRaises(_remote.RemoteWpRefusalError) as caught:
+                _remote.remote_wp_cli(remote, project_slug="project", label="default",
+                                      argv=["core", "version"], timeout=5)
+            self.assertEqual(caught.exception.code, code)
+            text = str(caught.exception)
+            for part in ("nothing ran", "the remote runtime is older", "d" * 12, "a" * 12,
+                         "protocol 40", "protocol 41", "c" * 40,
+                         "`./sb remote service migrate vps --plan`"):
+                self.assertIn(part, text)
+        self.assertEqual(request.call_count, 2)
+        self.assertFalse(status.call_args.kwargs["_refresh_revision_cache"])
 
     @patch("sandbox.core._remote._remote_control_request", side_effect=RuntimeError("unreachable"))
     @patch("sandbox.core._remote._remote_mcp_runtime_revision", return_value="a" * 24)

@@ -143,9 +143,34 @@ The remote-home preflight and Git push budget both default to 120 seconds. The
 home is resolved once before any deploy-target mutation. For a large first-time transfer,
 set a bounded value explicitly with `--deploy-timeout SECONDS` (1-3600). Remote
 test/job submissions derive the same budget from their job deadline, retaining
-a 120-second minimum and a 3600-second cap. A push timeout is reported as a
-handled, command-free error; inspect the remote deployment state before replaying
-because the final state is unknown.
+a 120-second minimum and a 3600-second cap.
+
+`sb host apply`, `sb host preview` and `sb deploy` inside a durable job
+(`sb job-start --local --timeout SECONDS -- ./sb host apply ...`) derive the push
+budget from the time that job has left when the push starts, up to 3600 seconds.
+60 seconds of it, or a quarter when that is less, stay for the report, so a short
+job gets a short push limit. With less than two seconds left nothing is sent, and the
+error is `remote_push_no_time_left`. `sb host apply` checks this before its first change
+on the server. A private target's route is closed before the push and may have to be opened again, so
+each step starts only when its own time limit and 60 seconds for the reopening are left: more than 330 seconds for
+the closure, 160 for each preparation step after it, and 60 for the push. If the time runs out after
+the first change, a target that was already private first gets its route back, and then the rollback space is
+released. A target that was public until now stays closed. `--deploy-timeout` still wins for `sb deploy`; without
+it the remote-home preflight takes at most 120 seconds in a job too, less in a short one. Outside a job the push
+budget is 120 seconds. A joined remote copies the source on the server and
+keeps its own 300-second limit.
+
+A push that takes longer than 15 seconds reports on stderr what Git has sent, at
+doubling intervals, so an hour-long push prints about eight lines. JSON output on
+stdout is unchanged. A push timeout has the code `remote_push_timeout`. The error
+names the limit, what Git had sent and the option that raises the limit; with
+`--json`, `sb host apply` also returns `detail.timeout_seconds` and `detail.sent`.
+Inspect the remote deployment state before replaying, because the final state is
+unknown.
+
+The first push of a project sends its full Git history. `sb run --remote NAME
+--project-dir DIR -- COMMAND` sends only the current files, so use it for a test or
+build that does not need a deploy. See [quick-run.md](quick-run.md).
 
 Runtime source uploads used by confirmed `remote provision`, `remote up`, and
 `remote service migrate` default to 300 seconds. Set their SSH upload budget
@@ -3705,17 +3730,30 @@ versioned by `pins.SCHEMA` instead.
 | Verdict | Meaning | Admitted |
 |---|---|---|
 | `compatible` | the installed runtime serves this controller's protocol | yes, at any revision |
-| `protocol_newer` | this controller speaks a newer protocol than the runtime | no |
+| `protocol_newer` | this controller speaks a newer protocol than the runtime | only for remote jobs and joined `host` commands whose payloads are unchanged |
 | `protocol_too_old` | the runtime no longer serves this controller's protocol | no |
 | `exact_only` | the unit declares no protocol (written before 061) | only at the same revision |
 | `unknown` | installed state could not be established | no |
+
+A runtime one or more protocols behind still serves a command when nothing that
+command sends has changed since. This covers remote jobs and workspaces, and, on
+a joined remote, `host exec` and the `host` commands that run on the server
+(`stack`, `apply`, `plan`, `status` and others). See decisions
+[0014](decisions/0014-per-verb-protocol-minimum.md) and
+[0030](decisions/0030-server-cli-protocol-minimum.md).
+
+A refusal says which side is older, gives the runtime revision and control
+protocol of both, and names one command. For an older remote that is
+`./sb remote service migrate NAME --plan`, which changes nothing. When this
+checkout is the older side, update it: a migrate would put the older runtime on
+the remote. `./sb remote service status NAME` also works while the runtime is
+refused.
 
 Workspace preflight, hosted apply eligibility, hosted recovery and server
 capture, Postgres recovery and host memory all consume this verdict, so a
 different revision that speaks the same protocol is accepted. Checks that bind
 a remote-written artifact to its runtime (deployment receipts, delivery
-traces, staging helpers), remote WP-CLI signatures and cleanup-routine enable
-stay exact-revision.
+traces, staging helpers) stay exact-revision.
 
 **Strict mode** (`--strict-runtime` anywhere on the command line, or
 `SANDBOX_STRICT_RUNTIME=1`, which also applies to every tool call of a local

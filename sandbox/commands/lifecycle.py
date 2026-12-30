@@ -20,8 +20,10 @@ from contextlib import redirect_stdout, redirect_stderr
 
 from sandbox.core import (
     BASE, HERD_DB_HOST, HERD_DB_PASSWORD, HERD_DB_PORT, HERD_DB_USER,
-    MCP_DIR, MCP_VENV, ROOT, SECRETS_ENV, _autologin_mu_plugin, _bridge_token_for,
-    _convert_multisite, _core, _ensure_bridge_server, _ensure_litespeed_htaccess,
+    MCP_DIR, MCP_VENV, ROOT, SECRETS_ENV, WORDPRESS_LATEST_DOWNLOAD_ARGS,
+    WORDPRESS_LATEST_DOWNLOAD_URL, _autologin_mu_plugin, _bridge_token_for,
+    _convert_multisite, _core, _drop_stale_multisite_marker, _ensure_bridge_server,
+    _ensure_declared_database, _ensure_litespeed_htaccess,
     _ensure_proxy_up,
     _herd_db_name, _instance_reachable, _is_herd_instance, _local_yaml,
     _pin_wp_constants_in_config, _remove_obsolete_builder_authoring_assets,
@@ -30,13 +32,13 @@ from sandbox.core import (
     _write_mail_muplugin, _write_loopback_muplugin, _write_ondemand_muplugin,
     _write_snapshot_muplugin,
     active_project_file, compose, compose_file, die, ensure_instance, focus_file,
-    announce_port_binding, info, instance_exposed_to_network, mcp_server_name, ok, plugins_dir,
+    announce_port_binding, info, instance_exposed_to_network, load_config, mcp_server_name, ok, plugins_dir,
     publish_hosts,
     proxy_available, proxy_start_lease, resolve_instances, run,
     save_local_app_password, stop_proxy_if_idle, local_runtime_selection,
     save_local_autologin_token, save_local_bridge_token, site_url, snapshots_dir,
     runtime_health_lines, wp_dir, wpcli, prepare_php_extension_runtime,
-    php_extension_status,
+    php_extension_status, write_compose_files,
 )
 
 from sandbox.registry import register
@@ -47,7 +49,6 @@ from sandbox.commands._output import suppress_stdout
 from sandbox.runtimes.base import OperationError, OperationRequest
 
 
-WORDPRESS_LATEST_DOWNLOAD_URL = "https://wordpress.org/latest.tar.gz"
 _REMOTE_ENSURE_JSON_MAX_BYTES = 64 * 1024
 _REMOTE_ENSURE_STDERR_INPUT_MAX_BYTES = 64 * 1024
 _REMOTE_ENSURE_STDERR_MAX_BYTES = 2 * 1024
@@ -281,6 +282,7 @@ def _compose_up(
     json_output: bool = False,
     _pool_retry: bool = False,
     _network_retry: bool = False,
+    _file_retry: bool = False,
 ) -> object:
     """Start one managed stack and classify stale-network failures.
 
@@ -288,7 +290,8 @@ def _compose_up(
     leave an old container attached to a network ID that no longer exists.
     That case is retried once with ``--force-recreate``: Compose recreates the
     network and the containers, and volumes are kept.  A second failure gets a
-    stable recovery code instead of a raw Docker message.
+    stable recovery code instead of a raw Docker message.  Every ``_*_retry``
+    flag stays set across the other retries, so each recovery runs at most once.
     """
     recreate = ("--force-recreate",) if _network_retry else ()
     result = compose(
@@ -315,6 +318,18 @@ def _compose_up(
             getattr(result, "stdout", ""), getattr(result, "stderr", ""),
         ) if isinstance(value, str) and value
     )
+    if (not _file_retry and f"{instance}.yml" in output
+            and "no such file" in output.lower() and not compose_file(instance).is_file()):
+        # Another `sb` process with an older view of the instances can remove
+        # this generated file between its rendering and this start.
+        with _suppress_progress_stdout(json_output):
+            write_compose_files(load_config())
+        if compose_file(instance).is_file():
+            if not json_output:
+                info(f"The Compose file of instance {instance!r} was missing; rendered it again.")
+            return _compose_up(instance, services, quiet=quiet, json_output=json_output,
+                               _pool_retry=_pool_retry, _network_retry=_network_retry,
+                               _file_retry=True)
     range_refusal = _range_refusal(output)
     if range_refusal is not None:
         code, message = range_refusal
@@ -326,12 +341,15 @@ def _compose_up(
             raise SystemExit(returncode)
         die(f"{code}: {message}", code=returncode)
     if _ADDRESS_POOL_EXHAUSTED.search(output) and not _pool_retry:
-        removed = _reclaim_empty_sandbox_networks()
+        with _suppress_progress_stdout(json_output):
+            removed = _reclaim_empty_sandbox_networks()
         if removed:
-            info(f"Docker address pools were exhausted; removed {len(removed)} "
-                 "unused Sandbox network(s) and retrying.")
-            return _compose_up(instance, services, quiet=quiet,
-                               json_output=json_output, _pool_retry=True)
+            if not json_output:
+                info(f"Docker address pools were exhausted; removed {len(removed)} "
+                     "unused Sandbox network(s) and retrying.")
+            return _compose_up(instance, services, quiet=quiet, json_output=json_output,
+                               _pool_retry=True, _network_retry=_network_retry,
+                               _file_retry=_file_retry)
     if _ADDRESS_POOL_EXHAUSTED.search(output):
         message = (
             "docker_address_pools_exhausted: Docker has no free network address "
@@ -357,7 +375,7 @@ def _compose_up(
                  "recreating its containers once (volumes are kept).")
         return _compose_up(instance, services, quiet=quiet,
                            json_output=json_output, _pool_retry=_pool_retry,
-                           _network_retry=True)
+                           _network_retry=True, _file_retry=_file_retry)
     if missing_network:
         quoted = shlex.quote(str(instance))
         message = (
@@ -1636,7 +1654,7 @@ def cmd_install(cfg, args) -> None:
         # lets WP-CLI verify the downloaded archive without a second
         # version-check request that commonly times out on disposable hosts.
         _download_wordpress_core(
-            inst, ["core", "download", WORDPRESS_LATEST_DOWNLOAD_URL, "--force"],
+            inst, list(WORDPRESS_LATEST_DOWNLOAD_ARGS),
             server,
         )
     chk = wpcli(["config", "path"], instance=inst, check=False, capture=True)
@@ -1662,6 +1680,9 @@ def cmd_install(cfg, args) -> None:
     if server == "herd":
         # Idempotent: errors when the DB already exists, which is fine.
         wpcli(["db", "create"], instance=inst, check=False, capture=True)
+    else:
+        _ensure_declared_database(inst)
+        _drop_stale_multisite_marker(inst)
 
     wpcli([
         "core", "install",

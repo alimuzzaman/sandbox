@@ -839,11 +839,24 @@ def write_compose_files(cfg: dict) -> None:
 
     # Remove orphaned compose files (instance was deleted from sandbox.yml).
     # Only remove .yml under our managed dir — don't touch user files.
-    for existing in COMPOSE_DIR.glob("*.yml"):
-        if existing.name not in current_files:
+    orphans = [path for path in COMPOSE_DIR.glob("*.yml")
+               if path.name not in current_files]
+    if not orphans:
+        return
+    # ``cfg`` can be older than the files: a parallel `sb ensure` records its
+    # instance and then writes its Compose file. Read the configuration again
+    # after the scan, so a file that belongs to a new instance is kept.
+    try:
+        live = {compose_file(name).name for name, inst_cfg in
+                resolve_instances(load_config()).items()
+                if inst_cfg.get("server") != "herd"}
+    except (Exception, SystemExit):
+        return
+    for orphan in orphans:
+        if orphan.name not in live:
             # A parallel CLI invocation may have removed this same orphan
             # after the directory scan completed.
-            existing.unlink(missing_ok=True)
+            orphan.unlink(missing_ok=True)
 
 
 def local_runtime_selection():

@@ -1246,6 +1246,10 @@ def _cmd_service(args, as_json: bool) -> None:
         print(f"remote service {name}: {payload['status']}")
         if payload.get("next_step"):
             print(payload["next_step"])
+        verdict = (payload.get("data") or {}).get("compatibility") if operation == "status" else None
+        if isinstance(verdict, dict) and verdict.get("ok") is False:
+            from sandbox.resources.runtime_mismatch import mismatch_message
+            print(mismatch_message(payload["data"], name, state=verdict.get("state")))
         slots = (payload.get("data") or {}).get("job_slots") if operation == "diagnostics" else None
         if isinstance(slots, dict):
             from sandbox.jobs.scheduler import capacity_line
@@ -1962,6 +1966,20 @@ def _runtime_source_upload_timeout_arg(args) -> int:
     return _normalize_runtime_source_upload_timeout(value)
 
 
+def _changed_paths(porcelain: bytes, limit: int = 5) -> str:
+    """The first changed paths of ``git status --porcelain=v1 -z``, control characters quoted."""
+    entries = iter(porcelain.decode(errors="replace").split("\0"))
+    paths = []
+    for entry in entries:
+        if not entry:
+            continue
+        paths.append(json.dumps(entry[3:])[1:-1])
+        if entry[0] in "RC":
+            next(entries, None)  # the name before the rename
+    more = f" and {len(paths) - limit} more" if len(paths) > limit else ""
+    return ", ".join(paths[:limit]) + more
+
+
 def _assert_clean_source_revision(source_revision: str) -> None:
     if re.fullmatch(r"[0-9a-f]{40}", source_revision) is None:
         raise RuntimeError("local Sandbox revision is unavailable or invalid")
@@ -1982,7 +2000,10 @@ def _assert_clean_source_revision(source_revision: str) -> None:
         if result.returncode != 0:
             raise RuntimeError("could not verify the local Sandbox source")
         if dirty_check and output:
-            raise RuntimeError("local Sandbox source is dirty; refusing remote runtime upload")
+            raise RuntimeError(
+                "local Sandbox source is dirty; refusing remote runtime upload. Changed: "
+                + _changed_paths(output) + ". Commit or move these files, or run the same command "
+                "from a clean Sandbox checkout (`git worktree add <dir> HEAD`)")
         if not dirty_check and output.decode(errors="replace").strip() != source_revision:
             raise RuntimeError("local Sandbox revision changed during remote runtime upload")
 

@@ -1050,10 +1050,10 @@ def _creation_request_text(value):
     """Keep the original owner's bounded, opaque request namespace."""
     if value is None:
         return
-    from sandbox.services.redaction import redact_text
+    from sandbox.services.redaction import is_credential_free
     if (not isinstance(value, str)
             or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}', value) is None
-            or redact_text(value) != value):
+            or not is_credential_free(value)):
         raise ValueError('creation_context_invalid')
 
 

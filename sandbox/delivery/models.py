@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import re
 import uuid
 from sandbox.hosting.recovery.models import canonical_digest
-from sandbox.services.redaction import redact_structure, redact_text
+from sandbox.services.redaction import is_credential_free, redact_structure, redact_text
 
 SCHEMA_VERSION = 1
 MAX_OPERATION_BYTES = 128 * 1024
@@ -55,13 +55,13 @@ def text(value, limit=128):
     return value
 
 def identifier(value):
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]*', text(value)) or redact_text(value) != value:
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]*', text(value)) or not is_credential_free(value):
         fail()
     return value
 
 def request_identifier(value):
     """Preserve opaque request IDs accepted by the activation owner."""
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', text(value, 256)) or redact_text(value) != value:
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', text(value, 256)) or not is_credential_free(value):
         fail()
     return value
 
@@ -254,7 +254,7 @@ def public_path(value):
     text(value, 2048)
     if not value.startswith('/') or value.startswith('//') or any(char in value for char in ('?', '#', '\\')) or any(ord(c) < 32 for c in value):
         fail()
-    if redact_text(value) != value or re.search(r'(?:wp-login|autologin|login-token)', value, re.I):
+    if not is_credential_free(value) or re.search(r'(?:wp-login|autologin|login-token)', value, re.I):
         fail()
     return value
 

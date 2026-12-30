@@ -119,8 +119,8 @@ def _deploy_error_code(error: BaseException, source_ref: str | None) -> str:
         return sr.RemoteBranchDiverged.error_code
     if isinstance(error, sr.RemoteHomeResolutionTimeout):
         return sr.RemoteHomeResolutionTimeout.error_code
-    if isinstance(error, sr.RemotePushTimeout):
-        return sr.RemotePushTimeout.error_code
+    if isinstance(error, (sr.RemotePushTimeout, sr.RemotePushNoTime)):
+        return error.error_code
     from sandbox.config.public_domain import PublicDomainConfigError
     if isinstance(error, PublicDomainConfigError):
         return PublicDomainConfigError.code
@@ -213,6 +213,8 @@ def _cmd_deploy(cfg, args) -> None:
                         if raw_deploy_timeout is None else deploy_timeout)
     except ValueError as exc:
         _fail(remote_name, str(exc), as_json, source_ref=source_ref)
+    except sr.RemotePushNoTime as exc:
+        _fail(remote_name, str(exc), as_json, source_ref=source_ref, error_code=exc.error_code)
     explicit_instance = getattr(args, "instance", None)
     if isinstance(explicit_instance, str) and explicit_instance.strip():
         # ``--instance`` is a global selector for observation/control commands,

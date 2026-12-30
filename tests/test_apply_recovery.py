@@ -241,6 +241,29 @@ class ApplyLinkRecoveryTests(_Fixture):
                 self.assertEqual(len(ups), 2)
                 self.assertEqual(self.target("demo"), "old")
 
+    def test_failed_apply_preserves_user_files_in_real_plugin_directory(self):
+        """A site that still fails afterwards could not get them back."""
+        folder, theme = self.plugins / "added", self.themes / "skin"
+        folder.mkdir()
+        (folder / "mine.php").write_text("mine\n")
+        theme.unlink()
+        theme.mkdir()
+        (theme / "style.css").write_text("mine\n")
+        self.reachable = [False, False, True]
+        self.apply_fails("rollback=succeeded", "a rollback cannot bring back",
+                         "wp-content/plugins/added, wp-content/themes/skin;", "sb apply")
+        self.assertEqual((folder / "mine.php").read_text(), "mine\n")
+        self.assertEqual((theme / "style.css").read_text(), "mine\n")
+        self.assertEqual(self.target("demo"), "old")
+
+    def test_a_reachable_site_still_gets_a_link_for_a_real_folder(self):
+        folder = self.plugins / "added"
+        folder.mkdir()
+        (folder / "old.php").write_text("old\n")
+        self.reachable = [True, True]
+        self.apply()
+        self.assertEqual(self.target("added"), "added")
+
     def test_a_replaced_real_folder_is_named_and_not_called_restored(self):
         folder = self.plugins / "added"
         folder.mkdir()
@@ -279,8 +302,7 @@ class ApplyLinkRecoveryTests(_Fixture):
         if before is not None:
             path.write_text(before)
         captured = _provision._capture_wiring_links("fixture", str(self.root), self.pconf)
-        _provision._wire_project_plugins("fixture", str(self.root), self.pconf)
-        self.assertEqual(path.read_bytes(), captured["sources_written"])
+        _provision._wire_project_plugins("fixture", str(self.root), self.pconf, captured=captured)
         return captured, path
 
     def test_rollback_restores_the_source_map_this_apply_wrote(self):
@@ -289,8 +311,50 @@ class ApplyLinkRecoveryTests(_Fixture):
             "zipped": {"source": {"kind": "zip", "value": "https://example.test/z.zip"}, "on_demand": True}})
         captured, path = self._wired('{"before": 1}')
         self.assertEqual(set(json.loads(path.read_text())), {"demo", "added", "later", "zipped"})
+        mode = path.stat().st_mode
         self.assertEqual(_provision._restore_wiring_links(captured), [])
-        self.assertEqual(path.read_text(), '{"before": 1}')
+        self.assertEqual((path.read_text(), path.stat().st_mode), ('{"before": 1}', mode))
+        self.assertEqual(os.listdir(path.parent), [path.name])
+
+    def test_rollback_removes_a_source_map_that_did_not_exist(self):
+        captured, path = self._wired()
+        self.assertEqual(_provision._restore_wiring_links(captured), [])
+        self.assertEqual(os.listdir(path.parent), [])
+
+    def test_rollback_leaves_matching_source_map_when_wiring_never_wrote(self):
+        """Another writer can store the very bytes this wiring would have written."""
+        captured, path = self._wired('{"before": 1}')
+        same = path.read_bytes()
+        path.write_text('{"before": 1}')
+        captured = _provision._capture_wiring_links("fixture", str(self.root), self.pconf)
+        path.write_bytes(same)
+        errors = _provision._restore_wiring_links(captured)
+        self.assertIn("source map", errors[0])
+        self.assertEqual(path.read_bytes(), same)
+
+    def test_rollback_preserves_source_map_replaced_between_check_and_mutation(self):
+        for before in (None, '{"before": 1}'):
+            for moment in ("check", "rename"):
+                with self.subTest(before=before, after=moment):
+                    captured, path = self._wired(before)
+                    rename = os.rename
+
+                    def racing(source, target):
+                        if moment == "check":  # A new file, after the check of the old one.
+                            other = path.with_name("other")
+                            other.write_text('{"other": 1}')
+                            os.replace(other, path)
+                        rename(source, target)
+                        if moment == "rename":  # A new file in the place that is now free.
+                            path.write_text('{"other": 1}')
+
+                    with patch.object(_provision.os, "rename", racing):
+                        errors = _provision._restore_wiring_links(captured)
+                    self.assertEqual(path.read_text(), '{"other": 1}')
+                    if (before, moment) != (None, "rename"):  # There, "absent" was restored first.
+                        self.assertIn("source map", errors[0])
+                    self.assertEqual(os.listdir(path.parent), [path.name])
+                    path.unlink()
 
     def test_rollback_preserves_replaced_source_map(self):
         for before in (None, '{"before": 1}'):
@@ -309,7 +373,7 @@ class ApplyLinkRecoveryTests(_Fixture):
                 path.symlink_to(outside)
                 errors = _provision._restore_wiring_links(captured)
                 self.assertIn("source map", errors[0])
-                self.assertEqual(outside.read_bytes(), captured["sources_written"])
+                self.assertEqual(set(json.loads(outside.read_text())), {"demo", "added"})
                 self.assertTrue(path.is_symlink())
                 path.unlink()
 

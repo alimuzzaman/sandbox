@@ -150,11 +150,33 @@ class JobDeadlineLimitTests(unittest.TestCase):
         self.assertTrue(1730 <= _remote.remote_push_timeout_for_current_job() <= 1740)
 
     def test_a_short_job_keeps_time_to_report_the_timeout(self):
-        for deadline, expected in ((300, 240), (240, 180), (100, 75), (60, 45), (4, 3)):
+        for deadline, expected in ((300, 240), (240, 180), (100, 75), (60, 45), (4, 3), (3, 2), (2, 1)):
             with self.subTest(deadline), patch(
                     "sandbox.jobs.owner_evidence.current_job_remaining_seconds", return_value=deadline), \
                     patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": "a" * 32}):
                 self.assertEqual(_remote.remote_push_timeout_for_current_job(), expected)
+
+    def test_short_job_without_reporting_budget_skips_push(self):
+        for left in (1, 0):
+            with self.subTest(left), patch(
+                    "sandbox.jobs.owner_evidence.current_job_remaining_seconds", return_value=left), \
+                    patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": "a" * 32}), \
+                    patch.object(_remote, "push_commits") as push, \
+                    self.assertRaises(_remote.RemotePushNoTime) as raised:
+                server_cli_target.push_host_commits({"ssh": "u@h"}, "/p", "/t", "main")
+            push.assert_not_called()
+            self.assertIn(f"was not sent: this job ends in {left} seconds", str(raised.exception))
+            self.assertEqual(deploy_cmd._deploy_error_code(raised.exception, "main"), "remote_push_no_time_left")
+
+    def test_deploy_refuses_a_job_without_time_before_it_reads_the_remote(self):
+        out = io.StringIO()
+        args = types.SimpleNamespace(remote="box", json=True, project_dir=str(self.runtime))
+        with patch.object(_remote, "remote_push_timeout_for_current_job",
+                          side_effect=_remote.RemotePushNoTime(1)), \
+                patch.object(_remote, "get_remote", side_effect=AssertionError("no remote")), \
+                redirect_stdout(out), self.assertRaises(SystemExit):
+            deploy_cmd.cmd_deploy({}, args)
+        self.assertEqual(json.loads(out.getvalue())["error_code"], "remote_push_no_time_left")
 
     def test_ceiling(self):
         self._job(20000)
@@ -187,7 +209,8 @@ class HostApplyPushTests(unittest.TestCase):
         self.fixture.apply(progress=lambda _message: None)
         options = self.fixture.push.call_args.kwargs
         self.assertTrue(120 < options["push_timeout"] <= 240, options)
-        self.assertTrue(callable(options["progress"]))
+        # So the push reports on stderr, with and without --json; stdout is the result.
+        self.assertNotIn("progress", options)
 
     def test_a_timeout_reaches_the_json_envelope_with_the_option_that_raises_it(self):
         self.fixture.push.side_effect = _remote.RemotePushTimeout(240, sent="45% of the objects, 3.21 MiB")

@@ -156,8 +156,8 @@ class NotSentTests(unittest.TestCase):
             with self.subTest(request_id=request_id):
                 self.jobs.clear()
                 with patch.object(dispatch, "_head_commit", return_value=None):
-                    args = self._args("destroy", project_dir=None, request_id=request_id, name="demo")
-                    args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo")
+                    args = self._args("destroy", project_dir=None, request_id=request_id, target="demo/dev")
+                    args._server_cli_argv = ("host", "destroy", "--remote", "box", "--target", "demo/dev")
                     payload = self._refuse(args)
                 self.assertEqual(len(self.jobs), 1)
                 self.assertEqual((payload["code"], payload["acceptance"]),
@@ -168,8 +168,8 @@ class NotSentTests(unittest.TestCase):
         self.reply = SimpleNamespace(returncode=1, stderr="", stdout=json.dumps(
             {"ok": False, "code": "workspace_owner_conflict", "error": "workspace belongs to another project"}))
         with patch.object(dispatch, "_head_commit", return_value=None):
-            args = self._args("destroy", project_dir=None, name="demo")
-            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo")
+            args = self._args("destroy", project_dir=None, target="demo/dev")
+            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--target", "demo/dev")
             payload = self._refuse(args)
         self.assertEqual(payload["acceptance"], "unknown")
         self.assertIn("workspace belongs to another project", payload["error"])
@@ -180,8 +180,8 @@ class NotSentTests(unittest.TestCase):
             "    raise RequestIdConflict()\n"
             "sandbox.jobs.registry.RequestIdConflict: request id was already used for a different submission\n"))
         with patch.object(dispatch, "_head_commit", return_value=None):
-            args = self._args("destroy", project_dir=None, request_id="mine", name="demo")
-            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo")
+            args = self._args("destroy", project_dir=None, request_id="mine", target="demo/dev")
+            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--target", "demo/dev")
             payload = self._refuse(args)
         self.assertEqual((payload["code"], payload["acceptance"]), ("server_cli_acceptance_unknown", "unknown"))
         self.assertNotIn("/srv/private", json.dumps(payload))
@@ -193,8 +193,8 @@ class NotSentTests(unittest.TestCase):
             "    raise RequestIdConflict()\n"
             "sandbox.jobs.registry.RequestIdConflict: request id was already used for a different submission\n"))
         with patch.object(dispatch, "_head_commit", return_value=None):
-            args = self._args("destroy", project_dir=None, request_id="mine", name="demo")
-            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--name", "demo")
+            args = self._args("destroy", project_dir=None, request_id="mine", target="demo/dev")
+            args._server_cli_argv = ("host", "destroy", "--remote", "box", "--target", "demo/dev")
             payload = self._refuse(args)
         self.assertEqual((payload["code"], payload["acceptance"]), ("server_cli_acceptance_unknown", "unknown"))
         self.assertNotIn("deep/", json.dumps(payload))

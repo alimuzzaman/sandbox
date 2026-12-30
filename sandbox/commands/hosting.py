@@ -7554,15 +7554,14 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
         raise
     if source_artifact['kind'] == 'git_subtree':
         sha = push_host_commits(entry, source_checkout, target, branch,
-            source_ref=published_commit, resolved_sha=published_commit, progress=progress)
+            source_ref=published_commit, resolved_sha=published_commit)
     else:
         # A stack publishes to the immutable sandbox-source-<sha> ref, so a
         # force-pushed PR branch never reads as a diverged deploy branch.
         stack_source = bool(validated.get("stack"))
         sha = push_host_commits(entry, validated['project_root'], target,
             None if stack_source else branch,
-            resolved_sha=published_commit, source_root=None, allow_detached=stack_source,
-            progress=progress)
+            resolved_sha=published_commit, source_root=None, allow_detached=stack_source)
     if sha != published_commit:
         _release_host_apply_reservation(entry, reservation)
         raise _HostSourceArtifactError('source_artifact_mismatch')
@@ -10646,13 +10645,30 @@ def _cmd_host_forget(args) -> None:
         raise SystemExit(1)
 
 
+def _refuse_destroy(args, exc: Exception) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": False, "code": getattr(exc, "code", "host_destroy_failed"),
+                          "error": str(exc)}, sort_keys=True))
+        raise SystemExit(1)
+    die(str(exc))
+
+
+def destroy_target(args) -> tuple[str, str]:
+    """The project and environment of ``host destroy --target``, or its refusal."""
+    from sandbox.hosting import destroy
+    try:
+        return destroy.parse_target(getattr(args, "target", None) or "")
+    except destroy.DestroyError as exc:
+        _refuse_destroy(args, exc)
+
+
 def _cmd_host_destroy(args) -> None:
     """Remove one hosted target from recorded state; dry run without --confirm."""
     from sandbox.hosting import destroy
     if not getattr(args, "remote", None):
         die("host destroy requires --remote and --target <project>/<environment>")
+    project, environment = destroy_target(args)
     try:
-        project, environment = destroy.parse_target(getattr(args, "target", None) or "")
         entry = host_target(args.remote)
         if not entry:
             die(f"no remote named '{args.remote}'")
@@ -10671,11 +10687,7 @@ def _cmd_host_destroy(args) -> None:
     except TimeoutError:
         die("another host operation owns this target")
     except (hosting.HostingError, cloudflare.CloudflareError) as exc:
-        if args.json:
-            print(json.dumps({"ok": False, "code": getattr(exc, "code", "host_destroy_failed"),
-                              "error": str(exc)}, sort_keys=True))
-            raise SystemExit(1)
-        die(str(exc))
+        _refuse_destroy(args, exc)
     if args.json:
         print(json.dumps({"ok": True, "confirmed": bool(args.confirm), **result}, sort_keys=True))
     else:

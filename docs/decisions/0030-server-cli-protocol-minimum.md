@@ -115,33 +115,45 @@ These keep the global rule and stay refused at `protocol_newer`:
   only after the source was staged. The rules that need nothing but the parsed
   arguments are therefore functions in `sandbox/hosting/command_options.py`:
   an option or second word of another action, `--all`, the form of
-  `--local-images`, the explicit target of `recover` and `retire-delivery`, and
-  what `stack` and `retire-delivery` ask for first (`--plan` or `--confirm`,
-  `--template`, `--name`, `--original-request-id`). `cmd_host`, the action's
-  handler, the dispatcher and `--here` call the same functions. The dispatcher
-  calls them before it reads the registration, so nothing is read, staged or
-  submitted.
+  `--local-images`, the explicit target of `recover`, `retire-delivery` and
+  `destroy`, and what `stack` and `retire-delivery` ask for first (`--plan` or
+  `--confirm`, `--template`, `--name`, `--original-request-id`). `cmd_host`, the
+  action's handler, the dispatcher and `--here` call the same functions.
+- **Where they run.** The controller checks shared argument rules before staging
+  when doing so preserves the established refusal code and its precedence. Rules
+  whose result depends on the selected target, manifest or host state run where
+  that information is authoritative. So the dispatcher first checks only what
+  `cmd_host` checks first for every remote. The other rules follow after the
+  registration says that the remote is joined, and after the direct read of
+  `follow status`, which never applied them. A remote that is not joined keeps
+  the order and the codes of `cmd_host`. `--here` checks them on the way to a
+  job, not for its direct reads, and answers a missing `stack` requirement with
+  `stack_confirmation_required`, as the job did.
 - **How the rules stay aligned with the deployed receiver.**
   `test_the_installed_handler_refuses_the_same_commands` runs the refused
   commands through the CLI of `aba3a1b11` and expects the same refusals, so the
   controller refuses nothing in that list which the deployed handler would
   have run. Four more refusals are checked on the controller only, because the
-  deployed handler reports them after it has read a manifest or the host.
+  deployed handler reports them after it has read a manifest or the host: the
+  digest form of `--local-images`, `stack limits` without `--confirm`, and
+  `retire-delivery` for a manifest target without its request id or `--confirm`.
   `test_a_command_the_server_refuses_from_its_arguments_is_never_sent` expects
   no identity read, staging or submission for all of them.
 - **Refusals that stay on the server.** A rule that reads a manifest, a
   template, the state of the host or its records is not mirrored, because only
   the server's copy is right: a wrong environment, an unknown stack, the owner
-  of a stack. The same goes for values that a handler judges together with
+  of a stack. `retire-delivery` with `--name` or `--target` is sent also without
+  its request id or `--confirm`, because the server first says whether that
+  target exists (`host_target_unknown`). The same goes for values that a handler judges together with
   those: the recovery identifiers of `recover`, whose refusal names the target from the
   manifest, and `--ttl`, `--lifetime` and `--copy` of `stack up`. These still
   cost a staged source and a failed job, as before.
-- **`--timeout` is the limit of the job, not part of the command.** `cmd_host`
-  accepts it only for local image work. The controller puts it in the deadline
-  and leaves it out of the submitted argv. An older request that carried it was
-  refused by the server, so no completed request changes its digest. A value
-  below 1 is refused with the rest of the invalid request, never replaced by
-  the default.
+- **`--timeout` sets the job deadline.** For retained hosting jobs, the
+  controller removes it from the inner command only where the deployed handler
+  rejects it. It preserves the existing inner argv for `follow` and server-held
+  `tailnet-name` requests that previously carried the option, so their request
+  IDs remain replayable. A value below one second is refused on the joined
+  submission and owner-host job paths.
 - **`--inbox` and `--desktop-managed` stay out of the digest.** No job builder
   sends them. Counting them would move the minimum to 41 for commands that do
   not use them; the grammar refuses them for the commands that do.
@@ -195,3 +207,7 @@ These keep the global rule and stay refused at `protocol_newer`:
 - 2026-12-30: review found that a covered argv could still be one the server
   refuses from its arguments after staging. Those rules are now shared, and a
   test compares them with the deployed handler.
+- 2026-12-30: review found that checking them before the registration was read
+  replaced established refusal codes, and that dropping `--timeout` everywhere
+  changed the request identity of `follow` and `tailnet-name`. Both are limited
+  as described above.

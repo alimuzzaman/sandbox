@@ -271,7 +271,7 @@ def can_operate_host(target):
     return is_owner_target(target) or (isinstance(target, dict) and bool(target.get("provisioned")))
 
 
-def push_host_commits(target, *args, progress=None, **kwargs):
+def push_host_commits(target, *args, **kwargs):
     """Push a hosting source within what is left of the durable job, if any."""
     if is_owner_target(target):
         # A local copy between two folders of the server; it has its own limit.
@@ -281,8 +281,6 @@ def push_host_commits(target, *args, progress=None, **kwargs):
         limit = _remote.remote_push_timeout_for_current_job()
         if limit is not None:
             kwargs["push_timeout"] = limit
-    if progress is not None:
-        kwargs["progress"] = progress
     try:
         return _remote.push_commits(target, *args, **kwargs)
     except _remote.RemotePushTimeout as exc:

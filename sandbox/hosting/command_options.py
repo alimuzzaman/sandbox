@@ -33,7 +33,12 @@ def misplaced_option(args) -> str | None:
             or not getattr(args, "original_request_id", None)
             or not _given(args, "expected_generation")):
         return "--reallocate-loopback-port requires host apply, --original-request-id and --expected-generation"
-    if _given(args, "missing_ok") and action == "follow" and getattr(args, "image_action", None) != "remove":
+    return None
+
+
+def missing_ok_option(args) -> str | None:
+    """``host follow`` only: another action refuses the option with ``follow_only_option``."""
+    if getattr(args, "missing_ok", None) and getattr(args, "image_action", None) != "remove":
         return "--missing-ok is only accepted by `host follow remove`"
     return None
 
@@ -125,28 +130,37 @@ def retire_requirement(args) -> str | None:
 
 
 def refusal_before_dispatch(args) -> str | None:
-    """What ``cmd_host`` would refuse on the server, in the same order.
+    """The first plain refusal of ``cmd_host`` on the server, in its order.
 
-    ``missing_selectors`` and ``stack_requirement`` are separate, because those
-    refusals have their own JSON form.
+    ``missing_selectors``, ``stack_requirement`` and ``host destroy --target``
+    are separate, because those refusals have their own code or JSON form.
     """
     refusal = misplaced_option(args)
-    if refusal is None and getattr(args, "action", None) not in _OWN_RULES:
-        refusal = (follow_only_option(args) or action_option(args)
-                   or misplaced_subaction(args) or all_option(args))
-        if refusal is None and args.action == "retire-delivery" and not missing_selectors(args):
-            refusal = retire_requirement(args)
+    if refusal is None and args.action == "follow":
+        return missing_ok_option(args)
+    if refusal is None and args.action not in _OWN_RULES:
+        refusal = follow_only_option(args) or action_option(args) or misplaced_subaction(args)
+        if refusal is None and not missing_selectors(args):
+            refusal = all_option(args)
+            # With --name or --target the server first says whether that target exists.
+            if refusal is None and args.action == "retire-delivery" and not (
+                    getattr(args, "target", None) or getattr(args, "name", None)):
+                refusal = retire_requirement(args)
     return refusal
 
 
-def without_job_limit(argv) -> list[str]:
+def without_job_limit(action: str, argv) -> list[str]:
     """The command for the server without ``--timeout``.
 
     The controller already made it the job's own limit, and ``cmd_host`` accepts
     the option only for local image work, so a copy left in the command is
-    refused after its source was staged.
+    refused after its source was staged. ``follow`` and ``tailnet-name`` never
+    refused it: their command stays as it is, because a request that is repeated
+    with its id must be the same request.
     """
     values = list(argv)
+    if action in {"follow", "tailnet-name"}:
+        return values
     head = values.index("--") if "--" in values else len(values)
     kept, index = [], 0
     while index < head:

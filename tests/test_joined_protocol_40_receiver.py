@@ -112,15 +112,21 @@ class ProtocolFortyRemote(unittest.TestCase):
         self.assertEqual(self.effects, [])
         self.writer.assert_not_called()
 
-    def host(self, *argv):
-        """The real parser, then the real predispatch. ``(dispatched, output)``."""
+    def host(self, *argv, handled=False):
+        """The real parser, then the real predispatch. ``(dispatched, output)``.
+
+        With ``handled``, a command that is not sent goes on to the real ``cmd_host``.
+        """
         words = ['host', *argv]
         args = host_parser().parse_args(words[1:])
         args.cmd, args._server_cli_argv = 'host', tuple(words)
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             try:
-                return dispatch.dispatch_host_if_selected(args), output.getvalue()
+                done = dispatch.dispatch_host_if_selected(args)
+                if done is False and handled:
+                    host_commands.cmd_host({}, args)
+                return done, output.getvalue()
             except SystemExit as stopped:
                 self.assertTrue(stopped.code)
                 return None, output.getvalue()
@@ -148,7 +154,7 @@ class JoinedHostActionTests(ProtocolFortyRemote):
             ('plan', *target), ('status', *target), ('diagnose', '--name', 'fixture'), ('recover', *target, '--confirm'),
             ('retire-delivery', *target, '--original-request-id', 'r', '--confirm'),
             ('refresh-front-door', *target, '--confirm'),
-            ('destroy', *target, '--confirm'), ('apply', *target, '--confirm', '--allow-record-overwrite'),
+            ('destroy', *target, '--target', 'fixture/dev', '--confirm'), ('apply', *target, '--confirm', '--allow-record-overwrite'),
             ('stack', 'up', '--template', str(self.project / 'stack.yml'), '--name', 'fixture', '--ttl=3d', '--plan'),
             ('stack', 'sweep', *here), ('stack', '--json', 'reap', *here, '--confirm'),
             ('follow', 'pause', '--name', 'fixture'), ('follow', 'kick', '--name', 'fixture', '--max-wait', '60'),
@@ -244,21 +250,25 @@ class JoinedHostActionTests(ProtocolFortyRemote):
         (('stack', 'reap', '--plan', '--confirm'), 'stack reap needs exactly one of --plan or --confirm'),
         (('follow', 'pause', '--name', 'x', '--missing-ok'), '--missing-ok is only accepted by `host follow remove`'),
         (('stack', 'verify'), 'use `sb host stack up|list|down|ttl|sweep|reap|limits`'),
+        (('destroy', '--confirm'), '--target must be <project>/<environment>'),
+        (('destroy', '--target', 'fixture', '--confirm', '--json'), '"code": "invalid_target"'),
         (('plan', '--all'), '--all is only valid with `host validate`'),
         (('apply', '--confirm', '--all'), '--all is only valid with `host validate`'),
         (('recover', '--confirm'), 'host recover requires explicit --project-dir and --environment'),
+        (('recover', '--confirm', '--all'), 'host recover requires explicit --project-dir and --environment'),
         (('recover', '--confirm', '--json', '--project-dir', '.'), '"error":"host recover requires explicit --environment"'),
         (('retire-delivery', '--confirm'), 'host retire-delivery requires explicit --project-dir and --environment'))
 
     def test_a_command_the_server_refuses_from_its_arguments_is_never_sent(self):
+        RECORD = ('--project-dir', '.', '--environment', 'dev')
         # The deployed handler refuses the added ones too, after it has read a manifest or the host.
         for argv, named in (*self.REFUSED,
                             (('stack', 'limits', '--total', '3'), 'changing stack limits needs --confirm'),
-                            (('retire-delivery', '--name', 'x', '--confirm'), 'requires --original-request-id'),
-                            (('retire-delivery', '--name', 'x', '--original-request-id', 'r'), 'retire-delivery is protected'),
+                            (('retire-delivery', *RECORD, '--confirm'), 'requires --original-request-id'),
+                            (('retire-delivery', *RECORD, '--original-request-id', 'r'), 'retire-delivery is protected'),
                             (('apply', '--confirm', '--local-images', 'latest'), 'immutable sha256 receipt digest')):
             with self.subTest(argv=argv):
-                done, output = self.host(*argv, '--remote', 'box')
+                done, output = self.host(*argv, '--remote', 'box', handled=True)
                 self.assertIsNone(done, output)
                 self.assertIn(named, output)
         self.identity_reads.assert_not_called()
@@ -289,6 +299,40 @@ class JoinedHostActionTests(ProtocolFortyRemote):
             with self.subTest(argv=argv):
                 self.assertTrue(refused)
                 self.assertIn(named, output)
+
+    def test_a_target_the_server_resolves_first_is_left_to_the_server(self):
+        """It answers host_target_unknown before it looks at the other options."""
+        with mock.patch('sandbox.hosting.host_wait.finish'):
+            _done, output = self.host('retire-delivery', '--name', 'absent', '--confirm', '--json',
+                                      '--project-dir', str(self.project), '--remote', 'box')
+        (submission,) = self.submitted
+        self.assertIn('retire-delivery', submission.argv, output)
+
+    def test_nonjoined_retire_preserves_target_refusal_precedence(self):
+        """This machine runs the handler then, so its own order and codes hold."""
+        self.record['joined'] = False
+        with mock.patch.object(host_commands.hosting, 'load_host_state', return_value={'schema': 1, 'hosts': {}}):
+            done, output = self.host('retire-delivery', '--name', 'absent', '--confirm', '--json', '--remote', 'box',
+                                     handled=True)
+        self.assertIsNone(done)
+        self.assertIn('"host_target_unknown"', output)
+        self.assert_nothing_sent()
+
+    def test_follow_and_tailnet_timeout_requests_replay_preupgrade_receipt(self):
+        """The server accepted ``--timeout`` in these, so a repeated id needs the same command."""
+        here = ('--project-dir', str(self.project))
+        for action, sent in ((('follow', 'pause', '--name', 'fixture'), ()),
+                             (('tailnet-name', 'list', '--server-held', '--json', *here), ('--project-dir', '.'))):
+            for limit in (('--timeout', '120'), ('--timeout=120',), ('--timeo', '120')):
+                with self.subTest(action=action[0], limit=limit):
+                    self.submitted.clear()
+                    with mock.patch('sandbox.hosting.host_wait.finish'):
+                        _done, output = self.host(*action, *limit, '--remote', 'box')
+                    self.assertTrue(self.submitted, output)
+                    (submission,) = self.submitted
+                    fixed = action[:len(action) - len(sent)]
+                    self.assertEqual(submission.argv, ('host', *fixed, *sent, *limit, '--remote', 'box'))
+                    self.assertEqual(submission.deadline_seconds, 120)
 
     def test_the_job_limit_stays_out_of_the_command_the_server_runs(self):
         """``cmd_host`` accepts --timeout only for image work, so a copy would fail there."""

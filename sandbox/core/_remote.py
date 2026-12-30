@@ -125,6 +125,19 @@ class RemotePushTimeout(RuntimeError):
         return type(self)(self.timeout_seconds, sent=self.sent, raise_with=raise_with)
 
 
+class RemotePushNoTime(RuntimeError):
+    """The durable job ends before a push and its report could; nothing was sent."""
+
+    error_code = "remote_push_no_time_left"
+    code = error_code
+
+    def __init__(self, remaining_seconds: int) -> None:
+        self.detail = {"remaining_seconds": remaining_seconds}
+        super().__init__(
+            f"the source was not sent: this job ends in {remaining_seconds} seconds, which leaves no time "
+            "for a push; start the job again with a longer `--timeout SECONDS`")
+
+
 def push_limit_advice(timeout_seconds: int | None, raise_with: str | None) -> str:
     """How to get past a push limit: the option that raises it, up to the maximum."""
     if timeout_seconds is not None and timeout_seconds >= REMOTE_PUSH_TIMEOUT_MAX_SECONDS:
@@ -365,7 +378,7 @@ def remote_push_timeout_for_deadline(value: object) -> int:
 
 
 # Left of a job's time for reporting a push timeout before the job itself ends;
-# a quarter of what is left when that is less.
+# a quarter of what is left when that is less, but always a second.
 _PUSH_JOB_RESERVE_SECONDS = 60
 
 
@@ -374,6 +387,7 @@ def remote_push_timeout_for_current_job() -> int | None:
 
     Read it right before the push: it is always less than the time the job has
     left then, so the push reports its own timeout before the job is stopped.
+    Raises ``RemotePushNoTime`` when that leaves nothing for the push.
     """
     if not os.environ.get("SANDBOX_DURABLE_JOB_ID"):
         return None
@@ -381,8 +395,10 @@ def remote_push_timeout_for_current_job() -> int | None:
     remaining = current_job_remaining_seconds(RUNTIME_DIR / "jobs" / "registry.sqlite3")
     if remaining is None:
         return None
-    reserve = min(_PUSH_JOB_RESERVE_SECONDS, remaining // 4)
-    return max(1, min(REMOTE_PUSH_TIMEOUT_MAX_SECONDS, remaining - reserve))
+    reserve = min(_PUSH_JOB_RESERVE_SECONDS, max(1, -(-remaining // 4)))
+    if remaining <= reserve:
+        raise RemotePushNoTime(remaining)
+    return min(REMOTE_PUSH_TIMEOUT_MAX_SECONDS, remaining - reserve)
 
 
 def current_files_command(remote_name: str | None = None) -> str:

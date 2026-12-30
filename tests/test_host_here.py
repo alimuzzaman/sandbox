@@ -279,26 +279,54 @@ class HereSubmissionTests(unittest.TestCase):
         self.assertFalse((self.home / "sandbox").exists())
 
     def test_inner_command_always_asks_for_json_and_keeps_project(self):
-        inner = here.inner_argv(["host", "stack", "list", "--project", "x", "--here"], "xspeed-dev")
+        inner = here.inner_argv("stack", ["host", "stack", "list", "--project", "x", "--here"], "xspeed-dev")
         self.assertEqual(inner, ["host", "stack", "list", "--project", "x", "--json", "--remote", "xspeed-dev"])
 
     def test_inner_command_leaves_the_limit_to_the_job(self):
         """``cmd_host`` refuses --timeout outside image work, so the job would fail on it."""
         for limit in (["--timeout", "1200"], ["--timeout=1200"]):
             with self.subTest(limit=limit):
-                inner = here.inner_argv(["host", "apply", "--here", *limit, "--confirm"], "xspeed-dev")
+                inner = here.inner_argv("apply", ["host", "apply", "--here", *limit, "--confirm"], "xspeed-dev")
                 self.assertEqual(inner, ["host", "apply", "--confirm", "--json", "--remote", "xspeed-dev"])
+                # `follow` accepts it, and a repeated request id needs the same command.
+                inner = here.inner_argv("follow", ["host", "follow", "kick", "--here", *limit], "xspeed-dev")
+                self.assertEqual(inner, ["host", "follow", "kick", *limit, "--json", "--remote", "xspeed-dev"])
 
     def test_a_limit_below_one_second_is_refused_before_anything_starts(self):
         """Not replaced by the default limit, which the caller did not ask for."""
         for limit in (0, -5):
-            for argv in (["host", "stack", "list"], ["host", "apply", "--confirm"], ["host", "follow", "kick"]):
+            for argv in (["host", "stack", "sweep"], ["host", "apply", "--confirm"], ["host", "follow", "kick"]):
                 with self.subTest(limit=limit, argv=argv), self.assertRaises(here.HereRefusal) as caught:
                     self.run_here(_args([*argv, "--here", f"--timeout={limit}"], timeout=limit))
                 self.assertEqual((caught.exception.code, str(caught.exception)),
                                  ("host_here_argv_invalid", "--timeout must be at least 1 second"))
         self.assertEqual(self.submitted, [])
         self.assertFalse((self.home / "sandbox").exists())
+
+    def test_stack_here_preserves_structured_argument_refusals(self):
+        """The codes the job's own command answered with, without a job."""
+        for argv, code, text, fields in (
+                (["stack", "down", "--name", "x"], "stack_confirmation_required", "stack down is destructive", {"name": "x"}),
+                (["stack", "down", "--confirm"], "stack_confirmation_required", "stack down needs --name", {}),
+                (["stack", "limits", "--total", "3"], "stack_confirmation_required", "needs --confirm", {"total": 3}),
+                (["stack", "up", "--plan"], "stack_confirmation_required", "needs --template", {"plan": True}),
+                (["follow", "pause", "--name", "x", "--missing-ok"], "host_here_argv_invalid",
+                 "--missing-ok is only accepted by `host follow remove`", {"name": "x", "missing_ok": True})):
+            with self.subTest(argv=argv), self.assertRaises(here.HereRefusal) as caught:
+                self.run_here(_args(["host", *argv, "--here"], **fields))
+            self.assertEqual(caught.exception.code, code)
+            self.assertIn(text, str(caught.exception))
+        self.assertEqual(self.submitted, [])
+
+    def test_follow_status_here_matches_installed_argument_contract(self):
+        """The direct read never looked at these, and scripts may pass them."""
+        for extra, fields in ((["--missing-ok"], {"missing_ok": True}), (["--timeout", "0"], {"timeout": 0})):
+            with self.subTest(extra=extra), \
+                    mock.patch("sandbox.commands.host_follow.status_here", return_value={"ok": True}) as read:
+                self.assertEqual(self.run_here(_args(["host", "follow", "status", *extra, "--here"], **fields)),
+                                 {"ok": True})
+                read.assert_called_once()
+        self.assertEqual(self.submitted, [])
 
     def test_sudo_caller_keeping_its_own_home_is_refused(self):
         with mock.patch.dict(os.environ, {"HOME": "/tmp"}), self.assertRaises(here.HereRefusal) as caught:

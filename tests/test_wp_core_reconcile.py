@@ -5,6 +5,7 @@ re-versions WordPress. Without this reconcile an instance keeps whatever core it
 was installed with forever — the failure mode where an edited (or deleted)
 `wpVersion` pin only affected NEW instances.
 """
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -196,8 +197,9 @@ class TestReconcileWpCore(unittest.TestCase):
             stack.enter_context(patch.object(
                 module, "resolve_instances", return_value=resolved))
             stack.enter_context(patch.object(
-                module, "compose", return_value=SimpleNamespace(
-                    returncode=0, stdout=logs, stderr="")))
+                module, "compose", side_effect=lambda *command, **_k: SimpleNamespace(
+                    returncode=0, stderr="", stdout=logs if command[0] != "ps" else json.dumps(
+                        [{"Service": name, "State": "running"} for name in ("wp", "nginx")]))))
             stack.enter_context(patch.object(
                 module, "_wait_reachable", side_effect=reachable or (lambda *_a, **_k: True)))
             stack.enter_context(patch.object(

@@ -1,7 +1,7 @@
 ---
 id: 0031
 title: A remote job without a source is a controller option, not a new contract
-status: proposed
+status: accepted
 updated: 2026-12-30
 paths:
   - sandbox/commands/jobs_runtime.py
@@ -90,3 +90,5 @@ the server's user.
 ## Decision Log
 
 - 2026-12-30: proposed, for reports cb9654a8 and 42667924.
+- 2026-12-30: Accepted after two review rounds. A no-source job also respects the
+  storage floor of its server, except a server CLI command.

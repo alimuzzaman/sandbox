@@ -1,7 +1,7 @@
 ---
 id: 0032
 title: A host apply that fails before the deployed files change closes its own delivery
-status: proposed
+status: accepted
 updated: 2026-12-30
 paths:
   - sandbox/commands/hosting.py
@@ -130,3 +130,5 @@ What an apply does on the server, in order, up to the first change to the site:
 
 - 2026-12-30: Proposed. A source upload that timed out left the target fenced
   although nothing on the site had changed.
+- 2026-12-30: Accepted after two review rounds. An exception outside the named
+  failures keeps the record open, also when the cleanup fails.

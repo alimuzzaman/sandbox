@@ -37,37 +37,111 @@ _KEYWORDS = (
 # long run without a separator costs one linear scan instead of a retry at
 # every position and every split. The name is always the whole run because
 # the separator that must follow is not a name character.
-_NAME = (
-    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?:" + _KEYWORDS + r"))"
-    r"(?=(?P<name>[A-Za-z0-9_-]+))(?P=name)"
+_NAME_START = r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?:" + _KEYWORDS + r"))"
+_NAME_RUN = r"(?=(?P<name>[A-Za-z0-9_-]+))(?P=name)"
+_NAME = _NAME_START + _NAME_RUN
+_ASSIGNED_VALUE = (
+    r"(?P<separator>\s*[=:]\s*)(?:bearer\s+|basic\s+)?"
+    r"(?:(?P<quote>[\"'])(?P<quoted_value>(?:[^\"'\r\n\\]|\\.)*)(?P=quote)|(?P<value>[^\s,;&\]\[\}\{\"\']+))"
 )
+
+
+def _assignment(line_end: str) -> "re.Pattern[str]":
+    """The assignment rule, minus shapes that cannot hold a credential.
+
+    Both exemptions are lookaheads, so a skipped name consumes nothing and
+    everything after it is still scanned. ``line_end`` decides what proves
+    that the value ends there: streamed text that may continue needs a real
+    line break, because ``token: 200`` could still become a longer value.
+
+    1. A status: up to three digits, up to two letters, or one fixed word,
+       alone at the end of its line. Not for a name that suggests a value a
+       person chose (password, PIN, cookie, login header): those can be short.
+    2. A ruler (``=====``) or banner (``===END file===``, ``=== title ===``)
+       on a line after the name, where ``=`` starts no assignment.
+    """
+    status = (
+        r"(?![A-Za-z0-9_-]*?(?:pass|pwd|cookie|credential|authorization|basic[_-]?auth|"
+        r"(?<![A-Za-z0-9])(?:pin|otp|cvv|cvc)(?![A-Za-z0-9])))"
+        r"[A-Za-z0-9_-]+[ \t]*[=:][ \t]*"
+        r"(?:[0-9]{1,3}|[A-Za-z]{1,2}|missing|present|set|unset|true|false|none|failed)"
+        r"[ \t]*" + line_end
+    )
+    banner = (
+        r"[A-Za-z0-9_-]+(?:[ \t]*\r?\n)+={3,}"
+        r"(?:|(?-i:[A-Z]{1,16})?[ \t][^\r\n]*(?<====))[ \t]*" + line_end
+    )
+    return re.compile(
+        r"(?i)" + _NAME_START + r"(?!" + status + r")(?!" + banner + r")" + _NAME_RUN +
+        _ASSIGNED_VALUE
+    )
+
+
 _SENSITIVE_NAME = re.compile(
     r"(?i)(?:authorization|cookie|credential|password|passphrase|secret|token|"
     r"api[_-]?key|private[_-]?key|basic[_-]?auth|access[_-]?key(?:[_-]?id)?)s?$"
 )
-_ASSIGNMENT = re.compile(
-    r"(?i)" + _NAME +
-    r"(?P<separator>\s*[=:]\s*)(?:bearer\s+|basic\s+)?"
-    r"(?:(?P<quote>[\"'])(?P<quoted_value>(?:[^\"'\r\n\\]|\\.)*)(?P=quote)|(?P<value>[^\s,;&\]\[\}\{\"\']+))"
-)
+_ASSIGNMENT = _assignment(r"(?:[\r\n]|\Z)")
+# For a piece of a stream: its end does not prove that a value is complete.
+_ASSIGNMENT_IN_STREAM = _assignment(r"[\r\n]")
+# Every assignment, without the exemptions above. The strict patterns decide what
+# may be sent or stored (argv, ``is_credential_free``), not what is shown. They
+# must match what a runtime at control protocol 41 refuses.
+_STRICT_ASSIGNMENT = re.compile(r"(?i)" + _NAME + _ASSIGNED_VALUE)
 _AUTH_HEADER = re.compile(
     r"(?i)\b(?P<name>authorization)\s*:\s*(?:bearer|basic)\s+[^\s,;]+"
 )
 _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}")
-_PROVIDER_SECRET = re.compile(
-    r"(?i)(?:"
-    r"github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|"
-    r"sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|"
-    r"pk_(?:live|test)_[A-Za-z0-9]{12,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,}|"
-    r"(?:xoxe\.)?xox[baprs]-[A-Za-z0-9-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
-    r"FwoGZXIvYXdz[A-Za-z0-9+/=]{20,}|"
-    r"AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z._-]{12,}|1//[0-9A-Za-z._-]{12,}|"
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"
-    r"(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|[\s\S]*)|"
-    r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|"
-    r"BEGIN (?:RSA|OPENSSH|EC|DSA|PGP|PRIVATE) KEY"
-    r")"
+
+
+def _not_after_base64(length: int, last: str) -> str:
+    """No unbroken standard base64 run of ``length`` characters ends here.
+
+    The run must hold lower case, upper case and digits, which a filler or a
+    hex digest does not, and end in one of ``last``.
+    """
+    rest = "{0,%d}" % (length - 1)
+    return (r"(?<!(?-i:(?=[A-Z0-9+/]" + rest + r"[a-z])(?=[a-z0-9+/]" + rest + r"[A-Z])"
+            r"(?=[A-Za-z+/]" + rest + r"[0-9]))[A-Za-z0-9+/]{" + str(length - 1) + "}" + last + ")")
+
+
+# AWS and Google key prefixes occur by chance in base64 of images and archives.
+# 64 is longer than an AWS secret key, and any separator (``=``, a quote, a
+# backslash escape, ``-``, ``_``) breaks the run, so a key written next to a
+# name or another key is still found. After a ``/`` the prefix may be the last
+# part of a path, so the run must be longer than such a path would be.
+_NOT_IN_BASE64 = _not_after_base64(64, "[A-Za-z0-9+]") + _not_after_base64(256, "/")
+# ``sk-`` that ends one of these whole English words starts no key when the rest
+# is a plain slug: three or more short lower-case words or numbers
+# (``task-fix-the-login-page``). A backslash or ``%`` before the word may be an
+# escape, so it never exempts.
+_NOT_IN_SLUG = (
+    r"(?!(?<=(?<![A-Za-z0-9\\%])(?:ta|di|ri|de|ma))"
+    r"(?-i:sk(?:[-_](?:[a-z]{1,15}|[0-9]{1,4})(?![A-Za-z0-9])){3,}(?![_-])))"
 )
+
+
+def _provider_secret(not_in_slug: str = "", not_in_base64: str = "") -> "re.Pattern[str]":
+    return re.compile(
+        r"(?i)(?:"
+        r"github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+        r"sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|"
+        r"pk_(?:live|test)_[A-Za-z0-9]{12,}|(?=sk-)" + not_in_slug + r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}|"
+        r"(?:xoxe\.)?xox[baprs]-[A-Za-z0-9-]{12,}|"
+        r"(?=AKIA|ASIA|AIza|1//)" + not_in_base64 +
+        r"(?:(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|1//[0-9A-Za-z._-]{12,})|"
+        r"FwoGZXIvYXdz[A-Za-z0-9+/=]{20,}|"
+        r"ya29\.[0-9A-Za-z._-]{12,}|"
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"
+        r"(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|[\s\S]*)|"
+        r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|"
+        r"BEGIN (?:RSA|OPENSSH|EC|DSA|PGP|PRIVATE) KEY"
+        r")"
+    )
+
+
+_PROVIDER_SECRET = _provider_secret(_NOT_IN_SLUG, _NOT_IN_BASE64)
+_STRICT_PROVIDER_SECRET = _provider_secret()
 _URL = re.compile(r"(?i)\bhttps?://[^\s<>'\"]+")
 _SENSITIVE_QUERY_NAME = re.compile(
     r"(?i)(?:^sandbox_autologin$|(?:access[_-]?token|auth|authorization|credential|key|"
@@ -136,7 +210,7 @@ _PRIVATE_KEY_END = re.compile(rb"(?i)-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"
 # no full credential match in the withheld data crosses it (``_CutSafety``).
 _CUT_WHITESPACE = (b" ", b"\t", b"\n", b"\r")
 _FLUSH_DELIMITER = re.compile(rb"[,;{}\[\]]")
-_CUT_SPAN_PATTERNS = (_URL, _AUTH_HEADER, _ASSIGNMENT, _BEARER, _PROVIDER_SECRET)
+_CUT_SPAN_PATTERNS = (_URL, _AUTH_HEADER, _ASSIGNMENT_IN_STREAM, _BEARER, _PROVIDER_SECRET)
 _MAX_FLUSH_CANDIDATES = 64
 _LOG_SOURCE = rb"(?P<source>[A-Za-z0-9][A-Za-z0-9._-]{0,192})[ \t]*\|[ \t]*"
 _WP_PROMPT = re.compile(
@@ -233,8 +307,27 @@ def redact_url(value: object) -> str:
         return REDACTION_FAILED
 
 
+# A URL that cannot be parsed (``https://[host]/``) is dropped alone, after every
+# other rule has run: it can be the value of a name before it, and its end can be
+# the name of a value after it (``https://[host]/token = ...``). Until then it is
+# marked with a control byte, which the text no longer holds, and the characters
+# that would end a value early are replaced, so it is hidden as one piece.
+_MARKED_URL = re.compile(r"\x00[^\s<>'\"]*")
+_VALUE_STOPS = re.compile(r"[,;&\[\]{}]")
+
+
+def _redact_or_mark_url(match: "re.Match[str]") -> str:
+    shown = redact_url(match.group(0))
+    return "\0" + _VALUE_STOPS.sub("_", match.group(0)) if shown == REDACTION_FAILED else shown
+
+
 def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
-                      redact_urls: bool = True) -> str:
+                      redact_urls: bool = True, complete: bool = True,
+                      strict: bool = False) -> str:
+    """Redact one text. ``complete=False``: more of the same text may follow.
+
+    ``strict`` applies every rule without the exemptions for harmless output.
+    """
     text = _redact_wordpress_prompts(_CONTROL.sub("", value))
     normalized: list[str] = []
     for item in exact_values:
@@ -247,14 +340,16 @@ def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
     for item in sorted(set(normalized), key=len, reverse=True):
         text = text.replace(item, REDACTED)
     if redact_urls:
-        text = _URL.sub(lambda match: _redact_url_impl(match.group(0)), text)
+        text = _URL.sub(_redact_or_mark_url, text)
     text = _AUTH_HEADER.sub(lambda match: f"{match.group('name')}: {REDACTED}", text)
-    text = _ASSIGNMENT.sub(
+    assignment = _STRICT_ASSIGNMENT if strict else _ASSIGNMENT if complete else _ASSIGNMENT_IN_STREAM
+    text = assignment.sub(
         lambda match: f"{match.group('name')}{match.group('separator')}{match.group('quote') or ''}{REDACTED}{match.group('quote') or ''}",
         text,
     )
     text = _BEARER.sub(f"Bearer {REDACTED}", text)
-    return _PROVIDER_SECRET.sub(REDACTED, text)
+    text = (_STRICT_PROVIDER_SECRET if strict else _PROVIDER_SECRET).sub(REDACTED, text)
+    return _MARKED_URL.sub(REDACTION_FAILED, text)
 
 
 def redact_text(value: object, *, exact_values: Iterable[str | bytes] = ()) -> str:
@@ -265,6 +360,28 @@ def redact_text(value: object, *, exact_values: Iterable[str | bytes] = ()) -> s
         return _redact_text_impl(value, exact_values=exact_values)
     except Exception:
         return REDACTION_FAILED
+
+
+def is_credential_free(value: str) -> bool:
+    """Whether the strict rules find nothing in ``value``.
+
+    For an identifier, path or file that will be sent or stored. ``redact_text``
+    leaves some harmless shapes readable; a runtime that predates that refuses
+    them, so accepting more here would fail halfway through a remote command.
+    """
+    try:
+        return _redact_text_impl(value, strict=True) == value
+    except Exception:
+        return False
+
+
+def _redact_stream_piece(data: bytes, exact_values: Iterable[str]) -> bytes:
+    """``redact_text`` for output whose next bytes have not arrived yet."""
+    try:
+        return _redact_text_impl(data.decode("utf-8", errors="replace"),
+                                 exact_values=exact_values, complete=False).encode()
+    except Exception:
+        return REDACTION_FAILED.encode()
 
 
 def _redact_structure_impl(value: Any, *, exact_values: Iterable[str | bytes],
@@ -361,7 +478,7 @@ def argv_contains_credentials(argv: object) -> bool:
 def _text_contains_credentials(value: str) -> bool:
     """Classify credential syntax without treating URL normalization as removal."""
     if any(pattern.search(value) for pattern in (
-        _AUTH_HEADER, _ASSIGNMENT, _BEARER, _PROVIDER_SECRET,
+        _AUTH_HEADER, _STRICT_ASSIGNMENT, _BEARER, _STRICT_PROVIDER_SECRET,
     )):
         return True
     for match in _URL.finditer(value):
@@ -386,11 +503,11 @@ def _text_credential_classes(value: str) -> list[str]:
     classes = []
     if _AUTH_HEADER.search(value):
         classes.append("auth_header")
-    if _ASSIGNMENT.search(value):
+    if _STRICT_ASSIGNMENT.search(value):
         classes.append("assignment")
     if _BEARER.search(value):
         classes.append("bearer")
-    for match in _PROVIDER_SECRET.finditer(value):
+    for match in _STRICT_PROVIDER_SECRET.finditer(value):
         classes.append("private_key" if _PRIVATE_KEY_MARKER.search(match.group(0))
                        else "token_prefix")
     for match in _URL.finditer(value):
@@ -705,13 +822,9 @@ class StreamingRedactor:
                     if scheme_match is not None:
                         self._discard_awaiting_value = True
                         self._discard_scheme_buf = bytearray(scheme_match.group("scheme").lower())
-            return redact_text(
-                complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
-            ).encode() + REDACTION_FAILED.encode()
+            return _redact_stream_piece(complete, self._exact_values) + REDACTION_FAILED.encode()
         self._pending.extend(pending)
-        return redact_text(
-            complete.decode("utf-8", errors="replace"), exact_values=self._exact_values,
-        ).encode()
+        return _redact_stream_piece(complete, self._exact_values)
 
     def _reset_discard(self) -> None:
         self._discard_quote, self._discard_escaped = None, False
@@ -831,6 +944,6 @@ class StreamingRedactor:
 __all__ = [
     "REDACTED", "REDACTION_FAILED", "RedactionError", "StreamingRedactor",
     "ARGV_CREDENTIAL_ALTERNATIVE", "argv_contains_credentials",
-    "argv_credential_classes", "argv_credential_hint", "redact_structure", "redact_text", "redact_url",
+    "argv_credential_classes", "argv_credential_hint", "is_credential_free", "redact_structure", "redact_text", "redact_url",
     "require_safe_argv",
 ]

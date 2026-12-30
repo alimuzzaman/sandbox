@@ -78,7 +78,7 @@ def version(value):
 def reason(value):
     result=closed(value,{'code':m.choice(CODES),'message':lambda v:m.text(v,200)})
     # Do not retain arbitrary exception paths or secrets, even after redaction.
-    if m.redact_text(result['message']) != result['message'] or re.search(r'https?://|(?:^|\s)/|[A-Za-z]:\\',result['message']):
+    if not m.is_credential_free(result['message']) or re.search(r'https?://|(?:^|\s)/|[A-Za-z]:\\',result['message']):
         fail()
     if len(encoded(result))>256:
         fail()

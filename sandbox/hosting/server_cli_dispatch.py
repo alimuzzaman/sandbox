@@ -815,7 +815,8 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
         and source_optional(args) and _head_commit(root) is None)
     # Only for a fixed failure hint (_source_failure_hint); never shown.
     args._server_cli_source_root = None if without_source else str(root)
-    argv = list(original)
+    from sandbox.hosting.command_options import without_job_limit
+    argv = without_job_limit(original)
     source_ref = None
     if action == 'stack' and stack_action == 'up':
         if getattr(args, 'server_cli_stack_ref', None) is not None or any(

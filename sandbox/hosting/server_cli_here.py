@@ -137,10 +137,12 @@ def check_argv(original: list[str]) -> None:
 
 
 def inner_argv(original: list[str], origin: str) -> list[str]:
-    """The command as a controller would send it: ``--here`` dropped, ``--remote`` the
-    origin, and ``--json`` always (the result is relayed from the job's last JSON line)."""
+    """The command as a controller would send it: ``--here`` and ``--timeout`` (the job's
+    own limit) dropped, ``--remote`` the origin, and ``--json`` always (the result is
+    relayed from the job's last JSON line)."""
+    from sandbox.hosting.command_options import without_job_limit
     check_argv(original)
-    argv = list(original)
+    argv = without_job_limit(original)
     head = _head(argv)
     out, index = [], 0
     while index < head:

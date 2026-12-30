@@ -282,6 +282,13 @@ class HereSubmissionTests(unittest.TestCase):
         inner = here.inner_argv(["host", "stack", "list", "--project", "x", "--here"], "xspeed-dev")
         self.assertEqual(inner, ["host", "stack", "list", "--project", "x", "--json", "--remote", "xspeed-dev"])
 
+    def test_inner_command_leaves_the_limit_to_the_job(self):
+        """``cmd_host`` refuses --timeout outside image work, so the job would fail on it."""
+        for limit in (["--timeout", "1200"], ["--timeout=1200"]):
+            with self.subTest(limit=limit):
+                inner = here.inner_argv(["host", "apply", "--here", *limit, "--confirm"], "xspeed-dev")
+                self.assertEqual(inner, ["host", "apply", "--confirm", "--json", "--remote", "xspeed-dev"])
+
     def test_sudo_caller_keeping_its_own_home_is_refused(self):
         with mock.patch.dict(os.environ, {"HOME": "/tmp"}), self.assertRaises(here.HereRefusal) as caught:
             here._require_owner_home(self.owner)

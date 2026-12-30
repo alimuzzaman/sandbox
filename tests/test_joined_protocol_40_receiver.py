@@ -233,6 +233,24 @@ class JoinedHostActionTests(ProtocolFortyRemote):
         self.identity_reads.assert_not_called()
         self.assert_nothing_sent()
 
+    def test_the_job_limit_stays_out_of_the_command_the_server_runs(self):
+        """``cmd_host`` accepts --timeout only for image work, so a copy would fail there."""
+        here = ('--project-dir', str(self.project))
+        for spelling in (('--timeout', '1200'), ('--timeout=1200',), ('--ti', '1200')):
+            for action in (('apply', '--environment', 'dev', '--confirm'), ('status', '--environment', 'dev'),
+                           ('stack', 'sweep')):
+                with self.subTest(spelling=spelling, action=action):
+                    self.submitted.clear()
+                    with mock.patch('sandbox.hosting.host_wait.finish'):
+                        _done, output = self.host(*action, *spelling, *here, '--remote', 'box')
+                    self.assertTrue(self.submitted, output)
+                    (submission,) = self.submitted
+                    self.assertEqual(submission.deadline_seconds, 1200)
+                    received = host_parser().parse_args(list(submission.argv)[1:])
+                    self.assertIsNone(received.timeout)
+                    self.assertEqual(received.project_dir, '.')
+                    self.assertEqual(received.remote, 'box')
+
     def test_an_argument_newer_than_the_minimum_is_refused_before_staging(self):
         """Below the dispatcher too, so the next new flag needs no rule of its own."""
         for word, named in (('--inbox', '--inbox'), ('--inb', '--inb'), ('--inbox=1', '--inbox'),

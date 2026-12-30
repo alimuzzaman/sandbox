@@ -64,3 +64,24 @@ def refusal_before_dispatch(args) -> str | None:
     if refusal is None and getattr(args, "action", None) not in _OWN_RULES:
         refusal = follow_only_option(args) or action_option(args)
     return refusal
+
+
+def without_job_limit(argv) -> list[str]:
+    """The command for the server without ``--timeout``.
+
+    The controller already made it the job's own limit, and ``cmd_host`` accepts
+    the option only for local image work, so a copy left in the command is
+    refused after its source was staged.
+    """
+    values = list(argv)
+    head = values.index("--") if "--" in values else len(values)
+    kept, index = [], 0
+    while index < head:
+        option, equals, _ = values[index].partition("=")
+        # The parser took the command, so a prefix of this length names only this option.
+        if len(option) > 3 and "--timeout".startswith(option):
+            index += 1 if equals else 2
+            continue
+        kept.append(values[index])
+        index += 1
+    return kept + values[head:]

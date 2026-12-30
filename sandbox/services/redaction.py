@@ -10,7 +10,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from typing import Any, Iterable
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 REDACTED = "[REDACTED]"
@@ -274,18 +274,20 @@ def _redact_wordpress_prompts(text: str) -> str:
     return b"".join([*parts, data[cursor:]]).decode("utf-8", "surrogatepass")
 
 
-def _redact_url_impl(value: str) -> str:
+def _split_url(value: str) -> tuple[SplitResult, str]:
+    """The parts of one URL and its host with port. ``ValueError``: unreadable."""
     parsed = urlsplit(value)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-        return REDACTION_FAILED
+        raise ValueError("not a readable URL")
     host = parsed.hostname
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    try:
-        port = f":{parsed.port}" if parsed.port is not None else ""
-    except ValueError:
-        return REDACTION_FAILED
-    netloc = f"{host}{port}"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return parsed, f"{host}{port}"
+
+
+def _redact_url_impl(value: str, *, strict: bool = False) -> str:
+    parsed, netloc = _split_url(value)
     if parsed.username is not None or parsed.password is not None:
         netloc = f"{REDACTED}@{netloc}"
     query = []
@@ -293,7 +295,7 @@ def _redact_url_impl(value: str) -> str:
         if _SENSITIVE_QUERY_NAME.search(name):
             query.append((name, REDACTED))
         else:
-            query.append((name, _redact_text_impl(item, redact_urls=False)))
+            query.append((name, _redact_text_impl(item, redact_urls=False, strict=strict)))
     return urlunsplit((parsed.scheme, netloc, parsed.path, urlencode(query), ""))
 
 
@@ -307,25 +309,68 @@ def redact_url(value: object) -> str:
         return REDACTION_FAILED
 
 
-# A URL that cannot be parsed (``https://[host]/``) is dropped alone, after every
-# other rule has run: it can be the value of a name before it, and its end can be
-# the name of a value after it (``https://[host]/token = ...``). Until then it is
-# marked with a control byte, which the text no longer holds, and the characters
-# that would end a value early are replaced, so it is hidden as one piece.
-_MARKED_URL = re.compile(r"\x00[^\s<>'\"]*")
-_VALUE_STOPS = re.compile(r"[,;&\[\]{}]")
+# Nothing tells where a URL that cannot be parsed (``https://[host]/``) ends, so it
+# is hidden with the rest of its line. The other rules still see that text first: a
+# name before the URL can own it, and a name at the end of the line can own a value
+# on the next one. Until then a control byte, which the text no longer holds, marks
+# where the hidden part starts.
+_HIDDEN = "\0"
+_HIDDEN_LINE = re.compile(r"\x00[^\r\n]*")
+_LINE_END = re.compile(r"[\r\n]|\Z")
+# A URL whose host may still continue in the next chunk.
+_OPEN_URL_HOST = re.compile(rb"(?i)https?://[^\s<>'\"/?#]*\Z")
 
 
-def _redact_or_mark_url(match: "re.Match[str]") -> str:
-    shown = redact_url(match.group(0))
-    return "\0" + _VALUE_STOPS.sub("_", match.group(0)) if shown == REDACTION_FAILED else shown
+def _redact_or_mark_url(match: "re.Match[str]", strict: bool) -> str:
+    try:
+        return _redact_url_impl(match.group(0), strict=strict)
+    except Exception:
+        return _HIDDEN + match.group(0)
+
+
+def _marked(match: "re.Match[str]", shown: str) -> str:
+    """``shown`` for ``match``, so that exactly the rest of a marked line is hidden.
+
+    A mark in the last line of the match is kept. When the match began in a marked
+    line and swallowed its line break, the break is put back.
+    """
+    found = match.group(0)
+    if _HIDDEN in found.rpartition("\n")[2]:
+        return shown + _HIDDEN
+    if "\n" in found and "\n" not in shown:
+        line_start = match.string.rfind("\n", 0, match.start()) + 1
+        if match.string.find(_HIDDEN, line_start, match.end()) >= 0:
+            return shown + "\n"
+    return shown
+
+
+def _hidden_ranges(text: str, exact_values: Iterable[str], hidden: bool) -> list[tuple[int, int]]:
+    """Where ``_redact_text_impl`` hides ``text`` up to the end of a line.
+
+    ``text`` holds no control bytes. ``hidden``: its first line is hidden from the start.
+    """
+    ranges = [(0, _LINE_END.search(text).start())] if hidden else []
+    if "://" not in text:
+        return ranges
+    for value in sorted(set(exact_values), key=len, reverse=True):
+        # The same length, so positions stay valid; the same effect on a URL as REDACTED.
+        text = text.replace(value, "[" + "R" * (len(value) - 2) + "]" if len(value) > 1 else "[")
+    for match in _URL.finditer(text):
+        if ranges and match.start() < ranges[-1][1]:
+            continue
+        try:
+            _split_url(match.group(0))
+        except Exception:
+            ranges.append((match.start(), _LINE_END.search(text, match.start()).start()))
+    return ranges
 
 
 def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
                       redact_urls: bool = True, complete: bool = True,
-                      strict: bool = False) -> str:
+                      strict: bool = False, hidden: bool = False) -> str:
     """Redact one text. ``complete=False``: more of the same text may follow.
 
+    ``hidden``: the text continues a line whose rest must stay hidden.
     ``strict`` applies every rule without the exemptions for harmless output.
     """
     text = _redact_wordpress_prompts(_CONTROL.sub("", value))
@@ -340,16 +385,20 @@ def _redact_text_impl(value: str, *, exact_values: Iterable[str | bytes] = (),
     for item in sorted(set(normalized), key=len, reverse=True):
         text = text.replace(item, REDACTED)
     if redact_urls:
-        text = _URL.sub(_redact_or_mark_url, text)
-    text = _AUTH_HEADER.sub(lambda match: f"{match.group('name')}: {REDACTED}", text)
+        text = _URL.sub(lambda match: _redact_or_mark_url(match, strict), text)
+    if hidden:
+        text = _HIDDEN + text
+    text = _AUTH_HEADER.sub(
+        lambda match: _marked(match, f"{match.group('name')}: {REDACTED}"), text)
     assignment = _STRICT_ASSIGNMENT if strict else _ASSIGNMENT if complete else _ASSIGNMENT_IN_STREAM
     text = assignment.sub(
-        lambda match: f"{match.group('name')}{match.group('separator')}{match.group('quote') or ''}{REDACTED}{match.group('quote') or ''}",
+        lambda match: _marked(match, f"{match.group('name')}{match.group('separator')}{match.group('quote') or ''}{REDACTED}{match.group('quote') or ''}"),
         text,
     )
-    text = _BEARER.sub(f"Bearer {REDACTED}", text)
-    text = (_STRICT_PROVIDER_SECRET if strict else _PROVIDER_SECRET).sub(REDACTED, text)
-    return _MARKED_URL.sub(REDACTION_FAILED, text)
+    text = _BEARER.sub(lambda match: _marked(match, f"Bearer {REDACTED}"), text)
+    text = (_STRICT_PROVIDER_SECRET if strict else _PROVIDER_SECRET).sub(
+        lambda match: _marked(match, REDACTED), text)
+    return _HIDDEN_LINE.sub(REDACTION_FAILED, text)
 
 
 def redact_text(value: object, *, exact_values: Iterable[str | bytes] = ()) -> str:
@@ -375,11 +424,12 @@ def is_credential_free(value: str) -> bool:
         return False
 
 
-def _redact_stream_piece(data: bytes, exact_values: Iterable[str]) -> bytes:
-    """``redact_text`` for output whose next bytes have not arrived yet."""
+def _redact_stream_piece(data: bytes, exact_values: Iterable[str], *,
+                         complete: bool = False, hidden: bool = False) -> bytes:
+    """``redact_text`` for one piece of streamed output."""
     try:
         return _redact_text_impl(data.decode("utf-8", errors="replace"),
-                                 exact_values=exact_values, complete=False).encode()
+                                 exact_values=exact_values, complete=complete, hidden=hidden).encode()
     except Exception:
         return REDACTION_FAILED.encode()
 
@@ -589,16 +639,18 @@ class _CutSafety:
 
     A cut is unsafe when it splits an exact secret, or when a full credential
     match in ``data`` starts before it and continues past it (or runs to the
-    end of ``data``, where the next chunk may extend it). Matches are taken on
+    end of ``data``, where the next chunk may extend it). The hidden rest of a
+    line after an unreadable URL counts as one match. Matches are taken on
     the same control-stripped text ``redact_text`` sees. Cuts sit on character
     boundaries, so a prefix decodes to the characters it holds in that text.
     """
 
     def __init__(self, data: bytes, exact_bytes: tuple[bytes, ...],
-                 prompt_spans: list[tuple[int, int]]) -> None:
+                 prompt_spans: list[tuple[int, int]], hidden: bool = False) -> None:
         self._data = data
         self._exact_bytes = exact_bytes
         self._prompt_spans = prompt_spans
+        self._hidden = hidden
         self._spans: list[tuple[int, int]] | None = None
         self._end = 0
         self._cut = len(data)
@@ -609,6 +661,8 @@ class _CutSafety:
             text = _CONTROL.sub("", self._data.decode("utf-8", errors="replace"))
             self._spans = [match.span() for pattern in _CUT_SPAN_PATTERNS
                            for match in pattern.finditer(text)]
+            self._spans += _hidden_ranges(
+                text, [raw.decode() for raw in self._exact_bytes], self._hidden)
             # An exact value whose bytes are split by a stripped control byte
             # appears whole only in the text ``redact_text`` sees. Without
             # control bytes the raw check in ``safe`` already covers it.
@@ -678,6 +732,8 @@ class StreamingRedactor:
         self._discard_tail = b""
         self._discard_prompt_line = False
         self._discard_prompt_stream = False
+        # The withheld tail continues a line that is hidden up to its end.
+        self._hidden_line = False
         self._fed = 0
 
     def feed(self, chunk: bytes, *, final: bool = False) -> bytes:
@@ -715,9 +771,7 @@ class StreamingRedactor:
         data = bytes(self._pending) + chunk
         self._pending.clear()
         if final:
-            return redact_text(
-                data.decode("utf-8", errors="replace"), exact_values=self._exact_values,
-            ).encode()
+            return self._emit(data, complete=True)
         # Retain the final non-whitespace token because it may be the prefix of
         # a provider token, assignment, or credential-bearing URL. Also retain
         # a complete credential context through its trailing horizontal
@@ -781,10 +835,13 @@ class StreamingRedactor:
             for size in range(1, min(len(raw) - 1, len(text)) + 1):
                 if text.endswith(raw[:size]):
                     hard = min(hard, len(text) - size)
+        hidden_from = self._open_hidden_line(text)
+        if hidden_from is not None:
+            hard = min(hard, hidden_from)
         hard = clean.raw_offset(hard)
         safety = _CutSafety(data, exact_bytes, [
             (clean.raw_offset(start), clean.raw_offset(end)) for start, end in prompt_spans
-        ])
+        ], self._hidden_line)
         # Use the newest whitespace cut that no credential match or exact
         # value crosses. A whitespace boundary can cut a complete exact value,
         # or a header and its value, so step back until the cut is safe.
@@ -796,6 +853,7 @@ class StreamingRedactor:
             cut = self._overflow_cut(data, keep_from, hard, safety)
             if cut is not None:
                 complete, pending = data[:cut], data[cut:]
+        shown = self._emit(complete)
         if len(pending) > self.max_pending_bytes:
             pending_text = _Clean(pending).text
             opened = _PRIVATE_KEY_OPEN.search(pending_text)
@@ -803,6 +861,10 @@ class StreamingRedactor:
                 # An interleaved stream can exceed the buffer before the same
                 # service answers. No later bytes can safely complete this record.
                 self._discard_prompt_stream = True
+            elif hidden_from is not None or _OPEN_URL_HOST.search(pending_text):
+                self._hidden_line = True
+                self._pending.extend(self._hidden_tail(pending, pending_text))
+                return shown
             elif opened is not None and _PRIVATE_KEY_END.search(pending_text, opened.end()) is None:
                 self._discarding_key = True
                 self._discard_tail = pending[-128:]
@@ -822,9 +884,46 @@ class StreamingRedactor:
                     if scheme_match is not None:
                         self._discard_awaiting_value = True
                         self._discard_scheme_buf = bytearray(scheme_match.group("scheme").lower())
-            return _redact_stream_piece(complete, self._exact_values) + REDACTION_FAILED.encode()
+            self._hidden_line = False
+            return shown + REDACTION_FAILED.encode()
         self._pending.extend(pending)
-        return _redact_stream_piece(complete, self._exact_values)
+        return shown
+
+    def _emit(self, data: bytes, *, complete: bool = False) -> bytes:
+        if not data:
+            return b""
+        hidden, self._hidden_line = self._hidden_line, False
+        return _redact_stream_piece(data, self._exact_values, complete=complete, hidden=hidden)
+
+    def _open_hidden_line(self, text: bytes) -> int | None:
+        """Where the last line of ``text`` starts to be hidden, if it is."""
+        shown = text.decode("utf-8", errors="surrogateescape")
+        ranges = _hidden_ranges(shown, self._exact_values, self._hidden_line)
+        if not ranges or ranges[-1][1] != len(shown):
+            return None
+        return len(shown[:ranges[-1][0]].encode("utf-8", errors="surrogateescape"))
+
+    def _hidden_tail(self, pending: bytes, text: bytes) -> bytes:
+        """What an overlong hidden line must still keep: the start of a credential
+        that may go on in the next line."""
+        size = self.flush_lookback_bytes + max(
+            (len(value.encode()) for value in self._exact_values), default=0)
+        tail = pending[-size:]
+        opened = _PRIVATE_KEY_OPEN.search(text)
+        if opened is not None and _PRIVATE_KEY_END.search(text, opened.end()) is None:
+            return b"-----BEGIN PRIVATE KEY----- " + tail
+        space = b" " if text[-1:] in _CUT_WHITESPACE else b""
+        for pattern, short in (
+            (_PENDING_OPEN_QUOTED_ASSIGNMENT, b"token=%(quote)s%(escape)s"),
+            (_AWAITING_CREDENTIAL_VALUE, b"token= "),
+            (_AWAITING_SCHEME_PREFIX, b"token= %(scheme)s"),
+            (_PENDING_CREDENTIAL_NAME, b"token" + space),
+        ):
+            context = pattern.search(text)
+            if context is not None and context.start() < len(text) - size:
+                # A name or a gap longer than the tail: keep its meaning only.
+                return short % {key.encode(): value for key, value in context.groupdict().items()}
+        return tail
 
     def _reset_discard(self) -> None:
         self._discard_quote, self._discard_escaped = None, False

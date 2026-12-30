@@ -407,12 +407,15 @@ registered values are hidden even there.
 - `task-`, `disk-`, `risk-`, `desk-` or `mask-` followed by three or more short
   lower-case words or numbers.
 
-A URL that cannot be parsed becomes `[REDACTION_FAILED]`; the text around it is
-kept. Digests and commit ids after a secret-like name stay hidden, because a
-digest can identify a weak value. Put another word before the value.
+A URL that cannot be parsed, such as `https://[host]/`, is replaced by
+`[REDACTION_FAILED]` together with the rest of its line, because nothing tells
+where it ends. The text before it and the other lines are kept. Digests and
+commit ids after a secret-like name stay hidden, because a digest can identify a
+weak value. Put another word before the value.
 
 This applies to output only. Command arguments, request IDs, fragment names and
-content, and source paths are still refused when they have one of these shapes:
+content, source paths and the checkout path of a remote runtime pin are still
+refused when they have one of these shapes, also inside a URL query:
 an older remote refuses them, and for a job it does so only after the source was
 uploaded. For `sb secrets run`, use `--key KEY --destination DEST` instead of
 `--secret KEY=DEST` when the command itself runs as a durable job.

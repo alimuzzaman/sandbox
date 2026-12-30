@@ -291,7 +291,8 @@ _PRIVATE_KEY_END = re.compile(rb"(?i)-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"
 _CUT_WHITESPACE = (b" ", b"\t", b"\n", b"\r")
 _FLUSH_DELIMITER = re.compile(rb"[,;{}\[\]]")
 _CUT_SPAN_PATTERNS = (
-    _URL, _QUOTED_QUERY, _AUTH_HEADER, _KEYED_VALUE, _ASSIGNMENT_IN_STREAM, _BEARER, _PROVIDER_SECRET,
+    # The third: the rest of a URL after a query value in quotes (``_hide_query``).
+    _URL, _QUOTED_QUERY, re.compile(r"(?<=[\"'])&[^\s<>'\"]+"), _AUTH_HEADER, _KEYED_VALUE, _ASSIGNMENT_IN_STREAM, _BEARER, _PROVIDER_SECRET,
     # What follows a name and its colon on the next line decides whether that line is an
     # assignment of its own (``_NEXT_NAME``).
     re.compile(r"(?i)(?:" + _NAME + r"\s*:\s+" + _BEFORE_NAME + r")+\S"),
@@ -432,10 +433,10 @@ def _marked(match: "re.Match[str]", shown: str) -> str:
 def _hide_query(match: "re.Match[str]") -> str:
     """The quotes go with the value. A space ends the URL where they did, if needed.
 
-    Not before the next ``&name=value`` or a fragment: they belong to the same URL.
+    Not before the next ``&name=value``: it belongs to the same URL.
     """
     following = match.string[match.end():match.end() + 1]
-    return match["before"] + REDACTED + ("" if following in "\r\n\t <>'\"&#" else " ")
+    return match["before"] + REDACTED + ("" if following in "\r\n\t <>'\"&" else " ")
 
 
 def _hide_keyed(match: "re.Match[str]") -> str:
@@ -866,6 +867,8 @@ class StreamingRedactor:
         # whitespace inside the quoted value.
         self._discard_quote: int | None = None
         self._discard_escaped = False
+        # The discarded text began inside a quoted value, so what ends it is no name.
+        self._discard_inside_value = False
         # After an overlong credential context whose value has not started
         # (``password = `` at the end of the withheld tail), the value may
         # open with a quote in the next chunk; skip leading horizontal
@@ -914,11 +917,12 @@ class StreamingRedactor:
                     self._reset_discard()
                 return b""
             self._discarding = False
+            inside_value = self._discard_inside_value
             self._reset_discard()
             chunk = chunk[boundary:]
             # The discarded text may end inside a credential: then the rest of the line goes too.
             window = _VALUE_BEFORE_SPACE.sub(b"", _CONTROL_BYTES.sub(b"", window))
-            start = _open_credential(window)
+            start = None if inside_value else _open_credential(window)
             if start is not None:
                 self._hidden_line = True
                 chunk = window[start:] + chunk
@@ -1032,6 +1036,7 @@ class StreamingRedactor:
                 self._discard_tail = pending[-self.flush_lookback_bytes:]
                 if open_quote is not None:
                     # The withheld tail ends inside this quoted value.
+                    self._discard_inside_value = True
                     self._discard_quote = open_quote.group("quote")[0]
                     self._discard_escaped = bool(open_quote.group("escape"))
                 elif _AWAITING_CREDENTIAL_VALUE.search(pending_text) is not None:
@@ -1086,6 +1091,7 @@ class StreamingRedactor:
 
     def _reset_discard(self) -> None:
         self._discard_quote, self._discard_escaped = None, False
+        self._discard_inside_value = False
         self._discard_tail = b""
         self._discard_awaiting_value = False
         self._discard_scheme_buf.clear()

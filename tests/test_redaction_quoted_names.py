@@ -55,7 +55,10 @@ HIDDEN = (
     # The rest of the same URL is still searched.
     (f'https://example.test/?token="{SECRET}"&key={SECRET} 200',
      f"https://example.test/?token={REDACTED}&key=%5BREDACTED%5D 200"),
-    (f'https://example.test/?token="{SECRET}"#key={SECRET} 200', f"https://example.test/?token={REDACTED} 200"),
+    (f'https://example.test/?token="{SECRET}"#password="{SPACED}" 200',
+     f'https://example.test/?token={REDACTED} #password="{REDACTED}" 200'),
+    (f'https://example.test/?token="{SECRET}"#password=\n{SECRET}',
+     f"https://example.test/?token={REDACTED} #password=\n{REDACTED}"),
     # A string that was cut off: the quote that ends the text around it stays.
     (json.dumps({"m": f'{{"token": "{SPACED}\\', "b": 1}), json.dumps({"m": f'{{"token": "{REDACTED}\\', "b": 1})),
     (json.dumps({"url": f'https://example.test/?token="{SPACED}\\', "b": 1}),
@@ -191,6 +194,23 @@ class Streamed(unittest.TestCase):
                 self.assertNotIn(b"fixture", shown)
                 self.assertNotIn(b"493822", shown)
                 self.assertTrue(shown.endswith(b"\nnext line\n"))
+
+    def test_the_end_of_an_overlong_quoted_value_is_no_name(self):
+        for end in (b"-----BEGIN PRIVATE KEY-----", b"password"):
+            with self.subTest(end=end):
+                redactor = StreamingRedactor()
+                shown = redactor.feed(b'token="' + b"a" * 65_536) + redactor.feed(end + b'" 200\nnext\n')
+                self.assertEqual(b"[REDACTION_FAILED] 200\nnext\n", shown + redactor.finish())
+
+    def test_a_long_line_is_not_cut_in_a_url_after_a_quoted_value(self):
+        raw = b"a" * 4_100 + f'|https://example.test/?token="{SECRET}"&a=1,&key={SECRET}'.encode()
+        expected = _shown(raw.decode())
+        self.assertNotIn(SECRET, expected)
+        for cut in range(4_100, len(raw) + 1):
+            with self.subTest(cut=cut):
+                redactor = StreamingRedactor()
+                shown = redactor.feed(raw[:cut]) + redactor.feed(raw[cut:]) + redactor.finish()
+                self.assertEqual(expected, shown.decode())
 
     def test_an_overlong_value_is_hidden_to_the_end_of_its_line(self):
         for before in ('{"token": "', '{\\"token\\": \\"', "https://example.test/?token=\\\""):

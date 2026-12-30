@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import random
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -30,8 +31,8 @@ from tests.redaction_corpus import (
 GOOGLE_REFRESH = "1//0" + "Fixture9" * 5
 
 
-def _stream(source: bytes, *cuts: int) -> bytes:
-    redactor = StreamingRedactor()
+def _stream(source: bytes, *cuts: int, secrets=()) -> bytes:
+    redactor = StreamingRedactor(secrets)
     edges = (0, *cuts, len(source))
     return b"".join(redactor.feed(source[a:b]) for a, b in zip(edges, edges[1:])) + redactor.finish()
 
@@ -86,9 +87,70 @@ class Base64Passes(unittest.TestCase):
 
 
 class UnreadableUrl(unittest.TestCase):
-    def test_only_the_url_is_dropped(self):
-        rendered = redact_text(f"302 https://[host]/login done\ntoken={ASSIGNMENT_TOKEN}\n")
-        self.assertEqual(rendered, f"302 {REDACTION_FAILED} done\ntoken={REDACTED}\n")
+    def test_the_rest_of_the_line_is_dropped_and_other_lines_stay(self):
+        text = f"start\n302 https://[host]/login done\ntoken={ASSIGNMENT_TOKEN}\nend\n"
+        expected = f"start\n302 {REDACTION_FAILED}\ntoken={REDACTED}\nend\n"
+        self.assertEqual(redact_text(text), expected)
+        for cut in range(len(text) + 1):
+            self.assertEqual(_stream(text.encode(), cut).decode(), expected, cut)
+        # A value that starts after the hidden line does not hide the text after it.
+        self.assertEqual(redact_text(f"https://[host]/ token=Bearer\n{ASSIGNMENT_TOKEN} readable\n"),
+                         f"{REDACTION_FAILED}\n readable\n")
+
+    def test_invalid_url_with_escaped_quotes_hides_value_at_every_split(self):
+        value = "fixture-opaque-42"
+        long_run = "a," * 40_000
+        cases = {
+            "escaped quote": '{"url":"https://[host]/?token=\\"%s\\""}' % value,
+            "plain quote": f'https://[host]/?token="{value}"',
+            "single quote": f"https://[host]/?token='{value}'",
+            "space and quote": f'https://[host]/ \\"{value}\\" more',
+            "bad port": '{"url":"https://host:port/?token=\\"%s\\""}' % value,
+            "name before": f'hook_secret=https://[host]/"{value}"',
+            "quoted name before": f'hook_secret="https://[host]/x {value}" {value}',
+            "colour code": f'https://[host]/\x1b[0m token "{value}"',
+            "key around it": f"-----BEGIN PRIVATE KEY----- https://[host]/ -----END PRIVATE KEY----- {value}",
+            "value on the next line": f"https://[host]/ token =\n{value}",
+            "scheme before the line break": f"https://[host]/ token=Bearer\n{value}",
+            "bearer before the line break": f"https://[host]/ Bearer\n{value}",
+        }
+        for name, line in cases.items():
+            with self.subTest(case=name):
+                text = f"before\n{line}\nafter\n"
+                expected = redact_text(text)
+                self.assertNotIn(value, expected)
+                self.assertTrue(expected.startswith("before\n") and expected.endswith("\nafter\n"), expected)
+                raw = text.encode()
+                for cut in range(len(raw) + 1):
+                    self.assertEqual(_stream(raw, cut).decode(), expected, cut)
+                self.assertEqual(_stream(raw, *range(1, len(raw))).decode(), expected)
+        # Past the withheld limit the rest of the line is still hidden, and so is a
+        # value on the next line whose name ended the hidden one.
+        for name, line in {
+            "delimiters": f'https://[host]/{long_run}?token=\\"{value}\\" {value}',
+            "no delimiter": f'https://[host]/{"a" * 80_000}\\"{value}\\" {value}',
+            "words": f'https://[host]/ {"word " * 20_000}{value}',
+            "host never ends": f'https://{"a" * 80_000}[host]/ {value}',
+            "name at the end": f"https://[host]/{long_run} token =\n{value}",
+            "long gap": f"https://[host]/ token{' ' * 80_000}= Bearer{' ' * 80_000}\n{value}",
+            "long name": f"https://[host]/ token{'-a' * 40_000}=\n{value}",
+            "open key": f"https://[host]/ -----BEGIN PRIVATE KEY-----{long_run}\n{value}\n-----END PRIVATE KEY-----",
+        }.items():
+            raw = f"before\n{line}\nafter\n".encode()
+            for step in (4_096, 70_000, len(raw)):
+                with self.subTest(overflow=name, step=step):
+                    shown = _stream(raw, *range(step, len(raw), step)).decode()
+                    self.assertNotIn(value, shown)
+                    self.assertIn(REDACTION_FAILED, shown)
+                    self.assertTrue(shown.startswith("before\n") and shown.endswith("\nafter\n"), shown[-80:])
+
+    def test_a_url_made_unreadable_by_an_exact_value_is_held_the_same_way(self):
+        secret = "fixture host"
+        text = f"GET https://{secret}]/ rest token \"tail\"\nnext\n"
+        expected = redact_text(text, exact_values=[secret])
+        self.assertNotIn("tail", expected)
+        for cut in range(len(text) + 1):
+            self.assertEqual(_stream(text.encode(), cut, secrets=[secret]).decode(), expected, cut)
 
     def test_a_name_at_the_end_of_the_url_still_hides_its_value(self):
         for text in (f"https://[host]/token = {ASSIGNMENT_TOKEN}", f"https://[host]/?api_key= {ASSIGNMENT_TOKEN}",
@@ -101,7 +163,7 @@ class UnreadableUrl(unittest.TestCase):
 
     def test_a_url_after_a_name_is_hidden_as_one_value(self):
         rendered = redact_text(f"hook_secret=https://[host]/{ASSIGNMENT_TOKEN}&sig={ASSIGNMENT_TOKEN} done\n")
-        self.assertEqual(rendered, f"hook_secret={REDACTED} done\n")
+        self.assertEqual(rendered, f"hook_secret={REDACTED}{REDACTION_FAILED}\n")
 
     def test_exact_value_in_userinfo_does_not_hide_the_status(self):
         value = "fixture-user:fixture-password"
@@ -156,6 +218,66 @@ class SendingStaysStrict(unittest.TestCase):
         self.assertTrue(validate_source_artifact(artifact, "b" * 40))
         with self.assertRaisesRegex(ValueError, "source_artifact_invalid"):
             validate_source_artifact({**artifact, "root_relative": slug}, "b" * 40)
+
+
+    def test_strict_url_query_and_pin_decisions_match_base(self):
+        from sandbox.remote_runtime import pins
+        from sandbox.resources.network_capacity import _normalize_range
+        from sandbox.server_config.policy import validate_fragment_bytes
+        for query in ("note=token%3A200", "note=x_token%3Dmissing", "note=API_KEY%3A+js",
+                      "note=token%0A%3D%3D%3D%3D%3D", "a=1&note=task-fix-the-disk-usage-page",
+                      "note=" + base64.b64encode(random.Random(5).randbytes(90)).decode().replace("+", "%2B") + AWS):
+            url = f"https://example.test/?{query}"
+            with self.subTest(query=query[:24]):
+                self.assertFalse(is_credential_free(url))
+                with self.assertRaisesRegex(ValueError, "fragment_secret_like_input"):
+                    validate_fragment_bytes(f"# {url}\n".encode())
+        self.assertTrue(is_credential_free("https://example.test/?note=plain"))
+
+        store = pins.PinStore({"name": "fixture"}, mock.Mock(side_effect=AssertionError("SSH was used")))
+        with mock.patch.object(store, "_call", return_value={"ok": True}) as call:
+            for checkout in ("/srv/fixture/token:200", "/srv/task-fix-the-disk-usage-page"):
+                pin = pins.new_pin("a" * 24, "sb job-start", checkout=checkout)
+                with self.subTest(checkout=checkout), self.assertRaises(pins.PinError) as raised:
+                    store.register(pin)
+                self.assertEqual(raised.exception.code, pins.PIN_UNVERIFIABLE)
+            call.assert_not_called()
+            try:
+                store.register(pins.new_pin("a" * 24, "sb job-start", checkout="/srv/fixture/plain"))
+            except pins.PinError:
+                pass  # The fixture answer holds no pin; only the send matters here.
+            call.assert_called_once()
+
+        def table(owner):
+            return _normalize_range({"range": {"capacity": 2, "allocated": 1, "usable": 1}, "table": [
+                {"owner_id": owner, "workspace_id": "ws-fixture", "owner_kind": "workspace",
+                 "age_seconds": 1}]})["table"]
+        self.assertEqual(len(table("fixture-owner")), 1)
+        self.assertEqual(table("task-fix-the-disk-usage-page"), [])
+
+
+class LongBannerLines(unittest.TestCase):
+    def test_many_banner_candidates_take_linear_time(self):
+        cases = {
+            "one line": "token\n" + "=== a " * 40_000 + "x\n",
+            "one line of rulers": "token\n" + "===END " + "=== " * 60_000 + "x\n",
+            "one ruler": "token\n" + "=" * 240_000 + "x\n",
+            "many names": "token\n=== a === b\n" * 16_000,
+        }
+        for name, text in cases.items():
+            for render in (redact_text, lambda item: _stream(
+                    item.encode(), *range(4_096, len(item), 4_096))):
+                with self.subTest(case=name):
+                    # CPU time, best of three: a busy host does not count. Quadratic
+                    # work on 240 KB takes minutes; the slowest case needs under 1 s.
+                    seconds = 99.0
+                    for _attempt in range(3):
+                        started = time.thread_time()
+                        render(text)
+                        seconds = min(seconds, time.thread_time() - started)
+                        if seconds < 5.0:
+                            break
+                    self.assertLess(seconds, 5.0)
 
 
 class ComposeConfig(unittest.TestCase):

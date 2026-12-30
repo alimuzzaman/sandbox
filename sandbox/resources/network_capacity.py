@@ -92,7 +92,7 @@ def _normalize_range(range_evidence: Any) -> dict | None:
         ids.append(value)
     if len(set(ids)) != len(ids):
         return None
-    from sandbox.services.redaction import redact_text
+    from sandbox.services.redaction import is_credential_free
     rows = []
     table = range_evidence.get("table", [])
     for row in table if isinstance(table, list) else []:
@@ -101,9 +101,9 @@ def _normalize_range(range_evidence: Any) -> dict | None:
         owner, workspace, kind, age = (row.get(k) for k in (
             "owner_id", "workspace_id", "owner_kind", "age_seconds"))
         # Secret-shaped identifiers are dropped, never echoed (SC-009).
-        if (isinstance(owner, str) and _OWNER_ID.fullmatch(owner) and redact_text(owner) == owner
+        if (isinstance(owner, str) and _OWNER_ID.fullmatch(owner) and is_credential_free(owner)
                 and isinstance(workspace, str) and _OWNER_ID.fullmatch(workspace)
-                and redact_text(workspace) == workspace
+                and is_credential_free(workspace)
                 and kind in _OWNER_KINDS and _non_negative_int(age)):
             rows.append({"owner_id": owner, "owner_kind": kind,
                          "workspace_id": workspace, "age_seconds": age})

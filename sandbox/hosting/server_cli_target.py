@@ -183,8 +183,11 @@ class OwnerHostTarget(Mapping):
         valid = self.process(shlex.join([*git, "check-ref-format", ref]), timeout=30)
         if valid.returncode:
             raise OwnerTargetUnavailable("source branch is invalid")
-        result = self.process(shlex.join([*git, "push", str(destination), sha + ":" + ref]),
-                              timeout=push_timeout or 300)
+        # As the SSH push does: only objects and the ref arrive. The repository says
+        # `updateInstead`, which would change the files of a running site here.
+        result = self.process(shlex.join([
+            *git, "push", "--receive-pack=git -c receive.denyCurrentBranch=ignore receive-pack",
+            str(destination), sha + ":" + ref]), timeout=push_timeout or 300)
         if result.returncode:
             if _remote._is_remote_branch_diverged(result):
                 raise _remote.RemoteBranchDiverged()

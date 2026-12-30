@@ -516,6 +516,38 @@ class ServerSelectionTests(_OwnerTargetFixture):
         self.assertIn("owner source destination is unsafe", message)
         self.assertIn(f"`chmod go-w {self.source}`", message)
 
+    def test_a_source_push_changes_no_file_of_the_checkout(self):
+        """Decision 0032: a hosted site runs from the files, which only the reset changes."""
+        from tests.subprocess_support import run_test_process
+        environment = {"HOME": str(self.home), "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+                       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                       "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+        def git(root, *argv):
+            return run_test_process(["git", "-C", str(root), *argv], env=environment, capture_output=True,
+                                    text=True, check=True, timeout=20).stdout.strip()
+        self.process.side_effect = lambda _owner, command, *, timeout, input_data=None: run_test_process(
+            shlex.split(command), env=environment, capture_output=True, text=True, timeout=20)
+        work = self.home / "work"
+        work.mkdir()
+        self.context = replace(self.context, project_root=str(work))
+        self.current.return_value = self.selected_context.return_value = self.context
+        self.entry = targets.selected_owner_target("box")
+        git(work, "init", "-q", "-b", "main")
+        (work / "a.txt").write_text("one\n")
+        git(work, "add", ".")
+        git(work, "commit", "-qm", "one")
+        source = self.source.parent / "other"
+        git(self.home, "clone", "-q", str(work), str(source))
+        source.chmod(0o755)
+        # As `_ensure_host_source` makes it; the deployed branch itself is checked out.
+        git(source, "config", "receive.denyCurrentBranch", "updateInstead")
+        (work / "a.txt").write_text("two\n")
+        git(work, "commit", "-qam", "two")
+        sha = self.entry.push_commits(str(work), str(source), "main")
+        self.assertEqual(git(source, "rev-parse", "main"), sha)
+        self.assertEqual((source / "a.txt").read_text(), "one\n")
+
     def selected(self):
         return selection.read_owner_exec_selection(self.entry, name="named")
 

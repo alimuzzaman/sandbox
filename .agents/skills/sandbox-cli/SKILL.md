@@ -69,7 +69,7 @@ sb deploy --remote <R> --ensure --expose
 ```
 
 - [`sb run`](../../docs/quick-run.md) sends current files to throwaway containers. For `--install`, send the lock file or installed dependencies. On exit 75 resume with `--wait`.
-- Use jobs for WordPress or databases. Remote submission sends the exact local working tree, including uncommitted and untracked files.
+- Use jobs for WordPress or databases. Remote submission sends the exact local working tree, including uncommitted and untracked files. For a server command that needs no project files, `sb job-start --no-source` uploads nothing.
 - Named workspaces are reusable. Matrix cells use isolated labels and explicit cleanup.
 - Do not poll. Run the receipt's `resume_cmd` once, or its longer `background_wait_cmd` in
   a background shell. Exit 75 (`pending`): run `resume_cmd` again, never resubmit. Lost
@@ -99,7 +99,7 @@ sb host stack ttl --remote <R> --name <slug> --ttl 14d --confirm
   job, no receipt. Default TTL 3 days.
 - Front door, zones, lifetimes, sharing: [remote hosting](../../docs/remote-hosting.md), [login service](../../docs/login-service.md).
 - Delivery `incomplete` after a good apply: read `unverified_checks`, run its `next_command`; no retire needed.
-- Failed apply recovery: `sb delivery inspect --project-dir DIR --remote <R> --environment ENV
+- Failed apply recovery (not when it says `a new apply is allowed`: apply again, new request ID): `sb delivery inspect --project-dir DIR --remote <R> --environment ENV
   --request-id ORIGINAL --json`, then `sb host retire-delivery ... --confirm` only when inspect
   says so. Never repeat `effect_unknown` ([delivery outcomes](../../docs/delivery-outcomes.md)).
 

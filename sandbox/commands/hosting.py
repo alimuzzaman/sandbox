@@ -6933,9 +6933,9 @@ def _close_route_for_private_apply(edge, name: str, *, validated: dict, runtime:
     default or catch-all server can answer for them. The current route is read
     strictly first (a failed read is not "no route"). ``before_change`` runs after that
     read, right before the deny route is installed, and may still refuse, with its own
-    error. Returns ``{"baseline": route}``,
-    the route a failed apply may put back: the current route when it is a marked
-    private route, otherwise the deny route. Returns None for a public manifest.
+    error. Returns ``baseline``, the route a failed apply may put back (the current
+    route when it is a marked private route, otherwise the deny route), and the
+    ``previous`` and ``deny`` routes. Returns None for a public manifest.
     Raises, before any change but the deny route, when the closure is not confirmed.
     """
     from sandbox.hosting import login_service as login
@@ -6958,7 +6958,53 @@ def _close_route_for_private_apply(edge, name: str, *, validated: dict, runtime:
         raise hosting.HostingError(
             "private_route_closure_failed: the front door route changed during closure; "
             "the deployment was not changed")
-    return {"baseline": current if hosting.is_marked_private_route(current) else deny}
+    return {"baseline": current if hosting.is_marked_private_route(current) else deny,
+            "previous": current, "deny": deny}
+
+
+def _reopen_route_before_reset(edge, name: str, closure: dict) -> bool:
+    """Undo ``_close_route_for_private_apply`` while the deployed files are unchanged.
+
+    The runtime behind the closed route is the one from before the apply, so a
+    private route goes back, and a name that had no route has none again. A name
+    that was public stays closed: its owner asked for a private site. Refuses when
+    the installed route is no longer the deny route of this apply. Returns whether
+    the front door is again exactly as before the apply.
+    """
+    if edge.read_strict(name) != closure["deny"]:
+        raise hosting.HostingError("the front door route is no longer the one this apply installed")
+    wanted = None if closure["previous"] is None else closure["baseline"]
+    edge.restore(name, wanted, log_path=None)
+    if edge.read_strict(name) != wanted:
+        raise hosting.HostingError("the front door route is not the one that was put back")
+    return wanted == closure["previous"]
+
+
+def _undo_before_reset(entry: dict, attempt, edge, name: str, *, closure: dict | None,
+                       reservation: str | None) -> tuple[bool, list[str]]:
+    """Undo what an apply added on the server before it changed the deployed files.
+
+    That is the closed route of a private target and the rollback reserve. Returns
+    whether the site is as before the apply, and what could not be undone. The
+    reserve is no part of the site: the next apply writes the same file again.
+    """
+    unchanged, failures = closure is None, []
+    # The route goes first: the job may end before the second step.
+    if closure is not None:
+        step = "route restore"
+        try:
+            reopened = _reopen_route_before_reset(edge, name, closure)
+            step = "route restore record"
+            if reopened:
+                attempt.checkpoint('source', 'edge_apply', state='removed')
+            unchanged = reopened
+        except Exception as cleanup_error:
+            failures.append(f"{step}: {cleanup_error}")
+    try:
+        _release_host_apply_reservation(entry, reservation)
+    except Exception as cleanup_error:
+        failures.append(f"rollback-space cleanup: {cleanup_error}")
+    return unchanged, failures
 
 
 def _refuse_proxied_records_for_private(client, validated: dict, runtime: dict) -> None:
@@ -7425,7 +7471,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     require_delivery_capabilities(['delivery_outcomes_v1',
         'ordinary_recovery_admission_v1', 'ordinary_source_artifact_v1'])
     from sandbox.hosting import login_service
-    from sandbox.hosting.server_cli_target import require_push_time
+    from sandbox.hosting.server_cli_target import owner_effect_unknown, require_push_time
     # A private target's route closes before the push, and may have to be opened again. So
     # the closure, and each step after it, starts only with time for itself and for that.
     private = login_service.is_private(validated.get("login_service"))
@@ -7551,9 +7597,8 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     edge.preflight(validated, caddy_name)
     if hosting.wildcard_zone(validated):
         _wildcard_preflight(entry, validated, state["hosts"].get(runtime["key"]), client)
-    # Spec 081: before any source reaches the remote (a push to the checked-out branch
-    # updates the working tree), a private target's names are DNS-only and answer 404
-    # behind a confirmed deny route.
+    # Spec 081: before any source reaches the remote, a private target's names are
+    # DNS-only and answer 404 behind a confirmed deny route.
     _refuse_proxied_records_for_private(client, validated, runtime)
     def before_closure():
         # The checks above and the read of the route can take long. Without enough time
@@ -7568,27 +7613,26 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     previous_caddy = (private_closure["baseline"] if private_closure is not None
                       else edge.read_previous(caddy_name))
     clock.lap("source_push")
-    attempt.checkpoint('source', 'source_publish')
     reservation = None
+    checkpointed = False
 
     def before_step():
         if private_closure is not None:
             require_push_time(entry, keep_seconds + _ROUTE_STEP_SECONDS)
+
+    def undo():
+        return _undo_before_reset(entry, attempt, edge, caddy_name, closure=private_closure,
+                                  reservation=reservation)
+    # Decision 0032: nothing in this block changes the deployed files. The upload adds
+    # Git objects and one ref to the source repository, also when it lands late.
     try:
+        attempt.checkpoint('source', 'source_publish')
+        checkpointed = True
         before_step()
         reservation = _prepare_host_apply(entry, home, validated)
         before_step()
-        try:
-            # Publish only after the rollback reservation is visible to guarded source cleanup.
-            target = _ensure_host_source(entry, home, validated["project"])
-        except Exception:
-            try:
-                _release_host_apply_reservation(entry, reservation)
-            except Exception as cleanup_error:
-                raise hosting.HostingError(
-                    f"host staging failed; rollback-space cleanup failed: {cleanup_error}"
-                ) from cleanup_error
-            raise
+        # Publish only after the rollback reservation is visible to guarded source cleanup.
+        target = _ensure_host_source(entry, home, validated["project"])
         if source_artifact['kind'] == 'git_subtree':
             sha = push_host_commits(entry, source_checkout, target, branch,
                 source_ref=published_commit, resolved_sha=published_commit, keep_seconds=keep_seconds)
@@ -7600,25 +7644,23 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
                 None if stack_source else branch,
                 resolved_sha=published_commit, source_root=None, allow_detached=stack_source,
                 keep_seconds=keep_seconds)
-    except remote.RemotePushNoTime as exc:
-        # Nothing was sent, so the deployment that the closed route hides is unchanged.
-        # Its route goes first: the job may end before the second step.
-        failures = []
-        for label, undo in (
-                ("route restore", lambda: private_closure is not None and _restore_edge_fail_closed(
-                    edge, caddy_name, previous_caddy, validated=validated, new_edge_live=False,
-                    log_path=None)),
-                ("rollback-space cleanup", lambda: _release_host_apply_reservation(entry, reservation))):
-            try:
-                undo()
-            except Exception as cleanup_error:
-                failures.append(f"{label}: {cleanup_error}")
+        if sha != published_commit:
+            raise _HostSourceArtifactError('source_artifact_mismatch')
+    except Exception as exc:
+        if owner_effect_unknown(entry):
+            raise  # a child of this apply may still run, and the lease stays with it
+        unchanged, failures = undo()
+        if unchanged and checkpointed and delivery_holder is not None:
+            delivery_holder["site_unchanged"] = True
+            if isinstance(exc, remote.RemotePushTimeout) and _failed_before_reset(delivery_holder):
+                exc = exc.without_inspection()
         if failures:
-            raise hosting.HostingError(f"{exc}; " + "; ".join(failures)) from exc
-        raise
-    if sha != published_commit:
-        _release_host_apply_reservation(entry, reservation)
-        raise _HostSourceArtifactError('source_artifact_mismatch')
+            failed = hosting.HostingError(f"{exc}; " + "; ".join(failures))
+            for name in ("code", "detail"):
+                if getattr(exc, name, None) is not None:
+                    setattr(failed, name, getattr(exc, name))
+            raise failed from exc
+        raise exc
     previous_entry = dict(state["hosts"].get(key) or {})
     legacy_clean = "sha256:" + hashlib.sha256(
         b"sandbox-dirty-overlay-v1\0"
@@ -7638,13 +7680,11 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
             previous_entry, sha, config_digest,
             source_state_identity, source_state_clean,
         )
-        try:
-            _release_host_apply_reservation(entry, reservation)
-        except Exception as cleanup_error:
+        # The record stays open: only its retirement clears the unproven revision.
+        _unchanged, failures = undo()
+        if failures:
             raise hosting.HostingError(
-                "source receipt is not safe to replay and rollback-space "
-                f"cleanup failed: {cleanup_error}"
-            ) from cleanup_error
+                "source receipt is not safe to replay; " + "; ".join(failures))
         raise RuntimeError(
             f"{refusal_reason}: source identity cannot be safely replayed at the same "
             "revision/config; "
@@ -8542,6 +8582,18 @@ def _refused_before_effects(delivery_holder: dict) -> bool:
             and not owner_effect_unknown(delivery_holder.get("entry")))
 
 
+def _failed_before_reset(delivery_holder: dict) -> bool:
+    """Whether this apply provably left the hosted site as it was (decision 0032).
+
+    ``site_unchanged`` is set by the apply itself, after it undid its own steps and
+    before the first change to the deployed files.
+    """
+    from sandbox.hosting.server_cli_target import owner_effect_unknown
+    return (delivery_holder.get("site_unchanged") is True
+            and not delivery_holder.get("unrecorded_effect")
+            and not owner_effect_unknown(delivery_holder.get("entry")))
+
+
 def _close_failed_delivery(exc: BaseException, delivery_holder: dict) -> None:
     """Write a failed apply's outcome to its delivery record, once.
 
@@ -8557,14 +8609,17 @@ def _close_failed_delivery(exc: BaseException, delivery_holder: dict) -> None:
         return
     delivery_holder["closing"] = True
     refused = _refused_before_effects(delivery_holder)
+    unchanged = not refused and _failed_before_reset(delivery_holder)
     built = isinstance(exc, HostRemoteCommandFailed) and exc.phase in _PRE_EFFECT_PHASES
     try:
         delivery_holder["summary"] = attempt.finish(
-            False, uncertain=not (refused or built),
+            False, uncertain=not (refused or unchanged or built),
             failure_stage="admission" if refused else attempt.operation["phase"],
             reason_message=("Refused after admission, before any change to the server." if refused else
+                            "The source stage failed before any change to the hosted site." if unchanged else
                             f"Remote {exc.phase} exited {exc.exit_code}; no runtime change was made."
                             if built else None))
+        delivery_holder["new_apply_allowed"] = refused or unchanged
     except (ValueError, OSError, RuntimeError):
         delivery_holder["record_incomplete"] = True
 
@@ -11598,6 +11653,10 @@ def _cmd_host(cfg, args) -> None:
             differences = _differs_text(exc)
         payload['message'] = (message if len(message) <= 2000 else '... ' + message[-1996:]) \
             + differences
+        settled = delivery_holder.get('new_apply_allowed') is True
+        if settled:
+            payload['message'] += ('; nothing changed on the site; a new apply is allowed '
+                                   '(retire-delivery is not needed)')
         if isinstance(exc, HostRemoteCommandFailed):
             payload['failed_phase'] = exc.phase
             payload['exit_code'] = exc.exit_code
@@ -11631,7 +11690,8 @@ def _cmd_host(cfg, args) -> None:
             raise SystemExit(status)
         if status != 1:
             die(payload['code'] + ': ' + payload['message'], code=status)
-        msg = payload['code'] + ': ' + payload['message'] + '; inspect the original delivery and recovery evidence'
+        msg = payload['code'] + ': ' + payload['message'] + (
+            '' if settled else '; inspect the original delivery and recovery evidence')
         if payload['code'] in {'required_evidence_missing', 'delivery_record_incomplete'} or 'required_evidence_missing' in payload['message']:
             prev_req_id = "<id>"
             if isinstance(delivery_holder, dict):

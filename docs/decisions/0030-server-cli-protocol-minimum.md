@@ -15,11 +15,15 @@ paths:
   - sandbox/application/server_cli_targets.py
   - sandbox/core/_remote.py
   - sandbox/hosting/command_options.py
+  - sandbox/hosting/server_cli_dispatch.py
+  - sandbox/hosting/server_cli_here.py
   - tests/test_joined_protocol_40_receiver.py
   - tests/test_joined_revision_reconnect.py
   - tests/test_revision_mismatch_message.py
   - tests/test_remote_runtime_protocol_shapes.py
   - tests/test_server_cli.py
+  - tests/test_server_cli_not_sent.py
+  - tests/test_host_here.py
 ---
 
 # 0030: Joined host commands accept a runtime behind the global protocol when their payloads are unchanged
@@ -50,7 +54,7 @@ controller 41 with runtime 40.
 | Command on a joined remote | Verb |
 |---|---|
 | `host exec`: target observation, submission, result read | `server.cli` |
-| `host plan`, `status`, `diagnose`, `recover`, `retire-delivery`, `refresh-front-door`, `destroy`, `apply`, `stack`, `follow`, `tailnet-name` sent through `dispatch_server_cli`, when the recorded grammar covers the complete argv | `server.cli` |
+| `host plan`, `status`, `diagnose`, `recover`, `retire-delivery`, `refresh-front-door`, `destroy`, `apply`, `stack`, `follow`, `tailnet-name` sent through `dispatch_server_cli`, when the recorded grammar covers the complete argv and the shared argument rules do not refuse it | `server.cli` |
 
 These keep the global rule and stay refused at `protocol_newer`:
 
@@ -105,10 +109,39 @@ These keep the global rule and stay refused at `protocol_newer`:
   reads, source staging and submission do not.
 - **The server's parser is not the guard.** It refuses an unknown flag only
   after the source was staged, which is already a change on the server.
-- **Options of another action are refused first.** Options that
-  `cmd_host` refuses from the arguments alone, such as `--inbox` outside
-  `host share`, are refused by the same rules (`sandbox/hosting/command_options.py`)
-  before the dispatcher reads the registration.
+- **What the server refuses from the arguments alone is refused here first.**
+  The grammar says that an argv is spelled correctly, not that `cmd_host` runs
+  it: `host apply build-local` and `host plan --all` parse, and were refused
+  only after the source was staged. The rules that need nothing but the parsed
+  arguments are therefore functions in `sandbox/hosting/command_options.py`:
+  an option or second word of another action, `--all`, the form of
+  `--local-images`, the explicit target of `recover` and `retire-delivery`, and
+  what `stack` and `retire-delivery` ask for first (`--plan` or `--confirm`,
+  `--template`, `--name`, `--original-request-id`). `cmd_host`, the action's
+  handler, the dispatcher and `--here` call the same functions. The dispatcher
+  calls them before it reads the registration, so nothing is read, staged or
+  submitted.
+- **How the rules stay aligned with the deployed receiver.**
+  `test_the_installed_handler_refuses_the_same_commands` runs the refused
+  commands through the CLI of `aba3a1b11` and expects the same refusals, so the
+  controller refuses nothing in that list which the deployed handler would
+  have run. Four more refusals are checked on the controller only, because the
+  deployed handler reports them after it has read a manifest or the host.
+  `test_a_command_the_server_refuses_from_its_arguments_is_never_sent` expects
+  no identity read, staging or submission for all of them.
+- **Refusals that stay on the server.** A rule that reads a manifest, a
+  template, the state of the host or its records is not mirrored, because only
+  the server's copy is right: a wrong environment, an unknown stack, the owner
+  of a stack. The same goes for values that a handler judges together with
+  those: the recovery identifiers of `recover`, whose refusal names the target from the
+  manifest, and `--ttl`, `--lifetime` and `--copy` of `stack up`. These still
+  cost a staged source and a failed job, as before.
+- **`--timeout` is the limit of the job, not part of the command.** `cmd_host`
+  accepts it only for local image work. The controller puts it in the deadline
+  and leaves it out of the submitted argv. An older request that carried it was
+  refused by the server, so no completed request changes its digest. A value
+  below 1 is refused with the rest of the invalid request, never replaced by
+  the default.
 - **`--inbox` and `--desktop-managed` stay out of the digest.** No job builder
   sends them. Counting them would move the minimum to 41 for commands that do
   not use them; the grammar refuses them for the commands that do.
@@ -135,6 +168,10 @@ These keep the global rule and stay refused at `protocol_newer`:
   current protocol. A missing grammar, or one of another protocol, covers nothing.
 - The grammar knows spelling, not meaning. An existing `host` option whose
   effect changes needs a protocol bump like a changed payload.
+- A new refusal in `cmd_host` that needs only the parsed arguments belongs in
+  `command_options.py` with a line in `REFUSED`
+  (`tests/test_joined_protocol_40_receiver.py`). It must not refuse a command
+  that the deployed runtime still accepts.
 - Do not pass a verb from a caller that writes host files or binds an artifact
   to the runtime.
 - `runtime_mismatch.mismatch_message` prints states, integers and hex values
@@ -144,7 +181,8 @@ These keep the global rule and stay refused at `protocol_newer`:
 
 - Code: `sandbox/resources/context.py:authenticated_target_identity`,
   `sandbox/application/server_cli.py:_admission`,
-  `sandbox/application/server_cli_grammar.py:uncovered`
+  `sandbox/application/server_cli_grammar.py:uncovered`,
+  `sandbox/hosting/command_options.py:refusal_before_dispatch`
 - Tests: `tests/test_joined_protocol_40_receiver.py`, `tests/test_joined_revision_reconnect.py`,
   `tests/test_server_cli.py:AdmissionVerbTests`
 
@@ -154,3 +192,6 @@ These keep the global rule and stay refused at `protocol_newer`:
 - 2026-12-30: review found that an action name alone admitted a protocol 41 flag
   (`--inbox`), which the server refused only after staging. The complete argv is
   now checked against the recorded protocol 40 grammar.
+- 2026-12-30: review found that a covered argv could still be one the server
+  refuses from its arguments after staging. Those rules are now shared, and a
+  test compares them with the deployed handler.

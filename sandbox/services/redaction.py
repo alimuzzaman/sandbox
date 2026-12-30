@@ -634,6 +634,17 @@ class _Clean:
         return position + bisect_right(self._shifts, position)
 
 
+def _open_private_key(text: bytes) -> "re.Match[bytes] | None":
+    """The BEGIN line of a private key whose END has not arrived, after any complete key."""
+    opened = _PRIVATE_KEY_OPEN.search(text)
+    while opened is not None:
+        end = _PRIVATE_KEY_END.search(text, opened.end())
+        if end is None:
+            return opened
+        opened = _PRIVATE_KEY_OPEN.search(text, end.end())
+    return None
+
+
 class _CutSafety:
     """Decide whether ``data[:cut]`` can be redacted apart from the rest.
 
@@ -856,7 +867,6 @@ class StreamingRedactor:
         shown = self._emit(complete)
         if len(pending) > self.max_pending_bytes:
             pending_text = _Clean(pending).text
-            opened = _PRIVATE_KEY_OPEN.search(pending_text)
             if waiting_prompts:
                 # An interleaved stream can exceed the buffer before the same
                 # service answers. No later bytes can safely complete this record.
@@ -865,7 +875,7 @@ class StreamingRedactor:
                 self._hidden_line = True
                 self._pending.extend(self._hidden_tail(pending, pending_text))
                 return shown
-            elif opened is not None and _PRIVATE_KEY_END.search(pending_text, opened.end()) is None:
+            elif _open_private_key(pending_text) is not None:
                 self._discarding_key = True
                 self._discard_tail = pending[-128:]
             elif any(end == len(text) for _, end in prompt_spans):
@@ -909,8 +919,7 @@ class StreamingRedactor:
         size = self.flush_lookback_bytes + max(
             (len(value.encode()) for value in self._exact_values), default=0)
         tail = pending[-size:]
-        opened = _PRIVATE_KEY_OPEN.search(text)
-        if opened is not None and _PRIVATE_KEY_END.search(text, opened.end()) is None:
+        if _open_private_key(text) is not None:
             return b"-----BEGIN PRIVATE KEY----- " + tail
         space = b" " if text[-1:] in _CUT_WHITESPACE else b""
         for pattern, short in (

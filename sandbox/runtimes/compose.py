@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from sandbox.config.instance_lifecycle import normalize_instance_lifecycle
+from sandbox.services.compose_ps import compose_ps_rows
 
 from .base import OperationRequest, OperationResult, RuntimeDependencies
 
@@ -486,18 +487,14 @@ class ComposeAdapter:
 
     def _service_state(self, project_args: list[str], root: str, service: str) -> str:
         """`web is exited (exit code 1)` for a service that is not healthy."""
-        rows: list[Any] = []
         try:
             result = self.dependencies.process.run(
                 ["docker", "compose", *project_args, "ps", "-a", "--format", "json", service],
                 cwd=root, timeout=30)
-            for line in (result.stdout or "").splitlines():
-                decoded = json.loads(line)
-                rows.extend(decoded if isinstance(decoded, list) else [decoded])
+            rows, _readable = compose_ps_rows(result.stdout)
         except (OSError, TypeError, ValueError):
             rows = []
-        row = next((item for item in rows if isinstance(item, dict)
-                    and item.get("Service") == service and item.get("State")), None)
+        row = next((item for item in rows if item["Service"] == service), None)
         if row is None:
             return f"the state of {service} could not be read"
         state = f"{service} is {row['State']}"

@@ -709,10 +709,13 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     if not original or not remote_name:
         return False
     # The server refuses the same options, but only after its source is staged.
-    from sandbox.hosting.command_options import refusal_before_dispatch
+    from sandbox.hosting.command_options import missing_selectors, refusal_before_dispatch
     if refusal := refusal_before_dispatch(args):
         from sandbox.core import die
         die(refusal)
+    if missing := missing_selectors(args):
+        from sandbox.commands.hosting import refuse_missing_selectors
+        refuse_missing_selectors(args, missing)
     # Exec has a separate no-source contract and result adapter. Provider-aware
     # hosting commands run in the retained owner context before local preflight.
     action = getattr(args, "action", None)
@@ -742,6 +745,9 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
                     "add", "status", "pause", "resume", "remove", "run-now", "kick", "key"}))
     if not selected:
         return False
+    if args.action == "stack":
+        from sandbox.commands.host_stack import refuse_unmet_requirement
+        refuse_unmet_requirement(args)
     args._server_cli_request_id = (getattr(args, "_server_cli_request_id", None)
         or getattr(args, "request_id", None) or "host-cli-" + secrets.token_hex(12))
     from sandbox.hosting.host_exec import split_passthrough
@@ -905,7 +911,7 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     # ``server_cli_not_submitted`` (report_dispatch_failure).
     args._server_cli_submission_started = True
     timeout = getattr(args, "timeout", None)
-    if not timeout:
+    if timeout is None:  # Any other limit is judged with the rest of the request.
         from sandbox.jobs.scheduler import FAST_LANE_CONTROL_COMMANDS, FAST_LANE_MAX_DEADLINE_SECONDS
         # A follow control command fits the server's reserved fast lane
         # (decision 0002), so it never waits behind follow builds.

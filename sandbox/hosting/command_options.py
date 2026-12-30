@@ -5,8 +5,16 @@ server would refuse is refused before its source is sent there.
 """
 from __future__ import annotations
 
+import re
+
 # These actions run before the per-action rules and check their own options.
 _OWN_RULES = frozenset({"exec", "busy", "tailnet-name", "share", "follow", "login-url"})
+_IMAGE_WORK = ("storage-admission", "build-local", "push-local")
+_STACK_WORK = ("up", "list", "down", "ttl", "sweep", "reap", "limits")
+# These read a manifest, so ``--all`` names no single target for them.
+_MANIFEST_ACTIONS = frozenset({
+    "plan", "diagnose", "apply", "recover", "retire-delivery", "refresh-front-door",
+    "logs", "sync", "login-url", "secrets", "image"})
 
 
 def _given(args, *names) -> bool:
@@ -25,6 +33,8 @@ def misplaced_option(args) -> str | None:
             or not getattr(args, "original_request_id", None)
             or not _given(args, "expected_generation")):
         return "--reallocate-loopback-port requires host apply, --original-request-id and --expected-generation"
+    if _given(args, "missing_ok") and action == "follow" and getattr(args, "image_action", None) != "remove":
+        return "--missing-ok is only accepted by `host follow remove`"
     return None
 
 
@@ -55,14 +65,77 @@ def action_option(args) -> str | None:
         if (_given(args, field) and image_action != expected
                 and not (label == "--receipt" and image_action == "storage-admission")):
             return f"{label} is only available with `host image {expected}`"
+    if _given(args, "local_images") and not re.fullmatch(r"sha256:[0-9a-f]{64}", args.local_images):
+        return "--local-images must be an immutable sha256 receipt digest"
+    return None
+
+
+def misplaced_subaction(args) -> str | None:
+    """The refusal for the second word of one action given to another one."""
+    action, word = args.action, getattr(args, "image_action", None)
+    if word in _IMAGE_WORK and action != "image":
+        return f"{word} is only available with `host image`"
+    if (action == "stack") != (word in _STACK_WORK):
+        return f"use `sb host stack {'|'.join(_STACK_WORK)}`"
+    return None
+
+
+def missing_selectors(args) -> list[str]:
+    """What ``recover`` and ``retire-delivery`` need, because they never infer a target."""
+    if args.action not in {"recover", "retire-delivery"} or (
+            args.action == "retire-delivery"
+            and (getattr(args, "target", None) or getattr(args, "name", None))):
+        return []
+    return [option for option, value in (("--project-dir", getattr(args, "project_dir", None)),
+                                         ("--environment", getattr(args, "environment", None)))
+            if not isinstance(value, str) or not value.strip()]
+
+
+def all_option(args) -> str | None:
+    if getattr(args, "all", False) and args.action in _MANIFEST_ACTIONS:
+        return "--all is only valid with `host validate`; no command was executed"
+    return None
+
+
+def stack_requirement(word: str, args) -> str | None:
+    """What one ``host stack`` action asks for before it reads anything."""
+    plan, confirm = (bool(getattr(args, name, False)) for name in ("plan", "confirm"))
+    if word in {"up", "reap"} and plan == confirm:
+        return f"stack {word} needs exactly one of --plan or --confirm"
+    if word == "up" and not getattr(args, "template", None):
+        return "stack up needs --template"
+    if word == "down" and not confirm:
+        return "stack down is destructive; pass --confirm to tear the stack down"
+    if word == "ttl" and not confirm:
+        return "stack ttl changes the stack's expiry; pass --confirm"
+    if word == "limits" and not confirm and _given(args, "per_owner", "total", "min_free_gb"):
+        return "changing stack limits needs --confirm"
+    if word in {"down", "ttl"} and not getattr(args, "name", None):
+        return f"stack {word} needs --name"
+    return None
+
+
+def retire_requirement(args) -> str | None:
+    original = getattr(args, "original_request_id", None)
+    if not isinstance(original, str) or not original.strip():
+        return "host retire-delivery requires --original-request-id; no record was changed"
+    if not getattr(args, "confirm", False):
+        return "host retire-delivery is protected; review `./sb delivery inspect` then pass --confirm"
     return None
 
 
 def refusal_before_dispatch(args) -> str | None:
-    """What ``cmd_host`` would refuse on the server, in the same order."""
+    """What ``cmd_host`` would refuse on the server, in the same order.
+
+    ``missing_selectors`` and ``stack_requirement`` are separate, because those
+    refusals have their own JSON form.
+    """
     refusal = misplaced_option(args)
     if refusal is None and getattr(args, "action", None) not in _OWN_RULES:
-        refusal = follow_only_option(args) or action_option(args)
+        refusal = (follow_only_option(args) or action_option(args)
+                   or misplaced_subaction(args) or all_option(args))
+        if refusal is None and args.action == "retire-delivery" and not missing_selectors(args):
+            refusal = retire_requirement(args)
     return refusal
 
 

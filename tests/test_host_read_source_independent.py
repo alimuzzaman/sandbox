@@ -132,7 +132,7 @@ class JoinedDispatchTests(unittest.TestCase):
     def test_mutating_stack_forms_still_reach_source_staging(self):
         # A non-existent --project-dir fails at the source-root resolution that
         # only a source-staging dispatch performs.
-        for label, args in (("down --confirm", _args("stack", "down", confirm=True)),
+        for label, args in (("down --confirm", _args("stack", "down", name="dev", confirm=True)),
                             ("reap --confirm", _args("stack", "reap", confirm=True))):
             with self.subTest(label), \
                     patch("sandbox.core._remote.get_remote", return_value=JOINED), \
@@ -331,18 +331,19 @@ class OutsideACheckoutTests(unittest.TestCase):
         ("tailnet-name renew", _args("tailnet-name", "renew", server_held=True)),
         ("tailnet-name remove", _args("tailnet-name", "remove", server_held=True)),
         ("destroy", _args("destroy", target="p/e", confirm=True)),
-        ("stack down", _args("stack", "down", name="dev")),
         ("stack down --confirm", _args("stack", "down", name="dev", confirm=True)),
         ("stack sweep", _args("stack", "sweep")),
         ("stack reap --confirm", _args("stack", "reap", confirm=True)),
         *((f"{action} {flag}", _args(action, **{flag: value}))
-          for action in ("status", "diagnose", "plan", "refresh-front-door", "retire-delivery")
+          for action in ("status", "diagnose", "plan", "refresh-front-door")
+          for flag, value in (("name", "dev"), ("target", "p/e"))),
+        *((f"retire-delivery {flag}", _args("retire-delivery", original_request_id="r", confirm=True, **{flag: value}))
           for flag, value in (("name", "dev"), ("target", "p/e"))),
     )
     NEEDS_SOURCE = (
         ("apply --confirm", _args("apply", confirm=True)),
-        ("recover", _args("recover")),
-        ("stack up", _args("stack", "up")),
+        ("recover", _args("recover", project_dir=".", environment="dev")),
+        ("stack up", _args("stack", "up", template="t.yml", project_dir=".", plan=True)),
         ("plan", _args("plan")),
         ("status --environment", _args("status", environment="dev")),
         ("stack sweep --checkout", _args("stack", "sweep", checkout=["."])),

@@ -689,8 +689,30 @@ def _write_local_sources(instance: str, sources: dict) -> None:
     entry is cleared. Idempotent."""
     mu_dir = wp_dir(instance) / "wp-content" / "mu-plugins"
     mu_dir.mkdir(parents=True, exist_ok=True)
-    (mu_dir / "sandbox-local-sources.json").write_text(
-        json.dumps(sources or {}, indent=2))
+    (mu_dir / "sandbox-local-sources.json").write_text(_local_sources_text(sources))
+
+
+def _local_sources_text(sources: dict) -> str:
+    return json.dumps(sources or {}, indent=2)
+
+
+def _local_source_map(resolved: dict, abs_path) -> dict:
+    """slug -> {path|zip}: the copies a later install is served from.
+
+    An on-demand path stays in the map when it is missing. The mu-plugin then
+    owns the request and returns an actionable WP_Error instead of letting
+    wp.org download the same slug.
+    """
+    sources: dict[str, dict] = {}
+    for slug, entry in resolved.items():
+        source = entry.get("source") or {}
+        if source.get("kind") == "path":
+            path = abs_path(source["value"])
+            if entry.get("on_demand") or path.exists():
+                sources[slug] = {"path": str(path)}
+        elif source.get("kind") == "zip" and entry.get("on_demand"):
+            sources[slug] = {"zip": source["value"]}
+    return sources
 
 
 def _write_ondemand_muplugin(instance: str) -> None:
@@ -1466,7 +1488,6 @@ def _wire_project_plugins(
     # command argument, while the slug is what the postcondition query proves.
     zip_install_active: list[tuple[str, str]] = []
     zip_install_inactive: list[tuple[str, str]] = []
-    local_sources: dict[str, dict] = {}  # slug -> {path|zip} for the mu-plugin
     deactivate: list[str] = []            # configured slugs that must no longer run
     desired_state: dict[str, str] = {}
     failed_commands: list[tuple[str, list[str]]] = []
@@ -1500,15 +1521,9 @@ def _wire_project_plugins(
             # attempt (FSI / wp-cli / wp-admin) is served from local.
             if kind == "path":
                 p = _abs(src["value"])
-                # Keep a missing path in the map. The mu-plugin then owns the
-                # request and returns an actionable WP_Error instead of letting
-                # wp.org download the same slug.
-                local_sources[slug] = {"path": str(p)}
                 if not p.exists():
                     info(f"plugin '{slug}': on-demand local source not found at {p}; "
                          "install requests will fail closed.")
-            elif kind == "zip":
-                local_sources[slug] = {"zip": src["value"]}
             if (pdir / slug).exists():
                 deactivate.append(slug)
                 desired_state[slug] = "inactive"
@@ -1522,7 +1537,6 @@ def _wire_project_plugins(
                     missing_sources[slug] = p
                 continue
             _force_symlink(pdir / slug, p)         # slug = map KEY (worktree-safe)
-            local_sources[slug] = {"path": str(p)}  # also serve local on re-install
             if e.get("active"):
                 activate.append(slug)
                 desired_state[slug] = "active"
@@ -1652,7 +1666,7 @@ def _wire_project_plugins(
                     [item["plugin"] for item in failures], error_factory, failures,
                 )
 
-    _write_local_sources(name, local_sources)
+    _write_local_sources(name, _local_source_map(resolved, _abs))
 
 
 def _link_state(path: Path) -> tuple[str, str | None]:
@@ -1698,17 +1712,50 @@ def _capture_wiring_links(name: str, root: str, pconf: dict) -> dict:
     for path, source in wanted:
         links.setdefault(path, {"before": _link_state(path), "targets": set()})[
             "targets"].add(str(source))
+    try:
+        written = _local_sources_text(_local_source_map(
+            resolved if isinstance(resolved, dict) else {}, _abs)).encode()
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        written = None  # The wiring refuses the same entry before it writes.
     sources = wp_root / "wp-content" / "mu-plugins" / "sandbox-local-sources.json"
     return {"root": wp_root, "links": links, "sources": sources,
-            "sources_bytes": sources.read_bytes() if sources.is_file() else None}
+            "sources_before": _file_state(sources), "sources_written": written}
+
+
+def _file_state(path: Path) -> tuple[str, bytes | None]:
+    """Like ``_link_state``, with the content that is read at `path`."""
+    return _link_state(path)[0], path.read_bytes() if path.is_file() else None
+
+
+def _restore_local_sources(captured: dict) -> bool:
+    """Put the source map back if it is still the file the wiring wrote.
+
+    False when it changed in another way: a map that something else wrote, or a
+    link in its place, is never overwritten or removed.
+    """
+    path, before = captured["sources"], captured["sources_before"]
+    now = _file_state(path)
+    if now == before:
+        return True
+    if (now != ("real", captured["sources_written"]) or now[1] is None
+            or before[0] == "link" or (before[0] == "real" and before[1] is None)):
+        return False
+    if before[0] == "absent":
+        path.unlink()
+        return True
+    # Never through a link that takes the file's place after the check above.
+    descriptor = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(before[1])
+    return True
 
 
 def _restore_wiring_links(captured: dict) -> list[str]:
     """Put back the links that the wiring changed; return what is not restored.
 
-    Only a link that points where this wiring put it is replaced or removed.
-    A real folder is never touched, and a link that something else changed is
-    only reported.
+    Only a link that points where this wiring put it, and a source map that
+    still holds what it wrote, are replaced or removed. A real folder is never
+    touched, and what something else changed is only reported.
     """
     kept: list[str] = []
     replaced: list[str] = []
@@ -1741,13 +1788,12 @@ def _restore_wiring_links(captured: dict) -> list[str]:
         errors.append("real folders that this apply replaced with a link cannot be restored: "
                       + ", ".join(replaced))
     try:
-        before_bytes, sources = captured["sources_bytes"], captured["sources"]
-        if before_bytes is None:
-            sources.unlink(missing_ok=True)
-        elif not sources.is_file() or sources.read_bytes() != before_bytes:
-            sources.write_bytes(before_bytes)
+        restored = _restore_local_sources(captured)
     except OSError:
-        errors.append("the on-demand plugin source map was not restored")
+        restored = False
+    if not restored:
+        errors.append("the on-demand plugin source map (sandbox-local-sources.json) was not restored; "
+                      "a successful `sb apply` writes it again")
     return errors
 
 

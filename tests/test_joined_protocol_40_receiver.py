@@ -146,9 +146,10 @@ class JoinedHostActionTests(ProtocolFortyRemote):
         target = ('--environment', 'dev', *here)
         return (
             ('plan', *target), ('status', *target), ('diagnose', '--name', 'fixture'), ('recover', *target, '--confirm'),
-            ('retire-delivery', *target, '--confirm'), ('refresh-front-door', *target, '--confirm'),
+            ('retire-delivery', *target, '--original-request-id', 'r', '--confirm'),
+            ('refresh-front-door', *target, '--confirm'),
             ('destroy', *target, '--confirm'), ('apply', *target, '--confirm', '--allow-record-overwrite'),
-            ('stack', 'up', '--template', str(self.project / 'stack.yml'), '--name', 'fixture', '--ttl=3d'),
+            ('stack', 'up', '--template', str(self.project / 'stack.yml'), '--name', 'fixture', '--ttl=3d', '--plan'),
             ('stack', 'sweep', *here), ('stack', '--json', 'reap', *here, '--confirm'),
             ('follow', 'pause', '--name', 'fixture'), ('follow', 'kick', '--name', 'fixture', '--max-wait', '60'),
             ('tailnet-name', 'list', '--server-held', *here))
@@ -172,41 +173,45 @@ class JoinedHostActionTests(ProtocolFortyRemote):
         with self.subTest('deployed parser'):
             self.assert_deployed_parser_accepts(sent)
 
-    def assert_deployed_parser_accepts(self, commands):
-        """The parser of the installed commit itself, when this clone has it."""
+    def deployed_tree(self):
+        """The code of the installed commit itself, when this clone has it."""
         found = run_test_process(['git', '-C', str(ROOT), 'cat-file', '-e', DEPLOYED + '^{commit}'],
                                  timeout=10, capture_output=True)
         if found.returncode:
             self.skipTest(f'{DEPLOYED} is not in this clone')
-        with tempfile.TemporaryDirectory() as temporary:
-            tree = Path(temporary).resolve()
-            archive = tree / 'tree.tar'
-            run_test_process(['git', '-C', str(ROOT), 'archive', '-o', str(archive), DEPLOYED, 'sandbox', 'mcp'],
-                             timeout=30, check=True, capture_output=True)
-            run_test_process(['tar', '-xf', str(archive), '-C', str(tree)], timeout=30, check=True)
-            program = (
-                'import importlib.util, json, sys\n'
-                'sys.path.insert(0, sys.argv[1])\n'
-                'spec = importlib.util.spec_from_file_location("current_grammar", sys.argv[2])\n'
-                'current = importlib.util.module_from_spec(spec); spec.loader.exec_module(current)\n'
-                'from sandbox.application import command_selection as selection\n'
-                'commands = json.load(sys.stdin)\n'
-                'class Parser(BaseException): pass\n'
-                'def bound(parser, normalize): raise Parser(parser)\n'
-                'selection.bind_cli_command_parser = bound\n'
-                'sys.argv = ["sb", "host", "status"]\n'
-                'from sandbox import cli\n'
-                'try: cli.main()\n'
-                'except Parser as found: parser = found.args[0]\n'
-                'for argv in commands: parser.parse_args(selection.host_positionals_first(parser, argv))\n'
-                'host = selection._subparser(parser, "host")\n'
-                'print(json.dumps(current.describe(host, 40)))\n')
-            answer = run_test_process(
-                [os.sys.executable, '-I', '-c', program, str(tree), str(ROOT / 'sandbox/application/server_cli_grammar.py')],
-                timeout=60, capture_output=True, text=True, input=json.dumps(commands),
-                env={'PATH': os.environ['PATH'], 'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
-            self.assertEqual(answer.returncode, 0, answer.stderr[-2000:])
-            self.assertEqual(json.loads(answer.stdout), recorded_grammar())
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        archive = tree / 'tree.tar'
+        run_test_process(['git', '-C', str(ROOT), 'archive', '-o', str(archive), DEPLOYED,
+                          'sandbox', 'mcp', 'sandbox.yml', 'sandbox_core.py'],
+                         timeout=30, check=True, capture_output=True)
+        run_test_process(['tar', '-xf', str(archive), '-C', str(tree)], timeout=30, check=True)
+        return tree
+
+    def assert_deployed_parser_accepts(self, commands):
+        tree = self.deployed_tree()
+        program = (
+            'import importlib.util, json, sys\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'spec = importlib.util.spec_from_file_location("current_grammar", sys.argv[2])\n'
+            'current = importlib.util.module_from_spec(spec); spec.loader.exec_module(current)\n'
+            'from sandbox.application import command_selection as selection\n'
+            'commands = json.load(sys.stdin)\n'
+            'class Parser(BaseException): pass\n'
+            'def bound(parser, normalize): raise Parser(parser)\n'
+            'selection.bind_cli_command_parser = bound\n'
+            'sys.argv = ["sb", "host", "status"]\n'
+            'from sandbox import cli\n'
+            'try: cli.main()\n'
+            'except Parser as found: parser = found.args[0]\n'
+            'for argv in commands: parser.parse_args(selection.host_positionals_first(parser, argv))\n'
+            'host = selection._subparser(parser, "host")\n'
+            'print(json.dumps(current.describe(host, 40)))\n')
+        answer = run_test_process(
+            [os.sys.executable, '-I', '-c', program, str(tree), str(ROOT / 'sandbox/application/server_cli_grammar.py')],
+            timeout=60, capture_output=True, text=True, input=json.dumps(commands),
+            env={'PATH': os.environ['PATH'], 'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
+        self.assertEqual(answer.returncode, 0, answer.stderr[-2000:])
+        self.assertEqual(json.loads(answer.stdout), recorded_grammar())
 
     def test_inbox_is_refused_before_any_remote_call(self):
         for flag in ('--inbox', '--inb', '--inbo'):
@@ -218,20 +223,72 @@ class JoinedHostActionTests(ProtocolFortyRemote):
         self.identity_reads.assert_not_called()
         self.assert_nothing_sent()
 
-    def test_options_of_another_action_are_refused_before_any_remote_call(self):
-        for argv, named in ((('apply', '--confirm', '--permanent'), '--permanent'),
-                            (('plan', '--reallocate-loopback-port', '8081'), '--reallocate-loopback-port'),
-                            (('apply', '--confirm', '--prepare', 'true'), '--prepare'),
-                            (('status', '--path', '/x'), '--path'),
-                            (('plan', '--local-images', 'sha256:' + 'a' * 64), '--local-images'),
-                            (('apply', '--confirm', '--initializer', 'db'), '--initializer'),
-                            (('apply', '--confirm', '--receipt', 'x'), '--receipt')):
+    # Commands that ``cmd_host`` refuses from the arguments alone, here and at protocol 40.
+    REFUSED = (
+        (('apply', '--confirm', '--permanent'), '--permanent is only available with host login-url'),
+        (('plan', '--reallocate-loopback-port', '8081'), '--reallocate-loopback-port requires host apply'),
+        (('apply', '--confirm', '--prepare', 'true'), 'are only accepted by `host follow`'),
+        (('status', '--path', '/x'), 'are only accepted by `host share`'),
+        (('plan', '--local-images', 'sha256:' + 'a' * 64), '--local-images is only available with `host apply`'),
+        (('apply', '--confirm', '--initializer', 'db'), '--initializer is only available with `host diagnose`'),
+        (('apply', '--confirm', '--receipt', 'x'), '--receipt is only available with `host image push-local`'),
+        (('apply', 'build-local', '--confirm', '--environment', 'dev'), 'build-local is only available with `host image`'),
+        (('destroy', 'push-local', '--target', 'a/dev', '--confirm'), 'push-local is only available with `host image`'),
+        (('plan', 'storage-admission', '--environment', 'dev'), 'storage-admission is only available with `host image`'),
+        (('apply', 'up', '--confirm', '--environment', 'dev'), 'use `sb host stack up|list|down|ttl|sweep|reap|limits`'),
+        (('stack', 'up', '--template', 'x.yml'), 'stack up needs exactly one of --plan or --confirm'),
+        (('stack', 'up', '--plan'), 'stack up needs --template'),
+        (('stack', 'down', '--name', 'x'), 'stack_confirmation_required: stack down is destructive; pass --confirm'),
+        (('stack', 'down', '--name', 'x', '--json'), '"code": "stack_confirmation_required"'),
+        (('stack', 'down', '--confirm'), 'stack down needs --name'),
+        (('stack', 'reap', '--plan', '--confirm'), 'stack reap needs exactly one of --plan or --confirm'),
+        (('follow', 'pause', '--name', 'x', '--missing-ok'), '--missing-ok is only accepted by `host follow remove`'),
+        (('stack', 'verify'), 'use `sb host stack up|list|down|ttl|sweep|reap|limits`'),
+        (('plan', '--all'), '--all is only valid with `host validate`'),
+        (('apply', '--confirm', '--all'), '--all is only valid with `host validate`'),
+        (('recover', '--confirm'), 'host recover requires explicit --project-dir and --environment'),
+        (('recover', '--confirm', '--json', '--project-dir', '.'), '"error":"host recover requires explicit --environment"'),
+        (('retire-delivery', '--confirm'), 'host retire-delivery requires explicit --project-dir and --environment'))
+
+    def test_a_command_the_server_refuses_from_its_arguments_is_never_sent(self):
+        # The deployed handler refuses the added ones too, after it has read a manifest or the host.
+        for argv, named in (*self.REFUSED,
+                            (('stack', 'limits', '--total', '3'), 'changing stack limits needs --confirm'),
+                            (('retire-delivery', '--name', 'x', '--confirm'), 'requires --original-request-id'),
+                            (('retire-delivery', '--name', 'x', '--original-request-id', 'r'), 'retire-delivery is protected'),
+                            (('apply', '--confirm', '--local-images', 'latest'), 'immutable sha256 receipt digest')):
             with self.subTest(argv=argv):
                 done, output = self.host(*argv, '--remote', 'box')
-                self.assertIsNone(done)
+                self.assertIsNone(done, output)
                 self.assertIn(named, output)
         self.identity_reads.assert_not_called()
         self.assert_nothing_sent()
+
+    def test_the_installed_handler_refuses_the_same_commands(self):
+        """Keeps the shared rules equal to those of the deployed protocol 40 handler."""
+        tree = self.deployed_tree()
+        program = (
+            'import contextlib, io, json, sys\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'from sandbox import cli\n'
+            'answers = []\n'
+            'for argv in json.load(sys.stdin):\n'
+            '    sys.argv = ["sb", "host", *argv, "--remote", "box"]\n'
+            '    output = io.StringIO()\n'
+            '    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):\n'
+            '        try: code = cli.main()\n'
+            '        except SystemExit as stopped: code = stopped.code\n'
+            '    answers.append([bool(code), output.getvalue()])\n'
+            'print(json.dumps(answers))\n')
+        answer = run_test_process(
+            [os.sys.executable, '-I', '-c', program, str(tree)], timeout=60, capture_output=True, text=True,
+            cwd=str(self.project), input=json.dumps([argv for argv, _named in self.REFUSED]),
+            env={'PATH': os.environ['PATH'], 'HOME': str(tree), 'SANDBOX_HOME': str(tree / 'home')})
+        self.assertEqual(answer.returncode, 0, answer.stderr[-2000:])
+        for (argv, named), (refused, output) in zip(self.REFUSED, json.loads(answer.stdout), strict=True):
+            with self.subTest(argv=argv):
+                self.assertTrue(refused)
+                self.assertIn(named, output)
 
     def test_the_job_limit_stays_out_of_the_command_the_server_runs(self):
         """``cmd_host`` accepts --timeout only for image work, so a copy would fail there."""

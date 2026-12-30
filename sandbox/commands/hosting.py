@@ -5213,12 +5213,10 @@ def _cmd_host_retire_delivery(validated: dict, remote_name: str, args) -> None:
     from sandbox.delivery.models import DeliveryError
     from sandbox.core._hosting import HostingRefusal
 
-    original = getattr(args, "original_request_id", None)
-    if not isinstance(original, str) or not original.strip():
-        die("host retire-delivery requires --original-request-id; no record was changed")
-    if not getattr(args, "confirm", False):
-        die("host retire-delivery is protected; review `./sb delivery inspect` "
-            "then pass --confirm")
+    from sandbox.hosting.command_options import retire_requirement
+    if refusal := retire_requirement(args):
+        die(refusal)
+    original = args.original_request_id
     try:
         summary = retire_delivery(validated, remote_name, original.strip(),
                                   lock_wait=_host_apply_lock_wait(args))
@@ -10776,8 +10774,20 @@ def cmd_host(cfg, args) -> None:
         die(str(exc))
 
 
+def refuse_missing_selectors(args, missing: list[str]) -> None:
+    """Refuse ``recover`` or ``retire-delivery`` without an explicit target."""
+    if args.action == "retire-delivery":
+        die("host retire-delivery requires explicit " + " and ".join(missing) +
+            "; no delivery record was opened")
+    if getattr(args, "json", False):
+        _recovery_selector_refusal(args, missing)
+    die("host recover requires explicit " + " and ".join(missing) +
+        "; no manifest, target, or writer was opened")
+
+
 def _cmd_host(cfg, args) -> None:
-    from sandbox.hosting.command_options import action_option, follow_only_option, misplaced_option
+    from sandbox.hosting.command_options import (
+        action_option, all_option, follow_only_option, misplaced_option, misplaced_subaction, missing_selectors)
     if refusal := misplaced_option(args):
         die(refusal)
     if getattr(args, "permanent", False) and os.environ.get("SANDBOX_DURABLE_JOB_ID"):
@@ -10819,28 +10829,21 @@ def _cmd_host(cfg, args) -> None:
     if getattr(args, "timeout", None) is not None \
             and image_action not in {"build-local", "push-local"}:
         die("--timeout is only available with `host image build-local` or `push-local`")
+    if refusal := misplaced_subaction(args):
+        die(refusal)
     if image_action == "storage-admission":
-        if args.action != "image":
-            die("storage-admission is only available with `host image`")
         _cmd_host_image_storage_admission(args)
         return
     if image_action == "build-local":
-        if args.action != "image":
-            die("build-local is only available with `host image`")
         _cmd_host_image_build_local(args)
         return
     if image_action == "push-local":
-        if args.action != "image":
-            die("push-local is only available with `host image`")
         _cmd_host_image_push_local(args)
         return
     if args.action == "image" and getattr(args, "image_action", None) == "verify":
         _cmd_host_image_verify(args)
         return
-    stack_actions = {"up", "list", "down", "ttl", "sweep", "reap", "limits"}
-    if args.action == "stack" or image_action in stack_actions:
-        if args.action != "stack" or image_action not in stack_actions:
-            die("use `sb host stack up|list|down|ttl|sweep|reap|limits`")
+    if args.action == "stack":
         from sandbox.commands.host_stack import cmd_host_stack
         args.stack_action = image_action
         cmd_host_stack(args)
@@ -10880,28 +10883,14 @@ def _cmd_host(cfg, args) -> None:
         if missing:
             die("host image requires explicit " + ", ".join(missing) +
                 "; no manifest or state was opened")
-    if args.action in {"recover", "retire-delivery"} and not (
-            args.action == "retire-delivery"
-            and (getattr(args, "target", None) or getattr(args, "name", None))):
-        missing = []
-        if not isinstance(getattr(args, "project_dir", None), str) or not args.project_dir.strip():
-            missing.append("--project-dir")
-        if not isinstance(getattr(args, "environment", None), str) or not args.environment.strip():
-            missing.append("--environment")
-        if missing:
-            if args.action == "retire-delivery":
-                die("host retire-delivery requires explicit " + " and ".join(missing) +
-                    "; no delivery record was opened")
-            if getattr(args, "json", False):
-                _recovery_selector_refusal(args, missing)
-            die("host recover requires explicit " + " and ".join(missing) +
-                "; no manifest, target, or writer was opened")
+    if missing := missing_selectors(args):
+        refuse_missing_selectors(args, missing)
     if getattr(args, "all", False) and args.action == "status":
         _cmd_host_status_all(args)
         return
+    if refusal := all_option(args):
+        die(refusal)
     if getattr(args, "all", False):
-        if args.action != "validate":
-            die("--all is only valid with `host validate`; no command was executed")
         if getattr(args, "environment", None):
             die("--all cannot be combined with --environment; no command was executed")
         try:
@@ -11039,9 +11028,6 @@ def _cmd_host(cfg, args) -> None:
         except hosting.HostingError as exc:
             die(str(exc))
         local_images_digest = getattr(args, "local_images", None)
-        if local_images_digest is not None and re.fullmatch(
-                r"sha256:[0-9a-f]{64}", local_images_digest) is None:
-            die("--local-images must be an immutable sha256 receipt digest")
         if local_images_digest is not None and isinstance(cfg, dict) \
                 and cfg.get("hostingImages") is not None:
             die("--local-images cannot satisfy the declared hostingImages authority")

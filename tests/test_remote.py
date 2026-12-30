@@ -4666,7 +4666,7 @@ class TestDeployEnsureExpose(unittest.TestCase):
                 with patch.object(sc, "load_project_config", return_value={
                         "root": str(root), "slug": "demo", "kind": "wordpress"}), \
                      patch.object(deploy_cmd, "preflight_project_capability", return_value=None), \
-                     patch.object(sr, "remote_push_timeout_for_current_job", return_value=1740), \
+                     patch.object(sr, "remote_push_timeout_for_current_job", side_effect=[1740, 1650]), \
                      patch.object(sr, "ensure_deploy_repo", return_value="/remote/demo") as ensure_repo, \
                      patch.object(sr, "current_branch", return_value="latest"), \
                      patch.object(sr, "push_commits", side_effect=expired) as push, \
@@ -4678,7 +4678,8 @@ class TestDeployEnsureExpose(unittest.TestCase):
                 ensure_repo.assert_called_once_with(
                     sr.get_remote("myvps"), root, home_timeout=120
                 )
-                self.assertEqual(push.call_args.kwargs["push_timeout"], 1740)
+                # The lookup used some of the job's time, so the push reads what is left then.
+                self.assertEqual(push.call_args.kwargs["push_timeout"], 1650)
                 payload = json.loads(printed.call_args.args[0])
                 self.assertEqual(payload["error_code"], "remote_push_timeout")
                 self.assertIn("after 1740 seconds; Git had sent 45% of the objects; raise the limit "

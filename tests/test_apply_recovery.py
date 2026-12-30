@@ -180,11 +180,47 @@ class ApplyLinkRecoveryTests(_Fixture):
                 self.assertEqual(self.links_at_up, ["old", "old"])
 
     def test_an_unreadable_state_after_the_rollback_is_incomplete(self):
-        self.format = lambda rows: _lines(rows) + "\nnot json"
         self.reachable = [False, False, False, False]
-        with patch.object(_instances, "_assert_apply_runtime_dependencies"):
+        real = self.compose
+
+        def compose(*args, **kwargs):
+            if args[0] == "up" and self.ups == 1:  # The rollback's own start.
+                self.format = lambda rows: _lines(rows) + "\nnot json"
+            return real(*args, **kwargs)
+
+        with patch.object(_instances, "compose", compose):
             self.apply_fails("rollback=incomplete", "the state of wp and nginx could not be read")
-        self.assertEqual(self.target("demo"), "old")
+        self.assertEqual((self.ups, self.target("demo")), (2, "old"))
+
+    def test_apply_skips_wiring_on_unproven_web_state(self):
+        """Wiring can replace a real plugin folder, so silence is not enough."""
+        real = self.compose
+        answers = {
+            "nonzero": lambda rows: _done(_lines(rows), returncode=1),
+            "empty": lambda _rows: _done(""),
+            "mixed": lambda rows: _done(_lines(rows) + "\nnot json"),
+            "partial": lambda rows: _done(_lines(rows[:-1])),
+        }
+        folder = self.plugins / "added"
+        folder.mkdir()
+        (folder / "work.php").write_text("mine")
+        for name, answer in answers.items():
+            with self.subTest(name):
+                self.ups, self.reachable = 0, [False, False, False]
+
+                def compose(*args, **kwargs):
+                    if args[0] == "ps" and self.ups:
+                        rows = [{"Service": service, "State": "running"} for service in ("db", "wp", "nginx")]
+                        return answer(rows)
+                    return real(*args, **kwargs)
+
+                with patch.object(_instances, "compose", compose), \
+                        patch.object(_instances, "_wire_project_plugins") as plugins, \
+                        patch.object(_instances, "_wire_project_themes") as themes:
+                    self.apply_fails("web reconcile did not become reachable")
+                plugins.assert_not_called()
+                themes.assert_not_called()
+                self.assertEqual((folder / "work.php").read_text(), "mine")
 
     def test_a_dead_web_tier_is_final_and_never_a_succeeded_rollback(self):
         for name, form in self.FORMATS.items():
@@ -234,6 +270,57 @@ class ApplyLinkRecoveryTests(_Fixture):
         self.assertEqual(self.target("demo"), "elsewhere")
         self.assertIn("wp-content/plugins/demo", errors[0])
 
+    SOURCES = "wp-content/mu-plugins/sandbox-local-sources.json"
+
+    def _wired(self, before=None):
+        """Capture, wire, and return (captured, source map)."""
+        path = self.wp / self.SOURCES
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if before is not None:
+            path.write_text(before)
+        captured = _provision._capture_wiring_links("fixture", str(self.root), self.pconf)
+        _provision._wire_project_plugins("fixture", str(self.root), self.pconf)
+        self.assertEqual(path.read_bytes(), captured["sources_written"])
+        return captured, path
+
+    def test_rollback_restores_the_source_map_this_apply_wrote(self):
+        self.pconf["plugins_resolved"].update({
+            "later": {"source": {"kind": "path", "value": str(self.tmp / "missing")}, "on_demand": True},
+            "zipped": {"source": {"kind": "zip", "value": "https://example.test/z.zip"}, "on_demand": True}})
+        captured, path = self._wired('{"before": 1}')
+        self.assertEqual(set(json.loads(path.read_text())), {"demo", "added", "later", "zipped"})
+        self.assertEqual(_provision._restore_wiring_links(captured), [])
+        self.assertEqual(path.read_text(), '{"before": 1}')
+
+    def test_rollback_preserves_replaced_source_map(self):
+        for before in (None, '{"before": 1}'):
+            with self.subTest(before=before, by="another writer"):
+                captured, path = self._wired(before)
+                path.write_text('{"other": 1}')
+                errors = _provision._restore_wiring_links(captured)
+                self.assertIn("source map", errors[0])
+                self.assertEqual(path.read_text(), '{"other": 1}')
+                path.unlink()
+            with self.subTest(before=before, by="a link"):
+                captured, path = self._wired(before)
+                outside = self.tmp / "outside.json"
+                outside.write_bytes(path.read_bytes())
+                path.unlink()
+                path.symlink_to(outside)
+                errors = _provision._restore_wiring_links(captured)
+                self.assertIn("source map", errors[0])
+                self.assertEqual(outside.read_bytes(), captured["sources_written"])
+                self.assertTrue(path.is_symlink())
+                path.unlink()
+
+    def test_a_source_map_that_appears_before_the_wiring_writes_is_kept(self):
+        captured = _provision._capture_wiring_links("fixture", str(self.root), self.pconf)
+        path = self.wp / self.SOURCES
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"other": 1}')
+        self.assertIn("source map", _provision._restore_wiring_links(captured)[0])
+        self.assertEqual(path.read_text(), '{"other": 1}')
+
 
 class StoppedApplyTests(_Fixture):
     def test_a_stopped_apply_starts_the_child_once_under_the_project_lock(self):
@@ -272,7 +359,7 @@ class StoppedApplyTests(_Fixture):
                                  (_lines([row, oneoff]), ([row], True)),
                                  (_lines([row]) + "\nnoise", ([row], False))):
             with self.subTest(output=output):
-                self.assertEqual(_instances._compose_ps_rows(output), expected)
+                self.assertEqual(_instances.compose_ps_rows(output), expected)
 
 
 class FatalLineTests(_Fixture):

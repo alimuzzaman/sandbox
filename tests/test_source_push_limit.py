@@ -81,6 +81,25 @@ class MeteredPushTests(unittest.TestCase):
         self.assertIn("timed out after 1 seconds; Git had sent 100% of the objects", str(error))
         self.assertNotIn(str(self.target), str(error))
 
+    def test_push_timeout_after_remote_ref_update_preserves_unknown_completion(self):
+        """The server can hold the commit already: say so, and try nothing else."""
+        hook = self.target / "hooks" / "post-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nsleep 4\n")
+        hook.chmod(0o755)
+        real, pushes = _remote._run_metered_push, []
+
+        def run(argv, **kwargs):
+            pushes.append(argv)
+            return real(argv, **kwargs)
+
+        with patch.object(_remote, "_run_metered_push", run), \
+                self.assertRaises(_remote.RemotePushTimeout) as raised:
+            self._push(push_timeout=2)
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(_git(self.target, "rev-parse", "main"), _git(self.work, "rev-parse", "HEAD"))
+        self.assertIn("inspect the remote deployment state before retrying", str(raised.exception))
+
     def test_a_long_push_reports_a_few_lines_and_keeps_stdout_clean(self):
         self._hook("sleep 1.5\n")
         err, out = io.StringIO(), io.StringIO()
@@ -130,9 +149,14 @@ class JobDeadlineLimitTests(unittest.TestCase):
         self.assertTrue(1790 <= current_job_remaining_seconds(self.path) <= 1800)
         self.assertTrue(1730 <= _remote.remote_push_timeout_for_current_job() <= 1740)
 
-    def test_floor_and_ceiling(self):
-        self._job(60)
-        self.assertEqual(_remote.remote_push_timeout_for_current_job(), 120)
+    def test_a_short_job_keeps_time_to_report_the_timeout(self):
+        for deadline, expected in ((300, 240), (240, 180), (100, 75), (60, 45), (4, 3)):
+            with self.subTest(deadline), patch(
+                    "sandbox.jobs.owner_evidence.current_job_remaining_seconds", return_value=deadline), \
+                    patch.dict(os.environ, {"SANDBOX_DURABLE_JOB_ID": "a" * 32}):
+                self.assertEqual(_remote.remote_push_timeout_for_current_job(), expected)
+
+    def test_ceiling(self):
         self._job(20000)
         self.assertEqual(_remote.remote_push_timeout_for_current_job(), 3600)
 

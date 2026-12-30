@@ -462,6 +462,13 @@ def run(args, *, submit=None, view=None, output=None, owner=None, record=None,
         raise HereRefusal("host_here_unsupported",
                           "--here supports host stack up|list|down|ttl|sweep|limits, "
                           "host apply --confirm and host follow add|status|pause|resume|remove|run-now|kick|key")
+    from sandbox.hosting.command_options import refusal_before_dispatch, stack_requirement
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None and timeout < 1:
+        raise HereRefusal("host_here_argv_invalid", "--timeout must be at least 1 second")
+    if refusal := refusal_before_dispatch(args) or (
+            stack_requirement(args.image_action, args) if args.action == "stack" else None):
+        raise HereRefusal("host_here_argv_invalid", refusal)
     from sandbox.application.server_cli import server_cli_context_if_selected
     if server_cli_context_if_selected() is not None:
         raise HereRefusal("host_here_argv_invalid", "--here is never forwarded into a server CLI job")

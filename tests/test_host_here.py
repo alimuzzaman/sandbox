@@ -236,7 +236,7 @@ class HereSubmissionTests(unittest.TestCase):
 
     def test_stack_down_relays_the_commands_refusal_and_exit(self):
         argv = ["host", "stack", "down", "--name", "pr-free-1", "--owner", "miu", "--confirm", "--here", "--json"]
-        result = self.run_here(_args(argv), lifecycle="failed",
+        result = self.run_here(_args(argv, name="pr-free-1"), lifecycle="failed",
                                output='{"ok": false, "code": "stack_not_found"}\n')
         self.assertEqual((result["ok"], result["code"]), (False, "stack_not_found"))
         with mock.patch.object(here, "run", return_value=result), \
@@ -288,6 +288,17 @@ class HereSubmissionTests(unittest.TestCase):
             with self.subTest(limit=limit):
                 inner = here.inner_argv(["host", "apply", "--here", *limit, "--confirm"], "xspeed-dev")
                 self.assertEqual(inner, ["host", "apply", "--confirm", "--json", "--remote", "xspeed-dev"])
+
+    def test_a_limit_below_one_second_is_refused_before_anything_starts(self):
+        """Not replaced by the default limit, which the caller did not ask for."""
+        for limit in (0, -5):
+            for argv in (["host", "stack", "list"], ["host", "apply", "--confirm"], ["host", "follow", "kick"]):
+                with self.subTest(limit=limit, argv=argv), self.assertRaises(here.HereRefusal) as caught:
+                    self.run_here(_args([*argv, "--here", f"--timeout={limit}"], timeout=limit))
+                self.assertEqual((caught.exception.code, str(caught.exception)),
+                                 ("host_here_argv_invalid", "--timeout must be at least 1 second"))
+        self.assertEqual(self.submitted, [])
+        self.assertFalse((self.home / "sandbox").exists())
 
     def test_sudo_caller_keeping_its_own_home_is_refused(self):
         with mock.patch.dict(os.environ, {"HOME": "/tmp"}), self.assertRaises(here.HereRefusal) as caught:
@@ -402,8 +413,10 @@ class SourceSnapshotTests(unittest.TestCase):
         (self.repo / "untracked.txt").write_text("x\n")
         (self.repo / "ignored.txt").write_text("x\n")
         (self.repo / "a.txt").write_text("edited\n")
-        original = ["host", "stack", "up", "--project-dir", str(self.repo), "--ref", self.first, "--here"]
-        self.run_here(original, project_dir=str(self.repo), ref=self.first)
+        template = str(self.repo / "a.txt")
+        original = ["host", "stack", "up", "--project-dir", str(self.repo), "--template", template, "--ref", self.first,
+                    "--plan", "--here"]
+        self.run_here(original, project_dir=str(self.repo), template=template, ref=self.first, plan=True)
         (job,) = self.submitted
         self.assertEqual(self.staged_head, self.first)
         self.assertEqual(self.seen, {".git", ".gitignore", "a.txt"})
@@ -464,15 +477,15 @@ class SourceSnapshotTests(unittest.TestCase):
         _git(self.repo, "add", "t.yml")
         _git(self.repo, "commit", "-qm", "template")
         head = _git(self.repo, "rev-parse", "HEAD")
-        original = ["host", "stack", "up", "--template", str(self.repo / "t.yml"), "--here"]
-        self.run_here(original, template=str(self.repo / "t.yml"), owner=None)
+        original = ["host", "stack", "up", "--template", str(self.repo / "t.yml"), "--plan", "--here"]
+        self.run_here(original, template=str(self.repo / "t.yml"), owner=None, plan=True)
         (job,) = self.submitted
         inner = job[job.index("--") + 1:]
         staged = Path(job[job.index("--project-dir") + 1])
         self.assertEqual(inner[inner.index("--template") + 1], str(staged / "t.yml"))
         self.assertIn("--owner=Repo Owner", inner)
         self.submitted.clear()
-        self.run_here(original + ["--owner", "miu"], template=str(self.repo / "t.yml"), owner="miu")
+        self.run_here(original + ["--owner", "miu"], template=str(self.repo / "t.yml"), owner="miu", plan=True)
         inner = self.submitted[0][self.submitted[0].index("--") + 1:]
         self.assertEqual([t for t in inner if t.startswith("--owner")], ["--owner"])
         self.assertEqual(inner[inner.index("--owner") + 1], "miu")

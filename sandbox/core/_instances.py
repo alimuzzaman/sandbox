@@ -16,6 +16,8 @@ import io
 import threading
 from contextlib import redirect_stdout, redirect_stderr
 
+from sandbox.services.compose_ps import compose_ps_rows
+
 
 def _json_safe_php_extensions(value):
     """Detach a normalized extension model at the state-file boundary.
@@ -1390,41 +1392,6 @@ def _desired_source_mounts(cfg: dict, root: str, pconf: dict) -> list[str] | Non
         return None
 
 
-def _compose_ps_rows(stdout: object) -> tuple[list[dict], bool]:
-    """Service rows of `compose ps --format json`, and whether all of it was readable.
-
-    Compose prints one JSON array or one object per line, by version. Empty
-    output is readable and lists nothing. One-off `compose run` containers are
-    left out: they are not the instance's services.
-    """
-    raw = stdout.strip() if isinstance(stdout, str) else ""
-    if not raw:
-        return [], True
-    readable = True
-    try:
-        decoded = json.loads(raw)
-        items = decoded if isinstance(decoded, list) else [decoded]
-    except ValueError:
-        items = []
-        for line in raw.splitlines():
-            if not line.strip():
-                continue
-            try:
-                decoded = json.loads(line)
-            except ValueError:
-                readable = False
-                continue
-            items.extend(decoded if isinstance(decoded, list) else [decoded])
-    rows = []
-    for item in items:
-        if not (isinstance(item, dict) and isinstance(item.get("Service"), str) and item["Service"]
-                and isinstance(item.get("State"), str) and item["State"]):
-            readable = False
-        elif "com.docker.compose.oneoff=True" not in str(item.get("Labels") or ""):
-            rows.append(item)
-    return rows, readable
-
-
 def _running_service_states(name: str) -> dict[str, str] | None:
     """State per Compose service that `compose ps` lists; None when unreadable."""
     result = compose(
@@ -1432,7 +1399,7 @@ def _running_service_states(name: str) -> dict[str, str] | None:
     )
     if getattr(result, "returncode", 1) != 0:
         return None
-    rows, readable = _compose_ps_rows(getattr(result, "stdout", ""))
+    rows, readable = compose_ps_rows(getattr(result, "stdout", ""))
     if not readable:
         return None
     return {row["Service"]: row["State"].lower() for row in rows}
@@ -2386,8 +2353,10 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
                 if not web_reachable:
                     # A running web tier may answer 5xx only because its plugin
                     # links still point at the previous mounts. They are wired
-                    # below, so judge it after that; a dead container is final.
-                    running, missing = _instance_web_services_running(name, server)
+                    # below, so judge it after that. Wiring changes the site, so
+                    # only a web tier that is proven to run gets that far.
+                    running, missing = _instance_web_services_running(
+                        name, server, require_proof=True)
                     if not running:
                         raise RuntimeError(
                             f"web reconcile did not become reachable: {missing}")
@@ -2581,7 +2550,7 @@ def _instance_web_state(name: str) -> str | None:
         return None
     if getattr(ps, "returncode", 1) != 0:
         return None
-    rows, _readable = _compose_ps_rows(ps.stdout)
+    rows, _readable = compose_ps_rows(ps.stdout)
     states = {row["State"] for row in rows if row["Service"] == "wp"}
     if "running" in states:
         return "running"
@@ -2590,17 +2559,21 @@ def _instance_web_state(name: str) -> str | None:
     return None
 
 
-def _instance_web_services_running(name: str, server: str = "nginx") -> tuple[bool, str]:
+def _instance_web_services_running(name: str, server: str = "nginx", *,
+                                   require_proof: bool = False) -> tuple[bool, str]:
     """True if the instance's web-facing containers report running.
     Returns (True, '') if containers are running, or if container status
     cannot be inspected. Returns (False, error_msg) if inspect succeeds
-    and shows required services are missing or exited."""
+    and shows required services are missing or exited. With ``require_proof``
+    a state that cannot be read in full is (False, error_msg) too."""
     required = ["wp"]
     if server == "nginx":
         required.append("nginx")
     ps = compose("ps", "--all", "--format", "json", instance=name, check=False, capture=True)
-    rows, _readable = _compose_ps_rows(getattr(ps, "stdout", ""))
+    rows, readable = compose_ps_rows(getattr(ps, "stdout", ""))
     states = {row["Service"]: row["State"] for row in rows}
+    if require_proof and (getattr(ps, "returncode", 1) != 0 or not readable or not states):
+        return False, f"the state of {' and '.join(required)} could not be read"
     if not states:
         return True, ""
     missing = [s for s in required if states.get(s) != "running"]
@@ -2645,7 +2618,7 @@ def _capture_apply_rollback_state(name: str, cfg: dict, existing: dict,
         probe = compose("ps", "--format", "json", instance=name,
                         check=False, capture=True, timeout=15)
         if getattr(probe, "returncode", 1) == 0:
-            rows, readable = _compose_ps_rows(getattr(probe, "stdout", ""))
+            rows, readable = compose_ps_rows(getattr(probe, "stdout", ""))
             running = any(row["Service"] in {"wp", "nginx"} and row["State"] == "running"
                           for row in rows)
             runtime_running = True if running else False if readable else None

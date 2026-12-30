@@ -147,8 +147,9 @@ a 120-second minimum and a 3600-second cap.
 
 `sb host apply`, `sb host preview` and `sb deploy` inside a durable job
 (`sb job-start --local --timeout SECONDS -- ./sb host apply ...`) derive the push
-budget from the time that job has left, minus 60 seconds for the report, with the
-same minimum and cap. `--deploy-timeout` still wins for `sb deploy`; without it the
+budget from the time that job has left when the push starts, up to 3600 seconds.
+60 seconds of it, or a quarter when that is less, stay for the report, so a short
+job gets a short push limit. `--deploy-timeout` still wins for `sb deploy`; without it the
 remote-home preflight keeps its 120 seconds, also in a job. Outside a job the push
 budget is 120 seconds. A joined remote copies the source on the server and
 keeps its own 300-second limit.

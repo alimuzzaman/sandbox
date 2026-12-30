@@ -206,7 +206,8 @@ def _cmd_deploy(cfg, args) -> None:
             (sr.remote_push_timeout_for_current_job() or sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS)
             if raw_deploy_timeout is None else raw_deploy_timeout
         )
-        # Time left in a job is for the push. Only an explicit option may let the
+        # Time left in a job is for the push, and the steps before it use some:
+        # read it again when the push starts. Only an explicit option may let the
         # home lookup, which a hung server can hold, take longer than the default.
         home_timeout = (min(deploy_timeout, sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS)
                         if raw_deploy_timeout is None else deploy_timeout)
@@ -352,7 +353,8 @@ def _cmd_deploy(cfg, args) -> None:
         pushed_sha = sr.push_commits(
             entry, root, target, branch,
             source_ref=source_ref, resolved_sha=commit if covered else resolved_source,
-            push_timeout=deploy_timeout,
+            push_timeout=deploy_timeout if raw_deploy_timeout is not None else (
+                sr.remote_push_timeout_for_current_job() or sr.REMOTE_PUSH_TIMEOUT_DEFAULT_SECONDS),
             allow_detached=resolved_source is None and branch is None,
         )
         if resolved_source is None:

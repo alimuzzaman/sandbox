@@ -97,6 +97,24 @@ class UnreadableUrl(unittest.TestCase):
         self.assertEqual(redact_text(f"https://[host]/ token=Bearer\n{ASSIGNMENT_TOKEN} readable\n"),
                          f"{REDACTION_FAILED}\n readable\n")
 
+    def test_hidden_url_overflow_preserves_second_open_pem(self):
+        """A complete key before it must not hide that another one is still open."""
+        begin, end = "-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"
+        body, filler = "fixtureKeyBody42" * 4, "z" * 70 * 1024
+        for name, head in {
+            "one open key": f"https://[host]/x {begin} ",
+            "a complete key first": f"https://[host]/x {begin} aa {end} {begin} ",
+            "two complete keys first": f"https://[host]/x {begin} aa {end} {begin} bb {end} {begin} ",
+            "no url": f"{begin} aa {end} {begin} ",
+        }.items():
+            with self.subTest(case=name):
+                parts = [f"before\n{head}{filler}", "\n", f"{body}\n", f"{end}\nafter\n"]
+                stream = StreamingRedactor()
+                shown = b"".join(stream.feed(part.encode()) for part in parts) + stream.feed(b"", final=True)
+                self.assertNotIn("fixtureKeyBody42", shown.decode())
+                self.assertNotIn("fixtureKeyBody42", redact_text("".join(parts)))
+                self.assertTrue(shown.startswith(b"before\n") and shown.endswith(b"\nafter\n"), shown[-200:])
+
     def test_invalid_url_with_escaped_quotes_hides_value_at_every_split(self):
         value = "fixture-opaque-42"
         long_run = "a," * 40_000

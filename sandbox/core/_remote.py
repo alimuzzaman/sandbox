@@ -364,19 +364,25 @@ def remote_push_timeout_for_deadline(value: object) -> int:
     ))
 
 
-# Left of a job's time for reporting a push timeout before the job itself ends.
+# Left of a job's time for reporting a push timeout before the job itself ends;
+# a quarter of what is left when that is less.
 _PUSH_JOB_RESERVE_SECONDS = 60
 
 
 def remote_push_timeout_for_current_job() -> int | None:
-    """The push budget left in the durable job this process runs in, else None."""
+    """The push budget left in the durable job this process runs in, else None.
+
+    Read it right before the push: it is always less than the time the job has
+    left then, so the push reports its own timeout before the job is stopped.
+    """
     if not os.environ.get("SANDBOX_DURABLE_JOB_ID"):
         return None
     from sandbox.jobs.owner_evidence import current_job_remaining_seconds
     remaining = current_job_remaining_seconds(RUNTIME_DIR / "jobs" / "registry.sqlite3")
     if remaining is None:
         return None
-    return remote_push_timeout_for_deadline(max(1, remaining - _PUSH_JOB_RESERVE_SECONDS))
+    reserve = min(_PUSH_JOB_RESERVE_SECONDS, remaining // 4)
+    return max(1, min(REMOTE_PUSH_TIMEOUT_MAX_SECONDS, remaining - reserve))
 
 
 def current_files_command(remote_name: str | None = None) -> str:

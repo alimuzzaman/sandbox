@@ -668,6 +668,34 @@ class TestGenericComposeAdapter(unittest.TestCase):
                 adapter.invoke(OperationRequest(str(root), "ensure"))
             self.assertTrue(any("logs" in call for call, _, _ in process.calls))
 
+    def test_silent_health_timeout_names_the_state_and_keeps_the_instance(self):
+        for logs_code, expected in ((0, "printed nothing to its log"),
+                                    (1, "log failed with exit code 1")):
+            with self.subTest(logs_code=logs_code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "compose.yaml").write_text("services: {web: {image: nginx}}\n")
+                adapter, process, http, _ = self.make_adapter(root)
+                adapter.timeout = 0.01
+                http.probe = lambda *_args, **_kwargs: False
+
+                def silent(argv, *, cwd=None, env=None, timeout=None):
+                    if "config" in argv:
+                        return ProcessResult(tuple(argv), 0, "web\n", "")
+                    if "logs" in argv:
+                        return ProcessResult(tuple(argv), logs_code, "", "")
+                    if "ps" in argv:
+                        return ProcessResult(tuple(argv), 0, json.dumps(
+                            {"Service": "web", "State": "exited", "ExitCode": 3}), "")
+                    return ProcessResult(tuple(argv), 0, "", "")
+
+                process.run = silent
+                with self.assertRaisesRegex(
+                        RuntimeError, r"web is exited \(exit code 3\).*sb logs --instance .*"
+                        + expected):
+                    adapter.invoke(OperationRequest(str(root), "ensure"))
+                record = adapter.registry.registry_get(str(root), label="default")
+                self.assertEqual(record["status"], "pending")
+
     def test_descriptor_validation_rejects_command_ambiguous_fields(self):
         invalid = (
             {"service": "web\nbad"},

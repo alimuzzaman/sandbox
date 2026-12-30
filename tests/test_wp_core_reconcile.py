@@ -123,7 +123,19 @@ class TestReconcileWpCore(unittest.TestCase):
             wiring=error)
         self.assertEqual(caught.plugin_failures, failures)
 
-    def _assert_apply_rolls_back(self, message, wiring=None):
+    def test_plugins_are_linked_before_an_answering_but_broken_site_is_judged(self):
+        """New plugin links can be what repairs the 5xx after new mounts."""
+        self._assert_apply_rolls_back(
+            "WordPress core reconcile failed", reachable=[False, True])
+
+    def test_a_site_still_broken_after_linking_reports_the_php_error(self):
+        self._assert_apply_rolls_back(
+            "also after the declared plugins and themes were linked; "
+            "last PHP error: PHP Fatal error: Uncaught Error: nope",
+            reachable=[False, False],
+            logs="wp-1  | PHP Fatal error: Uncaught Error: nope\nwp-1  | later\n")
+
+    def _assert_apply_rolls_back(self, message, wiring=None, reachable=None, logs=""):
         import sandbox.core._instances as module
 
         root = Path(tempfile.mkdtemp(prefix="sb-apply-core-error-"))
@@ -183,8 +195,9 @@ class TestReconcileWpCore(unittest.TestCase):
                 module, "resolve_instances", return_value=resolved))
             stack.enter_context(patch.object(
                 module, "compose", return_value=SimpleNamespace(
-                    returncode=0, stdout="", stderr="")))
-            stack.enter_context(patch.object(module, "_wait_reachable", return_value=True))
+                    returncode=0, stdout=logs, stderr="")))
+            stack.enter_context(patch.object(
+                module, "_wait_reachable", side_effect=reachable or (lambda *_a, **_k: True)))
             stack.enter_context(patch.object(
                 module, "_wire_project_plugins", side_effect=wiring))
             stack.enter_context(patch.object(module, "_wire_project_themes"))

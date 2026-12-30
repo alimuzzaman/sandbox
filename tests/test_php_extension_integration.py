@@ -942,14 +942,16 @@ class PhpExtensionIntegrationTests(unittest.TestCase):
                     expected = "rollback=succeeded" if rollback_ok else "rollback=failed"
                     self.assertIn(expected, str(raised.exception))
                     self.assertEqual(len(wait_reachable.call_args_list),
-                                     2 if rollback_ok else 1)
+                                     3 if rollback_ok else 2)
                     self.assertEqual(wait_reachable.call_args_list[0].args[0],
                                      expected_runtime)
                     if rollback_ok:
                         self.assertEqual(wait_reachable.call_args_list[1].args[0],
                                          wait_reachable.call_args_list[0].args[0])
                 if fail_before_runtime:
-                    self.assertEqual(wait_reachable.call_args_list, [])
+                    # Only the one-shot probe of the site before the apply.
+                    self.assertEqual([item.kwargs for item in wait_reachable.call_args_list],
+                                     [{"timeout": 1}])
             finally:
                 __import__("shutil").rmtree(home, ignore_errors=True)
 

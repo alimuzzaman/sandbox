@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -515,6 +516,14 @@ def cmd_wp(cfg, args) -> None:
     if stderr:
         print(stderr, end="" if stderr.endswith("\n") else "\n", file=sys.stderr)
     if returncode:
+        if "you have requested is not installed" in stderr + stdout:
+            owner = registry_find_instance(args.resolved_instance) or {}
+            if owner.get("root"):
+                label = owner.get("label") or "default"
+                selector = f" --label {label}" if label != "default" else ""
+                print("This instance has no WordPress site. Finish its setup with: ./sb ensure "
+                      f"--local --project-dir {shlex.quote(str(owner['root']))}{selector}",
+                      file=sys.stderr)
         die(f"wp command failed with exit code {returncode}", code=returncode)
 
 def cmd_seed(cfg, args) -> None:

@@ -857,6 +857,79 @@ def _clean_wp_diagnostic_output(text: str) -> str:
     return "\n".join(cleaned_lines)
 
 
+WORDPRESS_LATEST_DOWNLOAD_URL = "https://wordpress.org/latest.tar.gz"
+# --quiet: for a URL download over the image's own core WP-CLI always warns
+# "Failed to find WordPress version. Please cleanup files manually.", which
+# needs no action. Errors are still printed.
+WORDPRESS_LATEST_DOWNLOAD_ARGS = (
+    "core", "download", WORDPRESS_LATEST_DOWNLOAD_URL, "--force", "--quiet",
+)
+
+
+# What the MariaDB image does on a first boot, safe to repeat: nothing existing
+# is replaced. The second client call covers a first boot that was stopped
+# before the image set the root password.
+_DECLARED_DATABASE_SCRIPT = r"""
+sql="CREATE DATABASE IF NOT EXISTS \`$MARIADB_DATABASE\`;
+CREATE USER IF NOT EXISTS '$MARIADB_USER'@'%' IDENTIFIED BY '$MARIADB_PASSWORD';
+GRANT ALL ON \`$MARIADB_DATABASE\`.* TO '$MARIADB_USER'@'%';"
+MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb --user=root -e "$sql" 2>/dev/null ||
+mariadb --user=root --skip-password -e "$sql"
+"""
+
+
+def _ensure_declared_database(instance: str) -> None:
+    """Finish a database first boot that was interrupted.
+
+    The image creates the database and its user only while it initializes an
+    empty volume. If Docker stops during that, every later start skips the
+    step and `core install` fails with "Cannot select database".
+    """
+    ready = wpcli(["db", "query", "SELECT 1", "--skip-column-names"],
+                  instance=instance, check=False, capture=True, timeout=30)
+    if getattr(ready, "returncode", 1) == 0:
+        return
+    info("the declared database is not usable; creating it if it is missing…")
+    repaired = compose("exec", "-T", "db", "sh", "-c", _DECLARED_DATABASE_SCRIPT,
+                       instance=instance, check=False, capture=True, timeout=60)
+    if getattr(repaired, "returncode", 1) == 0:
+        return
+    from sandbox.services.redaction import redact_text
+    detail = " ".join(redact_text(str(getattr(repaired, "stderr", "") or "")).split())[-300:]
+    error = _core().ConfigError(
+        f"instance_database_unavailable: the database of '{instance}' is not usable and "
+        f"could not be created{': ' + detail if detail else ''}. Inspect it with "
+        f"`sb logs --instance {instance}`. If this instance never finished its first "
+        f"start, it holds no site data: run `sb instance delete {instance} --yes`, "
+        "then `sb ensure` again.")
+    error.code = "instance_database_unavailable"
+    raise error
+
+
+def _drop_stale_multisite_marker(instance: str) -> None:
+    """Remove a multisite marker whose network tables do not exist.
+
+    The marker turns on DOMAIN_CURRENT_SITE. Left behind by an earlier
+    instance or an interrupted conversion, it makes every WP-CLI call fail
+    with "Site not found" before `core install` can run.
+    """
+    marker = wp_dir(instance) / MULTISITE_MARKER
+    if not marker.exists():
+        return
+    tables = wpcli(["db", "query", r"SHOW TABLES LIKE '%\_blogs'", "--skip-column-names"],
+                   instance=instance, check=False, capture=True, timeout=30)
+    if getattr(tables, "returncode", 1) != 0 or (getattr(tables, "stdout", "") or "").strip():
+        return
+    info("removing a multisite marker left without network tables…")
+    try:
+        marker.unlink(missing_ok=True)
+    except PermissionError:
+        docroot = _server_runtime(resolve_instances(load_config())[instance]
+                                  .get("server", "nginx"))["docroot"]
+        compose("exec", "-T", "wp", "rm", "-f", f"{docroot}/{MULTISITE_MARKER}",
+                instance=instance, check=False, capture=True, timeout=30)
+
+
 def _wp_core_install_state(instance: str, *, timeout: float = _WP_INSTALL_STATE_TIMEOUT) -> str:
     """Classify a bounded, read-only WordPress install-state observation.
 
@@ -1318,21 +1391,13 @@ def _desired_source_mounts(cfg: dict, root: str, pconf: dict) -> list[str] | Non
         return None
 
 
-def _assert_apply_runtime_dependencies(name: str, server: str,
-                                       error_factory=RuntimeError) -> None:
-    """Fail before apply state writes when its existing database is unavailable."""
-    if server == "herd":
-        return
+def _running_service_states(name: str) -> dict[str, str] | None:
+    """State per Compose service that `compose ps` lists; None when unreadable."""
     result = compose(
         "ps", "--format", "json", instance=name, check=False, capture=True,
     )
     if getattr(result, "returncode", 1) != 0:
-        raise error_factory(
-            f"apply blocked for instance '{name}': runtime dependency state is "
-            "unavailable; no state was changed. Run `sb status --instance "
-            f"{name} --json`; if the stack is stopped, run `sb up --instance "
-            f"{name}` to restore the existing runtime before retrying."
-        )
+        return None
     rows = []
     raw = (getattr(result, "stdout", "") or "").strip()
     try:
@@ -1346,10 +1411,42 @@ def _assert_apply_runtime_dependencies(name: str, server: str,
                 continue
             if isinstance(row, dict):
                 rows.append(row)
-    states = {
+    return {
         str(row.get("Service")): str(row.get("State", "")).lower()
         for row in rows if isinstance(row, dict) and row.get("Service")
     }
+
+
+def _assert_apply_runtime_dependencies(name: str, server: str,
+                                       error_factory=RuntimeError) -> None:
+    """Have a running database before apply writes state, or refuse.
+
+    A stack with neither web tier nor database running is only stopped. It is
+    started once with `sb up`, as `sb ensure` does. A web tier that runs
+    without its database is refused: its database may be gone, and apply must
+    not create or replace one behind a live site.
+    """
+    if server == "herd":
+        return
+    states = _running_service_states(name)
+    if states is not None and "running" not in (states.get("db"), states.get("wp"),
+                                                states.get("nginx")):
+        info(f"apply: instance '{name}' is stopped; starting it first…")
+        failure = _start_stopped_instance(name)
+        if failure is not None:
+            raise error_factory(
+                f"apply blocked for instance '{name}': its containers are stopped and "
+                f"`sb up` could not start them: {failure}. The project config was not "
+                "applied. Fix that, then rerun `sb apply`."
+            )
+        states = _running_service_states(name)
+    if states is None:
+        raise error_factory(
+            f"apply blocked for instance '{name}': runtime dependency state is "
+            "unavailable; no state was changed. Run `sb status --instance "
+            f"{name} --json`; if the stack is stopped, run `sb up --instance "
+            f"{name}` to restore the existing runtime before retrying."
+        )
     if states.get("db") != "running":
         observed = states.get("db") or "missing"
         raise error_factory(
@@ -1383,22 +1480,61 @@ def _mount_drift_detail(drift: object) -> str:
     return f" ({', '.join(parts)}{where})"
 
 
-def _start_stopped_instance(instance: str, timeout: int = 300) -> bool:
-    """Run `sb up` for one stopped instance; True when it exited cleanly."""
+def _undeclared_mount_note(drift: object) -> str:
+    """Say that `sb apply` unmounts a source the project does not declare."""
+    count = drift.get("undeclared") if isinstance(drift, Mapping) else None
+    if type(count) is not int or count < 1:
+        return ""
+    return (". That removes the undeclared mount(s): to keep a paired plugin mounted, "
+            "first add its path to `plugins` in sandbox.config.json or "
+            "sandbox.config.override.json")
+
+
+def _start_stopped_instance(instance: str, timeout: int = 300) -> str | None:
+    """Run `sb up` for one stopped instance.
+
+    None when it exited cleanly, otherwise why it did not: the typed error
+    `sb up --json` prints, so the caller's refusal can name the cause.
+    """
     try:
         result = subprocess.run(
             [str(ROOT / "sb"), "up", "--instance", instance, "--json"],
             capture_output=True, text=True, timeout=timeout, check=False,
             start_new_session=True,
         )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
+    except subprocess.TimeoutExpired:
+        return f"`sb up` did not finish within {timeout} seconds"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"`sb up` could not run ({type(exc).__name__})"
+    if result.returncode == 0:
+        return None
+    return _start_failure_detail(result)
+
+
+def _start_failure_detail(result) -> str:
+    """The bounded, redacted reason a failed `sb up --json` gave."""
+    from sandbox.services.redaction import redact_text
+    detail = ""
+    for line in reversed((result.stdout or "").splitlines()):
+        try:
+            error = json.loads(line).get("error")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(error, Mapping):
+            detail = f"{error.get('code')}: {error.get('message')}"
+            break
+    if not detail:
+        lines = [line for line in (result.stderr or "").splitlines() if line.strip()]
+        detail = next((line for line in reversed(lines) if "error:" in line.lower()),
+                      lines[-1] if lines else "")
+    detail = " ".join(redact_text(detail).split())
+    return detail[:600] or f"`sb up` exited {result.returncode} without a message"
 
 
 def _mount_attestation_refusal(code: object, project_dir: str,
                                instance_name: str,
-                               label: str = "default", drift: object = None) -> dict:
+                               label: str = "default", drift: object = None,
+                               start_failure: str | None = None) -> dict:
     """Return a bounded ready-path refusal with an explicit safe remedy."""
     if code not in {"instance_mount_drift", "instance_mount_state_unavailable",
                     "instance_runtime_stopped"}:
@@ -1407,11 +1543,14 @@ def _mount_attestation_refusal(code: object, project_dir: str,
     remedy = f"sb apply --project-dir {project_dir}{selector}"
     message = (
         "the existing Sandbox instance containers are stopped and `sb up` "
-        f"could not start them; run `sb up --instance {instance_name}` to see "
-        "the failure, then retry ensure"
+        + (f"could not start them: {start_failure}. Fix that, then rerun `sb ensure "
+           f"--project-dir {shlex.quote(str(project_dir))}{selector}`" if start_failure else
+           f"could not start them; run `sb up --instance {instance_name}` to see "
+           "the failure, then retry ensure")
         if code == "instance_runtime_stopped" else
         "live Sandbox source mounts do not match the declared policy"
         f"{_mount_drift_detail(drift)}; run `{remedy}` to reconcile"
+        f"{_undeclared_mount_note(drift)}"
         if code == "instance_mount_drift" else
         "live Sandbox source mount state is unavailable; "
         f"instance identity is name={instance_name}, project={project_dir}, "
@@ -1750,18 +1889,20 @@ def _ensure_instance_impl(cfg: dict, project_dir: str, label: str = "default",
                     if desired_sources is not None else
                     {"ok": False, "code": "instance_mount_state_unavailable"}
                 )
+                start_failure = None
                 if attestation.get("code") == "instance_runtime_stopped":
                     # A stopped, provisioned stack only needs the normal `up`
                     # path (which also recovers a pruned network); then prove
                     # the mounts again before reporting ready.
-                    if _start_stopped_instance(str(existing["instance"])):
+                    start_failure = _start_stopped_instance(str(existing["instance"]))
+                    if start_failure is None:
                         attestation = attest_source_mounts(
                             existing["instance"], str(server), desired_sources)
                 if not attestation.get("ok"):
                     return _mount_attestation_refusal(
                         attestation.get("code"), root,
                         str(existing.get("instance") or "unknown"), label,
-                        drift=attestation.get("drift"),
+                        drift=attestation.get("drift"), start_failure=start_failure,
                     )
             # A reachable setup screen is not proof that WordPress completed
             # its database install.  Observe install state while the project
@@ -2220,8 +2361,15 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
                               getattr(result, "stdout", "") or
                               f"exit {returncode}").strip()
                     raise RuntimeError(f"web reconcile failed: {detail[:240]}")
-                if not _wait_reachable(inst_cfg):
-                    raise RuntimeError("web reconcile did not become reachable")
+                web_reachable = _wait_reachable(inst_cfg)
+                if not web_reachable:
+                    # A running web tier may answer 5xx only because its plugin
+                    # links still point at the previous mounts. They are wired
+                    # below, so judge it after that; a dead container is final.
+                    running, missing = _instance_web_services_running(name, server)
+                    if not running:
+                        raise RuntimeError(
+                            f"web reconcile did not become reachable: {missing}")
                 announce_port_binding(name, inst_cfg)
                 if inst_cfg.get("php_extensions", inst_cfg.get("phpExtensions")) is not None:
                     extension_status = php_extension_status(inst_cfg, instance=name)
@@ -2237,17 +2385,8 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
                 rollback = _restore_apply_rollback_state(
                     rollback_snapshot, name,
                 )
-                detail = str(exc)[:500]
-                if rollback["ok"]:
-                    raise sc.ConfigError(
-                        f"apply failed after web reconcile: {detail}; "
-                        "rollback=succeeded (prior state and web runtime restored)"
-                    ) from exc
-                rollback_detail = "; ".join(rollback.get("errors") or ())
-                raise sc.ConfigError(
-                    f"apply failed after web reconcile: {detail}; "
-                    f"rollback=failed ({rollback_detail}); manual recovery required"
-                ) from exc
+                raise sc.ConfigError(_apply_web_failure(
+                    str(exc)[:500], rollback, name, root, label)) from exc
             # Re-assert the SSL + mail mu-plugins (recreate may have reset
             # nothing, but keep them guaranteed-present like cmd_up does).
             if wp_dir(name).exists():
@@ -2269,6 +2408,10 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
             # 3. Re-sync plugins + themes (idempotent symlinks + installs).
             _wire_project_plugins(name, root, pconf, error_factory=sc.ConfigError)
             _wire_project_themes(name, root, pconf)
+            if server != "herd" and not web_reachable and not _wait_reachable(inst_cfg):
+                raise RuntimeError(
+                    "web reconcile did not become reachable, also after the "
+                    f"declared plugins and themes were linked{_last_php_fatal(name)}")
 
             # 4. Multisite: convert if newly enabled. Skip if it was already a
             #    network (idempotent) or if the config still disables multisite.
@@ -2297,17 +2440,7 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
             # A plugin error is already bounded, and its fix is at the end.
             plugin_failures = getattr(exc, "plugin_failures", None)
             detail = str(exc) if plugin_failures else str(exc)[:500]
-            if rollback["ok"]:
-                error = sc.ConfigError(
-                    f"apply failed after web reconcile: {detail}; "
-                    "rollback=succeeded (prior state and web runtime restored)"
-                )
-            else:
-                rollback_detail = "; ".join(rollback.get("errors") or ())
-                error = sc.ConfigError(
-                    f"apply failed after web reconcile: {detail}; "
-                    f"rollback=failed ({rollback_detail}); manual recovery required"
-                )
+            error = sc.ConfigError(_apply_web_failure(detail, rollback, name, root, label))
             error.plugin_failures = plugin_failures
             raise error from exc
 
@@ -2336,6 +2469,41 @@ def apply_config(cfg: dict, project_dir: str, label: str | None = None,
         if isinstance(record, dict) and core_state:
             record = {**record, "wp_core": core_state}
         return record
+
+
+def _last_php_fatal(name: str) -> str:
+    """`; last PHP error: ...` from the web container's log, or an empty string."""
+    try:
+        logs = compose("logs", "--no-color", "--tail", "200", "wp", instance=name,
+                       check=False, capture=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    text = "\n".join(value for value in (getattr(logs, "stdout", ""), getattr(logs, "stderr", ""))
+                     if isinstance(value, str))
+    fatal = [line for line in text.splitlines()
+             if "PHP Fatal error" in line or "PHP Parse error" in line]
+    if not fatal:
+        return ""
+    from sandbox.services.redaction import redact_text
+    line = " ".join(redact_text(fatal[-1]).split())
+    return f"; last PHP error: {line[line.index('PHP '):][:300]}" if "PHP " in line else ""
+
+
+def _apply_web_failure(detail: str, rollback: Mapping, name: str, root: str,
+                       label: str) -> str:
+    """One apply failure message: cause, rollback outcome and the next command."""
+    selector = f" --label {label}" if label != "default" else ""
+    rerun = (f"Run `sb logs --instance {name}` to see why, fix it, then rerun "
+             f"`sb apply --project-dir {shlex.quote(str(root))}{selector}`.")
+    message = f"apply failed after web reconcile: {detail}; "
+    if not rollback["ok"]:
+        errors = "; ".join(rollback.get("errors") or ())
+        return f"{message}rollback=failed ({errors}); manual recovery required. {rerun}"
+    message += "rollback=succeeded (prior state and web runtime restored)"
+    if rollback.get("site_unreachable_before"):
+        message += (". The site did not answer before this apply either, so its "
+                    f"problem is older than this change. {rerun}")
+    return message
 
 
 def _instance_running(name: str) -> bool:
@@ -2479,6 +2647,14 @@ def _capture_apply_rollback_state(name: str, cfg: dict, existing: dict,
             )
     except Exception:
         runtime_running = None
+    # A site that is already broken cannot be made reachable by a rollback, so
+    # note it here; otherwise a complete rollback is reported as failed.
+    site_reachable = None
+    if runtime_running and (prior_runtime or {}).get("wordpress_port"):
+        try:
+            site_reachable = bool(_wait_reachable(prior_runtime, timeout=1))
+        except Exception:
+            site_reachable = None
     return {
         "local": copy.deepcopy(local),
         "compose_path": compose_path,
@@ -2488,6 +2664,7 @@ def _capture_apply_rollback_state(name: str, cfg: dict, existing: dict,
         "registry": copy.deepcopy(existing),
         "server_config_identity": _server_config_identity_snapshot(existing),
         "runtime_running": runtime_running,
+        "site_reachable": site_reachable,
     }
 
 
@@ -2534,6 +2711,7 @@ def _restore_apply_rollback_state(snapshot: dict, name: str,
     except Exception as exc:
         errors.append(f"Compose artifact restore failed: {str(exc)[:240]}")
 
+    unreachable_before = False
     runtime = snapshot.get("runtime") or {}
     old_server = runtime.get("server", "nginx")
     if runtime_touched and old_server != "herd":
@@ -2557,7 +2735,10 @@ def _restore_apply_rollback_state(snapshot: dict, name: str,
                 errors.append(f"runtime rollback failed: {detail[:240]}")
             elif was_running is not False and runtime.get("wordpress_port") \
                     and not _wait_reachable(runtime):
-                errors.append("runtime rollback failed: restored web tier did not become reachable")
+                if snapshot.get("site_reachable") is False:
+                    unreachable_before = True
+                else:
+                    errors.append("runtime rollback failed: restored web tier did not become reachable")
         except Exception as exc:
             errors.append(f"runtime rollback failed: {str(exc)[:240]}")
 
@@ -2567,6 +2748,7 @@ def _restore_apply_rollback_state(snapshot: dict, name: str,
         "ok": True,
         "state": "rolled_back" if runtime_touched else "state_and_artifact_restored",
         "runtime_restored": bool(runtime_touched and old_server != "herd"),
+        "site_unreachable_before": unreachable_before,
         "errors": [],
     }
 def registry_all() -> dict:

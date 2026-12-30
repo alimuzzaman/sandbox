@@ -262,11 +262,11 @@ _AWAITING_SCHEME_PREFIX = re.compile(
 _PENDING_CREDENTIAL_NAME = re.compile(
     rb"(?i)(?:(?<![A-Za-z0-9])authorization|" + _NAME.encode() + rb")[ \t\r\n]*\Z"
 )
-# A complete value without quotes, which may itself look like a name. One that ends in a
-# separator is a name (``token=``, then ``password: "..."`` on the next line).
+# A complete value without quotes, which may itself look like a name. One with a separator
+# may be an assignment of its own (``token=``, then ``password: "..."`` on the next line).
 _VALUE_BEFORE_SPACE = re.compile(
     rb"(?i)" + _NAME.encode() + rb"\s*[=:]\s*(?:(?:bearer|basic)\s+)?"
-    rb"(?!(?:bearer|basic)\s)[^\s,;&\]\[}{\"']+(?<![=:])(?=\s)")
+    rb"(?!(?:bearer|basic)\s)[^\s,;&\]\[}{\"'=:]+(?=\s)")
 # Whitespace and stripped control bytes before an awaited value (matches
 # ``\s*`` / ``\s+`` in ``_ASSIGNMENT``, ``_AUTH_HEADER``, and ``_BEARER``).
 _AWAITED_VALUE_START = re.compile(rb"[^ \t\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -432,10 +432,10 @@ def _marked(match: "re.Match[str]", shown: str) -> str:
 def _hide_query(match: "re.Match[str]") -> str:
     """The quotes go with the value. A space ends the URL where they did, if needed.
 
-    Not before the next ``&name=value``: it belongs to the same URL.
+    Not before the next ``&name=value`` or a fragment: they belong to the same URL.
     """
     following = match.string[match.end():match.end() + 1]
-    return match["before"] + REDACTED + ("" if following in "\r\n\t <>'\"&" else " ")
+    return match["before"] + REDACTED + ("" if following in "\r\n\t <>'\"&#" else " ")
 
 
 def _hide_keyed(match: "re.Match[str]") -> str:
@@ -914,12 +914,11 @@ class StreamingRedactor:
                     self._reset_discard()
                 return b""
             self._discarding = False
-            unquoted = self._discard_quote is None
             self._reset_discard()
             chunk = chunk[boundary:]
             # The discarded text may end inside a credential: then the rest of the line goes too.
             window = _VALUE_BEFORE_SPACE.sub(b"", _CONTROL_BYTES.sub(b"", window))
-            start = _open_credential(window) if unquoted else None
+            start = _open_credential(window)
             if start is not None:
                 self._hidden_line = True
                 chunk = window[start:] + chunk

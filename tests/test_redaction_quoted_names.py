@@ -55,8 +55,11 @@ HIDDEN = (
     # The rest of the same URL is still searched.
     (f'https://example.test/?token="{SECRET}"&key={SECRET} 200',
      f"https://example.test/?token={REDACTED}&key=%5BREDACTED%5D 200"),
+    (f'https://example.test/?token="{SECRET}"#key={SECRET} 200', f"https://example.test/?token={REDACTED} 200"),
     # A string that was cut off: the quote that ends the text around it stays.
     (json.dumps({"m": f'{{"token": "{SPACED}\\', "b": 1}), json.dumps({"m": f'{{"token": "{REDACTED}\\', "b": 1})),
+    (json.dumps({"url": f'https://example.test/?token="{SPACED}\\', "b": 1}),
+     json.dumps({"url": f"https://example.test/?token={REDACTED} \\", "b": 1})),
     (json.dumps({"a": json.dumps({"b": f'{{"token": "{SPACED}'}), "c": 1}),
      json.dumps({"a": json.dumps({"b": f'{{"token": "{REDACTED}'}), "c": 1})),
     (_nested(f'https://example.test/?token="{SPACED}"\nnext', 2),
@@ -177,6 +180,10 @@ class Streamed(unittest.TestCase):
                 (filler + b"token=\n" + gap, b'password: "fixture one two"'),
                 (filler + b"token=basic\n" + gap, b"password: fixture-secret"),
                 (filler + b"token=\n" + gap, b"password:\nfixture-secret"),
+                (filler + b"token=\n" + gap, b"password=basic fixture-secret"),
+                (filler + b"token=basic\n" + gap, b'password:Bearer "fixture one"'),
+                (filler + b"token=\n" + gap, b'"password": "fixture one two"'),
+                (filler + b"token=basic\n" + gap, b'  "password": 493822'),
                 (b'{"password":' + b" " * 70_000, b"\n493822}"),
                 (b'{"' + b"a" * 70_000 + b'password":', b"\n493822}")):
             with self.subTest(first=first[:20], end=first[-60:], second=second):
@@ -231,6 +238,7 @@ class LongLines(unittest.TestCase):
         cases["one long key"] = '"' + "pass" * 30_000 + 'tokens": "a"'
         cases["one long plural key"] = '"' + "password" * 15_000 + 's": 1'
         cases["escaped quotes"] = '"token":"' + '\\"' * 60_000
+        cases["runs before quotes"] = '"token":"' + ("\\" * 101 + '"') * 1_200 + '"'
         for name, text in cases.items():
             raw = text.encode()
             for render in (lambda: _shown(text), lambda: argv_contains_credentials([text]),

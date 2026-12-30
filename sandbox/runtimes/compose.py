@@ -670,6 +670,11 @@ class ComposeAdapter:
                     http_port=http_port, url=url, health_path=descriptor["health_path"],
                     framework=descriptor.get("framework"), status="pending",
                     instanceLifecycle=descriptor["instanceLifecycle"])
+            elif record.get("status") != "pending":
+                # An earlier `ready` is no longer true; the rest still is.
+                self.registry.registry_put(descriptor["root"], **{
+                    **{key: value for key, value in record.items() if key != "root"},
+                    "label": request.label, "status": "pending"})
             message = ("generic Compose service did not pass its health check: "
                        f"{self._service_state(project_args, descriptor['root'], service)}. "
                        f"The stack is kept as instance {runtime_id!r}: read "

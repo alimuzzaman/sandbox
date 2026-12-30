@@ -290,7 +290,8 @@ def _compose_up(
     leave an old container attached to a network ID that no longer exists.
     That case is retried once with ``--force-recreate``: Compose recreates the
     network and the containers, and volumes are kept.  A second failure gets a
-    stable recovery code instead of a raw Docker message.
+    stable recovery code instead of a raw Docker message.  Every ``_*_retry``
+    flag stays set across the other retries, so each recovery runs at most once.
     """
     recreate = ("--force-recreate",) if _network_retry else ()
     result = compose(
@@ -321,10 +322,13 @@ def _compose_up(
             and "no such file" in output.lower() and not compose_file(instance).is_file()):
         # Another `sb` process with an older view of the instances can remove
         # this generated file between its rendering and this start.
-        write_compose_files(load_config())
+        with _suppress_progress_stdout(json_output):
+            write_compose_files(load_config())
         if compose_file(instance).is_file():
-            info(f"The Compose file of instance {instance!r} was missing; rendered it again.")
+            if not json_output:
+                info(f"The Compose file of instance {instance!r} was missing; rendered it again.")
             return _compose_up(instance, services, quiet=quiet, json_output=json_output,
+                               _pool_retry=_pool_retry, _network_retry=_network_retry,
                                _file_retry=True)
     range_refusal = _range_refusal(output)
     if range_refusal is not None:
@@ -337,12 +341,15 @@ def _compose_up(
             raise SystemExit(returncode)
         die(f"{code}: {message}", code=returncode)
     if _ADDRESS_POOL_EXHAUSTED.search(output) and not _pool_retry:
-        removed = _reclaim_empty_sandbox_networks()
+        with _suppress_progress_stdout(json_output):
+            removed = _reclaim_empty_sandbox_networks()
         if removed:
-            info(f"Docker address pools were exhausted; removed {len(removed)} "
-                 "unused Sandbox network(s) and retrying.")
-            return _compose_up(instance, services, quiet=quiet,
-                               json_output=json_output, _pool_retry=True)
+            if not json_output:
+                info(f"Docker address pools were exhausted; removed {len(removed)} "
+                     "unused Sandbox network(s) and retrying.")
+            return _compose_up(instance, services, quiet=quiet, json_output=json_output,
+                               _pool_retry=True, _network_retry=_network_retry,
+                               _file_retry=_file_retry)
     if _ADDRESS_POOL_EXHAUSTED.search(output):
         message = (
             "docker_address_pools_exhausted: Docker has no free network address "
@@ -368,7 +375,7 @@ def _compose_up(
                  "recreating its containers once (volumes are kept).")
         return _compose_up(instance, services, quiet=quiet,
                            json_output=json_output, _pool_retry=_pool_retry,
-                           _network_retry=True)
+                           _network_retry=True, _file_retry=_file_retry)
     if missing_network:
         quoted = shlex.quote(str(instance))
         message = (

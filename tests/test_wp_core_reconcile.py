@@ -131,9 +131,11 @@ class TestReconcileWpCore(unittest.TestCase):
     def test_a_site_still_broken_after_linking_reports_the_php_error(self):
         self._assert_apply_rolls_back(
             "also after the declared plugins and themes were linked; "
-            "last PHP error: PHP Fatal error: Uncaught Error: nope",
+            r"last PHP error: Fatal error \(Error\) at plugins/demo/demo.php:7 "
+            r"\(its text: `sb logs --instance fixture`\)",
             reachable=[False, False],
-            logs="wp-1  | PHP Fatal error: Uncaught Error: nope\nwp-1  | later\n")
+            logs="wp-1  | PHP Fatal error:  Uncaught Error: nope in "
+                 "/var/www/html/wp-content/plugins/demo/demo.php:7\nwp-1  | later\n")
 
     def _assert_apply_rolls_back(self, message, wiring=None, reachable=None, logs=""):
         import sandbox.core._instances as module

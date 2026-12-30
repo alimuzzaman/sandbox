@@ -1655,6 +1655,102 @@ def _wire_project_plugins(
     _write_local_sources(name, local_sources)
 
 
+def _link_state(path: Path) -> tuple[str, str | None]:
+    """What is at `path`: a link and its target, something real, or nothing."""
+    if path.is_symlink():
+        return "link", os.readlink(path)
+    return ("real" if path.exists() else "absent"), None
+
+
+def _capture_wiring_links(name: str, root: str, pconf: dict) -> dict:
+    """The current state of every path that project wiring would link.
+
+    Covers local plugins, local themes and extra mappings, with the target the
+    wiring sets, plus the on-demand source map. Read-only.
+    """
+    wp_root = wp_dir(name)
+    root_path = Path(root)
+
+    def _abs(value: str) -> Path:
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else (root_path / path).resolve()
+
+    wanted: list[tuple[Path, Path]] = []
+    resolved = pconf.get("plugins_resolved")
+    for slug, entry in (resolved if isinstance(resolved, dict) else {}).items():
+        source = (entry.get("source") if isinstance(entry, dict) else None) or {}
+        # An invalid slug or source is refused by the wiring before any change.
+        if (isinstance(slug, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", slug)
+                and isinstance(source, dict) and source.get("kind") == "path"
+                and isinstance(source.get("value"), str) and not entry.get("on_demand")):
+            wanted.append((plugins_dir(name) / slug, _abs(source["value"])))
+    for key in ("mappings", "mappings_inactive"):
+        for wp_path, source in (pconf.get(key) or {}).items():
+            parts = str(wp_path).strip("/").split("/")
+            if len(parts) != 3 or parts[:2] != ["wp-content", "plugins"]:
+                wanted.append((wp_root / str(wp_path), _abs(source)))
+    for entry in pconf.get("themes") or []:
+        if (isinstance(entry, str) and not (entry.startswith("http") and entry.endswith(".zip"))
+                and ("/" in entry or entry.startswith((".", "~")))):
+            source = _abs(entry)
+            wanted.append((wp_root / "wp-content" / "themes" / source.name, source))
+    links: dict[Path, dict] = {}
+    for path, source in wanted:
+        links.setdefault(path, {"before": _link_state(path), "targets": set()})[
+            "targets"].add(str(source))
+    sources = wp_root / "wp-content" / "mu-plugins" / "sandbox-local-sources.json"
+    return {"root": wp_root, "links": links, "sources": sources,
+            "sources_bytes": sources.read_bytes() if sources.is_file() else None}
+
+
+def _restore_wiring_links(captured: dict) -> list[str]:
+    """Put back the links that the wiring changed; return what is not restored.
+
+    Only a link that points where this wiring put it is replaced or removed.
+    A real folder is never touched, and a link that something else changed is
+    only reported.
+    """
+    kept: list[str] = []
+    replaced: list[str] = []
+    for path, record in captured["links"].items():
+        try:
+            shown = str(path.relative_to(captured["root"]))
+        except ValueError:
+            shown = path.name
+        try:
+            now, before = _link_state(path), record["before"]
+            if now == before:
+                continue
+            if before[0] == "real":
+                replaced.append(shown)
+                continue
+            if now[0] == "real" or (now[0] == "link" and now[1] not in record["targets"]):
+                kept.append(shown)
+                continue
+            if now[0] == "link":
+                path.unlink()
+            if before[0] == "link":
+                path.symlink_to(before[1])
+        except OSError:
+            kept.append(shown)
+    errors = []
+    if kept:
+        errors.append("links not restored, they can point at the new sources: "
+                      + ", ".join(kept) + " (a successful `sb apply` links them again)")
+    if replaced:
+        errors.append("real folders that this apply replaced with a link cannot be restored: "
+                      + ", ".join(replaced))
+    try:
+        before_bytes, sources = captured["sources_bytes"], captured["sources"]
+        if before_bytes is None:
+            sources.unlink(missing_ok=True)
+        elif not sources.is_file() or sources.read_bytes() != before_bytes:
+            sources.write_bytes(before_bytes)
+    except OSError:
+        errors.append("the on-demand plugin source map was not restored")
+    return errors
+
+
 def _pkg_slug(entry: str) -> str:
     """Best-effort slug from a plugin/theme entry: wp.org slug as-is; zip URL by
     basename minus the version tail (twentytwentyfour.1.5.zip →

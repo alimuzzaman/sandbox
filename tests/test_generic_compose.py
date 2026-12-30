@@ -696,6 +696,21 @@ class TestGenericComposeAdapter(unittest.TestCase):
                 record = adapter.registry.registry_get(str(root), label="default")
                 self.assertEqual(record["status"], "pending")
 
+    def test_failed_generic_reensure_records_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "compose.yaml").write_text("services: {web: {image: nginx}}\n")
+            adapter, _process, http, registry = self.make_adapter(root)
+            adapter.invoke(OperationRequest(str(root), "ensure"))
+            registry.records["default"]["domain"] = "demo.example.test"
+            before = dict(registry.records["default"])
+            self.assertEqual(before["status"], "ready")
+            adapter.timeout = 0.01
+            http.probe = lambda *_args, **_kwargs: False
+            with self.assertRaisesRegex(RuntimeError, "health check"):
+                adapter.invoke(OperationRequest(str(root), "ensure"))
+            self.assertEqual(registry.records["default"], {**before, "status": "pending"})
+
     def test_descriptor_validation_rejects_command_ambiguous_fields(self):
         invalid = (
             {"service": "web\nbad"},

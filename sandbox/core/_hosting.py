@@ -404,11 +404,12 @@ def _secrets(env: dict) -> dict:
             raise HostingError("secret source names must be environment variable names")
     secrets = {"values": values, "required": required, "generated": generated}
     if profiles:
-        if (len(profiles) > 8 or any(list(required.values()).count(source) != 1
-                                     or source in generated.values() for source in profiles)):
+        # No count limit: each item read has its own timeout and audit entry.
+        if any(list(required.values()).count(source) != 1
+               or source in generated.values() for source in profiles):
             raise HostingRefusal(
                 "hosting_secret_profile_invalid",
-                "an environment allows up to eight distinct required provider bindings",
+                "a provider-backed source must supply exactly one required key and no generated key",
             )
         secrets["provider_profiles"] = profiles
     return secrets

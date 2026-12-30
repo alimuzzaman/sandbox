@@ -876,7 +876,7 @@ required value still stops the apply.
 
 ### Infisical-backed Compose inputs
 
-An environment can bind up to eight of its required source names to exact
+An environment can bind any number of its required source names to exact
 [Infisical use profiles](secret-inspection.md#infisical-sources-over-tailscale).
 For example, add this to the environment in `sandbox.hosting.yml`:
 

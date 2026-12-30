@@ -97,6 +97,38 @@ class HostingProviderSecretsTest(unittest.TestCase):
         self.provider.resolve_exact.assert_not_called()
         self.assertFalse(self.audits.exists())
 
+    def test_an_environment_can_bind_every_required_item_to_the_provider(self):
+        count = 40
+        config = {"sources": {}, "useProfiles": {}}
+        required = {}
+        for index in range(count):
+            item = _config()
+            source = {**item["sources"]["database-item"], "key": f"ITEM_{index}"}
+            config["sources"][f"item-{index}"] = source
+            config["useProfiles"][f"profile-{index}"] = {
+                **item["useProfiles"]["database"], "source": f"item-{index}",
+                "key": f"ITEM_{index}", "destination": f"APP_{index}",
+            }
+            required[f"APP_{index}"] = {
+                "source": f"SOURCE_{index}", "provider_profile": f"profile-{index}"}
+        self.provider.resolve_exact.side_effect = (
+            lambda policy, _handle: f"value-of-{policy['key']}".encode())
+        self.validated["secrets"] = hosting._secrets({"secrets": {"required": required}})
+        self.assertEqual(len(self.validated["secrets"]["provider_profiles"]), count)
+        service = self.make_service({"secrets": normalize_secret_config({"secrets": config})})
+        with (
+            patch("sandbox.hosting.secret_resolution._service", return_value=service),
+            patch.object(personal, "resolve_secret") as legacy,
+        ):
+            values, missing = hosting_cmd._secret_status(self.validated)
+        legacy.assert_not_called()
+        self.assertEqual(missing, [])
+        self.assertEqual(values, {
+            f"SOURCE_{index}": f"value-of-ITEM_{index}" for index in range(count)})
+        self.assertEqual(self.provider.resolve_exact.call_count, count)
+        events = [json.loads(line) for line in self.audits.read_text().splitlines()]
+        self.assertEqual(len(events), 2 * count)
+
     def test_consumer_only_profile_cannot_be_run_or_edited_as_a_personal_item(self):
         for surface in ("cli", "mcp"):
             with self.subTest(surface=surface), self.assertRaises(SecretBrokerError) as refusal:

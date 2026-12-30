@@ -2,7 +2,7 @@
 id: 0024
 title: Hosted Compose reads Infisical items through exact use profiles
 status: proposed
-updated: 2026-12-29
+updated: 2026-12-30
 paths:
   - sandbox/commands/host_stack.py
   - sandbox/commands/hosting.py
@@ -34,7 +34,9 @@ authority identifiers until an operator adds a hosting use profile.
 The resolver checks every binding before any item read. Each read uses the
 existing bounded provider broker and metadata-only audit. Missing or denied
 items stop the workflow before source publication, target reservation, Compose,
-DNS, or local secret generation. Server-owner execution supplies the protected
+DNS, or local secret generation. An environment has no limit on the number of
+bindings: reads run one after another, each with its own timeout, and the first
+failure stops the rest. Server-owner execution supplies the protected
 logging path and the existing private Compose input writer. Ordinary command
 and MCP use profiles cannot consume a hosting profile.
 
@@ -60,3 +62,6 @@ public control wire contract and revision-based release discovery apply.
   path, and the public Compose and port metadata. Resolved values reach Compose
   through the protected environment file and are redacted from child output
   before retention. An incidental match in command text cannot block apply.
+- 2026-12-30. Removed the limit of eight bindings per environment. It had no
+  recorded reason, and a real environment already needs 19. The rule that a
+  provider-backed source supplies exactly one required key stays.

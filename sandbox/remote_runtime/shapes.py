@@ -398,7 +398,10 @@ def verb_flags(verb: str, root: Path = ROOT) -> list[str]:
         flags: set[str] = set()
         _flags(ast.parse((root / path).read_text(encoding="utf-8")), flags, _EMBEDDED_DEPTH)
         if path == "sandbox/cli.py":
-            # A local web launch and a separately negotiated sharing command.
+            # Never sent for a job, so they do not move a minimum. The server
+            # CLI forwards what the user typed instead: there the recorded
+            # grammar decides for each command (decision 0030), and a flag
+            # that is new since the minimum is refused, excluded here or not.
             # An occurrence in any remote argv builder still counts.
             flags.difference_update({"--desktop-managed", "--inbox"})
         found.extend(f"{path}:{flag}" for flag in flags)
@@ -517,8 +520,26 @@ def write_manifest(path: Path = MANIFEST, *, spoken: int = CONTROL_PROTOCOL_SPOK
     manifest = {"format": FORMAT, "spoken": spoken, "shapes": shapes,
                 "verbs": verb_records(shapes, spoken, recorded.get("verbs"),
                                       same_protocol=same_protocol)}
+    _record_grammar(manifest["verbs"], recorded.get("verbs"), installed=path == MANIFEST)
     path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return manifest
+
+
+def _record_grammar(records: dict, recorded, *, installed: bool) -> None:
+    """Keep the ``host`` arguments of the ``server.cli`` minimum.
+
+    They stay as recorded while ``since`` stays. When it moves to the current
+    protocol they are read from this checkout's parser. Any other minimum has
+    no grammar, and then no command is admitted below the current protocol.
+    """
+    from sandbox.application.server_cli_grammar import VERB, describe, installed_host_parser
+    since = records[VERB]["since"]
+    prior = recorded.get(VERB) if isinstance(recorded, dict) else None
+    grammar = prior.get("grammar") if isinstance(prior, dict) else None
+    if isinstance(grammar, dict) and grammar.get("protocol") == since:
+        records[VERB]["grammar"] = grammar
+    elif installed and since == CONTROL_PROTOCOL_SPOKEN:
+        records[VERB]["grammar"] = describe(installed_host_parser(), since)
 
 
 def main(argv=None) -> int:

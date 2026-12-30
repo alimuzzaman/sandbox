@@ -170,12 +170,12 @@ class AdmissionVerbTests(unittest.TestCase):
         for argv in (('host', 'stack', 'up'), ('host', 'apply', '--confirm'),
                      ('--label', 'qa', 'host', 'status')):
             with self.subTest(argv=argv):
-                self.assertEqual(cli._admission_verb(argv), 'server.cli')
+                self.assertEqual(cli._admission(argv), ('server.cli', None))
         for argv in (('host',), ('host', '--json', 'plan'), ('host', 'publisher-proof'),
                      ('host', 'image'), ('host', 'postgres'), ('secrets', 'list'), ('resources', 'cleanup'),
                      ('--unknown', 'host', 'stack', 'up'), ('--version',), ()):
             with self.subTest(argv=argv):
-                self.assertIsNone(cli._admission_verb(argv))
+                self.assertEqual(cli._admission(argv), (None, None))
 
     def test_dispatch_passes_the_verb_of_the_submitted_command(self):
         record = {'joined': True, 'provisioned': True, 'control_transport': 'tailscale',

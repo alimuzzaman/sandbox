@@ -8,9 +8,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Operations
-- `sb host exec`, `sb host stack up` and the other `sb host` commands that run on a joined server work again when this controller is newer than the installed runtime and nothing those commands send has changed since. Controller protocol 41 with runtime protocol 40 is such a pair. Other combinations are refused as before. See [decision 0030](docs/decisions/0030-server-cli-protocol-minimum.md).
+- `sb host exec`, `sb host stack up` and the other `sb host` commands that run on a joined server work again when this controller is newer than the installed runtime and nothing those commands send has changed since. Controller protocol 41 with runtime protocol 40 is such a pair. The whole command is checked: an option the older runtime does not know is refused by name before your source is uploaded. Other combinations are refused as before. See [decision 0030](docs/decisions/0030-server-cli-protocol-minimum.md).
 - A refusal because of the remote runtime says which side is older, gives the runtime revision and control protocol of both, and names one command. An older checkout is told to update itself, not to migrate. This covers hosted commands, `sb wp --remote` and `sb resources routine --enable` in strict mode.
-- `sb remote service status` and a migrate plan work on a joined remote whose installed runtime does not serve this controller. Before, the status read failed with the mismatch it should report.
+- `sb remote service status` and a migrate plan work on a joined remote whose installed runtime does not serve this controller. Before, the status read failed with the mismatch it should report. The text output now shows the mismatch and both revisions, not only `observed`.
+- An `sb host` option that belongs to another action, such as `--inbox` outside `sb host share` or `--local-images` outside `sb host apply`, is refused before anything is sent to a joined server. Before, the server refused it after the source upload.
 - `sb host plan` and `sb host apply` say why the server's identity could not be read (`target_identity_error`), not only `recovery_target_identity_unavailable`.
 - A runtime upload refused because the Sandbox checkout is dirty lists the changed files.
 - `sb apply` starts a wholly stopped instance itself instead of asking for `sb up` first. When the start fails, `sb apply` and `sb ensure` quote the start error and name the command to rerun. A web tier that runs without its database is still refused.

@@ -708,6 +708,11 @@ def _dispatch_host_if_selected(args, *, deadline: float | None = None) -> bool:
     remote_name = getattr(args, "remote", None)
     if not original or not remote_name:
         return False
+    # The server refuses the same options, but only after its source is staged.
+    from sandbox.hosting.command_options import refusal_before_dispatch
+    if refusal := refusal_before_dispatch(args):
+        from sandbox.core import die
+        die(refusal)
     # Exec has a separate no-source contract and result adapter. Provider-aware
     # hosting commands run in the retained owner context before local preflight.
     action = getattr(args, "action", None)

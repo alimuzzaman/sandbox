@@ -10777,18 +10777,11 @@ def cmd_host(cfg, args) -> None:
 
 
 def _cmd_host(cfg, args) -> None:
-    if getattr(args, "inbox", False) and args.action != "share":
-        die("--inbox is only accepted by `host share`")
-    if getattr(args, "permanent", False):
-        if args.action != "login-url":
-            die("--permanent is only available with host login-url")
-        if os.environ.get("SANDBOX_DURABLE_JOB_ID"):
-            die("a durable job stores its output, and a permanent login link must not land there")
-    if getattr(args, "reallocate_loopback_port", None) is not None:
-        if (args.action != "apply" or getattr(args, "plan", False)
-                or not getattr(args, "original_request_id", None)
-                or getattr(args, "expected_generation", None) is None):
-            die("--reallocate-loopback-port requires host apply, --original-request-id and --expected-generation")
+    from sandbox.hosting.command_options import action_option, follow_only_option, misplaced_option
+    if refusal := misplaced_option(args):
+        die(refusal)
+    if getattr(args, "permanent", False) and os.environ.get("SANDBOX_DURABLE_JOB_ID"):
+        die("a durable job stores its output, and a permanent login link must not land there")
     if args.action == "exec":
         from sandbox.commands.host_exec import cmd_host_exec
         cmd_host_exec(args)
@@ -10809,10 +10802,8 @@ def _cmd_host(cfg, args) -> None:
         from sandbox.commands.host_follow import cmd_host_follow
         cmd_host_follow(args)
         return
-    if any(getattr(args, field, None) is not None
-           for field in ("follow_repo", "stack_template", "prepare", "prepare_timeout", "attempt", "missing_ok")):
-        die("--repo, --stack-template, --prepare, --prepare-timeout, --attempt and --missing-ok "
-            "are only accepted by `host follow`")
+    if refusal := follow_only_option(args):
+        die(refusal)
     if args.action == "login-url" and getattr(args, "remote", None):
         # A joined remote records its targets on the server: mint there.
         from sandbox.hosting import server_login_url
@@ -10822,25 +10813,9 @@ def _cmd_host(cfg, args) -> None:
             return
         if _login_url_for_controller_stack(args, joined_entry):
             return
-    if getattr(args, "stack", None) is not None or getattr(args, "share_path", None) is not None \
-            or getattr(args, "share_id", None) is not None or getattr(args, "entry", None) is not None:
-        die("--stack, --path, --entry and a link id are only accepted by `host share`")
-    if getattr(args, "tailnet_hostname", None) is not None:
-        die("a hostname argument is only accepted by `host tailnet-name`")
-    if getattr(args, "exec_argv", None) is not None:
-        die("arguments after -- are only accepted by `host exec`")
-    if getattr(args, "initializer", None) is not None and args.action != "diagnose":
-        die("--initializer is only available with `host diagnose`")
+    if refusal := action_option(args):
+        die(refusal)
     image_action = getattr(args, "image_action", None)
-    if getattr(args, "local_images", None) is not None and args.action != "apply":
-        die("--local-images is only available with `host apply`")
-    for value, expected, label in (
-            (getattr(args, "revision", None), "build-local", "--revision"),
-            (getattr(args, "receipt", None), "push-local", "--receipt"),
-            (getattr(args, "artifact_timeout", None), "push-local", "--artifact-timeout"),
-            (getattr(args, "upload_streams", None), "push-local", "--upload-streams")):
-        if value is not None and image_action != expected and not (label == "--receipt" and image_action == "storage-admission"):
-            die(f"{label} is only available with `host image {expected}`")
     if getattr(args, "timeout", None) is not None \
             and image_action not in {"build-local", "push-local"}:
         die("--timeout is only available with `host image build-local` or `push-local`")

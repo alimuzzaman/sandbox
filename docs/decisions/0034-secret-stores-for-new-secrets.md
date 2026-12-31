@@ -1,7 +1,7 @@
 ---
 id: 0034
 title: New secrets are saved in Infisical through owner-registered secret stores
-status: proposed
+status: accepted
 updated: 2026-12-31
 paths:
   - sandbox/secrets/stores/**
@@ -111,3 +111,6 @@ copying from a store into a file, deleting, and listing the names that a store h
 ## Decision Log
 
 - 2026-12-31: Proposed. The owner wants every new secret of both devices in one place.
+- 2026-12-31: Accepted. The owner read the security summary and approved the design and the
+  merge, with saves that do not ask each time for the office and personal stores, and no
+  saving login for a production project.

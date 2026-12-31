@@ -11186,8 +11186,10 @@ def _cmd_host(cfg, args) -> None:
             from sandbox.hosting.secret_resolution import (
                 require_protected_apply, require_redactable_environment, resolve_provider_values,
             )
-            require_protected_apply(validated, host_target(args.remote),
-                                    local_images=local_images_digest is not None)
+            target = host_target(args.remote)
+            if not target:
+                die(f"no remote named '{args.remote}'")
+            require_protected_apply(validated, target, local_images=local_images_digest is not None)
             provider_values = resolve_provider_values(validated)
             require_redactable_environment(
                 validated, *_secret_status(validated, provider_values=provider_values))

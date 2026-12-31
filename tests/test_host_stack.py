@@ -812,9 +812,10 @@ class StackCommandTests(unittest.TestCase):
             self.assertEqual(refused.exception.code, "hosting_secret_profile_denied")
             probe.assert_not_called()
             name = write(provider_scope="owner")
-            with self.assertRaises(stack_template.StackTemplateError) as unnamed:
-                host_stack._up(self.args("up", confirm=True))
-            self.assertIn("--environment is required", str(unnamed.exception))
+            for mode in ({"confirm": True}, {"plan": True}):
+                with self.subTest(**mode), self.assertRaises(stack_template.StackTemplateError) as unnamed:
+                    host_stack._up(self.args("up", **mode))
+                self.assertIn("--environment is required", str(unnamed.exception))
             probe.return_value = SimpleNamespace(returncode=125, stdout="", stderr="")
             with self.assertRaises(HostingSecretRefusal) as older:
                 host_stack._up(self.args("up", confirm=True, environment=name))

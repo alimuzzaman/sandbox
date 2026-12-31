@@ -980,16 +980,18 @@ also name the repository that may use it:
 without `.git`. The SSH and HTTPS forms of one address are the same repository. Without
 it, any checkout on the machine could claim the project name and receive its values.
 Sandbox reads `origin` from the checkout's own `.git/config`, which a commit cannot
-change. A checkout without an `origin`, or with a folder as its `origin`, is refused.
+change. A checkout without an `origin`, with a folder or a `file://` address as its
+`origin`, or with several `origin` addresses that differ, is refused. Git must also track
+the manifest: a folder that Git ignores inside another project's checkout gets nothing.
 
 The manifest only names a profile. It cannot define one or change its source, and the
 profile still has to match the project, the environment and the destination. The two
 scopes never fall back to each other. An older Sandbox ignores the setting, looks in
 the checkout and refuses.
 
-`sb host stack up` requires `--environment` for such an environment, also when the
-template has only one. Otherwise a branch could rename its environment to `production`
-and get the production values.
+Every command that reads these items requires `--environment`, also when the manifest has
+only one. Otherwise a branch could rename its environment to `production` and get the
+production values. `sb host validate` reads no items and still works without it.
 
 With `provider_scope: owner` these commands accept Infisical items too:
 

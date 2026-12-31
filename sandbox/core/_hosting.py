@@ -1082,6 +1082,9 @@ def validate_loaded(root: Path, manifest: dict, environment: str | None = None, 
             "source_root_nested": source_root_nested,
             "manifest_path": manifest.get("_manifest_path", str(root / "sandbox.hosting.yml")),
             "project": project, "environment": env_name,
+            # The manifest chose it, not the caller; owner items refuse that.
+            **({"environment_unnamed": True}
+               if environment is None and secrets.get("provider_scope") == "owner" else {}),
             "compose": normalized_compose, "healthcheck": healthcheck, "routes": routes,
             "deploy": deploy, "cloudflare": cf, "secrets": secrets,
             "autologin": _autologin(env), "login_service": login_declaration,

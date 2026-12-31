@@ -363,11 +363,13 @@ class StreamInputTests(DirectSsh):
             started.append(real(*args, **kwargs))
             return started[-1]
 
-        with patch.object(remote.subprocess, 'Popen', side_effect=start), \
-                patch.object(remote.os, 'set_blocking', side_effect=OSError), \
-                self.assertRaises(OSError):
-            remote.ssh_stream(self.entry, 'exec sleep 20', timeout=20, input_data=b'v')
-        self.assertIsNotNone(started[0].returncode)
+        for owner, name in ((remote.os, 'set_blocking'), (remote.selectors, 'DefaultSelector')):
+            with self.subTest(fails=name), patch.object(remote.subprocess, 'Popen', side_effect=start), \
+                    patch.object(owner, name, side_effect=OSError), self.assertRaises(OSError):
+                remote.ssh_stream(self.entry, 'exec sleep 20', timeout=20, input_data=b'v')
+            self.assertIsNotNone(started[-1].returncode)
+            self.assertTrue(started[-1].stdout.closed)
+        self.assertEqual(len(started), 2)
 
     def test_the_deadline_holds_while_the_input_is_not_read(self):
         with self.assertRaises(remote.subprocess.TimeoutExpired):
@@ -436,8 +438,61 @@ class ProtectedApplyGateTests(DirectSsh):
         self.assertIn('hosting_secret_profile_denied', output.getvalue())
         provision.assert_not_called()
 
+    def test_an_unknown_remote_is_refused_before_the_server_is_asked(self):
+        output = io.StringIO()
+        with patch.object(hosting, 'host_target', return_value=None), \
+                patch.object(hosting_core, 'validate_manifest', return_value=self.validated('owner')), \
+                patch.object(hosting, '_assert_login_service_applicable'), \
+                patch('sandbox.hosting.secret_resolution.resolve_provider_values') as read, \
+                redirect_stdout(output), redirect_stderr(output), self.assertRaises(SystemExit):
+            hosting.cmd_host({}, Namespace(action='apply', remote='typo', project_dir=str(self.root), json=False,
+                                           environment='production', confirm=True, local_images=None))
+        self.assertIn("no remote named 'typo'", output.getvalue())
+        read.assert_not_called()
+        self.assertEqual(self.commands, [])
+
+    def test_local_images_with_owner_items_pass_the_gate_and_apply_with_protected_output(self):
+        digest, seen = 'sha256:' + 'a' * 64, {}
+        validated = {**self.validated('owner'), 'project_root': str(self.root)}
+        secret_resolution.require_protected_apply(validated, self.entry, local_images=True)
+
+        def effects(*_args, **options):
+            seen.update(options, protected=apply_output.protects_direct(self.entry))
+            apply_output.bind_owner_apply_output(self.entry, options['provider_values'].values())
+            seen['shown'] = hosting._remote_checked(self.entry, f'echo {CANARY}', timeout=20,
+                                                    log_path=str(self.log), log_phase='compose_recreate')
+
+        with patch.object(hosting.hosting, 'require_site_baseline_runtime'), \
+                patch.object(hosting, '_acquire_host_apply_lease', return_value=None), \
+                patch.object(hosting, '_release_host_apply_lease'), \
+                patch.object(hosting, '_apply_host_unleased', side_effect=effects):
+            hosting._apply_host(validated, self.entry, 'box', {}, local_images_digest=digest,
+                                provider_values={'SOURCE': CANARY})
+        self.assertTrue(seen['protected'])
+        self.assertEqual(seen['local_images_digest'], digest)
+        for text in (seen['shown'], self.log.read_text()):
+            self.assertIn('[REDACTED]', text)
+            self.assertNotIn(CANARY, text)
+
+    def test_a_server_owner_logs_through_its_own_runner_with_either_scope(self):
+        class Owner:
+            def require_current(self):
+                return 'context'
+
+        done = subprocess.CompletedProcess([], 0, stdout='done', stderr='')
+        with patch('sandbox.hosting.server_cli_target.is_owner_target', return_value=True), \
+                patch.object(hosting, 'is_owner_target', return_value=True), \
+                patch.object(apply_output, 'run_owner_logged', return_value=done) as owned, \
+                patch.object(apply_output, 'run_direct_logged') as direct, \
+                apply_output.owner_apply_output_scope(Owner(), provider_bound=True):
+            self.assertFalse(apply_output.protects_direct(Owner()))
+            hosting._remote_checked(Owner(), 'true', log_path=str(self.log), log_phase='compose_recreate')
+        owned.assert_called_once()
+        direct.assert_not_called()
+
     def test_a_server_that_does_not_answer_is_refused(self):
-        for error in (OSError('synthetic'), subprocess.TimeoutExpired('ssh', 30), RuntimeError('synthetic')):
+        for error in (OSError('synthetic'), subprocess.TimeoutExpired('ssh', 30), RuntimeError('synthetic'),
+                      ValueError('synthetic')):
             with self.subTest(error=type(error).__name__), patch.object(remote, 'ssh_run', side_effect=error):
                 refused = self.refusal(self.validated('owner'), self.entry)
                 self.assertEqual(refused.code, 'hosting_secret_output_unavailable')
@@ -480,6 +535,21 @@ class OwnerItemsTests(unittest.TestCase):
     """Real configs, checkouts and origins; only the login store and Infisical are replaced."""
     ORIGIN = 'git@git.example.test:Team/App.git'
     REPOSITORY = 'git.example.test/team/app'
+    MANIFEST = """\
+version: 1
+project: example-app
+environments:
+  production:
+    compose: {files: [compose.yml], service: web, container_port: 80, build: false}
+    healthcheck: {path: /, statuses: [200]}
+    host: {primary: app.example.test}
+    deploy: {allowed_branches: [main], require_clean: true}
+    cloudflare: {proxied: true, tls: origin-ca, ssl_mode: strict}
+    secrets:
+      provider_scope: owner
+      required:
+        APP_PASSWORD: {source: SOURCE, provider_profile: database}
+"""
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -502,6 +572,9 @@ class OwnerItemsTests(unittest.TestCase):
         folder = self.root / name
         folder.mkdir()
         self.git(folder, 'init', '--quiet')
+        (folder / 'sandbox.hosting.yml').write_text(self.MANIFEST)
+        (folder / 'compose.yml').write_text('services: {web: {image: "nginx:alpine"}}\n')
+        self.git(folder, 'add', 'sandbox.hosting.yml', 'compose.yml')
         if origin:
             self.git(folder, 'remote', 'add', 'origin', origin)
         return folder
@@ -597,6 +670,104 @@ class OwnerItemsTests(unittest.TestCase):
         self.assertIn('git.example.test/team/other', shown)
         self.assertNotIn('synthetic', shown)
 
+    def test_a_linked_worktree_has_the_origin_of_its_repository(self):
+        self.configure(self.home)
+        other = self.make_checkout('other', 'https://git.example.test/team/other.git')
+        for source, accepted in ((self.checkout, True), (other, False)):
+            linked = self.root / f'{source.name}-linked'
+            self.git(source, '-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '--quiet', '-m', 'one')
+            self.git(source, 'worktree', 'add', '--quiet', str(linked))
+            with self.subTest(source=source.name):
+                self.read.reset_mock()
+                if accepted:
+                    self.assertEqual(self.resolve(folder=linked), {'SOURCE': CANARY})
+                else:
+                    self.assert_denied(folder=linked)
+
+    def test_an_origin_must_name_one_server_repository(self):
+        self.configure(self.home)
+        for name, origins, accepted in (
+                ('same', ('https://git.example.test/team/app', self.ORIGIN), True),
+                ('capital', ('https://git.example.test/Team/App.GIT',), True),
+                ('fetch', ('https://git.example.test/team/other', self.ORIGIN), False),
+                ('push', (self.ORIGIN, 'https://git.example.test/team/other'), False),
+                ('folder-and-server', (str(self.checkout), self.ORIGIN), False),
+                ('file', ('file://git.example.test/team/app.git',), False),
+                ('helper', ('ext::sh -c git.example.test:team/app',), False),
+                ('bytes', (b'https://git.example.test/team/app\xff',), False)):
+            folder = self.make_checkout(name, origins[0])
+            for origin in origins[1:]:
+                self.git(folder, 'config', '--add', 'remote.origin.url', origin)
+            with self.subTest(origins=name):
+                self.read.reset_mock()
+                if accepted:
+                    self.assertEqual(self.resolve(folder=folder), {'SOURCE': CANARY})
+                else:
+                    self.assert_denied(folder=folder)
+
+    def test_a_manifest_that_git_does_not_track_has_no_origin(self):
+        self.configure(self.home)
+        (self.checkout / '.gitignore').write_text('tmp/\n')
+        ignored = self.checkout / 'tmp' / 'other'
+        ignored.mkdir(parents=True)
+        (ignored / 'sandbox.hosting.yml').write_text(self.MANIFEST)
+        self.assertIn('does not track', self.assert_denied(folder=ignored))
+        tracked = self.checkout / 'deploy'
+        tracked.mkdir()
+        (tracked / 'sandbox.hosting.yml').write_text(self.MANIFEST)
+        self.assert_denied(folder=tracked)
+        self.git(self.checkout, 'add', 'deploy')
+        self.assertEqual(self.resolve(folder=tracked), {'SOURCE': CANARY})
+
+    def test_the_caller_names_the_environment_for_every_command_that_reads_owner_items(self):
+        self.configure(self.home)
+        self.git(self.checkout, '-c', 'user.name=t', '-c', 'user.email=t@example.test',
+                 'commit', '--quiet', '-m', 'one')
+        named = hosting_core.validate_manifest(self.checkout, 'production')
+        self.assertNotIn('environment_unnamed', named)
+        self.assertEqual(secret_resolution.resolve_provider_values(named), {'SOURCE': CANARY})
+        self.read.reset_mock()
+        # Checking the declaration reads nothing, so it still works without a name.
+        unnamed = hosting_core.validate_manifest(self.checkout)
+        self.assertEqual({**named, 'environment_unnamed': True}, unnamed)
+        with self.assertRaises(HostingSecretRefusal):
+            secret_resolution.require_protected_apply(unnamed, {'ssh': 'deploy@fixture.invalid'})
+        common = dict(project_dir=str(self.checkout), environment=None, remote='box', json=True)
+        for action, options in (('secrets', {}), ('plan', {}), ('apply', {'confirm': True}),
+                                ('image', {'image_action': 'build-local', 'revision': None, 'timeout': 60})):
+            output = io.StringIO()
+            with self.subTest(action=action), patch.object(hosting, 'host_target', return_value={'ssh': 'x'}), \
+                    patch.object(remote, 'ssh_run') as contacted, \
+                    patch('sandbox.hosting.local_images.build_local_images') as built, \
+                    redirect_stdout(output), redirect_stderr(output), self.assertRaises(SystemExit):
+                hosting.cmd_host({}, Namespace(action=action, **common, **options))
+            self.assertIn('--environment is required', output.getvalue())
+            self.read.assert_not_called()
+            contacted.assert_not_called()
+            built.assert_not_called()
+
+    def test_the_owner_scope_keeps_the_refusals_for_uses_outside_compose(self):
+        import yaml
+
+        def validate(**extra):
+            manifest = yaml.safe_load(self.MANIFEST)
+            manifest['environments']['production'].update(extra)
+            return hosting_core.validate_loaded(self.checkout, manifest, 'production')
+
+        validate()
+        fingerprint = {'provider': 'hmac_sha256_v1', 'inputs': {'APP_PASSWORD': 'value'}}
+        login = {'capture': {'credential_secret': 'APP_PASSWORD'}}
+        for name, extra, declared in (
+                ('basic auth', {'basic_auth': {'username': 'demo', 'password_secret': 'SOURCE'}}, None),
+                ('fingerprint', {'deploy': {'allowed_branches': ['main'], 'require_clean': True,
+                                            'derived_environment': {'INPUT_HASH': fingerprint}}}, None),
+                ('login capture', {}, login)):
+            with self.subTest(use=name), \
+                    patch('sandbox.hosting.login_service.parse_declaration', return_value=declared), \
+                    self.assertRaises(hosting_core.HostingRefusal) as refusal:
+                validate(**extra)
+            self.assertEqual(refusal.exception.code, 'hosting_secret_profile_invalid')
+
     def test_a_copy_of_the_commit_and_a_stack_use_the_origin_of_their_checkout(self):
         self.configure(self.home)
         copy = self.make_checkout('copy', str(self.checkout))
@@ -607,6 +778,11 @@ class OwnerItemsTests(unittest.TestCase):
         template = {'stack': {'template': str(self.checkout / 'sandbox.hosting.yml')}}
         self.assertEqual(self.resolve(folder=rendered, **template), {'SOURCE': CANARY})
         self.read.reset_mock()
+        # The template's folder may hold its own config; an owner stack does not use it.
+        (self.home / 'sandbox.config.json').unlink()
+        self.configure(self.checkout)
+        self.assertIn('Sandbox home', self.assert_denied(folder=rendered, **template))
+        self.configure(self.home)
         self.assert_denied(folder=rendered, stack={'template': 'sandbox.hosting.yml'})
 
     def test_the_repository_is_checked_in_the_config_and_is_part_of_the_login(self):

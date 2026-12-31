@@ -16,6 +16,13 @@ def owner_scoped(validated: dict) -> bool:
     return validated["secrets"].get("provider_scope") == "owner"
 
 
+def _require_named_environment(validated: dict) -> None:
+    """A branch can rename its only environment, so the owner's items need the caller's word."""
+    if validated.get("environment_unnamed"):
+        raise HostingSecretRefusal("hosting_secret_profile_denied",
+                                   "--environment is required with secrets.provider_scope: owner")
+
+
 def require_protected_apply(validated: dict, entry, *, local_images: bool = False) -> None:
     """Refuse an apply of Infisical items whose output or images Sandbox cannot protect.
 
@@ -27,6 +34,7 @@ def require_protected_apply(validated: dict, entry, *, local_images: bool = Fals
 
     if not validated["secrets"].get("provider_profiles"):
         return
+    _require_named_environment(validated)
     if not owner_scoped(validated):
         if local_images:
             raise HostingSecretRefusal("hosting_secret_profile_denied",
@@ -48,7 +56,7 @@ def _require_direct_receiver(entry) -> None:
     try:
         result = remote.ssh_run(entry, direct_command("direct_ready"), timeout=30)
         answer = (result.stdout or "").strip() if result.returncode == 0 else ""
-    except (OSError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         raise HostingSecretRefusal("hosting_secret_output_unavailable",
                                    "the server did not answer the check for protected apply output") from None
     if answer == "unsafe_home":
@@ -87,19 +95,31 @@ def require_redactable_environment(validated: dict, values: dict[str, str], miss
         raise _too_large()
 
 
+_REPOSITORY_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"})
+
+
 def _source_repository(validated: dict) -> str:
     """``host/path`` of the Git origin of the checkout that holds the manifest.
 
     A branch cannot change it: Git never takes ``.git/config`` from a commit, and
-    an include of a tracked file does not count here. Empty without such an origin.
+    an include of a tracked file does not count here. Empty without one such origin,
+    or when Git does not track the manifest that would use it.
     """
     import subprocess
     from sandbox.core import _remote as remote
     from sandbox.hosting.lifetime.naming import normalize_repo
 
+    def git(*arguments):
+        return subprocess.run(["git", *arguments], cwd=str(folder), env=remote.git_environment(),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                              check=False, timeout=15)
+
     stack = validated.get("stack")
     # `build-local` validates a copy of the commit, whose origin is the checkout itself.
     folder = validated.get("checkout_root")
+    # Those two take the manifest from a commit. A plain one is read from the disk, and a
+    # folder that Git ignores has the origin of the checkout around it.
+    on_disk = folder is None and not stack
     if folder is None and stack:
         folder = Path(stack["template"]).parent if Path(stack.get("template") or "").is_absolute() else None
     elif folder is None:
@@ -107,13 +127,17 @@ def _source_repository(validated: dict) -> str:
     if folder is None:
         return ""
     try:
-        result = subprocess.run(
-            ["git", "config", "--local", "--no-includes", "--get", "remote.origin.url"],
-            cwd=str(folder), env=remote.git_environment(), stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, check=False, timeout=15)
+        if on_disk and git("ls-files", "--error-unmatch", "--", "sandbox.hosting.yml").returncode != 0:
+            return ""
+        found = git("config", "--local", "--no-includes", "--null", "--get-all", "remote.origin.url")
     except (OSError, subprocess.SubprocessError):
         return ""
-    origin = normalize_repo(result.stdout) if result.returncode == 0 else ""
+    # Git fetches from the first URL and pushes to all of them, so they must agree.
+    origins = set()
+    for url in found.stdout.lower().split("\0")[:-1] if found.returncode == 0 else ():
+        scheme, separator, _rest = url.strip().partition("://")
+        origins.add("" if separator and scheme not in _REPOSITORY_SCHEMES else normalize_repo(url))
+    origin = origins.pop() if len(origins) == 1 else ""
     return "" if origin.startswith("local:") else origin
 
 
@@ -157,6 +181,7 @@ def resolve_provider_values(validated: dict) -> dict[str, str]:
     declarations = validated["secrets"].get("provider_profiles", {})
     if not declarations:
         return {}
+    _require_named_environment(validated)
     selections = [
         (source, declarations[source], destination)
         for destination, source in sorted(validated["secrets"]["required"].items())
@@ -181,7 +206,7 @@ def resolve_provider_values(validated: dict) -> dict[str, str]:
         raise HostingSecretRefusal(
             "hosting_secret_profile_denied",
             "the hosting use profile does not name the Git origin of this checkout as its repository "
-            f"({repository or 'the checkout has no such origin'})")
+            f"({repository or 'it has no such origin, or Git does not track the manifest'})")
     if code in {"hosting_profile_denied", "source_invalid", "source_unknown", "project_root_not_allowed"}:
         raise HostingSecretRefusal("hosting_secret_profile_denied",
                                    "registered hosting profile or source does not match its binding")

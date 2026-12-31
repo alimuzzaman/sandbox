@@ -49,10 +49,12 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
 - **Chosen:** an owner profile must also name its `repository`, compared with the
   `origin` of the checkout. Project and environment come from the manifest, so any
   checkout on the machine could claim them. `origin` is in `.git/config`, which a commit
-  cannot change; includes and `GIT_DIR` are ignored when it is read. A stack uses the
-  checkout of its template, and `build-local` the checkout it copied the commit from.
-- **Chosen:** a stack with owner items needs `--environment`, because a branch can rename
-  its only environment.
+  cannot change; includes and `GIT_DIR` are ignored when it is read. Several `origin`
+  addresses must agree, because Git fetches from the first and pushes to all. A stack uses
+  the checkout of its template, and `build-local` the checkout it copied the commit from.
+  Any other command reads the manifest from the disk, so Git must track that file.
+- **Chosen:** every command that reads owner items needs `--environment`, because a branch
+  can rename its only environment.
 - **Rejected:** binding the credential itself to the Git remote instead of a folder. The
   folder of the owner's config is what the person approved. `repository` narrows a
   profile, and is part of the credential's digest only when it is set.
@@ -81,6 +83,9 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
 ## Invariants / Traps
 
 - `_service` must resolve the owner scope from `BASE` only, for stacks too.
+- `validate_loaded` marks an environment that the caller did not name
+  (`environment_unnamed`), and `resolve_provider_values` refuses it. A new command that
+  picks the environment itself must not pass its pick on as the caller's.
 - `direct_main` must not become a mode of `main`: the older `main` answers an unknown
   payload with exit code 0, which would read as a finished command. For the same reason
   a change of its input needs a new entry point name that `direct_ready` proves.
@@ -108,3 +113,6 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
 - 2026-12-31: The independent review showed that any checkout on the machine could claim a
   project. Added `repository`, `--environment` for stacks, the tightened log and the search
   for a newer Python.
+- 2026-12-31: The second review found the same gap in the commands for plain manifests.
+  They need `--environment` too, `origin` must be one server address, and Git must track
+  the manifest.

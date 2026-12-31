@@ -1442,13 +1442,6 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
     # by every concurrent `sb` call to the host, and when it drops, each
     # session riding it exits 255 even if the remote command finished.
     args = ssh_command_args(remote_or_target, command, multiplex=False)
-    proc = subprocess.Popen(
-        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL if input_data is None else subprocess.PIPE, bufsize=0,
-    )
-    selector = selectors.DefaultSelector()
-    assert proc.stdout is not None
-    selector.register(proc.stdout, selectors.EVENT_READ)
     unsent = memoryview(input_data or b"")
     tail = bytearray()
     pending = bytearray()
@@ -1480,7 +1473,14 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
             retain(line_with_newline)
             emit(line)
 
+    proc = subprocess.Popen(
+        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL if input_data is None else subprocess.PIPE, bufsize=0,
+    )
+    selector = None
     try:
+        selector = selectors.DefaultSelector()
+        selector.register(proc.stdout, selectors.EVENT_READ)
         if input_data is not None:
             # Never block on the write: the deadline and the output need the same loop.
             os.set_blocking(proc.stdin.fileno(), False)
@@ -1545,7 +1545,8 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
             proc.wait()
         raise
     finally:
-        selector.close()
+        if selector is not None:
+            selector.close()
         for pipe in (proc.stdin, proc.stdout):
             try:
                 pipe.close()

@@ -30,7 +30,7 @@ import urllib.parse
 
 from sandbox.secrets.authority import validate_ownership_grant
 from sandbox.secrets.credentials.base import locator_for_ownership
-from sandbox.secrets.models import SecretBrokerError
+from sandbox.secrets.models import CredentialLocator, SecretBrokerError
 from sandbox.secrets.provider_identity import canonical_https_origin
 from sandbox.secrets.providers.base import MAX_PROVIDER_RESPONSE_BYTES, MAX_PROVIDER_VALUE_BYTES
 from sandbox.secrets.providers.infisical import _decode_json, _login_request_body
@@ -84,6 +84,9 @@ def _connect_code(exc: BaseException) -> str:
 
 
 class _Worker:
+    user_agent = USER_AGENT
+    grant_keys = _GRANT_KEYS
+
     def __init__(self, channel: FrameChannel) -> None:
         self.channel = channel
         self.grant: Grant | None = None
@@ -121,7 +124,7 @@ class _Worker:
                  auth: bool = True, timeout: float | None = None) -> tuple[int, bytearray]:
         """One HTTPS exchange with the exact origin; no proxy, redirect or retry."""
         seconds = timeout if timeout is not None else self._timeout()
-        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        headers = {"User-Agent": self.user_agent, "Accept": "application/json"}
         headers.update(self.gateway_headers)
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -238,20 +241,32 @@ class _Worker:
                 or message.get("version") != PROTOCOL_VERSION
                 or isinstance(deadline, bool) or not isinstance(deadline, (int, float))
                 or not math.isfinite(deadline) or type(frame) is not dict
-                or set(frame) != _GRANT_KEYS):
+                or set(frame) != self.grant_keys):
             raise ProtocolError()
         self.deadline = float(deadline)
         if self.deadline <= time.time():
             raise SecretBrokerError("operation_timeout", "deadline passed")
-        self.grant = _grant_from_frame(frame)
+        self.grant = self._grant_from_frame(frame)
         self._work_end = time.monotonic() + self.deadline - time.time()
         # Authority is recomputed from the complete ownership block and
         # canonical root BEFORE the native store is touched.
+        self._sign_in(self._validated_locator())
+
+    @staticmethod
+    def _grant_from_frame(frame: dict) -> Grant:
+        return _grant_from_frame(frame)
+
+    def _validated_locator(self) -> CredentialLocator:
+        """Recompute the grant's authority; only then name its credential."""
         validate_ownership_grant(self.grant)
         if self.grant.capability == "create":
             from .manifest import OWNERSHIP_MANIFEST
             if OWNERSHIP_MANIFEST["infisical-v4"]["contract_confirmed"] is not True:
                 raise SecretBrokerError("provider_contract_unconfirmed", "ownership provider contract is not confirmed")
+        return locator_for_ownership(self.grant)
+
+    def _sign_in(self, locator: CredentialLocator) -> None:
+        """Read this one credential, log in once and report ``opened``."""
         try:
             origin = canonical_https_origin(self.grant.destination.endpoint)
             parsed = urllib.parse.urlsplit(origin)
@@ -261,7 +276,6 @@ class _Worker:
             raise SecretBrokerError("endpoint_untrusted", "untrusted") from None
         if not self.host or origin != self.grant.destination.endpoint.rstrip("/"):
             raise SecretBrokerError("endpoint_untrusted", "untrusted")
-        locator = locator_for_ownership(self.grant)
         try:
             from sandbox.secrets.credentials.manifest import create_credential_store
             store = create_credential_store(bootstrap_dependencies=False)
@@ -657,7 +671,7 @@ def _parse_login(response: bytearray) -> tuple[str, float]:
     return token, float(expires)
 
 
-def main() -> None:
+def main(worker_type: type[_Worker] = _Worker) -> None:
     read_fd = sys.stdin.fileno()
     write_fd = os.dup(sys.stdout.fileno())
     # Nothing but frames may reach the protocol pipe.
@@ -667,7 +681,7 @@ def main() -> None:
     os.set_blocking(read_fd, False)
     os.set_blocking(write_fd, False)
     channel = FrameChannel(read_fd, write_fd, remaining=lambda: worker.remaining())
-    worker = _Worker(channel)
+    worker = worker_type(channel)
     exit_code = 1
     try:
         signal.signal(signal.SIGTERM, worker.on_sigterm)

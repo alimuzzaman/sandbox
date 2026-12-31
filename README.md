@@ -445,7 +445,9 @@ endpoint, plaintext credential, shared controller credential, or general vault
 browsing. Placing a controller credential approves the canonical project root and endpoint,
 exact selector, MCP grants, and every fixed consuming profile as one versioned
 authority; changing any of them requires the operator to place the credential
-again. Provider credential reads/status, DNS, and HTTPS work runs in a disposable helper under
+again. New secrets can be saved in Infisical from every device through an owner-registered
+[secret store](docs/secret-inspection.md#6e-save-new-secrets-in-a-shared-store): `sb secrets set --store`.
+Provider credential reads/status, DNS, and HTTPS work runs in a disposable helper under
 one total deadline. Before parsing, `secrets source-info` can report
 whether the registered file exists, whether it is empty, its type, a size
 bucket, and whether the broker can safely open it—without reading its contents

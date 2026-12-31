@@ -753,6 +753,87 @@ key and read the value. That is why a grant should name only keys that are meant
 host. Same-UID file access on either host stays outside the broker's boundary, as everywhere else
 in this document.
 
+### 6e. Save new secrets in a shared store
+
+A secret store is one place in Infisical that every device of the owner can save to and
+read from by exact key name. When a store is registered, new secrets belong there and not
+in the personal file (decision 0034).
+
+```bash
+./sb secrets store list
+approved-secret-producer | ./sb secrets set --store STORE_NAME --folder /FOLDER SECRET_KEY --stdin
+./sb secrets set --store STORE_NAME --folder /FOLDER SECRET_KEY --from-ref personal:SECRET_KEY
+./sb secrets set --store STORE_NAME --folder /FOLDER SECRET_KEY --generate random-base64url-32-v1
+./sb secrets inspect --store STORE_NAME --folder /FOLDER --key SECRET_KEY
+./sb secrets run --store STORE_NAME --folder /FOLDER --key SECRET_KEY -- trusted-program status
+```
+
+- `set` creates by default and refuses a key that exists. `--replace-only` changes one, if
+  the store allows it. `--skip-unchanged`, `--if-revision` and `--profile` work as with a
+  file. Success means that Sandbox read the item back and it holds the value.
+- `--from-ref` copies a key from a registered file source. The value stays inside the
+  broker, and the file keeps its copy.
+- `inspect` answers for the keys you name. Without `--mode metadata` it does not read a
+  value. A store never lists its keys.
+- `--folder` can be left out only when the store has one folder.
+- `run` accepts the same commands, bindings and limits as a file source, without `--session`.
+- `validate --store` works as in section 3. There is no mask, exact length, reveal, delete,
+  MCP form or copy from a store into a file.
+
+If the server cannot be reached, the command fails with `endpoint_unreachable` or
+`operation_timeout`. Nothing was saved, and Sandbox does not use a file instead.
+`store_unconfirmed` is different: the request may have arrived. Inspect the key before you
+save it again.
+
+While a store takes new keys, `set` and `copy --from-remote` refuse a new key in the
+`personal` source with `store_preferred`. Existing keys there can still be used and
+replaced. `--local-only` keeps a new key on this machine on purpose, for example a key that
+must work without the network. Project files such as `.env.local` are not affected.
+`copy --remote … --target-source personal` follows the rule of the machine that receives
+the key: a new key is refused there in the same way.
+
+**The owner registers a store** in `$SANDBOX_HOME/secret-stores.json` (mode 600) on each
+device. The file holds no secret:
+
+```json
+{
+  "version": 1,
+  "stores": {
+    "personal": {
+      "domain": "personal",
+      "endpoint": "https://infisical.private.example",
+      "projectId": "project-id-placeholder",
+      "environment": "prod",
+      "folders": ["/shared"],
+      "readClientId": "viewer-client-id-placeholder",
+      "writeClientId": "member-client-id-placeholder",
+      "operations": ["create", "replace"],
+      "confirmWrites": false
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `domain` | `office` or `personal`. The two may not share an Infisical project. |
+| `folders` | The only folders this device may use. They must exist in Infisical. |
+| `readClientId`, `writeClientId` | Two different identities: Viewer and Member. Without `writeClientId` the store is read only. |
+| `operations` | `create`, `replace`. Default: only `create`. |
+| `confirmWrites` | `true` (default): the owner types an approval for every save. `false`: the login's approval covers later saves. |
+| `timeoutSeconds` | 1 to 60 for each request. Default 20. |
+
+Then the owner runs `./sb secrets store login STORE_NAME` once on each device. It shows what
+the logins allow, asks for the store's name as approval, takes the two client secrets
+through hidden prompts (or two lines with `--stdin`) and tests both. `store check` tests them
+again later. Any change of the registration, apart from adding another store, needs a new
+login. Give each device its own client secrets, so one device can be cut off alone.
+
+Know what the server enforces: a saving login has the Member role in its whole project.
+Folders and "create only" are limits of Sandbox, not of Infisical, and a process with the
+user's own shell can go around Sandbox. So keep each group of secrets that must stay apart in
+its own Infisical project, and give a production project no saving login.
+
 ### 6b. Group one dotenv source into documented sections
 
 ```bash
@@ -849,6 +930,8 @@ written before the source read, and its outcome is `decision=succeeded` with
 `reason_code` set to the end reason (`lifetime_expired`, `interrupted`,
 `hangup` or `child_exited`), or the refusal code. No audit field was added.
 
+Store operations use the source `store:STORE_NAME` and name the folder as `destination`.
+
 ## Incident response
 
 If plaintext is displayed, logged, captured, persisted, or sent somewhere
@@ -876,8 +959,9 @@ unintended:
   project sources. It never scans for files or auto-detects a format from
   content and does not enumerate the process environment. Infisical is the
   only external provider adapter; it does not expose general vault browsing.
-- Targeted updates currently remain dotenv-only. Structured round-trip writers
-  require separate syntax-preservation and atomicity evidence.
+- Targeted updates of files remain dotenv-only. Structured round-trip writers
+  require separate syntax-preservation and atomicity evidence. Infisical accepts updates
+  only through a registered store (section 6e).
 - Shape validation is offline and always reports `live_checked=false`.
 - Exact length and fixed masks remain deliberate metadata disclosure.
 - The same OS identity may retain direct filesystem access.

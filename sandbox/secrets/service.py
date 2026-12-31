@@ -94,6 +94,14 @@ def _bounded_call(callback):
     )
 
 
+def generated_value(profile: str) -> str:
+    """A new random value of one registered generation profile."""
+    if profile != "random-base64url-32-v1":
+        raise SecretBrokerError("profile_unknown", "secret generation profile is not registered")
+    alphabet = string.ascii_letters + string.digits + "-_"
+    return "".join(secure_random.choice(alphabet) for _ in range(43))
+
+
 def validate_secret_project_context(root):
     from sandbox.application.context import validate_project_root
     _, error = _bounded_call(lambda: validate_project_root(root))
@@ -123,6 +131,9 @@ class SecretService:
         self.use_profiles = dict(use_profiles or {})
         self.provider_adapter = provider_adapter
         self.credential_store = credential_store
+        # Set by the local CLI only (decision 0034): called before a NEW key would go
+        # into the machine-wide personal file, and refuses it when a store takes new keys.
+        self.new_local_key_guard: Callable[[], None] | None = None
         from types import MappingProxyType
         self.hosting_profiles = MappingProxyType(dict(hosting_profiles or {}))
         self.hosting_use_profiles = MappingProxyType(dict(hosting_use_profiles or {}))
@@ -820,6 +831,13 @@ class SecretService:
                            result=result.as_dict(), correlation_id=correlation)
         return self._operate("use", profile.source, (profile.key,), surface, perform, profile=profile_name)
 
+    def _guard_new_local_key(self, source: str, key: str, intent: str) -> None:
+        if self.new_local_key_guard is None or source != "personal" or intent == "replace":
+            return
+        _, document = self._document(source)
+        if key not in document.entries:
+            self.new_local_key_guard()
+
     def set(self, source: str, key: str, value: str, *, intent="either",
             expected_revision=None, validation_profile=None, input_channel="tty",
             surface="cli", skip_unchanged: bool = False) -> dict:
@@ -837,6 +855,7 @@ class SecretService:
                 raise SecretBrokerError(
                     "update_unsupported", "secret updates are not supported for this format",
                 )
+            self._guard_new_local_key(source, key, intent)
             if validation_profile:
                 checked = validate(validation_profile, key, value)
                 if checked["syntax"] != "pass":
@@ -949,6 +968,7 @@ class SecretService:
                 raise SecretBrokerError(
                     "update_unsupported", "secret updates are not supported for this format",
                 )
+            self._guard_new_local_key(source, key, intent)
             _, reference_document = self._document(reference_source)
             record = reference_document.entries.get(reference_key)
             if record is None:
@@ -1201,6 +1221,7 @@ class SecretService:
                 )
             # Fail on an unreadable or unparsable target before fetching anything.
             self._document(target_source)
+            self._guard_new_local_key(target_source, target_key, intent)
             nonce = secure_random.token_bytes(EGRESS_NONCE_BYTES)
             answer = origin.get(request, nonce)
             value = answer.take()
@@ -1248,11 +1269,7 @@ class SecretService:
             raise SecretBrokerError(
                 "update_denied", "provider sources do not support secret generation",
             )
-        if profile != "random-base64url-32-v1":
-            raise SecretBrokerError("profile_unknown", "secret generation profile is not registered")
-        alphabet = string.ascii_letters + string.digits + "-_"
-        value = "".join(secure_random.choice(alphabet) for _ in range(43))
-        return self.set(source, key, value, input_channel="generator", **kwargs)
+        return self.set(source, key, generated_value(profile), input_channel="generator", **kwargs)
 
     def reveal(self, source: str, key: str, consumer: Callable[[str], None], *,
                confirmed: bool, surface="cli") -> None:

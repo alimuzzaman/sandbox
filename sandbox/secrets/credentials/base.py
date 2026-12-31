@@ -18,6 +18,7 @@ from sandbox.secrets.provider_identity import canonical_https_origin
 
 if TYPE_CHECKING:
     from sandbox.secrets.ownership.models import Grant
+    from sandbox.secrets.stores.models import StoreGrant
 
 
 CREDENTIAL_SERVICE = "sandbox.secret-manager.v1"
@@ -55,6 +56,9 @@ def locator_for_policy(policy: InfisicalSourcePolicy | Mapping[str, object] | ob
     if (type(policy).__module__ == "sandbox.secrets.ownership.models"
             and type(policy).__name__ == "Grant"):
         return locator_for_ownership(policy)
+    if (type(policy).__module__ == "sandbox.secrets.stores.models"
+            and type(policy).__name__ == "StoreGrant"):
+        return locator_for_store(policy)
     alias = _policy_field(policy, "alias", "alias")
     endpoint = _policy_field(policy, "endpoint", "endpoint")
     project_id = _policy_field(policy, "project_id", "projectId")
@@ -138,6 +142,19 @@ def locator_for_ownership(grant: Grant) -> CredentialLocator:
     return CredentialLocator(
         service=OWNERSHIP_CREDENTIAL_SERVICE,
         account=f"{profile}:{capability}:{digest}",
+    )
+
+
+STORE_CREDENTIAL_SERVICE = "sandbox-store"
+
+
+def locator_for_store(grant: StoreGrant) -> CredentialLocator:
+    """Derive the login locator of a secret store from a recomputed grant (decision 0034)."""
+    from sandbox.secrets.stores.models import validate_store_grant
+    validate_store_grant(grant)
+    return CredentialLocator(
+        service=STORE_CREDENTIAL_SERVICE,
+        account=f"{grant.store.name}:{grant.capability}:{grant.authority_digest}",
     )
 
 

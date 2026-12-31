@@ -30,10 +30,10 @@ from sandbox.secrets.models import (
 
 ACTIONS = ("source-info", "inspect", "validate", "use-profile", "credential-set",
            "run", "set", "unset", "copy", "egress", "organize", "reveal", "migrate-zshrc",
-           "ownership")
+           "ownership", "store")
 _DISPLAY_ENTRY_FIELDS = (
     "key", "state", "kind", "length_bucket", "exact_length",
-    "public_prefix", "last4", "masked", "disclosed_material",
+    "public_prefix", "last4", "masked", "disclosed_material", "revision",
 )
 _DISPLAY_SOURCE_FIELDS = (
     "source", "scope", "format", "exists", "file_type", "content_state",
@@ -83,6 +83,19 @@ def _add_remote_metadata_options(parser) -> None:
                         help="existing remote project source scope (default: retained staged source)")
 
 
+def _add_place(parser) -> None:
+    """``--source`` or ``--store``: exactly one place for this operation."""
+    place = parser.add_mutually_exclusive_group(required=True)
+    place.add_argument("--source", help="registered file source, or a provider source")
+    place.add_argument("--store", help="registered secret store (see `sb secrets store list`)")
+    _add_folder(parser)
+
+
+def _add_folder(parser) -> None:
+    parser.add_argument("--folder", metavar="/NAME",
+                        help="folder of the --store (needed when the store has more than one)")
+
+
 def configure_parser(parser) -> None:
     parser.description = "Inspect, use, or update registered secrets with least disclosure"
     actions = parser.add_subparsers(dest="action", required=True)
@@ -99,7 +112,7 @@ def configure_parser(parser) -> None:
     _add_remote_metadata_options(source_info)
 
     inspect = actions.add_parser("inspect", help="list keys (default) or inspect bounded metadata")
-    inspect.add_argument("--source", required=True)
+    _add_place(inspect)
     inspect.add_argument("--key", action="append", dest="keys")
     inspect.add_argument("--mode", choices=("keys", "metadata", "masked"), default="keys")
     inspect.add_argument("--exact-length", action="store_true")
@@ -108,7 +121,7 @@ def configure_parser(parser) -> None:
     _add_remote_metadata_options(inspect)
 
     validate = actions.add_parser("validate", help="run a reviewed offline shape profile")
-    validate.add_argument("--source", required=True)
+    _add_place(validate)
     validate.add_argument("--key", required=True)
     validate.add_argument("--profile", required=True)
     validate.add_argument("--json", action="store_true")
@@ -147,7 +160,9 @@ def configure_parser(parser) -> None:
     )
     selection = run.add_mutually_exclusive_group(required=True)
     selection.add_argument("--source")
+    selection.add_argument("--store", help="registered secret store (see `sb secrets store list`)")
     selection.add_argument("--ownership-profile")
+    _add_folder(run)
     run.add_argument("--ownership-key", action="append", dest="ownership_keys")
     run.add_argument("--json", action="store_true")
     run.add_argument("--key", action=_SingleValue,
@@ -172,15 +187,19 @@ def configure_parser(parser) -> None:
     run.add_argument("command", nargs="+")
 
     setting = actions.add_parser("set", help="create or replace one assignment without displaying it")
-    setting.add_argument("--source", required=True)
+    _add_place(setting)
+    setting.add_argument("--local-only", action="store_true",
+                         help="keep a new key in the personal file of this machine on purpose")
     setting.add_argument("key")
     inputs = setting.add_mutually_exclusive_group()
     inputs.add_argument("--stdin", action="store_true")
     inputs.add_argument("--from-ref")
     inputs.add_argument("--generate")
     intent = setting.add_mutually_exclusive_group()
-    intent.add_argument("--create-only", action="store_true")
-    intent.add_argument("--replace-only", action="store_true")
+    intent.add_argument("--create-only", action="store_true",
+                        help="refuse if the key exists (always the default with --store)")
+    intent.add_argument("--replace-only", action="store_true",
+                        help="refuse if the key does not exist")
     setting.add_argument("--if-revision")
     setting.add_argument("--profile")
     setting.add_argument("--skip-unchanged", action="store_true",
@@ -223,6 +242,8 @@ def configure_parser(parser) -> None:
                          help="refuse if the local source changed since metadata inspection")
     copying.add_argument("--if-target-revision",
                          help="refuse if the remote source changed since metadata inspection")
+    copying.add_argument("--local-only", action="store_true",
+                         help="with --from-remote: keep a new key in the personal file on purpose")
     copying.add_argument("--json", action="store_true")
     copying.add_argument("--project-dir", default=".")
 
@@ -249,6 +270,22 @@ def configure_parser(parser) -> None:
 
     migrate = actions.add_parser("migrate-zshrc", help="migrate legacy personal exports")
     migrate.add_argument("--json", action="store_true")
+
+    store = actions.add_parser("store", help="secret stores: the shared place for new secrets")
+    store_actions = store.add_subparsers(dest="store_action", required=True)
+    for action, text in (
+            ("list", "show the stores registered on this machine"),
+            ("check", "sign in with this machine's logins and read nothing"),
+            ("login", "owner only: keep this machine's logins for one store")):
+        child = store_actions.add_parser(action, help=text)
+        if action != "list":
+            child.add_argument("store")
+        if action == "login":
+            child.add_argument("--stdin", action="store_true",
+                               help="read the client secrets from stdin, one per line: first the "
+                                    "reading login, then the saving login")
+        child.add_argument("--json", action="store_true")
+        child.add_argument("--project-dir", default=".")
 
     ownership = actions.add_parser("ownership", help="explicit secret ownership profiles")
     ownership_actions = ownership.add_subparsers(dest="ownership_action", required=True)
@@ -337,7 +374,17 @@ def _emit(payload: dict, as_json: bool) -> None:
               f"remote:{payload.get('remote', '')}/{payload.get('target_source', '')}/"
               f"{payload.get('target_key', '')}")
     elif payload.get("action"):
-        print(f"  {payload['action']}: {payload.get('key', '')}")
+        where = f" in {payload['store']} {payload['folder']}" if payload.get("store") else ""
+        print(f"  {payload['action']}: {payload.get('key', '')}{where}")
+    for store in payload.get("stores", ()):
+        print(f"  {store['store']}: {store['domain']}, {store['endpoint']}, "
+              f"environment {store['environment']}, folders {' '.join(store['folders'])}, "
+              f"{'may ' + ' and '.join(store['operations']) if store['operations'] else 'read only'}"
+              f"{', asks before every save' if store['operations'] and store['confirm_writes'] else ''}")
+    for capability, state in sorted((payload.get("logins") or {}).items()):
+        print(f"  {_LOGIN_NAMES[capability]}: {state}")
+    if payload.get("login_closed") is False:
+        print("  note: the server did not confirm the sign-out; the short access ends by itself")
     if operation == "source_info":
         fields = ", ".join(
             f"{name}={payload[name]}" for name in _DISPLAY_SOURCE_FIELDS if name in payload
@@ -349,6 +396,146 @@ def _emit(payload: dict, as_json: bool) -> None:
     if result:
         print(f"  termination={result.get('termination')} exit_code={result.get('exit_code')} "
               f"truncated={result.get('truncated')}")
+
+
+_LOGIN_NAMES = {"read": "reading login", "write": "saving login"}
+
+
+def _stdin_logins(count: int) -> list[str]:
+    """Exactly ``count`` non-empty lines; nothing about them is ever shown."""
+    raw = sys.stdin.buffer.read(MAX_VALUE_BYTES + 1)
+    lines = raw.decode("ascii", errors="replace").splitlines()
+    if len(raw) > MAX_VALUE_BYTES or len(lines) != count or any(
+            not line or not line.isascii() or not line.isprintable() for line in lines):
+        raise SecretBrokerError(
+            "input_invalid", f"stdin must hold exactly {count} client secrets, one per line")
+    return lines
+
+
+def _owner_types(expected: str, *lines: str) -> None:
+    """Ask the person at this machine's foreground terminal to type one fixed word.
+
+    /dev/tty and not stdin, so a value can still arrive through a pipe. A process of the
+    same user can fake a terminal; that limit is documented, not claimed as a control.
+    """
+    try:
+        with _controlling_tty() as tty:
+            if os.tcgetpgrp(tty.fileno()) != os.getpgrp():
+                raise OSError("not the foreground job")
+            tty.write("".join(f"{line}\n" for line in lines))
+            tty.write(f"Type {expected} and press Enter to approve: ")
+            tty.flush()
+            typed = tty.readline().strip()
+    except (OSError, ValueError):
+        raise SecretBrokerError(
+            "approval_human_only", "this step needs the owner at an interactive terminal") from None
+    if typed != expected:
+        raise SecretBrokerError("confirmation_failed", "the approval did not match; nothing changed")
+
+
+def _approve_save(store, folder: str, key: str, intent: str) -> None:
+    _owner_types("save", f"Secret store {store.name}: {intent} {key} in {folder}")
+
+
+def _approve_login(store) -> None:
+    rules = " and ".join(store.operations)
+    _owner_types(
+        store.name,
+        f"This machine will keep logins for the secret store {store.name}.",
+        f"  server:   {store.endpoint}",
+        f"  project:  {store.project_id}, environment {store.environment}",
+        f"  folders:  {', '.join(store.folders)}",
+        f"  commands: read{', ' + rules if rules else ''}; no list, no delete",
+        "  approval: " + ("you approve every save" if store.confirm_writes else
+                          "commands of your user save without asking again") if rules else
+        "  approval: this machine cannot save here",
+    )
+
+
+def _read_logins(args):
+    def read(store, capabilities):
+        if args.stdin:
+            return dict(zip(capabilities, _stdin_logins(len(capabilities))))
+        return {capability: _tty_secret(f"Client secret of the {_LOGIN_NAMES[capability]}: ")
+                for capability in capabilities}
+    return read
+
+
+def _store_command(args) -> int:
+    """Everything that names a secret store (decision 0034)."""
+    from sandbox.core._paths import BASE
+    from sandbox.secrets.stores.service import build_store_service
+    if getattr(args, "remote", None) is not None:
+        raise SecretBrokerError("option_conflict", "--remote does not work with --store")
+    if args.action == "run" and (args.session or args.lifetime_seconds is not None):
+        raise SecretBrokerError("option_conflict", "--session does not work with --store")
+    if getattr(args, "local_only", False):
+        raise SecretBrokerError("option_conflict", "--local-only is for the personal file only")
+    listing = args.action == "store" and args.store_action == "list"
+    service = build_store_service(_service(args.project_dir), home=BASE, confirm=_approve_save,
+                                  sign_in=not listing)
+    if args.action == "store":
+        if listing:
+            payload = service.registered()
+        elif args.store_action == "check":
+            payload = service.check(args.store)
+        else:
+            payload = service.login(args.store, _read_logins(args), approve=_approve_login)
+        _emit(payload, args.json)
+        return 0 if payload["ok"] else 1
+    if args.action == "inspect":
+        payload = service.inspect(args.store, args.folder, args.keys or (), mode=args.mode,
+                                  exact_length=args.exact_length)
+    elif args.action == "validate":
+        payload = service.validate(args.store, args.folder, args.key, args.profile)
+    elif args.action == "run":
+        timeout = args.timeout_seconds
+        payload = service.run(
+            args.store, args.folder, _run_bindings(args), _direct_command(args),
+            timeout_seconds=DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout)
+        _emit_run(payload)
+        return 0
+    else:
+        options = dict(intent="replace" if args.replace_only else "create",
+                       expected_revision=args.if_revision, validation_profile=args.profile,
+                       skip_unchanged=args.skip_unchanged)
+        if args.from_ref:
+            options["reference"] = _reference(args.from_ref)
+        elif args.generate:
+            options["generator"] = args.generate
+        else:
+            service.store(args.store)    # A wrong name must not cost the person a typed value.
+            options["value"] = _stdin_secret() if args.stdin else _tty_secret(
+                f"New value for {args.key}: ")
+            options["input_channel"] = "stdin" if args.stdin else "tty"
+        payload = service.set(args.store, args.folder, args.key, **options)
+    _emit(payload, args.json)
+    return 0
+
+
+def _reference(text: str) -> tuple[str, str]:
+    source, separator, key = text.partition(":")
+    if not separator:
+        raise SecretBrokerError("input_invalid", "reference must be SOURCE:KEY")
+    return source, key
+
+
+def _direct_command(args) -> list[str]:
+    command = list(args.command)
+    if command and command[0] == "--":
+        command.pop(0)
+    return command
+
+
+def _emit_run(payload: dict) -> None:
+    _emit(payload, False)
+    result = payload.get("result") or {}
+    if result.get("termination") == "exited":
+        _child_failed(result.get("exit_code"))
+    elif result.get("termination") == "timed_out":
+        from sandbox.core import die
+        sys.stdout.flush()
+        die("child_timed_out: the command exceeded its timeout", code=124)
 
 
 def _stdin_secret() -> str:
@@ -818,7 +1005,7 @@ def _ownership_dispatch(args, *, ownership_adapter=None) -> int:
         if args.action == "run":
             if (not profile or getattr(args, "session", False) or any(
                     getattr(args, key, None) is not None for key in
-                    ("source", "key", "secrets", "destination", "lifetime_seconds"))):
+                    ("source", "key", "secrets", "destination", "lifetime_seconds", "folder"))):
                 raise SecretBrokerError("option_conflict", "ownership selection cannot be combined with source or session selectors")
             if not args.ownership_keys:
                 raise SecretBrokerError("ownership_keys_required", "explicit ownership keys are required")
@@ -1015,6 +1202,12 @@ def cmd_secrets(cfg, args, *, ownership_adapter: OwnershipAdapter | None = None)
         return 0
     try:
         from sandbox.secrets.remote_metadata import dispatch_remote_metadata
+        if args.action == "store" or getattr(args, "store", None) is not None:
+            if args.action == "run":
+                _refuse_repeated_flags(args)
+            return _store_command(args)
+        if getattr(args, "folder", None) is not None:
+            raise SecretBrokerError("option_conflict", "--folder needs --store")
         if dispatch_remote_metadata(args):
             return 0
         if args.action == "project-context":
@@ -1025,6 +1218,10 @@ def cmd_secrets(cfg, args, *, ownership_adapter: OwnershipAdapter | None = None)
             _refuse_repeated_flags(args)
         session_lifetime = _session_preflight(args) if args.action == "run" else None
         service = _service(args.project_dir)
+        if args.action in ("set", "copy") and not args.local_only:
+            from sandbox.core._paths import BASE
+            from sandbox.secrets.stores.service import new_local_key_guard
+            service.new_local_key_guard = new_local_key_guard(BASE)
         if args.action == "source-info":
             _emit(service.source_info(args.source, exact_size=args.exact_size), args.json)
         elif args.action == "inspect":
@@ -1045,9 +1242,7 @@ def cmd_secrets(cfg, args, *, ownership_adapter: OwnershipAdapter | None = None)
                 input_channel="stdin" if args.stdin else "tty",
             ), args.json)
         elif args.action == "run":
-            command = list(args.command)
-            if command and command[0] == "--":
-                command.pop(0)
+            command = _direct_command(args)
             bindings = _run_bindings(args)
             if session_lifetime is not None:
                 _run_session(service, args, bindings, command, session_lifetime)
@@ -1057,14 +1252,7 @@ def cmd_secrets(cfg, args, *, ownership_adapter: OwnershipAdapter | None = None)
                 args.source, bindings, command,
                 timeout_seconds=DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout,
             )
-            _emit(payload, False)
-            result = payload.get("result") or {}
-            if result.get("termination") == "exited":
-                _child_failed(result.get("exit_code"))
-            elif result.get("termination") == "timed_out":
-                from sandbox.core import die
-                sys.stdout.flush()
-                die("child_timed_out: the command exceeded its timeout", code=124)
+            _emit_run(payload)
         elif args.action == "set":
             intent = "create" if args.create_only else "replace" if args.replace_only else "either"
             kwargs = dict(intent=intent, expected_revision=args.if_revision,
@@ -1072,10 +1260,8 @@ def cmd_secrets(cfg, args, *, ownership_adapter: OwnershipAdapter | None = None)
             if args.skip_unchanged:
                 kwargs["skip_unchanged"] = True
             if args.from_ref:
-                if ":" not in args.from_ref:
-                    raise SecretBrokerError("input_invalid", "reference must be SOURCE:KEY")
-                ref_source, ref_key = args.from_ref.split(":", 1)
-                payload = service.copy_reference(args.source, args.key, ref_source, ref_key, **kwargs)
+                payload = service.copy_reference(args.source, args.key,
+                                                 *_reference(args.from_ref), **kwargs)
             elif args.generate:
                 payload = service.generate(args.source, args.key, args.generate, **kwargs)
             else:

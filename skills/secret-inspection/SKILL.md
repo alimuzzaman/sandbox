@@ -19,7 +19,8 @@ Stop as soon as the task is satisfied:
 4. Validate that key against a reviewed shape profile.
 5. Request the fixed mask only when identification still requires it.
 6. Let one trusted, bounded child process use the key without displaying it.
-7. Update one key through hidden or protected input without reading the file.
+7. Save or update one key through hidden or protected input without reading the file.
+   A new secret goes to a secret store when this machine has one (section 6c).
 8. If none of those works, ask the human to reveal one key outside every
    agent-captured terminal, transcript, recording, or tool call.
 
@@ -306,6 +307,31 @@ travels on the SSH channel inside one JSON answer and is checked against a nonce
 before and after the local create-only write. The result shows `fingerprint_match` and length
 buckets only. `secrets egress` is that command's remote half: never run it yourself. See
 `docs/secret-inspection.md` section 6d.
+
+## 6c. Save a new secret in the shared store
+
+Run `./sb secrets store list` first. If it shows a store that may create, every new secret
+goes there, so the owner's other devices have it too:
+
+```bash
+approved-secret-producer | ./sb secrets set --store STORE_NAME --folder /FOLDER SECRET_KEY --stdin
+./sb secrets set --store STORE_NAME --folder /FOLDER SECRET_KEY --from-ref SOURCE_ALIAS:SECRET_KEY
+./sb secrets inspect --store STORE_NAME --folder /FOLDER --key SECRET_KEY
+./sb secrets run --store STORE_NAME --folder /FOLDER --key SECRET_KEY -- trusted-program status
+```
+
+- Choose the store by the owner of the secret: `personal` or `office`. If you cannot tell,
+  or no folder fits, ask. Never put an office secret in a personal store or the reverse.
+- `set` never overwrites. Use `--replace-only` only when the task is to change that key.
+- A store does not list its keys. Ask for the exact name.
+- `endpoint_unreachable` and `operation_timeout` mean that nothing was saved: report it and
+  try later. Do not save the key in a file instead. After `store_unconfirmed`, inspect the
+  key before you save it again.
+- `store_preferred` means that you tried to add a new key to the personal file. Use the
+  store it names. Use `--local-only` only when the user wants the key on this machine alone.
+- `store login`, a typed approval, and `$SANDBOX_HOME/secret-stores.json` belong to the
+  owner. On `credential_missing` or `approval_human_only`, stop and give the owner the exact
+  command. Never answer the question yourself, also not through a pseudo-terminal.
 
 ## 6b. Group a dotenv source without reading it
 

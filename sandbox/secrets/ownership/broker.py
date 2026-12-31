@@ -279,6 +279,13 @@ class BrokerOwnershipSession:
         self._revocation: RevocationOutcome | None = None
         self.token_expires_at: float | None = None
 
+    # -- authority --------------------------------------------------------
+    def _check_grant(self) -> None:
+        validate_ownership_grant(self._grant)
+
+    def _open_frame(self) -> dict:
+        return open_frame(self._grant, self._deadline_wall)
+
     # -- plumbing ---------------------------------------------------------
     def _remaining(self) -> float:
         return self._end - self._adapter._clock()
@@ -310,12 +317,12 @@ class BrokerOwnershipSession:
     def __enter__(self) -> "BrokerOwnershipSession":
         if self._process is not None or self._revocation is not None:
             raise _error("provider_failed")
-        validate_ownership_grant(self._grant)
+        self._check_grant()
         seconds = self._deadline_wall - time.time()
         if not math.isfinite(seconds) or seconds <= 0:
             raise _error("operation_timeout")
         self._end = self._adapter._clock() + seconds
-        frame = open_frame(self._grant, self._deadline_wall)
+        frame = self._open_frame()
         try:
             self._process = self._adapter._process_factory(
                 self._adapter._command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,

@@ -26,7 +26,7 @@ def require_key_store_python(validated: dict) -> None:
     An operating system's Python can have PyYAML and lack the key store library. ``sb``
     then runs there, and no Infisical item could be read.
     """
-    if not validated["secrets"].get("provider_profiles") or validated.get("environment_unnamed"):
+    if not validated.get("secrets", {}).get("provider_profiles") or validated.get("environment_unnamed"):
         return
     from sandbox.core._config import can_restart_in_cli_venv
     if not can_restart_in_cli_venv():

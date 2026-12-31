@@ -1630,8 +1630,12 @@ def _docker_on_path(directory, mode):
         (folder / "slow.py").write_text(
             _SLOW_CREATE.replace("REAL", repr(real)).replace("FOLDER", repr(str(folder))))
     script = folder / "docker"
-    script.write_text("#!/bin/sh\n" + bodies[mode])
-    script.chmod(0o755)
+    # A sweep of the previous job may be starting this script right now, and Linux
+    # refuses to write to a file that is being executed. So put a new file in its place.
+    fresh = folder / "docker.new"
+    fresh.write_text("#!/bin/sh\n" + bodies[mode])
+    fresh.chmod(0o755)
+    fresh.replace(script)
     return mock.patch.dict(os.environ, {"PATH": f"{folder}{os.pathsep}{os.environ.get('PATH', '')}"})
 
 

@@ -121,3 +121,5 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
   the manifest.
 - 2026-12-31: The third review found an address that reads as another repository. The
   comparison has its own strict parser now.
+- 2026-12-31: The fourth review found one more: Git contacts `one` for `ssh://[one]@two/app`.
+  The parser lists what each part may contain, and a test compares it with real Git.

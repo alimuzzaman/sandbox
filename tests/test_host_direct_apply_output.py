@@ -141,7 +141,29 @@ class DirectApplyOutputTests(DirectSsh):
         self.log = self.root / 'hosts' / 'example-app' / 'apply.log'
         self.assertIn('restored', self.run_phase('echo restored'))
         self.assertIn('restored', self.log.read_text())
+        self.assertEqual([path.stat().st_mode & 0o777 for path in (self.log.parent, self.log)], [0o700, 0o600])
+
+    def test_two_first_applies_can_create_the_same_folder(self):
+        self.log = self.root / 'hosts' / 'apply.log'
+        real = os.mkdir
+
+        def other_apply_first(name, mode, *, dir_fd):
+            real(name, mode, dir_fd=dir_fd)
+            real(name, mode, dir_fd=dir_fd)
+
+        with patch.object(apply_output.os, 'mkdir', side_effect=other_apply_first):
+            os.close(apply_output._open_log(str(self.log), tighten=True))
         self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+
+    def test_a_folder_that_others_can_write_never_holds_the_log(self):
+        shared = self.root / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        self.log = shared / 'apply.log'
+        with self.assertRaises(hosting.HostRemoteCommandFailed) as refused:
+            self.run_phase(f'touch {shlex.quote(str(self.root / "ran"))}')
+        self.assertEqual(refused.exception.exit_code, 125)
+        self.assertFalse(self.log.exists() or (self.root / 'ran').exists())
 
     def test_an_old_readable_log_is_kept_and_made_private_and_a_shared_one_is_refused(self):
         self.log.write_text('earlier apply\n')
@@ -708,6 +730,8 @@ environments:
                 ('query', ('https://other.example?@git.example.test/team/app',), False),
                 ('backslash', ('https://other.example\\@git.example.test/team/app',), False),
                 ('scp-path', ('git@other.example:x@git.example.test:team/app',), False),
+                ('space', (' https://git.example.test/team/app',), False),
+                ('space-after', ('git@git.example.test:team/app ',), False),
                 ('no-path', ('https://git.example.test/',), False)):
             folder = self.make_checkout(name, origins[0])
             for origin in origins[1:]:
@@ -723,6 +747,33 @@ environments:
         origin = secret_resolution._origin_repository
         self.assertEqual(origin('https://git.example.test/team/WORK'), 'git.example.test/team/work')
         self.assertEqual(origin('https://git.example.test/team/wor\u212a'), '')  # KELVIN SIGN
+
+    def test_git_contacts_the_server_that_the_origin_names(self):
+        """Real Git, with a program in place of SSH that only writes down its arguments."""
+        ssh = self.root / 'ssh'
+        ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nexit 1\n')
+        ssh.chmod(0o700)
+        seen = self.root / 'ssh.args'
+        accepted = 0
+        for origin in ('git@git.example.test:team/app.git', 'git.example.test:team/app',
+                       'ssh://git@git.example.test/team/app', 'ssh://git.example.test:22/team/app',
+                       'git+ssh://git@git.example.test/team/app', 'ssh://[other.example]@git.example.test/team/app',
+                       '[other.example]@git.example.test:team/app', 'ssh://git@[other.example]@git.example.test/team/app',
+                       'ssh://-oHostName=other.example@git.example.test/team/app',
+                       'ssh://other.example#@git.example.test/team/app', 'other.example:x@git.example.test:team/app',
+                       'ssh://git@other.example/x/@git.example.test/team/app', 'git@git.example.test:team/app '):
+            seen.unlink(missing_ok=True)
+            run_test_process(['git', 'ls-remote', origin], capture_output=True, timeout=30, cwd=self.root,
+                             env={'HOME': str(self.root), 'PATH': os.environ['PATH'], 'GIT_CONFIG_NOSYSTEM': '1',
+                                  'GIT_SSH': str(ssh), 'GIT_SSH_VARIANT': 'ssh', 'GIT_TERMINAL_PROMPT': '0'})
+            arguments = seen.read_text().splitlines() if seen.exists() else []
+            read = secret_resolution._origin_repository(origin)
+            with self.subTest(origin=origin, git=arguments):
+                if read:
+                    accepted += 1
+                    self.assertEqual(read, 'git.example.test/team/app')
+                    self.assertEqual(arguments[-2].rpartition('@')[2], 'git.example.test')
+        self.assertEqual(accepted, 5)
 
     def test_a_manifest_that_git_does_not_track_has_no_origin(self):
         self.configure(self.home)

@@ -12,7 +12,7 @@ session both get scrubbed bytes only.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import datetime
@@ -206,6 +206,13 @@ def run_direct_logged(entry, command, log_path, phase, *, timeout, progress=None
                              on_line=progress, input_data=payload)
 
 
+def _require_safe_directory(info):
+    """The rule of ``runtime_file_writer.py``, which writes to the same folder later."""
+    shared = stat.S_IMODE(info.st_mode) & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)
+    if info.st_uid not in (0, os.geteuid()) or shared:
+        raise OutputUnavailable('apply log folder is not private')
+
+
 def _open_log(path, *, tighten=False):
     selected = Path(path)
     if not selected.is_absolute() or selected.resolve() != selected:
@@ -225,10 +232,13 @@ def _open_log(path, *, tighten=False):
                 if not tighten:
                     raise
                 # The first apply of a target can roll back before its folder exists.
-                os.mkdir(component, 0o755, dir_fd=parent)
+                with suppress(FileExistsError):
+                    os.mkdir(component, 0o700, dir_fd=parent)
                 following = os.open(component, directory_flags, dir_fd=parent)
             os.close(parent)
             parent = following
+            if tighten:
+                _require_safe_directory(os.fstat(parent))
         descriptor = os.open(selected.name,
             os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=parent)
     finally:

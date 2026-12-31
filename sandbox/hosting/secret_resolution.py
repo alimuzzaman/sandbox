@@ -97,10 +97,13 @@ def require_redactable_environment(validated: dict, values: dict[str, str], miss
 
 
 # One plain server address, `scheme://[user@]host[:port]/path` or `[user@]host:path`.
-# Git contacts `one` for `https://one#@two/app`, so anything unusual is no match.
+# Git contacts `one` for `https://one#@two/app` and for `ssh://[one]@two/app`, so each
+# part lists what it accepts, and any other address is no match.
+_SSH_USER = r"(?:[a-z0-9_][a-z0-9._-]*@)?"
 _ORIGIN_URL = re.compile(
-    r"(?:(?:https?|ssh|git|git\+ssh|ssh\+git)://(?:[^@/?#\\\s]*@)?(?P<host>[a-z0-9.-]+)(?::[0-9]+)?/"
-    r"|(?:[^@/:?#\\\s]*@)?(?P<scp_host>[a-z0-9.-]+):(?!//))(?P<path>[a-z0-9._~/+-]+)")
+    r"(?:(?:https?://(?:[a-z0-9._~%!$&'()*+,;=:-]*@)?|git://|(?:ssh|git\+ssh|ssh\+git)://" + _SSH_USER + ")"
+    r"(?P<host>[a-z0-9][a-z0-9.-]*)(?::[0-9]+)?/"
+    r"|" + _SSH_USER + r"(?P<scp_host>[a-z0-9][a-z0-9.-]*):(?!//))(?P<path>[a-z0-9._~/+-]+)")
 
 
 def _origin_repository(url: str) -> str:
@@ -110,7 +113,7 @@ def _origin_repository(url: str) -> str:
     is stricter.
     """
     # Lowercasing turns a few other letters into ASCII ones, so check that first.
-    match = _ORIGIN_URL.fullmatch(url.strip().lower()) if url.isascii() else None
+    match = _ORIGIN_URL.fullmatch(url.lower()) if url.isascii() else None
     path = match["path"].strip("/").removesuffix(".git") if match else ""
     return f"{match['host'] or match['scp_host']}/{path}" if path else ""
 

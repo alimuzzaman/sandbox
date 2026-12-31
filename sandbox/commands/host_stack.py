@@ -620,8 +620,7 @@ def _write_manifest(path: Path, rendered: dict) -> None:
 def _secrets_gate(validated: dict, *, generate: bool, confirm: bool) -> list[str]:
     """Return missing secret source names; with --generate, create generated ones."""
     from sandbox.commands import hosting as hosting_cmd
-    from sandbox.hosting.secret_resolution import require_key_store_python, require_redactable_environment
-    require_key_store_python(validated)
+    from sandbox.hosting.secret_resolution import require_redactable_environment
     values, missing = hosting_cmd._secret_status(validated)
     require_redactable_environment(validated, values, missing)
     if not confirm or not missing:
@@ -785,6 +784,25 @@ def _lifetime_fields(record: dict) -> dict:
 
 # ----------------------------------------------------------------- commands
 
+def _require_key_store_python(args, template) -> None:
+    """Start `stack up` again in the CLI venv, if it must, before its first remote call.
+
+    A follow calls ``_up`` after it has recorded its attempt and run its prepare step. It
+    has no ``may_restart``, so there a missing library stays an ordinary refusal.
+    """
+    environments = template.raw.get("environments")
+    if not getattr(args, "may_restart", False) or not isinstance(environments, dict):
+        return
+    from sandbox.hosting.secret_resolution import require_key_store_python
+    environment = environments.get(getattr(args, "environment", None) or next(iter(environments), None))
+    secrets = environment.get("secrets") if isinstance(environment, dict) else None
+    required = secrets.get("required") if isinstance(secrets, dict) else None
+    if isinstance(required, dict):
+        # A provider-backed item is a mapping; a plain one is the name of its source.
+        require_key_store_python({"secrets": {"provider_profiles": {
+            name: item for name, item in required.items() if isinstance(item, dict)}}})
+
+
 def _up(args) -> dict:
     _require("up", args)
     plan, confirm = bool(getattr(args, "plan", False)), bool(getattr(args, "confirm", False))
@@ -805,6 +823,7 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
     from sandbox.hosting.server_cli_dispatch import resolve_stack_ref
     ref = resolve_stack_ref(args, checkout)
     template = load_template(checkout, relpath, ref.commit)
+    _require_key_store_python(args, template)
     lineage = follow_lineage(args, checkout, ref)
     lifetime, lifetime_source, ttl, new_ttl = _requested_lifetime(
         args, ref, template.dev_branch, lineage["branch"] if lineage else None)
@@ -2132,6 +2151,7 @@ def cmd_host_stack(args) -> None:
                 "reap": _reap, "limits": _limits}
     if action not in handlers:
         die("host stack needs one of: " + ", ".join(STACK_ACTIONS))
+    args.may_restart = True
     try:
         # One $SANDBOX_HOME lookup per remote for the whole action.
         with remote.remote_home_cache():

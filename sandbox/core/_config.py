@@ -61,6 +61,11 @@ def _is_cli_process() -> bool:
         return False
 
 
+# Set-up output goes here as a file descriptor: a --json caller's stdout is one answer.
+_STDERR = 2
+_RESTARTED = "SANDBOX_CLI_VENV_RESTART"
+
+
 def bootstrap_cli_dependencies() -> bool:
     """Converge and enter the CLI venv only for the real ``sb`` process.
 
@@ -89,9 +94,22 @@ def bootstrap_cli_dependencies() -> bool:
     return True
 
 
-def outside_cli_venv() -> bool:
-    """Whether this is an ``sb`` process on another Python than the CLI venv's own."""
-    return _is_cli_process() and Path(sys.prefix).resolve() != CLI_VENV.resolve()
+def can_restart_in_cli_venv() -> bool:
+    """Whether this is an ``sb`` process on another Python, which has not restarted yet.
+
+    A damaged venv can start the same Python again. The process keeps its number across
+    the restart, so its own mark ends that; a child process has another number.
+    """
+    return (_is_cli_process() and Path(sys.prefix).resolve() != CLI_VENV.resolve()
+            and os.environ.get(_RESTARTED) != str(os.getpid()))
+
+
+def restart_in_cli_venv() -> None:
+    """Run the same command again in the CLI venv. It must not have changed anything yet."""
+    os.environ[_RESTARTED] = str(os.getpid())
+    sys.stdout.flush()
+    bootstrap_cli_dependencies()
+    die("the CLI venv could not be entered; remove .cli-venv/ and retry")
 
 
 def _requirements_digest() -> str | None:
@@ -162,11 +180,11 @@ def _create_cli_venv() -> None:
     if CLI_VENV.is_symlink() or (CLI_VENV.exists() and not CLI_VENV.is_dir()):
         die("CLI venv path exists but is not a directory; remove it and retry")
     if CLI_VENV.is_dir():
-        info("Incomplete CLI venv found; recreating .cli-venv/…")
+        print("• Incomplete CLI venv found; recreating .cli-venv/…", file=sys.stderr)
         shutil.rmtree(CLI_VENV)
-    info("Creating CLI venv at .cli-venv/ (one-time)…")
+    print("• Creating CLI venv at .cli-venv/ (one-time)…", file=sys.stderr)
     try:
-        subprocess.check_call([sys.executable, "-m", "venv", str(CLI_VENV)])
+        subprocess.check_call([sys.executable, "-m", "venv", str(CLI_VENV)], stdout=_STDERR)
     except (OSError, subprocess.CalledProcessError):
         # ``venv`` can fail after creating an interpreter and pyvenv.cfg. Do
         # not leave that partial directory available to a later invocation.
@@ -198,7 +216,7 @@ def _ensure_cli_requirements(cli_py: Path) -> None:
     )
     if pip_check.returncode != 0:
         try:
-            subprocess.check_call([str(cli_py), "-m", "ensurepip", "--upgrade"])
+            subprocess.check_call([str(cli_py), "-m", "ensurepip", "--upgrade"], stdout=_STDERR)
         except (OSError, subprocess.CalledProcessError):
             die("CLI dependencies could not be bootstrapped; install the operating "
                 "system's python3-venv package and retry")
@@ -206,7 +224,7 @@ def _ensure_cli_requirements(cli_py: Path) -> None:
         subprocess.check_call([
             str(cli_py), "-m", "pip", "install", "--quiet",
             "--disable-pip-version-check", "-r", str(requirements),
-        ])
+        ], stdout=_STDERR)
     except (OSError, subprocess.CalledProcessError):
         die("CLI dependencies could not be installed from requirements-cli.txt")
     temporary = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")

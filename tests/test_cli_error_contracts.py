@@ -318,7 +318,7 @@ def log(event):
         handle.write(event + "\n")
 
 
-def check_call(argv):
+def check_call(argv, **_k):
     if argv[1:3] == ["-m", "venv"]:
         target = Path(argv[3])
         target.mkdir()  # FileExistsError (EEXIST) when two creators race

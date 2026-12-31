@@ -131,4 +131,5 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
 - 2026-12-31: The read-only test had named a Python that has the key store library. The
   machine's own Python has PyYAML and not that library, so every `sb host` command stayed
   in it and refused with `credential_backend_unavailable`. The commands now start again in
-  `.cli-venv`, at a point where they have changed nothing yet.
+  `.cli-venv`, once, at a point where they have changed nothing yet. A follow has recorded
+  its attempt by then, so it keeps the refusal.

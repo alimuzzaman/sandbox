@@ -893,8 +893,6 @@ environments:
         return venv
 
     def test_a_python_without_the_key_store_library_starts_the_command_again_in_the_cli_venv(self):
-        from sandbox.commands import host_stack
-
         class Restarted(BaseException):
             pass
 
@@ -902,26 +900,23 @@ environments:
         self.git(self.checkout, '-c', 'user.name=t', '-c', 'user.email=t@example.test',
                  'commit', '--quiet', '-m', 'one')
         python = str(self.ready_venv() / 'bin' / 'python')
-        stack = host_stack._secrets_gate
         common = dict(project_dir=str(self.checkout), environment='production', remote='box', json=True)
+        self.addCleanup(os.environ.pop, cli_config._RESTARTED, None)
         # The real store, on a Python that has none of its libraries.
         with patch('sandbox.secrets.credentials.manifest.create_credential_store', KEY_STORE), \
                 patch.dict(sys.modules, {'secretstorage': None, 'keyring.backends.macOS': None}), \
                 patch.object(cli_config, '_is_cli_process', return_value=True):
             for action, options in (('secrets', {}), ('plan', {}), ('apply', {'confirm': True}),
-                                    ('stack', {'image_action': 'up'}),
                                     ('image', {'image_action': 'build-local', 'revision': None, 'timeout': 60})):
                 output, errors = io.StringIO(), io.StringIO()
                 temporary = self.root / f'temporary-{action}'
                 temporary.mkdir()
+                os.environ.pop(cli_config._RESTARTED, None)
                 with self.subTest(action=action), patch.object(tempfile, 'tempdir', str(temporary)), \
                         patch.object(cli_config.os, 'execv', side_effect=Restarted) as execv, \
                         patch.object(hosting, 'host_target', return_value={'ssh': 'x'}), \
                         patch.object(remote, 'ssh_run') as contacted, \
                         patch.object(hosting.personal_secrets, 'write_secret') as written, \
-                        patch.object(host_stack, 'cmd_host_stack', side_effect=lambda args: stack(
-                            hosting_core.validate_manifest(self.checkout, 'production'),
-                            generate=True, confirm=True)), \
                         patch.object(sys, 'argv', ['sb', 'host', action]), \
                         redirect_stdout(output), redirect_stderr(errors):
                     with self.assertRaises(Restarted):
@@ -931,6 +926,13 @@ environments:
                     written.assert_not_called()
                     self.assertEqual(list(temporary.iterdir()), [])
                 self.assertEqual(output.getvalue(), '')
+            # Without --confirm an apply is refused, so there is nothing to prepare for.
+            os.environ.pop(cli_config._RESTARTED, None)
+            errors = io.StringIO()
+            with patch.object(cli_config.os, 'execv', side_effect=Restarted), redirect_stderr(errors), \
+                    self.assertRaises(SystemExit):
+                hosting.cmd_host({}, Namespace(action='apply', confirm=False, **common))
+            self.assertIn('--confirm', errors.getvalue())
         self.read.assert_not_called()
 
     def test_the_command_stays_in_its_python_when_a_restart_cannot_help(self):
@@ -955,15 +957,42 @@ environments:
         with patch.object(cli_config, '_is_cli_process', return_value=True):
             secret_resolution.require_key_store_python(named)
 
+    def test_a_damaged_venv_is_entered_only_once(self):
+        self.ready_venv()
+        self.addCleanup(os.environ.pop, cli_config._RESTARTED, None)
+        with patch.object(cli_config, '_is_cli_process', return_value=True), \
+                patch.object(cli_config.os, 'execv') as execv:
+            self.assertTrue(cli_config.can_restart_in_cli_venv())
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli_config.restart_in_cli_venv()
+            execv.assert_called_once()
+            # exec keeps the process number and the environment, and this Python is still another one.
+            self.assertFalse(cli_config.can_restart_in_cli_venv())
+            # The mark of a parent process means nothing in its child.
+            with patch.object(cli_config.os, 'getpid', return_value=os.getpid() + 1):
+                self.assertTrue(cli_config.can_restart_in_cli_venv())
+
     def test_the_set_up_of_the_venv_does_not_reach_a_caller_that_reads_json(self):
-        output, errors = io.StringIO(), io.StringIO()
-        with patch.object(hosting, '_cmd_host', side_effect=secret_resolution.KeyStorePythonRequired), \
-                patch.object(cli_config, 'bootstrap_cli_dependencies', side_effect=lambda: print('Creating')), \
-                redirect_stdout(output), redirect_stderr(errors), self.assertRaises(SystemExit) as ended:
-            hosting.cmd_host({}, Namespace(json=True))
-        self.assertEqual(output.getvalue(), '')
-        self.assertIn('Creating', errors.getvalue())
-        self.assertEqual(ended.exception.code, 1)
+        # Real programs and a real pipe: each step of the set-up writes to its own stdout.
+        python = self.root / 'python'
+        python.write_text('#!/bin/sh\ncase "$*" in\n'
+                          '"-m venv "*) echo "noise venv"; mkdir -p "$3/bin"; cp "$0" "$3/bin/python";;\n'
+                          '"-m pip --version") exit 1;;\n'
+                          '"-m "*) echo "noise $2";;\n'
+                          '*) echo "{\\"arguments\\": \\"$2\\"}";;\nesac\n')
+        python.chmod(0o700)
+        (self.root / 'requirements-cli.txt').write_text('')
+        done = run_test_process(
+            [sys.executable, '-c', 'import sys\nfrom pathlib import Path\n'
+             'from sandbox.core import _config as config\n'
+             'config.ROOT, config.CLI_VENV = Path(sys.argv[1]), Path(sys.argv[1], ".cli-venv")\n'
+             'config._is_cli_process = lambda: True\n'
+             'sys.executable, sys.argv = str(config.ROOT / "python"), ["sb", "host"]\n'
+             'config.restart_in_cli_venv()\n', str(self.root)],
+            capture_output=True, text=True, timeout=30, cwd=REPOSITORY)
+        self.assertEqual((done.returncode, json.loads(done.stdout)), (0, {'arguments': 'host'}), done.stderr)
+        for step in ('venv', 'ensurepip', 'pip'):
+            self.assertIn(f'noise {step}\n', done.stderr)
 
     def test_the_owner_scope_keeps_the_refusals_for_uses_outside_compose(self):
         import yaml

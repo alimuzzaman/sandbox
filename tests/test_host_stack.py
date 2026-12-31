@@ -826,6 +826,42 @@ class StackCommandTests(unittest.TestCase):
             host_stack._up(self.args("up", confirm=True, environment=name))
             submit.assert_called_once()
 
+    def test_only_the_stack_command_itself_may_start_again_for_the_key_store(self):
+        import yaml
+
+        from sandbox.hosting import secret_resolution
+
+        data = _yaml(TEMPLATE)
+        name, environment = next(iter(data["environments"].items()))
+        plain = {**environment.get("secrets", {}), "required": {"APP_PASSWORD": "SOURCE"}}
+        bound = {"provider_scope": "owner", **plain, "required": {
+            "APP_PASSWORD": {"source": "SOURCE", "provider_profile": "database"}}}
+        for secrets, restarts in ((bound, True), (plain, False)):
+            environment["secrets"] = secrets
+            (self.hub / "sandbox.hosting.yml").write_text(yaml.safe_dump(data))
+            _git(self.hub, "commit", "--quiet", "--allow-empty", "-am", "change the item")
+            _git(self.hub, "branch", "-f", "stack/demo")
+            for mode in ({"plan": True}, {"confirm": True}):
+                with self.subTest(restarts=restarts, **mode), \
+                        patch("sandbox.core._config.can_restart_in_cli_venv", return_value=True), \
+                        patch.dict("sys.modules", {"secretstorage": None, "keyring.backends.macOS": None}), \
+                        patch.object(host_stack, "_submit", return_value="job-1") as submit, \
+                        patch.object(host_stack, "_store", side_effect=AssertionError("remote call")) as store, \
+                        patch.object(host_stack, "_refuse", side_effect=AssertionError) as refused:
+                    # A follow calls ``_up``; it has recorded its attempt by then.
+                    with self.assertRaisesRegex(AssertionError, "remote call"):
+                        host_stack._up(self.args("up", environment=name, **mode))
+                    store.assert_called_once()
+                    store.reset_mock()
+                    ended = secret_resolution.KeyStorePythonRequired if restarts else AssertionError
+                    with self.assertRaises(ended):
+                        host_stack.cmd_host_stack(self.args("up", environment=name, **mode))
+                    self.assertEqual(store.called, not restarts)
+                    refused.assert_not_called()
+                    submit.assert_not_called()
+        self.assertEqual(self.remote_records(), {})
+        self.assertEqual(stack_registry.read()["stacks"], {})
+
     def test_tailnet_probe_timeout_refuses_before_record_or_submission(self):
         self.tailnet_probe.stop()
         with patch("sandbox.hosting.tailnet_names.remote_program.call",

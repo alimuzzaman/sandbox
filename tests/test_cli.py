@@ -978,7 +978,7 @@ class TestResolutionGate(unittest.TestCase):
 
             with mock.patch.object(config, "CLI_VENV", incomplete), \
                     mock.patch.object(config.subprocess, "check_call",
-                                      side_effect=lambda argv: calls.append(argv)):
+                                      side_effect=lambda argv, **_: calls.append(argv)):
                 config._create_cli_venv()
 
             self.assertFalse(incomplete.exists())
@@ -1076,7 +1076,7 @@ class TestResolutionGate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             venv = Path(directory) / ".cli-venv"
 
-            def fail_after_partial_creation(argv):
+            def fail_after_partial_creation(argv, **_):
                 (venv / "bin").mkdir(parents=True)
                 (venv / "bin" / "python").write_text("partial")
                 raise subprocess.CalledProcessError(1, argv)

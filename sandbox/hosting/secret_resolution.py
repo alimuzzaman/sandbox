@@ -28,8 +28,8 @@ def require_key_store_python(validated: dict) -> None:
     """
     if not validated["secrets"].get("provider_profiles"):
         return
-    from sandbox.core._config import outside_cli_venv
-    if not outside_cli_venv():
+    from sandbox.core._config import can_restart_in_cli_venv
+    if not can_restart_in_cli_venv():
         return
     from sandbox.secrets.credentials.base import CredentialStoreError
     from sandbox.secrets.credentials.manifest import create_credential_store

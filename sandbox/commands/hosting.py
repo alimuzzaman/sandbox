@@ -10917,22 +10917,13 @@ def cmd_host(cfg, args) -> None:
         with remote.remote_home_cache():
             _cmd_host(cfg, args)
     except KeyStorePythonRequired:
-        _restart_in_cli_venv()
+        from sandbox.core._config import restart_in_cli_venv
+        restart_in_cli_venv()
     except HostingSecretRefusal as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "code": exc.code, "error": exc.detail}, sort_keys=True))
             raise SystemExit(1) from None
         die(str(exc))
-
-
-def _restart_in_cli_venv() -> None:
-    """Run the same command again in the CLI venv; its set-up must not reach a caller's stdout."""
-    from contextlib import redirect_stdout
-    from sandbox.core._config import bootstrap_cli_dependencies
-    sys.stdout.flush()
-    with redirect_stdout(sys.stderr):
-        bootstrap_cli_dependencies()
-    die("the CLI venv could not be entered; remove .cli-venv/ and retry")
 
 
 def refuse_missing_selectors(args, missing: list[str]) -> None:
@@ -11148,7 +11139,7 @@ def _cmd_host(cfg, args) -> None:
         print(json.dumps({"ok": False, "code": "host_target_invalid",
                           "error": "the server's rendered manifest does not match its recorded stack"}, sort_keys=True))
         raise SystemExit(1)
-    if args.action in {"apply", "plan", "secrets"}:
+    if args.action in {"plan", "secrets"} or (args.action == "apply" and args.confirm):
         require_key_store_python(validated)
     if args.action == "secrets":
         _cmd_host_secrets(validated, args)

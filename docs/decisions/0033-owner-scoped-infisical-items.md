@@ -1,7 +1,7 @@
 ---
 id: 0033
 title: Deployments from a new checkout read Infisical items through the machine owner's profiles
-status: proposed
+status: accepted
 updated: 2026-12-31
 paths:
   - sandbox/commands/hosting.py
@@ -126,3 +126,5 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
 - 2026-12-31: The fifth review found no address that leads to another server. The path now
   follows the form of `repository`. A comparison of 8,000 random addresses with Git 2.47
   found one more path that Git reads differently, `host:x~team/app`, which is refused.
+- 2026-12-31: Accepted after five review rounds. A read-only test on the deploying machine
+  resolved all 27 Infisical items of Lenzora's production environment.

@@ -1007,6 +1007,11 @@ With `provider_scope: owner` these commands accept Infisical items too:
   needs Python 3.12 or newer, as `python3.12` to `python3.14`, as `python3`, or in the
   virtual environment of its Sandbox.
 
+The key store library is in Sandbox's own `.cli-venv`, not in every Python that can run
+`sb`. `host plan`, `host secrets`, `host apply`, `host image build-local` and
+`host stack up` start again there when they need it, before they change anything. The
+first such command creates the folder and needs network access.
+
 `sb host validate` checks the declaration without reading the provider.
 `sb host secrets` and plans use the broker to check availability and report
 names and status. `sb host secrets --set` refuses a provider-backed source name.

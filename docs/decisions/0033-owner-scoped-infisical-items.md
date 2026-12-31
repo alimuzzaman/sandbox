@@ -128,3 +128,7 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
   found one more path that Git reads differently, `host:x~team/app`, which is refused.
 - 2026-12-31: Accepted after five review rounds. A read-only test on the deploying machine
   resolved all 27 Infisical items of Lenzora's production environment.
+- 2026-12-31: The read-only test had named a Python that has the key store library. The
+  machine's own Python has PyYAML and not that library, so every `sb host` command stayed
+  in it and refused with `credential_backend_unavailable`. The commands now start again in
+  `.cli-venv`, at a point where they have changed nothing yet.

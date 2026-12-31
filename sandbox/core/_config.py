@@ -89,6 +89,11 @@ def bootstrap_cli_dependencies() -> bool:
     return True
 
 
+def outside_cli_venv() -> bool:
+    """Whether this is an ``sb`` process on another Python than the CLI venv's own."""
+    return _is_cli_process() and Path(sys.prefix).resolve() != CLI_VENV.resolve()
+
+
 def _requirements_digest() -> str | None:
     try:
         return hashlib.sha256((ROOT / "requirements-cli.txt").read_bytes()).hexdigest()

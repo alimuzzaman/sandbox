@@ -469,7 +469,7 @@ def _secret_status(validated: dict, *, provider_values=None) -> tuple[dict[str, 
 def _cmd_host_image_build_local(args) -> None:
     from sandbox.config.descriptors import _load_mapping, primary_config
     from sandbox.hosting import local_images
-    from sandbox.hosting.secret_resolution import owner_scoped
+    from sandbox.hosting.secret_resolution import owner_scoped, require_key_store_python
 
     project_dir = Path(args.project_dir or ".").resolve()
     timeout = 7200 if args.timeout is None else args.timeout
@@ -517,6 +517,7 @@ def _cmd_host_image_build_local(args) -> None:
                     "hosting_secret_profile_denied",
                     "local images need hosting use profiles with secrets.provider_scope: owner")
             validated["checkout_root"] = str(checkout)
+            require_key_store_python(validated)
             resolved_values, missing = _secret_status(validated)
             source_values.update(resolved_values)
             if missing:
@@ -10910,16 +10911,28 @@ def _login_url_for_controller_stack(args, entry) -> bool:
 def cmd_host(cfg, args) -> None:
     # One $SANDBOX_HOME lookup per remote for the whole host action (apply,
     # plan, status, destroy, heal, stack ...); the cache ends with this command.
-    from sandbox.hosting.secret_resolution import HostingSecretRefusal
+    from sandbox.hosting.secret_resolution import HostingSecretRefusal, KeyStorePythonRequired
 
     try:
         with remote.remote_home_cache():
             _cmd_host(cfg, args)
+    except KeyStorePythonRequired:
+        _restart_in_cli_venv()
     except HostingSecretRefusal as exc:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "code": exc.code, "error": exc.detail}, sort_keys=True))
             raise SystemExit(1) from None
         die(str(exc))
+
+
+def _restart_in_cli_venv() -> None:
+    """Run the same command again in the CLI venv; its set-up must not reach a caller's stdout."""
+    from contextlib import redirect_stdout
+    from sandbox.core._config import bootstrap_cli_dependencies
+    sys.stdout.flush()
+    with redirect_stdout(sys.stderr):
+        bootstrap_cli_dependencies()
+    die("the CLI venv could not be entered; remove .cli-venv/ and retry")
 
 
 def refuse_missing_selectors(args, missing: list[str]) -> None:
@@ -10936,6 +10949,7 @@ def refuse_missing_selectors(args, missing: list[str]) -> None:
 def _cmd_host(cfg, args) -> None:
     from sandbox.hosting.command_options import (
         action_option, all_option, follow_only_option, misplaced_option, misplaced_subaction, missing_selectors)
+    from sandbox.hosting.secret_resolution import require_key_store_python
     if refusal := misplaced_option(args):
         die(refusal)
     if getattr(args, "permanent", False) and os.environ.get("SANDBOX_DURABLE_JOB_ID"):
@@ -11134,6 +11148,8 @@ def _cmd_host(cfg, args) -> None:
         print(json.dumps({"ok": False, "code": "host_target_invalid",
                           "error": "the server's rendered manifest does not match its recorded stack"}, sort_keys=True))
         raise SystemExit(1)
+    if args.action in {"apply", "plan", "secrets"}:
+        require_key_store_python(validated)
     if args.action == "secrets":
         _cmd_host_secrets(validated, args)
         return

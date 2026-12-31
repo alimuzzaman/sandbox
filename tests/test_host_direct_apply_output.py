@@ -16,10 +16,13 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from sandbox.commands import hosting
+from sandbox.core import _config as cli_config
 from sandbox.core import _hosting as hosting_core
 from sandbox.core import _remote as remote
 from sandbox.hosting import apply_output, ports, secret_resolution
 from sandbox.hosting.secret_resolution import HostingSecretRefusal
+from sandbox.secrets.credentials.base import CredentialStoreError
+from sandbox.secrets.credentials.manifest import create_credential_store as KEY_STORE
 from tests.subprocess_support import run_test_process
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -644,8 +647,8 @@ environments:
         self.enterContext(patch('sandbox.core._paths.BASE', self.home))
         self.enterContext(patch('sandbox.core._paths.RUNTIME_DIR', self.home / 'runtime'))
         self.enterContext(patch.dict(os.environ, {'SANDBOX_PROJECT_ROOTS': str(self.checkout)}))
-        store = self.enterContext(patch('sandbox.secrets.credentials.manifest.create_credential_store'))
-        store.return_value.get.return_value = object()
+        self.store = self.enterContext(patch('sandbox.secrets.credentials.manifest.create_credential_store'))
+        self.store.return_value.get.return_value = object()
         self.read = self.enterContext(patch('sandbox.secrets.service.SecretService._provider_read',
                                             return_value=CANARY))
 
@@ -879,6 +882,88 @@ environments:
             self.read.assert_not_called()
             contacted.assert_not_called()
             built.assert_not_called()
+
+    def ready_venv(self):
+        """A finished CLI venv; the caller decides whether the current process is ``sb``."""
+        venv = self.root / 'venv'
+        (venv / 'bin').mkdir(parents=True)
+        (venv / 'bin' / 'python').write_text('')
+        (venv / '.requirements-cli.sha256').write_text(cli_config._requirements_digest())
+        self.enterContext(patch.object(cli_config, 'CLI_VENV', venv))
+        return venv
+
+    def test_a_python_without_the_key_store_library_starts_the_command_again_in_the_cli_venv(self):
+        from sandbox.commands import host_stack
+
+        class Restarted(BaseException):
+            pass
+
+        self.configure(self.home)
+        self.git(self.checkout, '-c', 'user.name=t', '-c', 'user.email=t@example.test',
+                 'commit', '--quiet', '-m', 'one')
+        python = str(self.ready_venv() / 'bin' / 'python')
+        stack = host_stack._secrets_gate
+        common = dict(project_dir=str(self.checkout), environment='production', remote='box', json=True)
+        # The real store, on a Python that has none of its libraries.
+        with patch('sandbox.secrets.credentials.manifest.create_credential_store', KEY_STORE), \
+                patch.dict(sys.modules, {'secretstorage': None, 'keyring.backends.macOS': None}), \
+                patch.object(cli_config, '_is_cli_process', return_value=True):
+            for action, options in (('secrets', {}), ('plan', {}), ('apply', {'confirm': True}),
+                                    ('stack', {'image_action': 'up'}),
+                                    ('image', {'image_action': 'build-local', 'revision': None, 'timeout': 60})):
+                output, errors = io.StringIO(), io.StringIO()
+                temporary = self.root / f'temporary-{action}'
+                temporary.mkdir()
+                with self.subTest(action=action), patch.object(tempfile, 'tempdir', str(temporary)), \
+                        patch.object(cli_config.os, 'execv', side_effect=Restarted) as execv, \
+                        patch.object(hosting, 'host_target', return_value={'ssh': 'x'}), \
+                        patch.object(remote, 'ssh_run') as contacted, \
+                        patch.object(hosting.personal_secrets, 'write_secret') as written, \
+                        patch.object(host_stack, 'cmd_host_stack', side_effect=lambda args: stack(
+                            hosting_core.validate_manifest(self.checkout, 'production'),
+                            generate=True, confirm=True)), \
+                        patch.object(sys, 'argv', ['sb', 'host', action]), \
+                        redirect_stdout(output), redirect_stderr(errors):
+                    with self.assertRaises(Restarted):
+                        hosting.cmd_host({}, Namespace(action=action, **common, **options))
+                    execv.assert_called_once_with(python, [python, str(cli_config.ENTRY), 'host', action])
+                    contacted.assert_not_called()
+                    written.assert_not_called()
+                    self.assertEqual(list(temporary.iterdir()), [])
+                self.assertEqual(output.getvalue(), '')
+        self.read.assert_not_called()
+
+    def test_the_command_stays_in_its_python_when_a_restart_cannot_help(self):
+        venv = self.ready_venv()
+        named = {'secrets': {'provider_profiles': {'SOURCE': 'database'}}}
+        missing = CredentialStoreError('credential_backend_unavailable')
+        for name, declared, is_cli, prefix, problem, restarts in (
+                ('library missing', named, True, sys.prefix, missing, True),
+                ('library present', named, True, sys.prefix, None, False),
+                ('no such items', {'secrets': {}}, True, sys.prefix, missing, False),
+                ('already in the venv', named, True, str(venv), missing, False),
+                ('not the sb program', named, False, sys.prefix, missing, False)):
+            self.store.return_value.prepare.side_effect = problem
+            with self.subTest(case=name), patch.object(sys, 'prefix', prefix), \
+                    patch.object(cli_config, '_is_cli_process', return_value=is_cli):
+                if restarts:
+                    with self.assertRaises(secret_resolution.KeyStorePythonRequired):
+                        secret_resolution.require_key_store_python(declared)
+                else:
+                    secret_resolution.require_key_store_python(declared)
+        self.store.side_effect = RuntimeError('no key store on this platform')
+        with patch.object(cli_config, '_is_cli_process', return_value=True):
+            secret_resolution.require_key_store_python(named)
+
+    def test_the_set_up_of_the_venv_does_not_reach_a_caller_that_reads_json(self):
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(hosting, '_cmd_host', side_effect=secret_resolution.KeyStorePythonRequired), \
+                patch.object(cli_config, 'bootstrap_cli_dependencies', side_effect=lambda: print('Creating')), \
+                redirect_stdout(output), redirect_stderr(errors), self.assertRaises(SystemExit) as ended:
+            hosting.cmd_host({}, Namespace(json=True))
+        self.assertEqual(output.getvalue(), '')
+        self.assertIn('Creating', errors.getvalue())
+        self.assertEqual(ended.exception.code, 1)
 
     def test_the_owner_scope_keeps_the_refusals_for_uses_outside_compose(self):
         import yaml

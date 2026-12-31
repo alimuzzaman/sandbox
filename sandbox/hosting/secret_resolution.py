@@ -12,6 +12,37 @@ class HostingSecretRefusal(HostingRefusal):
     """A bounded provider resolution refusal for the hosting command surfaces."""
 
 
+class KeyStorePythonRequired(BaseException):
+    """Ends a host command that has changed nothing yet, so that it can start in the CLI venv.
+
+    Like ``SystemExit`` it passes every ``except Exception``: a lock or a temporary
+    folder is given back on the way, and no command reports it as its own failure.
+    """
+
+
+def require_key_store_python(validated: dict) -> None:
+    """Leave a Python that cannot open the key store; call this before the first effect.
+
+    An operating system's Python can have PyYAML and lack the key store library. ``sb``
+    then runs there, and no Infisical item could be read.
+    """
+    if not validated["secrets"].get("provider_profiles"):
+        return
+    from sandbox.core._config import outside_cli_venv
+    if not outside_cli_venv():
+        return
+    from sandbox.secrets.credentials.base import CredentialStoreError
+    from sandbox.secrets.credentials.manifest import create_credential_store
+    try:
+        store = create_credential_store(bootstrap_dependencies=False)
+    except RuntimeError:  # No key store on this platform: the read itself says so.
+        return
+    try:
+        store.prepare()
+    except CredentialStoreError:
+        raise KeyStorePythonRequired from None
+
+
 def owner_scoped(validated: dict) -> bool:
     """Whether the use profiles come from the config of the Sandbox home itself."""
     return validated["secrets"].get("provider_scope") == "owner"

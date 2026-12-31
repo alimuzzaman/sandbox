@@ -31,7 +31,7 @@ _HOSTING_USE_PROFILE_KEYS = frozenset((
     "consumer", "source", "key", "project", "environment", "destination",
 ))
 # host/path of the only Git origin that may use the item, as ``_origin_repository`` writes it.
-_HOSTING_REPOSITORY = re.compile(r"[a-z0-9][a-z0-9.-]*(?:/[a-z0-9_~][a-z0-9._~-]*)+")
+_HOSTING_REPOSITORY = re.compile(r"[a-z0-9][a-z0-9.-]*(?:/~?[a-z0-9_][a-z0-9._-]*)+")
 _DANGEROUS_DESTINATIONS = frozenset((
     "NODE_OPTIONS", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "RUBYOPT",
     "BASH_ENV", "ENV", "SHELLOPTS", "PS4", "PROMPT_COMMAND",

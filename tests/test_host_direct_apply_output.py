@@ -1,6 +1,7 @@
 """Protected output of an apply over direct SSH; ``ssh`` is a local shell here."""
 from argparse import Namespace
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
@@ -9,8 +10,10 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from sandbox.commands import hosting
 from sandbox.core import _hosting as hosting_core
@@ -21,6 +24,58 @@ from tests.subprocess_support import run_test_process
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CANARY = 'opaqueSyntheticDirectCredentialCanary42'
+
+
+@contextmanager
+def contacted_by_git(folder):
+    """What real Git would contact for an address, as ``host/path``; nothing leaves the computer.
+
+    One program stands in for SSH and for the connection of ``git://``, and a local proxy for HTTP.
+    """
+    seen, requests = folder / 'transport.seen', []
+    transport = folder / 'transport'
+    transport.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$0.seen"\n'
+                         'case "$#$2" in 2*[!0-9]*) ;; 2*) dd bs=1024 count=1 2>/dev/null | tr "\\0" "\\n" >> "$0.seen";; esac\n'
+                         'exit 1\n')
+    transport.chmod(0o700)
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, *_args):
+            pass
+
+    def contacted(origin):
+        seen.unlink(missing_ok=True)
+        requests.clear()
+        run_test_process(['git', 'ls-remote', origin], capture_output=True, timeout=30, cwd=folder, env={
+            'HOME': str(folder), 'PATH': os.environ['PATH'], 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
+            'GIT_SSH': str(transport), 'GIT_SSH_VARIANT': 'ssh', 'GIT_PROXY_COMMAND': str(transport),
+            'http_proxy': f'http://127.0.0.1:{proxy.server_port}'})
+        if requests:
+            address = urlsplit(requests[0])
+            host, path = address.hostname, address.path.removesuffix('/info/refs')
+        elif seen.exists():
+            arguments = seen.read_text().splitlines()
+            if origin.startswith('git://'):
+                host, path = arguments[0], arguments[2].partition(' ')[2]
+            else:
+                host, path = arguments[-2].rpartition('@')[2], shlex.split(arguments[-1])[1]
+        else:
+            return ''
+        return f"{host}/{path.removeprefix('/').removesuffix('/').removesuffix('.git')}"
+
+    proxy = HTTPServer(('127.0.0.1', 0), Proxy)
+    thread = threading.Thread(target=proxy.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+    thread.start()
+    try:
+        yield contacted
+    finally:
+        proxy.shutdown()
+        thread.join()
+        proxy.server_close()
 
 
 class DirectSsh(unittest.TestCase):
@@ -158,12 +213,14 @@ class DirectApplyOutputTests(DirectSsh):
     def test_a_folder_that_others_can_write_never_holds_the_log(self):
         shared = self.root / 'shared'
         shared.mkdir()
-        shared.chmod(0o777)
-        self.log = shared / 'apply.log'
-        with self.assertRaises(hosting.HostRemoteCommandFailed) as refused:
-            self.run_phase(f'touch {shlex.quote(str(self.root / "ran"))}')
-        self.assertEqual(refused.exception.exit_code, 125)
-        self.assertFalse(self.log.exists() or (self.root / 'ran').exists())
+        for mode, name in ((0o777, 'apply.log'), (0o770, 'apply.log'), (0o1777, 'apply.log'), (0o777, 'new/apply.log')):
+            with self.subTest(mode=oct(mode), name=name):
+                shared.chmod(mode)
+                self.log = shared / name
+                with self.assertRaises(hosting.HostRemoteCommandFailed) as refused:
+                    self.run_phase(f'touch {shlex.quote(str(self.root / "ran"))}')
+                self.assertEqual(refused.exception.exit_code, 125)
+                self.assertFalse(list(shared.iterdir()) or (self.root / 'ran').exists())
 
     def test_an_old_readable_log_is_kept_and_made_private_and_a_shared_one_is_refused(self):
         self.log.write_text('earlier apply\n')
@@ -748,32 +805,39 @@ environments:
         self.assertEqual(origin('https://git.example.test/team/WORK'), 'git.example.test/team/work')
         self.assertEqual(origin('https://git.example.test/team/wor\u212a'), '')  # KELVIN SIGN
 
-    def test_git_contacts_the_server_that_the_origin_names(self):
-        """Real Git, with a program in place of SSH that only writes down its arguments."""
-        ssh = self.root / 'ssh'
-        ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nexit 1\n')
-        ssh.chmod(0o700)
-        seen = self.root / 'ssh.args'
-        accepted = 0
-        for origin in ('git@git.example.test:team/app.git', 'git.example.test:team/app',
-                       'ssh://git@git.example.test/team/app', 'ssh://git.example.test:22/team/app',
-                       'git+ssh://git@git.example.test/team/app', 'ssh://[other.example]@git.example.test/team/app',
-                       '[other.example]@git.example.test:team/app', 'ssh://git@[other.example]@git.example.test/team/app',
-                       'ssh://-oHostName=other.example@git.example.test/team/app',
-                       'ssh://other.example#@git.example.test/team/app', 'other.example:x@git.example.test:team/app',
-                       'ssh://git@other.example/x/@git.example.test/team/app', 'git@git.example.test:team/app '):
-            seen.unlink(missing_ok=True)
-            run_test_process(['git', 'ls-remote', origin], capture_output=True, timeout=30, cwd=self.root,
-                             env={'HOME': str(self.root), 'PATH': os.environ['PATH'], 'GIT_CONFIG_NOSYSTEM': '1',
-                                  'GIT_SSH': str(ssh), 'GIT_SSH_VARIANT': 'ssh', 'GIT_TERMINAL_PROMPT': '0'})
-            arguments = seen.read_text().splitlines() if seen.exists() else []
-            read = secret_resolution._origin_repository(origin)
-            with self.subTest(origin=origin, git=arguments):
-                if read:
-                    accepted += 1
-                    self.assertEqual(read, 'git.example.test/team/app')
-                    self.assertEqual(arguments[-2].rpartition('@')[2], 'git.example.test')
-        self.assertEqual(accepted, 5)
+    def test_git_contacts_the_repository_that_the_origin_names(self):
+        cases = {
+            'git.example.test/team/app': (
+                'git@git.example.test:team/app.git', 'git.example.test:team/app/', 'git@git.example.test:/team/app',
+                'ssh://git@git.example.test/team/app', 'ssh://git.example.test:22/team/app.git/',
+                'git+ssh://git@git.example.test/team/app', 'ssh+git://git@git.example.test/team/app',
+                'git://git.example.test/team/app', 'git://git.example.test:80/team/app.git',
+                'http://git.example.test/team/app.git', 'http://git.example.test:80/team/app',
+                "http://us%40er:to;k!$&'()*+,=en~@git.example.test/team/app"),
+            'git.example.test/~team/app': (
+                'git@git.example.test:~team/app', 'ssh://git@git.example.test/~team/app'),
+            '': ('ssh://[other.example]@git.example.test/team/app', '[other.example]@git.example.test:team/app',
+                 'git://[other.example]@git.example.test/team/app', 'git://user@git.example.test/team/app',
+                 'ssh://git@[other.example]@git.example.test/team/app', 'http://a@other.example@git.example.test/team/app',
+                 'http://[other.example]@git.example.test/team/app', 'http://other.example#@git.example.test/team/app',
+                 'ssh://-oHostName=other.example@git.example.test/team/app', 'ssh://-git.example.test/team/app',
+                 'ssh://.git@git.example.test/team/app', 'ssh://@git.example.test/team/app',
+                 'ssh://git:x@git.example.test/team/app', 'other.example:x@git.example.test:team/app',
+                 'http://.git.example.test/team/app', 'git@git.example.test:team/app ',
+                 'ssh://git@git.example.test//~team/app', 'http://git.example.test//team/app',
+                 'http://git.example.test/team/app//', 'http://git.example.test/team//app',
+                 'http://git.example.test/team/app/../../other/app', 'http://git.example.test/team/./app',
+                 'git@git.example.test:x~team/app', 'git@git.example.test:-team/app', 'http://git.example.test/team/app/.git'),
+        }
+        with contacted_by_git(self.root) as contacted:
+            for expected, origins in cases.items():
+                for origin in origins:
+                    with self.subTest(origin=origin):
+                        self.assertEqual(secret_resolution._origin_repository(origin), expected)
+                        if expected:
+                            self.assertEqual(contacted(origin), expected)
+            # The check above would mean little if this could not see another server.
+            self.assertEqual(contacted('ssh://[other.example]@git.example.test/team/app'), 'other.example/team/app')
 
     def test_a_manifest_that_git_does_not_track_has_no_origin(self):
         self.configure(self.home)

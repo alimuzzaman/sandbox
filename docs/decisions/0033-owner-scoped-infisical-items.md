@@ -123,3 +123,6 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
   comparison has its own strict parser now.
 - 2026-12-31: The fourth review found one more: Git contacts `one` for `ssh://[one]@two/app`.
   The parser lists what each part may contain, and a test compares it with real Git.
+- 2026-12-31: The fifth review found no address that leads to another server. The path now
+  follows the form of `repository`. A comparison of 8,000 random addresses with Git 2.47
+  found one more path that Git reads differently, `host:x~team/app`, which is refused.

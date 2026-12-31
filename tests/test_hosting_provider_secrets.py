@@ -120,6 +120,10 @@ class HostingProviderSecretsTest(unittest.TestCase):
         self.assertEqual(len(self.validated["secrets"]["provider_profiles"]), count)
         return self.make_service({"secrets": normalize_secret_config({"secrets": config})})
 
+    def reads_made(self):
+        """Items are read by several threads, and ``Mock.call_count`` then misses some calls."""
+        return len(self.provider.resolve_exact.call_args_list)
+
     def test_an_environment_can_bind_every_required_item_to_the_provider(self):
         count = 40
         service = self.bind_items(count, lambda key: f"value-of-{key}")
@@ -132,7 +136,7 @@ class HostingProviderSecretsTest(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(values, {
             f"SOURCE_{index}": f"value-of-ITEM_{index}" for index in range(count)})
-        self.assertEqual(self.provider.resolve_exact.call_count, count)
+        self.assertEqual(self.reads_made(), count)
         events = [json.loads(line) for line in self.audits.read_text().splitlines()]
         self.assertEqual(len(events), 2 * count)
         rendered = hosting.render_env_file({**self.validated, "deploy": {}}, values)
@@ -175,14 +179,14 @@ class HostingProviderSecretsTest(unittest.TestCase):
                     submit.assert_called_once_with(self.validated, args)
                     self.provider.resolve_exact.reset_mock()
                     self.assertEqual(host_stack._secrets_gate(self.validated, generate=True, confirm=True), [])
-                    self.assertEqual(self.provider.resolve_exact.call_count, reads)
+                    self.assertEqual(self.reads_made(), reads)
                     self.assertEqual(write.call_count, generated)
                     continue
                 with self.assertRaises(HostingSecretRefusal) as refusal:
                     host_stack._secrets_gate(self.validated, generate=True, confirm=True)
                 self.assertEqual(refusal.exception.code, "hosting_secret_values_too_large")
                 self.assertIn("256 values, 64 KiB in one value and 1024 KiB in total", refusal.exception.detail)
-                self.assertEqual(self.provider.resolve_exact.call_count, reads)
+                self.assertEqual(self.reads_made(), reads)
                 output = io.StringIO()
                 with (
                     patch.object(hosting, "validate_manifest", return_value=self.validated),
@@ -256,7 +260,7 @@ class HostingProviderSecretsTest(unittest.TestCase):
             hosting_cmd._secret_status(self.validated)
         self.assertEqual(failure.exception.code, "hosting_secret_unavailable")
         self.assertIn("operation_timeout", failure.exception.detail)
-        self.assertEqual(self.provider.resolve_exact.call_count, HOSTING_READS_AT_ONCE)
+        self.assertEqual(self.reads_made(), HOSTING_READS_AT_ONCE)
         legacy.assert_not_called()
         audit = self.audits.read_text()
         events = [json.loads(line) for line in audit.splitlines()]

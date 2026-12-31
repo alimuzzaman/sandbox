@@ -946,6 +946,42 @@ to that canonical directory. Review the configuration and place the credential
 again when its authority changes. Use a controller release with hosting
 profile support, which is included in the normal runtime revision digest.
 
+#### Profiles of the machine that deploys
+
+By default (`provider_scope: project`) the sources and use profiles come from the
+folder that holds the manifest. That cannot work for a deployment that uses a new
+checkout folder each time, because every folder would need its own credential.
+Let such an environment use the profiles of the machine that runs the command:
+
+```yaml
+secrets:
+  provider_scope: owner
+  required:
+    APP_PASSWORD:
+      source: APP_PASSWORD_SOURCE
+      provider_profile: app-database
+```
+
+Sandbox then reads `secrets.sources` and `secrets.useProfiles` only from the config
+in that machine's own Sandbox home, `$SANDBOX_HOME/sandbox.config.json`. The
+machine's owner writes that file and places each credential once, with
+`sb secrets credential-set --project-dir "$SANDBOX_HOME"`. The manifest only names a
+profile. It cannot define one or change its source, and the profile still has to
+match the project, the environment and the destination. The two scopes never fall
+back to each other. An older Sandbox ignores the setting, looks in the checkout and
+refuses.
+
+With `provider_scope: owner` these commands accept Infisical items too:
+
+- `sb host image build-local`, and `sb host apply --local-images`. The build gets the
+  values the same way as values from the personal file. They are redacted from the
+  progress and from error messages.
+- `sb host apply` and `sb host stack up` over direct SSH. The server's own Sandbox runs
+  each logged command, receives the values on the SSH session's standard input, and
+  redacts them before the apply log and before anything returns over SSH. Before any
+  change, apply checks that the server's Sandbox can do this. If not, it returns
+  `hosting_secret_output_unavailable`: update the server's Sandbox first.
+
 `sb host validate` checks the declaration without reading the provider.
 `sb host secrets` and plans use the broker to check availability and report
 names and status. `sb host secrets --set` refuses a provider-backed source name.
@@ -974,10 +1010,10 @@ deadline, 900 seconds by default. Keep `timeoutSeconds` of each source short
 The broker keeps audit entries to names and status. The approved item goes to
 the existing owner-only Compose environment file. Hosting uses the credential
 backend already installed on the server. Use nonempty single-line
-text without control characters, single quotes, or backslashes. These profiles
-are for ordinary server-owner Compose apply with protected logging. Image
-provisioning, direct SSH apply, Basic Auth, login capture, and value-mode
-fingerprints are outside this contract. Interrupted provider-backed applies
+text without control characters, single quotes, or backslashes. Image
+provisioning, Basic Auth, login capture, and value-mode fingerprints are outside
+this contract. So are direct SSH apply and local images with the default
+`provider_scope: project`. Interrupted provider-backed applies
 cannot use personal-file-based receipt recovery. Their binding metadata records
 that provider custody was involved, without recording provider values.
 

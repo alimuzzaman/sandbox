@@ -1,0 +1,86 @@
+---
+id: 0033
+title: Deployments from a new checkout read Infisical items through the machine owner's profiles
+status: proposed
+updated: 2026-12-31
+paths:
+  - sandbox/commands/hosting.py
+  - sandbox/commands/host_stack.py
+  - sandbox/core/_hosting.py
+  - sandbox/core/_remote.py
+  - sandbox/hosting/apply_output.py
+  - sandbox/hosting/secret_resolution.py
+  - tests/test_host_direct_apply_output.py
+  - tests/test_hosting_local_images.py
+---
+
+# 0033: Deployments from a new checkout read Infisical items through the machine owner's profiles
+
+## Scope & Non-Goals
+
+Extends decision 0024 to deployments that build images on one machine and apply them
+to a server over direct SSH, from a checkout folder that is new for each deployment.
+Before, `host image build-local`, `host apply --local-images` and every apply over
+direct SSH refused a manifest with Infisical items.
+
+Not covered: `host image provision`, basic auth passwords, login capture, value-mode
+fingerprints, and `host recover` after an interrupted apply. They keep their refusals.
+
+## Hard Constraints
+
+- A stored credential is bound to the canonical folder of the config that names its
+  source. A new checkout folder makes it unreachable, and `build-local` validates a
+  copy of the commit in a temporary folder.
+- A project's branch can be written by an agent. It must not be able to point a
+  source at another item or to define its own profile.
+- Over direct SSH the apply log was written by `tee` on the server, from raw output.
+- A server may run an older Sandbox. It must refuse, never run a command unprotected.
+- Values never go into argv, an environment variable of the transport, or a staging file.
+
+## Decisions & Rejected Alternatives
+
+- **Chosen:** the manifest says `secrets.provider_scope: owner`. Then sources and
+  profiles come only from the config of `$SANDBOX_HOME`, as the grants for
+  `secrets copy --from-remote` do. The profile must still match project, environment and
+  destination. There is no fallback between the scopes.
+- **Rejected:** binding a credential to the Git remote or project name instead of a
+  folder. A checkout can claim any of them.
+- **Rejected:** placing the credentials again for each checkout. It needs a person for
+  each deployment.
+- **Chosen:** over direct SSH, the server's own Sandbox runs each logged command
+  (`direct_main`). It gets the command and the exact values on standard input, and
+  writes scrubbed bytes to the log and to the SSH session as they come. The exit code is
+  the command's own. So live progress, timeouts and "exit 255 means unknown" stay.
+- **Rejected:** redacting on the controller. The server's log would keep raw output.
+- **Rejected:** sending the redaction code with each command. It is large, and the
+  installed revision is the reviewed one.
+- **Chosen:** `direct_ready` runs once before any effect. An older Sandbox does not have
+  it, so Python exits with an error and the apply refuses with
+  `hosting_secret_output_unavailable`. This is not part of the control protocol: no job
+  payload or receipt changes, and the check is exact where a version number is not.
+- **Chosen:** only an apply whose manifest binds Infisical items changes its transport.
+- **Chosen:** local images get the real values, not placeholders. Builds use some of
+  them, for example a token that uploads source maps.
+
+## Invariants / Traps
+
+- `_service` must resolve the owner scope from `BASE` only, for stacks too.
+- `direct_main` must not become a mode of `main`: the older `main` answers an unknown
+  payload with exit code 0, which would read as a finished command.
+- A failure after the command started must exit 255, a refusal before it 125. A known
+  failure lets a new apply start, an unknown one does not.
+- `read1` is needed for live output; `read` waits for 64 KiB.
+- A new way to run a remote command during apply must go through `_remote_checked`, or
+  its log and progress are not scrubbed. The scope is a context variable, so a new
+  thread does not have it.
+
+## Pointers
+
+- Code: `sandbox/hosting/secret_resolution.py:require_protected_apply`,
+  `sandbox/hosting/apply_output.py:direct_main`
+- Tests: `tests/test_host_direct_apply_output.py`, `tests/test_hosting_local_images.py`
+- Related: decisions 0024 and 0006
+
+## Decision Log
+
+- 2026-12-31: Proposed. Lenzora deploys this way and has 19 required keys.

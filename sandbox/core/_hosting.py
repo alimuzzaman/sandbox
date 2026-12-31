@@ -412,6 +412,12 @@ def _secrets(env: dict) -> dict:
                 "a provider-backed source must supply exactly one required key and no generated key",
             )
         secrets["provider_profiles"] = profiles
+    scope = raw.get("provider_scope", "project")
+    if scope not in ("project", "owner") or ("provider_scope" in raw and not profiles):
+        raise HostingRefusal("hosting_secret_profile_invalid",
+                             "secrets.provider_scope is project or owner, and needs a provider binding")
+    if scope == "owner":
+        secrets["provider_scope"] = scope
     return secrets
 
 

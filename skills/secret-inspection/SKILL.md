@@ -100,6 +100,8 @@ For a registered Infisical item used by hosted Compose, follow the
 [hosting profile contract](../../docs/remote-hosting.md#infisical-backed-compose-inputs).
 `sb host secrets --json` checks the binding with names and status. A provider
 refusal ends the check before generated or personal values can replace it.
+With `secrets.provider_scope: owner` in the manifest, the profiles are in the config
+of `$SANDBOX_HOME`. Only the machine's owner adds or changes a profile there.
 
 ## 2. Inspect one key without characters
 

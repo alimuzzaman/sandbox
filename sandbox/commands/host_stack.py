@@ -969,8 +969,8 @@ def _up_timed(args, plan: bool, confirm: bool, clock) -> dict:
         checked, _rendered, hostnames = preview(registry.data, state, ports)
         clock.lap("secrets")
         if checked["secrets"].get("provider_profiles"):
-            from sandbox.hosting.secret_resolution import require_provider_apply_owner
-            require_provider_apply_owner(checked, entry)
+            from sandbox.hosting.secret_resolution import require_protected_apply
+            require_protected_apply(checked, entry)
         _secrets_gate(checked, generate=bool(getattr(args, "generate_secrets", False)), confirm=True)
         # The remote claim is the last refusal and the first remote change.
         clock.lap("claim")

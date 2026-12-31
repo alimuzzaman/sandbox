@@ -1,8 +1,14 @@
 """Scrub owner apply diagnostics before retention or public process output.
 
-The exact set is already resolved by hosting. It travels only on the genuine
-owner process's anonymous stdin, never argv, environment or a staging file.
-This scope supplies a negative output filter and grants no execution authority.
+The exact set is already resolved by hosting. It travels only on anonymous
+stdin, of the genuine owner process or of one SSH session, never argv,
+environment or a staging file. This scope supplies a negative output filter and
+grants no execution authority.
+
+A server-owner apply runs each logged command through ``main``. An apply over
+direct SSH does so only when its manifest binds Infisical items: ``direct_main``
+in the server's own Sandbox runs the command, so the server's log and the SSH
+session both get scrubbed bytes only.
 """
 from __future__ import annotations
 
@@ -29,6 +35,11 @@ MAX_INPUT = 6 * MAX_FILTER_BYTES + 2 * 1024 * 1024
 TAIL_BYTES = 128 * 1024
 _ENV_KEYS = frozenset({'HOME', 'SANDBOX_HOME', 'USER', 'LOGNAME', 'PATH', 'LANG',
     'PYTHONNOUSERSITE', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'})
+# The context of a direct SSH apply, which has no owner to compare with.
+_DIRECT = object()
+_DIRECT_RUNTIME = '"${SANDBOX_HOME:-$HOME/sandbox}/sb-src"'
+_REFUSED_EXIT = 125
+_UNKNOWN_EXIT = 255  # read as a lost SSH session: the command may have completed
 
 
 class OutputUnavailable(RuntimeError):
@@ -45,12 +56,14 @@ _CURRENT = ContextVar('hosting_owner_apply_output', default=None)
 
 
 @contextmanager
-def owner_apply_output_scope(entry):
+def owner_apply_output_scope(entry, *, provider_bound=False):
+    """Protect one apply: always for a server owner, over SSH when ``provider_bound``."""
     from sandbox.hosting.server_cli_target import is_owner_target
-    if not is_owner_target(entry):
+    owner = is_owner_target(entry)
+    if not owner and not provider_bound:
         yield
         return
-    token = _CURRENT.set(_Scope(entry.require_current()))
+    token = _CURRENT.set(_Scope(entry.require_current() if owner else _DIRECT))
     try:
         yield
     finally:
@@ -59,10 +72,11 @@ def owner_apply_output_scope(entry):
 
 def bind_owner_apply_output(entry, values):
     from sandbox.hosting.server_cli_target import is_owner_target
-    if not is_owner_target(entry):
-        return
     scope = _CURRENT.get()
-    if scope is None or scope.context != entry.require_current() or scope.values is not None:
+    if not is_owner_target(entry) and scope is None:
+        return
+    context = entry.require_current() if is_owner_target(entry) else _DIRECT
+    if scope is None or scope.context != context or scope.values is not None:
         raise OutputUnavailable('current owner apply output scope is unavailable')
     selected = tuple(value for value in values if value)
     _validate_values(selected)
@@ -77,8 +91,15 @@ def redact_owner_diagnostic(text: str) -> str:
     return redact_text(text, exact_values=scope.values)
 
 
+def protects_direct(entry) -> bool:
+    """Whether this apply over direct SSH must keep its output scrubbed."""
+    from sandbox.hosting.server_cli_target import is_owner_target
+    scope = _CURRENT.get()
+    return scope is not None and scope.context is _DIRECT and not is_owner_target(entry)
+
+
 def filter_accepts(values) -> bool:
-    """Whether one owner apply can redact all of these resolved values."""
+    """Whether one apply can redact all of these resolved values."""
     return not (not isinstance(values, (list, tuple)) or len(values) > MAX_FILTER_VALUES
                 or any(not isinstance(value, str) or not value
                        or len(value.encode()) > MAX_FILTER_VALUE_BYTES for value in values)
@@ -156,6 +177,30 @@ def run_owner_logged(entry, command, log_path, phase, *, timeout, progress=None)
         ) from None
 
 
+def direct_command(entrypoint) -> str:
+    """The SSH command that starts one entry point of the server's own Sandbox.
+
+    An older Sandbox has no such entry point, so Python exits before any effect.
+    """
+    program = ('import sys;sys.path.insert(0,sys.argv[1]);'
+               f'from sandbox.hosting.apply_output import {entrypoint};{entrypoint}()')
+    return f'exec python3 -I -S -c {shlex.quote(program)} {_DIRECT_RUNTIME}'
+
+
+def run_direct_logged(entry, command, log_path, phase, *, timeout, progress=None):
+    """Run one logged phase over SSH; the server scrubs it before the log and the session."""
+    from sandbox.core import _remote as remote
+    scope = _CURRENT.get()
+    if not protects_direct(entry) or scope.values is None:
+        raise OutputUnavailable('resolved apply output filter is required before logged effects')
+    payload = json.dumps({'schema_version': 3, 'exact_values': scope.values, 'command': command,
+                          'log_path': str(log_path), 'phase': phase}, separators=(',', ':')).encode()
+    if len(payload) > MAX_INPUT:
+        raise OutputUnavailable('resolved output filter exceeds its private input bound')
+    return remote.ssh_stream(entry, direct_command('direct_main'), timeout=timeout,
+                             on_line=progress, input_data=payload)
+
+
 def _open_log(path):
     selected = Path(path)
     if not selected.is_absolute() or selected.resolve() != selected:
@@ -196,14 +241,19 @@ def _write(descriptor, content):
         view = view[count:]
 
 
-def _run(command, phase, log_path, values, environment):
-    """One child in the original process group; only scrubbed bytes leave it."""
+def _run(command, phase, log_path, values, environment, *, live=None):
+    """One child in the original process group; only scrubbed bytes leave it.
+
+    ``live`` is a descriptor that gets the scrubbed bytes too, as they come.
+    """
     descriptor = _open_log(log_path)
     tail = bytearray()
     child = None
     receipt = {'schema_version': 1, 'status': 'unknown'}
     def emit(content):
         _write(descriptor, content)
+        if live is not None:
+            _write(live, content)
         tail.extend(content)
         if len(tail) > TAIL_BYTES:
             del tail[:-TAIL_BYTES]
@@ -216,8 +266,9 @@ def _run(command, phase, log_path, values, environment):
         marker('started')
         child = subprocess.Popen(['/bin/sh', '-c', command], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=False)
+        read = child.stdout.read if live is None else child.stdout.read1
         while True:
-            chunk = child.stdout.read(65536)
+            chunk = read(65536)
             if not chunk:
                 break
             emit(scrubber.feed(chunk))
@@ -249,30 +300,68 @@ def _run(command, phase, log_path, values, environment):
     return receipt
 
 
+def _receive(version, *fields):
+    """The bounded private input of one receiver, with its common fields checked."""
+    raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+    if len(raw) > MAX_INPUT:
+        raise ValueError()
+    payload = json.loads(raw)
+    if (not isinstance(payload, dict)
+            or set(payload) != {'schema_version', 'exact_values', 'phase', 'log_path', *fields}
+            or type(payload['schema_version']) is not int or payload['schema_version'] != version):
+        raise ValueError()
+    phase, log_path = payload['phase'], payload['log_path']
+    if (not isinstance(log_path, str) or not isinstance(phase, str)
+            or re.fullmatch(r'[a-z][a-z0-9_]{0,63}', phase) is None):
+        raise ValueError()
+    _validate_values(payload['exact_values'])
+    return payload
+
+
+def _require_command(command):
+    if not isinstance(command, str) or not command or '\0' in command:
+        raise ValueError()
+
+
 def main():
     """Fixed internal receiver; no CLI registration, paths or grants from wire."""
     try:
         command, = sys.argv[1:]
-        if not command or '\0' in command:
-            raise ValueError()
-        raw = sys.stdin.buffer.read(MAX_INPUT + 1)
-        if len(raw) > MAX_INPUT:
-            raise ValueError()
-        payload = json.loads(raw)
-        if (not isinstance(payload, dict)
-                or set(payload) != {'schema_version', 'exact_values', 'environment', 'phase', 'log_path'}
-                or type(payload['schema_version']) is not int or payload['schema_version'] != 2):
-            raise ValueError()
-        phase, log_path = payload['phase'], payload['log_path']
-        if (not isinstance(log_path, str) or not isinstance(phase, str)
-                or re.fullmatch(r'[a-z][a-z0-9_]{0,63}', phase) is None):
-            raise ValueError()
-        _validate_values(payload['exact_values'])
+        _require_command(command)
+        payload = _receive(2, 'environment')
         environment = payload['environment']
         if (not isinstance(environment, dict) or set(environment) != _ENV_KEYS
                 or any(not isinstance(value, str) or '\0' in value or len(value) > 8192 for value in environment.values())):
             raise ValueError()
-        receipt = _run(command, phase, log_path, payload['exact_values'], environment)
+        receipt = _run(command, payload['phase'], payload['log_path'], payload['exact_values'], environment)
     except Exception:
         receipt = {'schema_version': 1, 'status': 'refused'}
     print(json.dumps(receipt, sort_keys=True))
+
+
+def direct_main():
+    """Receiver of one phase over direct SSH: scrubbed output, then the command's exit code.
+
+    The command inherits the SSH session's environment, as it did without this receiver.
+    """
+    try:
+        payload = _receive(3, 'command')
+        _require_command(payload['command'])
+        receipt = _run(payload['command'], payload['phase'], payload['log_path'],
+                       payload['exact_values'], None, live=sys.stdout.fileno())
+    except Exception:
+        print('[Sandbox] protected apply output was refused; the command did not run', flush=True)
+        os._exit(_REFUSED_EXIT)
+    if receipt['status'] == 'exited':
+        os._exit(receipt['exit_code'])
+    try:
+        print('[Sandbox] protected apply output failed; the command may have completed', flush=True)
+    except OSError:
+        pass
+    os._exit(_UNKNOWN_EXIT)
+
+
+def direct_ready():
+    """Tell the controller that ``direct_main`` exists here and can open its log."""
+    home = Path(sys.argv[1]).parent
+    print('ready' if home.is_absolute() and home.resolve() == home else 'unsafe_home')

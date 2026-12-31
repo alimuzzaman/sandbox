@@ -462,11 +462,18 @@ def _secret_status(validated: dict, *, provider_values=None) -> tuple[dict[str, 
 def _cmd_host_image_build_local(args) -> None:
     from sandbox.config.descriptors import _load_mapping, primary_config
     from sandbox.hosting import local_images
+    from sandbox.hosting.secret_resolution import owner_scoped
 
     project_dir = Path(args.project_dir or ".").resolve()
     timeout = 7200 if args.timeout is None else args.timeout
     if not 1 <= timeout <= 86400:
         die("--timeout must be between 1 and 86400 seconds")
+    source_values: dict[str, str] = {}
+
+    def shown(message) -> str:
+        from sandbox.services.redaction import redact_text
+        return redact_text(str(message), exact_values=[value for value in source_values.values() if value])
+
     try:
         status = subprocess.run(
             ["git", "status", "--porcelain"], cwd=project_dir,
@@ -498,11 +505,12 @@ def _cmd_host_image_build_local(args) -> None:
             source_revision, _source_checkout = remote._source_tree_commit(
                 source_dir, source_dir, commit)
             source_root_relative = source_dir.relative_to(materialized.resolve()).as_posix()
-            if validated["secrets"].get("provider_profiles"):
+            if validated["secrets"].get("provider_profiles") and not owner_scoped(validated):
                 raise local_images.LocalImageError(
                     "hosting_secret_profile_denied",
-                    "hosting use profiles require the ordinary Compose apply path")
-            source_values, missing = _secret_status(validated)
+                    "local images need hosting use profiles with secrets.provider_scope: owner")
+            resolved_values, missing = _secret_status(validated)
+            source_values.update(resolved_values)
             if missing:
                 raise local_images.LocalImageError(
                     "local_images_secret_missing",
@@ -537,11 +545,7 @@ def _cmd_host_image_build_local(args) -> None:
             progress = None
             if not args.json:
                 def progress(message):
-                    safe = str(message)
-                    for value in source_values.values():
-                        if value:
-                            safe = safe.replace(value, "[REDACTED]")
-                    info("host image build-local: " + remote.redact_text(safe)[:500])
+                    info("host image build-local: " + shown(message)[:500])
             receipt = local_images.build_local_images(
                 validated=validated, commit=commit, source_revision=source_revision,
                 config_command=shlex.join(
@@ -567,7 +571,7 @@ def _cmd_host_image_build_local(args) -> None:
             subprocess.SubprocessError) as exc:
         message = str(exc).split(": ", 1)[-1]
         payload = {"ok": False, "code": getattr(exc, "code", "local_images_build_failed"),
-                   "message": remote.redact_text(message)[:500]}
+                   "message": shown(message)[:500]}
         if args.json:
             print(json.dumps(payload, sort_keys=True))
             raise SystemExit(1)
@@ -1015,14 +1019,21 @@ def _remote_checked(entry: dict, command: str, timeout: int = 180, *,
                    private_output: bool = False) -> str:
     if input_data is not None and (progress is not None or log_path):
         raise ValueError("a streamed remote command cannot take input")
+    from sandbox.hosting import apply_output
     owner_logged = bool(log_path) and is_owner_target(entry)
-    if log_path and not owner_logged:
+    protected = apply_output.protects_direct(entry)
+    if log_path and not owner_logged and not protected:
         command = _logged_remote_command(command, log_path, phase=log_phase)
+    if protected and progress is not None:
+        observer = progress
+        progress = lambda line: observer(apply_output.redact_owner_diagnostic(line))  # noqa: E731
     try:
         if owner_logged:
-            from sandbox.hosting.apply_output import run_owner_logged
-            result = run_owner_logged(entry, command, log_path, log_phase,
-                                      timeout=timeout, progress=progress)
+            result = apply_output.run_owner_logged(entry, command, log_path, log_phase,
+                                                   timeout=timeout, progress=progress)
+        elif protected and log_path:
+            result = apply_output.run_direct_logged(entry, command, log_path, log_phase,
+                                                    timeout=timeout, progress=progress)
         elif progress is not None or log_path:
             result = remote.ssh_stream(entry, command, timeout=timeout,
                                        on_line=progress)
@@ -3963,6 +3974,8 @@ def _nonsecret_host_intent(validated: dict) -> str:
                        if key != "password"},
         "secret_shape": secret_shape,
         **({"provider_profiles": provider_profiles} if provider_profiles else {}),
+        **({"provider_scope": declared_secrets["provider_scope"]}
+           if declared_secrets.get("provider_scope") else {}),
     })
 
 
@@ -7439,7 +7452,8 @@ def _release_host_apply_lease(entry: dict, lease: dict | None) -> None:
 def _apply_host(validated: dict, entry: dict, remote_name: str, runtime: dict, *args, **kwargs) -> dict:
     hosting.require_site_baseline_runtime(validated)
     from sandbox.hosting.apply_output import owner_apply_output_scope
-    with owner_apply_output_scope(entry):
+    provider_bound = bool((validated.get("secrets") or {}).get("provider_profiles"))
+    with owner_apply_output_scope(entry, provider_bound=provider_bound):
         lease = _acquire_host_apply_lease(entry, validated)
         try:
             return _apply_host_unleased(validated, entry, remote_name, runtime, *args, **kwargs)
@@ -11164,13 +11178,10 @@ def _cmd_host(cfg, args) -> None:
             die("--local-images cannot satisfy the declared hostingImages authority")
         if validated.get("secrets", {}).get("provider_profiles"):
             from sandbox.hosting.secret_resolution import (
-                HostingSecretRefusal, require_provider_apply_owner, require_redactable_environment,
-                resolve_provider_values,
+                require_protected_apply, require_redactable_environment, resolve_provider_values,
             )
-            if local_images_digest is not None:
-                raise HostingSecretRefusal("hosting_secret_profile_denied",
-                                           "hosting use profiles require the ordinary Compose apply path")
-            require_provider_apply_owner(validated, host_target(args.remote))
+            require_protected_apply(validated, host_target(args.remote),
+                                    local_images=local_images_digest is not None)
             provider_values = resolve_provider_values(validated)
             require_redactable_environment(
                 validated, *_secret_status(validated, provider_values=provider_values))

@@ -70,3 +70,5 @@ public control wire contract and revision-based release discovery apply.
   provider-backed source supplies exactly one required key stays. The limit had
   kept provider values under the 1 MiB output filter of the apply, so apply
   and stack up now check that bound first (`hosting_secret_values_too_large`).
+- 2026-12-31. Decision 0033 adds an owner scope for the profiles, and with it
+  apply over direct SSH and local images.

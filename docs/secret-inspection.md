@@ -118,6 +118,8 @@ Hosted Compose can register a separate `useProfiles` entry with
 `consumer: hosting` and an exact source, key, project, hosting environment,
 and Compose destination. This grants that one [hosting binding](remote-hosting.md#infisical-backed-compose-inputs).
 The CLI and MCP `use-profile` action cannot run a hosting profile.
+A manifest with `secrets.provider_scope: owner` uses only the profiles in the config
+of the Sandbox home itself. Place those credentials with `--project-dir "$SANDBOX_HOME"`.
 
 Credential placement is also the operator's approval receipt. Its version-2
 locator binds the canonical project root and endpoint, complete exact selector, `mcpModes`, and

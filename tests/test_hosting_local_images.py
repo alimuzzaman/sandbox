@@ -1,10 +1,12 @@
 """Focused regressions for locally built hosted-image receipts."""
 from __future__ import annotations
 
+import io
 import json
 import shlex
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -366,6 +368,59 @@ class LocalImageReceiptTests(unittest.TestCase):
             self.assertIn("--profile '*' config --format json",
                           captured["config_command"])
             self.assertIn(str(source / "compose.yml"), captured["config_command"])
+
+    def test_build_local_reads_owner_scoped_items_and_never_shows_their_values(self):
+        value = "opaque-synthetic-item-7"
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory, "checkout")
+            checkout.mkdir()
+            secrets = {"values": {}, "required": {"APP_PASSWORD": "SOURCE"}, "generated": {},
+                       "provider_profiles": {"SOURCE": "database"}}
+
+            def validate(selected, environment):
+                return {"project": "app", "environment": environment,
+                        "project_root": str(selected), "source_root": str(selected),
+                        "compose": {"build": False, "files": ["compose.yml"], "service": "web"},
+                        "secrets": secrets, "deploy": {}}
+
+            def build(**kwargs):
+                self.assertEqual(kwargs["environment"]["APP_PASSWORD"], value)
+                if kwargs["progress"]:
+                    kwargs["progress"](f"step {value} done")
+                raise local_images.LocalImageError("local_images_build_failed", f"service {value} failed")
+
+            def run(as_json):
+                args = SimpleNamespace(project_dir=str(checkout), environment="production",
+                                       revision="a" * 40, timeout=60, json=as_json)
+                output = io.StringIO()
+                clean = SimpleNamespace(returncode=0, stdout="")
+                with patch.object(hosting_cmd.subprocess, "run", return_value=clean), \
+                     patch.object(local_images, "resolve_commit", return_value=("a" * 40, checkout, ".")), \
+                     patch.object(local_images, "materialize_checkout",
+                                  side_effect=lambda _checkout, _commit, target: target.mkdir()), \
+                     patch.object(hosting_cmd.hosting, "validate_manifest", side_effect=validate), \
+                     patch("sandbox.config.descriptors.primary_config", return_value=None), \
+                     patch.object(hosting_cmd.remote, "_source_tree_commit",
+                                  return_value=("b" * 40, checkout)), \
+                     patch("sandbox.hosting.secret_resolution.resolve_provider_values",
+                           return_value={"SOURCE": value}) as resolve, \
+                     patch.object(local_images, "build_local_images", side_effect=build) as built, \
+                     redirect_stdout(output), redirect_stderr(output), self.assertRaises(SystemExit):
+                    hosting_cmd._cmd_host_image_build_local(args)
+                return output.getvalue(), resolve, built
+
+            shown, resolve, built = run(True)
+            self.assertIn("hosting_secret_profile_denied", shown)
+            resolve.assert_not_called()
+            built.assert_not_called()
+            secrets["provider_scope"] = "owner"
+            for as_json in (True, False):
+                with self.subTest(json=as_json):
+                    shown, _resolve, built = run(as_json)
+                    built.assert_called_once()
+                    self.assertNotIn(value, shown)
+                    self.assertIn("service [REDACTED] failed", shown)
+            self.assertIn("step [REDACTED] done", shown)
 
     def test_build_local_resolves_symlinked_temporary_directory(self):
         import os

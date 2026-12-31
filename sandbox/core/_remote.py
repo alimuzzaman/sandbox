@@ -1422,7 +1422,7 @@ def ssh_run_bounded(remote_or_target, command: str, *, timeout: int = 30,
 
 
 def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
-               on_line=None) -> subprocess.CompletedProcess:
+               on_line=None, input_data: bytes | None = None) -> subprocess.CompletedProcess:
     """Run one SSH command while forwarding complete output lines.
 
     The regular ``ssh_process`` API deliberately buffers output for callers
@@ -1430,10 +1430,13 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
     contract: emit lines as they arrive, retain only a bounded tail for error
     reporting, and raise a timeout with that tail attached.  This helper keeps
     the same SSH argument and multiplexing policy as ``ssh_process`` and never
-    retries an ambiguous command.
+    retries an ambiguous command. ``input_data`` goes to the command's stdin,
+    which is then closed; a server owner does not take it here.
     """
     owner = _owner_host_target(remote_or_target)
     if owner is not None:
+        if input_data is not None:
+            raise ValueError("a streamed owner command cannot take input")
         return owner.stream(command, timeout=timeout, on_line=on_line)
     # Long builds get their own connection. A shared ControlMaster is reused
     # by every concurrent `sb` call to the host, and when it drops, each
@@ -1441,11 +1444,16 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
     args = ssh_command_args(remote_or_target, command, multiplex=False)
     proc = subprocess.Popen(
         args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL, bufsize=0,
+        stdin=subprocess.DEVNULL if input_data is None else subprocess.PIPE, bufsize=0,
     )
     selector = selectors.DefaultSelector()
     assert proc.stdout is not None
     selector.register(proc.stdout, selectors.EVENT_READ)
+    unsent = memoryview(input_data or b"")
+    if input_data is not None:
+        # Never block on the write: the deadline and the output need the same loop.
+        os.set_blocking(proc.stdin.fileno(), False)
+        selector.register(proc.stdin, selectors.EVENT_WRITE)
     tail = bytearray()
     pending = bytearray()
     tail_limit = 128 * 1024
@@ -1498,8 +1506,18 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
                 error.stdout = bytes(tail).decode("utf-8", errors="replace")
                 error.stderr = ""
                 raise error
-            events = selector.select(min(remaining, 0.25))
-            if events:
+            ready = {key.fileobj for key, _ in selector.select(min(remaining, 0.25))}
+            if input_data is not None and proc.stdin in ready:
+                try:
+                    unsent = unsent[os.write(proc.stdin.fileno(), unsent[:64 * 1024]):]
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    unsent = unsent[:0]  # The command ended early; its exit code says why.
+                if not unsent:
+                    selector.unregister(proc.stdin)
+                    proc.stdin.close()
+            if proc.stdout in ready:
                 try:
                     chunk = os.read(proc.stdout.fileno(), 64 * 1024)
                 except (OSError, ValueError):
@@ -1519,10 +1537,11 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
         returncode = proc.wait(timeout=1)
     finally:
         selector.close()
-        try:
-            proc.stdout.close()
-        except (OSError, ValueError, AttributeError):
-            pass
+        for pipe in (proc.stdin, proc.stdout):
+            try:
+                pipe.close()
+            except (OSError, ValueError, AttributeError):
+                pass
     return subprocess.CompletedProcess(
         args, returncode,
         stdout=bytes(tail).decode("utf-8", errors="replace"), stderr="",

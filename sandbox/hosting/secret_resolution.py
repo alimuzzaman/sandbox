@@ -11,12 +11,53 @@ class HostingSecretRefusal(HostingRefusal):
     """A bounded provider resolution refusal for the hosting command surfaces."""
 
 
-def require_provider_apply_owner(validated: dict, entry) -> None:
+def owner_scoped(validated: dict) -> bool:
+    """Whether the use profiles come from the config of the Sandbox home itself."""
+    return validated["secrets"].get("provider_scope") == "owner"
+
+
+def require_protected_apply(validated: dict, entry, *, local_images: bool = False) -> None:
+    """Refuse an apply of Infisical items whose output or images Sandbox cannot protect.
+
+    A server owner applies either scope with protected logging. Direct SSH and
+    ``--local-images`` need the owner scope: a project-scoped credential is bound
+    to one checkout folder, and those deploys use a new one each time.
+    """
     from sandbox.hosting.server_cli_target import is_owner_target
 
-    if validated["secrets"].get("provider_profiles") and not is_owner_target(entry):
-        raise HostingSecretRefusal("hosting_secret_profile_denied",
-                                   "hosting use profiles require server-owner apply with protected logging")
+    if not validated["secrets"].get("provider_profiles"):
+        return
+    if not owner_scoped(validated):
+        if local_images:
+            raise HostingSecretRefusal("hosting_secret_profile_denied",
+                                       "--local-images needs hosting use profiles with secrets.provider_scope: owner")
+        if not is_owner_target(entry):
+            raise HostingSecretRefusal(
+                "hosting_secret_profile_denied",
+                "hosting use profiles need a server-owner apply, or secrets.provider_scope: owner")
+    if not is_owner_target(entry):
+        _require_direct_receiver(entry)
+
+
+def _require_direct_receiver(entry) -> None:
+    """Prove before any effect that the server can scrub the apply output itself."""
+    import subprocess
+    from sandbox.core import _remote as remote
+    from sandbox.hosting.apply_output import direct_command
+
+    try:
+        result = remote.ssh_run(entry, direct_command("direct_ready"), timeout=30)
+        answer = (result.stdout or "").strip() if result.returncode == 0 else ""
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        raise HostingSecretRefusal("hosting_secret_output_unavailable",
+                                   "the server did not answer the check for protected apply output") from None
+    if answer == "unsafe_home":
+        raise HostingSecretRefusal("hosting_secret_output_unavailable",
+                                   "the server's Sandbox home is reached through a symbolic link")
+    if answer != "ready":
+        raise HostingSecretRefusal(
+            "hosting_secret_output_unavailable",
+            "the server's Sandbox cannot protect the apply output; update it to this revision first")
 
 
 def _too_large() -> HostingSecretRefusal:
@@ -33,7 +74,7 @@ def require_redactable_environment(validated: dict, values: dict[str, str], miss
     """Refuse a set the apply output filter cannot hold, before any reservation.
 
     Missing generated secrets count too, because ``--generate`` creates them
-    after this check. Only a server-owner apply filters its output this way.
+    after this check.
     """
     from sandbox.core._secrets import generate_secret
     from sandbox.hosting.apply_output import filter_accepts
@@ -46,13 +87,17 @@ def require_redactable_environment(validated: dict, values: dict[str, str], miss
 
 
 def _service(validated: dict):
-    from sandbox.core._paths import RUNTIME_DIR
+    from sandbox.core._paths import BASE, RUNTIME_DIR
     from sandbox.core._secrets import secret_file
     from sandbox.secrets.context import build_secret_service
     from sandbox.secrets.service import load_secret_project_descriptor
 
     stack = validated.get("stack")
-    if stack:
+    if owner_scoped(validated):
+        # Only this machine's owner writes the Sandbox home's config. The manifest
+        # names a profile; it can neither define one nor move its source.
+        root = Path(BASE).resolve()
+    elif stack:
         template = stack.get("template")
         if not template or not Path(template).is_absolute():
             raise HostingSecretRefusal("hosting_secret_profile_denied",

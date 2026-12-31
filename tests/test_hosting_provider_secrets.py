@@ -241,9 +241,10 @@ class HostingProviderSecretsTest(unittest.TestCase):
 
     def test_a_timed_out_item_stops_the_remaining_reads(self):
         service = self.bind_items(5 * HOSTING_READS_AT_ONCE, str)
-        refused = threading.Event()
+        refused, together = threading.Event(), threading.Barrier(HOSTING_READS_AT_ONCE)
 
         def read(policy, _handle):
+            together.wait(timeout=20)  # A slow machine must not refuse before the last read starts.
             if policy["key"] == "ITEM_1":
                 refused.set()
                 raise SecretBrokerError("operation_timeout", PRIVATE_DIAGNOSTIC)

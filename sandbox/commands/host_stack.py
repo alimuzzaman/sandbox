@@ -790,17 +790,20 @@ def _require_key_store_python(args, template) -> None:
     A follow calls ``_up`` after it has recorded its attempt and run its prepare step. It
     has no ``may_restart``, so there a missing library stays an ordinary refusal.
     """
-    environments = template.raw.get("environments")
-    if not getattr(args, "may_restart", False) or not isinstance(environments, dict):
+    if not getattr(args, "may_restart", False):
         return
     from sandbox.hosting.secret_resolution import require_key_store_python
-    environment = environments.get(getattr(args, "environment", None) or next(iter(environments), None))
+    try:
+        name = _select_environment(template, getattr(args, "environment", None))
+    except StackTemplateError:  # ``_up_timed`` refuses this itself, and reads no item.
+        return
+    environment = template.raw["environments"].get(name)
     secrets = environment.get("secrets") if isinstance(environment, dict) else None
     required = secrets.get("required") if isinstance(secrets, dict) else None
     if isinstance(required, dict):
         # A provider-backed item is a mapping; a plain one is the name of its source.
         require_key_store_python({"secrets": {"provider_profiles": {
-            name: item for name, item in required.items() if isinstance(item, dict)}}})
+            source: item for source, item in required.items() if isinstance(item, dict)}}})
 
 
 def _up(args) -> dict:

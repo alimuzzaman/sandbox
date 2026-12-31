@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -861,6 +862,63 @@ class StackCommandTests(unittest.TestCase):
                     submit.assert_not_called()
         self.assertEqual(self.remote_records(), {})
         self.assertEqual(stack_registry.read()["stacks"], {})
+
+    def test_a_stack_up_that_is_refused_anyway_does_not_start_again(self):
+        import yaml
+
+        from sandbox.hosting import secret_resolution
+
+        data = _yaml(TEMPLATE)
+        name, environment = next(iter(data["environments"].items()))
+        items = {"APP_PASSWORD": {"source": "SOURCE", "provider_profile": "database"}}
+        environment["secrets"] = {**environment.get("secrets", {}), "required": items}
+
+        def with_secrets(value):
+            return {name: {**environment, "secrets": value}}
+
+        cases = (
+            ("starts again", {name: environment}, None, True),
+            ("no name for the owner's items",
+             with_secrets({**environment["secrets"], "provider_scope": "owner"}), None, False),
+            ("several environments", {name: environment, "another": environment}, None, False),
+            ("unknown environment", {name: environment}, "absent", False),
+            ("no mapping of environments", [name], None, False),
+            ("no environment", {}, None, False),
+            ("name is a number", {1: environment}, None, False),
+            ("secrets is a list", with_secrets(["text"]), None, False),
+            ("required is a list", with_secrets({"required": ["text"]}), None, False),
+        )
+        for case, environments, requested, restarts in cases:
+            data["environments"] = environments
+            (self.hub / "sandbox.hosting.yml").write_text(yaml.safe_dump(data))
+            _git(self.hub, "commit", "--quiet", "-am", case)
+            _git(self.hub, "branch", "-f", "stack/demo")
+            with self.subTest(case), \
+                    patch("sandbox.core._config.can_restart_in_cli_venv", return_value=True), \
+                    patch.dict("sys.modules", {"secretstorage": None, "keyring.backends.macOS": None}), \
+                    patch.object(host_stack, "_submit") as submit, \
+                    patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                ended = secret_resolution.KeyStorePythonRequired if restarts else SystemExit
+                with self.assertRaises(ended):
+                    host_stack.cmd_host_stack(self.args("up", environment=requested, plan=True))
+                submit.assert_not_called()
+        with patch.object(secret_resolution, "require_key_store_python") as asked:
+            host_stack._require_key_store_python(
+                self.args("up", may_restart=True),
+                SimpleNamespace(raw={"environments": {name: "text"}}, environment_names=lambda: (name,)))
+        asked.assert_not_called()
+
+    def test_the_host_command_starts_a_stack_up_again_in_the_cli_venv(self):
+        from sandbox.hosting.secret_resolution import KeyStorePythonRequired
+
+        args = self.args("up", image_action="up", confirm=True)
+        args.action = "stack"
+        with patch.object(host_stack, "_up", side_effect=KeyStorePythonRequired) as up, \
+                patch("sandbox.core._config.restart_in_cli_venv", side_effect=SystemExit(0)) as restart, \
+                self.assertRaises(SystemExit):
+            hosting_cmd.cmd_host({}, args)
+        self.assertTrue(up.call_args.args[0].may_restart)
+        restart.assert_called_once_with()
 
     def test_tailnet_probe_timeout_refuses_before_record_or_submission(self):
         self.tailnet_probe.stop()

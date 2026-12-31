@@ -1011,9 +1011,9 @@ The key store library is in Sandbox's own `.cli-venv`, not in every Python that 
 `sb`. `host plan`, `host secrets`, `host apply`, `host image build-local` and
 `host stack up` start again there when they need it, before they change anything. The
 first such command creates the folder and needs network access. `host follow apply` has
-already recorded its attempt at that point, so it does not start again: it refuses with
-`credential_backend_unavailable`. Run one of the other commands first, then start the
-follow with `.cli-venv/bin/python sb`.
+already recorded its attempt at that point, so it does not start again: the attempt fails
+with the reason `credential_backend_unavailable`. A follow of a stack with such items needs
+the library in the Python that `sb` picks.
 
 `sb host validate` checks the declaration without reading the provider.
 `sb host secrets` and plans use the broker to check availability and report

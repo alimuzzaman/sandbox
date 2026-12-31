@@ -943,6 +943,8 @@ environments:
                 ('library missing', named, True, sys.prefix, missing, True),
                 ('library present', named, True, sys.prefix, None, False),
                 ('no such items', {'secrets': {}}, True, sys.prefix, missing, False),
+                ('refused without --environment', {**named, 'environment_unnamed': True}, True, sys.prefix,
+                 missing, False),
                 ('already in the venv', named, True, str(venv), missing, False),
                 ('not the sb program', named, False, sys.prefix, missing, False)):
             self.store.return_value.prepare.side_effect = problem

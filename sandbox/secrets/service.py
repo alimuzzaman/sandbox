@@ -110,6 +110,9 @@ def load_secret_project_descriptor(root):
     return result
 
 
+HOSTING_READS_AT_ONCE = 6
+
+
 class SecretService:
     def __init__(self, registry: SourceRegistry, audit: SecretAudit, *, revision_key_path,
                  use_profiles=None, provider_adapter=None, credential_store=None,
@@ -745,13 +748,27 @@ class SecretService:
                 raise SecretBrokerError("response_invalid", "registered hosting item is not supported text")
             return value
 
-        values = {}
-        for reference, profile_name, profile, policy in approved:
-            values[reference] = self._operate(
-                "hosting_item_use", profile.source, (profile.key,), "hosting",
-                lambda _correlation: read(policy), profile=profile_name,
-            )
-        return values
+        # Each read is its own child process and login, and takes seconds on a slow link.
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        failed = threading.Event()
+
+        def use(profile_name, profile, policy):
+            if failed.is_set():
+                return None
+            try:
+                return self._operate(
+                    "hosting_item_use", profile.source, (profile.key,), "hosting",
+                    lambda _correlation: read(policy), profile=profile_name,
+                )
+            except BaseException:
+                failed.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=HOSTING_READS_AT_ONCE) as pool:
+            reads = [(reference, pool.submit(use, *item)) for reference, *item in approved]
+        # A read that was not started has no value, but then another one raises here.
+        return {reference: item.result() for reference, item in reads}
 
     def use_profile(self, profile_name: str, *, surface: str = "mcp") -> dict:
         if profile_name in self.hosting_use_profiles:

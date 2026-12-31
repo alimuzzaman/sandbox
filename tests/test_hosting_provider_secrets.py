@@ -5,6 +5,8 @@ import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,6 +17,7 @@ from sandbox.hosting.secret_resolution import HostingSecretRefusal, resolve_prov
 from sandbox.secrets.authority import bind_provider_authorities
 from sandbox.secrets.context import build_secret_service
 from sandbox.secrets.models import SecretBrokerError
+from sandbox.secrets.service import HOSTING_READS_AT_ONCE
 from sandbox.services.redaction import redact_text
 
 
@@ -211,10 +214,40 @@ class HostingProviderSecretsTest(unittest.TestCase):
             hosting_cmd._cmd_host_secrets(self.validated, args)
         write.assert_called_once_with("LEGACY_SOURCE", "shorter")
 
+    def test_reads_run_side_by_side_up_to_the_limit(self):
+        service = self.bind_items(3 * HOSTING_READS_AT_ONCE, str)
+        together = threading.Barrier(HOSTING_READS_AT_ONCE)
+        lock, running, most = threading.Lock(), [], []
+
+        def read(policy, _handle):
+            with lock:
+                running.append(policy["key"])
+                most.append(len(running))
+            together.wait(timeout=20)
+            with lock:
+                running.remove(policy["key"])
+            return policy["key"].encode()
+
+        self.provider.resolve_exact.side_effect = read
+        with patch("sandbox.hosting.secret_resolution._service", return_value=service):
+            values = resolve_provider_values(self.validated)
+        self.assertEqual(values, {f"SOURCE_{index}": f"ITEM_{index}"
+                                  for index in range(3 * HOSTING_READS_AT_ONCE)})
+        self.assertEqual(max(most), HOSTING_READS_AT_ONCE)
+
     def test_a_timed_out_item_stops_the_remaining_reads(self):
-        service = self.bind_items(3, str)
-        self.provider.resolve_exact.side_effect = [
-            VALUE.encode(), SecretBrokerError("operation_timeout", PRIVATE_DIAGNOSTIC), VALUE.encode()]
+        service = self.bind_items(5 * HOSTING_READS_AT_ONCE, str)
+        refused = threading.Event()
+
+        def read(policy, _handle):
+            if policy["key"] == "ITEM_1":
+                refused.set()
+                raise SecretBrokerError("operation_timeout", PRIVATE_DIAGNOSTIC)
+            refused.wait(timeout=20)
+            time.sleep(0.3)
+            return VALUE.encode()
+
+        self.provider.resolve_exact.side_effect = read
         with (
             patch("sandbox.hosting.secret_resolution._service", return_value=service),
             patch.object(personal, "resolve_secret") as legacy,
@@ -223,12 +256,13 @@ class HostingProviderSecretsTest(unittest.TestCase):
             hosting_cmd._secret_status(self.validated)
         self.assertEqual(failure.exception.code, "hosting_secret_unavailable")
         self.assertIn("operation_timeout", failure.exception.detail)
-        self.assertEqual(self.provider.resolve_exact.call_count, 2)
+        self.assertEqual(self.provider.resolve_exact.call_count, HOSTING_READS_AT_ONCE)
         legacy.assert_not_called()
         audit = self.audits.read_text()
-        self.assertEqual([(event["phase"], event["keys"]) for event in map(json.loads, audit.splitlines())],
-                         [("intent", ["ITEM_0"]), ("outcome", ["ITEM_0"]),
-                          ("intent", ["ITEM_1"]), ("outcome", ["ITEM_1"])])
+        events = [json.loads(line) for line in audit.splitlines()]
+        started = sorted(f"ITEM_{index}" for index in range(5 * HOSTING_READS_AT_ONCE))[:HOSTING_READS_AT_ONCE]
+        for phase in ("intent", "outcome"):
+            self.assertEqual(sorted(event["keys"][0] for event in events if event["phase"] == phase), started)
         for private in (VALUE, PRIVATE_DIAGNOSTIC):
             self.assertNotIn(private, audit)
 

@@ -1001,7 +1001,8 @@ environment with Infisical items that goes over any of these bounds returns
 `hosting_secret_values_too_large` before apply or stack up reserves a target.
 `sb host secrets --set` still works then, so you can store a shorter value.
 
-Items are read one after another, and the first failure stops the rest. An apply on
+Up to six items are read at the same time, and the first failure stops the ones that
+have not started. An apply on
 a joined server reads them twice: before it submits its job, and again in that job.
 The second job gets only the time the first one has left, so both passes share one
 deadline, 900 seconds by default. Keep `timeoutSeconds` of each source short

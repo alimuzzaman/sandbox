@@ -35,8 +35,8 @@ The resolver checks every binding before any item read. Each read uses the
 existing bounded provider broker and metadata-only audit. Missing or denied
 items stop the workflow before source publication, target reservation, Compose,
 DNS, or local secret generation. An environment has no limit on the number of
-bindings: reads run one after another, each with its own timeout, and the first
-failure stops the rest. The output filter of the apply still holds at most 256
+bindings: up to six reads run at the same time, each with its own timeout, and
+the first failure stops the ones that have not started. The output filter of the apply still holds at most 256
 values and 1 MiB, so apply and stack up refuse a larger set before any
 reservation, counting personal values and secrets still to be generated.
 Server-owner execution supplies the protected
@@ -70,5 +70,8 @@ public control wire contract and revision-based release discovery apply.
   provider-backed source supplies exactly one required key stays. The limit had
   kept provider values under the 1 MiB output filter of the apply, so apply
   and stack up now check that bound first (`hosting_secret_values_too_large`).
+- 2026-12-31. Reads run six at a time instead of one after another. One read is a
+  child process with its own login, about 2 seconds on a slow link, so 29 items
+  took a minute, twice per deployment. The audit writes each event with one append.
 - 2026-12-31. Decision 0033 adds an owner scope for the profiles, and with it
   apply over direct SSH and local images.

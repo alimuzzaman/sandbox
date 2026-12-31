@@ -436,6 +436,12 @@ class Logins(StoreCase):
                           ("intent", "requested", None),
                           ("outcome", "failed", "authentication_denied")])
 
+    def test_check_shows_a_failed_sign_out(self) -> None:
+        self.assertTrue(self.service.check("personal")["login_closed"])
+        self.machine.change(revoke_fails=True)
+        result = self.service.check("personal")
+        self.assertEqual((result["ok"], result["login_closed"]), (True, False))
+
     def test_the_list_shows_the_registration(self) -> None:
         stores = {store["store"]: store for store in self.service.registered()["stores"]}
         self.assertEqual(sorted(stores), ["live", "office", "personal"])

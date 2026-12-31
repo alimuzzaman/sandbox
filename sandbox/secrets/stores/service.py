@@ -168,17 +168,22 @@ class StoreService:
         return self._operate("store_check", store, None, (), perform)
 
     @staticmethod
-    def _login_answer(operation: str, store: SecretStore, logins: dict, correlation: str) -> dict:
+    def _login_answer(operation: str, store: SecretStore, found: Mapping[str, tuple[str, bool]],
+                      correlation: str) -> dict:
+        logins = {capability: state for capability, (state, _closed) in found.items()}
         problem = next((state for state in logins.values() if state != "ready"), None)
         return {**success(operation, store=store.name, logins=logins, reason_code=problem,
+                          login_closed=all(closed for _state, closed in found.values()),
                           correlation_id=correlation), "ok": problem is None}
 
-    def _login_state(self, store: SecretStore, capability: str) -> str:
+    def _login_state(self, store: SecretStore, capability: str) -> tuple[str, bool]:
+        """What one login answers, and whether its access is over again."""
         try:
-            self._with_session(self._grant(store, capability, store.folders[0]), lambda _session: None)
+            _nothing, closed = self._with_session(
+                self._grant(store, capability, store.folders[0]), lambda _session: None)
         except SecretBrokerError as exc:
-            return exc.code
-        return "ready"
+            return exc.code, True    # The error itself is the news.
+        return "ready", closed == "revoked"
 
     def login(self, name: str, read_logins: Callable[[SecretStore, tuple[str, ...]], Mapping[str, str]],
               *, approve: Callable[[SecretStore], None]) -> dict:

@@ -137,6 +137,12 @@ class DirectApplyOutputTests(DirectSsh):
             self.run_phase(command)
         self.assertFalse(ran.exists())
 
+    def test_a_rollback_before_the_target_has_a_folder_still_runs(self):
+        self.log = self.root / 'hosts' / 'example-app' / 'apply.log'
+        self.assertIn('restored', self.run_phase('echo restored'))
+        self.assertIn('restored', self.log.read_text())
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+
     def test_an_old_readable_log_is_kept_and_made_private_and_a_shared_one_is_refused(self):
         self.log.write_text('earlier apply\n')
         self.log.chmod(0o644)
@@ -694,7 +700,15 @@ environments:
                 ('folder-and-server', (str(self.checkout), self.ORIGIN), False),
                 ('file', ('file://git.example.test/team/app.git',), False),
                 ('helper', ('ext::sh -c git.example.test:team/app',), False),
-                ('bytes', (b'https://git.example.test/team/app\xff',), False)):
+                ('bytes', (b'https://git.example.test/team/app\xff',), False),
+                # Git contacts other.example for each of these.
+                ('path', ('https://user@other.example/x/@git.example.test/team/app.git',), False),
+                ('ssh-path', ('ssh://git@other.example/u/@git.example.test/team/app',), False),
+                ('fragment', ('https://other.example#@git.example.test/team/app',), False),
+                ('query', ('https://other.example?@git.example.test/team/app',), False),
+                ('backslash', ('https://other.example\\@git.example.test/team/app',), False),
+                ('scp-path', ('git@other.example:x@git.example.test:team/app',), False),
+                ('no-path', ('https://git.example.test/',), False)):
             folder = self.make_checkout(name, origins[0])
             for origin in origins[1:]:
                 self.git(folder, 'config', '--add', 'remote.origin.url', origin)
@@ -704,6 +718,11 @@ environments:
                     self.assertEqual(self.resolve(folder=folder), {'SOURCE': CANARY})
                 else:
                     self.assert_denied(folder=folder)
+
+    def test_an_origin_with_a_letter_that_lowercases_to_ascii_is_refused(self):
+        origin = secret_resolution._origin_repository
+        self.assertEqual(origin('https://git.example.test/team/WORK'), 'git.example.test/team/work')
+        self.assertEqual(origin('https://git.example.test/team/wor\u212a'), '')  # KELVIN SIGN
 
     def test_a_manifest_that_git_does_not_track_has_no_origin(self):
         self.configure(self.home)

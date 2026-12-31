@@ -53,6 +53,9 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
   addresses must agree, because Git fetches from the first and pushes to all. A stack uses
   the checkout of its template, and `build-local` the checkout it copied the commit from.
   Any other command reads the manifest from the disk, so Git must track that file.
+- **Rejected:** `normalize_repo` for this comparison. It labels stacks for people and
+  accepts any text. Git contacts `one` for `https://one#@two/app`, but it reads that as
+  `two/app`. `_origin_repository` accepts only a plain address.
 - **Chosen:** every command that reads owner items needs `--environment`, because a branch
   can rename its only environment.
 - **Rejected:** binding the credential itself to the Git remote instead of a folder. The
@@ -116,3 +119,5 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
 - 2026-12-31: The second review found the same gap in the commands for plain manifests.
   They need `--environment` too, `origin` must be one server address, and Git must track
   the manifest.
+- 2026-12-31: The third review found an address that reads as another repository. The
+  comparison has its own strict parser now.

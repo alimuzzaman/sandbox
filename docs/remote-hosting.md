@@ -980,9 +980,10 @@ also name the repository that may use it:
 without `.git`. The SSH and HTTPS forms of one address are the same repository. Without
 it, any checkout on the machine could claim the project name and receive its values.
 Sandbox reads `origin` from the checkout's own `.git/config`, which a commit cannot
-change. A checkout without an `origin`, with a folder or a `file://` address as its
-`origin`, or with several `origin` addresses that differ, is refused. Git must also track
-the manifest: a folder that Git ignores inside another project's checkout gets nothing.
+change. The `origin` must be one plain `https`, `http`, `ssh`, `git` or `user@host:path`
+address. A checkout without one, with a folder or a `file://` address as its `origin`,
+or with several addresses that differ, is refused. Git must also track the manifest: a
+folder that Git ignores inside another project's checkout gets nothing.
 
 The manifest only names a profile. It cannot define one or change its source, and the
 profile still has to match the project, the environment and the destination. The two

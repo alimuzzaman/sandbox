@@ -1,6 +1,7 @@
 """Private exact-item resolution for explicitly bound hosted Compose inputs."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from sandbox.core._hosting import HostingRefusal
@@ -95,7 +96,23 @@ def require_redactable_environment(validated: dict, values: dict[str, str], miss
         raise _too_large()
 
 
-_REPOSITORY_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"})
+# One plain server address, `scheme://[user@]host[:port]/path` or `[user@]host:path`.
+# Git contacts `one` for `https://one#@two/app`, so anything unusual is no match.
+_ORIGIN_URL = re.compile(
+    r"(?:(?:https?|ssh|git|git\+ssh|ssh\+git)://(?:[^@/?#\\\s]*@)?(?P<host>[a-z0-9.-]+)(?::[0-9]+)?/"
+    r"|(?:[^@/:?#\\\s]*@)?(?P<scp_host>[a-z0-9.-]+):(?!//))(?P<path>[a-z0-9._~/+-]+)")
+
+
+def _origin_repository(url: str) -> str:
+    """``host/path`` in lower case and without ``.git``, or empty for any other origin.
+
+    `normalize_repo` labels a stack for people. This decides who gets a value, so it
+    is stricter.
+    """
+    # Lowercasing turns a few other letters into ASCII ones, so check that first.
+    match = _ORIGIN_URL.fullmatch(url.strip().lower()) if url.isascii() else None
+    path = match["path"].strip("/").removesuffix(".git") if match else ""
+    return f"{match['host'] or match['scp_host']}/{path}" if path else ""
 
 
 def _source_repository(validated: dict) -> str:
@@ -107,7 +124,6 @@ def _source_repository(validated: dict) -> str:
     """
     import subprocess
     from sandbox.core import _remote as remote
-    from sandbox.hosting.lifetime.naming import normalize_repo
 
     def git(*arguments):
         return subprocess.run(["git", *arguments], cwd=str(folder), env=remote.git_environment(),
@@ -133,12 +149,8 @@ def _source_repository(validated: dict) -> str:
     except (OSError, subprocess.SubprocessError):
         return ""
     # Git fetches from the first URL and pushes to all of them, so they must agree.
-    origins = set()
-    for url in found.stdout.lower().split("\0")[:-1] if found.returncode == 0 else ():
-        scheme, separator, _rest = url.strip().partition("://")
-        origins.add("" if separator and scheme not in _REPOSITORY_SCHEMES else normalize_repo(url))
-    origin = origins.pop() if len(origins) == 1 else ""
-    return "" if origin.startswith("local:") else origin
+    origins = {_origin_repository(url) for url in found.stdout.split("\0")[:-1]} if found.returncode == 0 else ()
+    return next(iter(origins)) if len(origins) == 1 else ""
 
 
 def _service(validated: dict):

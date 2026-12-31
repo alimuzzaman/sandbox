@@ -219,7 +219,14 @@ def _open_log(path, *, tighten=False):
     parent = os.open(selected.anchor, directory_flags)
     try:
         for component in selected.parts[1:-1]:
-            following = os.open(component, directory_flags, dir_fd=parent)
+            try:
+                following = os.open(component, directory_flags, dir_fd=parent)
+            except FileNotFoundError:
+                if not tighten:
+                    raise
+                # The first apply of a target can roll back before its folder exists.
+                os.mkdir(component, 0o755, dir_fd=parent)
+                following = os.open(component, directory_flags, dir_fd=parent)
             os.close(parent)
             parent = following
         descriptor = os.open(selected.name,

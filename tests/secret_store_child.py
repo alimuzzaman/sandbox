@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import signal
 import sys
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -23,9 +24,10 @@ from sandbox.secrets.stores.worker import StoreWorker, main             # noqa: 
 
 
 class State:
-    """The shared file, locked for one exchange at a time."""
+    """The shared file, locked for one exchange at a time and never left half written."""
 
     def __enter__(self) -> dict:
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         self.stream = open(STATE, "r+", encoding="utf-8")
         fcntl.flock(self.stream, fcntl.LOCK_EX)
         self.data = json.load(self.stream)
@@ -36,6 +38,7 @@ class State:
         self.stream.truncate()
         json.dump(self.data, self.stream)
         self.stream.close()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
 
 
 class KeyStore:
@@ -102,6 +105,8 @@ def exchange(state: dict, worker: StoreWorker, method: str, target: str, body) -
             items[name] = {"id": "other-" + name, "version": 1, "value": "synthetic-other-writer"}
         if method == "POST" and name in items:
             return answer(400, {"message": f"Secret '{name}' already exists"})
+        if behavior == "deleted_first":
+            items.pop(name, None)
         if method == "PATCH" and name not in items:
             return answer(404, {"message": "Secret not found"})
         if behavior == "dropped":
@@ -111,6 +116,12 @@ def exchange(state: dict, worker: StoreWorker, method: str, target: str, body) -
                        "value": data["secretValue"].strip()}
         if behavior == "lost_answer":
             raise base._Uncertain("operation_timeout")
+        if behavior == "overwritten":
+            items[name] = {**items[name], "version": old["version"] + 2, "value": "synthetic-later-writer"}
+        if behavior == "unreadable":
+            state["script"][name] = "broken"
+    if behavior == "broken":
+        return answer(500, {"message": "synthetic"})
     if name not in items:
         return answer(404, {"message": "Secret not found"})
     record = {"id": items[name]["id"], "version": items[name]["version"], "secretKey": name,
@@ -122,6 +133,10 @@ def exchange(state: dict, worker: StoreWorker, method: str, target: str, body) -
             record.update(secretValueHidden=True, secretValue="<hidden-by-infisical>")
         if behavior == "elsewhere":
             record["secretPath"] = "/elsewhere"
+        if behavior == "moves":
+            items[name]["version"] += 1
+        if behavior == "vanishes":
+            del items[name]
     return answer(200, {"secret": record})
 
 

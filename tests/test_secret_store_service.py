@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 from sandbox.secrets.models import SecretBrokerError
-from tests.secret_store_support import CREATE_ONLY_STORE, OPEN_STORE, Machine
+from sandbox.secrets.ownership.protocol import ProtocolError, WorkerError
+from sandbox.secrets.stores.broker import StoreSession
+from sandbox.secrets.stores.config import load_stores
+from tests.secret_store_support import CREATE_ONLY_STORE, OPEN_STORE, ChildAdapter, Machine
 
 
 class StoreCase(unittest.TestCase):
@@ -112,6 +118,54 @@ class Saving(StoreCase):
         self.assertEqual(self.machine.stored("project-p", "/shared"), {"NEW_KEY": value})
         self.assertEqual([r[0] for r in self.machine.requests()].count("post"), 1)
 
+    def test_an_accepted_save_that_cannot_be_confirmed_is_not_a_success(self) -> None:
+        for behavior in ("overwritten", "unreadable"):
+            for intent in ("create", "replace"):
+                with self.subTest(behavior=behavior, intent=intent):
+                    self.machine.change(script={}, items={})
+                    if intent == "replace":
+                        self.save()
+                    self.machine.change(script={"NEW_KEY": behavior})
+                    self.refused("store_unconfirmed", self.save, intent=intent)
+
+    def test_a_key_deleted_right_before_the_update_is_reported_as_missing(self) -> None:
+        self.save()
+        self.machine.change(script={"NEW_KEY": "deleted_first"})
+        error = self.refused("intent_conflict", self.save, intent="replace")
+        self.assertIn("does not have this key", str(error))
+
+    def test_the_worker_compares_the_revision_again(self) -> None:
+        _value, saved = self.save()
+        self.machine.requests()
+        self.machine.change(script={"NEW_KEY": "moves"})
+        self.refused("revision_conflict", self.save, intent="replace",
+                     expected_revision=saved["revision"])
+        self.assertEqual([request[0] for request in self.machine.requests()],
+                         ["login", "get", "get", "revoke"])
+
+    def test_a_broken_answer_after_the_request_is_uncertain(self) -> None:
+        original = StoreSession._require_channel
+
+        class Broken:
+            def __init__(self, channel) -> None:
+                self.channel = channel
+
+            def __getattr__(self, name):
+                return getattr(self.channel, name)
+
+            def recv_json(self, *expected):
+                self.channel.recv_json(*expected)
+                raise ProtocolError()
+        with patch.object(StoreSession, "_require_channel", lambda session: Broken(original(session))):
+            self.refused("store_unconfirmed", self.save)
+        self.assertEqual([r[0] for r in self.machine.requests()].count("post"), 1)
+
+    def test_a_reference_must_be_a_file(self) -> None:
+        with patch.object(self.service._secrets, "_is_provider_source", lambda _source: True):
+            self.refused("update_denied", self.service.set, "personal", "/asb", "NEW_KEY",
+                         reference=("vault", "NEW_KEY"))
+        self.assertEqual(self.machine.requests(), [])
+
     def test_an_unreachable_server_saves_nothing_anywhere(self) -> None:
         self.machine.change(down=True)
         before = self.machine.personal.read_bytes()
@@ -198,6 +252,45 @@ class Limits(StoreCase):
         self.assertTrue(self.machine.holds_no_value(self.machine.audit()))
 
 
+class Worker(StoreCase):
+    """The worker does not trust the process that started it."""
+
+    def session(self, store: str, capability: str, names=("NEW_KEY",)) -> StoreSession:
+        grant = load_stores(self.machine.home)[store].grant(
+            capability, "/shared", tuple(names), home=self.machine.home)
+        return ChildAdapter(self.machine.state_file).open_session(grant, deadline=time.time() + 20)
+
+    def test_a_request_outside_the_grant_never_reaches_the_server(self) -> None:
+        def save(name="NEW_KEY", intent="create"):
+            return {"op": "save", "name": name, "intent": intent, "skipUnchanged": False,
+                    "expected": None}
+        cases = {
+            "replace in a create-only store": ("office", "write", save(intent="replace")),
+            "save with a reading login": ("personal", "read", save()),
+            "read with a saving login": ("personal", "write", {"op": "read", "names": ["NEW_KEY"]}),
+            "a name that was not granted": ("personal", "write", save(name="OTHER")),
+            "an operation that does not exist": ("personal", "read", {"op": "list"}),
+        }
+        for name, (store, capability, frame) in cases.items():
+            with self.subTest(case=name):
+                with self.session(store, capability) as session:
+                    channel = session._require_channel()
+                    with self.assertRaises((ProtocolError, WorkerError)):
+                        channel.send_json(frame)
+                        if frame["op"] == "save":
+                            channel.send_value(bytearray(b"synthetic"))
+                        channel.recv_json("saved")
+                    session._broken = True
+                self.assertLessEqual({request[0] for request in self.machine.requests()},
+                                     {"login", "revoke"})
+
+    def test_one_session_saves_a_name_once(self) -> None:
+        with self.session("personal", "write") as session:
+            options = dict(intent="create", skip_unchanged=False, expected=None)
+            self.assertEqual(session.save("NEW_KEY", bytearray(b"synthetic"), **options)[0], "created")
+            self.refused("authority_mismatch", session.save, "NEW_KEY", bytearray(b"synthetic"), **options)
+
+
 class Using(StoreCase):
     def test_a_name_check_does_not_read_a_value(self) -> None:
         self.save()
@@ -220,6 +313,25 @@ class Using(StoreCase):
         self.refused("exact_length_denied", self.service.inspect, "personal", "/shared", ["NEW_KEY"],
                      mode="metadata", exact_length=True)
 
+    def test_metadata_uses_one_login_and_shows_a_failed_sign_out(self) -> None:
+        self.save()
+        self.machine.requests()
+        self.machine.change(revoke_fails=True)
+        result = self.service.inspect("personal", "/shared", ["NEW_KEY"], mode="metadata")
+        self.assertFalse(result["login_closed"])
+        self.assertEqual([request[0] for request in self.machine.requests()],
+                         ["login", "get", "get", "revoke"])
+
+    def test_a_key_that_vanishes_during_a_look_is_missing(self) -> None:
+        self.save()
+        self.save(key="OTHER")
+        self.machine.change(script={"NEW_KEY": "vanishes"})
+        result = self.service.inspect("personal", "/shared", ["NEW_KEY", "OTHER"], mode="metadata")
+        self.assertEqual([(entry["key"], entry["state"], "length_bucket" in entry)
+                          for entry in result["entries"]],
+                         [("NEW_KEY", "missing", False), ("OTHER", "present", True)])
+        self.assertEqual(result["count"], 1)
+
     def test_a_shape_check_reads_one_key(self) -> None:
         self.save()
         result = self.service.validate("personal", "/shared", "NEW_KEY", "opaque-token-v1")
@@ -231,10 +343,11 @@ class Using(StoreCase):
         first, _ = self.save(key="FIRST")
         second, _ = self.save(key="SECOND")
         self.save(key="THIRD")
-        code = ("import os; print(os.environ['ONE'], os.environ['SECOND'], "
-                "len(os.environ['ONE']), 'THIRD' in os.environ)")
-        result = self.service.run("personal", "/shared", [("FIRST", "ONE"), ("SECOND", "SECOND")],
-                                  [sys.executable, "-I", "-c", code])
+        code = ("import os; print(os.environ['ONE'], os.environ['SECOND'], len(os.environ['ONE']), "
+                "'THIRD' in os.environ or 'SYNTHETIC_PARENT_NAME' in os.environ)")
+        with patch.dict(os.environ, {"SYNTHETIC_PARENT_NAME": "1"}):
+            result = self.service.run("personal", "/shared", [("FIRST", "ONE"), ("SECOND", "SECOND")],
+                                      [sys.executable, "-I", "-c", code])
         self.assertTrue(self.machine.holds_no_value(result))
         self.assertIn(f"{len(first)} False", result["result"]["output"])
         self.assertNotIn(second, result["result"]["output"])
@@ -245,6 +358,9 @@ class Using(StoreCase):
         run = self.service.run
         self.refused("destination_denied", run, "personal", "/shared", [("NEW_KEY", "LD_PRELOAD")], ["true"])
         self.refused("command_invalid", run, "personal", "/shared", [("NEW_KEY", "A")], [])
+        for limits in ({"timeout_seconds": 0}, {"timeout_seconds": 1_801}, {"max_output_bytes": 0}):
+            self.refused("command_invalid", run, "personal", "/shared", [("NEW_KEY", "A")], ["true"],
+                         **limits)
         with self.assertRaises(SecretBrokerError):
             run("personal", "/shared", [("NEW_KEY", "A")], ["sudo", "true"])
         self.assertEqual(self.machine.requests(), [])
@@ -292,6 +408,15 @@ class Logins(StoreCase):
                      lambda _store, names: dict.fromkeys(names, same), approve=lambda _store: None)
         self.assertEqual(self.machine.state()["logins"], {})
 
+    def test_a_damaged_login_does_not_replace_a_good_one(self) -> None:
+        before = self.machine.state()["logins"]
+        for damaged in ("tab\tinside", "\x1b[A", "two words", "x" * 4_097, ""):
+            with self.subTest(length=len(damaged)):
+                self.refused("input_invalid", self.service.login, "personal",
+                             lambda _store, _names: {"read": "synthetic", "write": damaged},
+                             approve=lambda _store: None)
+        self.assertEqual(self.machine.state()["logins"], before)
+
     def test_a_store_for_reading_keeps_one_login(self) -> None:
         clients = self.machine.state()["clients"]
         result = self.service.login("live", lambda store, names: {
@@ -305,6 +430,11 @@ class Logins(StoreCase):
         result = self.service.check("personal")
         self.assertEqual((result["ok"], result["logins"]),
                          (False, {"read": "ready", "write": "authentication_denied"}))
+        self.assertEqual([(event["phase"], event["decision"], event["reason_code"])
+                          for event in self.machine.audit()],
+                         [("intent", "requested", None), ("outcome", "succeeded", None),
+                          ("intent", "requested", None),
+                          ("outcome", "failed", "authentication_denied")])
 
     def test_the_list_shows_the_registration(self) -> None:
         stores = {store["store"]: store for store in self.service.registered()["stores"]}

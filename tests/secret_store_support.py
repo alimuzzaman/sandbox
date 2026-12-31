@@ -91,7 +91,7 @@ class Machine:
             "items": {}, "script": {}, "clients": clients, "logins": {}, "requests": [],
             "down": False, "locked": False, "revoke_fails": False, "no_folder": []}))
         self.key_store = KeyStore(self)
-        self.approvals: list[tuple] = []
+        self.sources: dict = {}
         self.sign_in()
 
     def __repr__(self) -> str:
@@ -134,7 +134,7 @@ class Machine:
     def secrets(self) -> SecretService:
         runtime = self.home / "runtime" / "secrets"
         return SecretService(
-            SourceRegistry(self.project, {}, personal_path=self.personal),
+            SourceRegistry(self.project, self.sources, personal_path=self.personal),
             SecretAudit(runtime / "audit.jsonl"), revision_key_path=runtime / "revision.key")
 
     def service(self, *, confirm=None) -> StoreService:

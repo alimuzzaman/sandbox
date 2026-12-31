@@ -90,7 +90,9 @@ copying from a store into a file, deleting, and listing the names that a store h
 - A store for production should have no saving login. Without `writeClientId`
   the device cannot save there at all.
 - `--if-revision` is checked again right before the update, but another writer can still
-  come in between. The read-back then reports `store_unconfirmed`.
+  come in between. Our update then replaces that value and reports `updated`. Only a writer
+  that comes after our update, before the read-back, shows up, as `store_unconfirmed`.
+- A store belongs to the machine: only `--from-ref` may load the project's config.
 - A revision is made with the device's own key. It means nothing on another device.
 - `build_store_service` must run before a value is read from stdin. It can start the
   command again in `.cli-venv`, and a pipe can be read only once.

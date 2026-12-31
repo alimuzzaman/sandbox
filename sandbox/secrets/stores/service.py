@@ -15,7 +15,9 @@ from sandbox.secrets.models import MAX_OUTPUT_BYTES, MAX_SELECTED_KEYS, SecretBr
 from sandbox.secrets.ownership.models import canonical_json
 from sandbox.secrets.ownership.protocol import wipe
 from sandbox.secrets.policy import metadata, validate, validate_destination
-from sandbox.secrets.runner import refuse_escalation, run_with_secrets, validate_child_request
+from sandbox.secrets.runner import (
+    refuse_escalation, run_with_secrets, validate_child_limits, validate_child_request,
+)
 from sandbox.secrets.service import SecretService, generated_value
 from sandbox.secrets.writer import load_revision_key, opaque_revision
 
@@ -25,6 +27,7 @@ from .models import STORE_NAME_PATTERN, SecretStore, StoreGrant
 
 
 MAX_WORK_SECONDS = 300
+MAX_LOGIN_CHARS = 4_096
 _INTENTS = ("create", "replace")
 # What the server did instead of saving. Nothing is in the store after any of them,
 # apart from ``unconfirmed``, where only a new look can tell.
@@ -125,14 +128,15 @@ class StoreService:
         if missing is not None:
             raise SecretBrokerError(
                 "key_missing", f"the store does not have the key {missing} in {folder}")
-        texts = {}
+        return self._texts(values), places, closed
+
+    @staticmethod
+    def _texts(values: Mapping[str, bytearray]) -> dict[str, str]:
         try:
-            for name in names:
-                texts[name] = bytes(values[name]).decode("utf-8")
+            return {name: bytes(buffer).decode("utf-8") for name, buffer in values.items()}
         finally:
             for buffer in values.values():
                 wipe(buffer)
-        return texts, places, closed
 
     def _revision(self, store: SecretStore, folder: str, name: str, place: list | None) -> str | None:
         if place is None:
@@ -160,10 +164,14 @@ class StoreService:
         def perform(correlation):
             logins = {capability: self._login_state(store, capability)
                       for capability in self.capabilities(store)}
-            ready = all(state == "ready" for state in logins.values())
-            return {**success("store_check", store=store.name, logins=logins,
-                              correlation_id=correlation), "ok": ready}
+            return self._login_answer("store_check", store, logins, correlation)
         return self._operate("store_check", store, None, (), perform)
+
+    @staticmethod
+    def _login_answer(operation: str, store: SecretStore, logins: dict, correlation: str) -> dict:
+        problem = next((state for state in logins.values() if state != "ready"), None)
+        return {**success(operation, store=store.name, logins=logins, reason_code=problem,
+                          correlation_id=correlation), "ok": problem is None}
 
     def _login_state(self, store: SecretStore, capability: str) -> str:
         try:
@@ -193,14 +201,18 @@ class StoreService:
                 if set(logins) != set(wanted) or len(set(logins.values())) != len(wanted):
                     raise SecretBrokerError(
                         "input_invalid", "give one different client secret for each login")
+                # Checked before the first one is kept: it replaces a login that may work.
+                if any(not isinstance(login, str) or not 1 <= len(login) <= MAX_LOGIN_CHARS
+                       or not login.isascii() or not login.isprintable() or " " in login
+                       for login in logins.values()):
+                    raise SecretBrokerError(
+                        "input_invalid", "a client secret is one word without control characters")
                 for capability in wanted:
                     self._keep(grants[capability], logins[capability])
             finally:
                 logins.clear()
             states = {capability: self._login_state(store, capability) for capability in wanted}
-            return {**success("store_login", store=store.name, logins=states,
-                              correlation_id=correlation),
-                    "ok": all(state == "ready" for state in states.values())}
+            return self._login_answer("store_login", store, states, correlation)
         return self._operate("store_login", store, None, (), perform)
 
     def _keep(self, grant: StoreGrant, login: str) -> None:
@@ -212,12 +224,9 @@ class StoreService:
             self._credentials.put(grant, login, intent="replace")
 
     # -- save -------------------------------------------------------------
-    def set(self, name: str, folder: str | None, key: str, value: str | None = None, *,
-            intent: str = "create", expected_revision: str | None = None,
-            validation_profile: str | None = None, skip_unchanged: bool = False,
-            input_channel: str = "tty", reference: tuple[str, str] | None = None,
-            generator: str | None = None) -> dict:
-        """Save one value: given, copied from a file source, or generated here."""
+    def writable(self, name: str, folder: str | None, key: str, intent: str
+                 ) -> tuple[SecretStore, str, str]:
+        """The store, folder and key of one save, or the reason why it cannot happen."""
         store = self.store(name)
         place = self._folder(store, folder)
         key, = _names((key,))
@@ -228,6 +237,15 @@ class StoreService:
         if intent not in store.operations:
             raise SecretBrokerError(
                 "store_operation_denied", f"this store is not registered to {intent} keys")
+        return store, place, key
+
+    def set(self, name: str, folder: str | None, key: str, value: str | None = None, *,
+            intent: str = "create", expected_revision: str | None = None,
+            validation_profile: str | None = None, skip_unchanged: bool = False,
+            input_channel: str = "tty", reference: tuple[str, str] | None = None,
+            generator: str | None = None) -> dict:
+        """Save one value: given, copied from a file source, or generated here."""
+        store, place, key = self.writable(name, folder, key, intent)
         if sum(item is not None for item in (value, reference, generator)) != 1:
             raise SecretBrokerError("input_invalid", "give exactly one source for the value")
         if value is not None and (not isinstance(value, str) or not value):
@@ -302,19 +320,28 @@ class StoreService:
         if exact_length:
             raise SecretBrokerError("exact_length_denied", "a store does not give the exact length")
 
+        def look(session):
+            places = {key: session.probe(key) for key in names}
+            texts = {}
+            while mode == "metadata" and not texts:
+                present = tuple(key for key in names if places[key] is not None)
+                if not present:
+                    break
+                values, found, missing = session.fetch(present)
+                if missing is not None:
+                    places[missing] = None    # Deleted since the probe; read the others.
+                    continue
+                texts = self._texts(values)
+                places.update(found)
+            try:
+                return places, {key: metadata(key, text) for key, text in texts.items()}
+            finally:
+                texts.clear()
+
         def perform(correlation):
-            places, closed = self._with_session(
-                self._grant(store, "read", place, names),
-                lambda session: {key: session.probe(key) for key in names})
+            (places, shapes), closed = self._with_session(
+                self._grant(store, "read", place, names), look)
             present = tuple(key for key in names if places[key] is not None)
-            shapes = {}
-            if mode == "metadata" and present:
-                texts, places_read, closed = self._fetch(store, place, present)
-                try:
-                    shapes = {key: metadata(key, texts[key]) for key in present}
-                finally:
-                    texts.clear()
-                places = {**places, **places_read}
             entries = [{"key": key, "state": "missing"} if places[key] is None else
                        {"key": key, "state": "present", **shapes.get(key, {}),
                         "revision": self._revision(store, place, key, places[key])}
@@ -352,6 +379,7 @@ class StoreService:
         # A command that cannot start must not cost a login and a read.
         validate_child_request(argv, {destination: "x" for destination in destinations})
         refuse_escalation(argv)
+        validate_child_limits(timeout_seconds, max_output_bytes)
 
         def perform(correlation):
             texts, _places, closed = self._fetch(store, place, names)

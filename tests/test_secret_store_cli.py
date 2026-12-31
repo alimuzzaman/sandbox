@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 from sandbox.commands import secrets as command
 from sandbox.secrets.models import SecretBrokerError
+from sandbox.secrets.remote_copy import RemoteEgressAnswer, egress_fingerprint
 from sandbox.secrets.stores import service as store_service
 from tests.secret_store_support import CREATE_ONLY_STORE, ChildAdapter, Machine
 
@@ -41,6 +42,7 @@ class CommandCase(unittest.TestCase):
             return original(secrets, stores, adapter=ChildAdapter(self.machine.state_file), **options)
         for target in (
                 patch("sandbox.core._paths.BASE", self.machine.home),
+                patch("sandbox.core._secrets.secret_file", lambda: self.machine.personal),
                 patch.object(command, "_service", lambda _project: self.machine.secrets()),
                 patch.object(store_service, "StoreService", synthetic),
                 patch("sandbox.secrets.credentials.manifest.create_credential_store",
@@ -102,15 +104,56 @@ class Commands(CommandCase):
             self.result("set", "--store", "office", "NEW_KEY", "--stdin")
         self.assertEqual(order, ["prepare", "read"])
 
+    def test_a_typed_value_is_asked_for_only_when_it_can_be_saved(self) -> None:
+        asked = []
+        with patch.object(command, "_tty_secret", lambda prompt: asked.append(prompt) or self.machine.value()):
+            for argv, code in ((("personal", "NEW_KEY"), "store_folder_required"),
+                               (("office", "lower"), "key_invalid"),
+                               (("office", "NEW_KEY", "--replace-only"), "store_operation_denied"),
+                               (("live", "NEW_KEY"), "store_read_only")):
+                with self.subTest(code=code):
+                    self.assertEqual(self.error("set", "--store", *argv), code)
+            self.assertEqual(asked, [])
+            self.assertEqual(self.result("set", "--store", "office", "NEW_KEY")["action"], "created")
+        self.assertEqual(asked, ["New value for NEW_KEY: "])
+        self.assertEqual(self.machine.audit()[-1]["input_channel"], "tty")
+
+    def test_the_project_of_the_current_directory_does_not_matter(self) -> None:
+        """A store belongs to the machine; only a reference may load the project."""
+        with patch.object(command, "_service", side_effect=AssertionError("loaded a project")):
+            self.assertTrue(self.result("store", "list")["ok"])
+            self.assertTrue(self.result("store", "check", "office")["ok"])
+            self.assertTrue(self.result("set", "--store", "office", "NEW_KEY", "--stdin",
+                                        stdin=b"synthetic")["ok"])
+            self.assertTrue(self.result("inspect", "--store", "office", "--key", "NEW_KEY")["ok"])
+
+    def test_a_command_that_runs_too_long_ends_with_124(self) -> None:
+        self.result("set", "--store", "office", "NEW_KEY", "--stdin", stdin=b"synthetic")
+        code, text = self.run_command(
+            "run", "--store", "office", "--key", "NEW_KEY", "--timeout-seconds", "1", "--",
+            sys.executable, "-I", "-c", "import time; time.sleep(30)")
+        self.assertEqual(code, 124)
+        self.assertIn("child_timed_out", text)
+
     def test_wrong_combinations_are_refused_before_any_sign_in(self) -> None:
         for argv in (("inspect", "--store", "personal", "--key", "A", "--folder", "/shared",
                       "--remote", "box"),
+                     ("inspect", "--store", "office", "--key", "A", "--request-id", "r1"),
+                     ("inspect", "--store", "office", "--key", "A", "--timeout", "60"),
+                     ("inspect", "--store", "office", "--key", "A", "--target-project-dir", "/srv/app"),
                      ("inspect", "--source", "personal", "--folder", "/shared"),
                      ("set", "--store", "office", "A", "--local-only")):
             with self.subTest(argv=argv):
                 self.assertEqual(self.error(*argv), "option_conflict")
         code, text = self.run_command("run", "--store", "office", "--key", "A", "--session", "--", "true")
         self.assertIn("option_conflict", text)
+        code, text = self.run_command("run", "--store", "office", "--ownership-profile", "p",
+                                      "--ownership-key", "A", "--", "true")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.error("inspect", "--store", "office", "--key", "A", "--mode", "masked"),
+                         "mode_invalid")
+        self.assertEqual(self.error("inspect", "--store", "office", "--key", "A", "--exact-length"),
+                         "exact_length_denied")
         self.assertEqual(self.error("inspect", "--store", "office"), "selection_invalid")
         self.assertEqual(self.error("set", "--store", "nothing", "A", "--stdin", stdin=b"x"),
                          "store_unknown")
@@ -156,6 +199,39 @@ class PersonalFile(CommandCase):
         self.assertEqual(self.result("set", "--source", "personal", "NEW_KEY", "--stdin", "--local-only",
                                      stdin=b"synthetic")["action"], "created")
 
+    def test_a_key_from_another_machine_follows_the_same_rule(self) -> None:
+        value = self.machine.value()
+        asked = []
+
+        class Origin:
+            def get(self, request, nonce):
+                asked.append(request.key)
+                return RemoteEgressAnswer(value, egress_fingerprint(nonce, value))
+        copy = ("copy", "--from-remote", "box", "--source", "there", "--to", "personal", "--key")
+        with patch.object(command, "_copy_sink", lambda _remote: Origin()):
+            self.assertEqual(self.error(*copy, "FAR_KEY"), "store_preferred")
+            self.assertEqual(asked, [])
+            self.assertTrue(self.result(*copy, "FAR_KEY", "--local-only")["ok"])
+            self.assertTrue(self.result(*copy, "LOCAL_KEY", "--replace-only")["ok"])
+            self.assertEqual(self.error("copy", "--source", "personal", "--key", "LOCAL_KEY", "--remote",
+                                        "box", "--target-source", "personal", "--local-only"),
+                             "input_invalid")
+
+    def test_nothing_changes_without_a_registration(self) -> None:
+        (self.machine.home / "secret-stores.json").unlink()
+        self.assertEqual(self.result("set", "--source", "personal", "NEW_KEY", "--stdin",
+                                     stdin=b"synthetic")["action"], "created")
+        self.assertEqual(self.result("store", "list")["stores"], [])
+        self.assertEqual(self.error("inspect", "--store", "office", "--key", "A"), "store_unknown")
+
+    def test_a_project_file_is_not_affected(self) -> None:
+        file = self.machine.project / ".env.local"
+        file.write_text("OLD_KEY='synthetic'\n", encoding="utf-8")
+        file.chmod(0o600)
+        self.machine.sources = {"project-env": {"path": ".env.local", "format": "dotenv"}}
+        self.assertEqual(self.result("set", "--source", "project-env", "NEW_KEY", "--stdin",
+                                     stdin=b"synthetic")["action"], "created")
+
     def test_nothing_changes_without_a_store_that_takes_new_keys(self) -> None:
         self.machine.register({"office": {**CREATE_ONLY_STORE, "operations": ["replace"]}})
         self.assertEqual(self.result("set", "--source", "personal", "NEW_KEY", "--stdin",
@@ -178,6 +254,28 @@ class OwnersWord(CommandCase):
                              "approval_human_only")
         self.assertEqual(self.machine.state()["logins"], {})
 
+    def test_a_save_that_needs_the_owner_is_refused_without_a_terminal(self) -> None:
+        self.machine.register({"office": {**CREATE_ONLY_STORE, "confirmWrites": True}})
+        self.machine.sign_in()
+        with patch.object(command, "_controlling_tty", side_effect=OSError("no terminal")):
+            self.assertEqual(self.error("set", "--store", "office", "NEW_KEY", "--stdin",
+                                        stdin=b"save\nsave\n"[:5]), "approval_human_only")
+        self.assertEqual(self.machine.requests(), [])
+
+    def test_hidden_prompts_take_both_secrets(self) -> None:
+        clients = self.machine.state()["clients"]
+        self.machine.change(logins={})
+        prompts = []
+
+        def typed(prompt):
+            prompts.append(prompt)
+            return clients["personal-reader" if "reading" in prompt else "personal-writer"]
+        with patch.object(command, "_owner_types", lambda *_words: None), \
+                patch.object(command, "_tty_secret", typed):
+            self.assertTrue(self.result("store", "login", "personal")["ok"])
+        self.assertEqual(prompts, ["Client secret of the reading login: ",
+                                   "Client secret of the saving login: "])
+
     def test_the_owner_approves_the_login_and_stdin_gives_both_secrets(self) -> None:
         clients = self.machine.state()["clients"]
         lines = f"{clients['personal-reader']}\n{clients['personal-writer']}\n".encode()
@@ -187,6 +285,8 @@ class OwnersWord(CommandCase):
             result = self.result("store", "login", "personal", "--stdin", stdin=lines)
             self.assertEqual(self.error("store", "login", "personal", "--stdin", stdin=lines + b"more\n"),
                              "input_invalid")
+            self.assertEqual(self.error("store", "login", "personal", "--stdin",
+                                        stdin=b"first\x0bsecond\n"), "input_invalid")
         self.assertEqual(result["logins"], {"read": "ready", "write": "ready"})
         self.assertEqual(said[0][0], "personal")
         text = "\n".join(said[0])
@@ -224,6 +324,26 @@ class OwnersWord(CommandCase):
         _pid, status = os.waitpid(child, 0)
         os.close(terminal)
         return os.waitstatus_to_exitcode(status), shown
+
+    def test_a_background_job_cannot_approve(self) -> None:
+        child, terminal = pty.fork()
+        if child == 0:
+            worker = os.fork()
+            if worker == 0:
+                code = 9
+                try:
+                    os.setpgid(0, 0)
+                    command._owner_types("office", "Synthetic question")
+                    code = 0
+                except SecretBrokerError as exc:
+                    code = 2 if exc.code == "approval_human_only" else 1
+                finally:
+                    os._exit(code)
+            os._exit(os.waitstatus_to_exitcode(os.waitpid(worker, 0)[1]))
+        os.write(terminal, b"office\n")
+        threading.Thread(target=self._drain, args=(terminal,), daemon=True).start()
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 2)
+        os.close(terminal)
 
     @staticmethod
     def _drain(terminal: int) -> None:

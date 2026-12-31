@@ -259,6 +259,8 @@ class StoreWorker(_Worker):
                     and isinstance(data.get("message"), str)
                     and data["message"].startswith(f"Secret '{name}' already exists")):
                 return "exists"
+            if status == 404 and intent == "replace":
+                return "missing"    # It was there a moment ago: the item or its folder is gone.
             return _REFUSED.get(status, "unknown")
         finally:
             fields.clear()

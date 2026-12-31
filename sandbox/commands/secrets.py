@@ -331,6 +331,18 @@ def _service(project_dir: str):
     )
 
 
+def _machine_service():
+    """The broker of this machine alone: audit, revision key and the personal file.
+
+    A store belongs to the machine, so the project of the current directory must not
+    decide whether a store command works.
+    """
+    from sandbox.core._paths import BASE
+    from sandbox.core._secrets import secret_file
+    return build_secret_service(project_root=BASE, config=None, personal_path=secret_file(),
+                                runtime_root=BASE / "runtime")
+
+
 def _emit(payload: dict, as_json: bool) -> None:
     payload = redact_structure(payload)
     if not isinstance(payload, dict):
@@ -404,7 +416,8 @@ _LOGIN_NAMES = {"read": "reading login", "write": "saving login"}
 def _stdin_logins(count: int) -> list[str]:
     """Exactly ``count`` non-empty lines; nothing about them is ever shown."""
     raw = sys.stdin.buffer.read(MAX_VALUE_BYTES + 1)
-    lines = raw.decode("ascii", errors="replace").splitlines()
+    lines = raw.decode("ascii", errors="replace").removesuffix("\n").split("\n")
+    lines = [line.removesuffix("\r") for line in lines]
     if len(raw) > MAX_VALUE_BYTES or len(lines) != count or any(
             not line or not line.isascii() or not line.isprintable() for line in lines):
         raise SecretBrokerError(
@@ -465,15 +478,18 @@ def _store_command(args) -> int:
     """Everything that names a secret store (decision 0034)."""
     from sandbox.core._paths import BASE
     from sandbox.secrets.stores.service import build_store_service
-    if getattr(args, "remote", None) is not None:
-        raise SecretBrokerError("option_conflict", "--remote does not work with --store")
+    if any(getattr(args, name, None) is not None
+           for name in ("remote", "request_id", "timeout", "target_project_dir")):
+        raise SecretBrokerError(
+            "option_conflict", "--remote and its options do not work with --store")
     if args.action == "run" and (args.session or args.lifetime_seconds is not None):
         raise SecretBrokerError("option_conflict", "--session does not work with --store")
     if getattr(args, "local_only", False):
         raise SecretBrokerError("option_conflict", "--local-only is for the personal file only")
     listing = args.action == "store" and args.store_action == "list"
-    service = build_store_service(_service(args.project_dir), home=BASE, confirm=_approve_save,
-                                  sign_in=not listing)
+    # Only a reference can name a source that the project registers.
+    secrets = _service(args.project_dir) if getattr(args, "from_ref", None) else _machine_service()
+    service = build_store_service(secrets, home=BASE, confirm=_approve_save, sign_in=not listing)
     if args.action == "store":
         if listing:
             payload = service.registered()
@@ -504,7 +520,8 @@ def _store_command(args) -> int:
         elif args.generate:
             options["generator"] = args.generate
         else:
-            service.store(args.store)    # A wrong name must not cost the person a typed value.
+            # A wrong name, folder or option must not cost the person a typed value.
+            service.writable(args.store, args.folder, args.key, options["intent"])
             options["value"] = _stdin_secret() if args.stdin else _tty_secret(
                 f"New value for {args.key}: ")
             options["input_channel"] = "stdin" if args.stdin else "tty"
@@ -1174,6 +1191,7 @@ def _copy(service, args) -> dict:
     misplaced = [flag for flag, value in (
         ("--to", getattr(args, "to_source", None)),
         ("--source-project-dir", getattr(args, "source_project_dir", None)),
+        ("--local-only", getattr(args, "local_only", False) or None),
     ) if value is not None]
     if misplaced:
         raise SecretBrokerError("input_invalid",

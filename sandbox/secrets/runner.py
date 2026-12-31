@@ -425,6 +425,16 @@ def run_with_secret(
     )
 
 
+def validate_child_limits(timeout_seconds: int, max_output_bytes: int) -> None:
+    """Check the bounds of one child before anything is read for it."""
+    if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) \
+            or not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
+        raise SecretBrokerError("command_invalid", "secret use timeout must be between 1 and 1800 seconds")
+    if not isinstance(max_output_bytes, int) or isinstance(max_output_bytes, bool) \
+            or not 1 <= max_output_bytes <= MAX_OUTPUT_BYTES:
+        raise SecretBrokerError("command_invalid", "secret use output limit is invalid")
+
+
 def run_with_secrets(
     argv: Sequence[str],
     *,
@@ -434,12 +444,7 @@ def run_with_secrets(
 ) -> RunResult:
     validate_child_request(argv, secrets)
     refuse_escalation(argv)
-    if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) \
-            or not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
-        raise SecretBrokerError("command_invalid", "secret use timeout must be between 1 and 1800 seconds")
-    if not isinstance(max_output_bytes, int) or isinstance(max_output_bytes, bool) \
-            or not 1 <= max_output_bytes <= MAX_OUTPUT_BYTES:
-        raise SecretBrokerError("command_invalid", "secret use output limit is invalid")
+    validate_child_limits(timeout_seconds, max_output_bytes)
 
     environment = minimal_environment_values(secrets)
     redactor = StreamingRedactor(tuple(value.encode() for value in secrets.values()))

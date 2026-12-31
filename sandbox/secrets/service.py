@@ -420,9 +420,12 @@ class SecretService:
         # A session ends successfully for one of several bounded reasons; the
         # outcome carries it in the existing reason_code field.
         success_reason = result.get("reason_code") if isinstance(result, dict) else None
+        # A check that ran and found a problem answers ``ok: false`` without raising.
+        decision = ("failed" if isinstance(result, dict) and result.get("ok") is False
+                    else "succeeded")
         _, failure = _bounded_call(lambda: self.audit.outcome(
             correlation, operation, source, list(keys), surface=surface,
-            decision="succeeded", reason_code=success_reason, profile=profile,
+            decision=decision, reason_code=success_reason, profile=profile,
             revision=revision, count=count, input_channel=input_channel, **extra,
         ))
         if failure is not None:

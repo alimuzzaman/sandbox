@@ -32,6 +32,8 @@ def _fingerprint(alias: str, source: Mapping, profiles: Mapping, project_root: o
             fields = _PROFILE_FIELDS
             if profile.get("consumer") == "hosting":
                 fields = ("consumer", "source", "key", "project", "environment", "destination")
+                if "repository" in profile:  # Absent in older profiles, whose digest must not change.
+                    fields += ("repository",)
             selected_profiles.append({
                 "name": name,
                 **{field: copy.deepcopy(profile.get(field)) for field in fields},

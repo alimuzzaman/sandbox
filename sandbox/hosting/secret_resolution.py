@@ -57,7 +57,8 @@ def _require_direct_receiver(entry) -> None:
     if answer != "ready":
         raise HostingSecretRefusal(
             "hosting_secret_output_unavailable",
-            "the server's Sandbox cannot protect the apply output; update it to this revision first")
+            "the server's Sandbox cannot protect the apply output; update it to this revision "
+            "(it needs Python 3.12 or newer) first")
 
 
 def _too_large() -> HostingSecretRefusal:
@@ -86,7 +87,38 @@ def require_redactable_environment(validated: dict, values: dict[str, str], miss
         raise _too_large()
 
 
+def _source_repository(validated: dict) -> str:
+    """``host/path`` of the Git origin of the checkout that holds the manifest.
+
+    A branch cannot change it: Git never takes ``.git/config`` from a commit, and
+    an include of a tracked file does not count here. Empty without such an origin.
+    """
+    import subprocess
+    from sandbox.core import _remote as remote
+    from sandbox.hosting.lifetime.naming import normalize_repo
+
+    stack = validated.get("stack")
+    # `build-local` validates a copy of the commit, whose origin is the checkout itself.
+    folder = validated.get("checkout_root")
+    if folder is None and stack:
+        folder = Path(stack["template"]).parent if Path(stack.get("template") or "").is_absolute() else None
+    elif folder is None:
+        folder = validated["manifest_root"]
+    if folder is None:
+        return ""
+    try:
+        result = subprocess.run(
+            ["git", "config", "--local", "--no-includes", "--get", "remote.origin.url"],
+            cwd=str(folder), env=remote.git_environment(), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, check=False, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    origin = normalize_repo(result.stdout) if result.returncode == 0 else ""
+    return "" if origin.startswith("local:") else origin
+
+
 def _service(validated: dict):
+    from sandbox.config.secrets import owner_secret_descriptor
     from sandbox.core._paths import BASE, RUNTIME_DIR
     from sandbox.core._secrets import secret_file
     from sandbox.secrets.context import build_secret_service
@@ -97,16 +129,25 @@ def _service(validated: dict):
         # Only this machine's owner writes the Sandbox home's config. The manifest
         # names a profile; it can neither define one nor move its source.
         root = Path(BASE).resolve()
+        try:
+            config = owner_secret_descriptor(root)
+        except Exception:  # A parser error can quote the file.
+            raise HostingSecretRefusal(
+                "hosting_secret_profile_denied",
+                "the config of the Sandbox home, which holds the owner's hosting use profiles, "
+                "is missing or invalid") from None
     elif stack:
         template = stack.get("template")
         if not template or not Path(template).is_absolute():
             raise HostingSecretRefusal("hosting_secret_profile_denied",
                                        "stack template context is unavailable")
         root = Path(template).parent.resolve()
+        config = load_secret_project_descriptor(root)
     else:
         root = Path(validated["manifest_root"]).resolve()
+        config = load_secret_project_descriptor(root)
     return build_secret_service(
-        project_root=root, config=load_secret_project_descriptor(root),
+        project_root=root, config=config,
         personal_path=secret_file(), runtime_root=RUNTIME_DIR, bootstrap_dependencies=False,
     )
 
@@ -124,9 +165,11 @@ def resolve_provider_values(validated: dict) -> dict[str, str]:
     from sandbox.hosting.apply_output import MAX_FILTER_VALUES
     if len(selections) > MAX_FILTER_VALUES:
         raise _too_large()
+    repository = _source_repository(validated)
     try:
         return _service(validated).resolve_hosting_items(
             selections, project=validated["project"], environment=validated["environment"],
+            repository=repository, repository_required=owner_scoped(validated),
         )
     except HostingSecretRefusal:
         raise
@@ -134,6 +177,11 @@ def resolve_provider_values(validated: dict) -> dict[str, str]:
         code = exc.code
     except Exception:
         code = "operation_failed"
+    if code == "hosting_repository_denied":
+        raise HostingSecretRefusal(
+            "hosting_secret_profile_denied",
+            "the hosting use profile does not name the Git origin of this checkout as its repository "
+            f"({repository or 'the checkout has no such origin'})")
     if code in {"hosting_profile_denied", "source_invalid", "source_unknown", "project_root_not_allowed"}:
         raise HostingSecretRefusal("hosting_secret_profile_denied",
                                    "registered hosting profile or source does not match its binding")

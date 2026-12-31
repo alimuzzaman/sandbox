@@ -33,6 +33,7 @@ def build_secret_service(*, project_root, config, personal_path, runtime_root,
             hosting_use_profiles[name] = HostingUseProfile(
                 source=item["source"], key=item["key"], project=item["project"],
                 environment=item["environment"], destination=item["destination"],
+                repository=item.get("repository"),
             )
             continue
         profiles[name] = UseProfile(

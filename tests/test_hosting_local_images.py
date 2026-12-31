@@ -416,8 +416,10 @@ class LocalImageReceiptTests(unittest.TestCase):
             secrets["provider_scope"] = "owner"
             for as_json in (True, False):
                 with self.subTest(json=as_json):
-                    shown, _resolve, built = run(as_json)
+                    shown, resolve, built = run(as_json)
                     built.assert_called_once()
+                    # The copy of the commit has no origin of its own; its checkout has.
+                    self.assertEqual(resolve.call_args.args[0]["checkout_root"], str(checkout))
                     self.assertNotIn(value, shown)
                     self.assertIn("service [REDACTED] failed", shown)
             self.assertIn("step [REDACTED] done", shown)

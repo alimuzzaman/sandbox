@@ -30,6 +30,8 @@ _PROFILE_KEYS = frozenset((
 _HOSTING_USE_PROFILE_KEYS = frozenset((
     "consumer", "source", "key", "project", "environment", "destination",
 ))
+# host/path of the only Git origin that may use the item, as ``normalize_repo`` writes it.
+_HOSTING_REPOSITORY = re.compile(r"[a-z0-9][a-z0-9.-]*(?:/[a-z0-9_~][a-z0-9._~-]*)+")
 _DANGEROUS_DESTINATIONS = frozenset((
     "NODE_OPTIONS", "PYTHONPATH", "PYTHONHOME", "PERL5OPT", "RUBYOPT",
     "BASH_ENV", "ENV", "SHELLOPTS", "PS4", "PROMPT_COMMAND",
@@ -278,7 +280,7 @@ def _normalize_profile(name: object, value: object, sources: Mapping[str, dict])
     descriptor = _mapping(value, f"secret use profile {profile_name!r}")
     if "consumer" in descriptor:
         source = descriptor.get("source")
-        if (descriptor.keys() != _HOSTING_USE_PROFILE_KEYS
+        if (descriptor.keys() - {"repository"} != _HOSTING_USE_PROFILE_KEYS
                 or descriptor["consumer"] != "hosting"
                 or not isinstance(source, str)
                 or sources.get(source, {}).get("type") != "infisical"
@@ -292,6 +294,11 @@ def _normalize_profile(name: object, value: object, sources: Mapping[str, dict])
         if (destination.upper().startswith(("COMPOSE_", "DOCKER_", "SANDBOX_"))
                 or destination.upper() in {"PATH", "HOME"}):
             raise ValueError("hosting use profile destination is reserved")
+        if "repository" in descriptor:
+            repository = descriptor["repository"]
+            if (not isinstance(repository, str) or not _HOSTING_REPOSITORY.fullmatch(repository)
+                    or repository.endswith(".git")):
+                raise ValueError("hosting use profile repository must be host/path in lower case, without .git")
         return profile_name, {**descriptor, "destination": destination}
     _unknown_keys(descriptor, _PROFILE_KEYS, f"secret use profile {profile_name!r}")
     required = ("source", "key", "argv", "destination")
@@ -366,6 +373,28 @@ def merge_secret_layers(target: dict, incoming: Mapping) -> None:
         if duplicates:
             raise ValueError(f"duplicate secret {category} across machine layers: {duplicates}")
         existing.update(incoming_values)
+
+
+def owner_secret_descriptor(home: object) -> dict:
+    """The secrets block that the config in this exact folder declares.
+
+    Unlike a project, the Sandbox home is not searched for: no parent folder, no
+    shared config home and no allowed-roots rule takes part.
+    """
+    from .descriptors import _first_config, _load_mapping, config_layer
+
+    path = _first_config(home)
+    if path is None:
+        raise ValueError("the Sandbox home has no config")
+    machine: dict = {}
+    override = config_layer(home, tuple(
+        f"sandbox.config.override{suffix}" for suffix in (".json", ".yml", ".yaml")), home=home)
+    if override is not None:
+        merge_secret_layers(machine, raw_secret_layer(_load_mapping(override)))
+    return {"secrets": normalize_secret_config({
+        "root": str(home),
+        "_secrets_raw": {"project": raw_secret_layer(_load_mapping(path)), "machine_override": machine},
+    })}
 
 
 def normalize_secret_config(result: Mapping | None) -> dict:

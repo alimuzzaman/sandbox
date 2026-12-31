@@ -440,6 +440,13 @@ def _cloudflare_drift(plan: dict) -> dict:
     return result
 
 
+def _without_values(text: str, values) -> str:
+    """``text`` with each value replaced, longest first: one value can be a part of another."""
+    for value in sorted(filter(None, values), key=len, reverse=True):
+        text = text.replace(value, "[REDACTED]")
+    return text
+
+
 def _secret_status(validated: dict, *, provider_values=None) -> tuple[dict[str, str], list[str]]:
     from sandbox.hosting.secret_resolution import resolve_provider_values
 
@@ -509,6 +516,7 @@ def _cmd_host_image_build_local(args) -> None:
                 raise local_images.LocalImageError(
                     "hosting_secret_profile_denied",
                     "local images need hosting use profiles with secrets.provider_scope: owner")
+            validated["checkout_root"] = str(checkout)
             resolved_values, missing = _secret_status(validated)
             source_values.update(resolved_values)
             if missing:
@@ -2878,7 +2886,9 @@ def _run_compose(entry: dict, validated: dict, source_dir: str, runtime_dir: str
     try:
         _write_remote_text(entry, override, rendered, "0600")
         _write_remote_text(entry, env_file, runtime["environment"], "0600")
-        if apply_log and not is_owner_target(entry):
+        from sandbox.hosting.apply_output import protects_direct
+        # A protected apply opens and tightens the log itself, without following links.
+        if apply_log and not is_owner_target(entry) and not protects_direct(entry):
             _remote_checked(
                 entry,
                 f"umask 077; : >> {shlex.quote(apply_log)}; chmod 0600 {shlex.quote(apply_log)}",
@@ -7748,11 +7758,7 @@ def _apply_host_unleased(validated: dict, entry: dict, remote_name: str, runtime
     stream_progress = None
     if progress is not None:
         def stream_progress(message: str) -> None:
-            safe = str(message)
-            for secret in secret_values.values():
-                if secret:
-                    safe = safe.replace(secret, "[REDACTED]")
-            progress(safe)
+            progress(_without_values(str(message), secret_values.values()))
     changes: list[dict] = []
     left_over: dict[tuple, tuple] = {}
     share_links_dropped: dict = {}

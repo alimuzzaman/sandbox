@@ -587,6 +587,12 @@ def _select_environment(template, requested: str | None) -> str:
     if len(names) != 1:
         raise StackTemplateError(stack_template.TEMPLATE_INVALID,
                                  "--environment is required when the template has several environments")
+    declared = (template.raw.get("environments") or {}).get(names[0])
+    secrets = declared.get("secrets") if isinstance(declared, dict) else None
+    if isinstance(secrets, dict) and secrets.get("provider_scope") == "owner":
+        # A branch can rename its only environment; the owner's items need the caller's word.
+        raise StackTemplateError("hosting_secret_profile_denied",
+                                 "--environment is required with secrets.provider_scope: owner")
     return names[0]
 
 

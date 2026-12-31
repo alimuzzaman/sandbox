@@ -1,7 +1,12 @@
 """Protected output of an apply over direct SSH; ``ssh`` is a local shell here."""
+from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,8 +15,9 @@ from unittest.mock import patch
 from sandbox.commands import hosting
 from sandbox.core import _hosting as hosting_core
 from sandbox.core import _remote as remote
-from sandbox.hosting import apply_output, secret_resolution
+from sandbox.hosting import apply_output, ports, secret_resolution
 from sandbox.hosting.secret_resolution import HostingSecretRefusal
+from tests.subprocess_support import run_test_process
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CANARY = 'opaqueSyntheticDirectCredentialCanary42'
@@ -131,6 +137,86 @@ class DirectApplyOutputTests(DirectSsh):
             self.run_phase(command)
         self.assertFalse(ran.exists())
 
+    def test_an_old_readable_log_is_kept_and_made_private_and_a_shared_one_is_refused(self):
+        self.log.write_text('earlier apply\n')
+        self.log.chmod(0o644)
+        self.run_phase('echo again')
+        self.assertTrue(self.log.read_text().startswith('earlier apply\n[Sandbox] apply phase='))
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+
+        ran = self.root / 'ran'
+        os.link(self.log, self.root / 'second-name')
+        kept = self.log.read_text()
+        for unsafe in ('hard link', 'folder', 'pipe'):
+            with self.subTest(log=unsafe), self.assertRaises(hosting.HostRemoteCommandFailed) as refusal:
+                self.run_phase(self.script(f'open({str(ran)!r}, "w").close()'))
+            self.assertEqual(refusal.exception.exit_code, 125)
+            if unsafe == 'hard link':
+                self.assertEqual(self.log.read_text(), kept)
+                self.log.unlink()
+                self.log.mkdir()
+            elif unsafe == 'folder':
+                self.log.rmdir()
+                os.mkfifo(self.log, 0o600)
+                self.enterContext(open(os.open(self.log, os.O_RDWR | os.O_NONBLOCK), 'rb'))
+        self.assertFalse(ran.exists())
+
+    def test_a_server_whose_plain_python_is_too_old_uses_a_newer_one(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        # A runtime without the repository's own .cli-venv, which is the last choice.
+        (self.home / 'sb-src').unlink()
+        (self.home / 'sb-src').mkdir()
+        (self.home / 'sb-src' / 'sandbox').symlink_to(REPOSITORY / 'sandbox')
+        old = tools / 'python3'
+        old.write_text('#!/bin/sh\nexit 1\n')
+        new = tools / 'python3.12'
+        new.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        old.chmod(0o700)
+        new.chmod(0o700)
+        for name in ('python3.13', 'python3.14'):
+            (tools / name).symlink_to(old)
+        with patch.dict(os.environ, {'PATH': f'{tools}:/usr/bin:/bin'}):
+            self.assertIn('done', self.run_phase('echo done'))
+            new.unlink()
+            with self.assertRaises(hosting.HostRemoteCommandFailed) as refusal:
+                self.run_phase('echo done')
+        self.assertEqual(refusal.exception.exit_code, 125)
+
+    def test_a_timeout_keeps_the_scrubbed_output_and_names_the_deadline(self):
+        with self.assertRaises(RuntimeError) as failure:
+            self.run_phase(self.script(f'print("slow", {CANARY!r}, flush=True)', 'time.sleep(20)'), timeout=3)
+        self.assertIn('timed out after 3 seconds', str(failure.exception))
+        # The end of the output can still be a part of a value, so it is held back.
+        self.assertIn('slow', str(failure.exception))
+        self.assertNotIn(CANARY[:8], str(failure.exception) + self.log.read_text())
+
+    def test_a_lost_session_stops_the_command_without_a_known_result(self):
+        done = self.root / 'done'
+        payload = json.dumps({'schema_version': 3, 'exact_values': [CANARY], 'phase': 'compose_recreate',
+                              'command': f'while :; do echo {CANARY}; sleep 0.05; done; touch {done}',
+                              'log_path': str(self.log)}).encode()
+        command = apply_output.direct_command('direct_main')
+        with subprocess.Popen(remote.ssh_command_args(self.entry, command), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as receiver:
+            receiver.stdin.write(payload)
+            receiver.stdin.close()
+            self.assertIn(b'started', receiver.stdout.readline())
+            receiver.stdout.close()
+            self.assertEqual(receiver.wait(timeout=20), 255)
+        self.assertFalse(done.exists())
+        self.assertNotIn('event=finished', self.log.read_text())
+        self.assertNotIn(CANARY, self.log.read_text())
+
+    def test_a_killed_phase_is_classified_as_before(self):
+        with patch.object(hosting, '_classify_remote_kill', return_value={
+                'classification': 'container_oom', 'oom_containers': [], 'kernel_source': 'unavailable',
+                'kernel_oom_lines': 0, 'memory_kb': {}}) as classify, \
+                self.assertRaises(hosting.HostRemoteCommandFailed) as failure:
+            self.run_phase('kill -9 $$')
+        self.assertEqual(failure.exception.exit_code, 137)
+        classify.assert_called_once()
+
     def test_a_log_that_fails_during_the_command_is_not_a_known_result(self):
         with self.assertRaises(RuntimeError) as failure, \
                 patch.object(remote, 'ssh_stream', return_value=remote.subprocess.CompletedProcess(
@@ -171,6 +257,83 @@ class DirectApplyOutputTests(DirectSsh):
             self.assertEqual(seen, [protected])
             self.assertFalse(apply_output.protects_direct(self.entry))
 
+    def test_an_apply_without_items_still_logs_through_tee(self):
+        with apply_output.owner_apply_output_scope(self.entry, provider_bound=False):
+            returned = hosting._remote_checked(self.entry, 'echo plain', timeout=20,
+                                               log_path=str(self.log), log_phase='compose_recreate')
+        self.assertIn('plain', returned)
+        self.assertIn('plain', self.log.read_text())
+        self.assertIn('tee -a', self.commands[0])
+        self.assertNotIn('direct_main', self.commands[0])
+
+
+    def test_a_busy_publish_lock_is_still_named(self):
+        for code, error in ((ports.LOCK_BUSY_EXIT, hosting.HostComposePublishBusy),
+                            (9, hosting.HostRemoteCommandFailed)):
+            with self.subTest(code=code), \
+                    apply_output.owner_apply_output_scope(self.entry, provider_bound=True):
+                apply_output.bind_owner_apply_output(self.entry, (CANARY,))
+                with self.assertRaises(hosting.HostRemoteCommandFailed) as failed:
+                    hosting._run_locked_compose_up(self.entry, f'exit {code}', timeout=20,
+                                                   log_path=str(self.log), log_phase='compose_recreate')
+                self.assertIs(type(failed.exception), error)
+
+    def test_progress_hides_a_value_that_contains_another(self):
+        self.assertEqual(hosting._without_values('a synthetic-long b', ('synthetic', '', 'synthetic-long')),
+                         'a [REDACTED] b')
+
+    def test_a_whole_compose_run_keeps_the_values_out_of_the_log_and_the_commands(self):
+        tools = self.root / 'bin'
+        tools.mkdir()
+        docker = tools / 'docker'
+        docker.write_text('\n'.join((
+            f'#!{sys.executable}', 'import sys', 'args = sys.argv[1:]',
+            'if "up" in args:',
+            '    for line in open(args[args.index("--env-file") + 1]):',
+            '        print("fixture input <" + line.rstrip().split("=", 1)[1] + ">")')) + '\n')
+        docker.chmod(0o700)
+        validated = {
+            'project': 'fixture', 'environment': 'production', 'deploy': {},
+            'secrets': {'values': {}, 'generated': {},
+                        'required': {'APP_PASSWORD': 'PASSWORD_SRC', 'APP_TOKEN': 'TOKEN_SRC'}},
+            'compose': {'files': ['compose.yml'], 'service': 'web', 'container_port': 8080, 'build': False},
+        }
+        resolved = {'PASSWORD_SRC': '1', 'TOKEN_SRC': CANARY}
+        runtime = {'compose_project': hosting_core.compose_project_name(validated), 'loopback_port': 18000,
+                   'port_engine_id': 'fixture', 'port_identity': {}, 'compose_override': 'services: {}\n',
+                   'environment': hosting_core.render_env_file(validated, resolved)}
+
+        def run(progress=None):
+            with apply_output.owner_apply_output_scope(self.entry, provider_bound=True):
+                apply_output.bind_owner_apply_output(self.entry, resolved.values())
+                hosting._run_compose(self.entry, validated, str(self.root), str(self.root / 'runtime'), runtime,
+                                     progress=progress, apply_log=str(self.log))
+
+        progress = []
+        with patch.dict(os.environ, {'PATH': f'{tools}:{os.environ["PATH"]}'}), \
+                patch.object(hosting, '_record_built_images'), \
+                patch.object(hosting, '_preflight_no_build_images'), \
+                patch.object(hosting, '_locked_host_compose_up', side_effect=lambda command, **_kwargs: command):
+            run(progress.append)
+            logged = self.log.read_text()
+            self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+            for text in (logged, '\n'.join(progress), '\n'.join(self.commands)):
+                self.assertNotIn(CANARY, text)
+            for phase in ('compose_recreate', 'runtime_start'):
+                part = logged.split(f'phase={phase} event=started')[1].split('event=finished')[0]
+                self.assertEqual(part.count('fixture input <[REDACTED]>'), 2)
+            self.assertIn(CANARY, (self.root / 'runtime' / 'environment.env').read_text())
+            # A log path that became a link is refused, and its target is left alone.
+            target = self.root / 'other-file'
+            target.write_text('kept')
+            target.chmod(0o644)
+            self.log.unlink()
+            self.log.symlink_to(target)
+            with self.assertRaises(hosting.HostRemoteCommandFailed) as refused:
+                run()
+        self.assertEqual(refused.exception.exit_code, 125)
+        self.assertEqual((target.read_text(), target.stat().st_mode & 0o777), ('kept', 0o644))
+
 
 class StreamInputTests(DirectSsh):
     def test_a_large_input_and_early_output_do_not_block_each_other(self):
@@ -185,6 +348,26 @@ class StreamInputTests(DirectSsh):
     def test_a_command_that_ends_without_reading_keeps_its_exit_code(self):
         result = remote.ssh_stream(self.entry, 'exit 3', timeout=20, input_data=b'v' * 3_000_000)
         self.assertEqual(result.returncode, 3)
+
+    def test_a_command_that_closes_its_output_first_gets_the_end_of_its_input(self):
+        result = remote.ssh_stream(
+            self.entry, self.script('os.close(1); os.close(2)', 'sys.stdin.buffer.read(); os._exit(4)'),
+            timeout=20, input_data=b'v' * 3_000_000)
+        self.assertEqual(result.returncode, 4)
+
+    def test_no_process_is_left_after_an_unexpected_error(self):
+        started = []
+        real = subprocess.Popen
+
+        def start(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        with patch.object(remote.subprocess, 'Popen', side_effect=start), \
+                patch.object(remote.os, 'set_blocking', side_effect=OSError), \
+                self.assertRaises(OSError):
+            remote.ssh_stream(self.entry, 'exec sleep 20', timeout=20, input_data=b'v')
+        self.assertIsNotNone(started[0].returncode)
 
     def test_the_deadline_holds_while_the_input_is_not_read(self):
         with self.assertRaises(remote.subprocess.TimeoutExpired):
@@ -212,6 +395,54 @@ class ProtectedApplyGateTests(DirectSsh):
         self.assertEqual(refused.code, 'hosting_secret_output_unavailable')
         self.assertIn('update it', refused.detail)
 
+    def test_apply_asks_for_the_scope_before_it_reads_an_item_or_changes_the_server(self):
+        self.enterContext(patch.object(hosting, 'host_target', return_value=self.entry))
+        validated = {**self.validated(), 'project_root': str(self.root), 'compose': {}, 'deploy': {}}
+        args = dict(action='apply', project_dir=str(self.root), environment='production', remote='box',
+                    confirm=True, generate_secrets=True, json=True)
+        for scope, images, code in ((None, None, 'hosting_secret_profile_denied'),
+                                    (None, 'sha256:' + 'a' * 64, 'hosting_secret_profile_denied'),
+                                    ('owner', 'sha256:' + 'a' * 64, 'hosting_secret_unavailable'),
+                                    ('owner', None, 'hosting_secret_unavailable')):
+            validated['secrets'] = self.validated(scope)['secrets']
+            output = io.StringIO()
+            with self.subTest(scope=scope, images=bool(images)), \
+                    patch.object(hosting_core, 'validate_manifest', return_value=validated), \
+                    patch('sandbox.hosting.secret_resolution.resolve_provider_values',
+                          side_effect=HostingSecretRefusal('hosting_secret_unavailable', 'synthetic')) as read, \
+                    patch.object(hosting, '_submit_existing_owner_apply') as submit, \
+                    patch.object(hosting, '_generate_missing_secrets') as generate, \
+                    redirect_stdout(output), redirect_stderr(output), self.assertRaises(SystemExit):
+                hosting.cmd_host({}, Namespace(local_images=images, **args))
+            self.assertEqual(json.loads(output.getvalue())['code'], code)
+            self.assertEqual(read.called, scope == 'owner')
+            submit.assert_not_called()
+            generate.assert_not_called()
+
+    def test_owner_items_stay_out_of_the_paths_that_cannot_hide_them(self):
+        def parsed(**extra):
+            environment = {'secrets': {'provider_scope': 'owner', 'required': {
+                'APP_PASSWORD': {'source': 'SOURCE', 'provider_profile': 'database'}}}, **extra}
+            return hosting_core._secrets(environment)
+
+        self.assertEqual(parsed()['provider_scope'], 'owner')
+        validated = {**self.validated('owner'), 'project_root': str(self.root)}
+        output = io.StringIO()
+        with patch.object(hosting_core, 'validate_manifest', return_value=validated), \
+                patch.object(hosting, '_cmd_host_image_provision') as provision, \
+                redirect_stdout(output), redirect_stderr(output), self.assertRaises(SystemExit):
+            hosting.cmd_host({}, Namespace(action='image', image_action='provision', remote='box',
+                                           project_dir=str(self.root), environment='production', json=True))
+        self.assertIn('hosting_secret_profile_denied', output.getvalue())
+        provision.assert_not_called()
+
+    def test_a_server_that_does_not_answer_is_refused(self):
+        for error in (OSError('synthetic'), subprocess.TimeoutExpired('ssh', 30), RuntimeError('synthetic')):
+            with self.subTest(error=type(error).__name__), patch.object(remote, 'ssh_run', side_effect=error):
+                refused = self.refusal(self.validated('owner'), self.entry)
+                self.assertEqual(refused.code, 'hosting_secret_output_unavailable')
+                self.assertNotIn('synthetic', refused.detail)
+
     def test_a_home_behind_a_symbolic_link_is_refused_before_any_effect(self):
         link = self.root / 'link'
         link.symlink_to(self.home)
@@ -225,21 +456,6 @@ class ProtectedApplyGateTests(DirectSsh):
             self.assertEqual(self.refusal(self.validated(), object(), local_images=True).code,
                              'hosting_secret_profile_denied')
         self.assertEqual(self.commands, [])
-
-    def test_the_owner_scope_reads_only_the_sandbox_homes_config(self):
-        asked = []
-        stack = {'stack': {'template': str(self.root / 'template' / 'compose.yml')}}
-        with patch('sandbox.core._paths.BASE', self.home), \
-                patch('sandbox.secrets.context.build_secret_service',
-                      side_effect=lambda **options: asked.append(options['project_root'])), \
-                patch('sandbox.secrets.service.load_secret_project_descriptor',
-                      side_effect=lambda root: asked.append(root)):
-            secret_resolution._service(self.validated('owner'))
-            secret_resolution._service({**self.validated('owner'), **stack})
-            self.assertEqual(asked, [self.home] * 4)
-            asked.clear()
-            secret_resolution._service(self.validated())
-            self.assertEqual(asked, [self.root] * 2)
 
     def test_the_manifest_states_the_scope_and_a_change_of_it_changes_the_intent(self):
         binding = {'source': 'SOURCE', 'provider_profile': 'database'}
@@ -258,6 +474,165 @@ class ProtectedApplyGateTests(DirectSsh):
             with self.subTest(secrets=secrets), self.assertRaises(hosting_core.HostingRefusal) as refusal:
                 hosting_core._secrets({'secrets': secrets})
             self.assertEqual(refusal.exception.code, 'hosting_secret_profile_invalid')
+
+
+class OwnerItemsTests(unittest.TestCase):
+    """Real configs, checkouts and origins; only the login store and Infisical are replaced."""
+    ORIGIN = 'git@git.example.test:Team/App.git'
+    REPOSITORY = 'git.example.test/team/app'
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.checkout = self.make_checkout('checkout', self.ORIGIN)
+        self.enterContext(patch('sandbox.core._paths.BASE', self.home))
+        self.enterContext(patch('sandbox.core._paths.RUNTIME_DIR', self.home / 'runtime'))
+        self.enterContext(patch.dict(os.environ, {'SANDBOX_PROJECT_ROOTS': str(self.checkout)}))
+        store = self.enterContext(patch('sandbox.secrets.credentials.manifest.create_credential_store'))
+        store.return_value.get.return_value = object()
+        self.read = self.enterContext(patch('sandbox.secrets.service.SecretService._provider_read',
+                                            return_value=CANARY))
+
+    def git(self, folder, *arguments):
+        run_test_process(['git', '-C', str(folder), *arguments], check=True, capture_output=True, timeout=30,
+                         env={'HOME': str(self.root), 'PATH': os.environ['PATH'], 'GIT_CONFIG_NOSYSTEM': '1'})
+
+    def make_checkout(self, name, origin):
+        folder = self.root / name
+        folder.mkdir()
+        self.git(folder, 'init', '--quiet')
+        if origin:
+            self.git(folder, 'remote', 'add', 'origin', origin)
+        return folder
+
+    def configure(self, folder, *, name='sandbox.config.json', **profile):
+        item = {'type': 'infisical', 'endpoint': 'https://vault.example.test', 'projectId': 'test',
+                'environment': 'prod', 'path': '/app', 'key': 'DATABASE_PASSWORD', 'clientId': 'synthetic-client'}
+        use = {'consumer': 'hosting', 'project': 'example-app', 'environment': 'production',
+               'destination': 'APP_PASSWORD', 'source': 'item', 'key': 'DATABASE_PASSWORD',
+               'repository': self.REPOSITORY, **profile}
+        use = {key: value for key, value in use.items() if value is not None}
+        (folder / name).write_text(json.dumps(
+            {'secrets': {'sources': {'item': item}, 'useProfiles': {'database': use}}}))
+
+    def resolve(self, scope='owner', folder=None, **changes):
+        return secret_resolution.resolve_provider_values({
+            'project': 'example-app', 'environment': 'production',
+            'manifest_root': str(folder or self.checkout),
+            'secrets': {'values': {}, 'generated': {}, 'required': {'APP_PASSWORD': 'SOURCE'},
+                        'provider_profiles': {'SOURCE': 'database'},
+                        **({'provider_scope': scope} if scope == 'owner' else {})}, **changes})
+
+    def assert_denied(self, *args, **kwargs):
+        with self.assertRaises(HostingSecretRefusal) as refusal:
+            self.resolve(*args, **kwargs)
+        self.assertEqual(refusal.exception.code, 'hosting_secret_profile_denied')
+        self.read.assert_not_called()
+        return refusal.exception.detail
+
+    def test_each_scope_reads_only_its_own_config(self):
+        self.configure(self.checkout, repository=None)
+        self.assertEqual(self.resolve('project'), {'SOURCE': CANARY})
+        self.read.reset_mock()
+        self.assertIn('Sandbox home', self.assert_denied('owner'))
+        # A parent folder's config is not the home's, although a project would find it.
+        self.configure(self.root)
+        self.assert_denied('owner')
+        (self.checkout / 'sandbox.config.json').unlink()
+        self.configure(self.home)
+        self.assertEqual(self.resolve('owner'), {'SOURCE': CANARY})
+        self.read.reset_mock()
+        self.assert_denied('project')
+
+    def test_the_home_needs_no_allowed_root_and_keeps_its_override_layer(self):
+        (self.home / 'sandbox.config.json').write_text('{}')
+        self.configure(self.home, name='sandbox.config.override.json')
+        self.assertFalse(self.home.is_relative_to(Path.home()))
+        self.assertEqual(self.resolve(), {'SOURCE': CANARY})
+        (self.home / 'sandbox.config.json').write_text(f'{{"secrets": {CANARY}')
+        self.read.reset_mock()
+        self.assertNotIn(CANARY, self.assert_denied())
+
+    def test_the_login_saved_for_the_home_is_the_one_an_apply_looks_up(self):
+        from sandbox.secrets.context import build_secret_service
+        from sandbox.secrets.service import load_secret_project_descriptor
+
+        self.configure(self.home)
+        with patch.dict(os.environ, {'SANDBOX_PROJECT_ROOTS': str(self.home)}):
+            saved = build_secret_service(
+                project_root=self.home, config=load_secret_project_descriptor(self.home),
+                personal_path=self.root / 'unused', runtime_root=self.home / 'runtime')
+        used = secret_resolution._service({'manifest_root': str(self.checkout),
+                                           'secrets': {'provider_scope': 'owner'}})
+        self.assertEqual(saved.registry.policy('item'), used.registry.policy('item'))
+
+    def test_another_repository_cannot_claim_the_project(self):
+        self.configure(self.home)
+        for name, origin in (('other', 'https://git.example.test/team/other.git'),
+                             ('mirror', str(self.checkout)), ('none', None),
+                             ('host', 'https://git.example.test.evil.example/team/app')):
+            with self.subTest(origin=name):
+                self.assertIn('Git origin', self.assert_denied(folder=self.make_checkout(name, origin)))
+        # A tracked file that the local Git config includes is still the branch's own word.
+        included = self.make_checkout('included', None)
+        (included / 'gitconfig').write_text(f'[remote "origin"]\n\turl = {self.ORIGIN}\n')
+        self.git(included, 'config', 'include.path', '../gitconfig')
+        self.assert_denied(folder=included)
+        with patch.dict(os.environ, {'GIT_DIR': str(self.checkout / '.git')}):
+            self.assert_denied(folder=included)
+        for changes in ({'project': 'other-app'}, {'environment': 'development'}):
+            self.assert_denied(**changes)
+
+    def test_every_form_of_the_same_origin_is_accepted_and_no_credential_is_shown(self):
+        self.configure(self.home)
+        for index, origin in enumerate((
+                'https://git.example.test/team/app', 'https://user:synthetic@git.example.test/Team/App.git',
+                'ssh://git@git.example.test:2222/team/app.git')):
+            with self.subTest(origin=index):
+                self.assertEqual(self.resolve(folder=self.make_checkout(f'c{index}', origin)), {'SOURCE': CANARY})
+        self.read.reset_mock()
+        other = self.make_checkout('secret', 'https://user:synthetic@git.example.test/team/other.git')
+        shown = self.assert_denied(folder=other)
+        self.assertIn('git.example.test/team/other', shown)
+        self.assertNotIn('synthetic', shown)
+
+    def test_a_copy_of_the_commit_and_a_stack_use_the_origin_of_their_checkout(self):
+        self.configure(self.home)
+        copy = self.make_checkout('copy', str(self.checkout))
+        self.assert_denied(folder=copy)
+        self.assertEqual(self.resolve(folder=copy, checkout_root=str(self.checkout)), {'SOURCE': CANARY})
+        rendered = self.home / 'rendered'
+        rendered.mkdir()
+        template = {'stack': {'template': str(self.checkout / 'sandbox.hosting.yml')}}
+        self.assertEqual(self.resolve(folder=rendered, **template), {'SOURCE': CANARY})
+        self.read.reset_mock()
+        self.assert_denied(folder=rendered, stack={'template': 'sandbox.hosting.yml'})
+
+    def test_the_repository_is_checked_in_the_config_and_is_part_of_the_login(self):
+        from sandbox.config.secrets import normalize_secret_config
+        from sandbox.secrets.authority import bind_provider_authorities
+
+        def bound(**profile):
+            self.configure(self.home, **profile)
+            config = normalize_secret_config(json.loads((self.home / 'sandbox.config.json').read_text()))
+            return bind_provider_authorities(config['sources'], config['useProfiles'],
+                                             project_root=self.home)['item']['authorityDigest']
+
+        digests = {bound(), bound(repository=None), bound(repository='git.example.test/team/other')}
+        self.assertEqual(len(digests), 3)
+        for wrong in ('', 'app', 'https://git.example.test/team/app', 'git.example.test/team/app.git',
+                      'Git.example.test/team/app', 'git.example.test/team/../app', 'git.example.test//app', 7):
+            with self.subTest(repository=wrong), self.assertRaises(ValueError):
+                bound(repository=wrong)
+
+    def test_an_owner_profile_must_name_a_repository_and_a_project_profile_may(self):
+        self.configure(self.home, repository=None)
+        self.assert_denied('owner')
+        self.configure(self.checkout, repository='git.example.test/team/other')
+        self.assert_denied('project')
+        self.configure(self.checkout)
+        self.assertEqual(self.resolve('project'), {'SOURCE': CANARY})
 
 
 if __name__ == '__main__':

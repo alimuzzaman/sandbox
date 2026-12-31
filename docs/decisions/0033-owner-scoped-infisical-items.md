@@ -10,6 +10,9 @@ paths:
   - sandbox/core/_remote.py
   - sandbox/hosting/apply_output.py
   - sandbox/hosting/secret_resolution.py
+  - sandbox/config/secrets.py
+  - sandbox/secrets/authority.py
+  - sandbox/secrets/service.py
   - tests/test_host_direct_apply_output.py
   - tests/test_hosting_local_images.py
 ---
@@ -43,14 +46,27 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
   profiles come only from the config of `$SANDBOX_HOME`, as the grants for
   `secrets copy --from-remote` do. The profile must still match project, environment and
   destination. There is no fallback between the scopes.
-- **Rejected:** binding a credential to the Git remote or project name instead of a
-  folder. A checkout can claim any of them.
+- **Chosen:** an owner profile must also name its `repository`, compared with the
+  `origin` of the checkout. Project and environment come from the manifest, so any
+  checkout on the machine could claim them. `origin` is in `.git/config`, which a commit
+  cannot change; includes and `GIT_DIR` are ignored when it is read. A stack uses the
+  checkout of its template, and `build-local` the checkout it copied the commit from.
+- **Chosen:** a stack with owner items needs `--environment`, because a branch can rename
+  its only environment.
+- **Rejected:** binding the credential itself to the Git remote instead of a folder. The
+  folder of the owner's config is what the person approved. `repository` narrows a
+  profile, and is part of the credential's digest only when it is set.
 - **Rejected:** placing the credentials again for each checkout. It needs a person for
   each deployment.
 - **Chosen:** over direct SSH, the server's own Sandbox runs each logged command
   (`direct_main`). It gets the command and the exact values on standard input, and
   writes scrubbed bytes to the log and to the SSH session as they come. The exit code is
   the command's own. So live progress, timeouts and "exit 255 means unknown" stay.
+- **Chosen:** `direct_main` tightens an apply log of the same owner to 0600, because an
+  earlier apply could have left it readable. It refuses a link or anything else that is
+  not a regular file with one name.
+- **Chosen:** the server's command looks for Python 3.12 or newer under several names. A
+  non-login SSH session often finds an older `python3` first.
 - **Rejected:** redacting on the controller. The server's log would keep raw output.
 - **Rejected:** sending the redaction code with each command. It is large, and the
   installed revision is the reviewed one.
@@ -66,9 +82,14 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
 
 - `_service` must resolve the owner scope from `BASE` only, for stacks too.
 - `direct_main` must not become a mode of `main`: the older `main` answers an unknown
-  payload with exit code 0, which would read as a finished command.
-- A failure after the command started must exit 255, a refusal before it 125. A known
-  failure lets a new apply start, an unknown one does not.
+  payload with exit code 0, which would read as a finished command. For the same reason
+  a change of its input needs a new entry point name that `direct_ready` proves.
+- `direct_main` itself exits 125 when it refuses before the command starts, and 255 when
+  it fails after that. A command can exit with these codes too, so a caller must not read
+  125 as proof that nothing ran. 255 keeps its meaning: the result is unknown.
+- `repository` stops another branch or checkout, not a person or agent with the user's own
+  shell. That shell can change `origin`, the owner config and the server's name. The
+  person who runs the command also chooses the server that gets the values.
 - `read1` is needed for live output; `read` waits for 64 KiB.
 - A new way to run a remote command during apply must go through `_remote_checked`, or
   its log and progress are not scrubbed. The scope is a context variable, so a new
@@ -84,3 +105,6 @@ fingerprints, and `host recover` after an interrupted apply. They keep their ref
 ## Decision Log
 
 - 2026-12-31: Proposed. Lenzora deploys this way and has 19 required keys.
+- 2026-12-31: The independent review showed that any checkout on the machine could claim a
+  project. Added `repository`, `--environment` for stacks, the tightened log and the search
+  for a newer Python.

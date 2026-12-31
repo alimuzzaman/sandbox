@@ -181,10 +181,15 @@ def direct_command(entrypoint) -> str:
     """The SSH command that starts one entry point of the server's own Sandbox.
 
     An older Sandbox has no such entry point, so Python exits before any effect.
+    A plain ``python3`` can be older than the package needs, so this looks for one
+    in the same order as the ``sb`` launcher.
     """
     program = ('import sys;sys.path.insert(0,sys.argv[1]);'
                f'from sandbox.hosting.apply_output import {entrypoint};{entrypoint}()')
-    return f'exec python3 -I -S -c {shlex.quote(program)} {_DIRECT_RUNTIME}'
+    return (f'r={_DIRECT_RUNTIME}; '
+            'for p in python3.14 python3.13 python3.12 python3 "$r/.cli-venv/bin/python"; do '
+            '"$p" -I -S -c "import sys; sys.exit(sys.version_info < (3, 12))" </dev/null >/dev/null 2>&1 '
+            f'&& exec "$p" -I -S -c {shlex.quote(program)} "$r"; done; exit {_REFUSED_EXIT}')
 
 
 def run_direct_logged(entry, command, log_path, phase, *, timeout, progress=None):
@@ -201,7 +206,7 @@ def run_direct_logged(entry, command, log_path, phase, *, timeout, progress=None
                              on_line=progress, input_data=payload)
 
 
-def _open_log(path):
+def _open_log(path, *, tighten=False):
     selected = Path(path)
     if not selected.is_absolute() or selected.resolve() != selected:
         raise OutputUnavailable('apply log path is unsafe')
@@ -223,9 +228,12 @@ def _open_log(path):
         os.close(parent)
     try:
         info = os.fstat(descriptor)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
             raise OutputUnavailable('apply log is not private')
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            if not tighten:
+                raise OutputUnavailable('apply log is not private')
+            os.fchmod(descriptor, 0o600)
         return descriptor
     except Exception:
         os.close(descriptor)
@@ -246,7 +254,8 @@ def _run(command, phase, log_path, values, environment, *, live=None):
 
     ``live`` is a descriptor that gets the scrubbed bytes too, as they come.
     """
-    descriptor = _open_log(log_path)
+    # Over SSH an earlier Sandbox may have left the log readable for others.
+    descriptor = _open_log(log_path, tighten=live is not None)
     tail = bytearray()
     child = None
     receipt = {'schema_version': 1, 'status': 'unknown'}

@@ -1450,10 +1450,6 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
     assert proc.stdout is not None
     selector.register(proc.stdout, selectors.EVENT_READ)
     unsent = memoryview(input_data or b"")
-    if input_data is not None:
-        # Never block on the write: the deadline and the output need the same loop.
-        os.set_blocking(proc.stdin.fileno(), False)
-        selector.register(proc.stdin, selectors.EVENT_WRITE)
     tail = bytearray()
     pending = bytearray()
     tail_limit = 128 * 1024
@@ -1485,6 +1481,10 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
             emit(line)
 
     try:
+        if input_data is not None:
+            # Never block on the write: the deadline and the output need the same loop.
+            os.set_blocking(proc.stdin.fileno(), False)
+            selector.register(proc.stdin, selectors.EVENT_WRITE)
         while True:
             remaining = timeout - (time.monotonic() - started)
             if remaining <= 0:
@@ -1526,6 +1526,10 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
                     drain(chunk)
                     continue
                 selector.unregister(proc.stdout)
+                if input_data is not None and not proc.stdin.closed:
+                    # The command may wait for the end of its input before it exits.
+                    selector.unregister(proc.stdin)
+                    proc.stdin.close()
                 break
             if proc.poll() is not None:
                 # Give the pipe one final read after the child exits.
@@ -1535,6 +1539,11 @@ def ssh_stream(remote_or_target, command: str, *, timeout: int = 30,
             emit(bytes(pending))
             pending.clear()
         returncode = proc.wait(timeout=1)
+    except BaseException:
+        if proc.poll() is None:  # Never leave ssh running without a reader.
+            proc.kill()
+            proc.wait()
+        raise
     finally:
         selector.close()
         for pipe in (proc.stdin, proc.stdout):

@@ -717,8 +717,13 @@ class SecretService:
             raise SecretBrokerError(code, "hosting source is unavailable")
         return result
 
-    def resolve_hosting_items(self, selections, *, project: str, environment: str) -> dict[str, str]:
-        """Return exact items to the trusted hosting resolver through this internal port."""
+    def resolve_hosting_items(self, selections, *, project: str, environment: str,
+                              repository: str = "", repository_required: bool = False) -> dict[str, str]:
+        """Return exact items to the trusted hosting resolver through this internal port.
+
+        ``repository`` is the Git origin of the checkout. A profile that names one
+        works only there; ``repository_required`` refuses a profile that names none.
+        """
         from .models import SecretOutcomeCode
 
         approved = []
@@ -727,6 +732,8 @@ class SecretService:
             if (profile is None or (profile.project, profile.environment, profile.destination)
                     != (project, environment, destination)):
                 raise SecretBrokerError("hosting_profile_denied", "hosting use profile does not match the target")
+            if (repository_required or profile.repository) and (profile.repository or None) != repository:
+                raise SecretBrokerError("hosting_repository_denied", "hosting use profile does not allow this repository")
             policy = self.registry.policy(profile.source)
             self._require_infisical(policy)
             if profile.key != self._provider_key(policy):

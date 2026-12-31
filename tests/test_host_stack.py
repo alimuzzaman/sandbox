@@ -788,6 +788,43 @@ class StackCommandTests(unittest.TestCase):
             result = host_stack._up(self.args("up", confirm=True))
         self.assertNotEqual(result["ports"]["mailpit"], port)
 
+    def test_infisical_items_over_direct_ssh_need_the_owner_scope_and_a_named_environment(self):
+        import yaml
+
+        from sandbox.hosting.secret_resolution import HostingSecretRefusal
+
+        def write(**secrets):
+            data = _yaml(TEMPLATE)
+            environment = next(iter(data["environments"].values()))
+            environment["secrets"] = {**environment.get("secrets", {}), **secrets, "required": {
+                "APP_PASSWORD": {"source": "SOURCE", "provider_profile": "database"}}}
+            (self.hub / "sandbox.hosting.yml").write_text(yaml.safe_dump(data))
+            _git(self.hub, "commit", "--quiet", "-am", "bind an item")
+            _git(self.hub, "branch", "-f", "stack/demo")
+            return next(iter(data["environments"]))
+
+        ready = SimpleNamespace(returncode=0, stdout="ready\n", stderr="")
+        with patch.object(host_stack, "_submit", return_value="job-1") as submit, \
+                patch("sandbox.core._remote.ssh_run", return_value=ready) as probe:
+            write()
+            with self.assertRaises(HostingSecretRefusal) as refused:
+                host_stack._up(self.args("up", confirm=True))
+            self.assertEqual(refused.exception.code, "hosting_secret_profile_denied")
+            probe.assert_not_called()
+            name = write(provider_scope="owner")
+            with self.assertRaises(stack_template.StackTemplateError) as unnamed:
+                host_stack._up(self.args("up", confirm=True))
+            self.assertIn("--environment is required", str(unnamed.exception))
+            probe.return_value = SimpleNamespace(returncode=125, stdout="", stderr="")
+            with self.assertRaises(HostingSecretRefusal) as older:
+                host_stack._up(self.args("up", confirm=True, environment=name))
+            self.assertEqual(older.exception.code, "hosting_secret_output_unavailable")
+            self.assertEqual(self.remote_records(), {})
+            submit.assert_not_called()
+            probe.return_value = ready
+            host_stack._up(self.args("up", confirm=True, environment=name))
+            submit.assert_called_once()
+
     def test_tailnet_probe_timeout_refuses_before_record_or_submission(self):
         self.tailnet_probe.stop()
         with patch("sandbox.hosting.tailnet_names.remote_program.call",

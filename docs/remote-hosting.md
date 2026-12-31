@@ -965,11 +965,31 @@ secrets:
 Sandbox then reads `secrets.sources` and `secrets.useProfiles` only from the config
 in that machine's own Sandbox home, `$SANDBOX_HOME/sandbox.config.json`. The
 machine's owner writes that file and places each credential once, with
-`sb secrets credential-set --project-dir "$SANDBOX_HOME"`. The manifest only names a
-profile. It cannot define one or change its source, and the profile still has to
-match the project, the environment and the destination. The two scopes never fall
-back to each other. An older Sandbox ignores the setting, looks in the checkout and
-refuses.
+`sb secrets credential-set --project-dir "$SANDBOX_HOME"`. Each profile there must
+also name the repository that may use it:
+
+```json
+"app-database": {
+  "consumer": "hosting", "source": "app-database", "key": "DATABASE_PASSWORD",
+  "project": "example-app", "environment": "production", "destination": "APP_PASSWORD",
+  "repository": "github.com/example/app"
+}
+```
+
+`repository` is the host and path of the checkout's `origin` remote, in lower case and
+without `.git`. The SSH and HTTPS forms of one address are the same repository. Without
+it, any checkout on the machine could claim the project name and receive its values.
+Sandbox reads `origin` from the checkout's own `.git/config`, which a commit cannot
+change. A checkout without an `origin`, or with a folder as its `origin`, is refused.
+
+The manifest only names a profile. It cannot define one or change its source, and the
+profile still has to match the project, the environment and the destination. The two
+scopes never fall back to each other. An older Sandbox ignores the setting, looks in
+the checkout and refuses.
+
+`sb host stack up` requires `--environment` for such an environment, also when the
+template has only one. Otherwise a branch could rename its environment to `production`
+and get the production values.
 
 With `provider_scope: owner` these commands accept Infisical items too:
 
@@ -980,7 +1000,9 @@ With `provider_scope: owner` these commands accept Infisical items too:
   each logged command, receives the values on the SSH session's standard input, and
   redacts them before the apply log and before anything returns over SSH. Before any
   change, apply checks that the server's Sandbox can do this. If not, it returns
-  `hosting_secret_output_unavailable`: update the server's Sandbox first.
+  `hosting_secret_output_unavailable`: update the server's Sandbox first. The server
+  needs Python 3.12 or newer, as `python3.12` to `python3.14`, as `python3`, or in the
+  virtual environment of its Sandbox.
 
 `sb host validate` checks the declaration without reading the provider.
 `sb host secrets` and plans use the broker to check availability and report

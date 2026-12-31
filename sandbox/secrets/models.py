@@ -132,6 +132,7 @@ class HostingUseProfile:
     project: str
     environment: str
     destination: str
+    repository: str | None = None
 
 
 @dataclass(frozen=True)
